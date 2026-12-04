@@ -1944,7 +1944,12 @@ fi
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let script = r#"#!/bin/sh
-out="$1"
+# 输出路径是最后一个参数（命令以前置 -hide_banner 等选项开头，不能取 $1）；
+# VMAF 扫描等查询调用以 -filters 结尾，没有输出文件，不能创建。
+for arg in "$@"; do out="$arg"; done
+case "$out" in
+  -*) exit 0 ;;
+esac
 printf 'frame= 10 time=00:00:01.00 bitrate=1.0kbits/s\r' >&2
 : > "$out"
 exit 0
