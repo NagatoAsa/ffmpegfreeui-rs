@@ -118,6 +118,21 @@ e2e 7 段全绿；release 二进制 **43,892,208 字节（≈41.9 MiB）**（`Fr
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
 
+## 发布（GitHub Actions）
+
+推送与 `Cargo.toml` 版本一致的 tag（`v*`）即触发 [Release workflow](.github/workflows/release.yml)：
+校验 tag/版本 → 构建 Linux x86_64、Windows x86_64、macOS（Apple Silicon / Intel）→ 打包（`.tar.gz`/`.zip`
+并附 `.sha256` 校验）→ 创建 GitHub Release。
+
+```bash
+git tag v0.6.6
+git push origin v0.6.6
+```
+
+日常 push / PR 会运行 [CI workflow](.github/workflows/ci.yml)（fmt + clippy + 全 workspace 测试）。
+发布产物不包含 FFmpeg；macOS 构建未签名，首次运行如被 Gatekeeper 拦截：
+`xattr -dr com.apple.quarantine freefui`。
+
 ## 已知限制
 
 - **运行时依赖外部 FFmpeg**：不捆绑 FFmpeg，需用户自备；版本/组件差异会影响可用编码器与滤镜。
@@ -136,7 +151,7 @@ e2e 7 段全绿；release 二进制 **43,892,208 字节（≈41.9 MiB）**（`Fr
 - **媒体流选择器**：键盘勾选/导航与整行选中态尚未实现；真实多轨样本验证有限。
 - **视觉/DPI 边界**：150% 缩放下队列表格使用压缩列而非横向滚动；高 DPI/窄窗的文字换行与像素尺寸
   与像素级设计稿存在正常差异。
-- **平台 P2 待办**：部分审计 P2 项与 Windows/多平台分支尚未完成（后续版本计划跟踪）。
+- **平台 P2 待办**：部分审计 P2 项与 Windows/多平台分支尚未完成（内部计划保留）。
 
 ## 目录结构
 
@@ -244,7 +259,7 @@ scripts/       # 构建/测试/截图/开发环境脚本
 - **v0.5.0**：新增可视化媒体流选择器（视频/音频/字幕勾选、流映射写回、超时/取消处理）；截图矩阵 42 页；
   测试 915/0/3。
 - **v0.4.4**：VMAF 运行时模型验证、候选去重与原子写审计；设置/起始页/媒体信息/性能监控/4 个滤镜弹窗收尾。
-- **v0.4.3**：Palette 化主题与深色/浅色/跟随系统三模式；DPI/窄窗/截图验证。
+- **v0.4.3**：Palette 化主题与深色/浅色/跟随系统三模式；覆盖率报告与 DPI/窄窗/截图验证。
 - **v0.4.2**：参数面板 15 页统一平铺骨架与 13 个弹窗尺寸；设置/队列/工具/媒体/监控等页面布局统一与调整。
 - **v0.4.1**：设计器布局提取工具链；窗口/标题栏/导航/通知/模态外壳实现与验收。
 - **v0.4.0**：队列持久化/静默恢复/断开态/退出 Detach 语义、公平调度、设置页接线。

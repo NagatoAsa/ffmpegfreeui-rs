@@ -1,0 +1,199 @@
+name: Release
+
+# 推送与 Cargo.toml 版本一致的 tag（v*）时自动构建多平台产物并创建 GitHub Release。
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must match workspace version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          workspace="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')"
+          echo "tag=$tag workspace=$workspace"
+          if [ "$tag" != "$workspace" ]; then
+            echo "::error::tag v$tag 与 Cargo.toml workspace version $workspace 不一致"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build-${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            binary: freefui
+            native: true
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary: freefui.exe
+            native: true
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            binary: freefui
+            native: true
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            binary: freefui
+            native: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxrandr-dev libxi-dev \
+            libgl1-mesa-dev libegl1-mesa-dev pkg-config
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p freefui-app --target "${{ matrix.target }}"
+
+      - name: Smoke test (native targets)
+        if: matrix.native
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          out="$("target/${TARGET}/release/${BINARY}" --version)"
+          echo "$out"
+          case "$out" in
+            *"FreeFUI ${VERSION}"*) ;;
+            *) echo "::error::--version 与 tag 版本不匹配"; exit 1;;
+          esac
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NAME: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          pkg="freefui-${VERSION}-${NAME}"
+          rm -rf "dist/${pkg}" dist-release
+          mkdir -p "dist/${pkg}" dist-release
+          cp "target/${TARGET}/release/${BINARY}" "dist/${pkg}/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "dist/${pkg}/"
+          chmod +x "dist/${pkg}/${BINARY}" 2>/dev/null || true
+          if [ "${ARCHIVE}" = "zip" ]; then
+            (cd dist && zip -q -r "../dist-release/${pkg}.zip" "${pkg}")
+            file="dist-release/${pkg}.zip"
+          else
+            tar -C dist -czf "dist-release/${pkg}.tar.gz" "${pkg}"
+            file="dist-release/${pkg}.tar.gz"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist-release && sha256sum "$(basename "$file")" > "$(basename "$file").sha256")
+          else
+            (cd dist-release && shasum -a 256 "$(basename "$file")" > "$(basename "$file").sha256")
+          fi
+          ls -l dist-release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - version
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: List release files
+        shell: bash
+        run: ls -lR release
+
+      - name: Create or update release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FreeFUI ${{ needs.version.outputs.version }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: release/*
+          body: |
+            FreeFUI ${{ needs.version.outputs.version }} 多平台构建产物。
+
+            **运行依赖**：本项目不捆绑 FFmpeg，请自行安装 `ffmpeg` / `ffprobe`（可选 `ffplay`），
+            并在设置中确认 FFmpeg 路径。
+
+            | 文件 | 平台 |
+            | --- | --- |
+            | `freefui-*-linux-x86_64.tar.gz` | Linux x86_64 |
+            | `freefui-*-windows-x86_64.zip` | Windows x86_64 |
+            | `freefui-*-macos-arm64.tar.gz` | macOS Apple Silicon |
+            | `freefui-*-macos-x86_64.tar.gz` | macOS Intel |
+
+            每个压缩包附带同名 `.sha256` 校验文件。macOS 构建未签名/未公证，首次运行如被 Gatekeeper 拦截：
+
+            ```bash
+            xattr -dr com.apple.quarantine freefui
+            ```
+
+            使用说明与已知限制见仓库 [README](https://github.com/${{ github.repository }}/blob/main/README.md)。
