@@ -1,0 +1,2428 @@
+//! UI 应用入口与主窗口外壳（Task 24）。
+//!
+//! 组成：
+//! - 窗口引导：默认自绘标题栏（Wayland / X11 一致；可在设置或
+//!   `FREEFUI_WINDOW_CHROME` 中显式选择系统标题栏）、中文字体、主题、后台 ffmpeg 探测/系统监控线程；
+//! - 主窗口外壳：程序化背景 → 自绘标题栏（图标/标题/CPU-RAM-GPU/窗口按钮/拖动/双击最大化）
+//!   系统标题栏模式（可选，无额外状态条）→ 左侧一级导航（分组/分隔线/搜索过滤/选中条）
+//!   → 内容区（页面路由）；
+//! - 浮层：通知/浮动提示、确认模态、拖放提示；
+//! - 截图模式：`--screenshot` 渲染稳定后 `request_screenshot` 保存 PNG 并退出。
+//!
+//! 对外接口保持不变：`ui::run_app(data_dir, screenshot)` / `ui::run_app_with_page(...)`。
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
+
+use eframe::egui;
+use freefui_core::settings::{DataPaths, LinuxBackend, NoticeSnoozeSpan, WindowChromeMode};
+use freefui_platform::ffmpeg;
+use freefui_platform::monitor::{GpuSnapshot, Monitor};
+
+use crate::background::Background;
+use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
+use crate::screenshot::ScreenshotHarness;
+use crate::state::{AppState, NavEntry, PlatformBackend, PreparedFile};
+use crate::widgets;
+
+/// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
+const WINDOW_CHROME_ENV: &str = "FREEFUI_WINDOW_CHROME";
+/// Linux 窗口后端环境变量（`auto` / `wayland` / `x11`，优先于设置；重启生效）。
+const LINUX_BACKEND_ENV: &str = "FREEFUI_BACKEND";
+/// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
+const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
+/// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661（见 U2 报告口径）。
+const MIN_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
+/// ThisIsYourWindow `CaptionPadding=5`。
+const CAPTION_PADDING: f32 = 5.0;
+/// `IconSize=24` / `IconPadding=4,0,0,0`。
+const CAPTION_ICON_SIZE: f32 = 24.0;
+const CAPTION_ICON_PADDING_LEFT: f32 = 4.0;
+/// `ButtonWidth=35` / `ButtonCornerRadius=5`。
+const CAPTION_BUTTON_WIDTH: f32 = 35.0;
+/// 按钮符号约 10px、线宽 2。
+const CAPTION_GLYPH_HALF: f32 = 5.0;
+const CAPTION_GLYPH_STROKE: f32 = 2.0;
+
+/// 启动 UI：创建主窗口；`screenshot` 非空时渲染若干帧后自动截图、保存 PNG 并退出。
+pub fn run_app(data_dir: PathBuf, screenshot: Option<PathBuf>) -> eframe::Result<()> {
+    run_app_with_page(data_dir, screenshot, None)
+}
+
+/// 启动 UI（可指定初始页面 id，例如 `start` / `queue` / `preset-panel/output`，供 `--page` 使用）。
+pub fn run_app_with_page(
+    data_dir: PathBuf,
+    screenshot: Option<PathBuf>,
+    page: Option<String>,
+) -> eframe::Result<()> {
+    // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按 3FUI 客户区 1184×661。
+    let screenshot_mode = screenshot.is_some();
+    let inner_size = if screenshot_mode {
+        // 调试/验收：允许缩小截图窗口，检查小窗口布局是否溢出。
+        std::env::var("FREEFUI_SCREENSHOT_SIZE")
+            .ok()
+            .and_then(|value| {
+                let (width, height) = value.split_once('x')?;
+                Some([width.trim().parse().ok()?, height.trim().parse().ok()?])
+            })
+            .unwrap_or([1280.0, 960.0])
+    } else {
+        DEFAULT_INNER_SIZE
+    };
+
+    // 窗口装饰/后端必须在创建窗口前决定：读取设置 + 环境变量覆盖 + 会话类型探测。
+    let paths = DataPaths::from_root(data_dir.clone());
+    let startup_settings = paths.load_or_default();
+    // Linux 后端：Wayland 原生的 winit 0.30 后端不实现文件拖放；
+    // 选择 X11 时清掉 WAYLAND_DISPLAY，让 winit 走 XWayland（支持拖拽）。
+    let backend_override = std::env::var(LINUX_BACKEND_ENV).ok();
+    let requested_backend = resolve_linux_backend(
+        startup_settings.ui.linux_backend,
+        backend_override.as_deref(),
+    );
+    let display_available = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    let use_x11 = requested_backend == LinuxBackend::X11 && display_available;
+    if requested_backend == LinuxBackend::X11 && !display_available {
+        eprintln!(
+            "[freefui][警告] 已选择 X11 后端，但当前会话没有 DISPLAY（XWayland），\
+             回退到 Wayland 原生后端"
+        );
+    }
+    if use_x11 {
+        // 清掉 WAYLAND_DISPLAY：winit 用标准环境变量选择后端（DISPLAY 走 XWayland）。
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+    let wayland = detect_wayland();
+    let platform_backend = if wayland {
+        PlatformBackend::Wayland
+    } else {
+        PlatformBackend::X11
+    };
+    let env_override = std::env::var(WINDOW_CHROME_ENV).ok();
+    let system_chrome = resolve_window_chrome(
+        startup_settings.ui.window_chrome,
+        wayland,
+        env_override.as_deref(),
+    );
+    eprintln!(
+        "[freefui] 窗口边框：{}（{}，设置={:?}{}）；后端={}{}",
+        if system_chrome {
+            "系统标题栏"
+        } else {
+            "自绘标题栏"
+        },
+        if wayland { "Wayland" } else { "X11" },
+        startup_settings.ui.window_chrome,
+        env_override
+            .as_deref()
+            .map(|value| format!("，环境变量={value}"))
+            .unwrap_or_default(),
+        if wayland {
+            "Wayland 原生"
+        } else {
+            "X11/XWayland"
+        },
+        backend_override
+            .as_deref()
+            .map(|value| format!("（FREEFUI_BACKEND={value}）"))
+            .unwrap_or_default()
+    );
+    if requested_backend == LinuxBackend::X11 && !use_x11 {
+        eprintln!("[freefui] 后端回退：Wayland 原生（设置/环境变量请求 X11 但无 DISPLAY）");
+    }
+
+    let window_title = if system_chrome {
+        // 系统标题栏模式：标题只保留应用名，避免系统标题过长被截断。
+        freefui_core::PRODUCT_NAME.to_owned()
+    } else {
+        format!(
+            "{}  |  {}",
+            freefui_core::PRODUCT_NAME,
+            crate::PRODUCT_SUBTITLE
+        )
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            // 自绘标题栏 42px 在客户区内；最小内尺寸按 3FUI 外框 1200×700 的客户区语义。
+            .with_inner_size(inner_size)
+            .with_min_inner_size(MIN_INNER_SIZE)
+            // Wayland 默认交给 KWin 等服务端装饰；X11 / 自绘模式去掉系统装饰。
+            .with_decorations(system_chrome)
+            .with_resizable(true)
+            .with_title(window_title)
+            .with_app_id("freefui"),
+        // 3FUI `StartPosition=CenterScreen`：eframe 原生居中，避免首帧手算位置跳动/多显示器越界。
+        // 截图模式保持窗口位置由测试脚本控制（X11 下固定尺寸即可）。
+        centered: !screenshot_mode,
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+
+    let page_for_demo = page.clone();
+    eframe::run_native(
+        "freefui",
+        options,
+        Box::new(move |creation| {
+            // 数据目录：main.rs 传入的是 `DataPaths::root`。
+            let mut state = AppState::new(paths, startup_settings);
+            state.platform_backend = platform_backend;
+            if let Some(page_id) = page.as_deref() {
+                if !state.apply_page_id(page_id) {
+                    eprintln!("[freefui][警告] 未知页面 id：{page_id}（回退到起始页面）");
+                }
+            }
+            state.screenshot = screenshot.clone();
+
+            // 字体：捆绑 HarmonyOS Sans SC + 设置「全局字体」（D-04 即时应用，启动时先按设置安装）。
+            crate::theme::install_fonts(&creation.egui_ctx, &state.settings.ui.font);
+            // 主题：按设置解析（System 读 egui-winit 的系统主题信号，缺省回退深色）。
+            let mut theme =
+                crate::theme::Theme::for_mode_ctx(&creation.egui_ctx, state.settings.ui.theme);
+            theme.animations = state.settings.ui.animations;
+            state.theme = theme;
+            theme.apply(&creation.egui_ctx, state.scale);
+            Ok(Box::new(FreeFuiApp::new(
+                creation.egui_ctx.clone(),
+                state,
+                screenshot,
+                page_for_demo,
+                system_chrome,
+            )))
+        }),
+    )
+}
+
+/// 解析窗口边框模式：返回是否使用系统装饰。
+///
+/// `wayland` 由 [`detect_wayland`] 根据当前会话计算；`env_override` 是
+/// `FREEFUI_WINDOW_CHROME` 的值（`auto` / `custom` / `system`，大小写与首尾空白容错）。
+/// 环境变量非法或为空时回退到设置中的 `mode`。
+fn resolve_window_chrome(
+    mode: WindowChromeMode,
+    _wayland: bool,
+    env_override: Option<&str>,
+) -> bool {
+    match env_override.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("system") => true,
+        Some(value) if value.eq_ignore_ascii_case("custom") => false,
+        // 「自动」= 统一使用自绘标题栏（用户反馈：系统标题栏与软件视觉风格不匹配，默认不应使用）。
+        Some(value) if value.eq_ignore_ascii_case("auto") => false,
+        _ => match mode {
+            WindowChromeMode::Auto => false,
+            WindowChromeMode::Custom => false,
+            WindowChromeMode::System => true,
+        },
+    }
+}
+
+/// 解析 Linux 窗口后端：环境变量（`FREEFUI_BACKEND`）优先于设置。
+///
+/// `Auto` 保持当前会话默认（有 Wayland 用 Wayland，否则 X11）；`X11` 会让启动代码
+/// 清掉 `WAYLAND_DISPLAY` 以走 XWayland（用户反馈：Wayland 原生模式无法拖拽文件）。
+fn resolve_linux_backend(mode: LinuxBackend, env_override: Option<&str>) -> LinuxBackend {
+    match env_override.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("x11") => LinuxBackend::X11,
+        Some(value) if value.eq_ignore_ascii_case("wayland") => LinuxBackend::Wayland,
+        Some(value) if value.eq_ignore_ascii_case("auto") => mode,
+        _ => mode,
+    }
+}
+
+/// 当前会话是否应视为 Wayland。
+///
+/// 条件：`WAYLAND_DISPLAY` 非空，且 `WINIT_UNIX_BACKEND` 未被显式设为 `x11`
+/// （兼容旧 winit 的 X11 强制约定）。注意 winit 0.30 的实际后端选择仍优先
+/// `WAYLAND_DISPLAY`，真机验证 X11 路径需 `env -u WAYLAND_DISPLAY`。
+fn detect_wayland() -> bool {
+    let has_wayland_display =
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let forced_x11 =
+        std::env::var("WINIT_UNIX_BACKEND").is_ok_and(|value| value.eq_ignore_ascii_case("x11"));
+    has_wayland_display && !forced_x11
+}
+
+/// 原子保存设置；失败时给出错误通知。返回是否保存成功。
+///
+/// P1-C「不再提示」列表也走同一条持久化路径（静默保存，避免再弹「设置已保存」）。
+fn persist_settings(state: &mut AppState) -> bool {
+    match state.data.save_atomic(&state.settings) {
+        Ok(()) => true,
+        Err(error) => {
+            state.error(format!("保存设置失败：{error}"));
+            false
+        }
+    }
+}
+
+/// 把用户点「不再提示」的通知 key 写入设置（P1-C）；返回设置是否有变化。
+///
+/// 持久化由调用方负责（[`persist_settings`]），避免在展示路径里重复保存。
+fn apply_suppressed_notices(state: &mut AppState, keys: Vec<String>) -> bool {
+    let mut changed = false;
+    for key in keys {
+        changed |= state.settings.suppress_notice(&key);
+        // 永久免打扰后清理同 key 的定时项，避免设置里留下无意义条目。
+        changed |= state.settings.clear_notice_snooze(&key);
+    }
+    changed
+}
+
+/// 应用报错引导的免打扰选择：今日/本月写定时免打扰，永久写 `suppressed_notices`。
+///
+/// 返回设置是否发生变化（`Close` 恒为 false），由调用方复用 [`persist_settings`] 落盘。
+fn apply_notice_guide_choice(
+    state: &mut AppState,
+    key: &str,
+    choice: events::NoticeSnoozeChoice,
+) -> bool {
+    match choice {
+        events::NoticeSnoozeChoice::Close => false,
+        events::NoticeSnoozeChoice::Today => {
+            state.settings.snooze_notice(key, NoticeSnoozeSpan::Today)
+        }
+        events::NoticeSnoozeChoice::ThisMonth => state
+            .settings
+            .snooze_notice(key, NoticeSnoozeSpan::ThisMonth),
+        events::NoticeSnoozeChoice::Forever => {
+            let suppressed = state.settings.suppress_notice(key);
+            // 永久免打扰后不再保留同一 key 的临时截止时间，避免设置里积累无意义条目。
+            let cleared = state.settings.clear_notice_snooze(key);
+            suppressed || cleared
+        }
+    }
+}
+
+/// 保存设置并在成功后把新设置下发到队列引擎（审计 D-16，无需重启）。
+///
+/// 队列桥以参数注入（`ui::app` 传全局 [`crate::pages::queue::bridge`]），便于单测验证
+/// 「保存成功才重载」「未安装桥时安全降级」两条路径。
+fn save_settings(
+    state: &mut AppState,
+    queue_bridge: Option<std::sync::Arc<dyn crate::pages::queue::QueueBridge>>,
+) {
+    if !persist_settings(state) {
+        return;
+    }
+    // ExFloatingTip：锚定设置页「立即保存」按钮；无锚点（自动保存/其它入口）走默认位置。
+    match state.settings_save_anchor.take() {
+        Some(anchor) => state.info_at(anchor, "设置已保存到 Settings.json"),
+        None => state.info("设置已保存到 Settings.json"),
+    }
+    crate::pages::settings::reload_queue_settings(queue_bridge, &state.settings);
+}
+
+/// 主应用：持有 UI 状态、背景、截图流程与后台事件/命令通道。
+struct FreeFuiApp {
+    state: AppState,
+    background: Background,
+    screenshot: ScreenshotHarness,
+    /// 后台线程 → UI 事件发送端（重探测时克隆给新线程）。
+    ui_tx: Sender<UiEvent>,
+    /// UI 事件接收端。
+    ui_rx: Receiver<UiEvent>,
+    /// UI → 应用层命令发送端（页面共享）。
+    cmd_tx: Sender<UiCommand>,
+    /// UI 命令接收端（每帧消费）。
+    cmd_rx: Receiver<UiCommand>,
+    /// 最近一次应用的主题缩放（用于设置变化后重应用）。
+    applied_scale: f32,
+    /// 队列引擎状态监听（跨页面通知：任务完成/错误时弹通知，不依赖队列页）。
+    queue_watch: QueueWatcher,
+    /// 是否使用系统标题栏（启动时解析设置/环境变量/会话类型，运行中不切换）。
+    system_chrome: bool,
+    /// 系统标题栏标题是否已同步（`ViewportCommand::Title` 只发一次）。
+    system_title_sent: bool,
+    /// 退出拦截流程状态（W3：三处关闭入口统一走 request_quit）。
+    quit_flow: QuitFlow,
+    /// 是否已批准关闭（避免 `close_requested` 拦截自己发起的 Close）。
+    allow_close: bool,
+    /// 截图模式是否已把光标移到角落（避免鼠标悬停 tooltip 出现在截图里）。
+    screenshot_cursor_parked: bool,
+    /// C5 审查：`FREEFUI_STREAM_SELECTOR_DEMO=1` 是否允许生效（仅截图模式或
+    /// `--page preset-panel/stream-selector` 注入）。
+    stream_selector_demo_allowed: bool,
+    /// C5 审查：普通运行忽略 DEMO env 时已记录一次日志（避免每帧重复）。
+    stream_selector_demo_env_warned: bool,
+    /// `close_requested` 去重门（logic/ui 两条路径共用）。
+    close_gate: CloseRequestGate,
+}
+
+/// 队列状态监听：每 500ms 拉一次全局队列桥快照，检测任务完成/错误并弹出通知。
+///
+/// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver()`；
+/// 队列状态通过 core-encoder 提供的全局 `QueueBridge`（`ui::pages::queue::bridge()`）获取。
+/// 其它 AppEvent（启动参数/PanelPatch 通知）需由 app 侧扩展桥接口后再接入（见 task-25 报告遗留）。
+#[derive(Debug, Default)]
+struct QueueWatcher {
+    last_states: std::collections::HashMap<String, crate::pages::queue::QueueTaskState>,
+    last_poll: Option<std::time::Instant>,
+}
+
+impl QueueWatcher {
+    /// 轮询队列快照（节流 500ms），对「运行中/暂停 → 完成/错误」的转变发通知。
+    fn poll(&mut self, state: &mut AppState) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_poll {
+            if now.duration_since(last) < std::time::Duration::from_millis(500) {
+                return;
+            }
+        }
+        let Some(bridge) = crate::pages::queue::bridge() else {
+            return;
+        };
+        self.last_poll = Some(now);
+        let snapshot = bridge.snapshot();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for task in &snapshot.tasks {
+            seen.insert(task.id.clone());
+            let previous = self.last_states.insert(task.id.clone(), task.state);
+            let Some(previous) = previous else { continue };
+            if previous == task.state {
+                continue;
+            }
+            match task.state {
+                crate::pages::queue::QueueTaskState::Completed => {
+                    state.notify(
+                        crate::events::NotificationLevel::Success,
+                        format!("编码任务已完成：{}", task.name),
+                    );
+                }
+                crate::pages::queue::QueueTaskState::Error => {
+                    state.notify(
+                        crate::events::NotificationLevel::Error,
+                        format!("编码任务出错：{}", task.name),
+                    );
+                    // 3FUI 6.6.2 新手引导：队列失败时说明日志入口/ffmpeg 路径入口，
+                    // 并支持今日/本月/永久免打扰（已有引导或已免打扰时自动忽略）。
+                    // 启动进程失败（spawn 失败，常见于 ffmpeg 路径失效）改用缺失引导，
+                    // 直接给出安装/指定路径说明；其余失败给通用日志入口引导。
+                    let spawn_failed = task
+                        .latest_log
+                        .as_deref()
+                        .is_some_and(|text| text.contains("启动进程失败"));
+                    let guide = if spawn_failed {
+                        events::ErrorGuide::ffmpeg_missing(task.latest_log.as_deref())
+                    } else {
+                        events::ErrorGuide::queue_task_failed(&task.name)
+                    };
+                    state.show_error_guide(guide);
+                }
+                crate::pages::queue::QueueTaskState::Stopped if previous.is_active() => {
+                    state.notify(
+                        crate::events::NotificationLevel::Warning,
+                        format!("编码任务已停止：{}", task.name),
+                    );
+                }
+                _ => {}
+            }
+        }
+        // 清掉已移除任务的状态缓存，避免 id 复用/内存增长。
+        self.last_states.retain(|id, _| seen.contains(id));
+    }
+}
+
+/// 退出拦截流程状态（W3：标题栏关闭 / ShutdownRequested / 窗口 close_requested 三处统一）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum QuitFlow {
+    /// 无退出请求进行中。
+    #[default]
+    Idle,
+    /// 已弹「确认退出」弹窗，等待用户回答。
+    Confirm,
+    /// 队列保存失败，已弹「仍要退出吗？」弹窗。
+    SaveFailed,
+}
+
+/// 窗口 `close_requested` 的处理决策（与 egui 上下文解耦，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseRequestDecision {
+    /// 放行关闭（退出流程已批准，或截图模式自动退出）。
+    Allow,
+    /// 取消关闭并发起退出确认流程（3FUI：先确认再关）。
+    CancelAndPrompt,
+    /// 只取消关闭（已有退出弹窗在进行中，不重复弹）。
+    CancelOnly,
+}
+
+/// `close_requested` 去重门：eframe 可见帧先 `logic` 后 `ui`，两处共用本门，
+/// 保证同一帧只处理一次（不重复 CancelClose/弹窗/Close）。
+#[derive(Debug, Default)]
+struct CloseRequestGate {
+    handled: bool,
+}
+
+impl CloseRequestGate {
+    /// 本帧是否需要处理关闭请求；请求消失后复位，供下次关闭继续拦截。
+    fn should_handle(&mut self, requested: bool) -> bool {
+        if !requested {
+            self.handled = false;
+            return false;
+        }
+        if self.handled {
+            return false;
+        }
+        self.handled = true;
+        true
+    }
+}
+
+/// 关闭请求决策：`allow_close` 为退出流程批准标志；截图模式不拦截自动退出。
+fn close_request_decision(
+    flow: QuitFlow,
+    allow_close: bool,
+    screenshot_mode: bool,
+) -> CloseRequestDecision {
+    if allow_close || screenshot_mode {
+        return CloseRequestDecision::Allow;
+    }
+    match flow {
+        QuitFlow::Idle => CloseRequestDecision::CancelAndPrompt,
+        QuitFlow::Confirm | QuitFlow::SaveFailed => CloseRequestDecision::CancelOnly,
+    }
+}
+
+/// D-23 内部事件分类：这些 app 事件只改变 UI 状态/退出流程，**不产生通知**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuietInternalEvent {
+    /// 剪辑区间面板补丁。
+    PanelPatch,
+    /// 启动参数（仅提示性内部事件）。
+    StartupArgs,
+    /// 后端退出请求。
+    Shutdown,
+}
+
+/// 处理 D-23 内部事件：返回 `Some(kind)` 表示已消费且不产生通知。
+fn apply_quiet_app_ui_event(
+    state: &mut AppState,
+    event: &crate::events::AppUiEvent,
+) -> Option<QuietInternalEvent> {
+    match event {
+        crate::events::AppUiEvent::PanelPatch(patch) => {
+            state.apply_panel_patch(patch);
+            Some(QuietInternalEvent::PanelPatch)
+        }
+        crate::events::AppUiEvent::StartupArgsReceived { .. } => {
+            Some(QuietInternalEvent::StartupArgs)
+        }
+        crate::events::AppUiEvent::ShutdownRequested { .. } => Some(QuietInternalEvent::Shutdown),
+        _ => None,
+    }
+}
+
+/// 退出路径规划：无运行/暂停任务直接退出，否则先弹确认（3FUI `确认退出方式`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitPlan {
+    /// 直接保存队列/设置并关闭。
+    Direct,
+    /// 先弹确认框（携带进行中任务数量）。
+    Confirm(usize),
+}
+
+/// 按进行中任务数量决定是否弹退出确认。
+fn quit_plan(running_or_paused: usize) -> QuitPlan {
+    if running_or_paused == 0 {
+        QuitPlan::Direct
+    } else {
+        QuitPlan::Confirm(running_or_paused)
+    }
+}
+
+/// 退出确认/保存结果 → 下一步动作（3FUI `其他初始化.vb:150-158`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QuitTransition {
+    /// 保存成功（或用户选择跳过失败）：保存设置并关闭窗口。
+    Close,
+    /// 队列保存失败：弹「保存编码队列失败：{err}\n仍要退出吗？」。
+    PromptSaveFailure(String),
+    /// 取消退出（用户选择否/非退出动作）。
+    Cancel,
+}
+
+/// 确认退出后先立即保存队列；失败时提示可取消退出（3FUI `:151-158`）。
+fn quit_transition(action: ConfirmAction, save_result: Result<(), String>) -> QuitTransition {
+    match action {
+        ConfirmAction::Quit => match save_result {
+            Ok(()) => QuitTransition::Close,
+            Err(error) => QuitTransition::PromptSaveFailure(error),
+        },
+        ConfirmAction::QuitIgnoreSaveError => QuitTransition::Close,
+        ConfirmAction::FreeMemory | ConfirmAction::None => QuitTransition::Cancel,
+    }
+}
+
+/// 取消退出弹窗（确认框「否」）是否需要把退出流程复位为 Idle。
+fn quit_cancel_resets_flow(action: ConfirmAction) -> bool {
+    matches!(
+        action,
+        ConfirmAction::Quit | ConfirmAction::QuitIgnoreSaveError
+    )
+}
+
+/// 队列保存失败弹窗（3FUI `:152-158`：标题「队列保存失败」、正文「保存编码队列失败：{err}\n仍要退出吗？」）。
+#[must_use]
+fn save_queue_failed_dialog(error: &str) -> crate::events::ConfirmDialog {
+    crate::events::ConfirmDialog {
+        title: "队列保存失败".to_owned(),
+        message: format!("保存编码队列失败：{error}\n仍要退出吗？"),
+        confirm_text: "是".to_owned(),
+        cancel_text: "否".to_owned(),
+        danger: true,
+        action: ConfirmAction::QuitIgnoreSaveError,
+    }
+}
+
+/// C5 审查：`FREEFUI_STREAM_SELECTOR_DEMO=1` 是否允许生效。
+///
+/// 只允许截图模式（`--screenshot`，`AppState::screenshot` 非空）或启动即
+/// `--page preset-panel/stream-selector` 的演示注入；普通运行必须忽略该环境变量。
+fn stream_selector_demo_allowed(screenshot_mode: bool, startup_page: Option<&str>) -> bool {
+    screenshot_mode
+        || startup_page.is_some_and(|page| {
+            page.trim()
+                .eq_ignore_ascii_case("preset-panel/stream-selector")
+        })
+}
+
+impl FreeFuiApp {
+    fn new(
+        ctx: egui::Context,
+        state: AppState,
+        screenshot: Option<PathBuf>,
+        startup_page: Option<String>,
+        system_chrome: bool,
+    ) -> Self {
+        let (ui_tx, ui_rx) = events::ui_event_channel();
+        let (cmd_tx, cmd_rx) = events::ui_command_channel();
+
+        // 系统监控线程（每 1s 采样一次；/proc 读取 + 可选 GPU 数据源，放在后台避免卡 UI）。
+        spawn_monitor_thread(ui_tx.clone());
+        // 启动即后台探测 ffmpeg（版本/编码器/滤镜/硬件加速）。
+        spawn_capability_probe(
+            ui_tx.clone(),
+            state.settings.paths.clone(),
+            executable_dir(),
+        );
+
+        let mut background = Background::new();
+        background.set_opacity(0.55);
+        background.set_dim(0.12);
+        background.ensure_textures(&ctx);
+
+        // C5 审查：演示 env 只允许截图模式或 `--page preset-panel/stream-selector` 注入时生效，
+        // 普通运行不再因环境变量被导航/弹窗（避免误触发演示窗口）。
+        let stream_selector_demo_allowed =
+            stream_selector_demo_allowed(screenshot.is_some(), startup_page.as_deref());
+
+        let mut state = state;
+        // 截图模式：若当前是空预设，载入一个内置预设，保证参数页截图有真实内容。
+        if state.screenshot.is_some() && state.selected_preset_name.is_none() {
+            if let Some((name, preset)) = freefui_core::preset::builtin::builtin_presets()
+                .into_iter()
+                .find(|(name, _)| name.contains("SVT-AV1"))
+            {
+                state.preset = preset;
+                state.selected_preset_name = Some(name.to_owned());
+                state.preset_name_input = name.to_owned();
+            }
+        }
+        // 截图模式的内置预设会覆盖启动页注入（如 filter-order-demo），这里按启动 id 重新注入一次演示数据。
+        if state.screenshot.is_some() {
+            if let Some(page_id) = startup_page.as_deref() {
+                if page_id.contains("demo") {
+                    let _ = state.apply_page_id(page_id);
+                }
+            }
+        }
+        state.capabilities_probing = true;
+        let applied_scale = state.scale;
+        Self {
+            state,
+            background,
+            screenshot: ScreenshotHarness::new(screenshot),
+            ui_tx,
+            ui_rx,
+            cmd_tx,
+            cmd_rx,
+            applied_scale,
+            queue_watch: QueueWatcher::default(),
+            system_chrome,
+            system_title_sent: false,
+            quit_flow: QuitFlow::Idle,
+            allow_close: false,
+            screenshot_cursor_parked: false,
+            stream_selector_demo_allowed,
+            stream_selector_demo_env_warned: false,
+            close_gate: CloseRequestGate::default(),
+        }
+    }
+
+    /// 发起退出流程：有运行/暂停任务时弹 3FUI 逐字确认框，否则直接保存队列/设置后退出。
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.allow_close || self.quit_flow != QuitFlow::Idle {
+            return;
+        }
+        match quit_plan(self.running_or_paused_tasks()) {
+            // 无运行任务：直接走保存队列 + 保存设置 + Close。
+            QuitPlan::Direct => {
+                match quit_transition(ConfirmAction::Quit, self.save_queue_before_quit()) {
+                    QuitTransition::Close => self.finish_quit(ctx),
+                    QuitTransition::PromptSaveFailure(error) => {
+                        self.quit_flow = QuitFlow::SaveFailed;
+                        self.state.confirm(save_queue_failed_dialog(&error));
+                    }
+                    QuitTransition::Cancel => {}
+                }
+            }
+            QuitPlan::Confirm(running) => {
+                self.quit_flow = QuitFlow::Confirm;
+                self.state.request_quit(running);
+            }
+        }
+    }
+
+    /// 当前运行中/暂停任务数量（3FUI `获取进行中任务数量`；断开任务状态沿用两者，也计入）。
+    fn running_or_paused_tasks(&self) -> usize {
+        crate::pages::queue::bridge()
+            .map(|bridge| crate::pages::queue::running_or_paused_count(&bridge.snapshot().tasks))
+            .unwrap_or(0)
+    }
+
+    /// 退出前立即保存编码队列（未接线时默认成功；app 适配层 W3-4 覆盖为真实保存）。
+    fn save_queue_before_quit(&self) -> Result<(), String> {
+        match crate::pages::queue::bridge() {
+            Some(bridge) => bridge.save_queue_before_quit(),
+            None => Ok(()),
+        }
+    }
+
+    /// 关闭窗口前的收尾：立即保存设置（3FUI `设置_v6.退出时保存设置`），然后放行 Close。
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        // 幂等守卫：同帧二次确认/重复调用不得重复保存设置/Close。
+        if self.allow_close {
+            return;
+        }
+        if let Err(error) = self.state.data.save_atomic(&self.state.settings) {
+            self.state.error(format!("保存设置失败：{error}"));
+        }
+        self.quit_flow = QuitFlow::Idle;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 窗口 `close_requested` 拦截：先 `CancelClose`，再统一走 request_quit。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if !self.close_gate.should_handle(requested) {
+            return;
+        }
+        match close_request_decision(
+            self.quit_flow,
+            self.allow_close,
+            self.state.screenshot.is_some(),
+        ) {
+            CloseRequestDecision::Allow => {}
+            CloseRequestDecision::CancelAndPrompt => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.request_quit(ctx);
+                // 隐藏窗口（最小化/遮挡）时逻辑路径也要安排下一帧显示确认框。
+                ctx.request_repaint();
+            }
+            CloseRequestDecision::CancelOnly => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 消费后台事件。
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.ui_rx.try_recv() {
+            match event {
+                UiEvent::Notification { level, text } => self.state.notify(level, text),
+                UiEvent::Capabilities {
+                    paths,
+                    capabilities,
+                    error,
+                } => {
+                    // D-23：内部事件（探测完成/失败）不再进入通知，仅更新页面状态/错误字段。
+                    apply_capability_event(&mut self.state, paths, capabilities, error);
+                }
+                UiEvent::SystemSample(sample) => self.state.sample = Some(sample),
+                UiEvent::ProcessSample(sample) => self.state.process_sample = sample,
+            }
+        }
+    }
+
+    /// 消费页面命令。
+    fn drain_commands(&mut self) {
+        while let Ok(command) = self.cmd_rx.try_recv() {
+            match command {
+                UiCommand::RecheckFfmpeg => {
+                    if !self.state.capabilities_probing {
+                        self.state.capabilities_probing = true;
+                        spawn_capability_probe(
+                            self.ui_tx.clone(),
+                            self.state.settings.paths.clone(),
+                            executable_dir(),
+                        );
+                    }
+                }
+                UiCommand::Notify { level, text } => self.state.notify(level, text),
+                UiCommand::SaveSettings => {
+                    save_settings(&mut self.state, crate::pages::queue::bridge());
+                }
+                UiCommand::ProbeMedia(path) | UiCommand::PlayMedia(path) => {
+                    self.state
+                        .info(format!("请打开对应页面处理该文件：{}", path.display()));
+                }
+            }
+        }
+    }
+
+    /// 消费 app 侧事件桥（`UiEventSink`）：通知 / 剪辑区间补丁 / 启动参数 / 退出请求。
+    fn drain_app_ui_events(&mut self, ctx: &egui::Context) {
+        for event in crate::events::drain_ui_events() {
+            // D-23：内部事件（启动参数/PanelPatch/后端退出）不产生通知。
+            if let Some(kind) = apply_quiet_app_ui_event(&mut self.state, &event) {
+                if kind == QuietInternalEvent::Shutdown {
+                    self.request_quit(ctx);
+                }
+                continue;
+            }
+            match event {
+                crate::events::AppUiEvent::Notice { level, text } => {
+                    let level = match level {
+                        crate::events::UiNoticeLevel::Info => {
+                            crate::events::NotificationLevel::Info
+                        }
+                        crate::events::UiNoticeLevel::Warning => {
+                            crate::events::NotificationLevel::Warning
+                        }
+                        crate::events::UiNoticeLevel::Error => {
+                            crate::events::NotificationLevel::Error
+                        }
+                    };
+                    self.state.notify(level, text);
+                }
+                crate::events::AppUiEvent::ShowErrorDialog { title, message } => {
+                    self.state.show_error_dialog(title, message);
+                }
+                // 其余（内部事件）已在上面消费；保留兜底避免未来新增变体漏处理。
+                _ => {}
+            }
+        }
+    }
+
+    /// 处理拖入窗口的文件：追加到「准备文件」列表（Task 26 页面使用）。
+    ///
+    /// 可视化媒体流选择器打开时，拖放归选择器消费（3FUI 选择器绑定窗体/控件拖放）。
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.state.stream_selector.open {
+            return;
+        }
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if self
+                .state
+                .prepared_files
+                .iter()
+                .any(|existing| existing.path == path)
+            {
+                continue;
+            }
+            self.state
+                .prepared_files
+                .push(PreparedFile::from_path(path));
+            added += 1;
+        }
+        if added > 0 {
+            // P1-C 接入点：重复拖放的低优先级提示，可「不再提示」。
+            self.state.notify_dismissible(
+                "notice.prepare.files_dropped",
+                crate::events::NotificationLevel::Info,
+                format!(
+                    "已添加 {added} 个文件到「准备文件」列表（共 {} 个）",
+                    self.state.prepared_files.len()
+                ),
+            );
+        }
+    }
+
+    /// 应用主题（启动/设置变化/系统主题变化后调用）。
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let mut theme = crate::theme::Theme::for_mode_ctx(ctx, self.state.settings.ui.theme);
+        theme.animations = self.state.settings.ui.animations;
+        self.state.theme = theme;
+        theme.apply(ctx, self.state.scale);
+        self.applied_scale = self.state.scale;
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------------
+    // 主窗口外壳
+    // ------------------------------------------------------------------
+
+    /// 自绘标题栏：图标 + 居中「标题 + CPU/RAM/GPU」单串 + 35×42 圆角按钮 + 拖动/双击最大化。
+    fn show_titlebar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.state.theme;
+        let ctx = ui.ctx().clone();
+        let caption_text = titlebar_caption_text(&self.state);
+        let active = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let mut actions: Vec<TitlebarAction> = Vec::new();
+
+        egui::Panel::top("freefui-titlebar")
+            .exact_size(theme.titlebar_height)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(if active {
+                        theme.titlebar
+                    } else {
+                        theme.titlebar_inactive
+                    })
+                    .inner_margin(egui::Margin::symmetric(CAPTION_PADDING as i8, 0)),
+            )
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+
+                // ---- 左侧：应用图标（rect 已含 CaptionPadding 5，只额外加 IconPadding.left 4）----
+                let icon_rect = caption_icon_rect(rect);
+                widgets::paint_app_icon(painter, icon_rect);
+
+                // ---- 居中：标题 + CPU/RAM/GPU 合并单串（TitleAlign=Center，Silver）----
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &caption_text,
+                    egui::FontId::proportional(theme.font_body),
+                    if active {
+                        theme.text
+                    } else {
+                        theme.caption_inactive_text
+                    },
+                );
+
+                // ---- 右侧：窗口按钮（最小化 / 最大化 / 关闭，各 35×42）----
+                let button_width = CAPTION_BUTTON_WIDTH;
+                let height = rect.height();
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - button_width, rect.top()),
+                    egui::vec2(button_width, height),
+                );
+                let maximize_rect = close_rect.translate(egui::vec2(-button_width, 0.0));
+                let minimize_rect = maximize_rect.translate(egui::vec2(-button_width, 0.0));
+
+                for (kind, button_rect) in [
+                    (WindowButton::Minimize, minimize_rect),
+                    (WindowButton::Maximize, maximize_rect),
+                    (WindowButton::Close, close_rect),
+                ] {
+                    let response = ui.interact(
+                        button_rect,
+                        egui::Id::unique(("titlebar-button", kind)),
+                        egui::Sense::click(),
+                    );
+                    paint_window_button(
+                        ui,
+                        &theme,
+                        button_rect,
+                        kind,
+                        response.hovered(),
+                        response.is_pointer_button_down_on(),
+                        active,
+                        maximized,
+                    );
+                    if response.clicked() {
+                        actions.push(match kind {
+                            WindowButton::Minimize => TitlebarAction::Minimize,
+                            WindowButton::Maximize => TitlebarAction::ToggleMaximize,
+                            WindowButton::Close => TitlebarAction::Close,
+                        });
+                    }
+                    if response.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+
+                // ---- 拖动区域（按钮左侧全部区域）：拖动窗口 / 双击最大化 ----
+                let drag_rect = egui::Rect::from_min_max(
+                    rect.left_top(),
+                    egui::pos2(minimize_rect.left() - 4.0, rect.bottom()),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    egui::Id::unique("titlebar-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    actions.push(TitlebarAction::ToggleMaximize);
+                }
+
+                // C6：窗口边框 token（LakeUI ThisIsYourWindow.BorderColor / BorderInactiveColor）。
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0, titlebar_border_color(&theme, active)),
+                );
+            });
+
+        for action in actions {
+            match action {
+                TitlebarAction::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                TitlebarAction::ToggleMaximize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                TitlebarAction::Close => {
+                    // W3：统一走 request_quit（有运行/暂停任务先确认，再保存队列/设置）。
+                    self.request_quit(&ctx);
+                }
+            }
+        }
+    }
+
+    /// 左侧一级导航：搜索框 + 分组 + 分隔线 + 页面项 + 选中条。
+    fn show_sidebar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.state.theme;
+        let filter = self.state.nav_filter.clone();
+        egui::Panel::left("freefui-sidebar")
+            .exact_size(theme.sidebar_width)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.translucent_panel())
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                // 3FUI：搜索框 180×30 @ (10,10)，然后 10px 间距后首项 y=50。
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().scroll.bar_width = 8.0;
+                widgets::search_field(
+                    ui,
+                    "nav-search",
+                    &mut self.state.nav_filter,
+                    "搜索选项卡标题",
+                    180.0,
+                );
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("freefui-main-nav")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for entry in crate::state::NAV {
+                            match *entry {
+                                NavEntry::Section(text) => widgets::nav_section(ui, text),
+                                NavEntry::Separator => widgets::nav_separator(ui),
+                                NavEntry::Page(page) => {
+                                    if crate::state::nav_filter_matches(&filter, page.title())
+                                        && widgets::nav_item(
+                                            ui,
+                                            page.title(),
+                                            page == self.state.page,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.state.navigate(page);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// 页面内容区总内边距。
+    ///
+    /// - 起始页 15；
+    /// - 队列 0：工具条/表格自带内边距；
+    /// - 参数面板 / 集成工具 / 软件设置 0：导航贴窗口左缘，内容区由页面内部提供 20px
+    ///   内边距（`preset_panel` / `tools` / `settings` 的 `Frame`）；
+    /// - 其余 20。
+    fn page_content_padding(page: crate::state::Page) -> f32 {
+        match page {
+            crate::state::Page::Start => 15.0,
+            crate::state::Page::Queue
+            | crate::state::Page::ParameterPanel
+            | crate::state::Page::Tools
+            | crate::state::Page::Settings => 0.0,
+            _ => 20.0,
+        }
+    }
+
+    /// 内容区：按当前页面路由渲染。
+    fn show_content(&mut self, ui: &mut egui::Ui) {
+        let theme = self.state.theme;
+        let padding = Self::page_content_padding(self.state.page);
+        let margin = if padding <= 0.0 {
+            egui::Margin::ZERO
+        } else {
+            egui::Margin::same(padding as i8)
+        };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.bg_translucent)
+                    .inner_margin(margin),
+            )
+            .show(ui, |ui| {
+                crate::pages::render_page(self.state.page, &mut self.state, ui, &self.cmd_tx);
+            });
+        // 页面根背景（半透明，让背景图透出）由 CentralPanel frame 负责。
+        let _ = theme;
+    }
+
+    /// 截图/演示钩子与选择器浮窗：任务日志 / 查看参数 / 可视化媒体流选择器。
+    ///
+    /// 任务日志/查看参数仅在 `--page queue-log|queue-view-params` 的演示态渲染；
+    /// 媒体流选择器在 `AppState::stream_selector.open` 时每帧渲染（跨页面保持）。
+    /// `FREEFUI_STREAM_SELECTOR_DEMO=1` 仅截图模式或 `--page preset-panel/stream-selector`
+    /// 注入时生效（C5 审查：普通运行忽略并记录一次），自动注入多轨演示数据并打开。
+    fn show_demo_windows(&mut self, ctx: &egui::Context) {
+        if !self.state.stream_selector.demo_injected
+            && std::env::var("FREEFUI_STREAM_SELECTOR_DEMO").is_ok_and(|value| value.trim() == "1")
+        {
+            if self.stream_selector_demo_allowed {
+                let _ = self.state.apply_page_id("preset-panel/stream-selector");
+            } else if !self.stream_selector_demo_env_warned {
+                self.stream_selector_demo_env_warned = true;
+                eprintln!(
+                    "[freefui][忽略] FREEFUI_STREAM_SELECTOR_DEMO=1 仅在截图模式或 \
+                     --page preset-panel/stream-selector 演示注入时生效；普通运行不打开演示窗口"
+                );
+            }
+        }
+        let theme = self.state.theme;
+        if let Some(mut window) = self.state.demo_queue_log_window.take() {
+            let data = self.state.demo_queue_log_data.clone();
+            let _ = crate::pages::queue_log::show(ctx, theme, &mut window, data.as_ref());
+            self.state.demo_queue_log_window = Some(window);
+        }
+        if let Some(mut window) = self.state.demo_queue_params_window.take() {
+            let task = self.state.demo_queue_params_task.clone();
+            let _ = crate::pages::queue_view_params::show(ctx, theme, &mut window, task.as_ref());
+            self.state.demo_queue_params_window = Some(window);
+        }
+        crate::pages::preset_panel::stream_selector::show(&mut self.state, ctx, &self.cmd_tx);
+    }
+
+    /// 浮层：通知、确认模态、拖放提示。
+    fn show_overlays(&mut self, ctx: &egui::Context) {
+        // P1-C：用户点「不再提示」→ 写入设置并静默持久化（失败时才提示错误）。
+        let suppressed_notices = widgets::show_notifications(ctx, &mut self.state.notifications);
+        if apply_suppressed_notices(&mut self.state, suppressed_notices) {
+            persist_settings(&mut self.state);
+        }
+
+        // Critical 错误模态（阻塞式，单「确定」）；文案由 app 事件逐字传入。
+        if let Some(dialog) = self.state.error_dialog.clone() {
+            if widgets::show_error_modal(ctx, &dialog).is_some() {
+                self.state.dismiss_error_dialog();
+            }
+        }
+
+        // 报错新手引导（3 个免打扰档 + 关闭）：错误/确认模态优先，避免同时叠加两个模态。
+        if self.state.error_dialog.is_none() && self.state.confirm.is_none() {
+            if let Some(guide) = self.state.notice_guide.clone() {
+                if let Some(choice) = widgets::show_error_guide_modal(ctx, &guide) {
+                    self.state.dismiss_error_guide();
+                    if apply_notice_guide_choice(&mut self.state, &guide.key, choice) {
+                        persist_settings(&mut self.state);
+                    }
+                }
+            }
+        }
+
+        if let Some(dialog) = self.state.confirm.clone() {
+            match widgets::show_confirm_modal(ctx, &dialog) {
+                Some(true) => {
+                    self.state.confirm = None;
+                    match dialog.action {
+                        ConfirmAction::Quit => {
+                            // 3FUI `其他初始化.vb:150-158`：确认退出后先立即保存队列。
+                            match quit_transition(
+                                ConfirmAction::Quit,
+                                self.save_queue_before_quit(),
+                            ) {
+                                QuitTransition::Close => self.finish_quit(ctx),
+                                QuitTransition::PromptSaveFailure(error) => {
+                                    self.quit_flow = QuitFlow::SaveFailed;
+                                    self.state.confirm(save_queue_failed_dialog(&error));
+                                }
+                                QuitTransition::Cancel => {
+                                    self.quit_flow = QuitFlow::Idle;
+                                }
+                            }
+                        }
+                        ConfirmAction::QuitIgnoreSaveError => self.finish_quit(ctx),
+                        ConfirmAction::FreeMemory => {
+                            ctx.forget_all_images();
+                            self.state.info("已清理图像/纹理缓存");
+                        }
+                        ConfirmAction::None => {}
+                    }
+                }
+                Some(false) => {
+                    // 取消退出/保存失败弹窗的「否」：回到空闲，不关闭。
+                    if quit_cancel_resets_flow(dialog.action) {
+                        self.quit_flow = QuitFlow::Idle;
+                    }
+                    self.state.confirm = None;
+                }
+                None => {}
+            }
+        }
+
+        // 拖放提示：鼠标拖文件进入窗口时显示。
+        let has_hovered_files = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        if has_hovered_files {
+            egui::Area::new(egui::Id::unique("freefui-drop-hint"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let theme = self.state.theme;
+                    egui::Frame::NONE
+                        .fill(theme.card_elevated)
+                        .stroke(egui::Stroke::new(1.0, theme.accent))
+                        .corner_radius(egui::CornerRadius::same(theme.radius_dialog))
+                        .inner_margin(egui::Margin::same(24))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("松开鼠标：把文件加入「准备文件」列表")
+                                    .size(theme.font_title)
+                                    .strong()
+                                    .color(theme.text_strong),
+                            );
+                        });
+                });
+        }
+    }
+
+    /// 自定义窗口无系统装饰，这里给左/右/下/左下/右下边缘加缩放热区。
+    fn install_resize_handles(ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let rect = ui.max_rect();
+        let border = 5.0;
+        let titlebar = 42.0;
+        let handles: [(egui::ResizeDirection, egui::Rect, egui::CursorIcon); 5] = [
+            (
+                egui::ResizeDirection::West,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.top() + titlebar),
+                    egui::pos2(rect.left() + border, rect.bottom() - border),
+                ),
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+            (
+                egui::ResizeDirection::East,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - border, rect.top() + titlebar),
+                    egui::pos2(rect.right(), rect.bottom() - border),
+                ),
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+            (
+                egui::ResizeDirection::South,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + border, rect.bottom() - border),
+                    egui::pos2(rect.right() - border, rect.bottom()),
+                ),
+                egui::CursorIcon::ResizeVertical,
+            ),
+            (
+                egui::ResizeDirection::SouthWest,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - border),
+                    egui::pos2(rect.left() + border, rect.bottom()),
+                ),
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                egui::ResizeDirection::SouthEast,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - border, rect.bottom() - border),
+                    egui::pos2(rect.right(), rect.bottom()),
+                ),
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+        ];
+        for (index, (direction, handle_rect, cursor)) in handles.into_iter().enumerate() {
+            let response = ui.interact(
+                handle_rect,
+                egui::Id::unique(("freefui-resize-handle", index)),
+                egui::Sense::drag(),
+            );
+            if response.hovered() {
+                ctx.set_cursor_icon(cursor);
+            }
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+}
+
+impl eframe::App for FreeFuiApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe 在最小化/遮挡时只调用 `logic`（不调用 `ui`）：关闭拦截必须两处都处理，
+        // 否则窗口关闭会绕过退出确认/队列保存直接退出（shared 去重门避免同帧重复处理）。
+        self.handle_close_request(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // 截图模式：首帧把光标停在窗口角落，避免鼠标悬停 tooltip 混入验收截图。
+        if self.state.screenshot.is_some() && !self.screenshot_cursor_parked {
+            self.screenshot_cursor_parked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(egui::pos2(4.0, 4.0)));
+        }
+
+        // W3：先处理窗口关闭请求（取消关闭 + 退出确认），再渲染本帧。
+        self.handle_close_request(&ctx);
+
+        // 缩放/动画/主题模式/系统主题变化时重新解析并应用主题。
+        let desired = crate::theme::Theme::for_mode_ctx(&ctx, self.state.settings.ui.theme);
+        if (self.state.scale - self.applied_scale).abs() > f32::EPSILON
+            || desired.palette != self.state.theme.palette
+            || self.state.settings.ui.animations != self.state.theme.animations
+        {
+            self.apply_theme(&ctx);
+        }
+
+        self.background.ensure_textures(&ctx);
+        self.drain_events();
+        self.drain_commands();
+        self.drain_app_ui_events(&ctx);
+        self.handle_dropped_files(&ctx);
+        self.queue_watch.poll(&mut self.state);
+
+        // 背景铺底（必须在所有面板之前）。
+        self.background.paint(ui, &self.state.theme);
+
+        if self.system_chrome {
+            // 系统标题栏：标题固定为应用名（仅首次发送），窗口操作全部交给系统。
+            if !self.system_title_sent {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                    freefui_core::PRODUCT_NAME.to_owned(),
+                ));
+                self.system_title_sent = true;
+            }
+        } else {
+            // 自绘标题栏（ThisIsYourWindow 常量化）。
+            Self::install_resize_handles(ui);
+            self.show_titlebar(ui);
+        }
+
+        self.show_sidebar(ui);
+        self.show_content(ui);
+        self.show_overlays(&ctx);
+        self.show_demo_windows(&ctx);
+
+        // 截图模式：渲染稳定后截图并退出；普通模式周期性重绘以接收监控事件。
+        if self.screenshot.is_active() {
+            self.screenshot.tick(&ctx);
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 标题栏辅助
+// ---------------------------------------------------------------------------
+
+/// 标题栏按钮动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitlebarAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+/// 标题栏按钮类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// 应用 ffmpeg 能力探测结果（D-23：内部事件不产生 Notification，仅更新状态/错误字段）。
+fn apply_capability_event(
+    state: &mut AppState,
+    paths: Option<freefui_platform::ffmpeg::FfmpegPaths>,
+    capabilities: Option<freefui_platform::ffmpeg::FfmpegCapabilities>,
+    error: Option<String>,
+) {
+    // 3FUI 6.6.2：ffmpeg/ffprobe 缺失或路径失效时给出「怎么装/去哪设置路径」引导。
+    // 仅探测失败触发；已有引导或已免打扰时 `show_error_guide` 自动忽略（不刷屏）。
+    let guide = if capabilities.is_none() {
+        error
+            .as_deref()
+            .map(|detail| events::ErrorGuide::ffmpeg_missing(Some(detail)))
+    } else {
+        None
+    };
+    state.capabilities_probing = false;
+    state.ffmpeg_paths = paths;
+    state.capabilities = capabilities;
+    state.capabilities_error = error;
+    if let Some(guide) = guide {
+        state.show_error_guide(guide);
+    }
+}
+
+/// 标题栏图标矩形：3FUI `IconSize=24`、`IconPadding=4,0,0,0`，绝对 x = CaptionPadding 5 + 4 = 9。
+///
+/// 注意 `rect` 是标题栏 Panel 内容区（已扣掉 frame 的 CaptionPadding），这里只加 IconPadding，
+/// 避免把 CaptionPadding 加两次（U1 审计 bug：图标实测 x=14）。
+#[must_use]
+fn caption_icon_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(
+            rect.left() + CAPTION_ICON_PADDING_LEFT,
+            rect.center().y - CAPTION_ICON_SIZE * 0.5,
+        ),
+        egui::vec2(CAPTION_ICON_SIZE, CAPTION_ICON_SIZE),
+    )
+}
+
+/// 3FUI `FormMain_v6.vb:78-83` 标题串：标题 + CPU/RAM/GPU 合并为一个居中字符串。
+///
+/// 分隔符固定 `"   |   "`；产品名保持 FreeFUI（白名单差异）。
+#[must_use]
+fn titlebar_caption_text(state: &AppState) -> String {
+    if !state.settings.ui.titlebar_status {
+        return freefui_core::PRODUCT_NAME.to_owned();
+    }
+    format!(
+        "{}   |   {}",
+        freefui_core::PRODUCT_NAME,
+        titlebar_status_text(state)
+    )
+}
+
+/// 标题栏进程统计格式化（3FUI `FormMain_v6.vb:80-81` 口径）：
+/// `CPU {进程CPU/核数:.1}%   |   RAM {RSS M} / {提交 M}   |   GPU …`。
+#[must_use]
+fn format_titlebar_metrics(
+    cpu_percent: f64,
+    ram_used_mib: u64,
+    ram_commit_mib: u64,
+    gpu: &str,
+) -> String {
+    format!("CPU {cpu_percent:.1}%   |   RAM {ram_used_mib}M / {ram_commit_mib}M   |   {gpu}")
+}
+
+/// 状态部分（3FUI 格式）：优先进程级 CPU/RAM（Linux `/proc` 近似 Windows 私有工作集/提交），
+/// 无进程快照时回退系统级并保持可用（不编造）。
+#[must_use]
+fn titlebar_status_text(state: &AppState) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let Some(sample) = &state.sample else {
+        return "CPU --   |   RAM --M / --M   |   GPU --".to_owned();
+    };
+    let cores = sample.cpu.per_core.len().max(1) as f64;
+    let gpu = match &sample.gpu {
+        GpuSnapshot::Unavailable => "GPU --".to_owned(),
+        GpuSnapshot::Nvidia {
+            utilization_percent,
+            memory_used_bytes,
+            ..
+        } => format!(
+            "GPU {utilization_percent:.1}% {:.0}M",
+            *memory_used_bytes as f64 / MB
+        ),
+        GpuSnapshot::Amd {
+            busy_percent,
+            vram_used_bytes,
+            ..
+        } => match vram_used_bytes {
+            Some(used) => format!("GPU {busy_percent:.1}% {:.0}M", *used as f64 / MB),
+            None => format!("GPU {busy_percent:.1}%"),
+        },
+        GpuSnapshot::Intel {
+            utilization_percent,
+            memory_shared_bytes,
+            memory_dedicated_bytes,
+            ..
+        } => format!(
+            "GPU {utilization_percent:.1}% {:.0}M",
+            memory_shared_bytes.saturating_add(*memory_dedicated_bytes) as f64 / MB
+        ),
+    };
+    // 3FUI MainAppUsageCounter：进程 CPU（0-100 口径）+ RAM 私有活动工作集/提交。
+    let (cpu, ram_used, ram_commit) = match state.process_sample.as_ref() {
+        Some(process) => (
+            (process.cpu_percent / cores).clamp(0.0, 100.0),
+            process.rss_bytes / (1024 * 1024),
+            process.commit_bytes / (1024 * 1024),
+        ),
+        // 回退：系统级占用（标志进程统计不可用，白名单）。
+        None => (
+            sample.cpu.total,
+            (sample.mem.used_bytes() as f64 / MB) as u64,
+            (sample.mem.total_bytes as f64 / MB) as u64,
+        ),
+    };
+    format_titlebar_metrics(cpu, ram_used, ram_commit, &gpu)
+}
+
+/// 标题栏底边（窗口/内边框）颜色：活动 `window_border`，失焦 `window_border_inactive`。
+///
+/// LakeUI `ThisIsYourWindow.vb:1305` BorderColor 默认 `(60,60,60)`、
+/// `:1323` BorderInactiveColor 默认 `(40,40,40)`；浅色按 3FUI 边框规则映射 `#707070`。
+fn titlebar_border_color(theme: &crate::theme::Theme, active: bool) -> egui::Color32 {
+    if active {
+        theme.window_border
+    } else {
+        theme.window_border_inactive
+    }
+}
+
+/// 绘制窗口按钮（3FUI ThisIsYourWindow：35×42、圆角 5、token 底色/符号）。
+#[allow(clippy::too_many_arguments)]
+fn paint_window_button(
+    ui: &egui::Ui,
+    theme: &crate::theme::Theme,
+    rect: egui::Rect,
+    kind: WindowButton,
+    hovered: bool,
+    pressed: bool,
+    active: bool,
+    maximized: bool,
+) {
+    let painter = ui.painter();
+    let fill = if kind == WindowButton::Close {
+        if pressed {
+            Some(theme.danger)
+        } else if hovered {
+            Some(theme.close_button_hover_bg)
+        } else {
+            None
+        }
+    } else if pressed {
+        Some(theme.caption_button_pressed_bg)
+    } else if hovered {
+        Some(theme.caption_button_hover_bg)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(theme.caption_button_radius),
+            fill,
+        );
+    }
+    let symbol_color = if kind == WindowButton::Close && (hovered || pressed) {
+        theme.text_inverse
+    } else if hovered || pressed {
+        theme.text_strong
+    } else if active {
+        theme.caption_button_glyph
+    } else {
+        theme.caption_inactive_text
+    };
+    let stroke = egui::Stroke::new(CAPTION_GLYPH_STROKE, symbol_color);
+    let center = rect.center();
+    let half = CAPTION_GLYPH_HALF;
+    match kind {
+        WindowButton::Minimize => {
+            painter.hline(
+                egui::Rangef::new(center.x - half, center.x + half),
+                center.y + 1.0,
+                stroke,
+            );
+        }
+        WindowButton::Maximize => {
+            if maximized {
+                // 还原：两个错位方框。
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(
+                        egui::pos2(center.x - half + 1.5, center.y - half),
+                        egui::pos2(center.x + half, center.y + half - 1.5),
+                    ),
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(
+                        egui::pos2(center.x - half, center.y - half + 1.5),
+                        egui::pos2(center.x + half - 1.5, center.y + half),
+                    ),
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(
+                        egui::pos2(center.x - half, center.y - half),
+                        egui::pos2(center.x + half, center.y + half),
+                    ),
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        WindowButton::Close => {
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - half, center.y - half),
+                    egui::pos2(center.x + half, center.y + half),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x + half, center.y - half),
+                    egui::pos2(center.x - half, center.y + half),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 后台线程
+// ---------------------------------------------------------------------------
+
+/// 可执行文件所在目录（ffmpeg 探测的「程序目录」优先级之一）。
+fn executable_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 后台系统监控线程（每 1s 采样一次，发送 [`UiEvent::SystemSample`]）。
+fn spawn_monitor_thread(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let mut monitor = Monitor::new();
+        loop {
+            let sample = monitor.sample();
+            if tx.send(UiEvent::SystemSample(sample)).is_err() {
+                break;
+            }
+            // 3FUI 标题栏 CPU/RAM 为进程级（MainAppUsageCounter）；Linux 用 /proc 采样本进程。
+            let process = monitor.sample_process(std::process::id());
+            if tx.send(UiEvent::ProcessSample(process)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// 后台 ffmpeg 能力探测线程。
+fn spawn_capability_probe(
+    tx: Sender<UiEvent>,
+    path_settings: freefui_core::settings::PathSettings,
+    exe_dir: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let result = ffmpeg::resolve(&path_settings, &exe_dir)
+            .and_then(|paths| ffmpeg::probe(&paths).map(|capabilities| (paths, capabilities)));
+        let event = match result {
+            Ok((paths, capabilities)) => UiEvent::Capabilities {
+                paths: Some(paths),
+                capabilities: Some(capabilities),
+                error: None,
+            },
+            Err(error) => UiEvent::Capabilities {
+                paths: None,
+                capabilities: None,
+                error: Some(error.to_string()),
+            },
+        };
+        let _ = tx.send(event);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Page;
+    use freefui_core::settings::{Settings, WindowChromeMode};
+    use freefui_platform::monitor::{CpuSnapshot, MemSnapshot};
+
+    fn test_state() -> AppState {
+        AppState::new(
+            DataPaths::from_root("/tmp/freefui-app-test"),
+            Settings::default(),
+        )
+    }
+
+    fn sample_with(
+        cpu: f64,
+        used: u64,
+        total: u64,
+        gpu: GpuSnapshot,
+    ) -> freefui_platform::monitor::SystemSample {
+        freefui_platform::monitor::SystemSample {
+            cpu: CpuSnapshot {
+                per_core: Vec::new(),
+                total: cpu,
+                timestamp: std::time::Instant::now(),
+            },
+            mem: MemSnapshot {
+                total_bytes: total,
+                available_bytes: total.saturating_sub(used),
+                ..MemSnapshot::default()
+            },
+            gpu,
+        }
+    }
+
+    #[test]
+    fn titlebar_icon_starts_at_absolute_x9() {
+        // Panel 内容 rect 左边缘 = CaptionPadding 5；图标只再加 IconPadding.left 4 → 绝对 x=9。
+        let content_rect =
+            egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(1174.0, 42.0));
+        let icon = caption_icon_rect(content_rect);
+        assert!(
+            (icon.left() - 9.0).abs() < 0.01,
+            "图标 x 应为 9：{}",
+            icon.left()
+        );
+        assert!((icon.width() - 24.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn titlebar_background_is_opaque_3fui_303030() {
+        let theme = crate::theme::Theme::default();
+        let color = theme.translucent_titlebar();
+        assert_eq!(color, egui::Color32::from_rgb(0x30, 0x30, 0x30));
+        assert_eq!(color.a(), 255, "标题栏底色必须不透明");
+    }
+
+    #[test]
+    fn titlebar_process_metrics_use_process_cpu_and_ram() {
+        // 8 核进程 CPU 40% → 5.0%（3FUI 0-100 口径）；RAM 用 RSS/提交 MiB。
+        let mut state = test_state();
+        let mut sample = sample_with(
+            10.0,
+            512 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            GpuSnapshot::Unavailable,
+        );
+        sample.cpu.per_core = (0..8)
+            .map(|index| freefui_platform::monitor::CoreUsage {
+                index,
+                usage_percent: 1.25,
+            })
+            .collect();
+        state.sample = Some(sample);
+        state.process_sample = Some(freefui_platform::monitor::ProcessSnapshot {
+            pid: std::process::id(),
+            cpu_percent: 40.0,
+            rss_bytes: 200 * 1024 * 1024,
+            commit_bytes: 300 * 1024 * 1024,
+        });
+        let text = titlebar_status_text(&state);
+        assert!(text.contains("CPU 5.0%"), "实际：{text}");
+        assert!(text.contains("RAM 200M / 300M"), "实际：{text}");
+        assert!(
+            !text.contains("512M"),
+            "应使用进程 RAM 而非系统 RAM：{text}"
+        );
+        assert_eq!(
+            format_titlebar_metrics(5.0, 200, 300, "GPU --"),
+            "CPU 5.0%   |   RAM 200M / 300M   |   GPU --"
+        );
+    }
+
+    #[test]
+    fn quiet_internal_app_events_do_not_notify() {
+        use crate::events::{AppUiEvent, PanelPatch};
+        let mut state = test_state();
+        // StartupArgs：内部事件，不通知、不改状态。
+        assert_eq!(
+            apply_quiet_app_ui_event(
+                &mut state,
+                &AppUiEvent::StartupArgsReceived {
+                    summary: "参数面板剪辑区间".to_owned(),
+                },
+            ),
+            Some(QuietInternalEvent::StartupArgs)
+        );
+        assert!(state.notifications.is_empty());
+        // PanelPatch：应用状态但绝不弹通知。
+        let patch = PanelPatch {
+            in_point: Some("00:00:01".to_owned()),
+            out_point: None,
+            clip_edit_method: freefui_core::preset::EditMethod::Rough,
+        };
+        assert_eq!(
+            apply_quiet_app_ui_event(&mut state, &AppUiEvent::PanelPatch(patch)),
+            Some(QuietInternalEvent::PanelPatch)
+        );
+        assert_eq!(state.preset.clip_start, "00:00:01");
+        assert!(state.notifications.is_empty());
+        // Shutdown：返回退出流程标记，不通知。
+        assert_eq!(
+            apply_quiet_app_ui_event(
+                &mut state,
+                &AppUiEvent::ShutdownRequested {
+                    reason: "后端请求退出".to_owned(),
+                },
+            ),
+            Some(QuietInternalEvent::Shutdown)
+        );
+        assert!(state.notifications.is_empty());
+    }
+
+    #[test]
+    fn capability_events_do_not_create_notifications() {
+        let mut state = test_state();
+        apply_capability_event(&mut state, None, None, Some("未找到 ffmpeg".to_owned()));
+        assert!(state.notifications.is_empty(), "D-23：探测失败不得弹通知");
+        // 3FUI 6.6.2：探测失败给出可免打扰的新手引导（不是通知）。
+        let guide = state.notice_guide.as_ref().expect("应显示 ffmpeg 缺失引导");
+        assert_eq!(guide.key, crate::events::ERROR_GUIDE_FFMPEG_MISSING_KEY);
+        assert!(guide.message.contains("功能设定"));
+        assert_eq!(state.capabilities_error.as_deref(), Some("未找到 ffmpeg"));
+        assert!(!state.capabilities_probing);
+
+        // 探测成功不弹引导。
+        let mut state = test_state();
+        use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+        apply_capability_event(
+            &mut state,
+            Some(FfmpegPaths {
+                ffmpeg: PathBuf::from("ffmpeg"),
+                ffprobe: PathBuf::from("ffprobe"),
+                ffplay: None,
+            }),
+            Some(FfmpegCapabilities {
+                version: FfmpegVersion::new(8, 0, 0),
+                raw_version: String::new(),
+                encoders: Default::default(),
+                filters: Default::default(),
+                hwaccels: Default::default(),
+                formats: Default::default(),
+                probed_at: 0,
+                executable: PathBuf::from("ffmpeg"),
+            }),
+            None,
+        );
+        assert!(state.notice_guide.is_none());
+    }
+
+    #[test]
+    fn error_guide_snooze_choices_update_and_persist_settings() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "freefui-app-error-guide-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
+        let key = crate::events::ERROR_GUIDE_QUEUE_TASK_FAILED_KEY;
+
+        // 关闭不改变设置、不落盘。
+        assert!(!apply_notice_guide_choice(
+            &mut state,
+            key,
+            crate::events::NoticeSnoozeChoice::Close
+        ));
+        assert!(!state.settings.is_notice_silenced(key));
+
+        // 今日：写入定时免打扰并由同一持久化路径保存。
+        assert!(apply_notice_guide_choice(
+            &mut state,
+            key,
+            crate::events::NoticeSnoozeChoice::Today
+        ));
+        assert!(state.settings.is_notice_silenced(key));
+        assert!(state.settings.snoozed_notices.contains_key(key));
+        assert!(persist_settings(&mut state));
+        let loaded = state.data.load_or_default();
+        assert_eq!(loaded.snoozed_notices, state.settings.snoozed_notices);
+
+        // 本月：更新截止时间（先清空以保证月末运行也报告变化）。
+        assert!(state.settings.clear_notice_snooze(key));
+        assert!(apply_notice_guide_choice(
+            &mut state,
+            key,
+            crate::events::NoticeSnoozeChoice::ThisMonth
+        ));
+        assert!(state.settings.snoozed_notices.contains_key(key));
+
+        // 永久：写 suppressed_notices 并移除同 key 定时项。
+        assert!(apply_notice_guide_choice(
+            &mut state,
+            key,
+            crate::events::NoticeSnoozeChoice::Forever
+        ));
+        assert!(state.settings.is_notice_suppressed(key));
+        assert!(!state.settings.snoozed_notices.contains_key(key));
+        assert!(!apply_notice_guide_choice(
+            &mut state,
+            key,
+            crate::events::NoticeSnoozeChoice::Forever
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn titlebar_status_without_sample() {
+        let state = test_state();
+        let text = titlebar_status_text(&state);
+        assert!(text.contains("CPU --"), "实际：{text}");
+        assert!(text.contains("RAM --M / --M"), "实际：{text}");
+        assert!(text.contains("GPU --"), "实际：{text}");
+    }
+
+    #[test]
+    fn titlebar_status_with_nvidia_sample() {
+        let mut state = test_state();
+        state.sample = Some(sample_with(
+            12.5,
+            512 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            GpuSnapshot::Nvidia {
+                name: "RTX".to_owned(),
+                utilization_percent: 3.5,
+                memory_used_bytes: 256 * 1024 * 1024,
+                memory_total_bytes: 8 * 1024 * 1024 * 1024,
+                temperature_c: Some(50.0),
+                power_watts: Some(90.0),
+            },
+        ));
+        let text = titlebar_status_text(&state);
+        assert!(text.contains("CPU 12.5%"), "实际：{text}");
+        assert!(text.contains("RAM 512M / 1024M"), "实际：{text}");
+        assert!(text.contains("GPU 3.5% 256M"), "实际：{text}");
+        // 3FUI：标题 + 状态为单个居中字符串，分隔符固定 `"   |   "`。
+        let caption = titlebar_caption_text(&state);
+        assert!(
+            caption.starts_with("FreeFUI   |   CPU 12.5%"),
+            "实际：{caption}"
+        );
+        assert_eq!(caption.matches("   |   ").count(), 3, "实际：{caption}");
+    }
+
+    #[test]
+    fn titlebar_status_without_gpu() {
+        let mut state = test_state();
+        state.sample = Some(sample_with(0.0, 0, 0, GpuSnapshot::Unavailable));
+        let text = titlebar_status_text(&state);
+        assert!(text.contains("GPU --"));
+    }
+
+    #[test]
+    fn executable_dir_is_absolute() {
+        let dir = executable_dir();
+        assert!(!dir.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn window_chrome_auto_uses_custom_titlebar_everywhere() {
+        // 用户反馈：系统标题栏与软件视觉风格不匹配；Auto 统一走自绘标题栏。
+        assert!(!resolve_window_chrome(WindowChromeMode::Auto, true, None));
+        assert!(!resolve_window_chrome(WindowChromeMode::Auto, false, None));
+    }
+
+    #[test]
+    fn window_chrome_explicit_modes_ignore_platform() {
+        assert!(!resolve_window_chrome(WindowChromeMode::Custom, true, None));
+        assert!(resolve_window_chrome(WindowChromeMode::System, false, None));
+    }
+
+    #[test]
+    fn window_chrome_env_override_wins_over_setting() {
+        assert!(!resolve_window_chrome(
+            WindowChromeMode::System,
+            true,
+            Some("custom")
+        ));
+        assert!(resolve_window_chrome(
+            WindowChromeMode::Custom,
+            false,
+            Some("system")
+        ));
+        // auto 覆盖 = 使用自绘标题栏。
+        assert!(!resolve_window_chrome(
+            WindowChromeMode::System,
+            true,
+            Some("auto")
+        ));
+        assert!(!resolve_window_chrome(
+            WindowChromeMode::System,
+            false,
+            Some("auto")
+        ));
+        // 大小写/空白容错；非法值回退到设置。
+        assert!(resolve_window_chrome(
+            WindowChromeMode::Custom,
+            false,
+            Some(" System ")
+        ));
+        assert!(resolve_window_chrome(
+            WindowChromeMode::System,
+            false,
+            Some("bogus")
+        ));
+        assert!(!resolve_window_chrome(
+            WindowChromeMode::Custom,
+            false,
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn suppressed_notice_keys_are_written_persisted_and_deduplicated() {
+        // P1-C：点「不再提示」返回的 key → 写入设置 → 静默持久化；重复 key 不重复保存。
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "freefui-app-suppressed-notices-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
+        assert!(!apply_suppressed_notices(&mut state, Vec::new()));
+        assert!(apply_suppressed_notices(
+            &mut state,
+            vec![
+                "notice.prepare.files_dropped".to_owned(),
+                "notice.demo".to_owned(),
+                "notice.demo".to_owned(),
+            ]
+        ));
+        assert_eq!(
+            state.settings.suppressed_notices,
+            vec![
+                "notice.demo".to_owned(),
+                "notice.prepare.files_dropped".to_owned()
+            ],
+            "应 trim/去重/稳定排序"
+        );
+        assert!(persist_settings(&mut state), "应写入 Settings.json");
+        let loaded = state.data.load_or_default();
+        assert_eq!(loaded.suppressed_notices, state.settings.suppressed_notices);
+        // 再次收到已记录的 key：设置无变化，不需要再次保存。
+        assert!(!apply_suppressed_notices(
+            &mut state,
+            vec!["notice.demo".to_owned()]
+        ));
+        // 已抑制 key 的通知不入队（state 入口负责）。
+        assert!(!state.notify_dismissible(
+            "notice.demo",
+            crate::events::NotificationLevel::Info,
+            "已抑制"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_settings_success_reloads_queue_bridge_and_failure_does_not() {
+        // 审查 W3-3 Minor：SaveSettings 成功 → 下发 QueueWiring::reload_settings；
+        // 保存失败（磁盘/目录错误）不下发。
+        use crate::pages::queue::{QueueBridge, QueueUiCommand, QueueUiSnapshot};
+        use freefui_core::settings::FailedOutputDelete;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBridge {
+            reloads: Mutex<Vec<Settings>>,
+        }
+        impl QueueBridge for RecordingBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                QueueUiSnapshot::default()
+            }
+            fn send(&self, _command: QueueUiCommand) {}
+            fn reload_settings(&self, settings: &Settings) {
+                self.reloads.lock().expect("锁可用").push(settings.clone());
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "freefui-app-save-settings-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
+        state.settings.queue.log_keep = 1000;
+        state.settings.behavior.failed_output_delete = FailedOutputDelete::DoNothing;
+        let recording = Arc::new(RecordingBridge {
+            reloads: Mutex::new(Vec::new()),
+        });
+        let bridge: Arc<dyn QueueBridge> = recording.clone();
+        save_settings(&mut state, Some(bridge));
+
+        assert!(
+            state.data.settings_file.is_file(),
+            "保存成功后应写入 Settings.json"
+        );
+        let loaded = state.data.load_or_default();
+        assert_eq!(loaded.queue.log_keep, 1000);
+        assert_eq!(
+            loaded.behavior.failed_output_delete,
+            FailedOutputDelete::DoNothing
+        );
+        {
+            let reloads = recording.reloads.lock().expect("锁可用");
+            assert_eq!(reloads.len(), 1, "保存成功后应下发一次运行时设置");
+            assert_eq!(reloads[0], state.settings);
+        }
+
+        // 保存失败路径：数据根是普通文件 → ensure_dirs 失败 → 不得下发运行时设置。
+        let file_root = std::env::temp_dir().join(format!("freefui-app-save-blocker-{nanos}"));
+        std::fs::write(&file_root, b"x").expect("写临时文件");
+        let mut failing =
+            AppState::new(DataPaths::from_root(file_root.clone()), Settings::default());
+        let bridge: Arc<dyn QueueBridge> = recording.clone();
+        save_settings(&mut failing, Some(bridge));
+        assert_eq!(
+            recording.reloads.lock().expect("锁可用").len(),
+            1,
+            "保存失败时不应下发运行时设置"
+        );
+        let _ = std::fs::remove_file(&file_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn quit_plan_is_direct_without_running_tasks_and_confirms_otherwise() {
+        // 3FUI `确认退出方式`：进行中任务数为 0 时不弹确认，直接保存退出；否则先确认。
+        assert_eq!(quit_plan(0), QuitPlan::Direct);
+        assert_eq!(quit_plan(1), QuitPlan::Confirm(1));
+        assert_eq!(quit_plan(4), QuitPlan::Confirm(4));
+    }
+
+    /// 无头渲染确认弹窗两帧，返回第二帧绘制的全部文本（egui 无公开 DOM）。
+    fn render_dialog_texts(dialog: &crate::events::ConfirmDialog) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.label("背景");
+                let _ = crate::widgets::show_confirm_modal(ui.ctx(), dialog);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    #[test]
+    fn close_request_gate_dedupes_logic_and_ui_paths() {
+        // eframe 可见帧会先调 logic 再调 ui；同一帧的 close_requested 只处理一次，
+        // 避免重复 CancelClose/重复弹窗/重复 Close。
+        let mut gate = CloseRequestGate::default();
+        assert!(gate.should_handle(true), "logic 首次应处理");
+        assert!(!gate.should_handle(true), "同一帧 ui 不应重复处理");
+        assert!(!gate.should_handle(false), "无关闭请求时不处理");
+        // 关闭请求消失后复位，下一次关闭仍会被拦截。
+        assert!(gate.should_handle(true), "下一帧的新关闭请求应处理");
+    }
+
+    #[test]
+    fn close_request_decision_cancels_and_prompts_or_allows() {
+        // 无退出流程时：取消关闭并开始确认流程（W3 新增 CancelClose）。
+        assert_eq!(
+            close_request_decision(QuitFlow::Idle, false, false),
+            CloseRequestDecision::CancelAndPrompt
+        );
+        // 已有确认/保存失败弹窗：只取消关闭，不重复弹窗。
+        assert_eq!(
+            close_request_decision(QuitFlow::Confirm, false, false),
+            CloseRequestDecision::CancelOnly
+        );
+        assert_eq!(
+            close_request_decision(QuitFlow::SaveFailed, false, false),
+            CloseRequestDecision::CancelOnly
+        );
+        // 退出流程已批准：放行 Close；截图模式自动退出不拦截。
+        assert_eq!(
+            close_request_decision(QuitFlow::Idle, true, false),
+            CloseRequestDecision::Allow
+        );
+        assert_eq!(
+            close_request_decision(QuitFlow::Idle, false, true),
+            CloseRequestDecision::Allow
+        );
+    }
+
+    #[test]
+    fn quit_transition_saves_queue_and_handles_failure() {
+        // 确认退出 + 保存成功 → 保存设置并关闭。
+        assert_eq!(
+            quit_transition(ConfirmAction::Quit, Ok(())),
+            QuitTransition::Close
+        );
+        // 保存失败 → 弹「保存编码队列失败：…仍要退出吗？」不直接关闭。
+        assert_eq!(
+            quit_transition(ConfirmAction::Quit, Err("磁盘已满".to_owned())),
+            QuitTransition::PromptSaveFailure("磁盘已满".to_owned())
+        );
+        // 用户选择「仍要退出」→ 关闭；其它动作 → 取消退出。
+        assert_eq!(
+            quit_transition(ConfirmAction::QuitIgnoreSaveError, Err("x".to_owned())),
+            QuitTransition::Close
+        );
+        assert_eq!(
+            quit_transition(ConfirmAction::FreeMemory, Ok(())),
+            QuitTransition::Cancel
+        );
+        assert_eq!(
+            quit_transition(ConfirmAction::None, Ok(())),
+            QuitTransition::Cancel
+        );
+    }
+
+    #[test]
+    fn cancel_quit_dialog_returns_to_idle_without_closing() {
+        // 退出确认/保存失败弹窗的「否」只取消退出；其它动作（清理内存等）不改变退出流程。
+        assert!(quit_cancel_resets_flow(ConfirmAction::Quit));
+        assert!(quit_cancel_resets_flow(ConfirmAction::QuitIgnoreSaveError));
+        assert!(!quit_cancel_resets_flow(ConfirmAction::FreeMemory));
+        assert!(!quit_cancel_resets_flow(ConfirmAction::None));
+    }
+
+    #[test]
+    fn save_queue_failed_dialog_matches_3fui_verbatim_and_renders() {
+        let dialog = save_queue_failed_dialog("磁盘已满");
+        assert_eq!(dialog.title, "队列保存失败");
+        assert_eq!(dialog.message, "保存编码队列失败：磁盘已满\n仍要退出吗？");
+        assert_eq!(dialog.confirm_text, "是");
+        assert_eq!(dialog.cancel_text, "否");
+        assert_eq!(dialog.action, ConfirmAction::QuitIgnoreSaveError);
+        assert!(dialog.danger);
+        // 真实渲染断言（不只字段）：标题/逐字正文/是/否均被绘制。
+        let texts = render_dialog_texts(&dialog);
+        assert!(
+            texts.iter().any(|text| text == "队列保存失败"),
+            "实际：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "保存编码队列失败：磁盘已满\n仍要退出吗？"),
+            "实际：{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "是"));
+        assert!(texts.iter().any(|text| text == "否"));
+    }
+
+    #[test]
+    fn quit_confirmation_dialog_renders_3fui_verbatim_text() {
+        let dialog = crate::state::quit_confirm_dialog(2);
+        let texts = render_dialog_texts(&dialog);
+        assert!(
+            texts.iter().any(|text| text == "确认退出"),
+            "实际：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text
+                == "当前仍有 2 个任务正在运行或暂停。确认退出吗？重启后队列会自动恢复，但无法重新连接这些进程的输入输出。"),
+            "实际：{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "是"));
+        assert!(texts.iter().any(|text| text == "否"));
+    }
+
+    #[test]
+    fn page_content_padding_matches_u4_skeleton() {
+        // 起始页 15；队列 0；带二级导航的页面 0（导航贴窗口左缘，内容区在页面内部加 20）；
+        // 其余页面 20。
+        assert_eq!(FreeFuiApp::page_content_padding(Page::Start), 15.0);
+        assert_eq!(FreeFuiApp::page_content_padding(Page::Queue), 0.0);
+        for page in [Page::ParameterPanel, Page::Tools, Page::Settings] {
+            assert_eq!(FreeFuiApp::page_content_padding(page), 0.0, "{page:?}");
+        }
+        for page in [
+            Page::Prepare,
+            Page::Probe,
+            Page::Player,
+            Page::Monitor,
+            Page::About,
+        ] {
+            assert_eq!(FreeFuiApp::page_content_padding(page), 20.0, "{page:?}");
+        }
+    }
+
+    #[test]
+    fn stream_selector_demo_env_only_allowed_in_screenshot_or_injected_page() {
+        // C5 审查：普通运行（无截图、无 --page 注入）必须忽略 FREEFUI_STREAM_SELECTOR_DEMO。
+        assert!(!stream_selector_demo_allowed(false, None));
+        assert!(!stream_selector_demo_allowed(false, Some("start")));
+        assert!(!stream_selector_demo_allowed(
+            false,
+            Some("preset-panel/stream-control")
+        ));
+        // 截图模式允许；`--page preset-panel/stream-selector` 本身即演示注入。
+        assert!(stream_selector_demo_allowed(true, None));
+        assert!(stream_selector_demo_allowed(
+            true,
+            Some("settings/interface")
+        ));
+        assert!(stream_selector_demo_allowed(
+            false,
+            Some("preset-panel/stream-selector")
+        ));
+        assert!(stream_selector_demo_allowed(
+            false,
+            Some("  PRESET-PANEL/STREAM-SELECTOR  ")
+        ));
+    }
+
+    #[test]
+    fn settings_and_tools_nav_match_independent_scope() {
+        use crate::state::{NavEntry, SettingsPage, ToolsPage, SETTINGS_NAV, TOOLS_NAV};
+        // 设置导航只保留本项目的 4 页（关于页由主导航统一提供，不再重复）。
+        let settings_titles: Vec<&str> = SETTINGS_NAV
+            .iter()
+            .filter_map(|entry| match entry {
+                NavEntry::Page(page) => Some(page.title()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            settings_titles,
+            ["界面显示", "性能调度", "功能设定", "高级"]
+        );
+        let settings_sections = SETTINGS_NAV
+            .iter()
+            .filter(|entry| matches!(entry, NavEntry::Section(_)))
+            .count();
+        let settings_separators = SETTINGS_NAV
+            .iter()
+            .filter(|entry| matches!(entry, NavEntry::Separator))
+            .count();
+        assert_eq!(settings_sections, 0, "设置导航不再有原项目分组头");
+        assert_eq!(settings_separators, 1);
+        assert!(SettingsPage::from_id("interface").is_some());
+        // v0.6.4：转译辅助页已删除，旧页面 id 不再可路由。
+        assert!(SettingsPage::from_id("transcode").is_none());
+        assert!(SettingsPage::from_id("lakeui-performance").is_none());
+        assert!(SettingsPage::from_id("update").is_none());
+        assert!(SettingsPage::from_id("personalize").is_none());
+
+        // 主导航「关于」页标题（跨平台重实现项目信息）。
+        assert_eq!(Page::About.title(), "关于");
+
+        // 集成工具导航为 6 个工具页 + 2 分隔线。
+        let tools_pages = TOOLS_NAV
+            .iter()
+            .filter(|entry| matches!(entry, NavEntry::Page(_)))
+            .count();
+        let tools_separators = TOOLS_NAV
+            .iter()
+            .filter(|entry| matches!(entry, NavEntry::Separator))
+            .count();
+        assert_eq!(tools_pages, 6);
+        assert_eq!(tools_separators, 2);
+        assert_eq!(ToolsPage::Extract.title(), "抽流（取出纯流）");
+        assert_eq!(ToolsPage::Quality.title(), "质量评测");
+    }
+
+    #[test]
+    fn titlebar_border_uses_active_and_inactive_tokens() {
+        let dark = crate::theme::Theme::dark();
+        assert_eq!(titlebar_border_color(&dark, true), dark.window_border);
+        assert_eq!(
+            titlebar_border_color(&dark, false),
+            dark.window_border_inactive
+        );
+        assert_ne!(
+            titlebar_border_color(&dark, true),
+            titlebar_border_color(&dark, false)
+        );
+        let light = crate::theme::Theme::light();
+        assert_eq!(
+            titlebar_border_color(&light, true),
+            egui::Color32::from_rgb(0x70, 0x70, 0x70)
+        );
+        assert_eq!(titlebar_border_color(&light, false), light.window_border);
+    }
+
+    #[test]
+    fn linux_backend_env_and_settings_resolve() {
+        use freefui_core::settings::LinuxBackend;
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::Auto, None),
+            LinuxBackend::Auto
+        );
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::Wayland, None),
+            LinuxBackend::Wayland
+        );
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::Auto, Some("x11")),
+            LinuxBackend::X11
+        );
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::X11, Some("wayland")),
+            LinuxBackend::Wayland
+        );
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::Auto, Some(" X11 ")),
+            LinuxBackend::X11
+        );
+        assert_eq!(
+            resolve_linux_backend(LinuxBackend::Wayland, Some("bogus")),
+            LinuxBackend::Wayland
+        );
+    }
+}

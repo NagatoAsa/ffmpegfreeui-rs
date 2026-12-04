@@ -1,0 +1,18 @@
+[package]
+name = "freefui-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+default-run = "freefui"
+
+[[bin]]
+name = "freefui"
+path = "src/main.rs"
+
+[dependencies]
+freefui-core = { workspace = true }
+freefui-platform = { workspace = true }
+freefui-ui = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde_json = { workspace = true }

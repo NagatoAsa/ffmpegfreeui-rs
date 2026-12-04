@@ -1,0 +1,256 @@
+//! 关于页：产品信息、版本、许可、第三方依赖、运行环境与快捷键。
+
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use crate::events::UiCommand;
+use crate::state::AppState;
+use crate::widgets;
+
+/// 快捷键列表。
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Enter", "队列页：开始选中任务"),
+    ("Delete", "队列页/准备文件页：移除选中项"),
+    ("Space", "队列页：暂停 / 恢复选中任务"),
+    ("Ctrl+C", "复制命令行 / 选中的参数总览文本"),
+    ("F5", "重新探测 ffmpeg 能力"),
+    ("Esc", "关闭确认模态 / 弹窗"),
+];
+
+/// 关于页：跨平台重实现项目的版本、许可、依赖与快捷键说明。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    widgets::page_scroll(ui, "about-page", |ui| {
+        widgets::page_header(
+            ui,
+            "关于",
+            "FreeFUI 是 FFmpegFreeUI（3FUI）的跨平台重实现：用 Rust + egui 重写，非官方、非原作者项目。",
+        );
+
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
+                widgets::paint_app_icon(ui.painter(), icon_rect);
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(freefui_core::PRODUCT_NAME)
+                            .size(28.0)
+                            .strong()
+                            .color(theme.text_strong),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::PRODUCT_SUBTITLE)
+                            .size(theme.font_body)
+                            .color(theme.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        widgets::chip(ui, &format!("版本 {}", freefui_core::VERSION), theme.accent);
+                        widgets::chip(ui, "MIT 许可", theme.success);
+                        widgets::chip(ui, "Rust + egui / eframe", theme.text_secondary);
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            widgets::wrapped_label(
+                ui,
+                "FreeFUI 通过调用外部 ffmpeg / ffprobe / ffplay 完成转码、探测与预览；界面使用 egui / eframe 渲染，\
+                 优先支持 Linux 桌面环境。原项目 FFmpegFreeUI 仅面向 Windows + .NET WinForms，本项目参考其公开源码与\
+                 界面/交互行为，用 Rust + egui 独立重写：不直接使用原项目代码，也不使用其 UI 架构（LakeUI）。\
+                 本项目不捆绑 FFmpeg，也不包含原项目的界面框架或资源。",
+                theme.text,
+                theme.font_body,
+            );
+        });
+        ui.add_space(10.0);
+
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "版本与运行环境");
+            let build = if cfg!(debug_assertions) {
+                "debug（开发构建）"
+            } else {
+                "release"
+            };
+            let ffmpeg_status = match &state.capabilities {
+                Some(capabilities) => format!("已就绪（{}）", capabilities.version),
+                None if state.capabilities_probing => "正在探测…".to_owned(),
+                None => "未就绪".to_owned(),
+            };
+            for (label, value) in [
+                ("产品", freefui_core::PRODUCT_NAME.to_owned()),
+                ("版本", freefui_core::VERSION.to_owned()),
+                ("构建", build.to_owned()),
+                ("ffmpeg 状态", ffmpeg_status),
+                ("数据目录", state.data.root.display().to_string()),
+            ] {
+                widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
+                    widgets::wrapped_label(ui, value.clone(), theme.text, theme.font_small);
+                });
+            }
+            if let Some(error) = &state.capabilities_error {
+                widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+            }
+        });
+        ui.add_space(10.0);
+
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "许可");
+            for (title, body) in [
+                (
+                    "本程序许可",
+                    "FreeFUI 以 MIT 许可发布。Copyright (c) FreeFUI contributors。\
+                     完整许可文本见仓库根目录 LICENSE。",
+                ),
+                (
+                    "捆绑字体",
+                    "HarmonyOS Sans SC Regular 用于简体中文渲染，按其原始字体许可分发；\
+                     字体文件位于 assets/fonts/。",
+                ),
+                (
+                    "参考项目",
+                    "FFmpegFreeUI（3FUI，MIT License，Copyright (c) 1059 Studio）：本项目参考其公开源码与界面/\
+                     交互行为独立重写，未直接使用其代码；使用 Rust + egui 实现，不使用其 UI 架构（LakeUI，GPL-3.0）。",
+                ),
+                (
+                    "外部 FFmpeg 程序",
+                    "ffmpeg / ffprobe / ffplay 由用户自行提供，本程序仅通过命令行调用，\
+                     不捆绑、不修改；其许可与分发条件以用户安装的构建为准（LGPL/GPL）。",
+                ),
+            ] {
+                widgets::section_title(ui, title);
+                widgets::wrapped_label(ui, body, theme.text_secondary, theme.font_small);
+                ui.add_space(6.0);
+            }
+        });
+        ui.add_space(10.0);
+
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "第三方依赖");
+            for line in [
+                "GUI：egui / eframe / egui_extras 0.37，wgpu 渲染后端（MIT / Apache-2.0）。",
+                "Rust crates：serde / serde_json、regex、thiserror、sha2、image、libc、crossbeam-channel。",
+                "字体：HarmonyOS Sans SC Regular（华为，随应用捆绑）。",
+                "运行环境：Linux 优先；X11 与 Wayland 均可运行，文件拖放与截图在 X11 下验证。",
+            ] {
+                widgets::wrapped_label(
+                    ui,
+                    format!("• {line}"),
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+                ui.add_space(2.0);
+            }
+        });
+        ui.add_space(10.0);
+
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "快捷键");
+            for (key, action) in SHORTCUTS {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(*key)
+                            .size(theme.font_small)
+                            .monospace()
+                            .color(theme.accent),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(*action)
+                            .size(theme.font_small)
+                            .color(theme.text_secondary),
+                    );
+                });
+            }
+            ui.add_space(4.0);
+            widgets::wrapped_label(
+                ui,
+                "提示：快捷键可能随页面实现进度调整，以各页面提示为准。",
+                theme.text_weak,
+                theme.font_small,
+            );
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::settings::{DataPaths, Settings};
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn about_page_states_cross_platform_reimplementation_and_licenses() {
+        let root = std::env::temp_dir().join(format!("freefui-about-test-{}", std::process::id()));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 2000.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            texts = collect_texts(&output);
+            output.drop_without_applying_deltas();
+        }
+        for needle in [
+            "关于",
+            "FreeFUI",
+            "FFmpeg 图形界面（Rust + egui）",
+            "FFmpegFreeUI",
+            "跨平台重实现",
+            "非官方",
+            "MIT 许可",
+            "egui / eframe",
+            "HarmonyOS Sans",
+            "ffmpeg / ffprobe / ffplay",
+            "快捷键",
+            "数据目录",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(needle)),
+                "关于页应渲染「{needle}」，实际：{texts:#?}"
+            );
+        }
+        // 不得冒充官方/原作者，也不得出现授权名单、支持者等无关内容。
+        for legacy in [
+            "官方项目",
+            "原作者维护",
+            "支持者",
+            "湖边的稻草",
+            "SP 支持者包",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text.contains(legacy)),
+                "关于页不应出现冒充/无关文案「{legacy}」：{texts:#?}"
+            );
+        }
+    }
+}

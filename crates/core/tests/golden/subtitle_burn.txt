@@ -1,0 +1,19 @@
+== stage 0: 普通单次 (ffmpeg) ==
+needs_duration: false
+display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -filter:v "subtitles=filename='/videos/输入 测试.mp4':stream_index=2:force_style='FontName=微软雅黑,FontSize=36,BorderStyle=3,PrimaryColour=&HFF0000FF,Alignment=2'" -c:v:0 libx264 "/outputs/输出 测试.mkv"
+argv:
+  "-hide_banner"
+  "-y"
+  "-i"
+  "/videos/输入 测试.mp4"
+  "-map"
+  "0:v:0?"
+  "-filter:v"
+  "subtitles=filename='/videos/输入 测试.mp4':stream_index=2:force_style='FontName=微软雅黑,FontSize=36,BorderStyle=3,PrimaryColour=&HFF0000FF,Alignment=2'"
+  "-c:v:0"
+  "libx264"
+  "/outputs/输出 测试.mkv"
+filter_graph: ""
+map_args: "-map 0:v:0?"
+output_filter_args: "-filter:v \"subtitles=filename='/videos/输入 测试.mp4':stream_index=2:force_style='FontName=微软雅黑,FontSize=36,BorderStyle=3,PrimaryColour=&HFF0000FF,Alignment=2'\""
+

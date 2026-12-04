@@ -1,0 +1,521 @@
+//! 输出文件设置：后缀、输出参数使用方法、输出位置、自动命名与时间戳保留。
+//!
+//! 选项表/文案逐项对齐 3FUI 6.5.2：
+//! - `Form_v6_参数面板_输出文件设置.Designer.vb`（后缀菜单、下拉项、water 文本、HCL 提示）；
+//! - `Form_v6_参数面板_输出文件设置.vb:148-151`（MP4 索引前置仅在 `.mp4` 时可用）；
+//! - `Form_v6_参数面板_预设管理.Designer.vb:262-278`（「额外保存输出位置」在预设管理页，
+//!   输出页不再提供该复选框）。
+//!
+//! 已知移植差异：3FUI 的「选择后缀」是分组右键菜单（视频/音频/图片/常用容器），egui 用
+//! 嵌套菜单实现同一份分组列表；输出位置/子文件夹起始点是可编辑下拉（首项语义保留），
+//! 浏览动作仍调用系统文件夹选择器（见审计报告「可接受移植差异」第 3 条）。
+
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use freefui_core::preset::{AutoNamingOption, OutputFileParamUsage};
+
+use crate::events::UiCommand;
+use crate::pages::preset_panel::combo_labeled_field;
+use crate::state::AppState;
+use crate::widgets;
+use crate::widgets::RowLabel;
+
+/// 3FUI「视频」后缀菜单（`Form_v6_参数面板_输出文件设置.vb:58-68`，值含点）。
+pub const VIDEO_SUFFIXES: [&str; 11] = [
+    ".mp4", ".mkv", ".flv", ".mov", ".webm", ".m2ts", ".wmv", ".avi", ".rmvb", ".ts", ".3gp",
+];
+
+/// 3FUI「音频」后缀菜单（`.vb:70-80`，值含点）。
+pub const AUDIO_SUFFIXES: [&str; 11] = [
+    ".mp3", ".aac", ".opus", ".m4a", ".wav", ".flac", ".alac", ".aiff", ".ac3", ".ogg", ".mka",
+];
+
+/// 3FUI「图片」后缀菜单（`.vb:82-90`，值含点）。
+pub const IMAGE_SUFFIXES: [&str; 9] = [
+    ".png", ".jpg", ".jpeg", ".jxl", ".webp", ".avif", ".bmp", ".gif", ".ico",
+];
+
+/// 3FUI 后缀菜单「常用容器」组（`.vb:97-99`）。
+pub const COMMON_SUFFIXES: [&str; 2] = [".mp4", ".mkv"];
+
+/// 自动命名方式下拉选项（值 → 中文显示）。
+///
+/// 显示文本逐字取自 `Form_v6_参数面板_输出文件设置.Designer.vb:445-457`；
+/// 序列化名由 core 的 `AutoNamingOption` 成员名决定；UI 显示文本按原文。
+#[must_use]
+pub fn auto_naming_options() -> Vec<(String, String)> {
+    const DISPLAY_NAMES: [(AutoNamingOption, &str); 13] = [
+        (AutoNamingOption::Disabled, "不使用自动命名（危险）"),
+        (
+            AutoNamingOption::AppendIncrementTimestamp,
+            "附加 _递增时间戳（默认）",
+        ),
+        (AutoNamingOption::AppendIncrementNumber, "附加 ~递增数字"),
+        (AutoNamingOption::AppendCompat, "附加兼容后缀"),
+        (
+            AutoNamingOption::CommonEncodeAppendEncoderAndQuality,
+            "常规压片，附加编码器和质量参数",
+        ),
+        (AutoNamingOption::AppendRandom8Digits, "附加 _随机8位数字"),
+        (AutoNamingOption::AppendRandom8Letters, "附加 _随机8位字母"),
+        (
+            AutoNamingOption::AppendRandom8Alnum,
+            "附加 _随机8位数字和字母组合",
+        ),
+        (AutoNamingOption::AppendRandom16Digits, "附加 _随机16位数字"),
+        (
+            AutoNamingOption::AppendRandom16Letters,
+            "附加 _随机16位字母",
+        ),
+        (
+            AutoNamingOption::AppendRandom16Alnum,
+            "附加 _随机16位数字和字母组合",
+        ),
+        (
+            AutoNamingOption::Append2DigitSequence,
+            "附加 2 位结尾递增序号",
+        ),
+        (
+            AutoNamingOption::Append3DigitSequence,
+            "附加 3 位结尾递增序号",
+        ),
+    ];
+    DISPLAY_NAMES
+        .into_iter()
+        .map(|(option, label)| (option.as_i32().to_string(), label.to_owned()))
+        .collect()
+}
+
+/// 输出参数使用方法下拉选项（逐字对齐 Designer:647-649）。
+#[must_use]
+pub fn output_usage_options() -> Vec<(String, String)> {
+    [
+        (
+            OutputFileParamUsage::Normal,
+            "常规模式：正常附加输出文件参数",
+        ),
+        (
+            OutputFileParamUsage::NoAttach,
+            "[高危] 特殊用途：不附加输出文件参数",
+        ),
+        (
+            OutputFileParamUsage::DeclareDiscardOutput,
+            "[高危] 特殊用途：附加丢弃输出文件参数",
+        ),
+    ]
+    .into_iter()
+    .map(|(usage, label)| (usage.as_i32().to_string(), label.to_owned()))
+    .collect()
+}
+
+/// 后缀是否为 mp4（3FUI `.vb:150`：`Trim().ToLowerInvariant()` 后比较；
+/// 本实现额外容忍用户输入不带点的 `mp4`，便于启用勾选框）。
+#[must_use]
+pub fn container_is_mp4(container: &str) -> bool {
+    let trimmed = container.trim();
+    trimmed
+        .strip_prefix('.')
+        .unwrap_or(trimmed)
+        .eq_ignore_ascii_case("mp4")
+}
+
+/// 「选择后缀」分组菜单（`MB_选择后缀` 点击行为，`.vb:192-195`）。
+///
+/// 返回是否选中了某个后缀（写入 `current`）。
+fn suffix_menu_button(ui: &mut egui::Ui, current: &mut String) -> bool {
+    let mut changed = false;
+    ui.menu_button("选择后缀", |ui| {
+        ui.set_min_width(180.0);
+        ui.add_enabled(
+            false,
+            egui::Label::new(egui::RichText::new("全部分类").small()),
+        );
+        for (label, suffixes) in [
+            ("视频", &VIDEO_SUFFIXES[..]),
+            ("音频", &AUDIO_SUFFIXES[..]),
+            ("图片", &IMAGE_SUFFIXES[..]),
+        ] {
+            ui.menu_button(label, |ui| {
+                ui.set_min_width(120.0);
+                for suffix in suffixes {
+                    if ui.button(*suffix).clicked() {
+                        *current = (*suffix).to_owned();
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.separator();
+        ui.add_enabled(
+            false,
+            egui::Label::new(egui::RichText::new("常用容器").small()),
+        );
+        for suffix in COMMON_SUFFIXES {
+            if ui.button(suffix).clicked() {
+                *current = suffix.to_owned();
+                changed = true;
+                ui.close();
+            }
+        }
+    });
+    changed
+}
+
+/// 输出文件设置页。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    // 3FUI 在保存面板时自动置位 `运行时使用输出位置`（`预设区段_输出解码编码_v6.vb:143-154`），
+    // UI 没有勾选框；这里按输出位置是否非空同步该运行时标志，并只读展示状态。
+    state.preset.runtime_use_output_location = !state.preset.output_location.trim().is_empty();
+
+    widgets::page_scroll(ui, "param-output", |ui| {
+        widgets::param_page_title(ui, "输出文件设置", "");
+
+        widgets::param_flat_card(ui, |ui| {
+            widgets::param_group_title(ui, "后缀和位置");
+            widgets::wrapped_label(
+                ui,
+                "输出目录默认不会保存到预设中，需要额外打开保存开关",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            ui.add_space(4.0);
+
+            widgets::labeled_row(ui, RowLabel::new("输出容器后缀"), |ui| {
+                let mut container = state.preset.output_container.clone();
+                let mut changed = suffix_menu_button(ui, &mut container);
+                let response =
+                    widgets::text_field(ui, "output-container", &mut container, "后缀", 140.0);
+                if response.changed() {
+                    changed = true;
+                }
+                if changed {
+                    state.preset.output_container = container;
+                    state.preset_modified = true;
+                }
+            });
+
+            // 3FUI `MCK_MP4索引前置`：无标签行，勾选框文本即标题；仅在 `.mp4` 时可用。
+            let mp4_enabled = container_is_mp4(&state.preset.output_container);
+            widgets::labeled_row(ui, RowLabel::new(""), |ui| {
+                ui.add_enabled_ui(mp4_enabled, |ui| {
+                    let response = widgets::param_checkbox(
+                        ui,
+                        "MP4 索引前置 / 快速启动",
+                        &mut state.preset.output_mp4_faststart,
+                    );
+                    if response.changed() {
+                        state.preset_modified = true;
+                    }
+                });
+            });
+
+            widgets::labeled_row(ui, RowLabel::new("输出参数使用方法"), |ui| {
+                let mut selected = state.preset.output_file_param_usage.as_i32().to_string();
+                let options = output_usage_options();
+                let response = combo_labeled_field(
+                    ui,
+                    "output-param-usage",
+                    &mut selected,
+                    &options,
+                    380.0,
+                    None,
+                );
+                if response.changed {
+                    if let Ok(value) = selected.parse::<i32>() {
+                        state.preset.output_file_param_usage =
+                            OutputFileParamUsage::from_i32(value);
+                        state.preset_modified = true;
+                    }
+                }
+            });
+
+            widgets::labeled_row(ui, RowLabel::new("输出目录"), |ui| {
+                let mut location = state.preset.output_location.clone();
+                let options = ["输出到原目录".to_owned(), "浏览 ...".to_owned()];
+                let response = widgets::editable_combo(
+                    ui,
+                    "output-location",
+                    &mut location,
+                    &options,
+                    520.0,
+                    "输出到原目录",
+                );
+                if response.changed {
+                    if location == "输出到原目录" {
+                        state.preset.output_location.clear();
+                        // 3FUI `.vb:170-171`：选「输出到原目录」时清空子文件夹起始点。
+                        state.preset.output_location_structure_root.clear();
+                        state.preset_modified = true;
+                    } else if location == "浏览 ..." {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("选择输出位置")
+                            .pick_folder()
+                        {
+                            state.preset.output_location = path.to_string_lossy().into_owned();
+                            state.preset_modified = true;
+                        }
+                    } else {
+                        state.preset.output_location = location;
+                        state.preset_modified = true;
+                    }
+                }
+            });
+
+            // 只读状态（3FUI 无勾选框；该标志由保存逻辑自动置位）。
+            let location = state.preset.output_location.trim();
+            let status = if location.is_empty() {
+                "运行时使用输出位置：未设置（输出到输入文件所在目录）".to_owned()
+            } else {
+                format!("运行时使用输出位置：{location}（保存预设时自动设置，无需勾选）")
+            };
+            ui.add_space(2.0);
+            widgets::wrapped_label(ui, status, theme.text_secondary, theme.font_small);
+
+            widgets::wrapped_label(
+                ui,
+                "要保留子文件夹结构时设置起始点（从根目录开始）右键点击清空",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            widgets::labeled_row(
+                ui,
+                RowLabel::new("保留子文件夹结构起始点"),
+                |ui| {
+                    let mut root = state.preset.output_location_structure_root.clone();
+                    let options = ["浏览 ...".to_owned()];
+                    let response = widgets::editable_combo(
+                        ui,
+                        "output-location-root",
+                        &mut root,
+                        &options,
+                        520.0,
+                        "保留子文件夹结构起始点，输入文件目录的一部分",
+                    );
+                    if response.changed {
+                        if root == "浏览 ..." {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("选择保留子文件夹结构的起始目录")
+                                .pick_folder()
+                            {
+                                state.preset.output_location_structure_root =
+                                    path.to_string_lossy().into_owned();
+                                state.preset_modified = true;
+                            }
+                        } else {
+                            state.preset.output_location_structure_root = root;
+                            state.preset_modified = true;
+                        }
+                    }
+                    // 3FUI `.vb:211-213`：右键点击清空。
+                    if response.response.secondary_clicked() {
+                        state.preset.output_location_structure_root.clear();
+                        state.preset_modified = true;
+                    }
+                },
+            );
+        });
+        ui.add_space(10.0);
+
+        widgets::param_flat_card(ui, |ui| {
+            widgets::param_group_title(ui, "命名方式");
+            widgets::wrapped_label(
+                ui,
+                "新手请保持附加时间戳的自动命名以避免重大损失！",
+                theme.error,
+                theme.font_small,
+            );
+            ui.add_space(4.0);
+
+            widgets::labeled_row(ui, RowLabel::new("自动命名方式"), |ui| {
+                let mut selected = state.preset.auto_naming_option.as_i32().to_string();
+                let options = auto_naming_options();
+                let response =
+                    combo_labeled_field(ui, "auto-naming", &mut selected, &options, 380.0, None);
+                if response.changed {
+                    if let Ok(value) = selected.parse::<i32>() {
+                        state.preset.auto_naming_option = AutoNamingOption::from_i32(value);
+                        state.preset_modified = true;
+                    }
+                }
+            });
+            widgets::labeled_row(ui, RowLabel::new("开头文本"), |ui| {
+                let response = widgets::text_field(
+                    ui,
+                    "naming-prefix",
+                    &mut state.preset.naming_prefix_text,
+                    "输出文件以什么开头",
+                    380.0,
+                );
+                if response.changed() {
+                    state.preset_modified = true;
+                }
+            });
+            widgets::labeled_row(ui, RowLabel::new("替代文件名"), |ui| {
+                let response = widgets::text_field(
+                    ui,
+                    "naming-replacement",
+                    &mut state.preset.naming_replacement_text,
+                    "不使用输入文件的名称，而是使用这里的",
+                    380.0,
+                );
+                if response.changed() {
+                    state.preset_modified = true;
+                }
+            });
+            widgets::labeled_row(ui, RowLabel::new("结尾文本"), |ui| {
+                let response = widgets::text_field(
+                    ui,
+                    "naming-suffix",
+                    &mut state.preset.naming_suffix_text,
+                    "输出文件以什么结尾",
+                    380.0,
+                );
+                if response.changed() {
+                    state.preset_modified = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        widgets::param_flat_card(ui, |ui| {
+            widgets::param_group_title(ui, "文件时间");
+            widgets::wrapped_label(
+                ui,
+                "这些功能在任务结束时由本程序处理，与 ffmpeg 无关",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (label, field) in [
+                    ("保留创建时间", &mut state.preset.naming_keep_creation_time),
+                    (
+                        "保留修改时间",
+                        &mut state.preset.naming_keep_modification_time,
+                    ),
+                    ("保留访问时间", &mut state.preset.naming_keep_access_time),
+                ] {
+                    let response = widgets::param_checkbox(ui, label, field);
+                    if response.changed() {
+                        state.preset_modified = true;
+                    }
+                }
+            });
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::settings::{DataPaths, Settings};
+
+    #[test]
+    fn auto_naming_labels_match_3fui_designer() {
+        let options = auto_naming_options();
+        assert_eq!(options.len(), 13);
+        assert_eq!(options[0].1, "不使用自动命名（危险）");
+        assert_eq!(options[1].1, "附加 _递增时间戳（默认）");
+        assert_eq!(options[2].1, "附加 ~递增数字");
+        assert_eq!(options[3].1, "附加兼容后缀");
+        assert_eq!(options[4].1, "常规压片，附加编码器和质量参数");
+        assert_eq!(options[10].1, "附加 _随机16位数字和字母组合");
+        assert_eq!(options[11].1, "附加 2 位结尾递增序号");
+        assert_eq!(options[12].1, "附加 3 位结尾递增序号");
+        // 值仍是 core 的 0..12（序列化名不变）。
+        for (index, (value, _)) in options.iter().enumerate() {
+            assert_eq!(value, &index.to_string());
+        }
+    }
+
+    #[test]
+    fn output_usage_labels_match_3fui_designer() {
+        let options = output_usage_options();
+        assert_eq!(
+            options
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "常规模式：正常附加输出文件参数",
+                "[高危] 特殊用途：不附加输出文件参数",
+                "[高危] 特殊用途：附加丢弃输出文件参数",
+            ]
+        );
+    }
+
+    #[test]
+    fn suffix_groups_match_3fui_menu() {
+        assert_eq!(VIDEO_SUFFIXES.len(), 11);
+        assert_eq!(AUDIO_SUFFIXES.len(), 11);
+        assert_eq!(IMAGE_SUFFIXES.len(), 9);
+        assert_eq!(COMMON_SUFFIXES, [".mp4", ".mkv"]);
+
+        assert_eq!(
+            VIDEO_SUFFIXES,
+            [
+                ".mp4", ".mkv", ".flv", ".mov", ".webm", ".m2ts", ".wmv", ".avi", ".rmvb", ".ts",
+                ".3gp"
+            ]
+        );
+        assert_eq!(
+            AUDIO_SUFFIXES,
+            [
+                ".mp3", ".aac", ".opus", ".m4a", ".wav", ".flac", ".alac", ".aiff", ".ac3", ".ogg",
+                ".mka"
+            ]
+        );
+        assert_eq!(
+            IMAGE_SUFFIXES,
+            [".png", ".jpg", ".jpeg", ".jxl", ".webp", ".avif", ".bmp", ".gif", ".ico"]
+        );
+        // 3FUI 原菜单不含 m4v；后缀值带点（保存/命令都按 `.mp4` 比较）。
+        let all: Vec<&str> = VIDEO_SUFFIXES
+            .into_iter()
+            .chain(AUDIO_SUFFIXES)
+            .chain(IMAGE_SUFFIXES)
+            .collect();
+        assert!(!all.contains(&".m4v"));
+        assert!(all.iter().all(|suffix| suffix.starts_with('.')));
+    }
+
+    #[test]
+    fn mp4_detection_is_trim_and_dot_insensitive() {
+        for value in [".mp4", "mp4", " .MP4 ", "mp4 ", ".Mp4"] {
+            assert!(container_is_mp4(value), "{value}");
+        }
+        for value in ["", ".mkv", "mp4x", "x.mp4"] {
+            assert!(!container_is_mp4(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn renders_output_page_without_panic() {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-output-ui-test")),
+            Settings::default(),
+        );
+        state.preset.output_container = ".mp4".to_owned();
+        state.preset.output_mp4_faststart = true;
+        state.preset.output_location = std::env::temp_dir().to_string_lossy().into_owned();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(state.preset.runtime_use_output_location);
+    }
+}

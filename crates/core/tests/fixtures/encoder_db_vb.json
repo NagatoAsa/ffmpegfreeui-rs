@@ -1,0 +1,3773 @@
+{
+ "source": "FFmpegFreeUI 6.6.6 视频/音频编码器数据库_v6.vb（MIT），机械解析 + R5 跨平台数据同步（不收录 Windows 硬件 GPU 代际说明）",
+ "video": [
+  {
+   "name": "copy",
+   "description": "复制视频流，不重新编码。",
+   "category": "复制流",
+   "kind": "video",
+   "command_name": "copy",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "-vn",
+   "description": "禁用视频流输出。",
+   "category": "禁用",
+   "kind": "video",
+   "command_name": "-vn",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av2",
+   "description": "",
+   "category": "AV2",
+   "kind": "video",
+   "command_name": "av2",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "avmenc",
+   "description": "",
+   "category": "AV2",
+   "kind": "video",
+   "command_name": "avmenc",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libvvenc",
+   "description": "VVC/H.266 软件编码。",
+   "category": "H.266/VVC",
+   "kind": "video",
+   "command_name": "libvvenc",
+   "preset": [
+    "-preset",
+    "slower 最慢 ~ faster 最快",
+    "faster",
+    [
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libaom-av1",
+   "description": "AOM AV1 软件编码，压缩强、速度慢。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "libaom-av1",
+   "preset": [
+    "-cpu-used",
+    "0 最慢 ~ 8 最快",
+    "5",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "0 main / 1 high / 2 professional",
+    "",
+    [
+     "0",
+     "1",
+     "2"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "psnr 或 ssim",
+    "",
+    [
+     "psnr",
+     "ssim"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuv422p",
+    "yuv444p",
+    "gbrp",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+    "gbrp10le",
+    "gbrp12le",
+    "gray",
+    "gray10le",
+    "gray12le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libsvtav1",
+   "description": "SVT-AV1 软件编码，速度与压缩效率均衡。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "libsvtav1",
+   "preset": [
+    "-preset",
+    "-2 自动；0 最慢 ~ 13 最快",
+    "6",
+    [
+     "-2",
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8",
+     "9",
+     "10",
+     "11",
+     "12",
+     "13"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main",
+    "",
+    [
+     "main"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuv420p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_nvenc",
+   "description": "NVIDIA NVENC AV1 硬件编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_nvenc",
+   "preset": [
+    "-preset",
+    "p7 最慢最好 ~ p1 最快",
+    "p7",
+    [
+     "p7",
+     "p6",
+     "p5",
+     "p4",
+     "p3",
+     "p2",
+     "p1"
+    ]
+   ],
+   "profile": null,
+   "tune": [
+    "-tune",
+    "hq/uhq/ll/ull/lossless",
+    "",
+    [
+     "hq",
+     "uhq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "nv12",
+    "p010le",
+    "yuv444p",
+    "p012le",
+    "nv24",
+    "p016le",
+    "nv16",
+    "p210le",
+    "p212le",
+    "p216le",
+    "yuv444p10msble",
+    "yuv444p12msble",
+    "yuv444p16le",
+    "p410le",
+    "p412le",
+    "p416le",
+    "bgr0",
+    "bgra",
+    "rgb0",
+    "rgba",
+    "x2rgb10le",
+    "x2bgr10le",
+    "gbrp",
+    "gbrp10msble",
+    "gbrp16le",
+    "cuda",
+    "cuarray",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_qsv",
+   "description": "Intel Quick Sync AV1 硬件编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_qsv",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ veryfast 最快",
+    "veryslow",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main",
+    "",
+    [
+     "main"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "p010le",
+    "qsv"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_amf",
+   "description": "AMD AMF AV1 硬件编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_amf",
+   "preset": [
+    "-quality",
+    "high_quality 最好 ~ speed 最快",
+    "high_quality",
+    [
+     "high_quality",
+     "quality",
+     "balanced",
+     "speed"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main",
+    "",
+    [
+     "main"
+    ]
+   ],
+   "tune": [
+    "-usage",
+    "transcoding/low latency/high quality",
+    "",
+    [
+     "transcoding",
+     "ultralowlatency",
+     "lowlatency",
+     "webcam",
+     "high_quality",
+     "lowlatency_high_quality"
+    ]
+   ],
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11",
+    "dxva2_vld",
+    "p010le",
+    "amf",
+    "bgr0",
+    "rgb0",
+    "bgra",
+    "argb",
+    "rgba",
+    "x2bgr10le",
+    "rgbaf16le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_d3d12va",
+   "description": "D3D12VA AV1 硬件编码器占位项。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_d3d12va",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "main/high/professional",
+    "",
+    [
+     "main",
+     "high",
+     "professional"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "d3d12"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_mf",
+   "description": "Windows Media Foundation AV1 编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_mf",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "librav1e",
+   "description": "rav1e AV1 软件编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "librav1e",
+   "preset": [
+    "-speed",
+    "0 最慢 ~ 10 最快",
+    "",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8",
+     "9",
+     "10"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuvj420p",
+    "yuv420p10le",
+    "yuv420p12le",
+    "yuv422p",
+    "yuvj422p",
+    "yuv422p10le",
+    "yuv422p12le",
+    "yuv444p",
+    "yuvj444p",
+    "yuv444p10le",
+    "yuv444p12le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "av1_vulkan",
+   "description": "Vulkan AV1 硬件编码。",
+   "category": "AV1",
+   "kind": "video",
+   "command_name": "av1_vulkan",
+   "preset": [
+    "-quality",
+    "5 最慢 ~ 0 最快",
+    "",
+    [
+     "5",
+     "4",
+     "3",
+     "2",
+     "1",
+     "0"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/high/professional",
+    "",
+    [
+     "main",
+     "high",
+     "professional"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "default/hq/ll/ull/lossless",
+    "",
+    [
+     "default",
+     "hq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libx265",
+   "description": "x265 HEVC 软件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "libx265",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ ultrafast 最快",
+    "slow",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast",
+     "superfast",
+     "ultrafast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/main10/main12/mainstillpicture",
+    "",
+    [
+     "main",
+     "main10",
+     "main12",
+     "mainstillpicture"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "psnr/ssim/grain/fastdecode/zerolatency",
+    "",
+    [
+     "psnr",
+     "ssim",
+     "grain",
+     "fastdecode",
+     "zerolatency",
+     "animation",
+     "stillimage"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuvj420p",
+    "yuv422p",
+    "yuvj422p",
+    "yuv444p",
+    "yuvj444p",
+    "gbrp",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "gbrp10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+    "gbrp12le",
+    "gray",
+    "gray10le",
+    "gray12le",
+    "yuva420p",
+    "yuva420p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_nvenc",
+   "description": "NVIDIA NVENC HEVC 硬件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_nvenc",
+   "preset": [
+    "-preset",
+    "p7 最慢最好 ~ p1 最快",
+    "p7",
+    [
+     "p7",
+     "p6",
+     "p5",
+     "p4",
+     "p3",
+     "p2",
+     "p1"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/main10/rext/mv",
+    "",
+    [
+     "main",
+     "main10",
+     "rext",
+     "mv"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "hq/uhq/ll/ull/lossless",
+    "",
+    [
+     "hq",
+     "uhq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "nv12",
+    "p010le",
+    "yuv444p",
+    "p012le",
+    "nv24",
+    "p016le",
+    "nv16",
+    "p210le",
+    "p212le",
+    "p216le",
+    "yuv444p10msble",
+    "yuv444p12msble",
+    "yuv444p16le",
+    "p410le",
+    "p412le",
+    "p416le",
+    "bgr0",
+    "bgra",
+    "rgb0",
+    "rgba",
+    "x2rgb10le",
+    "x2bgr10le",
+    "gbrp",
+    "gbrp10msble",
+    "gbrp16le",
+    "cuda",
+    "cuarray",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_qsv",
+   "description": "Intel Quick Sync HEVC 硬件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_qsv",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ veryfast 最快",
+    "veryslow",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/main10/mainsp/rext/scc",
+    "",
+    [
+     "main",
+     "main10",
+     "mainsp",
+     "rext",
+     "scc"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "p010le",
+    "p012le",
+    "yuyv422",
+    "y210le",
+    "qsv",
+    "bgra",
+    "x2rgb10le",
+    "vuyx",
+    "xv30le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_amf",
+   "description": "AMD AMF HEVC 硬件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_amf",
+   "preset": [
+    "-quality",
+    "high_quality/quality/balanced/speed",
+    "quality",
+    [
+     "high_quality",
+     "quality",
+     "balanced",
+     "speed"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/main10",
+    "",
+    [
+     "main",
+     "main10"
+    ]
+   ],
+   "tune": [
+    "-usage",
+    "transcoding/low latency/high quality",
+    "",
+    [
+     "transcoding",
+     "ultralowlatency",
+     "lowlatency",
+     "webcam",
+     "high_quality",
+     "lowlatency_high_quality"
+    ]
+   ],
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11",
+    "dxva2_vld",
+    "p010le",
+    "amf",
+    "bgr0",
+    "rgb0",
+    "bgra",
+    "argb",
+    "rgba",
+    "x2bgr10le",
+    "rgbaf16le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_d3d12va",
+   "description": "D3D12VA HEVC 硬件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_d3d12va",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "main/main10",
+    "",
+    [
+     "main",
+     "main10"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "d3d12"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_mf",
+   "description": "Windows Media Foundation HEVC 编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_mf",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hevc_vulkan",
+   "description": "Vulkan HEVC 硬件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "hevc_vulkan",
+   "preset": [
+    "-quality",
+    "5 最慢 ~ 0 最快",
+    "",
+    [
+     "5",
+     "4",
+     "3",
+     "2",
+     "1",
+     "0"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/main10/rext",
+    "",
+    [
+     "main",
+     "main10",
+     "rext"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "default/hq/ll/ull/lossless",
+    "",
+    [
+     "default",
+     "hq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libkvazaar",
+   "description": "Kvazaar HEVC 软件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "libkvazaar",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libsvt_hevc",
+   "description": "SVT-HEVC 软件编码。",
+   "category": "H.265/HEVC",
+   "kind": "video",
+   "command_name": "libsvt_hevc",
+   "preset": [
+    "-preset",
+    "0 最慢 ~ 12 最快",
+    "7",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8",
+     "9",
+     "10",
+     "11",
+     "12"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "1 ~ 4",
+    "",
+    [
+     "1",
+     "2",
+     "3",
+     "4"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "sq/oq/vmaf",
+    "",
+    [
+     "sq",
+     "oq",
+     "vmaf"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuv420p10le",
+    "yuv422p",
+    "yuv422p10le",
+    "yuv444p",
+    "yuv444p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libx264",
+   "description": "x264 H.264 软件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "libx264",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ ultrafast 最快",
+    "slower",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast",
+     "superfast",
+     "ultrafast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "baseline/main/high/high10/high422/high444",
+    "",
+    [
+     "baseline",
+     "main",
+     "high",
+     "high10",
+     "high422",
+     "high444"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "film/animation/grain/stillimage/psnr/ssim/fastdecode/zerolatency",
+    "",
+    [
+     "film",
+     "animation",
+     "grain",
+     "stillimage",
+     "psnr",
+     "ssim",
+     "fastdecode",
+     "zerolatency"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuvj420p",
+    "yuv422p",
+    "yuvj422p",
+    "yuv444p",
+    "yuvj444p",
+    "nv12",
+    "nv16",
+    "nv21",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "nv20le",
+    "gray",
+    "gray10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libx264rgb",
+   "description": "x264 RGB 输入编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "libx264rgb",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ ultrafast 最快",
+    "slower",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast",
+     "superfast",
+     "ultrafast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "high/high444",
+    "",
+    [
+     "high",
+     "high444"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "film/animation/grain/stillimage/psnr/ssim/fastdecode/zerolatency",
+    "",
+    [
+     "film",
+     "animation",
+     "grain",
+     "stillimage",
+     "psnr",
+     "ssim",
+     "fastdecode",
+     "zerolatency"
+    ]
+   ],
+   "pixel_formats": [
+    "bgr0",
+    "bgr24",
+    "rgb24"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libopenh264",
+   "description": "OpenH264，适合基础兼容需求。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "libopenh264",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "constrained_baseline/main/high",
+    "",
+    [
+     "constrained_baseline",
+     "main",
+     "high"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuvj420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_nvenc",
+   "description": "NVIDIA NVENC H.264 硬件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_nvenc",
+   "preset": [
+    "-preset",
+    "p7 最慢最好 ~ p1 最快",
+    "p7",
+    [
+     "p7",
+     "p6",
+     "p5",
+     "p4",
+     "p3",
+     "p2",
+     "p1"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "baseline/main/high/high10/high422/high444p",
+    "",
+    [
+     "baseline",
+     "main",
+     "high",
+     "high10",
+     "high422",
+     "high444p"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "hq/ll/ull/lossless",
+    "",
+    [
+     "hq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "nv12",
+    "p010le",
+    "yuv444p",
+    "p012le",
+    "nv24",
+    "p016le",
+    "nv16",
+    "p210le",
+    "p212le",
+    "p216le",
+    "yuv444p10msble",
+    "yuv444p12msble",
+    "yuv444p16le",
+    "p410le",
+    "p412le",
+    "p416le",
+    "bgr0",
+    "bgra",
+    "rgb0",
+    "rgba",
+    "x2rgb10le",
+    "x2bgr10le",
+    "gbrp",
+    "gbrp10msble",
+    "gbrp16le",
+    "cuda",
+    "cuarray",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_qsv",
+   "description": "Intel Quick Sync H.264 硬件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_qsv",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ veryfast 最快",
+    "veryslow",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "baseline/main/high",
+    "",
+    [
+     "baseline",
+     "main",
+     "high"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "qsv"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_amf",
+   "description": "AMD AMF H.264 硬件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_amf",
+   "preset": [
+    "-quality",
+    "high_quality/quality/balanced/speed",
+    "quality",
+    [
+     "high_quality",
+     "quality",
+     "balanced",
+     "speed"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "main/high/constrained_baseline/constrained_high",
+    "",
+    [
+     "main",
+     "high",
+     "constrained_baseline",
+     "constrained_high"
+    ]
+   ],
+   "tune": [
+    "-usage",
+    "transcoding/low latency/high quality",
+    "",
+    [
+     "transcoding",
+     "ultralowlatency",
+     "lowlatency",
+     "webcam",
+     "high_quality",
+     "lowlatency_high_quality"
+    ]
+   ],
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11",
+    "dxva2_vld",
+    "p010le",
+    "amf",
+    "bgr0",
+    "rgb0",
+    "bgra",
+    "argb",
+    "rgba",
+    "x2bgr10le",
+    "rgbaf16le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_d3d12va",
+   "description": "D3D12VA H.264 硬件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_d3d12va",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "main/high/high10",
+    "",
+    [
+     "main",
+     "high",
+     "high10"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "d3d12"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_mf",
+   "description": "Windows Media Foundation H.264 编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_mf",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "yuv420p",
+    "d3d11"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "h264_vulkan",
+   "description": "Vulkan H.264 硬件编码。",
+   "category": "H.264/AVC",
+   "kind": "video",
+   "command_name": "h264_vulkan",
+   "preset": [
+    "-quality",
+    "5 最慢 ~ 0 最快",
+    "",
+    [
+     "5",
+     "4",
+     "3",
+     "2",
+     "1",
+     "0"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "constrained_baseline/main/high/high444p",
+    "",
+    [
+     "constrained_baseline",
+     "main",
+     "high",
+     "high444p"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "default/hq/ll/ull/lossless",
+    "",
+    [
+     "default",
+     "hq",
+     "ll",
+     "ull",
+     "lossless"
+    ]
+   ],
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "prores_ks",
+   "description": "Apple ProRes，剪辑中间格式。",
+   "category": "ProRes",
+   "kind": "video",
+   "command_name": "prores_ks",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "proxy/lt/standard/hq/4444/4444xq",
+    "",
+    [
+     "auto",
+     "proxy",
+     "lt",
+     "standard",
+     "hq",
+     "4444",
+     "4444xq"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuva444p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "prores_aw",
+   "description": "Apple ProRes，功能较简。",
+   "category": "ProRes",
+   "kind": "video",
+   "command_name": "prores_aw",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuva444p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "prores_ks_vulkan",
+   "description": "Vulkan ProRes 编码。",
+   "category": "ProRes",
+   "kind": "video",
+   "command_name": "prores_ks_vulkan",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "auto/proxy/lt/standard/hq/4444/4444xq",
+    "",
+    [
+     "auto",
+     "proxy",
+     "lt",
+     "standard",
+     "hq",
+     "4444",
+     "4444xq"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libvpx-vp9",
+   "description": "libvpx VP9 软件编码器；速度由 -cpu-used 控制。",
+   "category": "VP9 # VP8",
+   "kind": "video",
+   "command_name": "libvpx-vp9",
+   "preset": [
+    "-cpu-used",
+    "-8 最慢 ~ 8 最快",
+    "",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8"
+    ]
+   ],
+   "profile": null,
+   "tune": [
+    "-tune",
+    "psnr 或 ssim",
+    "",
+    [
+     "psnr",
+     "ssim"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuva420p",
+    "yuv422p",
+    "yuva422p",
+    "yuv440p",
+    "yuv444p",
+    "yuva444p",
+    "yuv420p10le",
+    "yuva420p10le",
+    "yuv422p10le",
+    "yuva422p10le",
+    "yuv440p10le",
+    "yuv444p10le",
+    "yuva444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv440p12le",
+    "yuv444p12le",
+    "yuva444p12le",
+    "gbrp",
+    "gbrap",
+    "gbrp10le",
+    "gbrap10le",
+    "gbrp12le",
+    "gbrap12le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libsvt_vp9",
+   "description": "SVT-VP9 软件编码。",
+   "category": "VP9 # VP8",
+   "kind": "video",
+   "command_name": "libsvt_vp9",
+   "preset": [
+    "-preset",
+    "0 最慢 ~ 9 最快",
+    "",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8",
+     "9"
+    ]
+   ],
+   "profile": null,
+   "tune": [
+    "-tune",
+    "vq/ssim/vmaf",
+    "",
+    [
+     "vq",
+     "ssim",
+     "vmaf"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "vp9_qsv",
+   "description": "Intel Quick Sync VP9 硬件编码。",
+   "category": "VP9 # VP8",
+   "kind": "video",
+   "command_name": "vp9_qsv",
+   "preset": [
+    "-preset",
+    "veryslow 最慢 ~ veryfast 最快",
+    "veryslow",
+    [
+     "veryslow",
+     "slower",
+     "slow",
+     "medium",
+     "fast",
+     "faster",
+     "veryfast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "profile0/profile1/profile2/profile3",
+    "",
+    [
+     "profile0",
+     "profile1",
+     "profile2",
+     "profile3"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "nv12",
+    "p010le",
+    "vuyx",
+    "qsv",
+    "xv30le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libvpx",
+   "description": "libvpx VP8 软件编码器；速度由 -cpu-used 控制。",
+   "category": "VP9 # VP8",
+   "kind": "video",
+   "command_name": "libvpx",
+   "preset": [
+    "-cpu-used",
+    "-16 最慢 ~ 16 最快",
+    "",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8"
+    ]
+   ],
+   "profile": null,
+   "tune": [
+    "-tune",
+    "psnr 或 ssim",
+    "",
+    [
+     "psnr",
+     "ssim"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuva420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "ffv1 -level 3",
+   "description": "FFv1 level 3，推荐的无损存档级别。",
+   "category": "FFv1",
+   "kind": "video",
+   "command_name": "ffv1",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuva420p",
+    "yuva422p",
+    "yuv444p",
+    "yuva444p",
+    "yuv440p",
+    "yuv422p",
+    "yuv411p",
+    "yuv410p",
+    "bgr0",
+    "bgra",
+    "yuv420p16le",
+    "yuv422p16le",
+    "yuv444p16le",
+    "yuv444p9le",
+    "yuv422p9le",
+    "yuv420p9le",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+    "yuva444p16le",
+    "yuva422p16le",
+    "yuva420p16le",
+    "yuva444p12le",
+    "yuva422p12le",
+    "yuva444p10le",
+    "yuva422p10le",
+    "yuva420p10le",
+    "yuva444p9le",
+    "yuva422p9le",
+    "yuva420p9le",
+    "gray16le",
+    "gray",
+    "gbrp9le",
+    "gbrp10le",
+    "gbrp12le",
+    "gbrp14le",
+    "gbrap14le",
+    "gbrap10le",
+    "gbrap12le",
+    "ya8",
+    "gray10le",
+    "gray12le",
+    "gray14le",
+    "gbrp16le",
+    "rgb48le",
+    "gbrap16le",
+    "rgba64le",
+    "gray9le",
+    "yuv420p14le",
+    "yuv422p14le",
+    "yuv444p14le",
+    "yuv440p10le",
+    "yuv440p12le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": [
+    "-level FFv1 级别：3，必要"
+   ]
+  },
+  {
+   "name": "ffv1 -level 1",
+   "description": "FFv1 level 1，旧版兼容选项。",
+   "category": "FFv1",
+   "kind": "video",
+   "command_name": "ffv1",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuva420p",
+    "yuv444p",
+    "bgr0",
+    "bgra",
+    "yuv420p16le",
+    "yuv444p16le",
+    "gray16le",
+    "gray"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": [
+    "-level FFv1 级别：1，必要"
+   ]
+  },
+  {
+   "name": "ffv1_vulkan",
+   "description": "FFv1 Vulkan 硬件编码。",
+   "category": "FFv1",
+   "kind": "video",
+   "command_name": "ffv1_vulkan",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libxeve",
+   "description": "MPEG-5 EVC 软件编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "libxeve",
+   "preset": [
+    "-preset",
+    "placebo 最慢 ~ fast 最快",
+    "",
+    [
+     "placebo",
+     "slow",
+     "medium",
+     "fast"
+    ]
+   ],
+   "profile": [
+    "-profile:v",
+    "baseline/main",
+    "",
+    [
+     "baseline",
+     "main"
+    ]
+   ],
+   "tune": [
+    "-tune",
+    "none/zerolatency/psnr",
+    "",
+    [
+     "none",
+     "zerolatency",
+     "psnr"
+    ]
+   ],
+   "pixel_formats": [
+    "yuv420p",
+    "yuv420p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libxavs",
+   "description": "AVS 软件编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "libxavs",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libxavs2",
+   "description": "AVS2 软件编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "libxavs2",
+   "preset": [
+    "-speed_level",
+    "9 最慢 ~ 0 最快",
+    "",
+    [
+     "9",
+     "8",
+     "7",
+     "6",
+     "5",
+     "4",
+     "3",
+     "2",
+     "1",
+     "0"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libuavs3e",
+   "description": "AVS3 软件编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "libuavs3e",
+   "preset": [
+    "-speed",
+    "0 最慢 ~ 6 最快",
+    "",
+    [
+     "0",
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuv420p10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "liboapv",
+   "description": "APV 软件编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "liboapv",
+   "preset": [
+    "-preset",
+    "placebo 最慢 ~ fastest 最快",
+    "",
+    [
+     "placebo",
+     "slow",
+     "medium",
+     "fast",
+     "fastest"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "gray10le",
+    "yuv422p10le",
+    "yuv422p12le",
+    "yuv444p10le",
+    "yuv444p12le",
+    "yuva444p10le",
+    "yuva444p12le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "apv_vulkan",
+   "description": "Vulkan APV 编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "apv_vulkan",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "vulkan"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "pdv",
+   "description": "Playdate 视频编码。",
+   "category": "其他现代编码",
+   "kind": "video",
+   "command_name": "pdv",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "monob"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "dnxhd",
+   "description": "Avid DNxHD/DNxHR 帧内编码。DNxHD 的分辨率、帧率和码率必须匹配；DNxHR 由所选档位决定。",
+   "category": "DNxHD/DNxHR",
+   "kind": "video",
+   "command_name": "dnxhd",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "dnxhd/dnxhr_lb/dnxhr_sq/dnxhr_hq/dnxhr_hqx/dnxhr_444",
+    "dnxhr_sq",
+    [
+     "dnxhd",
+     "dnxhr_lb",
+     "dnxhr_sq",
+     "dnxhr_hq",
+     "dnxhr_hqx",
+     "dnxhr_444"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "yuv422p",
+    "yuv422p10le",
+    "yuv444p10le",
+    "gbrp10le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "mpeg2video",
+   "description": "MPEG-2 视频，适用于 DVD 和传统广播工作流。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "mpeg2video",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuv422p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "mpeg4",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "mpeg4",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libxvid",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "libxvid",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "rv20",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "rv20",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "rv10",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "rv10",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "wmv2",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "wmv2",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "wmv1",
+   "description": "旧式编码器，仅用于旧设备兼容。",
+   "category": "老旧编码",
+   "kind": "video",
+   "command_name": "wmv1",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "png",
+   "description": "PNG 无损静图。",
+   "category": "PNG",
+   "kind": "image",
+   "command_name": "png",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgba",
+    "rgb48be",
+    "rgba64be",
+    "pal8",
+    "gray",
+    "ya8",
+    "gray16be",
+    "ya16be",
+    "monob"
+   ],
+   "picture_quality": [
+    "-compression_level",
+    "压缩强度：0=最快，9=体积最小",
+    "6"
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "apng",
+   "description": "APNG 动图。",
+   "category": "APNG",
+   "kind": "image",
+   "command_name": "apng",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgba",
+    "rgb48be",
+    "rgba64be",
+    "pal8",
+    "gray",
+    "ya8",
+    "gray16be",
+    "ya16be"
+   ],
+   "picture_quality": [
+    "-compression_level",
+    "压缩强度：0=最快，9=体积最小",
+    "6"
+   ],
+   "required": [
+    "-plays 循环次数：0=无限，1=不循环，必要",
+    "-final_delay 末帧延迟：0~65535"
+   ],
+   "extra_default": []
+  },
+  {
+   "name": "mjpeg",
+   "description": "JPEG/JPG 有损静图。",
+   "category": "JPEG\\JPG",
+   "kind": "image",
+   "command_name": "mjpeg",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuvj420p",
+    "yuvj422p",
+    "yuvj444p",
+    "yuv420p",
+    "yuv422p",
+    "yuv444p"
+   ],
+   "picture_quality": [
+    "-q:v",
+    "质量：1=最清晰，31=最模糊",
+    "2"
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libwebp",
+   "description": "WebP 静图。",
+   "category": "WEBP 静图",
+   "kind": "image",
+   "command_name": "libwebp",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "bgra",
+    "yuv420p",
+    "yuva420p"
+   ],
+   "picture_quality": [
+    "-quality",
+    "质量：0=最模糊，100=最清晰",
+    "75"
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libwebp_anim",
+   "description": "WebP 动图。",
+   "category": "WEBP 动图",
+   "kind": "image",
+   "command_name": "libwebp_anim",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "bgra",
+    "yuv420p",
+    "yuva420p"
+   ],
+   "picture_quality": [
+    "-quality",
+    "质量：0=最模糊，100=最清晰",
+    "75"
+   ],
+   "required": [
+    "-loop 循环次数：0=无限，1=播放一次，必要"
+   ],
+   "extra_default": []
+  },
+  {
+   "name": "gif",
+   "description": "GIF 调色板动图。",
+   "category": "GIF",
+   "kind": "image",
+   "command_name": "gif",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb8",
+    "bgr8",
+    "rgb4_byte",
+    "bgr4_byte",
+    "gray",
+    "pal8"
+   ],
+   "picture_quality": null,
+   "required": [
+    "-loop 循环次数：默认 -1=不循环，0=无限",
+    "传统调色板滤镜：palettegen/paletteuse，已不推荐",
+    "每帧 FCC 晶格调色板滤镜：latticepal 从 FFmpeg 9.1 开始可用：",
+    "    density：每个颜色轴的晶格步数，1~255，默认 20；alpha=1 时上限为 64",
+    "    max_colors：最大调色板颜色数，2~256，默认 256",
+    "    alpha：是否在四维晶格中同时量化 alpha 通道，默认 0/false=关闭，1/true=开启",
+    "    refine：精化方式，默认 none/0=不精化，full/1=使用最终调色板重新扩散整帧误差，residual/2=仅扩散被移除颜色的残差，batched/3=按几何批次交替移除颜色与重新扩散误差",
+    "    dither：抖动方式，默认 floyd_steinberg，none/0=无抖动，bayer/1=8×8 Bayer 有序抖动，blue_noise/2=空隙聚类蓝噪声抖动，floyd_steinberg/3=Floyd-Steinberg 误差扩散"
+   ],
+   "extra_default": []
+  },
+  {
+   "name": "bmp",
+   "description": "BMP 未压缩位图。",
+   "category": "BMP",
+   "kind": "image",
+   "command_name": "bmp",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "bgra",
+    "bgr24",
+    "rgb565le",
+    "rgb555le",
+    "rgb444le",
+    "rgb8",
+    "bgr8",
+    "rgb4_byte",
+    "bgr4_byte",
+    "gray",
+    "pal8",
+    "monob"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libopenjpeg",
+   "description": "OpenJPEG JPEG 2000。",
+   "category": "OpenJPEG",
+   "kind": "image",
+   "command_name": "libopenjpeg",
+   "preset": null,
+   "profile": [
+    "-profile:v",
+    "jpeg2000/cinema2k/cinema4k",
+    "",
+    [
+     "jpeg2000",
+     "cinema2k",
+     "cinema4k"
+    ]
+   ],
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgba",
+    "rgb48le",
+    "rgba64le",
+    "gbrp",
+    "gbrp9le",
+    "gbrp10le",
+    "gbrp12le",
+    "gbrp14le",
+    "gbrp16le",
+    "gray",
+    "ya8",
+    "gray16le",
+    "ya16le",
+    "gray10le",
+    "gray12le",
+    "gray14le",
+    "yuv420p",
+    "yuv422p",
+    "yuva420p",
+    "yuv440p",
+    "yuv444p",
+    "yuva422p",
+    "yuv411p",
+    "yuv410p",
+    "yuva444p",
+    "yuv420p9le",
+    "yuv422p9le",
+    "yuv444p9le",
+    "yuva420p9le",
+    "yuva422p9le",
+    "yuva444p9le",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuva420p10le",
+    "yuva422p10le",
+    "yuva444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+    "yuv420p14le",
+    "yuv422p14le",
+    "yuv444p14le",
+    "yuv420p16le",
+    "yuv422p16le",
+    "yuv444p16le",
+    "yuva420p16le",
+    "yuva422p16le",
+    "yuva444p16le",
+    "xyz12le"
+   ],
+   "picture_quality": [
+    "-q:v",
+    "质量：0.0=有损最大，1.0=无损",
+    ""
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libjxl",
+   "description": "libjxl JPEG XL 静图，使用 -distance 在无损和有损模式间切换。",
+   "category": "JPEG XL",
+   "kind": "image",
+   "command_name": "libjxl",
+   "preset": [
+    "-effort",
+    "编码强度：1=最快，9=最慢/压缩更充分",
+    "7",
+    [
+     "9",
+     "8",
+     "7",
+     "6",
+     "5",
+     "4",
+     "3",
+     "2",
+     "1"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgba",
+    "rgb48le",
+    "rgba64le",
+    "rgbf32le",
+    "rgbaf32le",
+    "gray",
+    "ya8",
+    "gray16le",
+    "ya16le",
+    "grayf32le"
+   ],
+   "picture_quality": [
+    "-distance",
+    "最大 Butteraugli 距离：无损 0 清晰 1~15 模糊",
+    "1"
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libjxl_anim",
+   "description": "libjxl JPEG XL 动图。",
+   "category": "JPEG XL",
+   "kind": "image",
+   "command_name": "libjxl_anim",
+   "preset": [
+    "-effort",
+    "编码强度：1=最快，9=最慢/压缩更充分",
+    "7",
+    [
+     "9",
+     "8",
+     "7",
+     "6",
+     "5",
+     "4",
+     "3",
+     "2",
+     "1"
+    ]
+   ],
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgba",
+    "rgb48le",
+    "rgba64le",
+    "rgbf32le",
+    "rgbaf32le",
+    "gray",
+    "ya8",
+    "gray16le",
+    "ya16le",
+    "grayf32le"
+   ],
+   "picture_quality": [
+    "-distance",
+    "最大 Butteraugli 距离：无损 0 清晰 1~15 模糊",
+    "1"
+   ],
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "jpegls",
+   "description": "JPEG-LS 无损/近无损图片。",
+   "category": "JPEG-LS",
+   "kind": "image",
+   "command_name": "jpegls",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "bgr24",
+    "rgb24",
+    "gray",
+    "gray16le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "libsvtjpegxs",
+   "description": "SVT JPEG XS 帧内编码，使用 -b:v 设置目标码率。",
+   "category": "SVT JPEG XS",
+   "kind": "image",
+   "command_name": "libsvtjpegxs",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "yuv420p",
+    "yuv422p",
+    "yuv444p",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+    "yuv420p14le",
+    "yuv422p14le",
+    "yuv444p14le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "hdr",
+   "description": "Radiance RGBE HDR 图片。",
+   "category": "HDR (Radiance RGBE)",
+   "kind": "image",
+   "command_name": "hdr",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "gbrpf32le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "tiff",
+   "description": "TIFF 静图。",
+   "category": "TIFF",
+   "kind": "image",
+   "command_name": "tiff",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgb24",
+    "rgb48le",
+    "pal8",
+    "rgba",
+    "rgba64le",
+    "gray",
+    "ya8",
+    "gray16le",
+    "ya16le",
+    "monob",
+    "monow",
+    "yuv420p",
+    "yuv422p",
+    "yuv440p",
+    "yuv444p",
+    "yuv410p",
+    "yuv411p"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "dpx",
+   "description": "DPX 图像序列。",
+   "category": "DPX",
+   "kind": "image",
+   "command_name": "dpx",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "gray",
+    "rgb24",
+    "rgba",
+    "abgr",
+    "gray16le",
+    "gray16be",
+    "rgb48le",
+    "rgb48be",
+    "rgba64le",
+    "rgba64be",
+    "gbrp10le",
+    "gbrp10be",
+    "gbrp12le",
+    "gbrp12be"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "exr",
+   "description": "OpenEXR 高动态范围图片。",
+   "category": "OpenEXR",
+   "kind": "image",
+   "command_name": "exr",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "grayf32le",
+    "gbrpf32le",
+    "gbrapf32le"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  },
+  {
+   "name": "qoi",
+   "description": "QOI 无损静图。",
+   "category": "QOI",
+   "kind": "image",
+   "command_name": "qoi",
+   "preset": null,
+   "profile": null,
+   "tune": null,
+   "pixel_formats": [
+    "rgba",
+    "rgb24"
+   ],
+   "picture_quality": null,
+   "required": [],
+   "extra_default": []
+  }
+ ],
+ "audio": [
+  {
+   "private_id": "audio.copy",
+   "display_name": "复制流",
+   "command_name": "copy",
+   "description": "直接复制源音频，不重新编码。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "audio.disable",
+   "display_name": "禁用",
+   "command_name": "-an",
+   "description": "不输出音频流。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "aac.native",
+   "display_name": "AAC",
+   "command_name": "aac",
+   "description": "FFmpeg 原生 AAC；包含 NMR 的新版构建默认使用 NMR，可用 -aac_coder 切换算法。",
+   "quality_params": [
+    [
+     "-q:a",
+     "可变质量：0.1~2.0 常用；越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 128k/192k/320k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-aac_coder",
+     "nmr/twoloop/fast",
+     "编码算法：nmr=默认，twoloop=旧版质量优先，fast=旧版速度优先",
+     ""
+    ],
+    [
+     "-aac_nmr_speed",
+     "0~4",
+     "NMR 搜索速度：0=最慢且质量最高，4=最快",
+     ""
+    ],
+    [
+     "-aac_rc",
+     "cbr/abr",
+     "仅用于 NMR 的目标码率模式：cbr=恒定码率（默认），abr=平均码率；配合 -b:a",
+     ""
+    ],
+    [
+     "-aac_ms",
+     "auto/0/1",
+     "M/S 立体声：auto=自动，0=关闭，1=强制",
+     ""
+    ],
+    [
+     "-aac_is",
+     "0/1",
+     "强度立体声，默认 1",
+     ""
+    ],
+    [
+     "-aac_pns",
+     "0/1",
+     "感知噪声替代，低码率时可能有益",
+     ""
+    ],
+    [
+     "-aac_tns",
+     "0/1",
+     "时域噪声整形",
+     ""
+    ],
+    [
+     "-aac_pce",
+     "0/1",
+     "写入 PCE 声道配置",
+     ""
+    ],
+    [
+     "-aac_allow_71wide",
+     "0/1",
+     "允许 7.1(wide) 声道布局不使用 PCE",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：fltp；采样率：7.35~96 kHz 的标准 AAC 档位。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "aac.nmr",
+   "display_name": "NMR AAC",
+   "command_name": "aac",
+   "description": "FFmpeg 原生 AAC，显式选择 NMR 模式；需要支持 -aac_coder nmr 的 FFmpeg。",
+   "quality_params": [
+    [
+     "-q:a",
+     "可变质量：0.1~2.0 常用；越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 96k/128k/192k/320k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-aac_nmr_speed",
+     "0~4",
+     "NMR 搜索速度：0=最慢且质量最高，4=最快",
+     ""
+    ],
+    [
+     "-aac_rc",
+     "cbr/abr",
+     "仅用于 NMR 的目标码率模式：cbr=恒定码率（默认），abr=平均码率；配合 -b:a",
+     ""
+    ],
+    [
+     "-aac_ms",
+     "auto/0/1",
+     "M/S 立体声：auto=自动，0=关闭，1=强制",
+     ""
+    ],
+    [
+     "-aac_is",
+     "0/1",
+     "强度立体声，默认 1",
+     ""
+    ],
+    [
+     "-aac_pns",
+     "0/1",
+     "感知噪声替代，低码率时可能有益",
+     ""
+    ],
+    [
+     "-aac_tns",
+     "0/1",
+     "时域噪声整形",
+     ""
+    ],
+    [
+     "-aac_pce",
+     "0/1",
+     "写入 PCE 声道配置",
+     ""
+    ],
+    [
+     "-aac_allow_71wide",
+     "0/1",
+     "允许 7.1(wide) 声道布局不使用 PCE",
+     ""
+    ]
+   ],
+   "extra_default_params": [
+    [
+     "-aac_coder",
+     "nmr",
+     "固定使用 NMR",
+     "nmr"
+    ]
+   ],
+   "support_note": "输入：fltp；采样率：7.35~96 kHz 的标准 AAC 档位。",
+   "legacy_command_text": "nmraac|aac -aac_coder nmr|aac -aac_coder:a nmr"
+  },
+  {
+   "private_id": "aac.fdk",
+   "display_name": "FDK AAC",
+   "command_name": "libfdk_aac",
+   "description": "Fraunhofer FDK AAC；需要含 libfdk_aac 的 FFmpeg。",
+   "quality_params": [
+    [
+     "-vbr",
+     "质量模式：0=关闭；1~5，越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 64k/96k/128k/192k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-afterburner",
+     "0/1",
+     "质量后处理，默认 1",
+     ""
+    ],
+    [
+     "-signaling",
+     "default/implicit/explicit_sbr/explicit_hierarchical",
+     "SBR/PS 信令：default=自动，implicit=兼容，explicit_sbr=显式 SBR，explicit_hierarchical=分层",
+     ""
+    ],
+    [
+     "-latm",
+     "0/1",
+     "输出 LATM/LOAS",
+     ""
+    ],
+    [
+     "-frame_length",
+     "-1/1024",
+     "AAC 帧长：-1=自动",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16；采样率：8~96 kHz；声道布局包括 mono、stereo、5.1、7.1、7.1(wide) 和 5.1.2(back)。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "aac.fdk.xhe",
+   "display_name": "FDK xHE-AAC",
+   "command_name": "libfdk_xhe_aac",
+   "description": "Fraunhofer FDK xHE-AAC；需要含 libfdk_xhe_aac 的 FFmpeg。",
+   "quality_params": [
+    [
+     "-vbr",
+     "VBR 模式：-1=默认；0~6",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 32k/64k/96k/128k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-live_loudness_level",
+     "-31~-10 LUFS",
+     "实时编码目标响度；未设置时实时编码使用 -24 LUFS",
+     ""
+    ],
+    [
+     "-rap_interval",
+     "时长，如 1s/2s",
+     "随机访问点间隔，默认 -0.000001 秒",
+     ""
+    ],
+    [
+     "-stream_id",
+     "-1/0~65535",
+     "同一自适应集内的流唯一 ID，默认 -1",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：flt；采样率：44.1/48 kHz；声道：mono/stereo。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "aac.fdk.he",
+   "display_name": "FDK AAC HE",
+   "command_name": "libfdk_aac",
+   "description": "HE-AAC，适合低码率 mono/stereo。",
+   "quality_params": [
+    [
+     "-vbr",
+     "质量模式：0=关闭；1~5，越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：低码率常用 24k~96k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-afterburner",
+     "0/1",
+     "质量后处理，默认 1",
+     ""
+    ],
+    [
+     "-signaling",
+     "default/implicit/explicit_sbr/explicit_hierarchical",
+     "SBR/PS 信令：default=自动，implicit=兼容，explicit_sbr=显式 SBR，explicit_hierarchical=分层",
+     ""
+    ],
+    [
+     "-latm",
+     "0/1",
+     "输出 LATM/LOAS",
+     ""
+    ]
+   ],
+   "extra_default_params": [
+    [
+     "-profile:a",
+     "aac_he",
+     "固定为 HE-AAC",
+     "aac_he"
+    ]
+   ],
+   "support_note": "输入：s16；采样率：8~96 kHz；推荐 mono/stereo。",
+   "legacy_command_text": "libfdk_aac -profile:a aac_he"
+  },
+  {
+   "private_id": "aac.fdk.hev2",
+   "display_name": "FDK AAC HE v2",
+   "command_name": "libfdk_aac",
+   "description": "HE-AAC v2，适合极低码率立体声。",
+   "quality_params": [
+    [
+     "-vbr",
+     "质量模式：0=关闭；1~5，越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：常用 16k~64k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-afterburner",
+     "0/1",
+     "质量后处理，默认 1",
+     ""
+    ],
+    [
+     "-signaling",
+     "default/implicit/explicit_sbr/explicit_hierarchical",
+     "SBR/PS 信令：default=自动，implicit=兼容，explicit_sbr=显式 SBR，explicit_hierarchical=分层",
+     ""
+    ],
+    [
+     "-latm",
+     "0/1",
+     "输出 LATM/LOAS",
+     ""
+    ]
+   ],
+   "extra_default_params": [
+    [
+     "-profile:a",
+     "aac_he_v2",
+     "固定为 HE-AAC v2",
+     "aac_he_v2"
+    ]
+   ],
+   "support_note": "输入：s16；采样率：8~96 kHz；推荐 stereo。",
+   "legacy_command_text": "libfdk_aac -profile:a aac_he_v2"
+  },
+  {
+   "private_id": "aac.audiotoolbox",
+   "display_name": "AudioToolbox AAC",
+   "command_name": "aac_at",
+   "description": "Apple AudioToolbox AAC 编码器。",
+   "quality_params": [
+    [
+     "-q:a",
+     "可变质量：配合 -aac_at_mode auto/vbr；0=最高，14=最低",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 128k/192k/256k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-aac_at_mode",
+     "auto/cbr/abr/cvbr/vbr",
+     "码率模式：vbr 配合 -q:a；cbr/abr/cvbr 配合 -b:a；auto 有 -q:a 时用 VBR，否则用 CBR",
+     ""
+    ],
+    [
+     "-aac_at_quality",
+     "0~2",
+     "质量/速度级别；0=默认",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/u8；声道布局包括 mono、stereo、5.1(side) 和 7.1(wide)。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "aac.mediafoundation",
+   "display_name": "Media Foundation AAC",
+   "command_name": "aac_mf",
+   "description": "Windows Media Foundation AAC 编码器。",
+   "quality_params": [
+    [
+     "-b:a",
+     "目标码率：如 128k/192k/256k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s16；实际编码能力由系统 Media Foundation 组件决定。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "mp3.lame",
+   "display_name": "LAME MP3",
+   "command_name": "libmp3lame",
+   "description": "MP3 已无法满足音质佬的有损高音质，建议考虑 AAC。",
+   "quality_params": [
+    [
+     "-q:a",
+     "可变质量：0=最高，9=最低；常用 0~4",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：如 128k/192k/320k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-abr",
+     "0/1",
+     "平均码率：设为 1 后配合 -b:a",
+     ""
+    ],
+    [
+     "-joint_stereo",
+     "0/1",
+     "联合立体声，适合中低码率",
+     ""
+    ],
+    [
+     "-reservoir",
+     "0/1",
+     "启用比特储备，允许帧间分配码率",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16p/fltp/s32p；采样率：8~48 kHz；mono/stereo。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "mp3.mediafoundation",
+   "display_name": "Media Foundation MP3",
+   "command_name": "mp3_mf",
+   "description": "Windows Media Foundation MP3 编码器。",
+   "quality_params": [
+    [
+     "-b:a",
+     "目标码率：如 128k/192k/320k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s16；实际编码能力由系统 Media Foundation 组件决定。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "opus.libopus",
+   "display_name": "Opus",
+   "command_name": "libopus",
+   "description": "现代网络音频编码，在有损小体积音频中质量最高，需要注意目标设备和应用是否支持，如果要编码超过立体声的声道需要显式声明。",
+   "quality_params": [
+    [
+     "-b:a",
+     "目标码率：语音 24k~64k；音乐 96k~256k；最高约 512k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-vbr",
+     "off/on/constrained",
+     "码率模式：off=固定，on=可变（默认），constrained=受限可变",
+     ""
+    ],
+    [
+     "-application",
+     "voip/audio/lowdelay",
+     "用途：voip=语音，audio=音乐，lowdelay=低延迟",
+     ""
+    ],
+    [
+     "-frame_duration",
+     "2.5~120 ms",
+     "帧长，默认 20 ms；越短延迟越低、效率越差",
+     ""
+    ],
+    [
+     "-packet_loss",
+     "0~100 (%)",
+     "预期丢包率，用于鲁棒性优化",
+     ""
+    ],
+    [
+     "-fec",
+     "0/1",
+     "带内前向纠错；丢包率大于 0 时才有意义",
+     ""
+    ],
+    [
+     "-dtx",
+     "0/1",
+     "静音时减少发送",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/flt；采样率：8/12/16/24/48 kHz。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "flac.native",
+   "display_name": "FLAC",
+   "command_name": "flac",
+   "description": "无损压缩，适合音乐归档。",
+   "quality_params": [
+    [
+     "-compression_level",
+     "压缩强度：0=最快、体积较大；12=最慢、体积较小",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-lpc_type",
+     "none/fixed/levinson/cholesky",
+     "LPC：none=不用，fixed=固定预测，levinson/cholesky=更充分搜索",
+     ""
+    ],
+    [
+     "-min_partition_order",
+     "-1/0~8",
+     "最小分区阶数，-1=自动",
+     ""
+    ],
+    [
+     "-max_partition_order",
+     "-1/0~8",
+     "最大分区阶数，-1=自动",
+     ""
+    ],
+    [
+     "-ch_mode",
+     "auto/indep/left_side/right_side/mid_side",
+     "立体声去相关：auto=自动，indep=独立，mid_side=中侧",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/s32。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "alac.native",
+   "display_name": "ALAC",
+   "command_name": "alac",
+   "description": "Apple 无损音频，适合苹果设备。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-min_prediction_order",
+     "1~30",
+     "最小预测阶数；越高搜索越充分",
+     ""
+    ],
+    [
+     "-max_prediction_order",
+     "1~30",
+     "最大预测阶数；越高搜索越充分",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16p/s32p；声道布局包括 mono、stereo、5.1、6.1(back) 和 7.1(wide)。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "alac.audiotoolbox",
+   "display_name": "AudioToolbox ALAC",
+   "command_name": "alac_at",
+   "description": "Apple AudioToolbox ALAC 无损编码器。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-aac_at_mode",
+     "auto/cbr/abr/cvbr/vbr",
+     "码率模式：vbr 配合 -q:a；cbr/abr/cvbr 配合 -b:a；auto 有 -q:a 时用 VBR，否则用 CBR",
+     ""
+    ],
+    [
+     "-aac_at_quality",
+     "0~2",
+     "质量/速度级别；0=默认",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/u8。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.s16le",
+   "display_name": "WAV 16bit",
+   "command_name": "pcm_s16le",
+   "description": "未压缩 16-bit PCM WAV；码率由采样率、位深和声道数决定。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s16。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.s24le",
+   "display_name": "WAV 24bit",
+   "command_name": "pcm_s24le",
+   "description": "未压缩 24-bit PCM，常用于制作中间文件。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s32；输出：24-bit PCM。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.s32le",
+   "display_name": "WAV 32bit",
+   "command_name": "pcm_s32le",
+   "description": "未压缩 32-bit PCM，适合高精度中间文件。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s32。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.s64le",
+   "display_name": "WAV 64bit",
+   "command_name": "pcm_s64le",
+   "description": "未压缩 64-bit PCM，体积很大，仅适合特殊流程。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s64。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.f32le",
+   "display_name": "WAV 32bit Float",
+   "command_name": "pcm_f32le",
+   "description": "未压缩 32 位浮点 PCM WAV，常用于音频处理中间文件。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：flt。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.f64le",
+   "display_name": "WAV 64bit Float",
+   "command_name": "pcm_f64le",
+   "description": "未压缩 64 位浮点 PCM WAV。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：dbl。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.alaw.audiotoolbox",
+   "display_name": "AudioToolbox PCM A-law",
+   "command_name": "pcm_alaw_at",
+   "description": "AudioToolbox G.711 A-law，固定 8-bit 对数量化 PCM。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-aac_at_mode",
+     "auto/cbr/abr/cvbr/vbr",
+     "码率模式：vbr 配合 -q:a；cbr/abr/cvbr 配合 -b:a；auto 有 -q:a 时用 VBR，否则用 CBR",
+     ""
+    ],
+    [
+     "-aac_at_quality",
+     "0~2",
+     "质量/速度级别；0=默认",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/u8。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "pcm.mulaw.audiotoolbox",
+   "display_name": "AudioToolbox PCM mu-law",
+   "command_name": "pcm_mulaw_at",
+   "description": "AudioToolbox G.711 mu-law，固定 8-bit 对数量化 PCM。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-aac_at_mode",
+     "auto/cbr/abr/cvbr/vbr",
+     "码率模式：vbr 配合 -q:a；cbr/abr/cvbr 配合 -b:a；auto 有 -q:a 时用 VBR，否则用 CBR",
+     ""
+    ],
+    [
+     "-aac_at_quality",
+     "0~2",
+     "质量/速度级别；0=默认",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/u8。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "ac3.native",
+   "display_name": "ATSC A/52A (AC3)",
+   "command_name": "ac3",
+   "description": "AC-3，适合 DVD、电视和家庭影院兼容。",
+   "quality_params": [
+    [
+     "-b:a",
+     "固定码率：192k~640k，最高 640k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-dialnorm",
+     "-31~-1 dB",
+     "对白归一化；常用 -31，不主动衰减",
+     ""
+    ],
+    [
+     "-dmix_mode",
+     "notindicated/ltrt/loro/dplii",
+     "立体声下混：ltrt=Lt/Rt，loro=Lo/Ro，dplii=Pro Logic II",
+     ""
+    ],
+    [
+     "-dsur_mode",
+     "notindicated/on/off",
+     "Dolby Surround 标记",
+     ""
+    ],
+    [
+     "-stereo_rematrixing",
+     "0/1",
+     "立体声重矩阵，通常保持开启",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：fltp；采样率：32/44.1/48 kHz；声道：mono 至 5.1。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "ac3.mediafoundation",
+   "display_name": "Media Foundation AC-3",
+   "command_name": "ac3_mf",
+   "description": "Windows Media Foundation AC-3 编码器。",
+   "quality_params": [
+    [
+     "-b:a",
+     "目标码率：如 192k/384k/640k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入和能力由系统 Media Foundation 组件决定。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "eac3.native",
+   "display_name": "ATSC A/52B (EAC3)",
+   "command_name": "eac3",
+   "description": "E-AC-3，AC-3 的扩展格式，适合流媒体和高码率。",
+   "quality_params": [
+    [
+     "-b:a",
+     "固定码率：常用 384k~1536k；更高值取决于封装和播放器",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-dialnorm",
+     "-31~-1 dB",
+     "对白归一化；常用 -31，不主动衰减",
+     ""
+    ],
+    [
+     "-dmix_mode",
+     "notindicated/ltrt/loro/dplii",
+     "立体声下混：ltrt=Lt/Rt，loro=Lo/Ro，dplii=Pro Logic II",
+     ""
+    ],
+    [
+     "-dsur_mode",
+     "notindicated/on/off",
+     "Dolby Surround 标记",
+     ""
+    ],
+    [
+     "-stereo_rematrixing",
+     "0/1",
+     "立体声重矩阵，通常保持开启",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：fltp；采样率：32/44.1/48 kHz；声道：mono 至 5.1。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "dts.dca",
+   "display_name": "DTS Coherent Acoustics",
+   "command_name": "dca",
+   "description": "DTS 编码器；实验性实现，必要时加 -strict -2。",
+   "quality_params": [
+    [
+     "-b:a",
+     "固定码率：常用 768k~1536k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-dca_adpcm",
+     "0/1",
+     "ADPCM 模式，仅特殊兼容场景使用",
+     ""
+    ],
+    [
+     "-strict",
+     "-2",
+     "允许实验性编码器",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s32；采样率：8~48 kHz；声道：mono、stereo、quad(side)、5.0(side)、5.1(side)。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "truehd.native",
+   "display_name": "TrueHD",
+   "command_name": "truehd",
+   "description": "Dolby TrueHD 无损编码器；实验性实现，必要时加 -strict -2。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-max_interval",
+     "8~128",
+     "新 header 最大间隔帧数；越大 header 越少",
+     ""
+    ],
+    [
+     "-lpc_type",
+     "levinson/cholesky",
+     "LPC 算法；cholesky 搜索更充分",
+     ""
+    ],
+    [
+     "-prediction_order",
+     "estimation/search",
+     "预测阶数选择方法，默认 estimation",
+     ""
+    ],
+    [
+     "-strict",
+     "-2",
+     "允许实验性编码器",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16p/s32p；采样率：44.1~192 kHz；声道：mono 至 5.1。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "mlp.native",
+   "display_name": "Meridian Lossless Packing (MLP)",
+   "command_name": "mlp",
+   "description": "MLP 无损编码，常用于 DVD-Audio；实验性实现。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-max_interval",
+     "8~128",
+     "新帧头的最大间隔，默认 16 帧",
+     ""
+    ],
+    [
+     "-lpc_type",
+     "levinson/cholesky",
+     "LPC 算法，默认 levinson",
+     ""
+    ],
+    [
+     "-prediction_order",
+     "estimation/search",
+     "预测阶数选择方法，默认 estimation",
+     ""
+    ]
+   ],
+   "extra_default_params": [
+    [
+     "-strict:a",
+     "-2",
+     "允许实验性音频编码器",
+     "-2"
+    ]
+   ],
+   "support_note": "输入：s16p/s32p；采样率：44.1/48/88.2/96/176.4/192 kHz；最多 5.1 声道。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "speex.libspeex",
+   "display_name": "Speex",
+   "command_name": "libspeex",
+   "description": "面向语音的有损编码。",
+   "quality_params": [
+    [
+     "-cbr_quality",
+     "0~10",
+     "CBR 质量，默认 8",
+     ""
+    ],
+    [
+     "-q:a",
+     "0~10",
+     "VBR 质量",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率，与 -abr 1 配合可启用平均码率模式",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-abr",
+     "0/1",
+     "平均码率模式，默认关闭",
+     ""
+    ],
+    [
+     "-vad",
+     "0/1",
+     "语音活动检测",
+     ""
+    ],
+    [
+     "-dtx",
+     "0/1",
+     "静音时减少发送",
+     ""
+    ],
+    [
+     "-frames_per_packet",
+     "1~8",
+     "每个数据包的帧数，默认 1",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16；采样率：8/16/32 kHz；mono/stereo。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "ilbc.audiotoolbox",
+   "display_name": "AudioToolbox iLBC",
+   "command_name": "ilbc_at",
+   "description": "AudioToolbox iLBC，低码率语音编码。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-aac_at_mode",
+     "auto/cbr/abr/cvbr/vbr",
+     "码率模式：vbr 配合 -q:a；cbr/abr/cvbr 配合 -b:a；auto 有 -q:a 时用 VBR，否则用 CBR",
+     ""
+    ],
+    [
+     "-aac_at_quality",
+     "0~2",
+     "质量/速度级别；0=默认",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16/u8。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "tta.native",
+   "display_name": "True Audio",
+   "command_name": "tta",
+   "description": "TTA 无损音频编码器。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：u8/s16/s32。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "vorbis.libvorbis",
+   "display_name": "Vorbis (ogg)",
+   "command_name": "libvorbis",
+   "description": "OGG 音频，在一些轻框架游戏上和特殊场景用到，但是个人没事别用。",
+   "quality_params": [
+    [
+     "-q:a",
+     "可变质量：-1~10；越高越清晰、体积越大",
+     "",
+     ""
+    ],
+    [
+     "-b:a",
+     "目标码率：未设置 -q:a 时用于码率控制",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-iblock",
+     "-15~0",
+     "瞬态块偏置；越低越强调瞬态保护",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：fltp。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "ra.real144",
+   "display_name": "RealAudio 1.0 (14.4K)",
+   "command_name": "real_144",
+   "description": "仅用于旧 RealAudio 兼容；固定 14.4k。",
+   "quality_params": [],
+   "special_params": [],
+   "extra_default_params": [],
+   "support_note": "输入：s16；采样率：8 kHz；单声道。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "wavpack.native",
+   "display_name": "WavPack",
+   "command_name": "wavpack",
+   "description": "WavPack 无损/混合编码；默认无损，混合模式请使用自定义参数。",
+   "quality_params": [],
+   "special_params": [
+    [
+     "-joint_stereo",
+     "0/1/auto",
+     "联合立体声：auto=自动",
+     ""
+    ],
+    [
+     "-optimize_mono",
+     "0/1",
+     "仅对单声道有效",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：u8p/s16p/s32p/fltp。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "mp2.twolame",
+   "display_name": "LAME MP2",
+   "command_name": "libtwolame",
+   "description": "MP2，旧广播等。",
+   "quality_params": [
+    [
+     "-b:a",
+     "固定码率：常用 128k~384k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-mode",
+     "auto/stereo/joint_stereo/dual_channel/mono",
+     "声道模式：auto=自动，joint_stereo=联合立体声，dual_channel=双单声道",
+     ""
+    ],
+    [
+     "-psymodel",
+     "-1/0~4",
+     "心理声学模型；-1=自动，数值越高越复杂",
+     ""
+    ],
+    [
+     "-error_protection",
+     "0/1",
+     "CRC 错误保护，略增体积",
+     ""
+    ],
+    [
+     "-energy_levels",
+     "0/1",
+     "写入能量级别信息",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：flt/fltp/s16/s16p；采样率：16~48 kHz；mono/stereo。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "amr.nb.opencore",
+   "display_name": "AMR-NB",
+   "command_name": "libopencore_amrnb",
+   "description": "AMR-NB 窄带语音编码器。",
+   "quality_params": [
+    [
+     "-b:a",
+     "离散码率：4.75k/5.15k/5.9k/6.7k/7.4k/7.95k/10.2k/12.2k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-dtx",
+     "0/1",
+     "静音时发送舒适噪声以降低码率",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16；通常为 8 kHz mono。",
+   "legacy_command_text": ""
+  },
+  {
+   "private_id": "amr.wb.vo",
+   "display_name": "AMR-WB",
+   "command_name": "libvo_amrwbenc",
+   "description": "AMR-WB 宽带语音编码器。",
+   "quality_params": [
+    [
+     "-b:a",
+     "离散码率：6.6k/8.85k/12.65k/14.25k/15.85k/18.25k/19.85k/23.05k/23.85k",
+     "",
+     ""
+    ]
+   ],
+   "special_params": [
+    [
+     "-dtx",
+     "0/1",
+     "静音时发送舒适噪声以降低码率",
+     ""
+    ]
+   ],
+   "extra_default_params": [],
+   "support_note": "输入：s16；通常为 16 kHz mono。",
+   "legacy_command_text": ""
+  }
+ ]
+}

@@ -1,0 +1,3456 @@
+//! 通用表单控件与数据表格封装（Task 25；研究 `ui-pages.md` §8.1/§8.2/§8.4）。
+//!
+//! 目标：页面代码只组合这里的高层控件，不重复实现"标签 + 参数名 + 提示 + 输入/下拉/开关"
+//! 等样板布局；所有颜色/尺寸走 [`crate::theme`]，控件外观在整站保持一致。
+//!
+//! 主要入口：
+//! - 表单行：[`labeled_row`]、[`text_field`]、[`combo_field`]、[`checkbox_field`]、
+//!   [`switch_field`]、[`slider_field`]、[`multiline_field`]；
+//! - 表格：[`dyn_table`] / [`dyn_table_with_menu`]（基于 `egui_extras::TableBuilder`）；
+//! - 列表：[`editable_list`]；
+//! - 中文排版：[`ellipsize`]、[`cjk_layout_job`]、[`wrapped_label`]；
+//! - 页面容器：[`page_scroll`]、[`card`]、[`section_title`]、[`page_header`]；
+//! - 浮层：[`show_notifications`]（浮动通知）、[`show_confirm_modal`]（暗色确认模态）、
+//!   [`floating_tip`]；
+//! - 按钮与标记：[`primary_button`]、[`secondary_button`]、[`danger_button`]、
+//!   [`toolbar_button`]、[`chip`]。
+
+use std::collections::VecDeque;
+
+use eframe::egui;
+use egui_extras::{Column, TableBuilder, TableRow};
+
+use crate::events::{ConfirmDialog, ErrorDialog, ErrorGuide, NoticeSnoozeChoice, Notification};
+use crate::state::nav_filter_matches;
+use crate::theme::{self, Theme};
+
+/// 表单标签列基准宽度（研究：label 左 200 / 自适应）。
+pub const LABEL_WIDTH: f32 = 200.0;
+/// 普通输入框默认宽度。
+pub const FIELD_WIDTH: f32 = 220.0;
+/// 下拉框默认宽度。
+pub const COMBO_WIDTH: f32 = 200.0;
+/// 多行文本默认高度（行数）。
+pub const MULTILINE_ROWS: usize = 4;
+/// 空选项显示文本。
+pub const EMPTY_LABEL: &str = "（空）";
+
+/// 取当前主题（由 `Theme::apply` 写入 egui Context）。
+#[inline]
+fn theme(ui: &egui::Ui) -> Theme {
+    theme::current(ui.ctx())
+}
+
+/// 输入框视觉（token：input bg/border/focus + placeholder）。
+fn apply_input_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    let visuals = ui.visuals_mut();
+    visuals.extreme_bg_color = theme.input_bg;
+    visuals.text_edit_bg_color = Some(theme.input_bg);
+    visuals.weak_text_color = Some(theme.placeholder);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.input_border);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.input_border);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.input_border_focus);
+}
+
+/// 在输入框作用域内应用 token 视觉。
+fn input_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let theme = theme(ui);
+    ui.scope(|ui| {
+        apply_input_visuals(ui, &theme);
+        add(ui)
+    })
+    .inner
+}
+
+/// 下拉弹层项视觉（背景/边框由全局 window_fill/window_stroke 提供）。
+///
+/// `pub(crate)`：所有直接使用 `egui::ComboBox` 的页面/弹窗都应调用，保证选中项文字
+/// 使用 `dropdown_selected_text`（深 #FFFFFF / 浅 #373737）。
+pub(crate) fn apply_popup_item_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    let visuals = ui.visuals_mut();
+    visuals.override_text_color = Some(theme.dropdown_item_text);
+    visuals.selection.bg_fill = theme.dropdown_item_selected;
+    // 审查 Critical：egui 0.37 `Style::interact_selectable()` 用 `selection.stroke` 作为
+    // 选中项文字色；此前设为 NONE 导致打开下拉后当前项文字透明。这里必须给不透明文字色。
+    visuals.selection.stroke = egui::Stroke::new(1.0, theme.dropdown_selected_text);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    visuals.widgets.hovered.weak_bg_fill = theme.dropdown_item_hover;
+    visuals.widgets.active.weak_bg_fill = theme.dropdown_item_selected;
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme.dropdown_selected_text);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme.dropdown_selected_text);
+    ui.spacing_mut().interact_size.y = theme.dropdown_item_height;
+    ui.spacing_mut().button_padding = egui::vec2(theme.dropdown_padding, 4.0);
+}
+
+/// 字段操作结果：响应 + 值是否变化。
+#[derive(Debug, Clone)]
+pub struct FieldResponse {
+    /// 控件响应（可继续 `.on_hover_text()` 等）。
+    pub response: egui::Response,
+    /// 值是否发生变化。
+    pub changed: bool,
+}
+
+impl FieldResponse {
+    /// 值是否变化。
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+}
+
+impl std::ops::Deref for FieldResponse {
+    type Target = egui::Response;
+
+    fn deref(&self) -> &Self::Target {
+        &self.response
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 表单行
+// ---------------------------------------------------------------------------
+
+/// 表单行标签：主文本 + 可选参数名注解（如 `-c:v`）+ 可选提示。
+#[derive(Debug, Clone)]
+pub struct RowLabel<'a> {
+    /// 主文本。
+    pub text: &'a str,
+    /// 参数名/命令行标注（弱化小字，显示在主文本右侧）。
+    pub param: Option<&'a str>,
+    /// 悬停提示。
+    pub tooltip: Option<&'a str>,
+}
+
+impl<'a> RowLabel<'a> {
+    /// 只带主文本的标签。
+    #[must_use]
+    pub fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            param: None,
+            tooltip: None,
+        }
+    }
+
+    /// 增加参数名注解。
+    #[must_use]
+    pub fn param(mut self, param: &'a str) -> Self {
+        self.param = Some(param);
+        self
+    }
+
+    /// 增加悬停提示。
+    #[must_use]
+    pub fn tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+}
+
+impl<'a> From<&'a str> for RowLabel<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::new(text)
+    }
+}
+
+/// 一行表单：左侧标签（200px/自适应 + 参数名注解 + tooltip）+ 右侧控件，行高 42。
+pub fn labeled_row<'a>(
+    ui: &mut egui::Ui,
+    label: impl Into<RowLabel<'a>>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let label = label.into();
+    let theme = theme(ui);
+    let row_height = theme.row_height;
+    let mut row_response = ui
+        .horizontal(|ui| {
+            let available = ui.available_width();
+            let label_width = LABEL_WIDTH.min((available - 140.0).max(80.0));
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_width, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(egui::Label::new(label.text).truncate());
+                    if let Some(param) = label.param {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(param)
+                                .size((theme.font_small - 1.0).max(10.0))
+                                .monospace()
+                                .color(theme.text_weak),
+                        ));
+                    }
+                },
+            );
+            let content_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(content_width, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                add_contents,
+            );
+        })
+        .response;
+    if let Some(tooltip) = label.tooltip {
+        row_response = row_response.on_hover_text(tooltip);
+    }
+    row_response
+}
+
+/// 单行文本输入（高 30、圆角 6、占位水印）。
+pub fn text_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    buffer: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> egui::Response {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        // 小窗口下不让固定宽度把卡片撑出右边界。
+        let width = width.min(ui.available_width()).max(48.0);
+        input_scope(ui, |ui| {
+            ui.add_sized(
+                egui::vec2(width, theme.control_height),
+                egui::TextEdit::singleline(buffer)
+                    .hint_text(placeholder)
+                    .margin(egui::Margin::symmetric(8, 4))
+                    .align(egui::Align2::LEFT_CENTER),
+            )
+        })
+    })
+    .inner
+}
+
+/// 路径输入方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPickMode {
+    /// 选择一个已存在的文件。
+    File,
+    /// 选择一个保存目标文件（允许新文件名）。
+    SaveFile,
+    /// 选择一个文件夹。
+    Folder,
+}
+
+/// 带「选择…」按钮的路径输入框（文件/保存文件/文件夹）。
+///
+/// 用户既可以直接输入路径，也可以点按钮调用系统文件选择器；返回值在文本变化
+/// 或选择器写入路径时 `.changed()` 为 true。
+pub fn path_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    placeholder: &str,
+    width: f32,
+    mode: PathPickMode,
+    title: &str,
+) -> egui::Response {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let width = width.min(ui.available_width()).max(130.0);
+            let button_width = 66.0;
+            let text_width = (width - button_width - 6.0).max(60.0);
+            let text_response = input_scope(ui, |ui| {
+                ui.add_sized(
+                    egui::vec2(text_width, theme.control_height),
+                    egui::TextEdit::singleline(value)
+                        .hint_text(placeholder)
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .align(egui::Align2::LEFT_CENTER),
+                )
+            });
+            let button_response = ui
+                .add_sized(
+                    egui::vec2(button_width, theme.control_height),
+                    egui::Button::new("选择…"),
+                )
+                .on_hover_text("使用系统文件选择器（仍可直接输入路径）");
+            let mut changed = text_response.changed();
+            if button_response.clicked() {
+                let dialog = rfd::FileDialog::new().set_title(title);
+                let picked = match mode {
+                    PathPickMode::File => dialog.pick_file(),
+                    PathPickMode::SaveFile => dialog.save_file(),
+                    PathPickMode::Folder => dialog.pick_folder(),
+                };
+                if let Some(path) = picked {
+                    *value = path.to_string_lossy().into_owned();
+                    changed = true;
+                }
+            }
+            let mut response = text_response.union(button_response);
+            if changed {
+                response.mark_changed();
+            }
+            response
+        })
+        .inner
+    })
+    .inner
+}
+
+/// 搜索框（导航顶部/列表过滤；高 30、圆角 5、水印）。/// 搜索框（导航顶部/列表过滤；高 30、圆角 5、水印）。
+pub fn search_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    buffer: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> egui::Response {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        input_scope(ui, |ui| {
+            ui.add_sized(
+                egui::vec2(width, theme.control_height),
+                egui::TextEdit::singleline(buffer)
+                    .hint_text(placeholder)
+                    .margin(egui::Margin::symmetric(10, 4))
+                    .align(egui::Align2::LEFT_CENTER),
+            )
+        })
+    })
+    .inner
+}
+
+/// 下拉框（选项字符串；空字符串显示为「（空）」）。返回是否变化。
+pub fn combo_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    selected: &mut String,
+    items: &[&str],
+    width: f32,
+    tooltip: Option<&str>,
+) -> FieldResponse {
+    let theme = theme(ui);
+    let mut changed = false;
+    let response = ui
+        .push_id(id_salt, |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = theme.control_height;
+                let width = width.min(ui.available_width()).max(80.0);
+                egui::ComboBox::from_id_salt("field")
+                    .width(width)
+                    .selected_text(combo_display_text(selected))
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(width);
+                        apply_popup_item_visuals(ui, &theme);
+                        for item in items {
+                            let display = if item.is_empty() { EMPTY_LABEL } else { *item };
+                            if ui
+                                .selectable_value(selected, (*item).to_owned(), display)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+            })
+            .inner
+        })
+        .inner;
+    let response = match tooltip {
+        Some(tooltip) => response.on_hover_text(tooltip),
+        None => response,
+    };
+    FieldResponse { response, changed }
+}
+
+/// 可编辑下拉框（对齐 3FUI `LakeUI.ModernComboBox`）：
+/// - 文本区域始终可以直接输入自定义值；
+/// - 右侧箭头打开候选列表（第一项为空，选择后清空，可继续输入自定义值）；
+/// - 选中候选项时写入对应文本，也仍可在文本框中修改。
+///
+/// 用于「质量参数名 / 比特率 / 采样率 / 位深度 / 声道布局」等 3FUI 可编辑下拉框场景。
+pub fn editable_combo(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    options: &[String],
+    width: f32,
+    water_text: &str,
+) -> FieldResponse {
+    let theme = theme(ui);
+    let popup_id = ui.make_persistent_id(("editable-combo-popup", &id_salt));
+    let mut changed = false;
+    let width = width.min(ui.available_width()).max(120.0);
+    let arrow_width = 26.0;
+    let field_width = (width - arrow_width - 2.0).max(60.0);
+    // 统一底色 + 圆角：文本与箭头在同一控件框内（3FUI ModernComboBox 外观）。
+    let (text_response, arrow_response) = egui::Frame::NONE
+        .fill(theme.input_bg)
+        .corner_radius(6)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .inner_margin(egui::Margin::symmetric(1, 1))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                apply_input_visuals(ui, &theme);
+                let text = ui.add_sized(
+                    egui::vec2(field_width, theme.control_height - 2.0),
+                    egui::TextEdit::singleline(value)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(water_text)
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .align(egui::Align2::LEFT_CENTER),
+                );
+                let (rect, arrow) = ui.allocate_exact_size(
+                    egui::vec2(arrow_width, theme.control_height - 2.0),
+                    egui::Sense::click(),
+                );
+                if ui.is_rect_visible(rect) {
+                    let visuals = ui.style().interact(&arrow);
+                    if arrow.hovered() {
+                        ui.painter().rect_filled(rect, 5.0, theme.hover);
+                    }
+                    let center = rect.center();
+                    let size = egui::vec2(9.0, 5.0);
+                    let points = vec![
+                        egui::pos2(center.x - size.x / 2.0, center.y - size.y / 2.0),
+                        egui::pos2(center.x + size.x / 2.0, center.y - size.y / 2.0),
+                        egui::pos2(center.x, center.y + size.y / 2.0),
+                    ];
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        points,
+                        visuals.fg_stroke.color,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                (text, arrow)
+            })
+            .inner
+        })
+        .inner;
+    let arrow_response = arrow_response
+        .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
+    let mut chosen: Option<String> = None;
+    egui::Popup::menu(&arrow_response)
+        .id(popup_id)
+        .width(width.max(200.0))
+        .show(|ui| {
+            ui.set_min_width(width.max(200.0));
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            apply_popup_item_visuals(ui, &theme);
+            for option in options {
+                let label = if option.is_empty() {
+                    "（空）".to_owned()
+                } else {
+                    option.clone()
+                };
+                if ui
+                    .selectable_label(value.as_str() == option.as_str(), label)
+                    .clicked()
+                {
+                    chosen = Some(option.clone());
+                    ui.close();
+                }
+            }
+        });
+    if let Some(option) = chosen {
+        if *value != option {
+            *value = option;
+            changed = true;
+        }
+    } else if text_response.changed() {
+        changed = true;
+    }
+    FieldResponse {
+        changed,
+        response: text_response.union(arrow_response),
+    }
+}
+
+/// 下拉框显示文本（空值显示占位）。
+#[must_use]
+pub fn combo_display_text(value: &str) -> String {
+    if value.trim().is_empty() {
+        EMPTY_LABEL.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// 复选框（带文本）。
+pub fn checkbox_field(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    value: &mut bool,
+) -> egui::Response {
+    param_checkbox(ui, text, value)
+}
+
+/// 3FUI ModernCheckBox（16px 框体 / 32px 控件高）：
+/// 参数页/弹窗统一使用；token 依据 `ModernCheckBox.vb:537,548`（框 16、圆角 2）。
+///
+/// 说明：U5 前实现的 22px 框体在 3FUI 源码中不存在（见 lakeui-visual-tokens §6.2），
+/// 本实现按 token 文档结论统一为 16px；控件整体高度取 32，与原 `294×32` Designer 一致。
+pub fn param_checkbox(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    value: &mut bool,
+) -> egui::Response {
+    let theme = theme(ui);
+    let enabled = ui.is_enabled();
+    let text = text.into();
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    let size = theme.checkbox_size;
+    let height = galley.size().y.max(theme.checkbox_control_height).max(size);
+    let width = size + 8.0 + galley.size().x;
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if enabled && response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - size * 0.5),
+        egui::vec2(size, size),
+    );
+    let fill = if *value {
+        theme.checkbox_bg_checked
+    } else if enabled && response.hovered() {
+        theme.checkbox_hover_bg
+    } else {
+        theme.checkbox_bg
+    };
+    let radius = egui::CornerRadius::same(theme.checkbox_radius);
+    ui.painter().rect_filled(box_rect, radius, fill);
+    ui.painter().rect_stroke(
+        box_rect,
+        radius,
+        egui::Stroke::new(1.0, theme.checkbox_border),
+        egui::StrokeKind::Inside,
+    );
+    if *value {
+        let stroke = egui::Stroke::new(2.0, theme.checkbox_check);
+        ui.painter().line_segment(
+            [
+                egui::pos2(box_rect.left() + 3.5, box_rect.center().y),
+                egui::pos2(box_rect.center().x - 1.0, box_rect.bottom() - 4.0),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(box_rect.center().x - 1.0, box_rect.bottom() - 4.0),
+                egui::pos2(box_rect.right() - 3.5, box_rect.top() + 4.0),
+            ],
+            stroke,
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(
+            box_rect.right() + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        },
+    );
+    response
+}
+
+/// 开关（自绘胶囊轨道 + 圆形滑块；控件高 35、轨道 50×26、滑块边距 3）。
+pub fn switch_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        let font = egui::FontId::proportional(theme.font_body);
+        let label_width = if label.is_empty() {
+            0.0
+        } else {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font, theme.text)
+                .size()
+                .x
+                + 10.0
+        };
+        let switch_size = egui::vec2(theme.switch_width, (theme.switch_height - 9.0).max(18.0));
+        let total_width = label_width + switch_size.x;
+        let (rect, mut response) = ui.allocate_exact_size(
+            egui::vec2(total_width, theme.switch_height),
+            egui::Sense::click(),
+        );
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !label.is_empty() {
+            ui.painter().text(
+                egui::pos2(rect.left(), rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(theme.font_body),
+                theme.text,
+            );
+        }
+        let track = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - switch_size.x,
+                rect.center().y - switch_size.y * 0.5,
+            ),
+            switch_size,
+        );
+        let track_fill = if *value {
+            theme.switch_track_on
+        } else {
+            theme.switch_track_off
+        };
+        ui.painter().rect_filled(
+            track,
+            egui::CornerRadius::same((switch_size.y * 0.5) as u8),
+            track_fill,
+        );
+        let thumb_radius = (switch_size.y - theme.switch_thumb_margin * 2.0) * 0.5;
+        let knob_x = if *value {
+            track.right() - theme.switch_thumb_margin - thumb_radius
+        } else {
+            track.left() + theme.switch_thumb_margin + thumb_radius
+        };
+        ui.painter().circle_filled(
+            egui::pos2(knob_x, track.center().y),
+            thumb_radius,
+            theme.switch_thumb,
+        );
+        // 浅色 OFF 态：近白滑块 + 1px #707070 边框，避免滑块/轨道 (#A9C0D5) 糊在一起。
+        ui.painter().circle_stroke(
+            egui::pos2(knob_x, track.center().y),
+            thumb_radius,
+            egui::Stroke::new(1.0, theme.checkbox_border),
+        );
+        response
+    })
+    .inner
+}
+
+/// 滑条 token 视觉（3FUI ExcellentTrackBar：轨道/滑块/边框；填充全透明）。
+///
+/// 供 [`slider_field`] 与参数页自绘竖向滑条共用，避免页面再写颜色。
+pub fn slider_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    ui.spacing_mut().slider_rail_height = theme.slider_rail_height;
+    let visuals = ui.visuals_mut();
+    visuals.widgets.inactive.bg_fill = theme.slider_track;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.slider_thumb_border);
+    visuals.widgets.hovered.bg_fill = theme.slider_thumb;
+    visuals.widgets.active.bg_fill = theme.slider_thumb;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.slider_thumb_border);
+    visuals.selection.bg_fill = theme.slider_fill;
+}
+
+/// 滑块（带数值显示与可选标签）。
+pub fn slider_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    label: &str,
+) -> FieldResponse {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = 200.0;
+            slider_visuals(ui, &theme);
+            let mut slider = egui::Slider::new(value, range).show_value(true);
+            if !label.is_empty() {
+                slider = slider.text(label);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme.slider_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| ui.add(slider),
+            )
+            .inner
+        })
+        .inner
+    })
+    .inner
+    .into()
+}
+
+/// 3FUI `ExcellentTrackBar` 参数规格：范围/默认值/小数位/步长。
+///
+/// 逐项来自各弹窗代码后置（如 `Form_v6_参数面板_降噪.vb` 的 `配置降噪参数`），
+/// 滑块与数值框共用同一规格，保证显示精度和命令行文本一致。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamSliderSpec {
+    /// 最小值。
+    pub min: f64,
+    /// 最大值。
+    pub max: f64,
+    /// 默认值（字段为空或越界时的回退显示）。
+    pub default: f64,
+    /// 显示小数位（`ThumbTextDecimalPlaces`）。
+    pub decimals: usize,
+    /// 步长（`SmallChange`/`LargeChange`）。
+    pub step: f64,
+}
+
+impl ParamSliderSpec {
+    /// 构造参数规格。
+    #[must_use]
+    pub const fn new(min: f64, max: f64, default: f64, decimals: usize, step: f64) -> Self {
+        Self {
+            min,
+            max,
+            default,
+            decimals,
+            step,
+        }
+    }
+
+    /// 3FUI `参数滑块.Enabled = 最大值 <> 最小值`。
+    #[must_use]
+    pub fn is_adjustable(self) -> bool {
+        self.max > self.min
+    }
+
+    /// 按小数位四舍五入（与 3FUI `ThumbTextDecimalPlaces` 显示一致）。
+    #[must_use]
+    pub fn round(self, value: f64) -> f64 {
+        let factor = 10_f64.powi(self.decimals as i32);
+        (value * factor).round() / factor
+    }
+
+    /// 解析预设字段文本：空值/非法回退默认值；越界值夹到范围（不是回退默认值）。
+    ///
+    /// 解析结果保留文本原始精度，不按 UI 小数位取整；小数位只影响滑块旁数值框的显示。
+    #[must_use]
+    pub fn parse_or_default(self, text: &str) -> f64 {
+        let Some(value) = text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+        else {
+            return self.default;
+        };
+        value.clamp(self.min, self.max)
+    }
+
+    /// 写回预设字段文本：夹到范围并保留可分辨精度，小数位只用于补齐显示位数。
+    ///
+    /// 与 [`Self::round`] 不同，这里不会把 `0.00003`（小数位 3）写成 `0.000`
+    /// 导致下一次解析越界；例如平滑断层最小阈值会写回 `0.00003`。
+    #[must_use]
+    pub fn format(self, value: f64) -> String {
+        let value = if value.is_finite() {
+            value.clamp(self.min, self.max)
+        } else {
+            self.default
+        };
+        let rounded = round_to_decimals(value, self.store_precision());
+        let mut text = format!("{rounded}");
+        // 与 3FUI 滑块一样补齐到配置的小数位（只补零，不截断有效数字）。
+        if self.decimals > 0 {
+            match text.split_once('.') {
+                Some((_, fraction)) if fraction.len() >= self.decimals => {}
+                Some((integer, fraction)) => {
+                    text = format!(
+                        "{integer}.{fraction}{}",
+                        "0".repeat(self.decimals - fraction.len())
+                    );
+                }
+                None => {
+                    text.push('.');
+                    text.push_str(&"0".repeat(self.decimals));
+                }
+            }
+        }
+        text
+    }
+
+    /// 默认值的预设文本（切换方式时写入新方式默认值）。
+    #[must_use]
+    pub fn default_text(self) -> String {
+        self.format(self.default)
+    }
+
+    /// 写回文本需要保留的小数位：配置小数位 + 范围/步长/默认值本身的有效精度 + 浮点余量。
+    fn store_precision(self) -> usize {
+        [self.min, self.max, self.default, self.step]
+            .into_iter()
+            .map(decimal_places)
+            .max()
+            .unwrap_or(0)
+            .max(self.decimals)
+            .saturating_add(6)
+            .min(12)
+    }
+}
+
+/// `f64` 最短十进制表示的小数位数（用于推导写回精度）。
+fn decimal_places(value: f64) -> usize {
+    format!("{value}")
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len())
+}
+
+/// 按小数位四舍五入（仅用于写回时清除浮点噪声，不做 UI 位数截断）。
+fn round_to_decimals(value: f64, decimals: usize) -> f64 {
+    if decimals == 0 {
+        return value.round();
+    }
+    let factor = 10_f64.powi(decimals as i32);
+    (value * factor).round() / factor
+}
+
+/// 参数滑块行：3FUI 标签原文（自动换行）+ `ExcellentTrackBar` 风格滑块 + 可编辑数值框。
+///
+/// - 直接读写预设的 `String` 字段：字段为空时显示 3FUI 默认值，用户拖动/输入后写回；
+/// - 空/非法文本显示默认值，越界文本按范围夹取（不静默回退默认值）；
+/// - 写回保留范围端点精度（如 `0.00003`），小数位只影响数值框显示；
+/// - 固定值参数（min == max，如 libplacebo 片源颗粒元数据）按 3FUI 禁用滑块；
+/// - 颜色/尺寸全部走 [`Theme`] token（[`slider_visuals`]）。
+pub fn param_slider_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    spec: ParamSliderSpec,
+    label: &str,
+) -> FieldResponse {
+    let theme = theme(ui);
+    let mut displayed = spec.parse_or_default(value);
+    let mut changed = false;
+    let response = ui
+        .push_id(id_salt, |ui| {
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .size(theme.font_small)
+                            .color(theme.text_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let drag_width = 84.0;
+                    let slider_width = (ui.available_width() - drag_width - 8.0).max(120.0);
+                    ui.add_enabled_ui(spec.is_adjustable(), |ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = slider_width;
+                            slider_visuals(ui, &theme);
+                            // 不能给 Slider 设 fixed_decimals：egui 会按显示位数把
+                            // 存储值也四舍五入，最小端点 0.00003 会被写回成 0.000。
+                            // 小数位仅交给右侧 DragValue 做显示格式化。
+                            let slider = egui::Slider::new(&mut displayed, spec.min..=spec.max)
+                                .show_value(false)
+                                .step_by(spec.step);
+                            changed |= ui.add(slider).changed();
+                        });
+                        let drag = egui::DragValue::new(&mut displayed)
+                            .range(spec.min..=spec.max)
+                            .speed(spec.step)
+                            .fixed_decimals(spec.decimals)
+                            .update_while_editing(false);
+                        changed |= ui
+                            .add_sized(egui::vec2(drag_width, theme.control_height), drag)
+                            .changed();
+                    });
+                });
+            })
+        })
+        .inner
+        .response;
+    if changed {
+        *value = spec.format(displayed);
+    }
+    FieldResponse { response, changed }
+}
+
+/// 多行文本输入（等宽字体 + 中文换行）。
+pub fn multiline_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    buffer: &mut String,
+    rows: usize,
+    width: f32,
+    placeholder: &str,
+) -> egui::Response {
+    let theme = theme(ui);
+    ui.push_id(id_salt, |ui| {
+        input_scope(ui, |ui| {
+            ui.add_sized(
+                egui::vec2(width, theme.control_height * rows as f32),
+                egui::TextEdit::multiline(buffer)
+                    .hint_text(placeholder)
+                    .desired_rows(rows)
+                    .desired_width(width)
+                    .font(egui::TextStyle::Monospace)
+                    .margin(egui::Margin::symmetric(8, 6)),
+            )
+        })
+    })
+    .inner
+}
+
+impl From<egui::Response> for FieldResponse {
+    fn from(response: egui::Response) -> Self {
+        let changed = response.changed();
+        Self { response, changed }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 排序/可编辑列表
+// ---------------------------------------------------------------------------
+
+/// 可编辑列表的一次操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListAction {
+    /// 选中某行。
+    Select(usize),
+    /// 删除某行。
+    Remove(usize),
+    /// 上移某行。
+    MoveUp(usize),
+    /// 下移某行。
+    MoveDown(usize),
+}
+
+/// 可编辑列表的操作结果。
+#[derive(Debug, Clone, Default)]
+pub struct ListOutcome {
+    /// 本轮发生的操作。
+    pub action: Option<ListAction>,
+    /// 列表内容是否变化。
+    pub changed: bool,
+}
+
+/// 可编辑字符串列表（筛选排序页/自定义参数页使用）。
+///
+/// 每行：内联文本框 + 上移/下移/删除按钮；`selected` 高亮当前行。
+pub fn editable_list(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    items: &mut [String],
+    selected: &mut Option<usize>,
+    max_height: f32,
+) -> ListOutcome {
+    let theme = theme(ui);
+    let mut outcome = ListOutcome::default();
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let item_count = items.len();
+            for (index, item) in items.iter_mut().enumerate() {
+                let is_selected = *selected == Some(index);
+                let fill = if is_selected {
+                    theme.selected
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let frame = egui::Frame::NONE
+                    .fill(fill)
+                    .corner_radius(theme.corner_md())
+                    .inner_margin(egui::Margin::symmetric(6, 3));
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit_width = (ui.available_width() - 96.0).max(80.0);
+                        let response = ui.add_sized(
+                            egui::vec2(edit_width, 26.0),
+                            egui::TextEdit::singleline(item).margin(egui::Margin::symmetric(6, 2)),
+                        );
+                        if response.gained_focus() || response.clicked() {
+                            outcome.action = Some(ListAction::Select(index));
+                        }
+                        if response.changed() {
+                            outcome.changed = true;
+                        }
+                        if ui.small_button("↑").on_hover_text("上移").clicked() && index > 0 {
+                            outcome.action = Some(ListAction::MoveUp(index));
+                        }
+                        if ui.small_button("↓").on_hover_text("下移").clicked()
+                            && index + 1 < item_count
+                        {
+                            outcome.action = Some(ListAction::MoveDown(index));
+                        }
+                        if ui.small_button("×").on_hover_text("删除这一项").clicked() {
+                            outcome.action = Some(ListAction::Remove(index));
+                        }
+                    });
+                });
+            }
+        });
+    if let Some(ListAction::Select(index)) = outcome.action {
+        *selected = Some(index);
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// 数据表格（egui_extras::TableBuilder）
+// ---------------------------------------------------------------------------
+
+/// 表格列宽定义。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColumnWidth {
+    /// 固定宽度。
+    Fixed(f32),
+    /// 初始宽度（内容可撑开）。
+    Initial(f32),
+    /// 占满剩余空间。
+    Remainder,
+}
+
+/// 表格列定义。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableColumn {
+    /// 表头文字。
+    pub title: &'static str,
+    /// 列宽。
+    pub width: ColumnWidth,
+    /// 表头悬停提示。
+    pub tooltip: Option<&'static str>,
+}
+
+impl TableColumn {
+    /// 固定宽度列。
+    #[must_use]
+    pub fn fixed(title: &'static str, width: f32) -> Self {
+        Self {
+            title,
+            width: ColumnWidth::Fixed(width),
+            tooltip: None,
+        }
+    }
+
+    /// 初始宽度列。
+    #[must_use]
+    pub fn initial(title: &'static str, width: f32) -> Self {
+        Self {
+            title,
+            width: ColumnWidth::Initial(width),
+            tooltip: None,
+        }
+    }
+
+    /// 占满剩余空间的列。
+    #[must_use]
+    pub fn remainder(title: &'static str) -> Self {
+        Self {
+            title,
+            width: ColumnWidth::Remainder,
+            tooltip: None,
+        }
+    }
+
+    /// 增加表头提示。
+    #[must_use]
+    pub fn tooltip(mut self, tooltip: &'static str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+}
+
+/// 数据表格的交互结果。
+#[derive(Debug, Clone, Default)]
+pub struct TableOutcome {
+    /// 被单击的行号。
+    pub clicked: Option<usize>,
+    /// 被双击的行号。
+    pub double_clicked: Option<usize>,
+    /// 触发右键菜单的行号。
+    pub context_menu: Option<usize>,
+}
+
+impl TableOutcome {
+    /// 是否发生了点击（单击或双击）。
+    #[must_use]
+    pub fn any_click(&self) -> bool {
+        self.clicked.is_some() || self.double_clicked.is_some()
+    }
+}
+
+/// 动态数据表格（固定行高）。
+///
+/// - 列宽由 [`TableColumn`] 指定；表头高 40、透明底、2px 底部分隔线；
+/// - 支持选中行高亮（`selected`）、单击/双击行回调；
+/// - 行内容由 `add_row(row_index, &mut table_row)` 用 `row.col(|ui| ...)` 填充。
+pub fn dyn_table<F>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumn],
+    row_count: usize,
+    row_height: f32,
+    selected: Option<usize>,
+    add_row: F,
+) -> TableOutcome
+where
+    F: FnMut(usize, &mut TableRow<'_, '_>),
+{
+    let selected = selected.into_iter().collect();
+    dyn_table_multi(
+        ui, id_salt, columns, row_count, row_height, &selected, add_row,
+    )
+}
+
+/// 动态数据表格（多选高亮）：`selected` 中任意行会被标记为选中。
+pub fn dyn_table_multi<F>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumn],
+    row_count: usize,
+    row_height: f32,
+    selected: &std::collections::BTreeSet<usize>,
+    mut add_row: F,
+) -> TableOutcome
+where
+    F: FnMut(usize, &mut TableRow<'_, '_>),
+{
+    dyn_table_impl(
+        ui,
+        id_salt,
+        columns,
+        row_count,
+        row_height,
+        selected,
+        &mut add_row,
+        None::<&mut dyn FnMut(&mut egui::Ui, usize)>,
+    )
+}
+
+/// 带右键菜单的动态数据表格（其余行为同 [`dyn_table`]）。
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_table_with_menu<F, M>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumn],
+    row_count: usize,
+    row_height: f32,
+    selected: Option<usize>,
+    add_row: F,
+    on_context_menu: M,
+) -> TableOutcome
+where
+    F: FnMut(usize, &mut TableRow<'_, '_>),
+    M: FnMut(&mut egui::Ui, usize),
+{
+    let selected = selected.into_iter().collect();
+    let mut add_row = add_row;
+    let mut on_context_menu = on_context_menu;
+    dyn_table_impl(
+        ui,
+        id_salt,
+        columns,
+        row_count,
+        row_height,
+        &selected,
+        &mut add_row,
+        Some(&mut on_context_menu),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn dyn_table_impl(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumn],
+    row_count: usize,
+    row_height: f32,
+    selected: &std::collections::BTreeSet<usize>,
+    add_row: &mut dyn FnMut(usize, &mut TableRow<'_, '_>),
+    on_context_menu: Option<&mut dyn FnMut(&mut egui::Ui, usize)>,
+) -> TableOutcome {
+    let theme = theme(ui);
+    ui.scope(|ui| {
+        // 表格 token：文字/斑马底/选中/表头。选中色只在该表格作用域内覆盖，
+        // 不污染全局文本选中色（text_selection_bg）。
+        let visuals = ui.visuals_mut();
+        visuals.override_text_color = Some(theme.table_row_text);
+        visuals.faint_bg_color = theme.table_row_alt_bg;
+        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        visuals.selection.bg_fill = theme.table_row_selected;
+        // egui_extras 表格选中行用 `selection.stroke.color` 覆盖整行文字色；不能用 NONE。
+        visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
+        visuals.widgets.noninteractive.bg_fill = theme.table_header_bg;
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme.table_header_text);
+
+        let mut outcome = TableOutcome::default();
+        let mut builder = TableBuilder::new(ui)
+            .id_salt(id_salt)
+            // egui_extras 默认只 hover：不开启点击感应时 row.response().clicked() 永远为 false，
+            // 所有使用 dyn_table 的页面（准备文件、预设管理等）都无法选中行。
+            .sense(egui::Sense::click_and_drag())
+            .striped(true)
+            .resizable(false)
+            .vscroll(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .auto_shrink([false, false]);
+        for column in columns {
+            builder = match column.width {
+                ColumnWidth::Fixed(width) => builder.column(Column::exact(width)),
+                ColumnWidth::Initial(width) => builder.column(Column::initial(width)),
+                ColumnWidth::Remainder => builder.column(Column::remainder()),
+            };
+        }
+
+        let mut on_context_menu = on_context_menu;
+        let table = builder.header(theme.table_header_height, |mut header| {
+            for column in columns {
+                header.col(|ui| {
+                    let rect = ui.max_rect();
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::ZERO, theme.table_header_bg);
+                    ui.add_space(2.0);
+                    let label = ui.add(egui::Label::new(
+                        egui::RichText::new(column.title)
+                            .size(theme.font_small)
+                            .color(theme.table_header_text),
+                    ));
+                    if let Some(tooltip) = column.tooltip {
+                        label.on_hover_text(tooltip);
+                    }
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 1.0,
+                        egui::Stroke::new(2.0, theme.table_header_separator),
+                    );
+                });
+            }
+        });
+
+        let _ = table.body(|body| {
+            body.rows(row_height, row_count, |mut row| {
+                let index = row.index();
+                row.set_selected(selected.contains(&index));
+                add_row(index, &mut row);
+                if columns.is_empty() {
+                    return;
+                }
+                let response = row.response();
+                if response.double_clicked() {
+                    outcome.double_clicked = Some(index);
+                } else if response.clicked() {
+                    outcome.clicked = Some(index);
+                }
+                if let Some(menu) = on_context_menu.as_mut() {
+                    if response.context_menu(|ui| menu(ui, index)).is_some() {
+                        outcome.context_menu = Some(index);
+                    }
+                }
+            });
+        });
+
+        outcome
+    })
+    .inner
+}
+
+// ---------------------------------------------------------------------------
+// 中文文本：截断 / CJK 换行
+// ---------------------------------------------------------------------------
+
+/// 按可用宽度截断文本，超出部分用 `…` 替换（中文按字符宽度实测）。
+///
+/// `font` 省略时使用主题正文字号。
+#[must_use]
+pub fn ellipsize(ui: &egui::Ui, text: &str, max_width: f32, font: Option<egui::FontId>) -> String {
+    let theme = theme(ui);
+    let font = font.unwrap_or(egui::FontId::proportional(theme.font_body));
+    let color = theme.text;
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let full_width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    if full_width <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = ui
+        .painter()
+        .layout_no_wrap(ellipsis.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    let mut low = 0usize;
+    let mut high = text.chars().count();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate: String = text.chars().take(mid).collect();
+        let width = ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), color)
+            .size()
+            .x;
+        if width + ellipsis_width <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut result: String = text.chars().take(low).collect();
+    result.push_str(ellipsis);
+    result
+}
+
+/// 构造支持 CJK 任意断行的 [`egui::text::LayoutJob`]。
+#[must_use]
+pub fn cjk_layout_job(
+    text: impl Into<String>,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font_id, color);
+    job.wrap.max_width = wrap_width.max(1.0);
+    // 审查修复（P3）：优先在空格/中文边界换行，避免把 `fps`、`V0 NEG` 等拉丁 token
+    // 从中间拆开；极端超长无空格路径仍由 epaint 的兜底断点处理。
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+/// 自动中文换行的标签（用 `LayoutJob` + `break_anywhere`，避免长中文串溢出）。
+pub fn wrapped_label(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    color: egui::Color32,
+    size: f32,
+) -> egui::Response {
+    let width = ui.available_width().max(1.0);
+    let job = cjk_layout_job(text, egui::FontId::proportional(size), color, width);
+    // egui `Label` 默认按 `ui.wrap_mode()`（常为 Extend）重写 `job.wrap.max_width`，
+    // 会让窄窗中文溢出/不换行；显式 `.wrap()` 保证按可用宽度自动换行。
+    ui.add(egui::Label::new(job).wrap())
+}
+
+// ---------------------------------------------------------------------------
+// 3FUI 参数面板布局原语（U3）：ModernPanel1.Padding=20 平铺 + HtmlColorLabel 分组标题
+// + 固定 42 高行；无卡片、无自造页头。依据：
+// - 3FUI `Form_v6_参数面板_*.Designer.vb` 子 Form `ModernPanel1.Padding = 20`；
+// - 分组标题 `HtmlColorLabel` Font 13pt（≈17.3px）、Silver #C0C0C0；
+// - 行高 42（theme.row_height，3FUI ModernPanel 行）。
+// ---------------------------------------------------------------------------
+
+/// 参数子页内容内边距（3FUI 子 Form `ModernPanel1.Padding=20`）。
+pub const PARAM_CONTENT_PADDING: i8 = 20;
+/// 分组标题字号：Designer `HtmlColorLabel.Font = 13F` → 13pt ≈ 17.3px。
+pub const PARAM_GROUP_TITLE_SIZE: f32 = 17.3;
+
+/// 参数子页滚动容器（无卡片；内容由调用方按 20 padding 的父容器渲染）。
+pub fn param_page_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .show(ui, add_contents)
+        .inner
+}
+
+/// 3FUI 平铺分组标题（HtmlColorLabel；无卡片/页头）。
+pub fn param_group_title(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let theme = theme(ui);
+    ui.add_space(6.0);
+    let response = ui.label(
+        egui::RichText::new(text.into())
+            .size(theme.font_section.max(PARAM_GROUP_TITLE_SIZE))
+            .color(theme.text),
+    );
+    ui.add_space(4.0);
+    response
+}
+
+/// 3FUI 参数子页平铺分组容器（无卡片底色/边框/16px 内边距；仅满宽垂直布局）。
+///
+/// 用于批量迁移：保留页面原有分组结构，但视觉上回到 3FUI `ModernPanel1.Padding=20`
+/// 的平铺样式（真正逐行 42px 网格细化见 U3 后续批次）。
+pub fn param_flat_card<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    })
+}
+
+/// 3FUI 参数子页标题：Designer 子页没有自造 20px 页头，只有 `HtmlColorLabel` 分组标题；
+/// 这里把 `page_header` 收敛为 13pt Silver 分组标题 + 可选说明（0 卡片/0 大标题）。
+pub fn param_page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    param_group_title(ui, title);
+    if !subtitle.is_empty() {
+        wrapped_label(ui, subtitle, theme(ui).text_secondary, theme(ui).font_small);
+        ui.add_space(2.0);
+    }
+}
+
+/// 3FUI 平铺参数行：固定 42 高、标签列 + 控件区（复用 [`labeled_row`] 的列宽规则）。
+pub fn param_row<'a>(
+    ui: &mut egui::Ui,
+    label: impl Into<RowLabel<'a>>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    labeled_row(ui, label, add_contents)
+}
+
+// ---------------------------------------------------------------------------
+// 页面容器 / 卡片 / 标题
+// ---------------------------------------------------------------------------
+
+/// 页面滚动区域（自动占满内容区，隐藏横向滚动）。
+pub fn page_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .show(ui, add_contents)
+        .inner
+}
+
+/// 半透明卡片 Frame（背景图可透出）。
+pub fn card_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.translucent_card())
+        .stroke(egui::Stroke::new(1.0, theme.widget_border_soft))
+        .corner_radius(theme.corner_lg())
+        .inner_margin(egui::Margin::same(theme.card_padding as i8))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: theme.shadow_card,
+        })
+}
+
+/// 卡片容器。
+pub fn card<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let theme = theme(ui);
+    // 卡片占满父容器宽度：内容宽度 = 父可用宽度 -（左右内边距 16*2 + 边框 2）。
+    let outer_width = ui.available_width();
+    let content_width = (outer_width - 34.0).max(60.0);
+    card_frame(&theme).show(ui, |ui| {
+        ui.set_width(content_width);
+        ui.set_max_width(content_width);
+        // 卡片内部统一用普通 top-down 布局：避免父级 justified 布局把按钮/标签拉伸到整行。
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_max_width(content_width);
+            add_contents(ui)
+        })
+        .inner
+    })
+}
+
+/// 页面标题 + 说明（占位页/正式页共用）。
+pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    let theme = theme(ui);
+    ui.label(
+        egui::RichText::new(title)
+            .size(theme.font_hero)
+            .strong()
+            .color(theme.text_strong),
+    );
+    if !subtitle.is_empty() {
+        ui.add_space(2.0);
+        wrapped_label(ui, subtitle, theme.text_secondary, theme.font_small);
+    }
+    ui.add_space(10.0);
+}
+
+/// 段落标题（参数面板各页的小节标题）。
+pub fn section_title(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let theme = theme(ui);
+    ui.add_space(4.0);
+    let label = ui.add(egui::Label::new(
+        egui::RichText::new(text)
+            .size(theme.font_title)
+            .color(theme.text_strong),
+    ));
+    ui.add_space(2.0);
+    label
+}
+
+/// 一行工具栏按钮（固定宽度，高 32）。
+pub fn toolbar_button(ui: &mut egui::Ui, text: &str, min_width: f32) -> egui::Response {
+    let theme = theme(ui);
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
+            .min_size(egui::vec2(min_width, theme.button_height))
+            .fill(theme.button_bg)
+            .corner_radius(theme.corner_sm()),
+    )
+}
+
+/// 主按钮（强调色填充）。
+pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let theme = theme(ui);
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text)
+                .size(theme.font_button)
+                .color(theme.button_primary_text),
+        )
+        .min_size(egui::vec2(0.0, theme.button_height))
+        .fill(theme.button_primary_bg)
+        .corner_radius(theme.corner_sm()),
+    )
+}
+
+/// 次按钮（白色低 alpha 填充）。
+pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let theme = theme(ui);
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
+            .min_size(egui::vec2(0.0, theme.button_height))
+            .fill(theme.button_bg)
+            .corner_radius(theme.corner_sm()),
+    )
+}
+
+/// 危险按钮（红色调，用于删除/重置/退出）。
+pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let theme = theme(ui);
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text)
+                .size(theme.font_button)
+                .color(theme.button_danger_text),
+        )
+        .min_size(egui::vec2(0.0, theme.button_height))
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            theme.danger.r(),
+            theme.danger.g(),
+            theme.danger.b(),
+            36,
+        ))
+        .corner_radius(theme.corner_sm()),
+    )
+}
+
+/// 圆角小标记（状态/占位页标签）。
+pub fn chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let font = egui::FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let size = egui::vec2(galley.size().x + 16.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(10),
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40),
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, color);
+    response
+}
+
+// ---------------------------------------------------------------------------
+// 枚举下拉 / 应用图标 / 复制按钮
+// ---------------------------------------------------------------------------
+
+/// 枚举下拉框：`options` 为（值, 显示文本）列表，返回是否变化。
+pub fn combo_enum_field<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    current: &mut T,
+    options: &[(T, &'static str)],
+    width: f32,
+    tooltip: Option<&str>,
+) -> FieldResponse {
+    let theme = theme(ui);
+    let mut changed = false;
+    let response = ui
+        .push_id(id_salt, |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = theme.control_height;
+                let selected = options
+                    .iter()
+                    .find(|(value, _)| value == current)
+                    .map(|(_, label)| (*label).to_owned())
+                    .unwrap_or_else(|| "（未知）".to_owned());
+                egui::ComboBox::from_id_salt("enum-field")
+                    .width(width)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(width);
+                        apply_popup_item_visuals(ui, &theme);
+                        for (value, label) in options {
+                            if ui.selectable_value(current, *value, *label).changed() {
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+            })
+            .inner
+        })
+        .inner;
+    let response = match tooltip {
+        Some(tooltip) => response.on_hover_text(tooltip),
+        None => response,
+    };
+    FieldResponse { response, changed }
+}
+
+/// 绘制 FreeFUI 应用图标（程序化占位：蓝色圆角方块 + 白色 F + 播放三角）。
+pub fn paint_app_icon(painter: &egui::Painter, rect: egui::Rect) {
+    let radius = egui::CornerRadius::same(6);
+    painter.rect_filled(rect, radius, egui::Color32::from_rgb(0x14, 0x2A, 0x4A));
+    let top = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.62),
+    );
+    painter.rect_filled(
+        top,
+        egui::CornerRadius::same(6),
+        egui::Color32::from_rgb(0x1E, 0x90, 0xFF),
+    );
+    painter.text(
+        egui::pos2(rect.center().x - 1.0, rect.center().y - 1.5),
+        egui::Align2::CENTER_CENTER,
+        "F",
+        egui::FontId::proportional(rect.height() * 0.66),
+        egui::Color32::WHITE,
+    );
+    let base_y = rect.max.y - 5.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(rect.min.x + 5.0, base_y),
+            egui::pos2(rect.min.x + 5.0, base_y - 6.0),
+            egui::pos2(rect.min.x + 11.0, base_y - 3.0),
+        ],
+        egui::Color32::from_rgb(0x9A, 0xCD, 0x32),
+        egui::Stroke::NONE,
+    ));
+}
+
+/// 复制按钮（点击把文本写入系统剪贴板并返回响应；状态提示由调用方处理）。
+pub fn copy_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let response = secondary_button(ui, "复制");
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
+// 导航项（一级侧栏 / 参数面板二级导航共用）
+// ---------------------------------------------------------------------------
+
+/// 导航项：高 32、圆角 6、文本左距 12、选中 3px 指示条（token：tab_*）。
+pub fn nav_item(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    let theme = theme(ui);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, theme.tab_item_height),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if selected {
+        theme.tab_item_selected_bg
+    } else if response.hovered() {
+        theme.tab_item_hover_bg
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(theme.tab_item_radius), fill);
+    }
+    if selected {
+        let indicator = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + theme.tab_indicator_padding),
+            egui::pos2(
+                rect.left() + 1.0 + theme.tab_indicator_width,
+                rect.bottom() - theme.tab_indicator_padding,
+            ),
+        );
+        ui.painter().rect_filled(
+            indicator,
+            egui::CornerRadius::same(theme.tab_indicator_radius),
+            theme.tab_indicator,
+        );
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + theme.tab_item_text_left, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(theme.font_body),
+        if selected {
+            theme.tab_text_selected
+        } else {
+            theme.tab_text
+        },
+    );
+    response
+}
+
+/// 导航分组说明（始终显示、不响应搜索过滤）。
+pub fn nav_section(ui: &mut egui::Ui, text: &str) {
+    let theme = theme(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(theme.font_small),
+        theme.text_secondary,
+    );
+}
+
+/// 导航分隔线（20px 高、1px 白 80/255）。
+pub fn nav_separator(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+    ui.painter().hline(
+        egui::Rangef::new(rect.left() + 4.0, rect.right() - 4.0),
+        rect.center().y,
+        egui::Stroke::new(1.0, theme::current(ui.ctx()).nav_separator),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 浮动通知 / 确认模态 / 浮动提示
+// ---------------------------------------------------------------------------
+
+/// 通知卡片默认最大宽（ExFloatingTip `:50`）。
+pub const NOTIFICATION_MAX_WIDTH: f32 = 300.0;
+/// 通知卡片内边距（ExFloatingTip `:48`）。
+const NOTIFICATION_PADDING: f32 = 10.0;
+/// 文案图标固定列宽：不同等级的图标字形宽度不同，固定列保证正文左边界不漂移。
+const NOTIFICATION_ICON_COLUMN: f32 = 16.0;
+/// 图标列与正文列间距。
+const NOTIFICATION_ICON_GAP: f32 = 8.0;
+/// 通知正文字号。
+const NOTIFICATION_TEXT_SIZE: f32 = 12.7;
+/// 通知正文列宽（卡片宽 − 左右内边距 − 图标列 − 间距，左右留白对称）。
+const NOTIFICATION_BODY_WIDTH: f32 = NOTIFICATION_MAX_WIDTH
+    - NOTIFICATION_PADDING * 2.0
+    - NOTIFICATION_ICON_COLUMN
+    - NOTIFICATION_ICON_GAP;
+/// 锚点与卡片间距（ExFloatingTip `:52`）。
+const NOTIFICATION_ANCHOR_GAP: f32 = 8.0;
+/// 默认（无锚点）定位的顶部留白：3FUI 自绘标题栏 42 + 间距。
+const NOTIFICATION_DEFAULT_TOP: f32 = 42.0;
+/// 「不再提示」按钮宽度（P1-C）。
+const NOTIFICATION_SUPPRESS_BUTTON_WIDTH: f32 = 64.0;
+/// 「不再提示」按钮高度。
+const NOTIFICATION_SUPPRESS_BUTTON_HEIGHT: f32 = 20.0;
+/// 「不再提示」按钮与正文区/卡片边缘的间距。
+const NOTIFICATION_SUPPRESS_GAP: f32 = 6.0;
+
+/// 通知卡片排版：先按字体度量算出精确尺寸与两列位置，再用于定位与绘制。
+///
+/// 旧实现用 `ui.horizontal` + 估算高度：`horizontal` 会按 `interact_size.y`（30）
+/// 预分配行高，导致图标/正文在卡片内上下错位、估算高度与实际高度不一致
+/// （叠放间距漂移）。这里统一用字体实际 galley 度量，图标列固定、图标与正文首行基线对齐。
+struct NotificationLayout {
+    /// 图标 galley（颜色在绘制时用 override 覆盖，保证布局不随淡出透明度变化）。
+    icon: std::sync::Arc<egui::Galley>,
+    /// 正文 galley（最多 4 行，超出省略）。
+    body: std::sync::Arc<egui::Galley>,
+    /// 卡片实际尺寸。
+    size: egui::Vec2,
+    /// 图标左上角相对卡片左上角的偏移。
+    icon_offset: egui::Vec2,
+    /// 正文左上角相对卡片左上角的偏移。
+    body_offset: egui::Vec2,
+    /// 「不再提示」按钮尺寸（仅可抑制通知为 `Some`；P1-C）。
+    suppress_button_size: Option<egui::Vec2>,
+}
+
+/// 「不再提示」按钮在卡片内的矩形（右下角、内边距内）；无按钮时返回 `None`。
+fn suppress_button_rect(card: egui::Rect, button_size: Option<egui::Vec2>) -> Option<egui::Rect> {
+    let size = button_size?;
+    Some(egui::Rect::from_min_size(
+        egui::pos2(
+            card.max.x - NOTIFICATION_PADDING - size.x,
+            card.max.y - NOTIFICATION_PADDING - size.y,
+        ),
+        size,
+    ))
+}
+
+/// galley 首行基线（相对 galley 顶部）；无字形时回退 0。
+fn galley_baseline(galley: &egui::Galley) -> f32 {
+    galley
+        .rows
+        .first()
+        .and_then(|row| row.row.glyphs.first())
+        .map_or(0.0, |glyph| glyph.font_ascent)
+}
+
+/// 计算一条通知的卡片排版。
+fn notification_layout(
+    ctx: &egui::Context,
+    theme: &Theme,
+    notification: &Notification,
+) -> NotificationLayout {
+    let icon_job = egui::text::LayoutJob::simple_singleline(
+        notification.level.icon().to_owned(),
+        egui::FontId::proportional(NOTIFICATION_TEXT_SIZE),
+        notification.level.color(theme),
+    );
+    let mut body_job = cjk_layout_job(
+        notification.text.clone(),
+        egui::FontId::proportional(NOTIFICATION_TEXT_SIZE),
+        theme.notification_text,
+        NOTIFICATION_BODY_WIDTH,
+    );
+    body_job.wrap.max_rows = 4;
+    body_job.wrap.overflow_character = Some('…');
+    let (icon, body) =
+        ctx.fonts_mut(|fonts| (fonts.layout_job(icon_job), fonts.layout_job(body_job)));
+
+    let content_height = icon.size().y.max(body.size().y);
+    let suppress_button_size = notification.suppress_key.is_some().then_some(egui::vec2(
+        NOTIFICATION_SUPPRESS_BUTTON_WIDTH,
+        NOTIFICATION_SUPPRESS_BUTTON_HEIGHT,
+    ));
+    let footer_height = suppress_button_size.map_or(0.0, |size| size.y + NOTIFICATION_SUPPRESS_GAP);
+    let size = egui::vec2(
+        NOTIFICATION_MAX_WIDTH,
+        NOTIFICATION_PADDING * 2.0 + content_height + footer_height,
+    );
+    // 图标在固定列内水平居中；与正文首行按基线对齐（字体/回退字形 ascent 不同也不会错位）。
+    let icon_offset = egui::vec2(
+        NOTIFICATION_PADDING + ((NOTIFICATION_ICON_COLUMN - icon.size().x) * 0.5).max(0.0),
+        NOTIFICATION_PADDING + (galley_baseline(&body) - galley_baseline(&icon)),
+    );
+    let body_offset = egui::vec2(
+        NOTIFICATION_PADDING + NOTIFICATION_ICON_COLUMN + NOTIFICATION_ICON_GAP,
+        NOTIFICATION_PADDING,
+    );
+    NotificationLayout {
+        icon,
+        body,
+        size,
+        icon_offset,
+        body_offset,
+        suppress_button_size,
+    }
+}
+
+/// ExFloatingTip 定位：有锚点时优先贴控件上方，空间不足翻到下方；水平居中并 clamp 到窗口。
+///
+/// 无锚点（app 级事件，如 ffmpeg 探测完成）默认右上角、标题栏下方（白名单：3FUI 均锚定控件）。
+#[must_use]
+pub fn notification_position(
+    anchor: Option<egui::Rect>,
+    size: egui::Vec2,
+    screen: egui::Rect,
+) -> egui::Pos2 {
+    let margin = 8.0;
+    let size = egui::vec2(
+        size.x.min(screen.width() - margin * 2.0).max(1.0),
+        size.y.min(screen.height() - margin * 2.0).max(1.0),
+    );
+    if let Some(anchor) = anchor {
+        let mut y = anchor.top() - NOTIFICATION_ANCHOR_GAP - size.y;
+        if y < screen.top() + margin {
+            y = anchor.bottom() + NOTIFICATION_ANCHOR_GAP;
+        }
+        let max_y = (screen.bottom() - size.y - margin).max(screen.top() + margin);
+        let y = y.clamp(screen.top() + margin, max_y);
+        let max_x = (screen.right() - size.x - margin).max(screen.left() + margin);
+        let x = (anchor.center().x - size.x * 0.5).clamp(screen.left() + margin, max_x);
+        return egui::pos2(x, y);
+    }
+    egui::pos2(
+        (screen.right() - size.x - 16.0).max(screen.left() + margin),
+        screen.top() + NOTIFICATION_DEFAULT_TOP,
+    )
+}
+
+/// 同锚点多条通知叠放：从基准位置（控件上方）逐条向上错开，最多 32 次迭代，
+/// 超出窗口顶部时一次 clamp 到 `screen.top()+8`（防止 while 死循环）。
+#[must_use]
+pub fn stack_anchored_notification(
+    mut position: egui::Pos2,
+    size: egui::Vec2,
+    placed: &[egui::Rect],
+    screen: egui::Rect,
+) -> egui::Pos2 {
+    const MAX_ITERATIONS: usize = 32;
+    let top_limit = screen.top() + 8.0;
+    for _ in 0..MAX_ITERATIONS {
+        let candidate = egui::Rect::from_min_size(position, size);
+        let overlaps = placed.iter().any(|existing| existing.intersects(candidate));
+        if !overlaps {
+            return position;
+        }
+        position.y -= size.y + NOTIFICATION_ANCHOR_GAP;
+        if position.y <= top_limit {
+            return egui::pos2(position.x, top_limit);
+        }
+    }
+    egui::pos2(position.x, position.y.max(top_limit))
+}
+
+/// 绘制通知浮层（ExFloatingTip：锚定触发控件；无锚点默认右上角标题栏下方）。
+pub fn show_notifications(
+    ctx: &egui::Context,
+    notifications: &mut VecDeque<Notification>,
+) -> Vec<String> {
+    notifications.retain(|notification| !notification.expired());
+    if notifications.is_empty() {
+        return Vec::new();
+    }
+    // 3FUI ExFloatingTip：ESC 关闭（`:174-186`）。
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        notifications.clear();
+        return Vec::new();
+    }
+
+    let theme = theme::current(ctx);
+    let screen = ctx.input(|input| input.viewport_rect());
+    let mut dismissed: Option<usize> = None;
+    // 用户点「不再提示」的 key（P1-C）；点击后关闭该通知并交回调用方持久化。
+    let mut suppressed_key: Option<String> = None;
+    let mut default_y = screen.top() + NOTIFICATION_DEFAULT_TOP;
+    let mut anchors_stack: Vec<egui::Rect> = Vec::new();
+
+    for (index, notification) in notifications.iter().enumerate() {
+        let opacity = notification.opacity();
+        if opacity <= 0.001 {
+            continue;
+        }
+        let appear = (notification.created_at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+        let slide = 12.0 * (1.0 - appear);
+        let layout = notification_layout(ctx, &theme, notification);
+        let mut position = notification_position(notification.anchor, layout.size, screen);
+        if notification.anchor.is_none() {
+            // 无锚点通知在右上角向下堆叠，避免互相遮挡。
+            position.y = default_y;
+            default_y += layout.size.y + NOTIFICATION_ANCHOR_GAP;
+        } else {
+            // 同一锚点的多条通知向上错开（有界迭代，窗口顶部一次 clamp）。
+            position = stack_anchored_notification(position, layout.size, &anchors_stack, screen);
+            anchors_stack.push(egui::Rect::from_min_size(position, layout.size));
+        }
+        position.y += slide;
+        let accent = notification.level.color(&theme);
+        let icon_color = egui::Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            (255.0 * opacity).round() as u8,
+        );
+        let body_color = theme.notification_text.gamma_multiply(opacity);
+        let mut clicked = false;
+        egui::Area::new(egui::Id::unique(("freefui-notification", index)))
+            .fixed_pos(position)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(layout.size, egui::Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let corner_radius = egui::CornerRadius::same(theme.radius_dialog);
+                    let painter = ui.painter();
+                    let shadow = egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: theme.shadow_popup.gamma_multiply(opacity),
+                    };
+                    painter.add(shadow.as_shape(rect, corner_radius));
+                    painter.rect(
+                        rect,
+                        corner_radius,
+                        theme.notification_bg.gamma_multiply(opacity),
+                        egui::Stroke::new(
+                            theme.tooltip_border_width,
+                            theme.notification_border.gamma_multiply(opacity),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley_with_override_text_color(
+                        rect.min + layout.icon_offset,
+                        layout.icon.clone(),
+                        icon_color,
+                    );
+                    painter.galley_with_override_text_color(
+                        rect.min + layout.body_offset,
+                        layout.body.clone(),
+                        body_color,
+                    );
+                }
+                // 「不再提示」按钮（P1-C）：点击后关闭通知并把 key 交回调用方持久化。
+                if let (Some(button_rect), Some(_key)) = (
+                    suppress_button_rect(rect, layout.suppress_button_size),
+                    notification.suppress_key(),
+                ) {
+                    let button = ui.put(
+                        button_rect,
+                        egui::Button::new(
+                            egui::RichText::new("不再提示")
+                                .size(theme.font_small)
+                                .color(theme.notification_text),
+                        )
+                        .frame(false)
+                        .min_size(button_rect.size()),
+                    );
+                    if button.clicked() {
+                        suppressed_key = notification.suppress_key().map(str::to_owned);
+                        clicked = true;
+                    }
+                }
+                if response.clicked() {
+                    clicked = true;
+                }
+            });
+        if clicked {
+            dismissed = Some(index);
+            break;
+        }
+    }
+
+    if let Some(index) = dismissed {
+        notifications.remove(index);
+    }
+    // 淡出/展开期间持续重绘。
+    if notifications.iter().any(|notification| {
+        notification.fading() || notification.created_at.elapsed().as_millis() < 200
+    }) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    suppressed_key.into_iter().collect()
+}
+
+/// ExOverlayMsgBox 按钮：100×32、圆角 4、普通/强调按钮 token。
+///
+/// 使用真正的 `egui::Button`（可获得 Tab 焦点、Enter/Space 激活），仅覆盖视觉常量。
+fn modal_button(ui: &mut egui::Ui, theme: &Theme, label: &str, accent: bool) -> egui::Response {
+    let (fill, hover, active, text_color, border) = if accent {
+        (
+            theme.modal_accent_bg,
+            theme.modal_accent_hover,
+            theme.modal_accent_pressed,
+            theme.modal_accent_text,
+            None,
+        )
+    } else {
+        (
+            theme.modal_button_bg,
+            theme.modal_button_hover,
+            theme.modal_button_pressed,
+            theme.modal_button_text,
+            Some(theme.modal_button_border),
+        )
+    };
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        for visuals in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            visuals.corner_radius = egui::CornerRadius::same(theme.radius_sm);
+            visuals.fg_stroke = egui::Stroke::new(1.0, text_color);
+        }
+        widgets.inactive.bg_fill = fill;
+        widgets.hovered.bg_fill = hover;
+        widgets.active.bg_fill = active;
+        if let Some(border) = border {
+            widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+            widgets.hovered.bg_stroke = egui::Stroke::new(1.0, border);
+            widgets.active.bg_stroke = egui::Stroke::new(1.0, border);
+        } else {
+            widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            widgets.hovered.bg_stroke = egui::Stroke::NONE;
+            widgets.active.bg_stroke = egui::Stroke::NONE;
+        }
+        let response = ui.add(
+            egui::Button::new(
+                egui::RichText::new(label)
+                    .size(theme.font_small)
+                    .color(text_color),
+            )
+            .min_size(egui::vec2(100.0, theme.control_height_md)),
+        );
+        if response.clicked() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        response
+    })
+    .inner
+}
+
+/// ExOverlayMsgBox 卡片（token：modal_card/border/shadow）。
+fn modal_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.modal_card)
+        .stroke(egui::Stroke::new(1.0, theme.modal_border))
+        .corner_radius(egui::CornerRadius::same(theme.radius_dialog))
+        .inner_margin(egui::Margin::ZERO)
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 26,
+            spread: 0,
+            color: theme.shadow_modal,
+        })
+}
+
+/// 卡片内容（padding 28；标题 13pt Bold、正文 10pt、token 颜色）。
+fn modal_content(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    title: &str,
+    title_color: egui::Color32,
+    message: &str,
+) {
+    ui.add_space(28.0);
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(404.0);
+            ui.label(
+                egui::RichText::new(title)
+                    .size(theme.font_section)
+                    .strong()
+                    .color(title_color),
+            );
+            ui.add_space(8.0);
+            wrapped_label(ui, message, theme.modal_text, theme.font_body);
+        });
+    });
+    ui.add_space(28.0);
+}
+
+/// 按钮区（token：modal_button_area、高 64 = 16+32+16；按钮 100×32、间距 8）。
+fn modal_button_area(ui: &mut egui::Ui, theme: &Theme, add_buttons: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(theme.modal_button_area)
+        .inner_margin(egui::Margin::symmetric(16, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                add_buttons(ui);
+            });
+        });
+}
+
+/// 绘制确认模态（ExOverlayMsgBox 对齐：遮罩 token α180/α48、padding 28、按钮区 token）。
+pub fn show_confirm_modal(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option<bool> {
+    let theme = theme::current(ctx);
+    let mut outcome: Option<bool> = None;
+    let modal = egui::Modal::new(egui::Id::unique("freefui-confirm"))
+        .frame(modal_frame(&theme))
+        .backdrop_color(theme.modal_backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            modal_content(
+                ui,
+                &theme,
+                &dialog.title,
+                theme.modal_title,
+                &dialog.message,
+            );
+            modal_button_area(ui, &theme, |ui| {
+                if modal_button(ui, &theme, &dialog.confirm_text, true).clicked() {
+                    outcome = Some(true);
+                }
+                ui.add_space(8.0);
+                if modal_button(ui, &theme, &dialog.cancel_text, false).clicked() {
+                    outcome = Some(false);
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        outcome = Some(false);
+    }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        outcome = Some(false);
+    }
+    outcome
+}
+
+/// Critical 错误模态：阻塞式遮罩 + 标题/正文 + 单个「确定」按钮。
+///
+/// 返回 `Some(true)`（点击确定）/`Some(false)`（Esc/点击遮罩）/`None`（未关闭）。
+/// 文案全部来自调用方（[`ErrorDialog`]），UI 不硬编码错误内容。
+#[must_use]
+pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<bool> {
+    let theme = theme::current(ctx);
+    let mut outcome: Option<bool> = None;
+    let modal = egui::Modal::new(egui::Id::unique("freefui-error-modal"))
+        .frame(modal_frame(&theme))
+        .backdrop_color(theme.modal_backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            modal_content(ui, &theme, &dialog.title, theme.error, &dialog.message);
+            modal_button_area(ui, &theme, |ui| {
+                if modal_button(ui, &theme, &dialog.confirm_text, true).clicked() {
+                    outcome = Some(true);
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        outcome = Some(false);
+    }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        outcome = Some(false);
+    }
+    outcome
+}
+
+/// 报错新手引导模态：标题/正文 + 3 个免打扰档 + 关闭（3FUI `编码队列新手提示_v6`）。
+///
+/// 返回 `Some(choice)`（用户选择）或 `None`（本帧未关闭）；Esc/点击遮罩按「关闭」处理。
+/// 模态只阻塞 UI 交互，不阻塞队列；免打扰持久化由调用方负责。
+#[must_use]
+pub fn show_error_guide_modal(
+    ctx: &egui::Context,
+    guide: &ErrorGuide,
+) -> Option<NoticeSnoozeChoice> {
+    let theme = theme::current(ctx);
+    let mut outcome: Option<NoticeSnoozeChoice> = None;
+    let modal = egui::Modal::new(egui::Id::unique("freefui-error-guide-modal"))
+        .frame(modal_frame(&theme))
+        .backdrop_color(theme.modal_backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            modal_content(ui, &theme, &guide.title, theme.error, &guide.message);
+            modal_button_area(ui, &theme, |ui| {
+                // 右到左布局：先加「关闭」→ 显示在最右；依次向左为今日/本月/永久。
+                // 4×100 按钮 + 自动项间距在 460 卡片（内容 428）内刚好放得下，不再额外 add_space。
+                if modal_button(ui, &theme, NoticeSnoozeChoice::Close.label(), true).clicked() {
+                    outcome = Some(NoticeSnoozeChoice::Close);
+                }
+                if modal_button(ui, &theme, NoticeSnoozeChoice::Today.label(), false).clicked() {
+                    outcome = Some(NoticeSnoozeChoice::Today);
+                }
+                if modal_button(ui, &theme, NoticeSnoozeChoice::ThisMonth.label(), false).clicked()
+                {
+                    outcome = Some(NoticeSnoozeChoice::ThisMonth);
+                }
+                if modal_button(ui, &theme, NoticeSnoozeChoice::Forever.label(), false).clicked() {
+                    outcome = Some(NoticeSnoozeChoice::Forever);
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        outcome = Some(NoticeSnoozeChoice::Close);
+    }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        outcome = Some(NoticeSnoozeChoice::Close);
+    }
+    outcome
+}
+
+/// 浮动提示（跟随指定锚点的小卡片；C6：最大宽 300/350、padding 10、radius 0）。
+pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec2, text: &str) {
+    let theme = theme::current(ctx);
+    let max_width = if text.chars().count() > 24 {
+        theme.tooltip_wide_max_width
+    } else {
+        theme.tooltip_max_width
+    };
+    egui::Area::new(egui::Id::unique(("freefui-floating-tip", text)))
+        .anchor(anchor, offset)
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::NONE
+                .fill(theme.floating_tip_bg)
+                .stroke(egui::Stroke::new(
+                    theme.tooltip_border_width,
+                    theme.floating_tip_border,
+                ))
+                .corner_radius(egui::CornerRadius::ZERO)
+                .inner_margin(egui::Margin::same(theme.tooltip_padding as i8));
+            frame.show(ui, |ui| {
+                ui.set_max_width(max_width);
+                let job = cjk_layout_job(
+                    text.to_owned(),
+                    egui::FontId::proportional(theme.font_small + 0.7),
+                    theme.floating_tip_text,
+                    max_width - theme.tooltip_padding * 2.0,
+                );
+                ui.add(egui::Label::new(job));
+            });
+        });
+}
+
+/// 快捷过滤辅助：返回常量 `true`（占位，保持 API 稳定给页面用）。
+#[must_use]
+pub fn matches_filter(filter: &str, title: &str) -> bool {
+    nav_filter_matches(filter, title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_slider_spec_parses_clamps_and_formats_like_3fui() {
+        // 3FUI 平滑断层阈值：0.00003~0.5、默认 0.02、小数位 3、步长 0.001。
+        let spec = ParamSliderSpec::new(0.00003, 0.5, 0.02, 3, 0.001);
+        assert_eq!(spec.parse_or_default(""), 0.02);
+        assert_eq!(spec.parse_or_default("0.035"), 0.035);
+        // 越界按范围夹取（审查修复：旧实现回退默认值，用户输入 16 会变回 0.02）。
+        assert_eq!(spec.parse_or_default("16"), 0.5);
+        assert_eq!(spec.parse_or_default("0.56"), 0.5);
+        assert_eq!(spec.parse_or_default("-1"), 0.00003);
+        assert_eq!(spec.parse_or_default("垃圾"), 0.02);
+        assert_eq!(spec.format(0.02), "0.020");
+        // 写回保留原始精度：0.00003 不能先写成 0.000 再被判越界。
+        assert_eq!(spec.format(0.00003), "0.00003");
+        assert_eq!(spec.format(0.0), "0.00003");
+        assert_eq!(spec.format(0.56), "0.500");
+        assert_eq!(spec.parse_or_default(&spec.format(0.00003)), 0.00003);
+        assert_eq!(spec.parse_or_default(&spec.format(0.0354)), 0.0354);
+        assert_eq!(spec.default_text(), "0.020");
+        assert!(spec.is_adjustable());
+
+        // 3FUI 降噪色度时间强度：0~12、默认 4.5、小数位 1、步长 0.1。
+        let decimal = ParamSliderSpec::new(0.0, 12.0, 4.5, 1, 0.1);
+        assert_eq!(decimal.parse_or_default("6"), 6.0);
+        assert_eq!(decimal.parse_or_default("16"), 12.0);
+        assert_eq!(decimal.format(4.5), "4.5");
+        assert_eq!(decimal.format(-2.0), "0.0");
+        // 浮点步进噪声不应写回成 4.500000000000001。
+        assert_eq!(decimal.format(4.500000000000001), "4.5");
+
+        // 3FUI 胶片颗粒种子：-1~2147483647、整数、固定默认 -1。
+        let integer = ParamSliderSpec::new(-1.0, 2_147_483_647.0, -1.0, 0, 1.0);
+        assert_eq!(integer.parse_or_default(""), -1.0);
+        assert_eq!(integer.format(2147483647.0), "2147483647");
+        assert_eq!(integer.format(-1.0), "-1");
+        assert_eq!(integer.default_text(), "-1");
+
+        // 3FUI `最大值 = 最小值` 时滑块禁用（libplacebo 固定 true）。
+        let fixed = ParamSliderSpec::new(1.0, 1.0, 1.0, 0, 1.0);
+        assert!(!fixed.is_adjustable());
+        assert_eq!(fixed.format(1.0), "1");
+    }
+
+    #[test]
+    fn param_slider_spec_round_trips_boundary_values() {
+        // 审查修复：拖动到最小端后 UI 显示（3 位）、预设文本（完整精度）、命令值一致。
+        let spec = ParamSliderSpec::new(0.00003, 0.5, 0.02, 3, 0.001);
+        let stored = spec.format(spec.min);
+        assert_eq!(stored, "0.00003");
+        assert_eq!(spec.parse_or_default(&stored), spec.min);
+        assert_eq!(spec.round(spec.min), 0.0); // UI 显示按小数位
+                                               // 范围边界格式化后仍可逆。
+        for value in [spec.min, 0.02, 0.5] {
+            let text = spec.format(value);
+            let parsed = spec.parse_or_default(&text);
+            assert!(
+                (parsed - value).abs() < 1e-12,
+                "值 {value} 经 {text} 往返后变为 {parsed}"
+            );
+        }
+    }
+
+    /// 渲染一帧参数滑块行并返回（行矩形, 文本）。
+    fn run_param_slider_row(
+        ctx: &egui::Context,
+        value: &mut String,
+        spec: ParamSliderSpec,
+        events: Vec<egui::Event>,
+    ) -> (egui::Rect, Vec<(String, egui::Color32)>) {
+        let mut rect = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 300.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let response = param_slider_row(ui, "param-row-interaction", value, spec, "测试参数");
+            rect = response.response.rect;
+        });
+        let texts = collect_text_colors(&output);
+        output.textures_delta.clear();
+        (rect, texts)
+    }
+
+    #[test]
+    fn param_slider_row_drag_to_min_keeps_full_precision() {
+        let ctx = egui::Context::default();
+        let spec = ParamSliderSpec::new(0.00003, 0.5, 0.02, 3, 0.001);
+        let mut value = "0.02".to_owned();
+        let (rect, _) = run_param_slider_row(&ctx, &mut value, spec, Vec::new());
+        assert!(rect.width() > 100.0, "参数行应有布局矩形：{rect:?}");
+
+        // 第一帧按下滑块最左端（拖动到最小端）。
+        let pos = egui::pos2(rect.left() + 2.0, rect.max.y - 8.0);
+        let (_, _) = run_param_slider_row(
+            &ctx,
+            &mut value,
+            spec,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        assert_eq!(value, "0.00003", "拖动到最小端应写回完整精度");
+        // 释放后重新渲染：预设保持 0.00003，界面按 3 位显示 0.000。
+        let (_, texts) = run_param_slider_row(
+            &ctx,
+            &mut value,
+            spec,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(value, "0.00003");
+        assert!(
+            texts.iter().any(|(text, _)| text == "0.000"),
+            "最小端应按小数位显示 0.000，实际文本：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn param_slider_row_input_commits_full_precision_text() {
+        let ctx = egui::Context::default();
+        let spec = ParamSliderSpec::new(0.00003, 0.5, 0.02, 3, 0.001);
+        let mut value = "0.02".to_owned();
+        let (rect, _) = run_param_slider_row(&ctx, &mut value, spec, Vec::new());
+
+        // 点击右侧数值框进入编辑（点击后全选旧文本）。
+        let pos = egui::pos2(rect.right() - 40.0, rect.max.y - 8.0);
+        let (_, _) = run_param_slider_row(
+            &ctx,
+            &mut value,
+            spec,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        // 等一帧让 DragValue 进入文本编辑模式。
+        let (_, _) = run_param_slider_row(&ctx, &mut value, spec, Vec::new());
+        // 输入最小端点后回车提交。
+        let (_, _) = run_param_slider_row(
+            &ctx,
+            &mut value,
+            spec,
+            vec![egui::Event::Text("0.00003".to_owned())],
+        );
+        let (_, _) = run_param_slider_row(
+            &ctx,
+            &mut value,
+            spec,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(value, "0.00003", "输入提交应保留原始精度");
+        // 提交后下一帧退出编辑态，数值框按 3 位显示（预设仍保留完整精度）。
+        let (_, texts) = run_param_slider_row(&ctx, &mut value, spec, Vec::new());
+        assert!(
+            texts.iter().any(|(text, _)| text == "0.000"),
+            "数值框应按 3 位显示 0.000，实际文本：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn combo_display_text_handles_empty() {
+        assert_eq!(combo_display_text(""), EMPTY_LABEL);
+        assert_eq!(combo_display_text("  "), EMPTY_LABEL);
+        assert_eq!(combo_display_text("libsvtav1"), "libsvtav1");
+    }
+
+    #[test]
+    fn popup_selected_item_text_uses_opaque_dropdown_token() {
+        // 审查 Critical：egui 0.37 用 `selection.stroke` 作为选中项文字色；NONE 会置透明。
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut observed = None;
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.scope(|ui| {
+                    apply_popup_item_visuals(ui, &theme);
+                    let response = ui.selectable_label(true, "Alpha");
+                    let visuals = ui.style().interact_selectable(&response, true);
+                    observed = Some((visuals.fg_stroke.color, visuals.weak_bg_fill));
+                });
+            });
+            output.textures_delta.clear();
+            let (text_color, bg) = observed.expect("应记录选中项视觉");
+            assert_eq!(text_color, theme.dropdown_selected_text);
+            assert!(text_color.a() > 0, "下拉选中项文字不能透明");
+            assert_eq!(bg, theme.dropdown_item_selected);
+        }
+    }
+
+    #[test]
+    fn cjk_layout_prefers_word_boundaries_for_latin_tokens() {
+        // 审查修复（P3）：break_anywhere=true 会把 `fps` / `V0 NEG` 等拉丁 token 从中间拆开。
+        // 这里用默认拉丁字体验证：多种窄宽下换行只发生在词边界，不产生半个单词。
+        let ctx = egui::Context::default();
+        let text = "alpha beta fps gamma delta epsilon";
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        for width in [40.0_f32, 50.0, 60.0, 80.0, 100.0] {
+            let mut rows: Vec<String> = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let job = cjk_layout_job(
+                    text,
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::WHITE,
+                    width,
+                );
+                assert!(!job.wrap.break_anywhere, "CJK layout 不应启用任意字符换行");
+                let galley = ui.painter().layout_job(job);
+                rows = galley
+                    .rows
+                    .iter()
+                    .map(|row| row.glyphs.iter().map(|glyph| glyph.chr).collect())
+                    .collect();
+            });
+            output.textures_delta.clear();
+            for row in &rows {
+                for word in row.split_whitespace() {
+                    assert!(
+                        tokens.contains(&word),
+                        "宽度 {width} 下词被拆开：{row:?}（完整行 {rows:?}）"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opened_combo_selected_item_text_is_visible_headless() {
+        let theme = Theme::light();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        let mut selected = "Beta".to_owned();
+        let items = ["Alpha", "Beta", "Gamma"];
+        let mut combo_rect = None;
+        let mut texts: Vec<(String, egui::Color32)> = Vec::new();
+        for frame in 0..4 {
+            let events = if frame == 2 {
+                let pos = combo_rect.expect("第一帧应拿到下拉框矩形");
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let response =
+                    combo_field(ui, "popup-visibility", &mut selected, &items, 200.0, None);
+                combo_rect = Some(response.response.rect.center());
+            });
+            texts = collect_text_colors(&output);
+            output.textures_delta.clear();
+        }
+        let beta: Vec<_> = texts.iter().filter(|(text, _)| text == "Beta").collect();
+        assert!(
+            beta.len() >= 2,
+            "打开下拉后应同时出现框内选中值与弹层选中项，实际文本：{texts:?}"
+        );
+        for (text, color) in &beta {
+            assert!(
+                color.a() > 0,
+                "打开下拉后选中项「{text}」文字透明（selection.stroke=NONE 回归）：{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn columns_constructors() {
+        let fixed = TableColumn::fixed("状态", 80.0);
+        assert_eq!(fixed.width, ColumnWidth::Fixed(80.0));
+        let initial = TableColumn::initial("任务名称", 200.0);
+        assert_eq!(initial.width, ColumnWidth::Initial(200.0));
+        let remainder = TableColumn::remainder("备注").tooltip("说明");
+        assert_eq!(remainder.width, ColumnWidth::Remainder);
+        assert_eq!(remainder.tooltip, Some("说明"));
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// 收集本帧文本及其实际颜色（fallback/override）。
+    fn collect_text_colors(output: &egui::FullOutput) -> Vec<(String, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let color = text.override_text_color.unwrap_or(text.fallback_color);
+                    out.push((text.galley.text().to_owned(), color));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn anchored_stack_is_bounded_and_stays_on_screen() {
+        // 同一锚点 40 条高卡片（60px）在 300px 高窗口：旧 while 会死循环，新实现有界且不出屏。
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 320.0));
+        let anchor = egui::Rect::from_min_size(egui::pos2(400.0, 20.0), egui::vec2(200.0, 30.0));
+        let size = egui::vec2(300.0, 60.0);
+        let mut placed: Vec<egui::Rect> = Vec::new();
+        for _ in 0..40 {
+            let base = notification_position(Some(anchor), size, screen);
+            let pos = stack_anchored_notification(base, size, &placed, screen);
+            assert!(pos.y >= screen.top() + 8.0, "通知越出窗口顶部：{pos:?}");
+            assert!(
+                pos.y + size.y <= screen.bottom() + 0.5,
+                "通知越出窗口底部：{pos:?}"
+            );
+            placed.push(egui::Rect::from_min_size(pos, size));
+        }
+    }
+
+    #[test]
+    fn notification_position_anchors_above_control_and_clamps() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let anchor = egui::Rect::from_min_size(egui::pos2(400.0, 300.0), egui::vec2(200.0, 32.0));
+        let size = egui::vec2(300.0, 60.0);
+        let pos = notification_position(Some(anchor), size, screen);
+        assert!(
+            (pos.y - (300.0 - 8.0 - 60.0)).abs() < 0.5,
+            "应贴控件上方：{pos:?}"
+        );
+        assert!((pos.x - (500.0 - 150.0)).abs() < 0.5, "应水平居中：{pos:?}");
+        // 上方空间不足 → 翻转到控件下方。
+        let top_anchor =
+            egui::Rect::from_min_size(egui::pos2(400.0, 10.0), egui::vec2(200.0, 32.0));
+        let pos = notification_position(Some(top_anchor), size, screen);
+        assert_eq!(pos.y, 10.0 + 32.0 + 8.0, "应翻转到下方：{pos:?}");
+        // 右边缘 clamp 到窗口内。
+        let right_anchor =
+            egui::Rect::from_min_size(egui::pos2(950.0, 300.0), egui::vec2(40.0, 32.0));
+        let pos = notification_position(Some(right_anchor), size, screen);
+        assert!(
+            pos.x + size.x <= screen.right() - 8.0 + 0.5,
+            "应 clamp 到窗口内：{pos:?}"
+        );
+        // 无锚点：默认右上角标题栏下方。
+        let pos = notification_position(None, size, screen);
+        assert_eq!(pos.y, 42.0);
+        assert!((pos.x - (1000.0 - 300.0 - 16.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn notification_escape_closes_all() {
+        let ctx = egui::Context::default();
+        let mut notifications = std::collections::VecDeque::new();
+        notifications.push_back(crate::events::Notification::new(
+            crate::events::NotificationLevel::Info,
+            "已复制命令行",
+        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..egui::RawInput::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            let _ = show_notifications(ui.ctx(), &mut notifications);
+        });
+        output.drop_without_applying_deltas();
+        assert!(notifications.is_empty(), "ESC 应关闭全部通知");
+    }
+
+    /// 渲染可抑制通知（跳过出现动画/淡出），返回若干帧后的绘制文本与点击结果。
+    fn render_and_click_notification(
+        notification: crate::events::Notification,
+        pos: egui::Pos2,
+        screen: egui::Rect,
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        std::collections::VecDeque<crate::events::Notification>,
+    ) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("字体预热");
+        });
+        warmup.textures_delta.clear();
+        let mut notifications = std::collections::VecDeque::new();
+        notifications.push_back(notification);
+        let mut texts = Vec::new();
+        let mut suppressed: Vec<String> = Vec::new();
+        // 前 3 帧仅渲染（egui Area 首帧布局，第 2/3 帧才产出绘制形状），第 4 帧移动指针、
+        // 第 5 帧按下、第 6 帧抬起完成一次点击（与真实交互帧序一致）。
+        for frame in 0..6 {
+            let events = match frame {
+                0 | 1 => Vec::new(),
+                2 => Vec::new(),
+                3 => vec![egui::Event::PointerMoved(pos)],
+                4 => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                _ => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                suppressed = show_notifications(ui.ctx(), &mut notifications);
+            });
+            if frame == 2 {
+                texts = collect_texts(&output);
+            }
+            output.textures_delta.clear();
+        }
+        (texts, suppressed, notifications)
+    }
+
+    /// P1-C：可「不再提示」通知显示按钮；点击按钮关闭通知并把 key 返回调用方。
+    #[test]
+    fn notification_suppress_button_returns_key_and_closes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("字体预热");
+        });
+        warmup.textures_delta.clear();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut notification = crate::events::Notification::new(
+            crate::events::NotificationLevel::Info,
+            "提示：可直接把文件拖进窗口加入准备文件列表。",
+        )
+        .with_suppress_key("notice.prepare.drag_hint");
+        notification.created_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        notification.ttl = std::time::Duration::from_secs(60);
+        notification.fade = std::time::Duration::from_millis(400);
+        let layout = notification_layout(&ctx, &theme, &notification);
+        let card = egui::Rect::from_min_size(
+            notification_position(None, layout.size, screen),
+            layout.size,
+        );
+        let button_rect =
+            suppress_button_rect(card, layout.suppress_button_size).expect("应有「不再提示」按钮");
+        let button_center = button_rect.center();
+
+        let (texts, suppressed, notifications) =
+            render_and_click_notification(notification, button_center, screen);
+        assert!(
+            texts.iter().any(|text| text == "不再提示"),
+            "可抑制通知应渲染「不再提示」按钮：{texts:#?}"
+        );
+        assert_eq!(suppressed, vec!["notice.prepare.drag_hint".to_owned()]);
+        assert!(notifications.is_empty(), "点击「不再提示」后应关闭该通知");
+    }
+
+    /// 普通通知无「不再提示」按钮；点击卡片关闭行为保持不变（回归）。
+    #[test]
+    fn plain_notification_click_closes_without_suppress_key() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("字体预热");
+        });
+        warmup.textures_delta.clear();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut notification = crate::events::Notification::new(
+            crate::events::NotificationLevel::Info,
+            "已复制命令行",
+        );
+        notification.created_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        notification.ttl = std::time::Duration::from_secs(60);
+        notification.fade = std::time::Duration::from_millis(400);
+        let layout = notification_layout(&ctx, &theme, &notification);
+        assert!(
+            layout.suppress_button_size.is_none(),
+            "普通通知不应预留「不再提示」按钮"
+        );
+        let card = egui::Rect::from_min_size(
+            notification_position(None, layout.size, screen),
+            layout.size,
+        );
+        let (texts, suppressed, notifications) =
+            render_and_click_notification(notification, card.center(), screen);
+        assert!(
+            !texts.iter().any(|text| text == "不再提示"),
+            "普通通知不应出现「不再提示」：{texts:#?}"
+        );
+        assert!(suppressed.is_empty(), "普通通知点击不应返回抑制 key");
+        assert!(notifications.is_empty(), "点击卡片仍应关闭普通通知");
+    }
+
+    #[test]
+    fn error_modal_renders_title_message_and_single_confirm_button() {
+        let ctx = egui::Context::default();
+        let dialog = crate::events::ErrorDialog::new(
+            "恢复失败",
+            "恢复编码队列失败：队列持久化文件格式或版本不受支持",
+        );
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show_error_modal(ui.ctx(), &dialog);
+            });
+            texts = collect_texts(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            texts.iter().any(|text| text == "恢复失败"),
+            "实际：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "恢复编码队列失败：队列持久化文件格式或版本不受支持"),
+            "实际：{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "确定"));
+    }
+
+    #[test]
+    fn error_guide_modal_renders_guidance_and_four_choices() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let guide = crate::events::ErrorGuide::queue_task_failed("示例任务");
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show_error_guide_modal(ui.ctx(), &guide);
+            });
+            texts = collect_texts(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(texts.iter().any(|text| text == "编码任务出错"));
+        assert!(
+            texts.iter().any(|text| text.contains("查看完整日志")),
+            "引导应说明去哪看完整日志：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("功能设定")),
+            "引导应说明去哪设置 ffmpeg 路径：{texts:?}"
+        );
+        for choice in [
+            NoticeSnoozeChoice::Close,
+            NoticeSnoozeChoice::Today,
+            NoticeSnoozeChoice::ThisMonth,
+            NoticeSnoozeChoice::Forever,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == choice.label()),
+                "缺少按钮「{}」：{texts:?}",
+                choice.label()
+            );
+        }
+    }
+
+    #[test]
+    fn error_modal_confirm_button_closes_modal() {
+        let ctx = egui::Context::default();
+        let dialog = crate::events::ErrorDialog::new("恢复失败", "恢复编码队列失败：坏 JSON");
+        let mut confirmed = false;
+        // 先渲染两帧确定布局与模态位置。
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show_error_modal(ui.ctx(), &dialog);
+            });
+            output.drop_without_applying_deltas();
+        }
+        'scan: for y in (120..=640).step_by(16) {
+            for x in (80..=860).step_by(16) {
+                let pos = egui::pos2(x as f32, y as f32);
+                let screen_rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+                // 移动 + 按下。
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::default(),
+                            },
+                        ],
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        let _ = show_error_modal(ui.ctx(), &dialog);
+                    },
+                );
+                output.drop_without_applying_deltas();
+                // 松开 → 若命中「确定」，本帧返回 Some(true)。
+                let mut outcome = None;
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events: vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::default(),
+                        }],
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        outcome = show_error_modal(ui.ctx(), &dialog);
+                    },
+                );
+                output.drop_without_applying_deltas();
+                if outcome.is_some() {
+                    confirmed = true;
+                    break 'scan;
+                }
+            }
+        }
+        assert!(confirmed, "点击「确定」应关闭错误模态（返回 Some）");
+    }
+
+    #[test]
+    fn table_outcome_any_click() {
+        let mut outcome = TableOutcome::default();
+        assert!(!outcome.any_click());
+        outcome.clicked = Some(1);
+        assert!(outcome.any_click());
+    }
+
+    #[test]
+    fn filter_matches_wraps_state_helper() {
+        assert!(matches_filter("媒体", "ffprobe 媒体信息"));
+        assert!(!matches_filter("媒体 设置", "ffprobe 媒体信息"));
+    }
+
+    #[test]
+    fn card_fits_parent_width() {
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        let mut child_button_width = 0.0;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(300.0);
+            let response = card(ui, |ui| {
+                let button = secondary_button(ui, "按钮");
+                child_button_width = button.rect.width();
+            });
+            width = response.response.rect.width();
+        });
+        output.drop_without_applying_deltas();
+        assert!(width <= 301.0, "卡片宽度 {width} 超过父容器 300");
+        assert!(
+            child_button_width < 120.0,
+            "按钮被拉伸：{child_button_width}"
+        );
+    }
+
+    #[test]
+    fn card_inside_columns_fits_column_width() {
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(1050.0);
+            ui.columns(3, |columns| {
+                for column in columns.iter_mut() {
+                    let response = card(column, |ui| {
+                        ui.label("短内容");
+                    });
+                    widths.push(response.response.rect.width());
+                }
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(widths.len(), 3);
+        for width in &widths {
+            assert!(*width <= 350.0, "卡片宽度 {width} 超过列宽 344: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn card_in_columns_with_long_children_stays_within_column() {
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(1050.0);
+            ui.columns(3, |columns| {
+                for column in columns.iter_mut() {
+                    let response = card(column, |ui| {
+                        // 长文本必须用 vertical 布局 + 自动换行/截断，否则会撑宽卡片。
+                        let long = ellipsize(
+                            ui,
+                            "数据目录：/srv/data/freefui",
+                            280.0,
+                            None,
+                        );
+                        ui.label(long);
+                        wrapped_label(ui, "这是一段会自自动换行的中文说明文字，用于验证卡片宽度不会被撑开。", egui::Color32::WHITE, 13.0);
+                        let _ = secondary_button(ui, "重新探测能力");
+                    });
+                    widths.push(response.response.rect.width());
+                }
+            });
+        });
+        output.drop_without_applying_deltas();
+        for width in &widths {
+            assert!(*width <= 350.0, "卡片宽度 {width} 超过列宽: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn row_label_builder() {
+        let label = RowLabel::new("输出容器")
+            .param("-f")
+            .tooltip("选择容器格式");
+        assert_eq!(label.text, "输出容器");
+        assert_eq!(label.param, Some("-f"));
+        assert_eq!(label.tooltip, Some("选择容器格式"));
+        let from_str: RowLabel = "简单".into();
+        assert_eq!(from_str.text, "简单");
+    }
+    /// 回归（用户反馈：准备文件表格无法选中）：通用 `dyn_table` 的行必须可点击。
+    /// 与队列表格同样的 egui_extras `Sense::hover()` 默认值问题。
+    #[test]
+    fn dyn_table_rows_are_clickable() {
+        let ctx = egui::Context::default();
+        let columns = [TableColumn::remainder("文件名")];
+        let mut clicked: Option<usize> = None;
+
+        fn frame(
+            ctx: &egui::Context,
+            columns: &[TableColumn],
+            clicked: &mut Option<usize>,
+            events: Vec<egui::Event>,
+        ) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(500.0);
+                let outcome = dyn_table(
+                    ui,
+                    "dyn-table-click-test",
+                    columns,
+                    2,
+                    30.0,
+                    None,
+                    |index, row| {
+                        row.col(|ui| {
+                            ui.label(format!("第 {index} 行"));
+                        });
+                    },
+                );
+                if outcome.clicked.is_some() {
+                    *clicked = outcome.clicked;
+                }
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        for _ in 0..3 {
+            frame(&ctx, &columns, &mut clicked, Vec::new());
+        }
+        'scan: for y in (0..320).step_by(6) {
+            let pos = egui::pos2(60.0, y as f32);
+            frame(
+                &ctx,
+                &columns,
+                &mut clicked,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            );
+            frame(
+                &ctx,
+                &columns,
+                &mut clicked,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+            if clicked.is_some() {
+                break 'scan;
+            }
+            frame(
+                &ctx,
+                &columns,
+                &mut clicked,
+                vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+            );
+        }
+        assert!(
+            clicked.is_some(),
+            "通用表格 dyn_table 的行应可点击（准备文件无法选中）"
+        );
+    }
+
+    #[test]
+    fn selected_table_row_text_is_not_transparent() {
+        // egui_extras 选中行用 `selection.stroke.color` 覆盖文字色；NONE 会让选中行文字消失。
+        let theme = Theme::light();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        let columns = [TableColumn::fixed("文本", 200.0)];
+        let mut texts: Vec<(String, egui::Color32)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(400.0);
+                let _ = dyn_table(
+                    ui,
+                    "selected-row-text",
+                    &columns,
+                    2,
+                    30.0,
+                    Some(0),
+                    |index, row| {
+                        row.col(|ui| {
+                            ui.label(format!("第 {index} 行"));
+                        });
+                    },
+                );
+            });
+            texts = collect_text_colors(&output);
+            output.textures_delta.clear();
+        }
+        let selected: Vec<_> = texts.iter().filter(|(text, _)| text == "第 0 行").collect();
+        assert!(!selected.is_empty(), "选中行应渲染文本：{texts:?}");
+        for (text, color) in selected {
+            assert!(
+                color.a() > 0,
+                "选中行文字「{text}」透明（selection.stroke=NONE 回归）：{texts:?}"
+            );
+        }
+    }
+
+    /// 测试用上下文：安装捆绑字体 + 应用主题，并跑一帧让字体可用。
+    fn notification_test_ctx() -> (egui::Context, crate::theme::Theme) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("字体预热");
+        });
+        warmup.textures_delta.clear();
+        (ctx, theme)
+    }
+
+    /// 通知图标必须是捆绑字体里真实存在的字形（`✓`/`✕` 等缺字形 → uv 尺寸 0，整列不可见）。
+    #[test]
+    fn notification_level_icons_are_visible_in_bundled_font() {
+        let (ctx, _theme) = notification_test_ctx();
+        for level in [
+            crate::events::NotificationLevel::Info,
+            crate::events::NotificationLevel::Success,
+            crate::events::NotificationLevel::Warning,
+            crate::events::NotificationLevel::Error,
+        ] {
+            let job = egui::text::LayoutJob::simple_singleline(
+                level.icon().to_owned(),
+                egui::FontId::proportional(NOTIFICATION_TEXT_SIZE),
+                egui::Color32::WHITE,
+            );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let visible = galley
+                .rows
+                .iter()
+                .flat_map(|row| row.row.glyphs.iter())
+                .any(|glyph| glyph.uv_rect.size.x > 0.0 && glyph.uv_rect.size.y > 0.0);
+            assert!(
+                visible,
+                "通知等级 {level:?} 的图标 {:?} 在捆绑字体中不可见（缺字形）",
+                level.icon()
+            );
+        }
+    }
+
+    /// 通知卡片排版：正文列固定、图标与正文首行基线对齐、单行正文垂直居中、高度=内边距+内容。
+    #[test]
+    fn notification_layout_aligns_icon_and_body_columns() {
+        let (ctx, theme) = notification_test_ctx();
+        let single = crate::events::Notification::new(
+            crate::events::NotificationLevel::Success,
+            "任务已完成：输出文件已写入目标目录。",
+        );
+        let multi = crate::events::Notification::new(
+            crate::events::NotificationLevel::Info,
+            "这是一条浮动通知：右上角标题栏下方叠放显示，2 秒后自动淡出，点击可立即关闭。",
+        );
+        let single_layout = notification_layout(&ctx, &theme, &single);
+        let multi_layout = notification_layout(&ctx, &theme, &multi);
+        let expected_body_x =
+            NOTIFICATION_PADDING + NOTIFICATION_ICON_COLUMN + NOTIFICATION_ICON_GAP;
+        for layout in [&single_layout, &multi_layout] {
+            assert_eq!(layout.size.x, NOTIFICATION_MAX_WIDTH);
+            assert!(
+                (layout.body_offset.x - expected_body_x).abs() < 0.01,
+                "正文列左边界应固定：{:?}",
+                layout.body_offset
+            );
+            let icon_baseline = layout.icon_offset.y + galley_baseline(&layout.icon);
+            let body_baseline = layout.body_offset.y + galley_baseline(&layout.body);
+            assert!(
+                (icon_baseline - body_baseline).abs() < 0.01,
+                "图标应与正文首行基线对齐：icon={icon_baseline} body={body_baseline}"
+            );
+            let content_height = layout.icon.size().y.max(layout.body.size().y);
+            assert!(
+                (layout.size.y - (NOTIFICATION_PADDING * 2.0 + content_height)).abs() < 0.01,
+                "卡片高度应等于上下内边距 + 内容高度：{:?}",
+                layout.size
+            );
+            assert!(
+                layout.body.size().x <= NOTIFICATION_BODY_WIDTH + 0.01,
+                "正文宽度不应超过正文列宽：{:?}",
+                layout.body.size()
+            );
+            assert!(
+                !layout.body.rows.is_empty() && layout.body.rows.len() <= 4,
+                "正文应为 1..=4 行：{}",
+                layout.body.rows.len()
+            );
+        }
+        // 单行正文：上下留白对称（视觉垂直居中）。
+        assert_eq!(single_layout.body.rows.len(), 1);
+        let top = single_layout.body_offset.y;
+        let bottom =
+            single_layout.size.y - (single_layout.body_offset.y + single_layout.body.size().y);
+        assert!(
+            (top - bottom).abs() < 0.01,
+            "单行正文应垂直居中：top={top} bottom={bottom}"
+        );
+        // 多行正文：高度由正文行数决定，正文从固定顶部内边距开始。
+        assert!(multi_layout.body.rows.len() > 1);
+        assert!((multi_layout.body_offset.y - NOTIFICATION_PADDING).abs() < 0.01);
+        assert!(multi_layout.size.y > single_layout.size.y);
+    }
+
+    /// 渲染后的卡片矩形等于排版尺寸，无锚点叠放起点/间距（8）与右上角边距（16）精确。
+    #[test]
+    fn notification_cards_render_with_exact_layout_size() {
+        let (ctx, theme) = notification_test_ctx();
+        let mut notifications = VecDeque::new();
+        for (level, text) in [
+            (
+                crate::events::NotificationLevel::Success,
+                "任务已完成：输出文件已写入目标目录。",
+            ),
+            (
+                crate::events::NotificationLevel::Info,
+                "这是一条浮动通知：右上角标题栏下方叠放显示，2 秒后自动淡出，点击可立即关闭。",
+            ),
+        ] {
+            let mut notification = crate::events::Notification::new(level, text);
+            // 跳过 0.18s 出现动画并保持完全不透明。
+            notification.created_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            notification.ttl = std::time::Duration::from_secs(60);
+            notification.fade = std::time::Duration::from_millis(400);
+            notifications.push_back(notification);
+        }
+        let expected: Vec<egui::Vec2> = notifications
+            .iter()
+            .map(|notification| notification_layout(&ctx, &theme, notification).size)
+            .collect();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 960.0));
+        let mut cards: Vec<egui::Rect> = Vec::new();
+        for pass in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = show_notifications(ui.ctx(), &mut notifications);
+            });
+            if pass == 2 {
+                fn collect(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+                    match shape {
+                        // 卡片底色 RectShape（shadow 的 rect 带 blur_width，排除）。
+                        egui::Shape::Rect(rect)
+                            if rect.blur_width == 0.0
+                                && (rect.rect.width() - NOTIFICATION_MAX_WIDTH).abs() < 0.5 =>
+                        {
+                            out.push(rect.rect);
+                        }
+                        egui::Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                collect(shape, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for shape in &output.shapes {
+                    collect(&shape.shape, &mut cards);
+                }
+            }
+            output.textures_delta.clear();
+        }
+        assert_eq!(cards.len(), expected.len(), "应渲染两张通知卡片：{cards:?}");
+        let mut y = screen.top() + NOTIFICATION_DEFAULT_TOP;
+        for (card, size) in cards.iter().zip(&expected) {
+            assert!(
+                (card.width() - size.x).abs() < 0.5 && (card.height() - size.y).abs() < 0.5,
+                "卡片尺寸应精确等于排版尺寸：{card:?} vs {size:?}"
+            );
+            assert!(
+                (card.left() - (screen.right() - size.x - 16.0)).abs() < 0.5,
+                "无锚点通知应靠右上角（右边距 16）：{card:?}"
+            );
+            assert!(
+                (card.top() - y).abs() < 0.5,
+                "叠放起点/间距不正确：{card:?} 期望 top={y}"
+            );
+            y += size.y + NOTIFICATION_ANCHOR_GAP;
+        }
+    }
+}

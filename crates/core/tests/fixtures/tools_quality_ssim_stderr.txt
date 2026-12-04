@@ -1,0 +1,13 @@
+  Duration: 00:00:03.04, start: 0.000000, bitrate: 393 kb/s
+  Stream #0:0: Video: mpeg4 (Simple Profile), yuv420p(tv, progressive), 320x240 [SAR 1:1 DAR 4:3], 25 fps, 25 tbr, 1k tbn
+  Stream #0:1: Audio: aac (LC), 44100 Hz, mono, fltp
+  Duration: 00:00:03.02, start: 0.000000, bitrate: 230 kb/s
+  Stream #1:0: Video: av1 (libdav1d) (Main), yuv420p(tv, progressive), 320x240 [SAR 1:1 DAR 4:3], 25 fps, 25 tbr, 1k tbn
+  Stream #1:1: Audio: aac (LC), 44100 Hz, mono, fltp
+  Stream #0:0 (mpeg4) -> ssim
+  Stream #1:0 (libdav1d) -> ssim
+  ssim:default -> Stream #0:0 (wrapped_avframe)
+  Stream #0:1 -> #0:1 (aac (native) -> pcm_s16le (native))
+  Stream #0:0: Video: wrapped_avframe, yuv420p(tv, progressive), 320x240 [SAR 1:1 DAR 4:3], q=2-31, 200 kb/s, 25 fps, 25 tbn
+  Stream #0:1: Audio: pcm_s16le, 44100 Hz, mono, s16, 705 kb/s
+[Parsed_ssim_0 @ 0x7f6dcc004bc0] SSIM Y:0.959978 (13.976986) U:0.940745 (12.272772) V:0.950550 (13.058336) All:0.955201 (13.487322)

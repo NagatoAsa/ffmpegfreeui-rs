@@ -1,0 +1,1067 @@
+//! 视频参数 | 色彩管理：像素格式、色彩滤镜、矩阵/色域/传输/范围、色调映射与简易调色。
+//!
+//! 逐字对齐 3FUI 6.5.2 `Form_v6_参数面板_色彩管理`：
+//! - 下拉候选表按 Designer（`Items.Add`）顺序/数量逐字一致；
+//! - 7 个下拉的逐项 tooltip 按 `Form_v6_参数面板_色彩管理.vb::初始化下拉框浮动提示` 原文；
+//! - 分组标题/说明、水印文本、调色滑条刻度按 Designer 原文；
+//! - 「最终输出」像素格式候选跟随当前视频编码器（Designer:1065）。
+
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use freefui_core::encoder::{find_video_encoder, ResolvedVideoEncoder};
+
+use crate::events::UiCommand;
+use crate::pages::preset_panel::{format_number, parse_f64};
+use crate::state::AppState;
+use crate::theme::Theme;
+use crate::widgets;
+
+/// 像素格式预先转换候选（3FUI `MCB_像素格式预先转换.Items`，Designer:990-997；可编辑下拉）。
+const PRECONVERT_PIXEL_FORMATS: &[&str] = &[
+    "",
+    "yuv420p",
+    "yuv420p10le",
+    "yuv422p",
+    "yuv422p10le",
+    "yuv444p",
+    "yuv444p10le",
+    "p010le",
+];
+
+/// 色彩滤镜候选（Designer:912-914）。
+const COLOR_FILTER_OPTIONS: &[&str] = &["", "zscale", "libplacebo"];
+
+/// 色彩矩阵候选（3FUI `MCB_色彩管理_矩阵系数.Items`，Designer:842-855，共 14 项含空项）。
+const COLOR_MATRICES: &[&str] = &[
+    "",
+    "auto",
+    "bt709",
+    "bt2020nc",
+    "bt2020c",
+    "rgb",
+    "gbr",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "fcc",
+    "ictcp",
+    "ycgco",
+    "xyz",
+];
+
+/// 色域（原色）候选（Designer:772-785，共 14 项含空项）。
+const COLOR_PRIMARIES: &[&str] = &[
+    "",
+    "auto",
+    "bt709",
+    "bt2020",
+    "smpte428",
+    "smpte431",
+    "smpte432",
+    "film",
+    "bt470m",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "jedec-p22",
+    "ebu3213",
+];
+
+/// 传输特性候选（Designer:697-715，共 19 项含空项）。
+const COLOR_TRANSFERS: &[&str] = &[
+    "",
+    "auto",
+    "bt709",
+    "bt2020-10",
+    "bt2020-12",
+    "smpte2084",
+    "bt470m",
+    "bt470bg",
+    "log",
+    "log_sqrt",
+    "linear",
+    "bt1361e",
+    "iec61966-2-1",
+    "iec61966-2-4",
+    "smpte170m",
+    "smpte240m",
+    "gamma22",
+    "gamma28",
+    "arib-std-b67",
+];
+
+/// 色彩范围候选（Designer:638-640，共 3 项含空项）。
+///
+/// 3FUI 预设保存的是下拉显示文本，命令生成时由 core 归一化为 `tv`/`pc`。
+const COLOR_RANGES: &[&str] = &["", "tv 有限 16~235", "pc 全范围 0~255"];
+
+/// 色调映射算法候选（逐字对齐 3FUI `MCB_色彩管理_色调映射算法` 选项顺序）。
+const TONEMAP_ALGORITHMS: &[&str] = &[
+    "",
+    "auto",
+    "clip",
+    "st2094-40",
+    "st2094-10",
+    "bt.2390",
+    "bt.2446a",
+    "spline",
+    "reinhard",
+    "mobius",
+    "hable",
+    "gamma",
+    "linear",
+];
+
+/// 色彩空间操作方式候选（Designer:509-512）。
+const PROCESS_MODES: &[&str] = &["", "写入元数据并转换", "仅写入元数据", "仅转换"];
+
+/// 像素格式分组说明（Designer:1065）。
+const NOTE_PIXEL_FORMAT: &str = "指定像素如何存储，下拉选项跟随选择的具体编码器";
+/// 色彩空间分组说明（Designer:941）。
+const NOTE_COLOR_SPACE: &str = "在此处转换色彩空间，如果不转换色彩就不要设置";
+/// 简易调色分组说明（Designer:464）。
+const NOTE_COLOR_ADJUST: &str = "高级调色去用达芬奇，勾选才会使用";
+
+/// 最终输出 / 预先转换标签（Designer:1021、:970）。
+const LABEL_FINAL_OUTPUT: &str = "最终输出";
+const LABEL_PRECONVERT: &str = "预先转换";
+
+/// 下拉框水印（Designer `WaterText`）。
+const WATER_PIXEL_FORMAT: &str = "-pix_fmt";
+const WATER_PRECONVERT: &str = "format";
+const WATER_COLOR_FILTER: &str = "选择滤镜";
+const WATER_MATRIX: &str = "colorspace";
+const WATER_PRIMARIES: &str = "color_primaries";
+const WATER_TRANSFER: &str = "color_trc";
+const WATER_RANGE: &str = "color_range";
+const WATER_TONEMAP: &str = "tonemapping";
+const WATER_PROCESS_MODE: &str = "选择操作方式";
+
+/// 分组/标签 tooltip（Designer:1066、:1023、:972、:942）。
+const TOOLTIP_PIXEL_FORMAT: &str = "以前没见过这个？那恭喜你发现了真正的位深是怎么控制的。";
+const TOOLTIP_FINAL_OUTPUT: &str = "此功能需要 CPU 参与，如果你正在使用 NV cuda 全链路，则不能设置此参数，否则会报错，改用滤镜：scale_cuda=format=p010le 或该驱动支持的其他像素格式";
+const TOOLTIP_PRECONVERT: &str = "一般没有必要设置预先转换，除非你正在进行对滤镜效果有严格要求的编码任务，此滤镜默认会放在最前的位置";
+const TOOLTIP_COLOR_SPACE: &str = "选择滤镜、色彩配置（空的条目会自动沿用）、操作方式，必须同时配置才会生效。答应我xd，不转色彩就不要设置好吗，多浪费电啊。";
+
+/// 色彩滤镜逐项 tooltip（3FUI `.vb`:9-12）。
+const COLOR_FILTER_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "zscale",
+        "基于 zimg 的 CPU 滤镜，可做矩阵、原色、传输特性和范围转换。适合稳定的标准色彩转换。",
+    ),
+    (
+        "libplacebo",
+        "基于 libplacebo 的 GPU 渲染滤镜。支持输出色彩配置、HDR 峰值检测和色调映射，HDR 转 SDR 或复杂映射更适合它。",
+    ),
+];
+
+/// 矩阵系数逐项 tooltip（3FUI `.vb`:14-28）。
+const MATRIX_TOOLTIPS: &[(&str, &str)] = &[
+    ("auto", "自动或沿用输入；当前生成命令时会视作不显式指定。"),
+    ("bt709", "BT.709 亮度/色度矩阵，HD SDR 视频最常见。"),
+    (
+        "bt2020nc",
+        "BT.2020 非恒定亮度矩阵，HDR10/PQ 和 HLG 最常用。zscale 中对应 2020_ncl。",
+    ),
+    (
+        "bt2020c",
+        "BT.2020 恒定亮度矩阵，兼容性和实际使用少于 bt2020nc，只有明确需要时再选。",
+    ),
+    (
+        "rgb",
+        "RGB 色彩空间，不使用常规 YUV 亮度/色度矩阵。适合 RGB 流程，普通 YUV 视频不要误选。",
+    ),
+    (
+        "gbr",
+        "GBR 平面 RGB 格式常用标记，适合 RGB/GBR 流程，普通 YUV 视频不要误选。",
+    ),
+    (
+        "bt470bg",
+        "BT.470BG / BT.601 625 行矩阵，PAL/SECAM SD 内容常见。",
+    ),
+    (
+        "smpte170m",
+        "SMPTE 170M / BT.601 525 行矩阵，NTSC SD 内容常见。",
+    ),
+    (
+        "smpte240m",
+        "SMPTE 240M 矩阵，早期 HDTV 标准，现代内容较少使用。",
+    ),
+    ("fcc", "FCC 历史矩阵，旧素材或兼容性场景才可能需要。"),
+    (
+        "ictcp",
+        "ICtCp 色彩表示，BT.2100 HDR/WCG 相关。需要滤镜、编码器和播放器链路明确支持。",
+    ),
+    (
+        "ycgco",
+        "YCgCo 颜色变换，部分编码或无损/中间流程可能使用，普通视频输出较少使用。",
+    ),
+    (
+        "xyz",
+        "CIE XYZ / 数字影院相关颜色表示，通常只用于特殊或影院中间流程。",
+    ),
+];
+
+/// 色域逐项 tooltip（3FUI `.vb`:30-44）。
+const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "auto",
+        "自动或沿用输入；当前生成命令时会视作不显式指定。",
+    ),
+    (
+        "bt709",
+        "BT.709 原色，HD SDR 视频最常见，也常用于网络 SDR 输出。",
+    ),
+    (
+        "bt2020",
+        "BT.2020 宽色域，HDR10/PQ 和 HLG 的常用原色。通常搭配 bt2020nc、smpte2084 或 arib-std-b67。",
+    ),
+    (
+        "smpte428",
+        "SMPTE 428 / D-Cinema 相关原色，常与影院或 XYZ 流程相关。",
+    ),
+    (
+        "smpte431",
+        "SMPTE 431 / DCI-P3 影院原色，白点不同于常见显示器 P3-D65。",
+    ),
+    (
+        "smpte432",
+        "SMPTE 432 / Display P3 原色，常见于 P3-D65 显示和部分 Apple 生态内容。",
+    ),
+    ("film", "胶片相关原色，主要用于历史或特殊素材。"),
+    ("bt470m", "BT.470M 原色，旧 NTSC 1953 相关标准。"),
+    (
+        "bt470bg",
+        "BT.470BG 原色，旧 PAL/SECAM 625 行内容常见。",
+    ),
+    (
+        "smpte170m",
+        "SMPTE 170M 原色，NTSC/BT.601 525 行 SD 视频常见。",
+    ),
+    (
+        "smpte240m",
+        "SMPTE 240M 原色，早期 HDTV 标准，现代内容较少使用。",
+    ),
+    (
+        "jedec-p22",
+        "JEDEC P22 荧光粉原色，旧 CRT/显示标准相关。",
+    ),
+    (
+        "ebu3213",
+        "EBU Tech 3213 原色，欧洲广播旧标准相关。",
+    ),
+];
+
+/// 传输特性逐项 tooltip（3FUI `.vb`:46-65）。
+const TRANSFER_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "auto",
+        "自动或沿用输入；当前生成命令时会视作不显式指定。",
+    ),
+    ("bt709", "BT.709 SDR 传输特性，HD SDR 视频最常见。"),
+    (
+        "bt2020-10",
+        "BT.2020 10-bit 传输特性，不等同于 HDR PQ/HLG；通常用于 BT.2020 SDR 或兼容流程。",
+    ),
+    (
+        "bt2020-12",
+        "BT.2020 12-bit 传输特性，不等同于 HDR PQ/HLG；用于 12-bit BT.2020 流程。",
+    ),
+    (
+        "smpte2084",
+        "SMPTE ST 2084 PQ，HDR10、HDR10+、Dolby Vision 基础层常用。通常搭配 bt2020、bt2020nc、tv 和 10-bit 像素格式。",
+    ),
+    ("bt470m", "BT.470M 传输特性，旧 NTSC 相关标准。"),
+    ("bt470bg", "BT.470BG 传输特性，旧 PAL/SECAM 相关标准。"),
+    (
+        "log",
+        "对数传输曲线，主要用于特殊中间流程或旧素材；普通成片很少直接使用。",
+    ),
+    (
+        "log_sqrt",
+        "平方根对数传输曲线，特殊或旧式流程使用，普通成片很少直接使用。",
+    ),
+    (
+        "linear",
+        "线性光传输。常作为色调映射或合成的中间状态，直接输出给普通播放器通常不合适。",
+    ),
+    (
+        "bt1361e",
+        "BT.1361 扩展色域传输特性，历史和兼容性用途为主。",
+    ),
+    (
+        "iec61966-2-1",
+        "sRGB 传输特性，常见于图片、网页、桌面图形和部分全范围 RGB 流程。",
+    ),
+    (
+        "iec61966-2-4",
+        "IEC 61966-2-4 / xvYCC 相关传输特性，普通视频输出较少使用。",
+    ),
+    (
+        "smpte170m",
+        "SMPTE 170M 传输特性，NTSC/BT.601 SD 视频常见。",
+    ),
+    (
+        "smpte240m",
+        "SMPTE 240M 传输特性，早期 HDTV 标准，现代内容较少使用。",
+    ),
+    (
+        "gamma22",
+        "固定 2.2 gamma，常见于显示和旧素材假设，但不是标准 HDR 曲线。",
+    ),
+    (
+        "gamma28",
+        "固定 2.8 gamma，常见于旧 PAL/SECAM 相关假设。",
+    ),
+    (
+        "arib-std-b67",
+        "ARIB STD-B67 HLG，广播 HDR 常用。通常搭配 bt2020、bt2020nc、tv 和 10-bit 像素格式。",
+    ),
+];
+
+/// 色彩范围逐项 tooltip（3FUI `.vb`:67-70）。
+const RANGE_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "tv 有限 16~235",
+        "有限范围，也称 TV/MPEG/studio range。大多数 SDR、HDR10、HLG 视频都使用此范围。",
+    ),
+    (
+        "pc 全范围 0~255",
+        "全范围，也称 PC/JPEG/full range。常见于 RGB、截图、部分相机或中间文件；误用会导致黑位和白位错误。",
+    ),
+];
+
+/// 色调映射算法逐项 tooltip（3FUI `.vb`:72-85）。
+const TONEMAP_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "auto",
+        "由 libplacebo 根据内部启发式自动选择算法，适合不知道该选哪一个时使用。",
+    ),
+    (
+        "clip",
+        "不做真正的色调映射，只裁剪超出目标范围的亮度和颜色。速度快，但高光信息会直接丢失。",
+    ),
+    (
+        "st2094-40",
+        "SMPTE ST 2094-40 EETF，面向 HDR10+ 动态元数据的曲线。需要源信息准确才有意义。",
+    ),
+    (
+        "st2094-10",
+        "SMPTE ST 2094-10 EETF，会考虑平均亮度和最大最小亮度，适合有相关元数据的 HDR 内容。",
+    ),
+    (
+        "bt.2390",
+        "ITU-R BT.2390 推荐的高光 roll-off 曲线，常用于 HDR 映射到较低峰值显示或 SDR。",
+    ),
+    (
+        "bt.2446a",
+        "ITU-R BT.2446 方法 A，面向制作良好的 HDR 源，可用于正向和反向色调映射。",
+    ),
+    (
+        "spline",
+        "简单样条曲线，在 PQ 空间使用一个枢轴点压缩亮度；可用于正向和反向色调映射。",
+    ),
+    (
+        "reinhard",
+        "经典全局非线性色调映射，结果稳定但可能压低整体对比度。",
+    ),
+    (
+        "mobius",
+        "Reinhard 的改进形式，暗部附近保留线性段，默认设置在色彩准确性和高光保留之间较均衡。",
+    ),
+    (
+        "hable",
+        "电影感曲线，暗部和高光细节保留较好，但会明显改变平均亮度和观感。",
+    ),
+    (
+        "gamma",
+        "用幂函数拟合源和目标范围，细节保留较稳，但画面可能显得偏灰或不够鲜亮。",
+    ),
+    (
+        "linear",
+        "在 PQ 空间线性拉伸输入到输出范围，细节保留直接，但平均亮度变化可能很明显。",
+    ),
+];
+
+/// 操作方式逐项 tooltip（3FUI `.vb`:87-91）。
+const PROCESS_MODE_TOOLTIPS: &[(&str, &str)] = &[
+    (
+        "写入元数据并转换",
+        "同时生成转换滤镜和输出流色彩元数据。标准转色彩空间时推荐此项，播放器更容易按目标标准识别。",
+    ),
+    (
+        "仅写入元数据",
+        "只写 -colorspace、-color_primaries、-color_trc、-color_range，不改变画面数值。适合修正缺失或错误标签。",
+    ),
+    (
+        "仅转换",
+        "只生成转换滤镜，不写输出流色彩元数据。适合后续参数或封装流程另行处理标签的情况。",
+    ),
+];
+
+/// 调色滑条范围/默认值（Designer:394-429、:315-350、:236-271、:155-192）。
+const BRIGHTNESS_MIN: f64 = -1.0;
+const BRIGHTNESS_MAX: f64 = 1.0;
+const BRIGHTNESS_DEFAULT: f64 = 0.0;
+const CONTRAST_MIN: f64 = 0.0;
+const CONTRAST_MAX: f64 = 2.0;
+const CONTRAST_DEFAULT: f64 = 1.0;
+const SATURATION_MIN: f64 = 0.0;
+const SATURATION_MAX: f64 = 3.0;
+const SATURATION_DEFAULT: f64 = 1.0;
+const GAMMA_MIN: f64 = 0.1;
+const GAMMA_MAX: f64 = 10.0;
+const GAMMA_DEFAULT: f64 = 1.0;
+
+/// 滑条刻度文字（Designer `TrackLabel*.Text`，按滑条从上到下排列）。
+const BRIGHTNESS_TICKS: &[&str] = &["最亮", "原点", "最暗"];
+const CONTRAST_TICKS: &[&str] = &["最高", "原点", "最低"];
+const SATURATION_TICKS: &[&str] = &["最高", "原点", "最低"];
+const GAMMA_TICKS: &[&str] = &["最亮", "原点", "最暗"];
+
+/// 取某个候选项的逐项 tooltip（没有配置时返回 `None`）。
+fn item_tooltip(tooltips: &[(&'static str, &'static str)], value: &str) -> Option<&'static str> {
+    tooltips
+        .iter()
+        .find(|(item, _)| *item == value)
+        .map(|(_, tooltip)| *tooltip)
+}
+
+/// 非可编辑下拉框：首项空字符串显示为空白行，未选择时显示水印；候选项支持逐项 tooltip。
+fn item_combo(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    value: &mut String,
+    options: &[&str],
+    tooltips: &[(&'static str, &'static str)],
+    water: &str,
+    width: f32,
+) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = theme.control_height;
+            let width = width.min(ui.available_width()).max(120.0);
+            let selected_text = if value.trim().is_empty() {
+                egui::RichText::new(water).color(theme.text_weak)
+            } else {
+                egui::RichText::new(value.clone()).color(theme.text)
+            };
+            egui::ComboBox::from_id_salt("item-combo")
+                .width(width)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+                    ui.set_min_width(width);
+                    for option in options {
+                        if option.is_empty() {
+                            // 3FUI 首项为空字符串：保留空白行（点击即清除选择）。
+                            let clicked = ui
+                                .add_sized(
+                                    egui::vec2(ui.available_width().max(120.0), 20.0),
+                                    egui::Button::selectable(value.is_empty(), ""),
+                                )
+                                .clicked();
+                            if clicked && !value.is_empty() {
+                                value.clear();
+                                changed = true;
+                            }
+                        } else {
+                            let text = (*option).to_owned();
+                            let response = ui.selectable_value(value, text, *option);
+                            let response = match item_tooltip(tooltips, option) {
+                                Some(tooltip) => response.on_hover_text(tooltip),
+                                None => response,
+                            };
+                            if response.changed() {
+                                changed = true;
+                            }
+                        }
+                    }
+                });
+        });
+    });
+    changed
+}
+
+/// 一行「下拉框 + 说明」（3FUI 的 `MCB_* + HCL_*` 横向布局）。
+fn combo_row(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    value: &mut String,
+    options: &[&str],
+    tooltips: &[(&'static str, &'static str)],
+    water: &str,
+    note: &str,
+) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        changed = item_combo(ui, id_salt, value, options, tooltips, water, 175.0);
+        ui.add_space(10.0);
+        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
+    });
+    changed
+}
+
+/// 最终输出像素格式候选：跟随当前视频编码器（3FUI Designer:1065）。
+fn encoder_pixel_formats(encoder: &str) -> Vec<String> {
+    let mut options = vec![String::new()];
+    let encoder = encoder.trim();
+    if encoder.is_empty() {
+        return options;
+    }
+    let resolved = find_video_encoder(encoder);
+    let data = match &resolved {
+        ResolvedVideoEncoder::Builtin(data) => *data,
+        ResolvedVideoEncoder::Custom(data) => data.as_ref(),
+    };
+    options.extend(data.pixel_formats.values.iter().cloned());
+    options
+}
+
+/// 色彩管理页。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    widgets::page_scroll(ui, "param-color", |ui| {
+        widgets::param_page_title(ui, "视频参数 | 色彩管理", "");
+
+        // ---- 像素格式（3FUI HCL_像素格式 + Panel2）----
+        widgets::param_flat_card(ui, |ui| {
+            let heading = ui
+                .horizontal_wrapped(|ui| {
+                    widgets::param_group_title(ui, "像素格式");
+                    widgets::wrapped_label(
+                        ui,
+                        NOTE_PIXEL_FORMAT,
+                        theme.text_secondary,
+                        theme.font_small,
+                    );
+                })
+                .response;
+            heading.on_hover_text(TOOLTIP_PIXEL_FORMAT);
+            ui.add_space(4.0);
+            let pixel_options = encoder_pixel_formats(&state.preset.video_encoder_codec);
+            let preconvert_options: Vec<String> = PRECONVERT_PIXEL_FORMATS
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                if widgets::editable_combo(
+                    ui,
+                    "color-pixel-format",
+                    &mut state.preset.color_pixel_format,
+                    &pixel_options,
+                    175.0,
+                    WATER_PIXEL_FORMAT,
+                )
+                .changed()
+                {
+                    state.preset_modified = true;
+                }
+                ui.add_space(8.0);
+                ui.label(LABEL_FINAL_OUTPUT)
+                    .on_hover_text(TOOLTIP_FINAL_OUTPUT);
+                ui.add_space(14.0);
+                if widgets::editable_combo(
+                    ui,
+                    "color-pixel-format-preconvert",
+                    &mut state.preset.color_pixel_format_preconvert,
+                    &preconvert_options,
+                    175.0,
+                    WATER_PRECONVERT,
+                )
+                .changed()
+                {
+                    state.preset_modified = true;
+                }
+                ui.add_space(8.0);
+                ui.label(LABEL_PRECONVERT).on_hover_text(TOOLTIP_PRECONVERT);
+            });
+        });
+        ui.add_space(10.0);
+
+        // ---- 色彩空间（3FUI HCL_色彩空间 + Panel1/3/4/5/6/7/8）----
+        widgets::param_flat_card(ui, |ui| {
+            let heading = ui
+                .horizontal_wrapped(|ui| {
+                    widgets::param_group_title(ui, "色彩空间");
+                    widgets::wrapped_label(
+                        ui,
+                        NOTE_COLOR_SPACE,
+                        theme.text_secondary,
+                        theme.font_small,
+                    );
+                })
+                .response;
+            heading.on_hover_text(TOOLTIP_COLOR_SPACE);
+            ui.add_space(6.0);
+
+            if combo_row(
+                ui,
+                "color-filter-choice",
+                &mut state.preset.color_filter_choice,
+                COLOR_FILTER_OPTIONS,
+                COLOR_FILTER_TOOLTIPS,
+                WATER_COLOR_FILTER,
+                "选择滤镜   zscale 使用 CPU 兼容性好，libplacebo 使用 GPU 速度更快",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-matrix",
+                &mut state.preset.color_matrix,
+                COLOR_MATRICES,
+                MATRIX_TOOLTIPS,
+                WATER_MATRIX,
+                "矩阵系数 / 颜色格式   决定了 亮度和色度 的分配方式",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-primaries",
+                &mut state.preset.color_primaries,
+                COLOR_PRIMARIES,
+                PRIMARIES_TOOLTIPS,
+                WATER_PRIMARIES,
+                "色域   指定采用哪一套色彩标准",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-transfer",
+                &mut state.preset.color_transfer,
+                COLOR_TRANSFERS,
+                TRANSFER_TOOLTIPS,
+                WATER_TRANSFER,
+                "传输特性   描述数值与实际光亮度之间的非线性关系",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-range",
+                &mut state.preset.color_range,
+                COLOR_RANGES,
+                RANGE_TOOLTIPS,
+                WATER_RANGE,
+                "色彩范围   实际上大多数视频是有限范围而不是完全范围",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-tonemap",
+                &mut state.preset.color_tonemap_algorithm,
+                TONEMAP_ALGORITHMS,
+                TONEMAP_TOOLTIPS,
+                WATER_TONEMAP,
+                "色调映射算法   可选   仅限 libplacebo 使用",
+            ) {
+                state.preset_modified = true;
+            }
+            if combo_row(
+                ui,
+                "color-process-mode",
+                &mut state.preset.color_process_mode,
+                PROCESS_MODES,
+                PROCESS_MODE_TOOLTIPS,
+                WATER_PROCESS_MODE,
+                "操作方式   对于标准的转换操作应该选择 写入元数据并转换",
+            ) {
+                state.preset_modified = true;
+            }
+        });
+        ui.add_space(10.0);
+
+        // ---- 简易调色（3FUI HCL_简易调色 + Panel9）----
+        widgets::param_flat_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                widgets::param_group_title(ui, "简易调色");
+                widgets::wrapped_label(
+                    ui,
+                    NOTE_COLOR_ADJUST,
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                color_adjust_column(
+                    ui,
+                    theme,
+                    "亮度",
+                    &mut state.preset.color_adjust_brightness_enabled,
+                    &mut state.preset.color_brightness,
+                    BRIGHTNESS_MIN..=BRIGHTNESS_MAX,
+                    BRIGHTNESS_DEFAULT,
+                    BRIGHTNESS_TICKS,
+                );
+                ui.add_space(12.0);
+                color_adjust_column(
+                    ui,
+                    theme,
+                    "对比度",
+                    &mut state.preset.color_adjust_contrast_enabled,
+                    &mut state.preset.color_contrast,
+                    CONTRAST_MIN..=CONTRAST_MAX,
+                    CONTRAST_DEFAULT,
+                    CONTRAST_TICKS,
+                );
+                ui.add_space(12.0);
+                color_adjust_column(
+                    ui,
+                    theme,
+                    "饱和度",
+                    &mut state.preset.color_adjust_saturation_enabled,
+                    &mut state.preset.color_saturation,
+                    SATURATION_MIN..=SATURATION_MAX,
+                    SATURATION_DEFAULT,
+                    SATURATION_TICKS,
+                );
+                ui.add_space(12.0);
+                color_adjust_column(
+                    ui,
+                    theme,
+                    "伽马",
+                    &mut state.preset.color_adjust_gamma_enabled,
+                    &mut state.preset.color_gamma,
+                    GAMMA_MIN..=GAMMA_MAX,
+                    GAMMA_DEFAULT,
+                    GAMMA_TICKS,
+                );
+            });
+        });
+    });
+}
+
+/// 一列「启用勾选 + 竖排滑条 + 刻度标签 + 数值」的调色参数。
+#[allow(clippy::too_many_arguments)]
+fn color_adjust_column(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    label: &str,
+    enabled: &mut bool,
+    value_text: &mut String,
+    range: std::ops::RangeInclusive<f64>,
+    default: f64,
+    ticks: &[&str],
+) {
+    const SLIDER_HEIGHT: f32 = 120.0;
+    ui.allocate_ui_with_layout(
+        egui::vec2(190.0, 200.0),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            widgets::param_checkbox(ui, label, enabled);
+            ui.add_space(4.0);
+            let mut value = parse_f64(value_text, default).clamp(*range.start(), *range.end());
+            ui.horizontal(|ui| {
+                ui.scope(|ui| {
+                    widgets::slider_visuals(ui, &theme);
+                    ui.spacing_mut().slider_width = SLIDER_HEIGHT;
+                    // 3FUI 的勾选只决定是否写入滤镜，不锁定滑条本身。
+                    let response = ui.add(
+                        egui::Slider::new(&mut value, range.clone())
+                            .vertical()
+                            .show_value(false),
+                    );
+                    if response.changed() {
+                        *value_text = format_number(value, 2);
+                    }
+                });
+                tick_labels(ui, theme, ticks, SLIDER_HEIGHT);
+            });
+            ui.label(
+                egui::RichText::new(format_number(value, 2))
+                    .size(theme.font_small)
+                    .color(theme.text),
+            );
+            if *enabled && value_text.trim().is_empty() {
+                *value_text = format_number(default, 2);
+            }
+        },
+    );
+}
+
+/// 沿滑条高度均匀排布的刻度文字（对应 3FUI `ExcellentTrackBar.Labels`）。
+fn tick_labels(ui: &mut egui::Ui, theme: Theme, ticks: &[&str], height: f32) {
+    let item_height = theme.font_small + 4.0;
+    let gaps = (ticks.len().saturating_sub(1)).max(1) as f32;
+    let gap = ((height - item_height * ticks.len() as f32) / gaps).max(1.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(70.0, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, tick) in ticks.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(gap);
+                }
+                ui.label(
+                    egui::RichText::new(*tick)
+                        .size(theme.font_small)
+                        .color(theme.text_secondary),
+                );
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::settings::{DataPaths, Settings};
+
+    fn assert_option_list(options: &[&str], expected: &[&str]) {
+        assert_eq!(options, expected);
+    }
+
+    #[test]
+    fn tonemap_options_match_3fui_designer_order() {
+        assert_eq!(
+            TONEMAP_ALGORITHMS,
+            [
+                "",
+                "auto",
+                "clip",
+                "st2094-40",
+                "st2094-10",
+                "bt.2390",
+                "bt.2446a",
+                "spline",
+                "reinhard",
+                "mobius",
+                "hable",
+                "gamma",
+                "linear",
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_option_lists_match_3fui_designer() {
+        // Designer:842-855 / :772-785 / :697-715 / :638-640。
+        assert_option_list(
+            COLOR_MATRICES,
+            &[
+                "",
+                "auto",
+                "bt709",
+                "bt2020nc",
+                "bt2020c",
+                "rgb",
+                "gbr",
+                "bt470bg",
+                "smpte170m",
+                "smpte240m",
+                "fcc",
+                "ictcp",
+                "ycgco",
+                "xyz",
+            ],
+        );
+        assert_option_list(
+            COLOR_PRIMARIES,
+            &[
+                "",
+                "auto",
+                "bt709",
+                "bt2020",
+                "smpte428",
+                "smpte431",
+                "smpte432",
+                "film",
+                "bt470m",
+                "bt470bg",
+                "smpte170m",
+                "smpte240m",
+                "jedec-p22",
+                "ebu3213",
+            ],
+        );
+        assert_option_list(
+            COLOR_TRANSFERS,
+            &[
+                "",
+                "auto",
+                "bt709",
+                "bt2020-10",
+                "bt2020-12",
+                "smpte2084",
+                "bt470m",
+                "bt470bg",
+                "log",
+                "log_sqrt",
+                "linear",
+                "bt1361e",
+                "iec61966-2-1",
+                "iec61966-2-4",
+                "smpte170m",
+                "smpte240m",
+                "gamma22",
+                "gamma28",
+                "arib-std-b67",
+            ],
+        );
+        // 3FUI 保存的是下拉显示文本（含范围说明），命令生成时由 core 归一化为 tv/pc。
+        assert_option_list(COLOR_RANGES, &["", "tv 有限 16~235", "pc 全范围 0~255"]);
+    }
+
+    #[test]
+    fn other_option_lists_match_3fui_designer() {
+        assert_option_list(
+            PRECONVERT_PIXEL_FORMATS,
+            &[
+                "",
+                "yuv420p",
+                "yuv420p10le",
+                "yuv422p",
+                "yuv422p10le",
+                "yuv444p",
+                "yuv444p10le",
+                "p010le",
+            ],
+        );
+        assert_option_list(COLOR_FILTER_OPTIONS, &["", "zscale", "libplacebo"]);
+        assert_option_list(
+            PROCESS_MODES,
+            &["", "写入元数据并转换", "仅写入元数据", "仅转换"],
+        );
+    }
+
+    #[test]
+    fn every_option_has_3fui_item_tooltip() {
+        for (options, tooltips) in [
+            (COLOR_FILTER_OPTIONS, COLOR_FILTER_TOOLTIPS),
+            (COLOR_MATRICES, MATRIX_TOOLTIPS),
+            (COLOR_PRIMARIES, PRIMARIES_TOOLTIPS),
+            (COLOR_TRANSFERS, TRANSFER_TOOLTIPS),
+            (COLOR_RANGES, RANGE_TOOLTIPS),
+            (TONEMAP_ALGORITHMS, TONEMAP_TOOLTIPS),
+            (PROCESS_MODES, PROCESS_MODE_TOOLTIPS),
+        ] {
+            let non_empty = options.iter().filter(|option| !option.is_empty()).count();
+            assert_eq!(
+                tooltips.len(),
+                non_empty,
+                "逐项 tooltip 数量应与非空候选项一致"
+            );
+            for option in options.iter().filter(|option| !option.is_empty()) {
+                let tooltip = item_tooltip(tooltips, option);
+                assert!(
+                    tooltip.is_some_and(|text| !text.is_empty()),
+                    "候选项 {option} 缺少逐项 tooltip"
+                );
+            }
+            let mut keys: Vec<&str> = tooltips.iter().map(|(key, _)| *key).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), tooltips.len(), "逐项 tooltip 键不应重复");
+        }
+        assert_eq!(
+            TONEMAP_TOOLTIPS.len(),
+            TONEMAP_ALGORITHMS.len() - 1,
+            "色调映射逐项 tooltip 数量应与非空候选项一致"
+        );
+    }
+
+    #[test]
+    fn group_texts_and_watermarks_match_3fui_designer() {
+        assert_eq!(
+            NOTE_PIXEL_FORMAT,
+            "指定像素如何存储，下拉选项跟随选择的具体编码器"
+        );
+        assert_eq!(
+            NOTE_COLOR_SPACE,
+            "在此处转换色彩空间，如果不转换色彩就不要设置"
+        );
+        assert_eq!(NOTE_COLOR_ADJUST, "高级调色去用达芬奇，勾选才会使用");
+        assert_eq!(LABEL_FINAL_OUTPUT, "最终输出");
+        assert_eq!(LABEL_PRECONVERT, "预先转换");
+        assert_eq!(WATER_PIXEL_FORMAT, "-pix_fmt");
+        assert_eq!(WATER_PRECONVERT, "format");
+        assert_eq!(WATER_COLOR_FILTER, "选择滤镜");
+        assert_eq!(WATER_MATRIX, "colorspace");
+        assert_eq!(WATER_PRIMARIES, "color_primaries");
+        assert_eq!(WATER_TRANSFER, "color_trc");
+        assert_eq!(WATER_RANGE, "color_range");
+        assert_eq!(WATER_TONEMAP, "tonemapping");
+        assert_eq!(WATER_PROCESS_MODE, "选择操作方式");
+    }
+
+    #[test]
+    fn adjust_ranges_ticks_and_markers_match_3fui_designer() {
+        assert_eq!(
+            (
+                BRIGHTNESS_MIN,
+                BRIGHTNESS_MAX,
+                BRIGHTNESS_DEFAULT,
+                BRIGHTNESS_TICKS,
+            ),
+            (-1.0, 1.0, 0.0, &["最亮", "原点", "最暗"][..])
+        );
+        assert_eq!(
+            (CONTRAST_MIN, CONTRAST_MAX, CONTRAST_DEFAULT, CONTRAST_TICKS,),
+            (0.0, 2.0, 1.0, &["最高", "原点", "最低"][..])
+        );
+        assert_eq!(
+            (
+                SATURATION_MIN,
+                SATURATION_MAX,
+                SATURATION_DEFAULT,
+                SATURATION_TICKS,
+            ),
+            (0.0, 3.0, 1.0, &["最高", "原点", "最低"][..])
+        );
+        assert_eq!(
+            (GAMMA_MIN, GAMMA_MAX, GAMMA_DEFAULT, GAMMA_TICKS),
+            (0.1, 10.0, 1.0, &["最亮", "原点", "最暗"][..])
+        );
+    }
+
+    #[test]
+    fn encoder_pixel_formats_follow_selected_encoder() {
+        assert_eq!(encoder_pixel_formats(""), vec![String::new()]);
+        let data = freefui_core::encoder::video_encoders()
+            .iter()
+            .find(|data| !data.pixel_formats.values.is_empty())
+            .expect("视频编码器数据库应至少有一个带像素格式候选的编码器");
+        let mut expected = vec![String::new()];
+        expected.extend(data.pixel_formats.values.iter().cloned());
+        assert_eq!(encoder_pixel_formats(&data.name), expected);
+        // 未知/自定义编码器没有候选表，只保留空项（仍可手输）。
+        assert_eq!(
+            encoder_pixel_formats("definitely-not-a-builtin-encoder"),
+            vec![String::new()]
+        );
+    }
+
+    #[test]
+    fn renders_color_page_without_panic() {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-color-ui-test")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+    }
+}

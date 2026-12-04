@@ -1,0 +1,19 @@
+[package]
+name = "freefui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+# 队列引擎命令/事件通道（Task 23；纯 Rust，无 C 依赖）
+crossbeam-channel = { workspace = true }
+
+[dev-dependencies]
+# 仅测试用：队列引擎集成测试需要向进程组发送 SIGSTOP/SIGCONT/SIGTERM（纯 Rust 绑定）
+libc = { workspace = true }

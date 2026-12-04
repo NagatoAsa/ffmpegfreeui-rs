@@ -1,0 +1,19 @@
+[package]
+name = "freefui-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+freefui-core = { workspace = true }
+freefui-platform = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+egui_extras = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
+# 附加内容页元数据/附件 JSON 导入导出（Task 35）
+serde_json = { workspace = true }
+
+# 系统原生文件/文件夹选择器（Linux 走 XDG Desktop Portal：KDE Dolphin/GNOME 等；Windows/macOS 原生）
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }

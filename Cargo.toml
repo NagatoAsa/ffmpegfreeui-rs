@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/core", "crates/platform", "crates/ui", "crates/app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.6.6"
+edition = "2021"
+license = "MIT"
+authors = ["FreeFUI contributors"]
+description = "FreeFUI —— 使用 Rust 与 egui 构建的 FFmpeg 图形界面（Linux 优先、简体中文）"
+
+[workspace.dependencies]
+# 内部 crate
+freefui-core = { path = "crates/core" }
+freefui-platform = { path = "crates/platform" }
+freefui-ui = { path = "crates/ui" }
+
+# GUI（eframe 0.37 + wgpu 已在本机 X11/llvmpipe 软件渲染下验证）
+eframe = { version = "0.37", default-features = false, features = [
+    "wgpu",
+    "x11",
+    "wayland",
+    "default_fonts",
+    "clipboard",
+    "links",
+] }
+egui = "0.37"
+egui_extras = { version = "0.37", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# 纯 Rust 基础依赖（禁止需要 C 编译器 / pkg-config / CMake 的依赖）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+thiserror = "1"
+sha2 = "0.10"
+libc = "0.2"
+crossbeam-channel = "0.5"
+
+[profile.release]
+lto = "thin"
+
+# UI 在软件渲染（llvmpipe）下明显偏慢；依赖以 opt-level 1 构建可大幅改善开发期交互。
+[profile.dev.package."*"]
+opt-level = 1

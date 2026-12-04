@@ -1,0 +1,1658 @@
+//! 性能监控页（Task 32）：每核 CPU 网格 + 历史曲线、内存堆叠曲线、GPU 表盘/状态。
+//!
+//! 数据来源：
+//! - 后台监控线程（`crate::app`）每秒调用 `platform::monitor::Monitor::sample()`，
+//!   通过 `UiEvent::SystemSample` 写入 [`crate::state::AppState::sample`]；
+//! - 本页只做展示与历史环形缓冲，不重复采样（避免重复读 `/proc`）；
+//! - GPU 不可用时显示降级说明（无 NVIDIA `nvidia-smi`/AMD sysfs 且无 Intel i915/xe
+//!   sysfs → `Unavailable`；Intel 内部使用 rc6 差分估算利用率）。
+//!
+//! 3FUI `Form_v6_性能监控` 三个来源下拉（U6b）：
+//! - `MCB_选择 CPU 组`：`全部核心` + `CpuMonitor.GetProcessorGroupName(i)`（Linux 单组=CPU 型号）；
+//! - `MCB_选择显卡数据来源`：只列实际可用数据源（Linux 内置 GpuMonitor；LHM 为 Windows 专用，
+//!   不编造）；
+//! - `MCB_选择显卡`：`GpuMonitor.Sample()` 的实际 GPU 列表（同名多卡加 `#n`）。
+//!
+//! 页面状态保存在本模块静态区，不改 `AppState`/`app.rs`；路由 id：`monitor`。
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use freefui_platform::monitor::{
+    detect_cpu_groups, detect_gpus, CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot,
+    SystemSample,
+};
+
+use crate::events::UiCommand;
+use crate::state::AppState;
+use crate::theme;
+use crate::widgets;
+
+/// 历史采样点上限（CPU/每核/内存各一份）。
+const MAX_HISTORY: usize = 120;
+
+/// 三个来源下拉的水印文本。
+const CPU_GROUP_WATER: &str = "选择 CPU 组";
+const GPU_SELECT_WATER: &str = "选择显卡";
+const GPU_SOURCE_WATER: &str = "选择显卡数据来源";
+const CPU_GROUP_ALL: &str = "全部核心";
+/// 本项目内置 GPU 数据源名称。
+const GPU_SOURCE_BUILTIN: &str = "内置监控";
+/// 内置 GPU 数据源说明。
+const GPU_SOURCE_BUILTIN_TOOLTIP: &str =
+    "内置监控：NVIDIA（nvidia-smi）/AMD（sysfs）/Intel（i915/xe sysfs + fdinfo）";
+/// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
+const SOURCE_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 页面状态：历史环形缓冲、来源下拉缓存与选择。
+#[derive(Debug, Default)]
+struct MonitorPageState {
+    /// 上次摄入采样的时间戳（`CpuSnapshot.timestamp`，用于去重）。
+    last_cpu_timestamp: Option<Instant>,
+    /// 总 CPU 占用历史（0..=100）。
+    cpu_total_history: VecDeque<f64>,
+    /// 每核占用历史。
+    core_history: Vec<VecDeque<f64>>,
+    /// 内存历史（字节）。
+    mem_history: VecDeque<MemPoint>,
+    /// 累计摄入的采样数量（UI 调试/说明用）。
+    sample_count: u64,
+    /// 上次探测 CPU 组/GPU 列表的时间（`None` = 尚未探测）。
+    last_source_scan: Option<Instant>,
+    /// 可用 CPU 处理器组。
+    cpu_groups: Vec<CpuGroup>,
+    /// 可用 GPU 列表。
+    gpu_devices: Vec<GpuDevice>,
+    /// `MCB_选择 CPU 组` 选中项（0 = 全部核心，1.. = cpu_groups）。
+    cpu_group_selected: usize,
+    /// `MCB_选择显卡数据来源` 选中项（内置源为 0）。
+    gpu_source_selected: usize,
+    /// `MCB_选择显卡` 选中项。
+    gpu_selected: usize,
+    /// 非默认 GPU 的按需采样缓存（索引、时间、快照）。
+    ///
+    /// 已知风险：非默认卡每 1s 节流后在 UI 线程同步跑一次 `nvidia-smi`；
+    /// 单卡机器不会走到该分支，后续可改为后台线程采样（U6b 白名单）。
+    manual_gpu: Option<(usize, Instant, GpuSnapshot)>,
+}
+
+/// 内存历史点（字节）。
+#[derive(Debug, Clone, Copy, Default)]
+struct MemPoint {
+    total: f64,
+    used: f64,
+    cached: f64,
+    buffers: f64,
+    free: f64,
+    swap_used: f64,
+}
+
+impl MemPoint {
+    fn from_snapshot(mem: &MemSnapshot) -> Self {
+        let total = mem.total_bytes as f64;
+        let free = mem.free_bytes as f64;
+        let cached = (mem.cached_bytes + mem.sreclaimable_bytes) as f64;
+        let buffers = mem.buffers_bytes as f64;
+        let used = (total - free - cached - buffers).max(0.0);
+        Self {
+            total,
+            used,
+            cached,
+            buffers,
+            free: free.max(0.0),
+            swap_used: mem.swap_used_bytes() as f64,
+        }
+    }
+}
+
+impl MonitorPageState {
+    /// 摄入一次系统采样（同一时间戳只计一次）。
+    fn ingest(&mut self, sample: &SystemSample) {
+        if self.last_cpu_timestamp == Some(sample.cpu.timestamp) {
+            return;
+        }
+        self.last_cpu_timestamp = Some(sample.cpu.timestamp);
+        self.sample_count = self.sample_count.saturating_add(1);
+        push_history(&mut self.cpu_total_history, sample.cpu.total);
+        // 核心数可能变化（热插拔/容器 cgroup 变化）：对齐长度。
+        self.core_history
+            .resize_with(sample.cpu.per_core.len(), VecDeque::new);
+        for (index, core) in sample.cpu.per_core.iter().enumerate() {
+            if let Some(history) = self.core_history.get_mut(index) {
+                push_history(history, core.usage_percent);
+            }
+        }
+        self.mem_history
+            .push_back(MemPoint::from_snapshot(&sample.mem));
+        while self.mem_history.len() > MAX_HISTORY {
+            self.mem_history.pop_front();
+        }
+    }
+
+    /// 按节流间隔重新探测 CPU 组/GPU 列表；首次探测时按 3FUI 选中第一个 CPU 组。
+    fn refresh_sources_if_due(&mut self) {
+        let due = self
+            .last_source_scan
+            .is_none_or(|at| at.elapsed() >= SOURCE_RESCAN_INTERVAL);
+        if !due {
+            return;
+        }
+        let first_scan = self.last_source_scan.is_none();
+        let cpu_groups = detect_cpu_groups();
+        let gpu_devices = detect_gpus();
+        if first_scan {
+            // 3FUI `CpuMonitor1_SamplerReady`：Items = 全部核心 + 各组，SelectedIndex = 1。
+            self.cpu_group_selected = usize::from(!cpu_groups.is_empty());
+            self.gpu_source_selected = 0;
+            self.gpu_selected = 0;
+        } else {
+            self.cpu_group_selected = self.cpu_group_selected.min(cpu_groups.len());
+            self.gpu_selected = if gpu_devices.is_empty() {
+                0
+            } else {
+                self.gpu_selected.min(gpu_devices.len() - 1)
+            };
+        }
+        self.cpu_groups = cpu_groups;
+        self.gpu_devices = gpu_devices;
+        self.last_source_scan = Some(Instant::now());
+    }
+
+    /// 当前下拉选中的 GPU 快照：后台采样对应的默认卡复用 `sample.gpu`；
+    /// 其它卡（含同名双卡的第 2 块）按 1s 节流单独采样。
+    fn effective_gpu(&mut self, sample: &SystemSample) -> GpuSnapshot {
+        let selected = self.gpu_selected;
+        let Some(device) = self.gpu_devices.get(selected).cloned() else {
+            return sample.gpu.clone();
+        };
+        // 默认卡身份按 backend + NVIDIA 索引 / AMD sysfs card 判等，不能只比名称：
+        // 两块同名 GPU 时选中第 2 块不能被误判成第 1 块。
+        let is_background_gpu = background_gpu_device(&self.gpu_devices, &sample.gpu)
+            .is_some_and(|default| device.same_device(default));
+        // 后台无可用快照（如 nvidia-smi 失败）时没有可误用的数据，保留旧的首项降级。
+        let is_degraded_default = !sample.gpu.is_available() && selected == 0;
+        if is_background_gpu || is_degraded_default {
+            return sample.gpu.clone();
+        }
+        let due = self.manual_gpu.as_ref().is_none_or(|(index, at, _)| {
+            *index != selected || at.elapsed() >= Duration::from_secs(1)
+        });
+        if due {
+            let snapshot = device.sample();
+            self.manual_gpu = Some((selected, Instant::now(), snapshot.clone()));
+            snapshot
+        } else {
+            self.manual_gpu
+                .as_ref()
+                .map_or_else(|| sample.gpu.clone(), |(_, _, snapshot)| snapshot.clone())
+        }
+    }
+}
+
+/// GPU 快照名称（状态条/选择比对用）。
+fn gpu_name(snapshot: &GpuSnapshot) -> Option<&str> {
+    match snapshot {
+        GpuSnapshot::Nvidia { name, .. }
+        | GpuSnapshot::Amd { name, .. }
+        | GpuSnapshot::Intel { name, .. } => Some(name),
+        GpuSnapshot::Unavailable => None,
+    }
+}
+
+/// 后台采样对应的默认设备：按快照后端类型 + 名称在设备列表里找第一块。
+///
+/// `GpuSnapshot::detect` 只会选第一块可采样的 NVIDIA、第一块 AMD 或第一块 Intel，
+/// 因此同后端同名设备取第一块即为默认卡；随后用 [`GpuDevice::same_device`]
+/// 比较索引/sysfs card，避免同名校验把第 2 块卡当成默认卡。
+fn background_gpu_device<'a>(
+    devices: &'a [GpuDevice],
+    snapshot: &GpuSnapshot,
+) -> Option<&'a GpuDevice> {
+    let name = gpu_name(snapshot)?;
+    devices.iter().find(|device| {
+        let kind_matches = matches!(
+            (&device.backend, snapshot),
+            (GpuBackend::Nvidia { .. }, GpuSnapshot::Nvidia { .. })
+                | (GpuBackend::Amd { .. }, GpuSnapshot::Amd { .. })
+                | (GpuBackend::Intel { .. }, GpuSnapshot::Intel { .. })
+        );
+        kind_matches && device.name == name
+    })
+}
+
+/// `MCB_选择 CPU 组` 选项：`全部核心` + 各组名称（3FUI `CpuMonitor1_SamplerReady`）。
+fn cpu_group_options(groups: &[CpuGroup]) -> Vec<String> {
+    let mut options = vec![CPU_GROUP_ALL.to_owned()];
+    options.extend(groups.iter().enumerate().map(|(index, group)| {
+        let name = group.name.trim();
+        if name.is_empty() {
+            format!("处理器组 {index}")
+        } else {
+            group.name.clone()
+        }
+    }));
+    options
+}
+
+/// 选中 CPU 组对应的全局核心范围；0=全部，越界回退全部。
+fn selected_cpu_group_range(
+    groups: &[CpuGroup],
+    selected: usize,
+    total_cores: usize,
+) -> (usize, usize) {
+    if selected == 0 || groups.is_empty() {
+        return (0, total_cores);
+    }
+    let Some(group) = groups.get(selected - 1) else {
+        return (0, total_cores);
+    };
+    let start = group.start_core.min(total_cores);
+    let count = group.core_count.min(total_cores.saturating_sub(start));
+    (start, count)
+}
+
+/// `MCB_选择显卡` 选项：3FUI `构建GPU显示项`，同名多卡追加 `#n`，空名用 `GPU <index>`。
+fn gpu_display_names(devices: &[GpuDevice]) -> Vec<String> {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for device in devices {
+        *totals.entry(device.name.trim().to_lowercase()).or_default() += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| {
+            let key = device.name.trim().to_lowercase();
+            let ordinal = seen.entry(key.clone()).or_insert(0);
+            *ordinal += 1;
+            let base = if device.name.trim().is_empty() {
+                format!("GPU {index}")
+            } else {
+                device.name.clone()
+            };
+            if totals.get(&key).copied().unwrap_or(0) > 1 {
+                format!("{base} #{ordinal}")
+            } else {
+                base
+            }
+        })
+        .collect()
+}
+
+/// `MCB_选择显卡数据来源` 选项：只列实际可用来源。
+///
+/// 3FUI Designer 的两项中，`LakeUI.GpuMonitor` 对应本复刻内置的 platform 监控
+/// （nvidia-smi / AMD sysfs / Intel i915/xe sysfs + fdinfo），在任何 Linux 环境
+/// 都是已实现的来源；`LibreHardwareMonitor` 为 3FUI 的 Windows 专用模块，
+/// 本复刻没有对应实现，因此不编造该项（Linux 下只显示单一可用来源）。
+fn gpu_source_options() -> Vec<String> {
+    vec![GPU_SOURCE_BUILTIN.to_owned()]
+}
+
+/// 3FUI ModernComboBox 风格下拉：无选项时显示 WaterText 并禁用。
+fn combo_water(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    options: &[String],
+    selected: &mut usize,
+    water_text: &str,
+    width: f32,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let theme = theme::current(ui.ctx());
+    ui.push_id(id_salt, |ui| {
+        let width = width.min(ui.available_width()).max(96.0);
+        let has_options = !options.is_empty();
+        let text = options
+            .get(*selected)
+            .cloned()
+            .unwrap_or_else(|| water_text.to_owned());
+        let mut rich = egui::RichText::new(text);
+        if !has_options {
+            rich = rich.color(theme.placeholder);
+        }
+        let response = ui
+            .add_enabled_ui(has_options, |ui| {
+                ui.spacing_mut().interact_size.y = theme.control_height;
+                egui::ComboBox::from_id_salt("combo")
+                    .width(width)
+                    .selected_text(rich)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(width);
+                        widgets::apply_popup_item_visuals(ui, &theme);
+                        for (index, option) in options.iter().enumerate() {
+                            ui.selectable_value(selected, index, option);
+                        }
+                    })
+                    .response
+            })
+            .inner;
+        if let Some(tooltip) = tooltip {
+            response.on_hover_text(tooltip)
+        } else {
+            response
+        }
+    })
+    .inner
+}
+
+fn push_history(history: &mut VecDeque<f64>, value: f64) {
+    history.push_back(if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    });
+    while history.len() > MAX_HISTORY {
+        history.pop_front();
+    }
+}
+
+fn page_state() -> MutexGuard<'static, MonitorPageState> {
+    static STATE: OnceLock<Mutex<MonitorPageState>> = OnceLock::new();
+    let mutex = STATE.get_or_init(|| Mutex::new(MonitorPageState::default()));
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// 页面入口：渲染性能监控页。
+/// U4b：3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
+fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    add_contents(ui);
+    ui.add_space(8.0);
+}
+
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let mut page = page_state();
+    page.refresh_sources_if_due();
+    if let Some(sample) = state.sample.as_ref() {
+        page.ingest(sample);
+    }
+    let sample = state.sample.clone();
+    let effective_gpu = sample.as_ref().map(|sample| page.effective_gpu(sample));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(500));
+    let mem_history: Vec<MemPoint> = page.mem_history.iter().copied().collect();
+    let page = &mut *page;
+    let theme = theme::current(ui.ctx());
+
+    widgets::page_scroll(ui, "monitor-page", |ui| {
+        // 3FUI 913×632 内容区：页内再留右侧 20px（避免最后列图表压到窗口右缘被裁），
+        // 宽度不足 920 时下方降级为纵向堆叠滚动（见三列分支）。
+        let content_width = (ui.available_width() - 20.0).max(200.0);
+        ui.set_max_width(content_width);
+        // ---- 概览状态条 ----
+        match sample.as_ref() {
+            Some(sample) => {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::chip(
+                        ui,
+                        &format!("CPU {:.1}%", sample.cpu.total),
+                        usage_color(&theme, sample.cpu.total),
+                    );
+                    widgets::chip(
+                        ui,
+                        &format!("{} 逻辑核心", sample.cpu.per_core.len()),
+                        theme.completed,
+                    );
+                    widgets::chip(
+                        ui,
+                        &format!(
+                            "内存 {:.1}%（{} / {}）",
+                            sample.mem.usage_percent(),
+                            human_bytes(sample.mem.used_bytes()),
+                            human_bytes(sample.mem.total_bytes)
+                        ),
+                        usage_color(&theme, sample.mem.usage_percent()),
+                    );
+                    let displayed_gpu = effective_gpu.as_ref().unwrap_or(&sample.gpu);
+                    let gpu_color = if displayed_gpu.is_available() {
+                        theme.success
+                    } else {
+                        theme.text_secondary
+                    };
+                    widgets::chip(ui, &gpu_summary(displayed_gpu), gpu_color);
+                    widgets::chip(
+                        ui,
+                        &format!(
+                            "已采样 {} 次 · 历史 {} 点",
+                            page.sample_count,
+                            page.cpu_total_history.len()
+                        ),
+                        theme.text_secondary,
+                    );
+                });
+            }
+            None => {
+                widgets::wrapped_label(
+                    ui,
+                    "等待后台系统采样…（后台监控线程每 1 秒采样一次）",
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+            }
+        }
+        ui.add_space(10.0);
+
+        let Some(sample) = sample else {
+            flat_group(ui, |ui| {
+                widgets::section_title(ui, "暂无可显示数据");
+                widgets::wrapped_label(
+                    ui,
+                    "性能监控页依赖后台监控线程的第一次采样；若长时间无数据，请检查 /proc 是否可读。",
+                    theme.text_secondary,
+                    theme.font_body,
+                );
+            });
+            return;
+        };
+
+        // ---- 左：CPU 每核网格；右：GPU + 内存（窄窗口上下堆叠，避免右侧越界）----
+        // U6 I-03 修复：原 920pt 断点在 125%（内容约 1050pt）仍启用三列，单列仅约 343pt，
+        // CPU 网格降为 2 列 9 行、GPU/内存下方大片留白。提高到 1200pt：125% 改为整宽纵排，
+        // 100%（1600pt）仍保留 3FUI 三列仪表。
+        let available_width = ui.available_width();
+        if monitor_three_columns(available_width) {
+            // 3FUI `Form_v6_性能监控` 913×632 三列仪表：CPU / GPU / 内存等宽三列。
+            // 用显式列宽（而非 ui.columns）保证各列控件/图表严格落在列内，右列不压出内容区。
+            let gap = 10.0;
+            let col_width = ((content_width - gap * 2.0) / 3.0).max(180.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(col_width);
+                        cpu_card(ui, page, &sample);
+                    },
+                );
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(col_width);
+                        gpu_card(ui, page, effective_gpu.as_ref().unwrap_or(&sample.gpu));
+                    },
+                );
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(col_width);
+                        memory_card(ui, &mem_history);
+                    },
+                );
+            });
+        } else {
+            // 窄宽整宽纵排：不留三列下的空白，滚动查看 GPU/内存。
+            cpu_card(ui, page, &sample);
+            ui.add_space(10.0);
+            gpu_card(ui, page, effective_gpu.as_ref().unwrap_or(&sample.gpu));
+            ui.add_space(10.0);
+            memory_card(ui, &mem_history);
+        }
+    });
+}
+
+/// 监控页三列仪表断点（U6 I-03：920 → 1200；125% 有效内容约 1050pt 时纵排）。
+pub const MONITOR_THREE_COLUMN_MIN_WIDTH: f32 = 1200.0;
+
+/// 可用宽是否足以启用 CPU/GPU/内存三列。
+#[must_use]
+fn monitor_three_columns(available_width: f32) -> bool {
+    available_width >= MONITOR_THREE_COLUMN_MIN_WIDTH
+}
+
+/// CPU 卡片：来源下拉 + 概览 + 总占用曲线 + 每核网格（每格含迷你曲线）。
+fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSample) {
+    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    ui.set_max_width(ui.available_width());
+    let theme = theme::current(ui.ctx());
+    let group_options = cpu_group_options(&page.cpu_groups);
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "CPU（每逻辑核心）");
+        // 3FUI `MCB_选择 CPU 组`：Dock Top，宽 305。
+        combo_water(
+            ui,
+            "monitor-cpu-group",
+            &group_options,
+            &mut page.cpu_group_selected,
+            CPU_GROUP_WATER,
+            305.0,
+            Some(CPU_GROUP_WATER),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            widgets::chip(
+                ui,
+                &format!("总占用 {:.1}%", sample.cpu.total),
+                usage_color(&theme, sample.cpu.total),
+            );
+            widgets::chip(
+                ui,
+                &format!("{} 核", sample.cpu.per_core.len()),
+                theme.completed,
+            );
+            widgets::chip(ui, "每秒 1 次采样", theme.text_secondary);
+        });
+        ui.add_space(6.0);
+        draw_cpu_total_chart(ui, page);
+        ui.add_space(8.0);
+
+        let (core_start, core_count) = selected_cpu_group_range(
+            &page.cpu_groups,
+            page.cpu_group_selected,
+            sample.cpu.per_core.len(),
+        );
+        let visible_cores: Vec<_> = sample
+            .cpu
+            .per_core
+            .iter()
+            .skip(core_start)
+            .take(core_count)
+            .collect();
+        let inner_width = ui.available_width();
+        let per_row = ((inner_width / 132.0).floor() as usize).clamp(2, 9);
+        let cell_width = (inner_width - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
+        let cell_height = 66.0;
+        for chunk in visible_cores.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for core in chunk {
+                    let history = page.core_history.get(core.index);
+                    draw_core_cell(
+                        ui,
+                        core.index,
+                        core.usage_percent,
+                        history,
+                        cell_width,
+                        cell_height,
+                        &theme,
+                    );
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if visible_cores.is_empty() {
+            widgets::wrapped_label(ui, "等待 CPU 采样…", theme.text_secondary, theme.font_small);
+        }
+    });
+}
+
+/// 单核格子：序号 + 占用百分比 + 迷你历史曲线。
+fn draw_core_cell(
+    ui: &mut egui::Ui,
+    index: usize,
+    usage: f64,
+    history: Option<&VecDeque<f64>>,
+    width: f32,
+    height: f32,
+    theme: &theme::Theme,
+) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let color = usage_color(theme, usage);
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(6), theme.faint_bg);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, theme.chart_grid),
+        egui::StrokeKind::Inside,
+    );
+    // 顶部：核心序号 + 百分比。
+    painter.text(
+        egui::pos2(rect.min.x + 8.0, rect.min.y + 6.0),
+        egui::Align2::LEFT_TOP,
+        format!("CPU {index}"),
+        egui::FontId::proportional(11.5),
+        theme.text_secondary,
+    );
+    painter.text(
+        egui::pos2(rect.max.x - 8.0, rect.min.y + 6.0),
+        egui::Align2::RIGHT_TOP,
+        format!("{usage:.0}%"),
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    // 迷你曲线区域。
+    let chart = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 8.0, rect.min.y + 26.0),
+        egui::pos2(rect.max.x - 8.0, rect.max.y - 8.0),
+    );
+    painter.rect_filled(chart, egui::CornerRadius::same(3), theme.chart_bg);
+    if let Some(history) = history {
+        if history.len() >= 2 {
+            let points: Vec<egui::Pos2> = history
+                .iter()
+                .enumerate()
+                .map(|(point_index, value)| {
+                    let x = chart.min.x
+                        + chart.width() * point_index as f32 / (history.len().max(2) - 1) as f32;
+                    let y = chart.max.y - chart.height() * (*value as f32 / 100.0).clamp(0.0, 1.0);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(1.2, color.gamma_multiply(0.9)),
+            ));
+        }
+    }
+    if response.hovered() {
+        painter.text(
+            egui::pos2(rect.min.x + 8.0, rect.max.y - 4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{usage:.1}% · {} 点", history.map_or(0, VecDeque::len)),
+            egui::FontId::proportional(10.0),
+            theme.text_weak,
+        );
+    }
+}
+
+/// 总 CPU 占用曲线（带 25/50/75% 网格与百分比标注）。
+fn draw_cpu_total_chart(ui: &mut egui::Ui, page: &MonitorPageState) {
+    let theme = theme::current(ui.ctx());
+    let width = ui.available_width();
+    let height = 64.0;
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), theme.chart_bg);
+    for (fraction, label) in [(0.25_f32, "25"), (0.5, "50"), (0.75, "75")] {
+        let y = rect.max.y - rect.height() * fraction;
+        painter.line_segment(
+            [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+            egui::Stroke::new(1.0, theme.chart_grid),
+        );
+        painter.text(
+            egui::pos2(rect.min.x + 4.0, y - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            label,
+            egui::FontId::proportional(9.5),
+            theme.text_weak,
+        );
+    }
+    let total_history = &page.cpu_total_history;
+    if total_history.len() >= 2 {
+        let points: Vec<egui::Pos2> = total_history
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let x = rect.min.x
+                    + rect.width() * index as f32 / (total_history.len().max(2) - 1) as f32;
+                let y = rect.max.y - rect.height() * (*value as f32 / 100.0).clamp(0.0, 1.0);
+                egui::pos2(x, y)
+            })
+            .collect();
+        let line_color = theme.chart_series_1;
+        painter.add(egui::Shape::line(
+            points.clone(),
+            egui::Stroke::new(theme.chart_line_width, line_color),
+        ));
+        let mut polygon = points;
+        polygon.push(egui::pos2(rect.max.x, rect.max.y));
+        polygon.push(egui::pos2(rect.min.x, rect.max.y));
+        painter.add(egui::Shape::convex_polygon(
+            polygon,
+            egui::Color32::from_rgba_unmultiplied(
+                line_color.r(),
+                line_color.g(),
+                line_color.b(),
+                26,
+            ),
+            egui::Stroke::NONE,
+        ));
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "等待历史采样（每秒 1 点）",
+            egui::FontId::proportional(11.0),
+            theme.text_weak,
+        );
+    }
+}
+
+/// GPU 卡片：来源/显卡下拉 + 可用时环形表盘 + 不可用时降级说明。
+fn gpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, gpu: &GpuSnapshot) {
+    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    ui.set_max_width(ui.available_width());
+    let theme = theme::current(ui.ctx());
+    let source_options = gpu_source_options();
+    let gpu_options = gpu_display_names(&page.gpu_devices);
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "GPU");
+        // 3FUI `Panel3`：左 `MCB_选择显卡数据来源`（200 宽）+ 10 间距 + 右 `MCB_选择显卡`。
+        ui.horizontal(|ui| {
+            combo_water(
+                ui,
+                "monitor-gpu-source",
+                &source_options,
+                &mut page.gpu_source_selected,
+                GPU_SOURCE_WATER,
+                200.0,
+                Some(GPU_SOURCE_BUILTIN_TOOLTIP),
+            );
+            ui.add_space(10.0);
+            combo_water(
+                ui,
+                "monitor-gpu",
+                &gpu_options,
+                &mut page.gpu_selected,
+                GPU_SELECT_WATER,
+                368.0,
+                Some(GPU_SELECT_WATER),
+            );
+        });
+        ui.add_space(6.0);
+        match gpu {
+            GpuSnapshot::Unavailable => {
+                widgets::wrapped_label(
+                    ui,
+                    "不可用：未检测到可读取的 GPU 数据源（NVIDIA nvidia-smi、AMD sysfs 或 Intel i915/xe sysfs）。\
+                     状态栏显示「不可用」属正常降级；安装对应驱动/工具后重新探测即可。",
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+                if selected_intel_device(page).is_some() {
+                    ui.add_space(4.0);
+                    widgets::wrapped_label(
+                        ui,
+                        "已检测到 Intel 显卡，但读取 i915/xe 的 rc6_residency_ms 失败。Intel 内置监控（rc6 估算）\
+                         需要该 sysfs 对当前用户可读（通常不需要 root，部分内核/权限策略会限制）；\
+                         共享显存来自 fdinfo，只统计当前用户可读的 DRM 客户端，无权限时显示 0。",
+                        theme.text_secondary,
+                        theme.font_small,
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for label in ["显存", "利用率", "温度", "功耗"] {
+                        draw_gauge(ui, 0.0, label, &theme, true);
+                    }
+                });
+            }
+            GpuSnapshot::Nvidia {
+                name,
+                utilization_percent,
+                memory_used_bytes,
+                memory_total_bytes,
+                temperature_c,
+                power_watts,
+            } => {
+                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
+                ui.add_space(6.0);
+                let memory_percent = if *memory_total_bytes > 0 {
+                    *memory_used_bytes as f64 / *memory_total_bytes as f64 * 100.0
+                } else {
+                    0.0
+                };
+                ui.horizontal_wrapped(|ui| {
+                    draw_gauge(
+                        ui,
+                        memory_percent,
+                        &format!("显存 {}", human_bytes(*memory_used_bytes)),
+                        &theme,
+                        false,
+                    );
+                    draw_gauge(
+                        ui,
+                        *utilization_percent,
+                        &format!("GPU {:.0}%", utilization_percent),
+                        &theme,
+                        false,
+                    );
+                    draw_gauge(
+                        ui,
+                        temperature_c.unwrap_or(0.0),
+                        &format!(
+                            "温度{}",
+                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
+                        ),
+                        &theme,
+                        temperature_c.is_none(),
+                    );
+                    draw_gauge(
+                        ui,
+                        power_watts.unwrap_or(0.0),
+                        &format!(
+                            "功耗{}",
+                            power_watts.map_or(String::new(), |power| format!(" {power:.0}W"))
+                        ),
+                        &theme,
+                        power_watts.is_none(),
+                    );
+                });
+            }
+            GpuSnapshot::Amd {
+                name,
+                busy_percent,
+                vram_used_bytes,
+                vram_total_bytes,
+                temperature_c,
+            } => {
+                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
+                ui.add_space(6.0);
+                let vram_percent = match (vram_used_bytes, vram_total_bytes) {
+                    (Some(used), Some(total)) if *total > 0 => *used as f64 / *total as f64 * 100.0,
+                    _ => 0.0,
+                };
+                let vram_label = vram_used_bytes.map_or_else(
+                    || "显存 —".to_string(),
+                    |used| format!("显存 {}", human_bytes(used)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    draw_gauge(ui, vram_percent, &vram_label, &theme, false);
+                    draw_gauge(
+                        ui,
+                        *busy_percent,
+                        &format!("GPU {busy_percent:.0}%"),
+                        &theme,
+                        false,
+                    );
+                    draw_gauge(
+                        ui,
+                        temperature_c.unwrap_or(0.0),
+                        &format!(
+                            "温度{}",
+                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
+                        ),
+                        &theme,
+                        temperature_c.is_none(),
+                    );
+                });
+            }
+            GpuSnapshot::Intel {
+                name,
+                utilization_percent,
+                memory_shared_bytes,
+                memory_dedicated_bytes,
+                temperature_c,
+                power_watts,
+            } => {
+                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    draw_gauge(
+                        ui,
+                        *utilization_percent,
+                        &format!("GPU {utilization_percent:.0}%"),
+                        &theme,
+                        false,
+                    );
+                    draw_gauge(
+                        ui,
+                        temperature_c.unwrap_or(0.0),
+                        &format!(
+                            "温度{}",
+                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
+                        ),
+                        &theme,
+                        temperature_c.is_none(),
+                    );
+                    draw_gauge(
+                        ui,
+                        power_watts.unwrap_or(0.0),
+                        &format!(
+                            "功耗{}",
+                            power_watts.map_or(String::new(), |power| format!(" {power:.0}W"))
+                        ),
+                        &theme,
+                        power_watts.is_none(),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    widgets::chip(
+                        ui,
+                        &format!("共享显存 {}", human_bytes(*memory_shared_bytes)),
+                        theme.accent,
+                    );
+                    if *memory_dedicated_bytes > 0 {
+                        widgets::chip(
+                            ui,
+                            &format!("专用显存 {}", human_bytes(*memory_dedicated_bytes)),
+                            theme.completed,
+                        );
+                    } else {
+                        widgets::chip(ui, "专用显存 0（iGPU）", theme.text_secondary);
+                    }
+                });
+                ui.add_space(6.0);
+                widgets::wrapped_label(
+                    ui,
+                    "Intel 内置监控（rc6 估算）：利用率按两次采样间 rc6 空闲驻留时间差分估算（首次 0%）；\
+                     共享显存来自 /proc/*/fdinfo，按 drm-client-id 去重且只统计当前用户可读的 DRM 客户端；\
+                     温度/功耗无数据时显示 —。",
+                    theme.text_weak,
+                    theme.font_small,
+                );
+            }
+        }
+    });
+}
+
+/// 当前下拉选中的设备是否为 Intel（不可用/降级文案用）。
+fn selected_intel_device(page: &MonitorPageState) -> Option<&GpuDevice> {
+    let device = page.gpu_devices.get(page.gpu_selected)?;
+    matches!(device.backend, GpuBackend::Intel { .. }).then_some(device)
+}
+
+/// 环形表盘：`percent` 决定填充弧长；`unavailable` 时画灰色空环。
+fn draw_gauge(
+    ui: &mut egui::Ui,
+    percent: f64,
+    label: &str,
+    theme: &theme::Theme,
+    unavailable: bool,
+) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(78.0, 94.0), egui::Sense::hover());
+    let center = egui::pos2(rect.center().x, rect.min.y + 34.0);
+    let radius = 26.0;
+    let track = theme.gauge_track;
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, egui::Stroke::new(7.0, track));
+    let color = if unavailable {
+        theme.text_weak
+    } else {
+        usage_color(theme, percent)
+    };
+    if !unavailable {
+        let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
+        if fraction > 0.0 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let end = start + std::f32::consts::TAU * fraction;
+            let segments = 48;
+            let points: Vec<egui::Pos2> = (0..=segments)
+                .map(|index| {
+                    let angle = start + (end - start) * index as f32 / segments as f32;
+                    egui::pos2(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(7.0, color)));
+        }
+    }
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        if unavailable {
+            "—".to_string()
+        } else {
+            format!("{percent:.0}")
+        },
+        egui::FontId::proportional(15.0),
+        if unavailable {
+            theme.text_weak
+        } else {
+            theme.text_strong
+        },
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.max.y - 4.0),
+        egui::Align2::CENTER_BOTTOM,
+        label,
+        egui::FontId::proportional(10.5),
+        theme.text_secondary,
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
+}
+
+/// 内存卡片：堆叠面积曲线 + 数字明细。
+fn memory_card(ui: &mut egui::Ui, history: &[MemPoint]) {
+    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    ui.set_max_width(ui.available_width());
+    let theme = theme::current(ui.ctx());
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "内存（已用 / 缓存 / 空闲）");
+        let latest = history.last().copied().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            widgets::chip(
+                ui,
+                &format!("已用 {}", human_bytes(latest.used as u64)),
+                theme.accent,
+            );
+            widgets::chip(
+                ui,
+                &format!(
+                    "缓存 {}",
+                    human_bytes((latest.cached + latest.buffers) as u64)
+                ),
+                theme.success,
+            );
+            widgets::chip(
+                ui,
+                &format!("总量 {}", human_bytes(latest.total as u64)),
+                theme.text_secondary,
+            );
+            if latest.swap_used > 0.0 {
+                widgets::chip(
+                    ui,
+                    &format!("Swap {}", human_bytes(latest.swap_used as u64)),
+                    theme.warning,
+                );
+            }
+        });
+        ui.add_space(6.0);
+        draw_memory_chart(ui, history, &theme);
+    });
+}
+
+/// 内存堆叠曲线：自底向上 已用（强调蓝）→ 缓存（完成蓝）→ 空闲（弱灰）。
+fn draw_memory_chart(ui: &mut egui::Ui, history: &[MemPoint], theme: &theme::Theme) {
+    let width = ui.available_width();
+    let height = 96.0;
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), theme.chart_bg);
+    let max_total = history
+        .iter()
+        .map(|point| point.total)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let color_used = theme.chart_series_1;
+    let color_cached = theme.chart_series_5;
+    let color_free = theme.gauge_track;
+    if history.len() >= 2 {
+        // 每个采样占一个等宽柱；柱数 = 采样数，最后一柱右缘恰好落在 rect.max.x（避免越界绘制）。
+        let step = rect.width() / history.len() as f32;
+        for (index, point) in history.iter().enumerate() {
+            let x = rect.min.x + step * index as f32;
+            let column_width = (step.max(1.0)).min(rect.max.x - x).max(1.0);
+            let used_h = rect.height() * (point.used / max_total) as f32;
+            let cached_h = rect.height() * ((point.cached + point.buffers) / max_total) as f32;
+            let free_h = rect.height() * (point.free / max_total) as f32;
+            let used_rect = egui::Rect::from_min_max(
+                egui::pos2(x, rect.max.y - used_h),
+                egui::pos2(x + column_width, rect.max.y),
+            );
+            painter.rect_filled(used_rect, egui::CornerRadius::ZERO, color_used);
+            let cached_rect = egui::Rect::from_min_max(
+                egui::pos2(x, rect.max.y - used_h - cached_h),
+                egui::pos2(x + column_width, rect.max.y - used_h),
+            );
+            painter.rect_filled(cached_rect, egui::CornerRadius::ZERO, color_cached);
+            let free_rect = egui::Rect::from_min_max(
+                egui::pos2(x, rect.max.y - used_h - cached_h - free_h),
+                egui::pos2(x + column_width, rect.max.y - used_h - cached_h),
+            );
+            painter.rect_filled(free_rect, egui::CornerRadius::ZERO, color_free);
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "等待历史采样（每秒 1 点）",
+            egui::FontId::proportional(11.0),
+            theme.text_weak,
+        );
+    }
+    // 图例。
+    let legend_y = rect.max.y + 4.0;
+    let mut x = rect.min.x;
+    for (label, color) in [
+        ("已用", color_used),
+        ("缓存", color_cached),
+        ("空闲", color_free),
+    ] {
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, legend_y), egui::vec2(10.0, 10.0)),
+            egui::CornerRadius::same(2),
+            color,
+        );
+        painter.text(
+            egui::pos2(x + 14.0, legend_y),
+            egui::Align2::LEFT_TOP,
+            label,
+            egui::FontId::proportional(10.5),
+            theme.text_secondary,
+        );
+        x += 56.0;
+    }
+    ui.add_space(18.0);
+}
+
+// ---------------------------------------------------------------------------
+// 通用工具
+// ---------------------------------------------------------------------------
+
+/// 使用率 → 语义色（<50 绿、<80 黄、其余红）。
+fn usage_color(theme: &theme::Theme, percent: f64) -> egui::Color32 {
+    if percent < 50.0 {
+        theme.success
+    } else if percent < 80.0 {
+        theme.warning
+    } else {
+        theme.error
+    }
+}
+
+/// 字节数 → 可读文本（KiB/MiB/GiB，保留 1 位小数）。
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// GPU 摘要文本（状态条用）。
+fn gpu_summary(gpu: &GpuSnapshot) -> String {
+    match gpu {
+        GpuSnapshot::Unavailable => "GPU 不可用".to_string(),
+        GpuSnapshot::Nvidia {
+            name,
+            utilization_percent,
+            temperature_c,
+            ..
+        } => format!(
+            "GPU {}（{:.0}%{}）",
+            truncate(name, 18),
+            utilization_percent,
+            temperature_c.map_or(String::new(), |temp| format!(" · {temp:.0}°C"))
+        ),
+        GpuSnapshot::Amd {
+            name,
+            busy_percent,
+            temperature_c,
+            ..
+        } => format!(
+            "GPU {}（{:.0}%{}）",
+            truncate(name, 18),
+            busy_percent,
+            temperature_c.map_or(String::new(), |temp| format!(" · {temp:.0}°C"))
+        ),
+        GpuSnapshot::Intel {
+            name,
+            utilization_percent,
+            temperature_c,
+            ..
+        } => format!(
+            "GPU {}（{:.0}%{}）",
+            truncate(name, 18),
+            utilization_percent,
+            temperature_c.map_or(String::new(), |temp| format!(" · {temp:.0}°C"))
+        ),
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let mut result: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_platform::monitor::{CoreUsage, CpuSnapshot, GpuBackend, MemSnapshot};
+
+    fn sample(cores: usize, cpu_total: f64) -> SystemSample {
+        SystemSample {
+            cpu: CpuSnapshot {
+                per_core: (0..cores)
+                    .map(|index| CoreUsage {
+                        index,
+                        usage_percent: 10.0 + index as f64,
+                    })
+                    .collect(),
+                total: cpu_total,
+                timestamp: std::time::Instant::now(),
+            },
+            mem: MemSnapshot {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                free_bytes: 4 * 1024 * 1024 * 1024,
+                available_bytes: 8 * 1024 * 1024 * 1024,
+                cached_bytes: 6 * 1024 * 1024 * 1024,
+                ..MemSnapshot::default()
+            },
+            gpu: GpuSnapshot::Unavailable,
+        }
+    }
+
+    #[test]
+    fn source_dropdown_texts_and_order_use_builtin_monitor() {
+        assert_eq!(CPU_GROUP_WATER, "选择 CPU 组");
+        assert_eq!(GPU_SELECT_WATER, "选择显卡");
+        assert_eq!(GPU_SOURCE_WATER, "选择显卡数据来源");
+        assert_eq!(CPU_GROUP_ALL, "全部核心");
+        assert_eq!(GPU_SOURCE_BUILTIN, "内置监控");
+        assert_eq!(
+            GPU_SOURCE_BUILTIN_TOOLTIP,
+            "内置监控：NVIDIA（nvidia-smi）/AMD（sysfs）/Intel（i915/xe sysfs + fdinfo）"
+        );
+
+        let groups = vec![
+            CpuGroup {
+                name: "CPU A".to_owned(),
+                start_core: 0,
+                core_count: 8,
+            },
+            CpuGroup {
+                name: "CPU B".to_owned(),
+                start_core: 8,
+                core_count: 8,
+            },
+        ];
+        assert_eq!(
+            cpu_group_options(&groups),
+            vec!["全部核心", "CPU A", "CPU B"]
+        );
+        assert_eq!(selected_cpu_group_range(&groups, 0, 16), (0, 16));
+        assert_eq!(selected_cpu_group_range(&groups, 2, 16), (8, 8));
+        assert_eq!(selected_cpu_group_range(&groups, 9, 16), (0, 16));
+
+        // 同名多卡追加 #n；空名用 GPU <index>。
+        let devices = vec![
+            GpuDevice::new("NVIDIA GeForce RTX 3060", GpuBackend::Unavailable),
+            GpuDevice::new("nvidia geforce rtx 3060", GpuBackend::Unavailable),
+            GpuDevice::new("AMD Radeon RX 7900 XTX", GpuBackend::Unavailable),
+            GpuDevice::new("", GpuBackend::Unavailable),
+        ];
+        assert_eq!(
+            gpu_display_names(&devices),
+            vec![
+                "NVIDIA GeForce RTX 3060 #1",
+                "nvidia geforce rtx 3060 #2",
+                "AMD Radeon RX 7900 XTX",
+                "GPU 3",
+            ]
+        );
+        // 内置监控是当前平台唯一数据源。
+        assert_eq!(gpu_source_options(), vec!["内置监控"]);
+    }
+
+    #[test]
+    fn monitor_page_renders_headless_with_and_without_sources() {
+        use freefui_core::settings::{DataPaths, Settings};
+
+        let root = std::env::temp_dir().join(format!(
+            "freefui-monitor-u6b-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.sample = Some(sample(4, 12.5));
+        let (tx, _rx) = crate::events::ui_command_channel();
+
+        // 无 GPU：CPU 组仍可用，数据来源显示唯一内置源，显卡下拉显示水印（禁用）。
+        {
+            let mut page = page_state();
+            *page = MonitorPageState::default();
+            page.last_source_scan = Some(Instant::now());
+        }
+        let texts = render_headless(&mut state, &tx);
+        assert!(
+            texts.iter().any(|text| text == "CPU（每逻辑核心）"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == GPU_SELECT_WATER),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == GPU_SOURCE_BUILTIN),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == CPU_GROUP_ALL), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("不可用：未检测到可读取的 GPU 数据源")),
+            "{texts:?}"
+        );
+
+        // 有数据源：合成 CPU 组 + GPU 列表，覆盖下拉选项渲染分支。
+        {
+            let mut page = page_state();
+            *page = MonitorPageState::default();
+            page.last_source_scan = Some(Instant::now());
+            page.cpu_groups = vec![CpuGroup {
+                name: "Intel(R) Core(TM) Ultra 5 125H".to_owned(),
+                start_core: 0,
+                core_count: 4,
+            }];
+            page.cpu_group_selected = 1;
+            page.gpu_devices = vec![
+                GpuDevice::new("NVIDIA GeForce RTX 3060", GpuBackend::Unavailable),
+                GpuDevice::new("NVIDIA GeForce RTX 4090", GpuBackend::Unavailable),
+            ];
+            page.gpu_selected = 1;
+        }
+        let texts = render_headless(&mut state, &tx);
+        // 选项文本：CPU 组取所选组名，显卡取所选第 2 块，数据来源为内置源。
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Intel(R) Core(TM) Ultra 5 125H"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "NVIDIA GeForce RTX 4090"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == GPU_SOURCE_BUILTIN),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == GPU_SELECT_WATER),
+            "选择显卡后不应再显示 WaterText：{texts:?}"
+        );
+
+        let mut page = page_state();
+        *page = MonitorPageState::default();
+    }
+
+    #[test]
+    fn combo_water_disables_without_options_and_shows_water_text() {
+        fn run(ctx: &egui::Context, options: &[String]) -> (bool, Vec<String>) {
+            let mut selected = 0;
+            let mut enabled = false;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let response = combo_water(
+                    ui,
+                    "monitor-test-water",
+                    options,
+                    &mut selected,
+                    GPU_SELECT_WATER,
+                    200.0,
+                    None,
+                );
+                enabled = response.enabled();
+            });
+            let texts = collect_texts(&output);
+            output.textures_delta.clear();
+            (enabled, texts)
+        }
+
+        let ctx = egui::Context::default();
+        let (enabled, texts) = run(&ctx, &[]);
+        assert!(!enabled, "无选项时下拉应禁用");
+        assert!(
+            texts.iter().any(|text| text == GPU_SELECT_WATER),
+            "无选项时应显示 WaterText：{texts:?}"
+        );
+
+        let (enabled, texts) = run(&ctx, &[GPU_SOURCE_BUILTIN.to_owned()]);
+        assert!(enabled, "有选项时下拉应启用");
+        assert!(
+            texts.iter().any(|text| text == GPU_SOURCE_BUILTIN),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn same_name_second_gpu_does_not_reuse_background_sample() {
+        let devices = vec![
+            GpuDevice::nvidia("NVIDIA GeForce RTX 3060", "/nonexistent/nvidia-smi", 0),
+            GpuDevice::nvidia("NVIDIA GeForce RTX 3060", "/nonexistent/nvidia-smi", 1),
+        ];
+        let snapshot = GpuSnapshot::Nvidia {
+            name: "NVIDIA GeForce RTX 3060".to_owned(),
+            utilization_percent: 35.0,
+            memory_used_bytes: 1024,
+            memory_total_bytes: 2048,
+            temperature_c: Some(55.0),
+            power_watts: None,
+        };
+        let default = background_gpu_device(&devices, &snapshot).expect("应识别默认卡");
+        assert!(default.same_device(&devices[0]), "默认卡应为第 1 块同名卡");
+        assert!(!default.same_device(&devices[1]), "第 2 块同名卡不是默认卡");
+
+        let mut page = MonitorPageState {
+            gpu_devices: devices,
+            ..MonitorPageState::default()
+        };
+        let mut sample = sample(4, 10.0);
+        sample.gpu = snapshot.clone();
+        page.gpu_selected = 0;
+        assert_eq!(page.effective_gpu(&sample), snapshot);
+        // 第 2 块同名卡必须单独采样（fake nvidia-smi 失败 → Unavailable），不能复用第 1 块数据。
+        page.gpu_selected = 1;
+        assert_eq!(page.effective_gpu(&sample), GpuSnapshot::Unavailable);
+    }
+
+    #[test]
+    fn intel_default_gpu_matches_background_sample_by_card_path() {
+        let first = GpuDevice::intel("Intel Arc Graphics", "/sys/class/drm/card1", "i915");
+        let second = GpuDevice::intel("Intel Arc Graphics", "/sys/class/drm/card2", "i915");
+        assert!(
+            !first.same_device(&second),
+            "同名不同 card 不能视为同一块卡"
+        );
+        let snapshot = GpuSnapshot::Intel {
+            name: "Intel Arc Graphics".to_owned(),
+            utilization_percent: 35.0,
+            memory_shared_bytes: 0,
+            memory_dedicated_bytes: 0,
+            temperature_c: None,
+            power_watts: None,
+        };
+        let devices = [first.clone(), second.clone()];
+        let default = background_gpu_device(&devices, &snapshot).expect("默认卡");
+        assert!(default.same_device(&first), "默认卡应为第 1 块 Intel");
+        assert!(!default.same_device(&second));
+    }
+
+    #[test]
+    fn intel_snapshot_renders_shared_memory_and_rc6_note() {
+        let mut page = MonitorPageState {
+            gpu_devices: vec![GpuDevice::intel(
+                "Meteor Lake-P [Intel Arc Graphics]",
+                "/sys/class/drm/card1",
+                "i915",
+            )],
+            gpu_selected: 0,
+            ..MonitorPageState::default()
+        };
+        let gpu = GpuSnapshot::Intel {
+            name: "Meteor Lake-P [Intel Arc Graphics]".to_owned(),
+            utilization_percent: 42.0,
+            memory_shared_bytes: 1536 * 1024 * 1024,
+            memory_dedicated_bytes: 0,
+            temperature_c: None,
+            power_watts: None,
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| gpu_card(ui, &mut page, &gpu));
+        let texts = collect_texts(&output);
+        output.textures_delta.clear();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Meteor Lake-P [Intel Arc Graphics]"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "GPU 42%"),
+            "Intel 利用率表盘缺失：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("共享显存 1.5 GiB")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("专用显存 0（iGPU）")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Intel 内置监控（rc6 估算）")),
+            "{texts:?}"
+        );
+    }
+
+    fn render_headless(state: &mut AppState, tx: &Sender<UiCommand>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| render(state, ui, tx));
+        let texts = collect_texts(&output);
+        output.textures_delta.clear();
+        texts
+    }
+
+    /// 收集本帧所有文本（断言下拉选项/WaterText/降级说明）。
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn history_is_bounded_and_ingests_each_sample_once() {
+        let mut state = MonitorPageState::default();
+        let first = sample(4, 12.5);
+        state.ingest(&first);
+        state.ingest(&first); // 同一时间戳只算一次
+        assert_eq!(state.sample_count, 1);
+        assert_eq!(state.cpu_total_history.len(), 1);
+        assert_eq!(state.core_history.len(), 4);
+        assert_eq!(state.mem_history.len(), 1);
+
+        for index in 0..(MAX_HISTORY + 20) {
+            let mut next = sample(4, index as f64);
+            next.cpu.timestamp =
+                std::time::Instant::now() + std::time::Duration::from_millis(index as u64 + 1);
+            state.ingest(&next);
+        }
+        assert_eq!(state.cpu_total_history.len(), MAX_HISTORY);
+        assert_eq!(state.core_history[0].len(), MAX_HISTORY);
+        assert_eq!(state.mem_history.len(), MAX_HISTORY);
+    }
+
+    #[test]
+    fn history_clamps_values_and_resizes_cores() {
+        let mut state = MonitorPageState::default();
+        state.ingest(&sample(2, 150.0));
+        assert_eq!(state.cpu_total_history[0], 100.0);
+        state.ingest(&sample(8, 10.0));
+        assert_eq!(state.core_history.len(), 8);
+        assert_eq!(state.core_history[2].len(), 1);
+    }
+
+    #[test]
+    fn bytes_and_colors_are_human_readable() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(16 * 1024 * 1024 * 1024), "16.0 GiB");
+        let theme = theme::Theme::dark();
+        assert_eq!(usage_color(&theme, 10.0), theme.success);
+        assert_eq!(usage_color(&theme, 60.0), theme.warning);
+        assert_eq!(usage_color(&theme, 95.0), theme.error);
+    }
+
+    #[test]
+    fn memory_point_splits_used_cached_free() {
+        let mem = MemSnapshot {
+            total_bytes: 1000,
+            free_bytes: 100,
+            cached_bytes: 300,
+            sreclaimable_bytes: 100,
+            buffers_bytes: 50,
+            ..MemSnapshot::default()
+        };
+        let point = MemPoint::from_snapshot(&mem);
+        assert_eq!(point.total, 1000.0);
+        assert_eq!(point.free, 100.0);
+        assert_eq!(point.cached, 400.0);
+        assert_eq!(point.buffers, 50.0);
+        assert!((point.used - 450.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gpu_summary_degrades() {
+        assert_eq!(gpu_summary(&GpuSnapshot::Unavailable), "GPU 不可用");
+        let summary = gpu_summary(&GpuSnapshot::Nvidia {
+            name: "NVIDIA GeForce RTX 3060".to_string(),
+            utilization_percent: 35.0,
+            memory_used_bytes: 1024,
+            memory_total_bytes: 2048,
+            temperature_c: Some(55.0),
+            power_watts: None,
+        });
+        assert!(summary.contains("35%"));
+        assert!(summary.contains("55°C"));
+
+        let intel = gpu_summary(&GpuSnapshot::Intel {
+            name: "Meteor Lake-P [Intel Arc Graphics]".to_string(),
+            utilization_percent: 42.0,
+            memory_shared_bytes: 1024,
+            memory_dedicated_bytes: 0,
+            temperature_c: None,
+            power_watts: None,
+        });
+        assert!(intel.contains("Meteor Lake-P"), "{intel}");
+        assert!(intel.contains("42%"));
+        assert!(!intel.contains("°C"));
+    }
+
+    #[test]
+    fn monitor_breakpoint_stacks_at_125_percent_width() {
+        // 125% 档：1600 点 / 1.25 = 1280 点宽，扣一级侧栏 200 与页面 padding 20 后约 1050。
+        assert!(!monitor_three_columns(1050.0));
+        assert!(!monitor_three_columns(920.0));
+        assert!(monitor_three_columns(1200.0));
+        assert!(monitor_three_columns(1400.0));
+        assert_eq!(MONITOR_THREE_COLUMN_MIN_WIDTH, 1200.0);
+    }
+
+    #[test]
+    fn light_gauge_track_differs_from_progress_track_and_page() {
+        let light = theme::Theme::light();
+        assert_ne!(light.gauge_track, light.progress_track);
+        assert_ne!(light.gauge_track, light.chart_bg);
+        // 白底上可见（U6 实测 progress_track #ECF3FA 仅 1.12:1）。
+        assert!(light.gauge_track.r() < 230);
+        assert!(light.gauge_track.g() < 235);
+        assert!(light.gauge_track.b() < 245);
+        let dark = theme::Theme::dark();
+        assert_eq!(dark.gauge_track, dark.chart_grid);
+    }
+}

@@ -1,0 +1,66 @@
+{
+  "version": "3.0.0",
+  "fps": 328.75,
+  "frames": [
+    {
+      "frameNum": 0,
+      "metrics": {
+        "integer_adm2": 0.987684,
+        "integer_adm_scale0": 0.968859,
+        "integer_adm_scale1": 0.975637,
+        "integer_adm_scale2": 0.986713,
+        "integer_adm_scale3": 0.998981,
+        "integer_motion2": 0.0,
+        "integer_motion": 0.0,
+        "integer_vif_scale0": 0.725333,
+        "integer_vif_scale1": 0.961032,
+        "integer_vif_scale2": 0.985018,
+        "integer_vif_scale3": 0.994283,
+        "vmaf": 93.499911
+      }
+    },
+    {
+      "frameNum": 1,
+      "metrics": {
+        "integer_adm2": 0.983714,
+        "integer_adm_scale0": 0.975244,
+        "integer_adm_scale1": 0.973002,
+        "integer_adm_scale2": 0.983251,
+        "integer_adm_scale3": 0.990909,
+        "integer_motion2": 2.032409,
+        "integer_motion": 2.032409,
+        "integer_vif_scale0": 0.689016,
+        "integer_vif_scale1": 0.928962,
+        "integer_vif_scale2": 0.965873,
+        "integer_vif_scale3": 0.981486,
+        "vmaf": 93.329856
+      }
+    },
+    {
+      "frameNum": 2,
+      "metrics": {
+        "integer_adm2": 0.97909,
+        "integer_adm_scale0": 0.969337,
+        "integer_adm_scale1": 0.960337,
+        "integer_adm_scale2": 0.97883,
+        "integer_adm_scale3": 0.989361,
+        "integer_motion2": 2.194588,
+        "integer_motion": 2.489187,
+        "integer_vif_scale0": 0.673368,
+        "integer_vif_scale1": 0.916351,
+        "integer_vif_scale2": 0.956568,
+        "integer_vif_scale3": 0.975586,
+        "vmaf": 91.646195
+      }
+    }
+  ],
+  "pooled_metrics": {
+    "vmaf": {
+      "min": 88.792888,
+      "max": 95.567308,
+      "mean": 90.933796,
+      "harmonic_mean": 90.905473
+    }
+  },
+  "aggregate_metrics": {}
+}

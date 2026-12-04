@@ -1,0 +1,27 @@
+MIT License
+
+Copyright (c) 2026 FreeFUI contributors
+
+本项目的界面信息架构、工作流与功能行为参考 FFmpegFreeUI v6.2.42
+（https://github.com/1059Studio/FFmpegFreeUI ，Copyright (c) 1059 Studio，
+MIT License）。参考仅限行为与信息公开的设计语义，未复制其源代码。
+LakeUI 仅作视觉参考（GPL-3.0），本项目未复制其代码或资源。
+捆绑字体 HarmonyOS Sans 版权归华为技术有限公司，按 HarmonyOS Sans 字体许可分发。
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

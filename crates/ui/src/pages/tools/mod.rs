@@ -1,0 +1,819 @@
+//! 集成工具页面：混流、合并、抽流、质量评测、比特率可视化、Whisper 字幕。
+//!
+//! 架构：
+//! - 每个工具页定义自己的 `XxxPageState`（页面局部状态）与
+//!   `pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut XxxPageState)`；
+//! - 本文件负责二级导航 + 路由 + 页面状态存取（egui 临时数据，不改 `AppState`）；
+//! - 数据/执行通过 [`ToolsHost`] 注入（app 侧实现）；未接线时页面仍可编辑参数，
+//!   执行按钮置灰并提示「等待接线」。
+//! - 执行语义逐工具对齐 3FUI：混流/合并/Whisper 只加入编码队列，抽流只直接执行
+//!   （带进度/取消），比特率只分析，质量评测后台执行；不再有通用的「立即执行/加入队列」
+//!   双模式或强制的「生成命令预览」门槛。
+//! - 拖放：各工具页支持从文件管理器拖入文件/目录（目录展开为顶层文件）。Wayland 下
+//!   部分合成器不提供跨应用拖放，此时仍可用路径框/文件选择器。
+
+pub mod bitrate;
+pub mod concat;
+pub mod extract;
+pub mod mux;
+pub mod quality;
+pub mod whisper;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
+
+use eframe::egui;
+use freefui_core::probe::MediaInfo;
+use freefui_core::tools::ToolCommand;
+use freefui_platform::ffmpeg::FfmpegCapabilities;
+
+use crate::events::UiCommand;
+use crate::pages::{sub_nav, sub_nav_panel};
+use crate::state::{AppState, ToolsPage, TOOLS_NAV};
+use crate::theme::{self, Theme};
+use crate::widgets;
+
+// ---------------------------------------------------------------------------
+// 工具宿主桥（app 侧实现；未接线时执行按钮不可用）
+// ---------------------------------------------------------------------------
+
+/// 工具页通知等级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolNotifyLevel {
+    /// 信息。
+    Info,
+    /// 成功。
+    Success,
+    /// 警告。
+    Warning,
+    /// 错误。
+    Error,
+}
+
+/// 需要宿主预写的辅助文件（如 concat 清单）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraFile {
+    /// 文件路径。
+    pub path: PathBuf,
+    /// 文本内容（UTF-8）。
+    pub contents: String,
+}
+
+/// 一次「加入编码队列」请求（3FUI 工具入队：任务名 + 输入/输出 + 命令 + 辅助文件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRunRequest {
+    /// 队列任务名（3FUI 如 `混流任务 HHmmss`）。
+    pub task_name: String,
+    /// 队列任务输入文件（混流/合并为第一个输入，Whisper 为输入媒体）。
+    pub input: Option<PathBuf>,
+    /// 待执行命令（3FUI 每个工具入队一条）。
+    pub commands: Vec<ToolCommand>,
+    /// 入队前需要写入的辅助文件（concat 清单）。
+    pub extra_files: Vec<ExtraFile>,
+    /// 是否允许参与自动调度（3FUI：混流/合并 False，Whisper 默认 True；
+    /// 引擎仍会再与全局自动开始设置取与）。
+    pub allow_auto_start: bool,
+}
+
+/// 工具页数据/执行宿主（app 侧实现）。
+pub trait ToolsHost: Send + Sync {
+    /// 显示用 ffmpeg 路径。
+    fn ffmpeg_display(&self) -> String;
+    /// 显示用 ffprobe 路径。
+    fn ffprobe_display(&self) -> String;
+    /// 本机 ffmpeg 能力（未探测时 `None`）。
+    fn capabilities(&self) -> Option<FfmpegCapabilities>;
+    /// `ffmpeg -h filter=libvmaf` 输出（VMAF 默认模型探测用；不可用时 `None`）。
+    fn vmaf_filter_help(&self) -> Option<String>;
+    /// 从 ffmpeg 二进制/运行库扫描到的内置 VMAF 模型名（用于列出 V0.6/V1/HDR 模型）。
+    ///
+    /// 默认返回空（宿主未实现时退回 `core` 的旧内置候选列表）。
+    fn vmaf_model_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// 用 ffprobe 探测媒体信息（同步；宿主可内部缓存）。
+    fn probe_media(&self, path: &Path) -> Result<MediaInfo, String>;
+    /// 启动媒体流选择器的后台探测（3FUI `ffprobe -hide_banner <file>`，30s 超时/可取消）。
+    ///
+    /// 返回共享状态供 UI 每帧轮询；宿主未实现返回 `None`（UI 提示不可用）。
+    fn start_stream_probe(
+        &self,
+        _path: PathBuf,
+    ) -> Option<Arc<crate::pages::preset_panel::stream_selector::StreamProbeState>> {
+        None
+    }
+    /// 请求取消当前媒体流选择器探测（关闭窗口/宿主退出）。
+    fn cancel_stream_probe(&self) {}
+    /// 把工具命令加入编码队列（混流/合并/Whisper 唯一执行方式）。
+    fn submit_queue(&self, request: ToolRunRequest);
+    /// 推一条通知。
+    fn notify(&self, level: ToolNotifyLevel, text: String);
+
+    /// 抽流共享状态（宿主实现后 UI 每帧轮询；未实现 = 不支持直接执行）。
+    fn extract_run_state(&self) -> Option<Arc<extract::ExtractRunState>> {
+        None
+    }
+
+    /// 直接执行抽流命令（带进度/取消）；`duration` 为源文件总时长（秒）。
+    fn start_extract(
+        &self,
+        _source: PathBuf,
+        _commands: Vec<ToolCommand>,
+        _duration: f64,
+    ) -> Result<(), String> {
+        Err("当前工具运行器不支持抽流".to_owned())
+    }
+
+    /// 请求取消当前抽流。
+    fn cancel_extract(&self) -> bool {
+        false
+    }
+
+    /// 比特率分析共享状态（宿主实现后 UI 每帧轮询）。
+    fn bitrate_run_state(&self) -> Option<Arc<bitrate::BitrateRunState>> {
+        None
+    }
+
+    /// 启动多文件比特率分析（后台）。
+    fn start_bitrate_run(
+        &self,
+        _requests: Vec<bitrate::BitrateRequestFile>,
+        _precision: freefui_core::tools::bitrate::BitratePrecision,
+        _view: freefui_core::tools::bitrate::BitrateView,
+    ) -> Result<(), String> {
+        Err("当前工具运行器不支持比特率分析".to_owned())
+    }
+
+    /// 请求停止比特率分析。
+    fn cancel_bitrate_run(&self) -> bool {
+        false
+    }
+
+    /// 当前 ffmpeg 的 libvmaf 是否支持 HDR 模型（zimg）。
+    fn vmaf_hdr_available(&self) -> bool {
+        true
+    }
+
+    /// 本机是否支持 `libvmaf_cuda`。
+    fn vmaf_cuda_available(&self) -> bool {
+        self.capabilities()
+            .is_some_and(|capabilities| capabilities.filters.contains("libvmaf_cuda"))
+    }
+
+    /// 重新扫描 VMAF 模型列表（默认无操作；宿主可后台重扫）。
+    fn refresh_vmaf_models(&self) {}
+
+    /// 检查其他 VMAF 模型：后台刷新扫描 → 对未列出候选逐个验证（3FUI 10s/个、串行）。
+    ///
+    /// 返回共享状态供 UI 每帧轮询；宿主未实现返回 `None`（UI 提示不支持）。
+    fn start_vmaf_model_check(&self) -> Option<Arc<quality::VmafModelCheckState>> {
+        None
+    }
+
+    /// 当前「检查其他 VMAF 模型」共享状态（未开始/已清理时为 `None`）。
+    fn vmaf_model_check_state(&self) -> Option<Arc<quality::VmafModelCheckState>> {
+        None
+    }
+
+    /// 请求取消「检查其他 VMAF 模型」。
+    fn cancel_vmaf_model_check(&self) {}
+
+    /// 最近一次 VMAF 模型扫描/滤镜查询错误（3FUI 查询失败提示；`None` = 正常）。
+    fn vmaf_model_scan_error(&self) -> Option<String> {
+        None
+    }
+
+    /// 质量评测共享状态（宿主实现后 UI 每帧轮询）。
+    fn quality_run_state(&self) -> Option<std::sync::Arc<quality::QualityRunState>> {
+        None
+    }
+
+    /// 请求取消当前质量评测（默认无操作）。
+    fn cancel_quality_run(&self) -> bool {
+        false
+    }
+
+    /// 提交一轮质量评测（宿主后台按顺序执行命令并更新共享状态）。
+    fn submit_quality_run(
+        &self,
+        _job: freefui_core::tools::quality::QualityJob,
+        _commands: Vec<freefui_core::tools::quality::QualityCommand>,
+        _note: String,
+        _preserve_existing: bool,
+    ) -> Result<(), String> {
+        Err("当前工具运行器不支持质量评测".to_owned())
+    }
+}
+
+static HOST: OnceLock<Arc<dyn ToolsHost>> = OnceLock::new();
+
+/// 安装工具宿主（app 启动时调用一次）。
+pub fn install_host(host: Arc<dyn ToolsHost>) -> Result<(), Arc<dyn ToolsHost>> {
+    HOST.set(host)
+}
+
+/// 当前宿主（未接线时为 `None`）。
+pub fn host() -> Option<Arc<dyn ToolsHost>> {
+    HOST.get().cloned()
+}
+
+/// 是否已接线。
+pub fn host_installed() -> bool {
+    HOST.get().is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 共用 UI 辅助
+// ---------------------------------------------------------------------------
+
+/// 集成工具容器：二级导航 + 20px 内边距的工具页内容（页面状态存 egui 临时数据）。
+pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    sub_nav_panel("tools-subnav", theme.subnav_width, &theme).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let filter = state.nav_filter.clone();
+        if let Some(page) = sub_nav(
+            ui,
+            "tools-subnav-scroll",
+            TOOLS_NAV,
+            state.tools_page,
+            &filter,
+            ToolsPage::title,
+        ) {
+            state.tools_page = page;
+        }
+    });
+
+    let page = state.tools_page;
+    // 检查其他 VMAF 模型仅在质量评测页可见；切到其他工具页即中止后台验证（串行进程）。
+    if page != ToolsPage::Quality {
+        if let Some(host) = host() {
+            host.cancel_vmaf_model_check();
+        }
+    }
+    let ctx = ui.ctx().clone();
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| {
+            // 工具内容最大 848px，且不超过去掉 20px 内边距后的实际可用宽度。
+            let content_width = ui.available_width().min(848.0);
+            ui.set_max_width(content_width);
+            if !host_installed() {
+                render_host_banner(ui, theme);
+            }
+            widgets::page_scroll(ui, ("tools-content", page), |ui| match page {
+                ToolsPage::Concat => with_page_state(&ctx, "tools-concat", |page_state| {
+                    concat::render(state, ui, page_state);
+                }),
+                ToolsPage::Mux => with_page_state(&ctx, "tools-mux", |page_state| {
+                    mux::render(state, ui, page_state);
+                }),
+                ToolsPage::Extract => with_page_state(&ctx, "tools-extract", |page_state| {
+                    extract::render(state, ui, page_state);
+                }),
+                ToolsPage::Quality => with_page_state(&ctx, "tools-quality", |page_state| {
+                    quality::render(state, ui, page_state);
+                }),
+                ToolsPage::Bitrate => with_page_state(&ctx, "tools-bitrate", |page_state| {
+                    bitrate::render(state, ui, page_state);
+                }),
+                ToolsPage::Whisper => with_page_state(&ctx, "tools-whisper", |page_state| {
+                    whisper::render(state, ui, page_state);
+                }),
+            });
+        });
+}
+
+/// 取页面状态 → 渲染 → 写回（页面状态用 egui 临时数据保存）。
+fn with_page_state<T: Default + Clone + Send + Sync + 'static>(
+    ctx: &egui::Context,
+    key: &'static str,
+    render: impl FnOnce(&mut T),
+) {
+    let id = egui::Id::unique(key);
+    let mut page_state = ctx.data(|data| data.get_temp::<T>(id)).unwrap_or_default();
+    render(&mut page_state);
+    ctx.data_mut(|data| data.insert_temp(id, page_state));
+}
+
+/// 3FUI 平铺分组：无卡片边框（集成工具子 Form 为 20 padding 平铺分组）。
+pub(crate) fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    add_contents(ui);
+    ui.add_space(8.0);
+}
+
+/// 宿主未接线提示条。
+fn render_host_banner(ui: &mut egui::Ui, theme: Theme) {
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            theme.warning.r(),
+            theme.warning.g(),
+            theme.warning.b(),
+            30,
+        ))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::chip(ui, "工具运行器不可用", theme.warning);
+                widgets::wrapped_label(
+                    ui,
+                    "仍可编辑参数并复制命令行；入队/执行/ffprobe 探测需要可用的 ffmpeg 路径。",
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+            });
+        });
+    ui.add_space(6.0);
+}
+
+/// 路径输入行（默认使用系统「打开文件」选择器）。
+pub fn path_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    value: &mut String,
+    placeholder: &str,
+) -> bool {
+    path_row_with_picker(
+        ui,
+        label,
+        tooltip,
+        value,
+        placeholder,
+        widgets::PathPickMode::File,
+    )
+}
+
+/// 带系统文件选择器的路径行（`mode` 决定文件/保存文件/文件夹）。
+pub fn path_row_with_picker(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    value: &mut String,
+    placeholder: &str,
+    mode: widgets::PathPickMode,
+) -> bool {
+    let mut changed = false;
+    widgets::labeled_row(ui, widgets::RowLabel::new(label).tooltip(tooltip), |ui| {
+        changed = widgets::path_field(
+            ui,
+            ("tools-path", label),
+            value,
+            placeholder,
+            520.0,
+            mode,
+            label,
+        )
+        .changed();
+    });
+    changed
+}
+
+/// 可编辑路径列表（字符串），带添加/上移/下移/删除。
+///
+/// 列表占满可用宽度并**单独成行**（列表 + 按钮上下排列），避免超宽标签行把卡片撑出页面。
+pub fn editable_paths(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    label: &str,
+    items: &mut Vec<String>,
+    max_height: f32,
+) -> bool {
+    let theme = theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(label)
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+    );
+    let width = ui.available_width();
+    let list_height = (max_height + 6.0).min(ui.available_height().max(40.0));
+    let outcome = ui
+        .allocate_ui_with_layout(
+            egui::vec2(width, list_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                let mut selected = None;
+                let outcome = widgets::editable_list(ui, id, items, &mut selected, max_height);
+                (outcome, selected)
+            },
+        )
+        .inner;
+    let (outcome, _selected) = outcome;
+    let mut changed = outcome.changed;
+    if widgets::secondary_button(ui, "添加文件…")
+        .on_hover_text("使用系统文件选择器添加一个或多个文件")
+        .clicked()
+    {
+        if let Some(paths) = rfd::FileDialog::new()
+            .set_title(label)
+            .add_filter(
+                "媒体文件",
+                &[
+                    "mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "flv", "mp3", "wav", "flac",
+                    "m4a", "aac",
+                ],
+            )
+            .add_filter("所有文件", &["*"])
+            .pick_files()
+        {
+            for path in paths {
+                let text = path.to_string_lossy().into_owned();
+                if !items.contains(&text) {
+                    items.push(text);
+                }
+            }
+            changed = true;
+        }
+    }
+    if let Some(action) = outcome.action {
+        match action {
+            widgets::ListAction::Remove(index) if index < items.len() => {
+                items.remove(index);
+                changed = true;
+            }
+            widgets::ListAction::MoveUp(index) if index > 0 => {
+                items.swap(index - 1, index);
+                changed = true;
+            }
+            widgets::ListAction::MoveDown(index) if index + 1 < items.len() => {
+                items.swap(index, index + 1);
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    ui.horizontal(|ui| {
+        if widgets::secondary_button(ui, "添加文件").clicked() {
+            items.push(String::new());
+            changed = true;
+        }
+        widgets::wrapped_label(
+            ui,
+            "每行一个文件路径；↑/↓ 调整顺序，点右侧按钮删除。",
+            theme.text_weak,
+            theme.font_small,
+        );
+    });
+    changed
+}
+
+/// 提交入队请求（未接线返回 `false`）。
+pub fn submit_queue(task_name: &str, input: Option<PathBuf>, commands: Vec<ToolCommand>) -> bool {
+    submit_queue_with_files(task_name, input, commands, Vec::new(), false)
+}
+
+/// 提交允许参与自动调度的入队请求（3FUI Whisper）。
+pub fn submit_queue_scheduled(
+    task_name: &str,
+    input: Option<PathBuf>,
+    commands: Vec<ToolCommand>,
+) -> bool {
+    submit_queue_with_files(task_name, input, commands, Vec::new(), true)
+}
+
+/// 提交带辅助文件的入队请求（如 concat 清单）。
+pub fn submit_queue_with_files(
+    task_name: &str,
+    input: Option<PathBuf>,
+    commands: Vec<ToolCommand>,
+    extra_files: Vec<ExtraFile>,
+    allow_auto_start: bool,
+) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    host.submit_queue(ToolRunRequest {
+        task_name: task_name.to_owned(),
+        input,
+        commands,
+        extra_files,
+        allow_auto_start,
+    });
+    true
+}
+
+/// 读取本帧拖放的文件/目录并展开（目录取顶层文件，按名称不区分大小写排序）。
+///
+/// Wayland 下部分合成器不提供跨应用拖放，此时用户仍可用路径框/文件选择器。
+pub fn take_dropped_paths(ui: &egui::Ui) -> Vec<PathBuf> {
+    let dropped: Vec<PathBuf> = ui.ctx().input(|input| {
+        input
+            .raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    });
+    expand_dropped_paths(dropped)
+}
+
+/// 展开拖入路径：目录只取顶层文件（3FUI `SearchOption.TopDirectoryOnly`）。
+pub fn expand_dropped_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_file())
+                .collect();
+            files.sort_by_key(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default()
+            });
+            result.extend(files);
+        } else if path.is_file() {
+            result.push(path);
+        }
+    }
+    result
+}
+
+/// 页面内状态文字。
+pub fn status_line(ui: &mut egui::Ui, theme: Theme, status: &str) {
+    if !status.is_empty() {
+        widgets::wrapped_label(
+            ui,
+            status.to_owned(),
+            theme.text_secondary,
+            theme.font_small,
+        );
+    }
+}
+
+/// 组合下拉（枚举 → 标签）辅助：返回是否变化。
+pub fn enum_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    current: &mut T,
+    options: &[(T, &'static str)],
+    width: f32,
+) -> bool {
+    widgets::combo_enum_field(ui, id, current, options, width, None).changed()
+}
+
+/// 把 `ToolCommand` 列表转成可显示文本（测试/导出用）。
+pub fn commands_text(commands: &[ToolCommand]) -> String {
+    commands
+        .iter()
+        .map(ToolCommand::display)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 两个浮点范围美化（折线图坐标轴用；空/相等时给默认范围）。
+pub fn nice_bounds(min: f64, max: f64) -> (f64, f64) {
+    if !min.is_finite() || !max.is_finite() {
+        return (0.0, 1.0);
+    }
+    if (max - min).abs() < f64::EPSILON {
+        return (min - 0.5, max + 0.5);
+    }
+    (min, max)
+}
+
+/// 折线图（自绘）：`points` 为 (x, y)，按顺序连线；`y_bounds` 为 y 轴范围。
+pub fn line_chart(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    points: &[(f64, f64)],
+    color: egui::Color32,
+    y_bounds: (f64, f64),
+    height: f32,
+    axis_label: &str,
+) {
+    let theme = theme::current(ui.ctx());
+    let width = ui.available_width().max(120.0);
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.push_id(id, |ui| {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, theme.corner_md(), theme.input_bg);
+        if points.len() < 2 {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "暂无数据",
+                egui::FontId::proportional(theme.font_small),
+                theme.text_weak,
+            );
+            return;
+        }
+        let (x_min, x_max) = {
+            let first = points.first().map(|point| point.0).unwrap_or(0.0);
+            let last = points.last().map(|point| point.0).unwrap_or(1.0);
+            if (last - first).abs() < f64::EPSILON {
+                (first, first + 1.0)
+            } else {
+                (first, last)
+            }
+        };
+        let (y_min, y_max) = nice_bounds(y_bounds.0, y_bounds.1);
+        let y_span = (y_max - y_min).abs().max(f64::EPSILON);
+        let x_span = (x_max - x_min).abs().max(f64::EPSILON);
+        let to_pos = |x: f64, y: f64| {
+            egui::pos2(
+                rect.left() + ((x - x_min) / x_span) as f32 * rect.width(),
+                rect.bottom() - ((y - y_min) / y_span) as f32 * rect.height(),
+            )
+        };
+        let mut line: Vec<egui::Pos2> = Vec::with_capacity(points.len());
+        for (x, y) in points {
+            line.push(to_pos(*x, *y));
+        }
+        painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, color)));
+        painter.text(
+            rect.left_top() + egui::vec2(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            axis_label,
+            egui::FontId::proportional(theme.font_small),
+            theme.text_weak,
+        );
+    });
+}
+
+/// 测试用真实样本探测：优先 `FREEFUI_TEST_SAMPLE`，其次项目根 `test-media/sample.mkv`；
+/// 缺失 ffprobe 或样本时返回 `None`（测试跳过），不引入硬依赖。
+#[cfg(test)]
+pub(crate) fn test_sample_media() -> Option<(std::path::PathBuf, freefui_core::probe::MediaInfo)> {
+    use std::process::Command;
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        std::env::var_os("FREEFUI_TEST_SAMPLE").map(std::path::PathBuf::from),
+        Some(manifest.join("../../test-media/sample.mkv")),
+        Some(manifest.join("../../test-media/sample.mkv")),
+    ];
+    let sample = candidates
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())?;
+    let ffprobe = std::env::var("FREEFUI_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned());
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
+        .arg(&sample)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let media = freefui_core::probe::parse_media_info_json(&text).ok()?;
+    Some((sample, media))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::tools::ToolProgram;
+
+    #[test]
+    fn nice_bounds_handles_empty_and_equal_values() {
+        assert_eq!(nice_bounds(f64::NAN, 1.0), (0.0, 1.0));
+        assert_eq!(nice_bounds(5.0, 5.0), (4.5, 5.5));
+        assert_eq!(nice_bounds(1.0, 9.0), (1.0, 9.0));
+    }
+
+    #[test]
+    fn all_tool_pages_render_headless_without_panic() {
+        use freefui_core::settings::{DataPaths, Settings};
+        let state = AppState::new(
+            DataPaths::from_root("/tmp/freefui-tools-render-test"),
+            Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        let run = |render: &mut dyn FnMut(&mut egui::Ui)| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| render(ui));
+            output.textures_delta.clear();
+        };
+        let mut mux_state = mux::MuxPageState::default();
+        run(&mut |ui| mux::render(&state, ui, &mut mux_state));
+        let mut concat_state = concat::ConcatPageState::default();
+        run(&mut |ui| concat::render(&state, ui, &mut concat_state));
+        let mut extract_state = extract::ExtractPageState::default();
+        run(&mut |ui| extract::render(&state, ui, &mut extract_state));
+        let mut bitrate_state = bitrate::BitratePageState::default();
+        run(&mut |ui| bitrate::render(&state, ui, &mut bitrate_state));
+        let mut whisper_state = whisper::WhisperPageState::default();
+        run(&mut |ui| whisper::render(&state, ui, &mut whisper_state));
+        let mut quality_state = quality::QualityPageState::default();
+        run(&mut |ui| quality::render(&state, ui, &mut quality_state));
+        assert!(concat_state.output.is_empty(), "合并输出不应预填");
+        assert!(mux_state.output.is_empty(), "混流输出不应预填");
+    }
+
+    #[test]
+    fn tools_subnav_is_flush_left_and_content_keeps_20px_gap() {
+        use freefui_core::settings::{DataPaths, Settings};
+        fn text_x(output: &egui::FullOutput, label: &str) -> Option<f32> {
+            fn walk(shape: &egui::Shape, label: &str, out: &mut Option<f32>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        *out = Some(text.pos.x);
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, label, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for shape in &output.shapes {
+                walk(&shape.shape, label, &mut found);
+            }
+            found
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("freefui-tools-layout-{}", std::process::id()));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.tools_page = ToolsPage::Quality;
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = crate::events::ui_command_channel();
+        let mut positions = (0.0, 0.0);
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1184.0, 661.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                // 模拟主窗口一级导航 200px：二级导航应紧贴其后，内容再留 20px。
+                egui::Panel::left("tools-layout-test-sidebar")
+                    .exact_size(200.0)
+                    .show(ui, |_ui| {});
+                show(&mut state, ui, &cmd_tx);
+            });
+            let nav = text_x(&output, "质量评测").expect("工具二级导航应有「质量评测」");
+            let content = text_x(&output, "对比文件列表").expect("质量评测页应有内容标题");
+            positions = (nav, content);
+            output.drop_without_applying_deltas();
+        }
+        let (nav, content) = positions;
+        assert!(
+            (nav - 220.0).abs() < 2.0,
+            "二级导航应贴窗口左缘（仅自身面板内边距），实际 x={nav}"
+        );
+        assert!(
+            (content - 430.0).abs() < 2.0,
+            "内容应距二级导航 20px（200 侧栏 + 210 导航 + 20），实际 x={content}"
+        );
+    }
+
+    #[test]
+    fn expand_dropped_paths_expands_top_level_directory_files_sorted() {
+        let dir = std::env::temp_dir().join(format!("freefui-tools-drop-{}", std::process::id()));
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).expect("创建目录");
+        std::fs::write(dir.join("b.mkv"), b"x").expect("写文件");
+        std::fs::write(dir.join("a.mkv"), b"x").expect("写文件");
+        std::fs::write(sub.join("c.mkv"), b"x").expect("写嵌套文件");
+        let expanded = expand_dropped_paths(vec![dir.clone()]);
+        let names: Vec<String> = expanded
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.mkv", "b.mkv"], "只展开顶层文件并排序");
+        let single = dir.join("a.mkv");
+        assert_eq!(
+            expand_dropped_paths(vec![single.clone()]),
+            vec![single.clone()]
+        );
+        assert!(expand_dropped_paths(vec![dir.join("missing")]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_text_joins_one_per_line() {
+        let command = ToolCommand::new(
+            ToolProgram::Ffmpeg,
+            vec!["-i".to_owned(), "in.mp4".to_owned()],
+            "测试",
+            None,
+        );
+        assert_eq!(commands_text(&[command]), "ffmpeg -i in.mp4");
+        assert_eq!(commands_text(&[]), "");
+    }
+}

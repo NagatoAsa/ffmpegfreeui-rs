@@ -1,0 +1,614 @@
+//! 起始页面：跨平台重实现项目的顶栏 + 三栏（文档与资源 / 版本与 ffmpeg / 变更日志）。
+//!
+//! 顶栏保留应用图标、产品名、副标题、ffmpeg 状态与「重新探测 ffmpeg / 清理内存」；
+//! 三栏只包含本项目的通用内容：
+//! - 左：FFmpeg 官方文档、FFmpeg 滤镜文档、egui 项目主页（第三方通用链接）；
+//! - 中：版本、ffmpeg 状态与路径、数据目录；
+//! - 右：本项目 v0.1–v0.6 变更日志。
+
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use crate::events::{ConfirmAction, ConfirmDialog, UiCommand};
+use crate::state::AppState;
+use crate::theme;
+use crate::widgets;
+
+const FFMPEG_DOCS_URL: &str = "https://ffmpeg.org/documentation.html";
+const FFMPEG_FILTERS_URL: &str = "https://ffmpeg.org/ffmpeg-filters.html";
+const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
+
+/// 本项目变更日志（仅本项目版本记录）。
+const CHANGELOG: &[(&str, &str)] = &[
+    (
+        "v0.6.6",
+        "质量评测（VMAF）对齐改为等比缩放+补黑、失败隔离（非 HDR 显示「非HDR」）、精准取段、Auto 4K 阈值；\
+         编码器库与内置预设同步上游；队列日志进度独立上限与「进度日志」模式；错误引导与今日/本月免打扰。",
+    ),
+    (
+        "v0.6.5",
+        "队列持久化加固（主文件+备份双写、损坏文件归档、NUL 容错、重复任务 ID 校验）；新增「不再提示」；\
+         队列多任务定位与复制命令行格式改进；调度语义对齐上游 6.6.0。",
+    ),
+    (
+        "v0.6.4",
+        "删除「转译辅助」设置页与覆盖参数传递（本项目自身解决多平台兼容，该功能已无用处）；修复删除按钮/提示文字中部分符号字形缺失导致不可见。",
+    ),
+    (
+        "v0.6.3",
+        "项目定位说明修正（跨平台重实现：非官方、非原作者）；通知浮层排版修正（图标可见、文字对齐）。",
+    ),
+    (
+        "v0.6.2",
+        "VMAF AUTO 模型显示修正；设置「关于」去重；新增 Intel GPU 监控。",
+    ),
+    (
+        "v0.6.1",
+        "移除集成工具占位项；深色模式改为纯色背景；VMAF 模型刷新按钮与模型选择控件对齐。",
+    ),
+    (
+        "v0.6.0",
+        "界面条目与文案整理；集成工具/软件设置二级导航贴边布局；关于页重写为项目信息。",
+    ),
+    (
+        "v0.5.0",
+        "新增可视化媒体流选择器（视频/音频/字幕勾选、流映射写回、超时/取消）；截图矩阵 42 页。",
+    ),
+    (
+        "v0.4.x",
+        concat!(
+            "主题深色/浅色/跟随系统三模式；参数面板 15 页统一骨架；",
+            "队列持久化/恢复/断开态与公平调度；窗口、导航、通知与模态外壳完善。"
+        ),
+    ),
+    (
+        "v0.3.x",
+        "队列、集成工具与设置页功能补强；命令生成、预设与编码器数据完善。",
+    ),
+    ("v0.2.0", "聚焦本地转码工作流，移除远程调用。"),
+    (
+        "v0.1.x",
+        "首个可运行版本：文件选择器、队列实时信息、原生对话框与质量参数下拉等迭代。",
+    ),
+];
+
+fn cornflower_blue() -> egui::Color32 {
+    egui::Color32::from_rgb(100, 149, 237)
+}
+
+/// 外部链接：走 egui 平台集成（eframe 在桌面端用系统默认浏览器打开）。
+fn open_link(ui: &egui::Ui, url: &str) {
+    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+}
+
+/// 通用链接按钮：主文案 + 可选副文案（SubText），左对齐，悬停高亮。
+fn link_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    subtext: Option<&str>,
+    color: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let theme = theme::current(ui.ctx());
+    let width = ui.available_width();
+    let height = if subtext.is_some() { 50.0 } else { 30.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if response.is_pointer_button_down_on() {
+            theme.pressed
+        } else if response.hovered() {
+            theme.hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), bg);
+        let painter = ui.painter();
+        match subtext {
+            Some(subtext) => {
+                painter.text(
+                    egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    egui::FontId::proportional(theme.font_body),
+                    color,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 10.0, rect.top() + 29.0),
+                    egui::Align2::LEFT_TOP,
+                    subtext,
+                    egui::FontId::proportional(theme.font_small),
+                    theme.text_weak,
+                );
+            }
+            None => {
+                painter.text(
+                    egui::pos2(rect.left() + 10.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    egui::FontId::proportional(theme.font_body),
+                    color,
+                );
+            }
+        }
+    }
+    response.on_hover_text(tooltip)
+}
+
+/// 三栏标题。
+fn column_title(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let theme = theme::current(ui.ctx());
+    ui.vertical_centered(|ui| {
+        ui.add_space(4.0);
+        let response = ui.label(
+            egui::RichText::new(text)
+                .size(16.0)
+                .color(theme.text_strong),
+        );
+        ui.add_space(4.0);
+        response
+    })
+    .inner
+}
+
+/// 中间栏的信息行（标签 + 可换行值）。
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
+    let theme = theme::current(ui.ctx());
+    widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
+        widgets::wrapped_label(ui, value.to_owned(), color, theme.font_small);
+    });
+}
+
+/// 起始页面。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    widgets::page_scroll(ui, "start-page", |ui| {
+        let frame = widgets::card_frame(&theme);
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
+                widgets::paint_app_icon(ui.painter(), icon_rect);
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            freefui_core::PRODUCT_NAME,
+                            freefui_core::VERSION
+                        ))
+                        .size(20.0)
+                        .strong()
+                        .color(theme.text_strong),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::PRODUCT_SUBTITLE)
+                            .size(theme.font_body)
+                            .color(cornflower_blue()),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "将 ffmpeg、ffplay、ffprobe 加入环境变量或放置于当前目录即可调用",
+                        )
+                        .size(theme.font_small)
+                        .color(theme.text_weak),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if state.capabilities_probing {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("正在探测 ffmpeg…")
+                                    .size(theme.font_small)
+                                    .color(theme.text_secondary),
+                            );
+                        } else if let Some(capabilities) = &state.capabilities {
+                            widgets::chip(ui, "ffmpeg 已就绪", theme.success);
+                            widgets::chip(
+                                ui,
+                                &format!("版本 {}", capabilities.version),
+                                theme.accent,
+                            );
+                            if let Some(paths) = &state.ffmpeg_paths {
+                                let text = paths.ffmpeg.display().to_string();
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text.clone())
+                                            .size(theme.font_small)
+                                            .color(theme.text_secondary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(text);
+                            }
+                            if capabilities.is_legacy() {
+                                widgets::chip(ui, "低于 8.0，部分特性不可用", theme.warning);
+                            }
+                        } else {
+                            widgets::chip(ui, "ffmpeg 未就绪", theme.error);
+                            let message = state
+                                .capabilities_error
+                                .clone()
+                                .unwrap_or_else(|| "尚未探测 ffmpeg".to_owned());
+                            widgets::wrapped_label(ui, message, theme.error, theme.font_small);
+                        }
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, "重新探测 ffmpeg").clicked() {
+                            let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
+                        }
+                        if widgets::secondary_button(ui, "清理内存").clicked() {
+                            state.confirm(ConfirmDialog {
+                                title: "清理内存".to_owned(),
+                                message:
+                                    "将释放图像/纹理缓存并请求重新布局，界面会短暂重绘。确定继续吗？"
+                                        .to_owned(),
+                                confirm_text: "清理".to_owned(),
+                                cancel_text: "取消".to_owned(),
+                                danger: false,
+                                action: ConfirmAction::FreeMemory,
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        // ---- 三栏 ----
+        let columns_width = (ui.available_width() - 16.0).max(600.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(columns_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.columns(3, |columns| {
+                    // 左栏：第三方通用文档与项目主页。
+                    let ui = &mut columns[0];
+                    widgets::card(ui, |ui| {
+                        column_title(ui, "文档与资源");
+                        if link_button(
+                            ui,
+                            "FFmpeg 官方文档",
+                            Some("命令行、组件与开发文档"),
+                            cornflower_blue(),
+                            "FFmpeg 官方文档（第三方链接）",
+                        )
+                        .clicked()
+                        {
+                            open_link(ui, FFMPEG_DOCS_URL);
+                        }
+                        if link_button(
+                            ui,
+                            "FFmpeg 滤镜文档",
+                            Some("视频/音频滤镜与参数索引"),
+                            cornflower_blue(),
+                            "FFmpeg 滤镜文档（第三方链接）",
+                        )
+                        .clicked()
+                        {
+                            open_link(ui, FFMPEG_FILTERS_URL);
+                        }
+                        if link_button(
+                            ui,
+                            "egui 项目主页",
+                            Some("Rust 即时模式 GUI 框架"),
+                            theme.text_secondary,
+                            "egui 官方主页（第三方链接）",
+                        )
+                        .clicked()
+                        {
+                            open_link(ui, EGUI_PROJECT_URL);
+                        }
+                        ui.add_space(8.0);
+                        widgets::wrapped_label(
+                            ui,
+                            "以上均为第三方通用文档，与本项目无从属关系。",
+                            theme.text_weak,
+                            theme.font_small,
+                        );
+                    });
+
+                    // 中栏：版本、ffmpeg 与数据目录。
+                    let ui = &mut columns[1];
+                    widgets::card(ui, |ui| {
+                        column_title(ui, "版本与 ffmpeg");
+                        info_row(ui, "产品", freefui_core::PRODUCT_NAME, theme.text_strong);
+                        info_row(ui, "版本", freefui_core::VERSION, theme.text);
+                        let (status, status_color) = if state.capabilities_probing {
+                            ("正在探测…".to_owned(), theme.text_secondary)
+                        } else if let Some(capabilities) = &state.capabilities {
+                            (format!("已就绪 · {}", capabilities.version), theme.success)
+                        } else {
+                            ("未就绪".to_owned(), theme.error)
+                        };
+                        info_row(ui, "ffmpeg 状态", &status, status_color);
+                        let ffmpeg_path = state
+                            .ffmpeg_paths
+                            .as_ref()
+                            .map(|paths| paths.ffmpeg.display().to_string())
+                            .unwrap_or_else(|| "未探测".to_owned());
+                        info_row(ui, "ffmpeg 路径", &ffmpeg_path, theme.text_secondary);
+                        let data_dir = state.data.root.display().to_string();
+                        info_row(ui, "数据目录", &data_dir, theme.text_secondary);
+                        if let Some(error) = &state.capabilities_error {
+                            ui.add_space(4.0);
+                            widgets::wrapped_label(
+                                ui,
+                                error.clone(),
+                                theme.error,
+                                theme.font_small,
+                            );
+                        }
+                    });
+
+                    // 右栏：本项目变更日志。
+                    let ui = &mut columns[2];
+                    widgets::card(ui, |ui| {
+                        column_title(ui, "变更日志");
+                        for (version, text) in CHANGELOG {
+                            ui.label(
+                                egui::RichText::new(*version)
+                                    .size(theme.font_small)
+                                    .strong()
+                                    .color(theme.accent),
+                            );
+                            widgets::wrapped_label(
+                                ui,
+                                (*text).to_owned(),
+                                theme.text_secondary,
+                                theme.font_small,
+                            );
+                            ui.add_space(6.0);
+                        }
+                    });
+                });
+            },
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::settings::{DataPaths, Settings};
+
+    fn texts_with_pos(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.pos));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn start_state(tag: &str) -> (egui::Context, AppState, Sender<UiCommand>) {
+        let root = std::env::temp_dir().join(format!("freefui-start-{}-{tag}", std::process::id()));
+        let state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        (ctx, state, cmd_tx)
+    }
+
+    fn run_start_frame(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        cmd_tx: &Sender<UiCommand>,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            time: Some(time),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            render(state, ui, cmd_tx);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn text_pos(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        texts_with_pos(output)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, pos)| pos)
+            .unwrap_or_else(|| panic!("起始页缺少可点击文案「{label}」"))
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        cmd_tx: &Sender<UiCommand>,
+        output: &egui::FullOutput,
+        label: &str,
+        time: f64,
+    ) -> egui::FullOutput {
+        let pos = text_pos(output, label) + egui::vec2(6.0, 6.0);
+        let _ = run_start_frame(
+            ctx,
+            state,
+            cmd_tx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            time,
+        );
+        run_start_frame(
+            ctx,
+            state,
+            cmd_tx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time + 0.05,
+        )
+    }
+
+    fn opened_url(output: &egui::FullOutput) -> Option<&str> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::OpenUrl(url) => Some(url.url.as_str()),
+                _ => None,
+            })
+    }
+
+    fn render_start_texts() -> Vec<(String, f32)> {
+        let root = std::env::temp_dir().join(format!("freefui-start-test-{}", std::process::id()));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1000.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            texts = texts_with_pos(&output)
+                .into_iter()
+                .map(|(text, pos)| (text, pos.x))
+                .collect();
+            output.drop_without_applying_deltas();
+        }
+        texts
+    }
+
+    #[test]
+    fn three_columns_keep_project_sections_in_order() {
+        let texts = render_start_texts();
+        let x_of = |title: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == title)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("起始页缺少卡片「{title}」，实际：{texts:#?}"))
+        };
+        let docs = x_of("文档与资源");
+        let version = x_of("版本与 ffmpeg");
+        let changelog = x_of("变更日志");
+        assert!(
+            docs < version && version < changelog,
+            "三列顺序错误：{docs}/{version}/{changelog}"
+        );
+        assert!(version - docs > 100.0, "左/中列重叠：{docs}/{version}");
+        assert!(
+            changelog - version > 100.0,
+            "中/右列重叠：{version}/{changelog}"
+        );
+    }
+
+    #[test]
+    fn renders_generic_docs_version_and_own_changelog() {
+        let texts = render_start_texts();
+        let has = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+        for needle in [
+            "FFmpeg 官方文档",
+            "FFmpeg 滤镜文档",
+            "egui 项目主页",
+            "版本与 ffmpeg",
+            "ffmpeg 状态",
+            "数据目录",
+            "变更日志",
+            "v0.1.x",
+            "v0.6.0",
+            "重新探测 ffmpeg",
+            "清理内存",
+        ] {
+            assert!(has(needle), "起始页缺少「{needle}」：{texts:#?}");
+        }
+        for legacy in [
+            "3FUI",
+            "LakeUI",
+            "FFmpegFreeUI",
+            "复刻",
+            "支持者",
+            "湖边的稻草",
+            "1059 Studio",
+            "软件更新",
+            "3F 系列产品",
+        ] {
+            assert!(
+                !has(legacy),
+                "起始页不应再出现原项目内容「{legacy}」：{texts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_doc_links_open_expected_urls() {
+        let (ctx, mut state, cmd_tx) = start_state("urls");
+        let mut output = run_start_frame(&ctx, &mut state, &cmd_tx, Vec::new(), 0.0);
+        for (index, (label, expected)) in [
+            ("FFmpeg 官方文档", FFMPEG_DOCS_URL),
+            ("FFmpeg 滤镜文档", FFMPEG_FILTERS_URL),
+            ("egui 项目主页", EGUI_PROJECT_URL),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            output = click_text(
+                &ctx,
+                &mut state,
+                &cmd_tx,
+                &output,
+                label,
+                1.0 + index as f64,
+            );
+            assert_eq!(
+                opened_url(&output),
+                Some(expected),
+                "点击「{label}」应打开对应第三方文档"
+            );
+        }
+    }
+
+    #[test]
+    fn topbar_reserved_actions_still_present() {
+        let (ctx, mut state, cmd_tx) = start_state("actions");
+        let output = run_start_frame(&ctx, &mut state, &cmd_tx, Vec::new(), 0.0);
+        let _ = click_text(&ctx, &mut state, &cmd_tx, &output, "清理内存", 1.0);
+        assert!(state.confirm.is_some(), "点击清理内存应打开确认框");
+        assert_eq!(
+            state.confirm.as_ref().map(|dialog| dialog.action),
+            Some(ConfirmAction::FreeMemory)
+        );
+    }
+}

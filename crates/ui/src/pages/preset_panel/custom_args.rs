@@ -1,0 +1,617 @@
+//! 自定义参数：说明 / 流自定义参数 / 在位置插入参数 / 完全自己写。
+//!
+//! 对应 3FUI `Form_v6_参数面板_自定义参数`（含 `自定义参数说明`、`流自定义参数`、
+//! `在位置插入参数`、`完全自己写模式` 四个横向子页）：
+//! - **说明**：通配字符串清单（可复制）与注意事项；
+//! - **流自定义参数**：视频流 / 音频流附加参数（滤镜请用滤镜排序）；
+//! - **在位置插入参数**：开头（`-i` 前）/ 之前（第一个 `-i` 之后）/ 之后（输出文件前）/
+//!   最后（输出文件后）四段自由参数；
+//! - **完全自己写**：整体替换命令行（其余参数不生效），支持在光标处插入
+//!   `<InputFile>` / `<OutputFile>` 占位符。
+//!
+//! 调试：`FREEFUI_DEMO_PRESET=1` 时填充示例内容（仅截图/演示）。
+
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use crate::events::UiCommand;
+use crate::state::AppState;
+use crate::widgets;
+
+/// 调试演示数据开关（与其它参数页一致）。
+const DEMO_ENV: &str = "FREEFUI_DEMO_PRESET";
+/// 子页状态 key。
+const TAB_ID: &str = "custom-args-tab";
+/// 「完全自己写」文本框的稳定 id。
+const FULL_COMMAND_EDIT_ID: &str = "custom-args-full-command-edit";
+
+/// 通配字符串（占位符, 说明）；命令生成时按输入/输出文件替换。
+/// 说明逐字取自 `Form_v6_参数面板_自定义参数说明.vb:14-20`。
+const PLACEHOLDERS: [(&str, &str); 7] = [
+    ("<InputFile>", "表示输入文件完整路径"),
+    (
+        "<InputFileWithOutExtension>",
+        "表示不包含后缀的输入文件路径，注意点号也是算在后缀里的",
+    ),
+    ("<InputFilePath>", "表示输入文件所在文件夹路径"),
+    ("<InputFileName>", "表示输入文件名，不包含其路径"),
+    (
+        "<InputFileNameWithOutExtension>",
+        "表示不包含后缀的输入文件名，也不包含其路径",
+    ),
+    (
+        "<\\InputFileWithOutExtension>",
+        "<InputFileWithOutExtension>的转义版本，可用于滤镜",
+    ),
+    ("<\\InputFilePath>", "<InputFilePath>的转义版本，可用于滤镜"),
+];
+
+/// 说明页正文（`Form_v6_参数面板_自定义参数说明.vb:4-23` 的 Markdown 原文）。
+const HELP_INTRO: [&str; 2] = [
+    "界面交互提供的需求有限，其余高级需求使用自定义参数来实现",
+    "通配字符串为各种细分领域和深度专业人士提供最大程度的自由",
+];
+/// `> [!CAUTION]` 三行原文。
+const HELP_CAUTION: [&str; 3] = [
+    "所有换行都不会生效",
+    "区分大小写",
+    "不会对路径增加引号，请自行处理",
+];
+/// 「其他」段原文。
+const HELP_OTHER: &str = "实际上这些字符串写在其他任何地方都能生效，不过没必要那样做就是了";
+
+/// 自定义参数子页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CustomTab {
+    /// 自定义参数说明。
+    #[default]
+    Help,
+    /// 流自定义参数。
+    Stream,
+    /// 在位置插入参数。
+    Positional,
+    /// 完全自己写。
+    Full,
+}
+
+impl CustomTab {
+    /// 全部子页（渲染顺序）。
+    const ALL: [Self; 4] = [Self::Help, Self::Stream, Self::Positional, Self::Full];
+
+    /// 子页标签。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Help => "自定义参数说明",
+            Self::Stream => "流自定义参数",
+            Self::Positional => "在位置插入参数",
+            Self::Full => "完全自己写",
+        }
+    }
+}
+
+/// 自定义参数页。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    widgets::page_scroll(ui, "param-custom-args", |ui| {
+        seed_demo(state);
+        widgets::param_page_title(ui, "自定义参数", "");
+
+        let mut tab = load_tab(ui);
+        ui.horizontal(|ui| {
+            for candidate in CustomTab::ALL {
+                if ui
+                    .selectable_label(tab == candidate, candidate.label())
+                    .clicked()
+                {
+                    tab = candidate;
+                }
+            }
+        });
+        store_tab(ui, tab);
+        ui.add_space(10.0);
+
+        match tab {
+            CustomTab::Help => help_tab(ui),
+            CustomTab::Stream => stream_tab(state, ui),
+            CustomTab::Positional => positional_tab(state, ui),
+            CustomTab::Full => full_command_tab(state, ui),
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 自定义参数说明
+// ---------------------------------------------------------------------------
+
+fn help_tab(ui: &mut egui::Ui) {
+    let theme = crate::theme::current(ui.ctx());
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "通配字符串说明");
+        widgets::wrapped_label(ui, HELP_INTRO[0], theme.text, theme.font_small);
+        widgets::wrapped_label(ui, HELP_INTRO[1], theme.text, theme.font_small);
+        ui.add_space(6.0);
+        for line in HELP_CAUTION {
+            widgets::wrapped_label(ui, line, theme.warning, theme.font_small);
+        }
+        ui.add_space(6.0);
+
+        widgets::param_group_title(ui, "全部通配字符串");
+        for (placeholder, description) in PLACEHOLDERS {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(placeholder)
+                            .monospace()
+                            .size(theme.font_body)
+                            .color(theme.text_strong),
+                    )
+                    .selectable(true),
+                );
+                widgets::wrapped_label(ui, description, theme.text_secondary, theme.font_small);
+            });
+        }
+
+        widgets::param_group_title(ui, "其他");
+        widgets::wrapped_label(ui, HELP_OTHER, theme.text, theme.font_small);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 流自定义参数
+// ---------------------------------------------------------------------------
+
+fn stream_tab(state: &mut AppState, ui: &mut egui::Ui) {
+    let theme = state.theme;
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "视频流参数");
+        widgets::wrapped_label(
+            ui,
+            "如果要写滤镜请用滤镜排序功能，否则逻辑会冲突",
+            theme.text_secondary,
+            theme.font_small,
+        );
+        let mut changed = false;
+        multiline_row(
+            ui,
+            "custom-video-params",
+            &mut state.preset.custom_video_params,
+            4,
+            "拼接在已生成部分的末尾，图片参数也是用这个",
+            &mut changed,
+        );
+        if changed {
+            state.preset_modified = true;
+        }
+    });
+    ui.add_space(8.0);
+
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "音频流参数");
+        widgets::wrapped_label(
+            ui,
+            "如果要写滤镜请用滤镜排序功能，否则逻辑会冲突",
+            theme.text_secondary,
+            theme.font_small,
+        );
+        let mut changed = false;
+        multiline_row(
+            ui,
+            "custom-audio-params",
+            &mut state.preset.custom_audio_params,
+            4,
+            "拼接在已生成部分的末尾",
+            &mut changed,
+        );
+        if changed {
+            state.preset_modified = true;
+        }
+    });
+    ui.add_space(8.0);
+
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "字幕？");
+        widgets::wrapped_label(
+            ui,
+            "请使用自带相关功能，或者使用在位置插入功能",
+            theme.text_secondary,
+            theme.font_small,
+        );
+    });
+}
+
+/// 多行参数输入 + 变化标记（只借用缓冲区，避免与 `AppState` 双重可变借用）。
+fn multiline_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    buffer: &mut String,
+    rows: usize,
+    placeholder: &str,
+    changed: &mut bool,
+) {
+    let width = (ui.available_width() - 2.0).max(200.0);
+    let response = widgets::multiline_field(ui, id_salt, buffer, rows, width, placeholder);
+    if response.changed() {
+        *changed = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 在位置插入参数
+// ---------------------------------------------------------------------------
+
+/// 在位置插入参数的四段：字段、标题、位置说明（原文见
+/// `Form_v6_参数面板_在位置插入参数.Designer.vb:51,86,121,177`）。
+struct PositionalField {
+    /// 字段取值函数。
+    value: fn(&mut AppState) -> &mut String,
+    /// 小节标题。
+    title: &'static str,
+    /// 插入位置说明。
+    description: &'static str,
+}
+
+/// 四段位置参数（顺序与命令生成一致）。
+const POSITIONAL_FIELDS: [PositionalField; 4] = [
+    PositionalField {
+        value: |state| &mut state.preset.custom_leading_params,
+        title: "开头参数",
+        description: "拼接在输入文件之前（ffmpeg 之后，-i 之前）",
+    },
+    PositionalField {
+        value: |state| &mut state.preset.custom_before_input_params,
+        title: "之前参数",
+        description: "拼接在第一个 -i 的文件之后，通常用来导入更多文件",
+    },
+    PositionalField {
+        value: |state| &mut state.preset.custom_after_params,
+        title: "之后参数",
+        description: "拼接在输出文件之前，在前面所有参数之后",
+    },
+    PositionalField {
+        value: |state| &mut state.preset.custom_trailing_params,
+        title: "最后参数",
+        description: "拼接在输出文件之后，也就是最末尾的位置",
+    },
+];
+
+fn positional_tab(state: &mut AppState, ui: &mut egui::Ui) {
+    let theme = state.theme;
+    for field in POSITIONAL_FIELDS {
+        widgets::param_flat_card(ui, |ui| {
+            widgets::param_group_title(ui, field.title);
+            widgets::wrapped_label(
+                ui,
+                field.description,
+                theme.text_secondary,
+                theme.font_small,
+            );
+            let value = (field.value)(state);
+            let width = (ui.available_width() - 2.0).max(200.0);
+            let response = widgets::multiline_field(
+                ui,
+                ("custom-positional", field.title),
+                value,
+                3,
+                width,
+                "",
+            );
+            if response.changed() {
+                state.preset_modified = true;
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 完全自己写
+// ---------------------------------------------------------------------------
+
+fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
+    let theme = state.theme;
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "完全自己写");
+        widgets::wrapped_label(
+            ui,
+            "警告：使用此模式时，其他所有参数全都不生效！",
+            theme.error,
+            theme.font_body,
+        );
+        widgets::wrapped_label(
+            ui,
+            "不要包含开头的 ffmpeg；用 <InputFile> 表示输入文件、<OutputFile> 表示输出文件；\
+             不会自动写引号，注意区分大小写，可直接用下方按钮在光标处插入。",
+            theme.text_secondary,
+            theme.font_small,
+        );
+        ui.add_space(6.0);
+
+        let edit_id = egui::Id::unique(FULL_COMMAND_EDIT_ID);
+        let width = (ui.available_width() - 2.0).max(200.0);
+        let response = ui.add_sized(
+            egui::vec2(width, theme.control_height * 12.0),
+            egui::TextEdit::multiline(&mut state.preset.custom_full_command)
+                .id(edit_id)
+                .hint_text("如 -hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>")
+                .font(egui::TextStyle::Monospace)
+                .margin(egui::Margin::symmetric(8, 6)),
+        );
+        if response.changed() {
+            state.preset_modified = true;
+        }
+
+        ui.add_space(6.0);
+        let mut insert: Option<&'static str> = None;
+        ui.horizontal(|ui| {
+            if widgets::secondary_button(ui, "插入输入文件").clicked() {
+                insert = Some("<InputFile>");
+            }
+            if widgets::secondary_button(ui, "插入输出文件").clicked() {
+                insert = Some("<OutputFile>");
+            }
+            if widgets::danger_button(ui, "清空").clicked()
+                && !state.preset.custom_full_command.is_empty()
+            {
+                state.preset.custom_full_command.clear();
+                state.preset_modified = true;
+                state.info("已清空「完全自己写」命令行");
+            }
+        });
+        if let Some(text) = insert {
+            insert_at_cursor(ui, edit_id, &mut state.preset.custom_full_command, text);
+            state.preset_modified = true;
+        }
+
+        if !state.preset.custom_full_command.trim().is_empty() {
+            widgets::wrapped_label(
+                ui,
+                "当前「完全自己写」已启用：参数面板其余设置不会参与命令生成（参数总览会显示危险提示）。",
+                theme.warning,
+                theme.font_small,
+            );
+        }
+    });
+}
+
+/// 在「完全自己写」文本框的光标处插入占位符；取不到光标时追加到末尾。
+fn insert_at_cursor(ui: &egui::Ui, edit_id: egui::Id, buffer: &mut String, text: &str) {
+    let cursor = egui::widgets::text_edit::TextEditState::load(ui.ctx(), edit_id)
+        .and_then(|state| state.cursor.char_range())
+        .map_or_else(|| buffer.chars().count(), |range| range.primary.index.0);
+    let new_cursor = insert_at_char_index(buffer, cursor, text);
+    if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), edit_id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(new_cursor),
+            )));
+        state.store(ui.ctx(), edit_id);
+    }
+    ui.ctx().memory_mut(|memory| memory.request_focus(edit_id));
+}
+
+/// 在字符下标处插入文本，返回插入后应放置的光标字符位置（超出范围按末尾处理）。
+fn insert_at_char_index(buffer: &mut String, char_index: usize, text: &str) -> usize {
+    let char_index = char_index.min(buffer.chars().count());
+    let byte_index = buffer
+        .char_indices()
+        .nth(char_index)
+        .map_or(buffer.len(), |(byte_index, _)| byte_index);
+    buffer.insert_str(byte_index, text);
+    char_index + text.chars().count()
+}
+
+// ---------------------------------------------------------------------------
+// 调试数据与标签页状态
+// ---------------------------------------------------------------------------
+
+/// 调试演示数据：仅在 `FREEFUI_DEMO_PRESET=1` 且四组参数均为空时填充。
+fn seed_demo(state: &mut AppState) {
+    if std::env::var_os(DEMO_ENV).is_none() {
+        return;
+    }
+    let preset = &mut state.preset;
+    if !preset.custom_video_params.is_empty()
+        || !preset.custom_audio_params.is_empty()
+        || !preset.custom_leading_params.is_empty()
+        || !preset.custom_before_input_params.is_empty()
+        || !preset.custom_after_params.is_empty()
+        || !preset.custom_trailing_params.is_empty()
+        || !preset.custom_full_command.is_empty()
+    {
+        return;
+    }
+    preset.custom_video_params = "-profile:v high -level 4.1".to_owned();
+    preset.custom_audio_params = "-b:a 192k -ac 2".to_owned();
+    preset.custom_leading_params = "-threads 8".to_owned();
+    preset.custom_before_input_params = "-itsoffset 0.5 -i 附加输入.mkv".to_owned();
+    preset.custom_after_params = "-movflags +faststart".to_owned();
+    preset.custom_trailing_params = "-report".to_owned();
+    preset.custom_full_command =
+        "-hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>".to_owned();
+}
+
+fn load_tab(ui: &egui::Ui) -> CustomTab {
+    if let Some(tab) = ui.data_mut(|data| data.get_temp::<CustomTab>(egui::Id::unique(TAB_ID))) {
+        return tab;
+    }
+    // 演示/截图模式可用 FREEFUI_DEMO_TAB 指定初始子页（正常用户不受影响）。
+    if std::env::var_os(DEMO_ENV).is_some() {
+        if let Ok(tab) = std::env::var("FREEFUI_DEMO_TAB") {
+            let tab = match tab.trim().to_ascii_lowercase().as_str() {
+                "stream" => CustomTab::Stream,
+                "positional" => CustomTab::Positional,
+                "full" => CustomTab::Full,
+                _ => CustomTab::Help,
+            };
+            return tab;
+        }
+    }
+    CustomTab::Help
+}
+
+fn store_tab(ui: &egui::Ui, tab: CustomTab) {
+    ui.data_mut(|data| data.insert_temp(egui::Id::unique(TAB_ID), tab));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::preset::overview::render_overview;
+    use freefui_core::preset::PresetV6;
+
+    fn overview_text(preset: &PresetV6) -> String {
+        render_overview(preset, true)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn placeholder_list_covers_3fui_documented_strings() {
+        assert_eq!(PLACEHOLDERS.len(), 7);
+        let placeholders: Vec<&str> = PLACEHOLDERS.iter().map(|(name, _)| *name).collect();
+        assert!(placeholders.contains(&"<InputFile>"));
+        assert!(placeholders.contains(&"<InputFileWithOutExtension>"));
+        assert!(placeholders.contains(&"<InputFilePath>"));
+        assert!(placeholders.contains(&"<InputFileName>"));
+        assert!(placeholders.contains(&"<InputFileNameWithOutExtension>"));
+        assert!(placeholders.contains(&"<\\InputFileWithOutExtension>"));
+        assert!(placeholders.contains(&"<\\InputFilePath>"));
+        for (name, description) in PLACEHOLDERS {
+            assert!(name.starts_with('<') && name.ends_with('>'));
+            assert!(!description.is_empty());
+        }
+        assert_eq!(PLACEHOLDERS[0].1, "表示输入文件完整路径");
+        assert_eq!(
+            PLACEHOLDERS[1].1,
+            "表示不包含后缀的输入文件路径，注意点号也是算在后缀里的"
+        );
+    }
+
+    #[test]
+    fn help_text_restores_3fui_markdown_sections() {
+        assert_eq!(HELP_INTRO.len(), 2);
+        assert!(HELP_INTRO[1].contains("各种细分领域和深度专业人士"));
+        assert_eq!(
+            HELP_CAUTION,
+            [
+                "所有换行都不会生效",
+                "区分大小写",
+                "不会对路径增加引号，请自行处理"
+            ]
+        );
+        assert_eq!(
+            HELP_OTHER,
+            "实际上这些字符串写在其他任何地方都能生效，不过没必要那样做就是了"
+        );
+    }
+
+    #[test]
+    fn positional_descriptions_match_3fui() {
+        assert_eq!(POSITIONAL_FIELDS.len(), 4);
+        assert_eq!(
+            POSITIONAL_FIELDS
+                .iter()
+                .map(|field| field.title)
+                .collect::<Vec<_>>(),
+            vec!["开头参数", "之前参数", "之后参数", "最后参数"]
+        );
+        assert_eq!(
+            POSITIONAL_FIELDS[0].description,
+            "拼接在输入文件之前（ffmpeg 之后，-i 之前）"
+        );
+        assert_eq!(
+            POSITIONAL_FIELDS[1].description,
+            "拼接在第一个 -i 的文件之后，通常用来导入更多文件"
+        );
+        assert_eq!(
+            POSITIONAL_FIELDS[2].description,
+            "拼接在输出文件之前，在前面所有参数之后"
+        );
+        assert_eq!(
+            POSITIONAL_FIELDS[3].description,
+            "拼接在输出文件之后，也就是最末尾的位置"
+        );
+    }
+
+    #[test]
+    fn insert_at_char_index_handles_middle_end_and_clamping() {
+        let mut text = String::from("abc");
+        // 中间。
+        let cursor = insert_at_char_index(&mut text, 1, "<X>");
+        assert_eq!(text, "a<X>bc");
+        assert_eq!(cursor, 4);
+        // 末尾。
+        let cursor = insert_at_char_index(&mut text, usize::MAX, "<Y>");
+        assert_eq!(text, "a<X>bc<Y>");
+        assert_eq!(cursor, text.chars().count());
+        // 中文按字符而非字节。
+        let mut text = String::from("输入输出");
+        let cursor = insert_at_char_index(&mut text, 2, "<I>");
+        assert_eq!(text, "输入<I>输出");
+        assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn positional_presets_feed_parameter_overview() {
+        let preset = PresetV6 {
+            custom_leading_params: "-threads 8".to_owned(),
+            custom_before_input_params: "-i 附加输入.mkv".to_owned(),
+            custom_video_params: "-profile:v high".to_owned(),
+            custom_audio_params: "-b:a 192k".to_owned(),
+            custom_after_params: "-movflags +faststart".to_owned(),
+            custom_trailing_params: "-report".to_owned(),
+            ..PresetV6::default()
+        };
+        let text = overview_text(&preset);
+        for expected in [
+            "自定义开头参数：-threads 8",
+            "自定义之前参数：-i 附加输入.mkv",
+            "自定义视频参数：-profile:v high",
+            "自定义音频参数：-b:a 192k",
+            "自定义之后参数：-movflags +faststart",
+            "自定义最后参数：-report",
+        ] {
+            assert!(text.contains(expected), "缺少 {expected}：{text}");
+        }
+
+        let preset = PresetV6 {
+            custom_full_command: "-i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>".to_owned(),
+            ..PresetV6::default()
+        };
+        let text = overview_text(&preset);
+        assert!(
+            text.contains("正在使用完全自己写参数模式，其他参数均不会生效"),
+            "{text}"
+        );
+        assert!(text.contains("完全自己写参数：-i <InputFile>"), "{text}");
+    }
+
+    #[test]
+    fn renders_custom_args_page_without_panic() {
+        use freefui_core::settings::{DataPaths, Settings};
+
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-custom-args-ui-test")),
+            Settings::default(),
+        );
+        state.preset.custom_after_params = "-movflags +faststart".to_owned();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+    }
+}

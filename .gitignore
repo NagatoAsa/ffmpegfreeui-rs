@@ -1,0 +1,9 @@
+target/
+.buildenv/
+data/
+*.log
+.superpowers/
+artifacts/
+__pycache__/
+*.pyc
+test-media/

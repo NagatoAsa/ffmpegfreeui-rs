@@ -1,0 +1,529 @@
+//! 视频帧服务器（AviSynth / VapourSynth）：互斥开关 + 脚本可编辑下拉/拖放。
+//!
+//! 对应 3FUI `Form_v6_参数面板_视频帧服务器(.Designer).vb`：
+//! - 两类帧服务器**互斥**（开启一个自动关闭另一个）；
+//! - 开关是无文字 `BooleanSwitch`（Designer:121-134），脚本非空时自动置位（`.vb:10-24,
+//!   93-105`）；
+//! - 脚本是一个可编辑下拉，首项「浏览 ...」触发表演文件选择（Designer:100,191；
+//!   `.vb:27,90-99`），其余候选扫描 `<程序目录>/AviSynth/*.avs`、
+//!   `<程序目录>/VapourSynth/*.vpy;*.py`，显示为相对程序目录路径；
+//! - 标题说明「这是高阶内容，如果你是新手，不要考虑这些」与两段说明原文
+//!   （Designer:148,239,281 + resx）。
+//!
+//! 命令生成时实际使用的脚本路径由输入文件名派生（`词干.input.avs` / `词干.input.vpy`，
+//! core `command/frameserver.rs`），本页保存的是 3FUI 中记录的脚本模板路径。
+//!
+//! 调试：设置 `FREEFUI_DEMO_PRESET=1` 时，空预设会填入示例脚本（仅用于截图/演示）。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+use freefui_core::preset::PresetV6;
+
+use crate::events::UiCommand;
+use crate::state::AppState;
+use crate::widgets;
+
+/// AviSynth 脚本目录（相对程序目录）。
+const AVS_DIR: &str = "AviSynth";
+/// VapourSynth 脚本目录（相对程序目录）。
+const VPY_DIR: &str = "VapourSynth";
+/// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_*脚本文件.Items.Add("浏览 ...")`）。
+const BROWSE_ITEM: &str = "浏览 ...";
+/// 调试演示数据开关（截图/人工演示用，不影响正常用户路径）。
+const DEMO_ENV: &str = "FREEFUI_DEMO_PRESET";
+
+/// 页面顶部说明（`Form_v6_参数面板_视频帧服务器` resx `HCL_视频帧服务器说明.Text`）。
+const FRAMESERVER_INTRO: [&str; 5] = [
+    "又称为 视频脚本处理框架，或称为 预处理软件",
+    "旨在对视频帧（或者也包含音频）进行预处理，并将处理后的帧直接传递到编码器进行编码",
+    "常见于压制组用以提升画质、修复内容等",
+    "本程序通过替换输入文件和脚本模板来向使用这些工具提供便利",
+    "框架软件的文件请自行下载并与 ffmpeg 放在一起",
+];
+
+/// 帧服务器类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    /// AviSynth（`.avs`）。
+    AviSynth,
+    /// VapourSynth（`.vpy` / `.py`）。
+    VapourSynth,
+}
+
+impl ScriptKind {
+    /// 全部类型（渲染顺序）。
+    const ALL: [Self; 2] = [Self::AviSynth, Self::VapourSynth];
+
+    /// 中文名称。
+    fn label(self) -> &'static str {
+        match self {
+            Self::AviSynth => "AviSynth",
+            Self::VapourSynth => "VapourSynth",
+        }
+    }
+
+    /// 脚本子目录名。
+    fn subdir(self) -> &'static str {
+        match self {
+            Self::AviSynth => AVS_DIR,
+            Self::VapourSynth => VPY_DIR,
+        }
+    }
+
+    /// 可识别的脚本扩展名（小写、无点）。
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::AviSynth => &["avs"],
+            Self::VapourSynth => &["vpy", "py"],
+        }
+    }
+
+    /// 两行说明原文（Designer:148/239）。
+    fn description_lines(self) -> [&'static str; 2] {
+        match self {
+            Self::AviSynth => [
+                "在 .avs 脚本文件中使用 <FilePath> 来表示输入文件路径",
+                "创建 AviSynth 文件夹并放置 .avs 文件就可以在下拉框快速选择",
+            ],
+            Self::VapourSynth => [
+                "在 .vpy/.py 脚本文件中使用 <FilePath> 来表示输入文件路径",
+                "创建 VapourSynth 文件夹并放置 .vpy/.py 文件就可以在下拉框快速选择",
+            ],
+        }
+    }
+
+    /// 文件选择器过滤器（`.vb:82,90`）。
+    fn dialog_filter(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::AviSynth => ("AviSynth 脚本", &["avs"]),
+            Self::VapourSynth => ("VapourSynth 脚本", &["vpy", "py"]),
+        }
+    }
+
+    /// 读取预设中的开关。
+    fn enabled(self, preset: &PresetV6) -> bool {
+        match self {
+            Self::AviSynth => preset.frameserver_use_avisynth,
+            Self::VapourSynth => preset.frameserver_use_vapoursynth,
+        }
+    }
+
+    /// 写入预设中的开关。
+    fn set_enabled(self, preset: &mut PresetV6, enabled: bool) {
+        match self {
+            Self::AviSynth => preset.frameserver_use_avisynth = enabled,
+            Self::VapourSynth => preset.frameserver_use_vapoursynth = enabled,
+        }
+    }
+
+    /// 读取预设中的脚本路径文本。
+    fn script(self, preset: &PresetV6) -> &str {
+        match self {
+            Self::AviSynth => preset.frameserver_avs_script.as_str(),
+            Self::VapourSynth => preset.frameserver_vpy_script.as_str(),
+        }
+    }
+
+    /// 写入预设中的脚本路径文本。
+    fn set_script(self, preset: &mut PresetV6, script: &str) {
+        match self {
+            Self::AviSynth => preset.frameserver_avs_script = script.to_owned(),
+            Self::VapourSynth => preset.frameserver_vpy_script = script.to_owned(),
+        }
+    }
+}
+
+/// 视频帧服务器页。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    let theme = state.theme;
+    let app_dir = app_directory();
+    // 拖放：一帧内有效，直接在本页消费（.avs/.vpy/.py）；3FUI 同样支持拖入脚本。
+    let dropped: Vec<(ScriptKind, String)> = dropped_files(ui)
+        .into_iter()
+        .filter_map(|path| {
+            script_kind_for_path(&path).map(|kind| (kind, relative_to_app(&path, &app_dir)))
+        })
+        .collect();
+
+    widgets::page_scroll(ui, "param-frame-server", |ui| {
+        seed_demo(state, &app_dir);
+        if !dropped.is_empty() {
+            for (kind, script) in &dropped {
+                apply_script_to_preset(&mut state.preset, *kind, script);
+            }
+            if let Some((kind, script)) = dropped.last() {
+                state.info(format!(
+                    "已填入 {} 脚本：{}（如未启用已自动开启）",
+                    kind.label(),
+                    script
+                ));
+            }
+            state.preset_modified = true;
+        }
+
+        widgets::param_page_title(
+            ui,
+            "视频帧服务器",
+            "这是高阶内容，如果你是新手，不要考虑这些",
+        );
+        widgets::param_flat_card(ui, |ui| {
+            for line in FRAMESERVER_INTRO {
+                widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
+            }
+        });
+        ui.add_space(8.0);
+
+        for kind in ScriptKind::ALL {
+            widgets::param_flat_card(ui, |ui| render_script_card(state, ui, kind, &app_dir));
+            ui.add_space(8.0);
+        }
+    });
+}
+
+/// 单个帧服务器的卡片：无文字开关 + 两行说明 + 可编辑脚本下拉。
+fn render_script_card(state: &mut AppState, ui: &mut egui::Ui, kind: ScriptKind, app_dir: &Path) {
+    let theme = state.theme;
+    widgets::param_group_title(ui, kind.label());
+    for line in kind.description_lines() {
+        widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
+    }
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        // 3FUI 无文字 `BooleanSwitch`：开关本身不显示标签。
+        let mut enabled = kind.enabled(&state.preset);
+        if widgets::switch_field(ui, ("frameserver-enabled", kind.label()), &mut enabled, "")
+            .changed()
+        {
+            apply_enabled_to_preset(&mut state.preset, kind, enabled);
+            state.preset_modified = true;
+        }
+        ui.add_space(8.0);
+
+        let scripts = list_scripts(app_dir, kind);
+        let mut options: Vec<String> = Vec::with_capacity(scripts.len() + 1);
+        options.push(BROWSE_ITEM.to_owned());
+        options.extend(scripts.into_iter().map(|script| script.display));
+        let mut script = kind.script(&state.preset).to_owned();
+        let width = (ui.available_width() - 4.0).max(200.0);
+        let response = widgets::editable_combo(
+            ui,
+            ("frameserver-script", kind.label()),
+            &mut script,
+            &options,
+            width,
+            "",
+        );
+        if response.changed {
+            if script == BROWSE_ITEM {
+                let (filter_name, extensions) = kind.dialog_filter();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择帧服务器脚本文件")
+                    .add_filter(filter_name, extensions)
+                    .pick_file()
+                {
+                    apply_script_to_preset(
+                        &mut state.preset,
+                        kind,
+                        &relative_to_app(&path, app_dir),
+                    );
+                    state.preset_modified = true;
+                }
+            } else {
+                apply_script_to_preset(&mut state.preset, kind, &script);
+                state.preset_modified = true;
+            }
+        }
+    });
+}
+
+/// 下拉框里的一个脚本项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptItem {
+    /// 展示路径（相对程序目录或绝对路径）。
+    display: String,
+}
+
+/// 扫描脚本目录并返回按名称排序的列表；目录不存在时返回空列表。
+fn list_scripts(app_dir: &Path, kind: ScriptKind) -> Vec<ScriptItem> {
+    let dir = app_dir.join(kind.subdir());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut scripts: Vec<ScriptItem> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !matches_extensions(&path, kind.extensions()) {
+                return None;
+            }
+            Some(ScriptItem {
+                display: relative_to_app(&path, app_dir),
+            })
+        })
+        .collect();
+    scripts.sort_by(|left, right| left.display.cmp(&right.display));
+    scripts
+}
+
+/// 扩展名是否在候选集合内（不区分大小写）。
+fn matches_extensions(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+/// 由拖放路径判断脚本类型（.avs → AviSynth；.vpy/.py → VapourSynth）。
+fn script_kind_for_path(path: &Path) -> Option<ScriptKind> {
+    if matches_extensions(path, ScriptKind::AviSynth.extensions()) {
+        return Some(ScriptKind::AviSynth);
+    }
+    if matches_extensions(path, ScriptKind::VapourSynth.extensions()) {
+        return Some(ScriptKind::VapourSynth);
+    }
+    None
+}
+
+/// 程序目录（可执行文件所在目录）；取不到时退回当前目录。
+fn app_directory() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 把路径转换为「相对程序目录」的展示文本（在程序目录外则保留绝对路径）。
+fn relative_to_app(path: &Path, app_dir: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        app_dir.join(path)
+    };
+    let app_root = app_dir
+        .canonicalize()
+        .unwrap_or_else(|_| app_dir.to_path_buf());
+    let full = absolute.canonicalize().unwrap_or(absolute);
+    match full.strip_prefix(&app_root) {
+        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+        Err(_) => full.to_string_lossy().into_owned(),
+    }
+}
+
+/// 开启/关闭某一帧服务器（开启时互斥关闭另一个）。
+fn apply_enabled_to_preset(preset: &mut PresetV6, kind: ScriptKind, enabled: bool) {
+    kind.set_enabled(preset, enabled);
+    if enabled {
+        for other in ScriptKind::ALL {
+            if other != kind {
+                other.set_enabled(preset, false);
+            }
+        }
+    }
+}
+
+/// 选择脚本：写入路径并按「脚本非空」自动置位开关（3FUI `.vb:83,91,107`）。
+fn apply_script_to_preset(preset: &mut PresetV6, kind: ScriptKind, script: &str) {
+    kind.set_script(preset, script);
+    apply_enabled_to_preset(preset, kind, !script.trim().is_empty());
+}
+
+/// 当前帧内被拖入窗口的文件路径。
+fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
+    ui.ctx().input(|input| {
+        input
+            .raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    })
+}
+
+/// 调试演示：`FREEFUI_DEMO_PRESET=1` 且脚本为空时，在程序目录写入示例脚本并填入。
+fn seed_demo(state: &mut AppState, app_dir: &Path) {
+    if std::env::var_os(DEMO_ENV).is_none() {
+        return;
+    }
+    if !state.preset.frameserver_avs_script.trim().is_empty()
+        || !state.preset.frameserver_vpy_script.trim().is_empty()
+    {
+        return;
+    }
+    let avs = write_demo_script(
+        app_dir,
+        ScriptKind::AviSynth,
+        "示例.avs",
+        "// FreeFUI 演示用 AviSynth 脚本（不会真正执行）\n\
+         # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
+         video = FFVideoSource(\"<FilePath>\")\n\
+         return video\n",
+    );
+    if let Some(script) = avs {
+        apply_script_to_preset(&mut state.preset, ScriptKind::AviSynth, &script);
+    }
+    let _ = write_demo_script(
+        app_dir,
+        ScriptKind::VapourSynth,
+        "示例.vpy",
+        "# FreeFUI 演示用 VapourSynth 脚本（不会真正执行）\n\
+         # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
+         import vapoursynth as vs\n\
+         core = vs.core\n\
+         clip = core.ffms2.Source(\"<FilePath>\")\n\
+         clip.set_output()\n",
+    );
+}
+
+/// 写入一个演示脚本（幂等）；返回相对程序目录的展示路径。
+fn write_demo_script(
+    app_dir: &Path,
+    kind: ScriptKind,
+    file_name: &str,
+    contents: &str,
+) -> Option<String> {
+    let dir = app_dir.join(kind.subdir());
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(file_name);
+    if !path.is_file() {
+        std::fs::write(&path, contents).ok()?;
+    }
+    Some(relative_to_app(&path, app_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefui_core::preset::overview::render_overview;
+
+    fn overview_text(preset: &PresetV6) -> String {
+        render_overview(preset, true)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn script_kind_inference_and_relative_paths() {
+        assert_eq!(
+            script_kind_for_path(Path::new("/scripts/a.avs")),
+            Some(ScriptKind::AviSynth)
+        );
+        assert_eq!(
+            script_kind_for_path(Path::new("/scripts/a.VPY")),
+            Some(ScriptKind::VapourSynth)
+        );
+        assert_eq!(
+            script_kind_for_path(Path::new("/scripts/a.py")),
+            Some(ScriptKind::VapourSynth)
+        );
+        assert_eq!(script_kind_for_path(Path::new("/scripts/a.txt")), None);
+
+        let app_dir =
+            std::env::temp_dir().join(format!("freefui-frameserver-test-{}", std::process::id()));
+        let inside = app_dir.join("AviSynth").join("示例.avs");
+        std::fs::create_dir_all(inside.parent().expect("有父目录")).expect("创建测试目录");
+        std::fs::write(&inside, "// demo").expect("写测试脚本");
+        assert_eq!(
+            relative_to_app(&inside, &app_dir),
+            "AviSynth/示例.avs".to_owned()
+        );
+        let outside = std::env::temp_dir().join("freefui-outside.avs");
+        assert!(!relative_to_app(&outside, &app_dir).is_empty());
+        std::fs::remove_dir_all(&app_dir).ok();
+    }
+
+    #[test]
+    fn frameservers_are_mutually_exclusive_and_auto_enabled() {
+        let mut preset = PresetV6::default();
+        apply_script_to_preset(&mut preset, ScriptKind::AviSynth, "AviSynth/a.avs");
+        assert!(preset.frameserver_use_avisynth);
+        assert!(!preset.frameserver_use_vapoursynth);
+        assert_eq!(preset.frameserver_avs_script, "AviSynth/a.avs");
+
+        apply_script_to_preset(&mut preset, ScriptKind::VapourSynth, "VapourSynth/b.vpy");
+        assert!(!preset.frameserver_use_avisynth);
+        assert!(preset.frameserver_use_vapoursynth);
+        assert_eq!(preset.frameserver_vpy_script, "VapourSynth/b.vpy");
+
+        apply_enabled_to_preset(&mut preset, ScriptKind::AviSynth, true);
+        assert!(preset.frameserver_use_avisynth);
+        assert!(!preset.frameserver_use_vapoursynth);
+
+        // 清空脚本 → 自动取消勾选（3FUI 浏览取消时 `.Checked = Text <> ""`）。
+        apply_script_to_preset(&mut preset, ScriptKind::AviSynth, "");
+        assert!(!preset.frameserver_use_avisynth);
+    }
+
+    #[test]
+    fn frameserver_texts_match_3fui() {
+        assert_eq!(BROWSE_ITEM, "浏览 ...");
+        assert_eq!(
+            ScriptKind::AviSynth.description_lines(),
+            [
+                "在 .avs 脚本文件中使用 <FilePath> 来表示输入文件路径",
+                "创建 AviSynth 文件夹并放置 .avs 文件就可以在下拉框快速选择",
+            ]
+        );
+        assert_eq!(
+            ScriptKind::VapourSynth.description_lines()[1],
+            "创建 VapourSynth 文件夹并放置 .vpy/.py 文件就可以在下拉框快速选择"
+        );
+        assert_eq!(FRAMESERVER_INTRO.len(), 5);
+        assert!(FRAMESERVER_INTRO[0].contains("视频脚本处理框架"));
+        assert!(FRAMESERVER_INTRO[4].contains("与 ffmpeg 放在一起"));
+    }
+
+    #[test]
+    fn frameserver_fields_feed_parameter_overview() {
+        let mut preset = PresetV6::default();
+        apply_script_to_preset(&mut preset, ScriptKind::AviSynth, "AviSynth/示例.avs");
+        let text = overview_text(&preset);
+        assert!(text.contains("正在使用 AviSynth"), "{text}");
+        assert!(
+            text.contains("AviSynth 指定模板：AviSynth/示例.avs"),
+            "{text}"
+        );
+
+        let missing = PresetV6 {
+            frameserver_use_avisynth: true,
+            ..PresetV6::default()
+        };
+        let text = overview_text(&missing);
+        assert!(text.contains("正在使用 AviSynth"), "{text}");
+        assert!(text.contains("没有指定 AviSynth 模板"), "{text}");
+    }
+
+    #[test]
+    fn renders_frame_server_page_without_panic() {
+        use freefui_core::settings::{DataPaths, Settings};
+
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-frameserver-ui-test")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+    }
+}

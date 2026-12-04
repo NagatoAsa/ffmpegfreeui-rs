@@ -1,0 +1,27 @@
+== stage 0: 普通单次 (ffmpeg) ==
+needs_duration: false
+display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -map 0:a:0? -c:v:0 libx264 -preset:v:0 medium -crf:v:0 23 -c:a:0 aac -b:a:0 192k "/outputs/输出 测试.mp4"
+argv:
+  "-hide_banner"
+  "-y"
+  "-i"
+  "/videos/输入 测试.mp4"
+  "-map"
+  "0:v:0?"
+  "-map"
+  "0:a:0?"
+  "-c:v:0"
+  "libx264"
+  "-preset:v:0"
+  "medium"
+  "-crf:v:0"
+  "23"
+  "-c:a:0"
+  "aac"
+  "-b:a:0"
+  "192k"
+  "/outputs/输出 测试.mp4"
+filter_graph: ""
+map_args: "-map 0:v:0? -map 0:a:0?"
+output_filter_args: ""
+
