@@ -25,7 +25,7 @@ scripts/screenshot.sh --all artifacts/screenshots        # 40 页截图矩阵（
 | 真实外部程序 | `FREEFUI_TEST_*` 环境变量门控 | 调用本机 ffmpeg/ffprobe；默认不跑，普通 `cargo test` 不依赖外部程序 |
 | 无窗口自检（e2e） | `scripts/e2e.sh` | 命令生成 → 编码队列 → 质量评测 → 比特率 → 混流 → 抽流 全链路 |
 | 截图矩阵 | `scripts/screenshot.sh --all` | 40 页深色 + 6 张浅色；用于人工检查中文排版/主题/布局 |
-| 发布前检查 | 见 §6 | release 构建 + 二进制冒烟 + 体积/启动时间 |
+| 发布前检查 | 见 §6 | release 构建 + 二进制冒烟 + 体积/启动时间 + 跨平台编译检查 |
 
 真实外部程序测试的环境变量（示例）：
 
@@ -112,11 +112,18 @@ target/release/freefui --self-test artifacts/self-test
 
 # 5) 截图矩阵（发布版 UI 变化时）
 FREEFUI_BACKEND=x11 scripts/screenshot.sh --all docs/screenshots
+
+# 6) 跨平台编译检查（CI 的 cross-check job 自动执行；本机需先 rustup target add）
+cargo check --workspace --target x86_64-pc-windows-msvc
+cargo check --workspace --target aarch64-pc-windows-msvc
+cargo check --workspace --target aarch64-unknown-linux-gnu
 ```
 
 ## 7. 已知验收边界
 
-- Linux 为当前主要验证平台；Windows/macOS 构建与平台细节属实验性。
+- **Linux** 为主要验证平台（x86_64/arm64）；**Windows** x64/arm64 已支持构建与基础运行（Job Object 进程树终止、
+  ntdll 暂停/恢复、后台控制台隐藏、explorer 定位；单实例暂未实现，允许多开）；**macOS** 为实验性支持且构建未签名。
+- ARM64 产物由 CI 交叉构建，未在 ARM64 实机跑 GUI 冒烟（本地/CI 仅做 `cargo check` + 原生 x86_64 冒烟）。
 - 文件选择器默认走系统原生对话框；无 XDG Desktop Portal 时可用内置选择器降级。
 - Wayland 原生后端受 winit 拖放实现限制，暂不支持从文件管理器拖拽文件；可用 X11/XWayland 或「浏览文件/粘贴路径」。
 - GPU 监控为系统级尽力而为：NVIDIA（`nvidia-smi`）/AMD（`sysfs`）/Intel（i915/xe sysfs + fdinfo）；

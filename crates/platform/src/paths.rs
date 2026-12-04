@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use std::time::Duration;
 
 /// 定位文件失败的错误（中文可读）。
@@ -370,8 +371,18 @@ fn open_directory(directory: &Path) -> Result<(), RevealError> {
 
 #[cfg(windows)]
 fn open_directory(directory: &Path) -> Result<(), RevealError> {
-    // TODO(Windows): explorer /select,<path> 精确选中文件；首版 Linux 优先。
-    todo!("windows: explorer /select")
+    // Windows：资源管理器打开目录（分离启动，不等待）。
+    std::process::Command::new("explorer")
+        .arg(directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|source| RevealError::Spawn {
+            program: "explorer",
+            source,
+        })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

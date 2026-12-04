@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.6.6）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.6.7）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -101,20 +101,29 @@
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
 | Linux（X11/Wayland） | ✅ | 主要验证平台；Wayland 原生拖放暂不支持 |
-| Windows / macOS | 🟡 | 构建可尝试，平台细节/分支待补齐 |
+| Windows / macOS | 🟡 | Windows x64/arm64 构建与基础运行已支持（CI 产物 + 进程控制）；macOS 实验性（未签名）；平台细节持续补齐 |
 | 外部 FFmpeg | ✅（依赖） | 不捆绑；用户自备，许可取决于其构建 |
 | 日志导出文件 | ⬜ | 支持复制/清空，暂不导出独立文件 |
 | 完整键盘无障碍 | 🟡 | 媒体流选择器等局部未实现完整键盘导航 |
-| 剩余审计 P2 / Windows 分支 | 🟡 | 后续版本计划跟踪 |
+| 剩余审计 P2 项 | 🟡 | 非 v0.5.0 范围，后续版本计划跟踪 |
 
 ## 10. 验证与证据
 
-- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-04 基线 **1004 passed / 0 failed / 6 ignored**（v0.6.6）。
+- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-04 基线 **1004 passed / 0 failed / 6 ignored**（v0.6.7）。
 - 截图：40 页深色矩阵（`docs/screenshots/page-*.png`、`param-*.png`、`settings-*.png`、`tools-*.png` 等）
   + 6 张浅色主题截图；详细说明见 [TESTING.md](TESTING.md)。
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.6.7（Windows 支持 + 跨平台发布）
+
+- **Windows 平台支持**：`platform` 层跨平台化——Job Object 进程树终止、ntdll 暂停/恢复、
+  `CREATE_NO_WINDOW` 后台进程、`explorer` 目录定位；单实例在 Windows 允许多开；Windows x64 编译通过。
+- **发布矩阵**：Linux x86_64/arm64、Windows x86_64/arm64、macOS arm64/x86_64 共 6 个产物；
+  CI 增加 Windows x64/ARM64 与 Linux ARM64 交叉 `cargo check`。
+- **验证**：`test --workspace` **1004 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；
+  release **43,891,608 字节**（`FreeFUI 0.6.7`）、self-test 7.5s；40 页深色矩阵 + 6 张浅色截图已重拍。
 
 ### v0.6.6（跟进上游 FFmpegFreeUI 6.6.6：VMAF/数据/日志/引导）
 

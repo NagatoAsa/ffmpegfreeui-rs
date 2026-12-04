@@ -11,7 +11,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**当前版本：v0.6.6**
+**当前版本：v0.6.7**
 
 ## 功能特性
 
@@ -111,9 +111,9 @@ scripts/e2e.sh               # 无窗口端到端自检（真实 ffmpeg）
 scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screenshots/）
 ```
 
-**v0.6.6 验收基线**：`test --workspace` **1004 passed / 0 failed / 6 ignored**；`fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；
-e2e 7 段全绿；release 二进制 **43,892,208 字节（≈41.9 MiB）**（`FreeFUI 0.6.6`），release `--self-test` **7.6s** 全通过；
-**40 页**深色截图矩阵 + **6 张**浅色截图（已按 v0.6.6 重拍）。
+**v0.6.7 验收基线**：`test --workspace` **1004 passed / 0 failed / 6 ignored**；`fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；
+e2e 7 段全绿；release 二进制 **43,891,608 字节（≈41.9 MiB）**（`FreeFUI 0.6.7`），release `--self-test` **7.5s** 全通过；
+**40 页**深色截图矩阵 + **6 张**浅色截图（已按 v0.6.7 重拍）。
 
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
@@ -121,22 +121,25 @@ e2e 7 段全绿；release 二进制 **43,892,208 字节（≈41.9 MiB）**（`Fr
 ## 发布（GitHub Actions）
 
 推送与 `Cargo.toml` 版本一致的 tag（`v*`）即触发 [Release workflow](.github/workflows/release.yml)：
-校验 tag/版本 → 构建 Linux x86_64、Windows x86_64、macOS（Apple Silicon / Intel）→ 打包（`.tar.gz`/`.zip`
-并附 `.sha256` 校验）→ 创建 GitHub Release。
+校验 tag/版本 → 构建 **6 个平台产物**（Linux x86_64/arm64、Windows x86_64/arm64、macOS arm64/x86_64）→
+打包（`.tar.gz`/`.zip` 并附 `.sha256` 校验）→ 创建 GitHub Release。
 
 ```bash
 git tag v0.6.6
 git push origin v0.6.6
 ```
 
-日常 push / PR 会运行 [CI workflow](.github/workflows/ci.yml)（fmt + clippy + 全 workspace 测试）。
+日常 push / PR 会运行 [CI workflow](.github/workflows/ci.yml)（Linux fmt/clippy/test + Windows/Linux ARM64
+交叉 `cargo check`）。
 发布产物不包含 FFmpeg；macOS 构建未签名，首次运行如被 Gatekeeper 拦截：
 `xattr -dr com.apple.quarantine freefui`。
 
 ## 已知限制
 
 - **运行时依赖外部 FFmpeg**：不捆绑 FFmpeg，需用户自备；版本/组件差异会影响可用编码器与滤镜。
-- **Linux 优先**：当前在 Linux（X11/Wayland）上验证；Windows/macOS 构建与平台细节仍属实验性/待补齐。
+- **平台支持**：**Linux**（x86_64 / arm64，X11/Wayland）为主验证平台；**Windows**（x86_64 / arm64）已实现
+  进程树终止（Job Object）、暂停/恢复（ntdll）、后台子进程隐藏控制台与资源管理器定位，单实例暂未实现（允许多开）；
+  **macOS**（arm64 / x86_64）为实验性支持且构建未签名。
 - **文件选择器**：默认调用系统原生对话框（Linux 需 XDG Desktop Portal）；极简桌面可用内置选择器降级
   （`FREEFUI_INTERNAL_PICKER=1`）。
 - **Wayland 原生后端不支持从文件管理器拖拽文件**：请用「浏览文件/文件夹」「粘贴路径」，或切换 X11/XWayland。
@@ -151,7 +154,7 @@ git push origin v0.6.6
 - **媒体流选择器**：键盘勾选/导航与整行选中态尚未实现；真实多轨样本验证有限。
 - **视觉/DPI 边界**：150% 缩放下队列表格使用压缩列而非横向滚动；高 DPI/窄窗的文字换行与像素尺寸
   与像素级设计稿存在正常差异。
-- **平台 P2 待办**：部分审计 P2 项与 Windows/多平台分支尚未完成（内部计划保留）。
+- **平台 P2 待办**：部分审计 P2 项尚未完成（后续版本计划跟踪）。
 
 ## 目录结构
 
@@ -173,6 +176,15 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.6.7**（2026-12-04，Windows 支持 + 跨平台发布）：
+  - **Windows 平台支持**：进程控制改为跨平台实现——Windows 用 **Job Object**（`KILL_ON_JOB_CLOSE`）终止整棵
+    进程树、ntdll `NtSuspendProcess/NtResumeProcess` 暂停/恢复、后台子进程 `CREATE_NO_WINDOW` 隐藏控制台；
+    资源管理器「定位」使用 `explorer`；单实例功能在 Windows 降级为允许多开；UI/平台层现可在 Windows 编译运行。
+  - **发布矩阵**：GitHub Actions 新增 **Linux ARM64**、**Windows ARM64** 产物（共 6 个平台）；CI 增加
+    Windows x64/ARM64 与 Linux ARM64 的交叉 `cargo check` 门禁；`actions/checkout` 升级 v6 以支持 SHA-256 仓库。
+  - **验证**：`test --workspace` **1004 passed / 0 failed / 6 ignored**；fmt 0 diff；clippy 0；e2e 7 段全绿；
+    release 二进制 **43,891,608 字节（≈41.9 MiB）**（`FreeFUI 0.6.7`），release `--self-test` **7.5s** 全通过；
+    40 页深色矩阵 + 6 张浅色截图已按 v0.6.7 重拍。
 - **v0.6.6**（2026-12-04，跟进上游 FFmpegFreeUI 6.6.6）：
   - **VMAF 质量评测（R1–R4）**：尺寸对齐重写——按参考宽等比缩放 + 居中对称补黑到同一画布（奇数边/4:4:4 回退），
     不再按模型分辨率缩放；失败隔离——非 HDR 源显示「非HDR」、AUTO/模型准备失败只废 VMAF 项，PSNR/SSIM/XPSNR
@@ -259,7 +271,7 @@ scripts/       # 构建/测试/截图/开发环境脚本
 - **v0.5.0**：新增可视化媒体流选择器（视频/音频/字幕勾选、流映射写回、超时/取消处理）；截图矩阵 42 页；
   测试 915/0/3。
 - **v0.4.4**：VMAF 运行时模型验证、候选去重与原子写审计；设置/起始页/媒体信息/性能监控/4 个滤镜弹窗收尾。
-- **v0.4.3**：Palette 化主题与深色/浅色/跟随系统三模式；覆盖率报告与 DPI/窄窗/截图验证。
+- **v0.4.3**：Palette 化主题与深色/浅色/跟随系统三模式；DPI/窄窗/截图验证。
 - **v0.4.2**：参数面板 15 页统一平铺骨架与 13 个弹窗尺寸；设置/队列/工具/媒体/监控等页面布局统一与调整。
 - **v0.4.1**：设计器布局提取工具链；窗口/标题栏/导航/通知/模态外壳实现与验收。
 - **v0.4.0**：队列持久化/静默恢复/断开态/退出 Detach 语义、公平调度、设置页接线。

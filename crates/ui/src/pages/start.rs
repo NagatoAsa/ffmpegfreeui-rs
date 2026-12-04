@@ -22,6 +22,11 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.6.7",
+        "新增 Windows 平台编译与运行支持（Job Object 进程树终止、ntdll 暂停/恢复、后台子进程隐藏控制台）；\
+         发布工作流新增 Linux ARM64 / Windows ARM64 构建，并补跨平台编译检查。",
+    ),
+    (
         "v0.6.6",
         "质量评测（VMAF）对齐改为等比缩放+补黑、失败隔离（非 HDR 显示「非HDR」）、精准取段、Auto 4K 阈值；\
          编码器库与内置预设同步上游；队列日志进度独立上限与「进度日志」模式；错误引导与今日/本月免打扰。",

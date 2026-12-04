@@ -525,18 +525,17 @@ fn run_stream_probe(
     state: &Arc<StreamProbeState>,
     timeout: Duration,
 ) {
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let mut child = match std::process::Command::new(ffprobe)
+    let mut command = std::process::Command::new(ffprobe);
+    command
         .args(["-hide_banner"])
         .arg(media)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    configure_background_command(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             state.error(format!("读取媒体流失败：{error}"));
@@ -952,18 +951,17 @@ fn validate_vmaf_model_process_cancellable(
     timeout: Duration,
     state: &VmafModelCheckState,
 ) -> bool {
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     let args = freefui_core::tools::quality::validate_vmaf_model_args(model);
-    let Ok(mut child) = std::process::Command::new(ffmpeg)
+    let mut command = std::process::Command::new(ffmpeg);
+    command
         .args(&args)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    configure_background_command(&mut command);
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     let deadline = Instant::now() + timeout;
@@ -985,22 +983,51 @@ fn validate_vmaf_model_process_cancellable(
     }
 }
 
-/// 杀掉子进程及其进程组（先 `kill -KILL -<pgid>`，再兜底 `Child::kill`）。
+/// 后台子进程（ffprobe / 模型验证）统一配置：Unix 独立进程组；Windows 隐藏控制台。
+fn configure_background_command(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：GUI 进程启动后台 ffprobe 时不闪控制台窗口。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// 杀掉子进程及其进程组（Unix `kill -KILL -<pgid>`；Windows `taskkill /T /F`）。
 fn kill_process_group(child: &mut std::process::Child) {
     kill_process_group_id(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// 只向进程组发 SIGKILL（不持有 `Child` 时用于同步取消；由轮询线程负责收尸）。
+/// 只向进程组/进程树发终止信号（不持有 `Child` 时用于同步取消；由轮询线程负责收尸）。
 fn kill_process_group_id(pid: u32) {
-    use std::process::Stdio;
+    #[cfg(windows)]
+    {
+        // taskkill 由 Windows 自带；/T 终止子进程树，/F 强制。
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
 
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// 3FUI `获取FFmpegVmaf模型列表Async` 前置校验：ffmpeg `-filters` 可运行且包含 libvmaf。

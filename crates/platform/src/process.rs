@@ -342,6 +342,11 @@ pub struct ChildHandle {
     stdout_thread: Option<JoinHandle<()>>,
     /// stderr 读取线程（detach 时 join 有界）。
     stderr_thread: Option<JoinHandle<()>>,
+    /// Windows：Job Object 句柄（`KILL_ON_JOB_CLOSE`；用于终止整棵进程树）。
+    ///
+    /// 以 `usize` 保存（HANDLE 是裸指针，不满足 `Send`；内部仅作不透明句柄传递）。
+    #[cfg(windows)]
+    job: Option<usize>,
 }
 
 impl ChildHandle {
@@ -462,6 +467,11 @@ impl ChildHandle {
             return;
         }
         self.detached = true;
+        // Windows：Job 带 KILL_ON_JOB_CLOSE；detach 时故意泄漏句柄，子进程继续运行。
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            std::mem::forget(job);
+        }
         self.reader_stop.store(true, Ordering::SeqCst);
         for thread in [self.stdout_thread.take(), self.stderr_thread.take()]
             .into_iter()
@@ -471,7 +481,7 @@ impl ChildHandle {
         }
     }
 
-    /// 暂停整个进程组（`SIGSTOP`）。
+    /// 暂停整个进程组（Unix `SIGSTOP`；Windows 用 `NtSuspendProcess`）。
     pub fn suspend(&mut self) -> Result<(), ProcessError> {
         if self.try_wait()?.is_some() {
             return Err(ProcessError::NotRunning {
@@ -479,12 +489,15 @@ impl ChildHandle {
                 action: "暂停",
             });
         }
+        #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Stop)?;
+        #[cfg(windows)]
+        win::suspend(self.pid)?;
         self.suspended = true;
         Ok(())
     }
 
-    /// 恢复整个进程组（`SIGCONT`）。
+    /// 恢复整个进程组（Unix `SIGCONT`；Windows 用 `NtResumeProcess`）。
     pub fn resume(&mut self) -> Result<(), ProcessError> {
         if self.try_wait()?.is_some() {
             return Err(ProcessError::NotRunning {
@@ -492,31 +505,53 @@ impl ChildHandle {
                 action: "恢复",
             });
         }
+        #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Continue)?;
+        #[cfg(windows)]
+        win::resume(self.pid)?;
         self.suspended = false;
         Ok(())
     }
 
-    /// 终止整个进程组：`SIGTERM` → 等待 `grace` → 仍未退出则 `SIGKILL`，最后收尸。
+    /// 终止整个进程树（Unix：进程组 `SIGTERM`→`SIGKILL`；Windows：Job Object 终止）。
     pub fn terminate_tree(&mut self, grace: Duration) -> Result<(), ProcessError> {
         if self.try_wait()?.is_some() {
             return Ok(());
         }
-        // 若被暂停，先 SIGCONT 让 SIGTERM 能被处理（部分实现会先处理挂起的信号）。
-        if self.suspended {
-            let _ = send_group_signal(self.pgid, GroupSignal::Continue);
+        #[cfg(unix)]
+        {
+            // 若被暂停，先 SIGCONT 让 SIGTERM 能被处理（部分实现会先处理挂起的信号）。
+            if self.suspended {
+                let _ = send_group_signal(self.pgid, GroupSignal::Continue);
+                self.suspended = false;
+            }
+            // SIGTERM 失败通常是进程恰好已退出；继续轮询即可。
+            let _ = send_group_signal(self.pgid, GroupSignal::Terminate);
+            if self.wait_until(grace)? {
+                return Ok(());
+            }
+            let _ = send_group_signal(self.pgid, GroupSignal::Kill);
+            if self.wait_until(Duration::from_secs(2))? {
+                return Ok(());
+            }
+            Err(ProcessError::KillTimeout { pid: self.pid })
+        }
+        #[cfg(windows)]
+        {
+            let _ = grace;
             self.suspended = false;
+            match self.job {
+                Some(job) => win::terminate_job(job),
+                // Job 创建失败时退化为只终止单一进程。
+                None => {
+                    let _ = self.child.kill();
+                }
+            }
+            if self.wait_until(Duration::from_secs(2))? {
+                return Ok(());
+            }
+            Err(ProcessError::KillTimeout { pid: self.pid })
         }
-        // SIGTERM 失败通常是进程恰好已退出；继续轮询即可。
-        let _ = send_group_signal(self.pgid, GroupSignal::Terminate);
-        if self.wait_until(grace)? {
-            return Ok(());
-        }
-        let _ = send_group_signal(self.pgid, GroupSignal::Kill);
-        if self.wait_until(Duration::from_secs(2))? {
-            return Ok(());
-        }
-        Err(ProcessError::KillTimeout { pid: self.pid })
     }
 
     /// 轮询等待进程退出；返回是否在超时前退出。
@@ -540,6 +575,11 @@ impl Drop for ChildHandle {
         // detach 后：不再终止/收尸（进程组与子进程由调用方/系统接管）。
         if self.exited.is_none() && !self.detached {
             let _ = self.terminate_tree(Duration::from_millis(300));
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            // detach 时 Job 句柄已在 `detach()` 中泄漏，保证子进程继续运行。
+            win::close_job(job);
         }
     }
 }
@@ -762,10 +802,214 @@ fn wait_readable(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
     }
 }
 
-/// Windows 分支：后续用 Job Object + ntdll 实现进程树控制。
+/// 启动真实子进程（Windows：Job Object 进程树 + 隐藏控制台窗口）。
 #[cfg(windows)]
-fn spawn_child(_spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
-    todo!("windows: job object")
+fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+
+    /// `CREATE_NO_WINDOW`：GUI 进程启动 ffmpeg 时不闪控制台窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let program_display = spec.program.to_string_lossy().into_owned();
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().map_err(|source| ProcessError::Spawn {
+        program: program_display,
+        source,
+    })?;
+    let pid = child.id();
+    // Job Object：KILL_ON_JOB_CLOSE，终止时连带整棵进程树（帧服务器子进程等）。
+    let job = win::create_job();
+    if let Some(job) = job {
+        let _ = win::assign_process(child.as_raw_handle() as _, job);
+    }
+    let job = job.map(|handle| handle as usize);
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let (stdout_rx, stdout_thread) =
+        spawn_reader(child.stdout.take(), "stdout", Arc::clone(&reader_stop));
+    let (stderr_rx, stderr_thread) =
+        spawn_reader(child.stderr.take(), "stderr", Arc::clone(&reader_stop));
+    Ok(ChildHandle {
+        child,
+        pid,
+        pgid: pid as i32,
+        start: Instant::now(),
+        stdout_rx: Some(stdout_rx),
+        stderr_rx: Some(stderr_rx),
+        extra_redirect_progress: spec.extra_redirect_progress,
+        exited: None,
+        suspended: false,
+        detached: false,
+        reader_stop,
+        stdout_thread,
+        stderr_thread,
+        job,
+    })
+}
+
+/// Windows 读取线程：阻塞读（无非阻塞 poll）；detach 时线程可能等待 EOF 后退出。
+#[cfg(windows)]
+fn spawn_reader<R>(
+    pipe: Option<R>,
+    stream: &'static str,
+    stop: Arc<AtomicBool>,
+) -> (Receiver<LineEvent>, Option<JoinHandle<()>>)
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let Some(pipe) = pipe else {
+        return (receiver, None);
+    };
+    let thread_name = format!("freefui-{stream}-reader");
+    let spawned = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let mut reader = LineReader::new(std::io::BufReader::new(pipe));
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.next_line() {
+                    Ok(Some(event)) => {
+                        if sender.send(event).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = sender.send(LineEvent::Error(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+    match spawned {
+        Ok(thread) => (receiver, Some(thread)),
+        Err(error) => {
+            eprintln!("[FreeFUI] 警告：无法创建 {stream} 读取线程：{error}");
+            (receiver, None)
+        }
+    }
+}
+
+/// Windows 进程控制（Job Object + ntdll 挂起/恢复）的最小封装。
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    /// 创建 `KILL_ON_JOB_CLOSE` 的 Job（失败时返回 `None`，退化为单进程控制）。
+    pub(super) fn create_job() -> Option<HANDLE> {
+        // SAFETY: 标准 Win32 调用；传入空属性/空名称。
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        }
+    }
+
+    pub(super) fn assign_process(process: HANDLE, job: HANDLE) -> bool {
+        // SAFETY: 两个句柄由调用方保证有效。
+        unsafe { AssignProcessToJobObject(job, process) != 0 }
+    }
+
+    pub(super) fn terminate_job(job: usize) {
+        // SAFETY: job 句柄由 ChildHandle 持有（`usize` 为不透明句柄值）。
+        unsafe {
+            let _ = TerminateJobObject(job as HANDLE, 1);
+        }
+    }
+
+    pub(super) fn close_job(job: usize) {
+        // SAFETY: 关闭本进程持有的句柄。
+        unsafe {
+            let _ = CloseHandle(job as HANDLE);
+        }
+    }
+
+    fn open_for_suspend(pid: u32, action: &'static str) -> Result<HANDLE, super::ProcessError> {
+        // SAFETY: 标准 Win32 调用。
+        let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+        if handle.is_null() {
+            return Err(super::ProcessError::Signal {
+                pgid: pid as i32,
+                signal: action,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(handle)
+    }
+
+    pub(super) fn suspend(pid: u32) -> Result<(), super::ProcessError> {
+        let handle = open_for_suspend(pid, "NtSuspendProcess")?;
+        // SAFETY: handle 有效；NtSuspendProcess 返回 NTSTATUS。
+        let status = unsafe { NtSuspendProcess(handle) };
+        // SAFETY: 关闭临时句柄。
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if status < 0 {
+            return Err(super::ProcessError::Signal {
+                pgid: pid as i32,
+                signal: "NtSuspendProcess",
+                source: std::io::Error::other(format!("NTSTATUS={status:#x}")),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume(pid: u32) -> Result<(), super::ProcessError> {
+        let handle = open_for_suspend(pid, "NtResumeProcess")?;
+        // SAFETY: handle 有效；NtResumeProcess 返回 NTSTATUS。
+        let status = unsafe { NtResumeProcess(handle) };
+        // SAFETY: 关闭临时句柄。
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if status < 0 {
+            return Err(super::ProcessError::Signal {
+                pgid: pid as i32,
+                signal: "NtResumeProcess",
+                source: std::io::Error::other(format!("NTSTATUS={status:#x}")),
+            });
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
