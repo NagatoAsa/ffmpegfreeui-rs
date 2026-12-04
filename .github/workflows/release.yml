@@ -113,14 +113,13 @@ jobs:
             *) echo "::error::--version 与 tag 版本不匹配"; exit 1;;
           esac
 
-      - name: Package
+      - name: Stage package
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
           NAME: ${{ matrix.name }}
           TARGET: ${{ matrix.target }}
           BINARY: ${{ matrix.binary }}
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
           pkg="freefui-${VERSION}-${NAME}"
@@ -129,19 +128,46 @@ jobs:
           cp "target/${TARGET}/release/${BINARY}" "dist/${pkg}/"
           cp README.md LICENSE THIRD-PARTY-NOTICES.md "dist/${pkg}/"
           chmod +x "dist/${pkg}/${BINARY}" 2>/dev/null || true
-          if [ "${ARCHIVE}" = "zip" ]; then
-            (cd dist && zip -q -r "../dist-release/${pkg}.zip" "${pkg}")
-            file="dist-release/${pkg}.zip"
-          else
-            tar -C dist -czf "dist-release/${pkg}.tar.gz" "${pkg}"
-            file="dist-release/${pkg}.tar.gz"
-          fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist-release && sha256sum "$(basename "$file")" > "$(basename "$file").sha256")
-          else
-            (cd dist-release && shasum -a 256 "$(basename "$file")" > "$(basename "$file").sha256")
-          fi
-          ls -l dist-release
+
+      - name: Archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          pkg="freefui-${VERSION}-${NAME}"
+          tar -C dist -czf "dist-release/${pkg}.tar.gz" "${pkg}"
+
+      - name: Archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: |
+          $pkg = "freefui-$env:VERSION-$env:NAME"
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist-release/$pkg.zip" -CompressionLevel Optimal
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          for file in *; do
+            case "$file" in
+              *.sha256) continue ;;
+            esac
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file" > "$file.sha256"
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 "$file" > "$file.sha256"
+            else
+              openssl dgst -sha256 -r "$file" > "$file.sha256"
+            fi
+          done
+          ls -l
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
