@@ -3106,14 +3106,14 @@ mod tests {
                 for column in columns.iter_mut() {
                     let response = card(column, |ui| {
                         // 长文本必须用 vertical 布局 + 自动换行/截断，否则会撑宽卡片。
-                        let long = ellipsize(
-                            ui,
-                            "数据目录：/srv/data/freefui",
-                            280.0,
-                            None,
-                        );
+                        let long = ellipsize(ui, "数据目录：/srv/data/freefui", 280.0, None);
                         ui.label(long);
-                        wrapped_label(ui, "这是一段会自自动换行的中文说明文字，用于验证卡片宽度不会被撑开。", egui::Color32::WHITE, 13.0);
+                        wrapped_label(
+                            ui,
+                            "这是一段会自自动换行的中文说明文字，用于验证卡片宽度不会被撑开。",
+                            egui::Color32::WHITE,
+                            13.0,
+                        );
                         let _ = secondary_button(ui, "重新探测能力");
                     });
                     widths.push(response.response.rect.width());

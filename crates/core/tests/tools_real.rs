@@ -44,8 +44,7 @@ fn locate_sample() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-media/sample.mkv");
+    let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-media/sample.mkv");
     candidate.is_file().then_some(candidate)
 }
 

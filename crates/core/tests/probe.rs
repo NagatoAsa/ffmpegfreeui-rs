@@ -357,8 +357,7 @@ fn locate_test_media() -> Option<PathBuf> {
         }
     }
     // crates/core → 项目根 → test-media/sample.mkv
-    let candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-media/sample.mkv");
+    let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-media/sample.mkv");
     if candidate.is_file() {
         return Some(candidate);
     }
