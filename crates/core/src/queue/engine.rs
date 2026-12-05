@@ -5345,8 +5345,12 @@ mod tests {
             wait_until_path(&path, Duration::from_secs(3)),
             "归档后下次保存应重建主文件"
         );
+        // 保存顺序是「主文件 → 备份」；CI 慢盘上主文件刚出现时备份可能尚未 rename 完成，需等待。
         assert!(
-            crate::queue::persistence::queue_backup_path(&path).is_file(),
+            wait_until_path(
+                &crate::queue::persistence::queue_backup_path(&path),
+                Duration::from_secs(3)
+            ),
             "双写：备份文件也应重建"
         );
         let loaded = crate::queue::persistence::load_queue(&data(&dir))
