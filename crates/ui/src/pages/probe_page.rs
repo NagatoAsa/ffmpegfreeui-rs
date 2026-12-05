@@ -288,7 +288,7 @@ fn output_box(
                             }
                             if running {
                                 ui.horizontal(|ui| {
-                                    ui.spinner();
+                                    crate::widgets::spinner(ui);
                                     ui.label(
                                         egui::RichText::new("正在解析…")
                                             .size(theme.font_small)

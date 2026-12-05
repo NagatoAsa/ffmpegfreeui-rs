@@ -179,7 +179,7 @@ pub fn run_app_with_page(
             // 主题：按设置解析（System 读 egui-winit 的系统主题信号，缺省回退深色）。
             let mut theme =
                 crate::theme::Theme::for_mode_ctx(&creation.egui_ctx, state.settings.ui.theme);
-            theme.animations = state.settings.ui.animations;
+            theme.animations = state.settings.ui.animations && state.screenshot.is_none();
             state.theme = theme;
             theme.apply(&creation.egui_ctx, state.scale);
             Ok(Box::new(FreeFuiApp::new(
@@ -858,7 +858,8 @@ impl FreeFuiApp {
     /// 应用主题（启动/设置变化/系统主题变化后调用）。
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let mut theme = crate::theme::Theme::for_mode_ctx(ctx, self.state.settings.ui.theme);
-        theme.animations = self.state.settings.ui.animations;
+        // 截图模式关闭动画，保证首帧就是稳定终态（S1/S2 入场动画不污染截图验收）。
+        theme.animations = self.state.settings.ui.animations && self.state.screenshot.is_none();
         self.state.theme = theme;
         theme.apply(ctx, self.state.scale);
         self.applied_scale = self.state.scale;

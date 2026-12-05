@@ -1147,140 +1147,208 @@ fn run_quality_commands(
             state.finish_file(&path);
             continue;
         }
-        let program = match command.command.program {
-            ToolProgram::Ffmpeg => paths.ffmpeg.clone(),
-            ToolProgram::Ffprobe => paths.ffprobe.clone(),
-        };
-        state.log(format!(
-            "文件：{path}\n项目：{}\n命令行：{} {}",
-            command.metric.label(),
-            program.display(),
-            command.command.argv.join(" ")
-        ));
-        let mut child = match std::process::Command::new(&program)
-            .args(&command.command.argv)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => {
-                state.fail_metric(&path, command.metric, &format!("无法启动 ffmpeg：{error}"));
-                state.finish_file(&path);
-                continue;
-            }
-        };
-        let Some(stderr) = child.stderr.take() else {
-            state.fail_metric(&path, command.metric, "无法读取 ffmpeg 输出");
-            state.finish_file(&path);
-            continue;
-        };
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let reader = std::thread::Builder::new()
-            .name("freefui-quality-stderr".to_owned())
-            .spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                let mut buffer = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            if tx.send(buffer[..count].to_vec()).is_err() {
-                                break;
-                            }
+        let mut attempt_command: &ToolCommand = &command.command;
+        let mut using_fallback = false;
+        loop {
+            let program = match attempt_command.program {
+                ToolProgram::Ffmpeg => paths.ffmpeg.clone(),
+                ToolProgram::Ffprobe => paths.ffprobe.clone(),
+            };
+            state.log(format!(
+                "文件：{path}\n项目：{}\n命令行：{} {}",
+                command.metric.label(),
+                program.display(),
+                attempt_command.argv.join(" ")
+            ));
+            match run_quality_attempt(&program, attempt_command, state, &path, command.metric) {
+                QualityAttemptOutcome::SpawnFailed(error) => {
+                    state.fail_metric(&path, command.metric, &error);
+                    break;
+                }
+                QualityAttemptOutcome::Cancelled => {
+                    cancelled = true;
+                    state.cancel_metric(&path, command.metric);
+                    state.finish_file(&path);
+                    break;
+                }
+                QualityAttemptOutcome::Finished { success, stderr } => {
+                    if success {
+                        let stats_text = quality_stats_text(command);
+                        let result =
+                            quality::parse_stats(command.metric, &stats_text, &stderr, pool);
+                        if result.summary.is_some() {
+                            state.finish_metric(&path, command.metric, &result);
+                            state.log(format!("本项结果：{}", result.summary_text()));
+                            app_bus.notice(
+                                NoticeLevel::Info,
+                                format!(
+                                    "质量评测完成（{}，候选 {}）：{}",
+                                    command.metric.label(),
+                                    command.candidate.display(),
+                                    result.summary_text()
+                                ),
+                            );
+                        } else {
+                            let error = "未能解析评测结果".to_owned();
+                            state.fail_metric(&path, command.metric, &error);
+                            state.log(format!(
+                                "本项结果：{}，{error}",
+                                quality::metric_failure_text(command.metric, &error, true)
+                            ));
+                        }
+                        break;
+                    }
+                    // exit != 0：硬解命令失败后自动用软件解码重试一次；
+                    // 回退也失败才把该项判失败。
+                    if !using_fallback {
+                        if let Some(fallback) = &command.fallback {
+                            state.log("硬解失败，回退软件解码");
+                            // 清掉失败尝试可能留下的部分 stats/JSON，避免回退解析到旧数据。
+                            remove_quality_artifacts(command);
+                            attempt_command = fallback;
+                            using_fallback = true;
+                            continue;
                         }
                     }
+                    let error = last_stderr_error(&stderr);
+                    state.fail_metric(&path, command.metric, &error);
+                    state.log(format!(
+                        "本项结果：{}，{error}",
+                        quality::metric_failure_text(command.metric, &error, true)
+                    ));
+                    break;
                 }
-            });
-        let mut stderr_text = String::new();
-        let mut exit_status = None;
-        loop {
-            if state.cancel_requested() {
-                cancelled = true;
-                let _ = child.kill();
-                break;
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                exit_status = Some(status);
-                break;
-            }
-            while let Ok(chunk) = rx.try_recv() {
-                let text = String::from_utf8_lossy(&chunk).into_owned();
-                stderr_text.push_str(&text);
-                for frames in parse_progress_frames(&text) {
-                    state.set_processed_frames(&path, command.metric, frames);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if let Ok(handle) = reader {
-            let _ = handle.join();
-        }
-        let _ = child.wait();
-        // 进程结束后把剩余 stderr 全部取回（取消时也保留已输出内容）。
-        while let Ok(chunk) = rx.try_recv() {
-            let text = String::from_utf8_lossy(&chunk).into_owned();
-            stderr_text.push_str(&text);
-            for frames in parse_progress_frames(&text) {
-                state.set_processed_frames(&path, command.metric, frames);
             }
         }
         if cancelled {
-            state.cancel_metric(&path, command.metric);
-            state.finish_file(&path);
             break;
-        }
-        let success = exit_status.map(|status| status.success()).unwrap_or(false);
-        let stats_text = command
-            .stats_path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .or_else(|| {
-                command
-                    .vmaf_log_path
-                    .as_ref()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-            })
-            .unwrap_or_default();
-        let result = quality::parse_stats(command.metric, &stats_text, &stderr_text, pool);
-        if success && result.summary.is_some() {
-            state.finish_metric(&path, command.metric, &result);
-            state.log(format!("本项结果：{}", result.summary_text()));
-            app_bus.notice(
-                NoticeLevel::Info,
-                format!(
-                    "质量评测完成（{}，候选 {}）：{}",
-                    command.metric.label(),
-                    command.candidate.display(),
-                    result.summary_text()
-                ),
-            );
-        } else {
-            let error = if success {
-                "未能解析评测结果".to_owned()
-            } else {
-                last_stderr_error(&stderr_text)
-            };
-            state.fail_metric(&path, command.metric, &error);
-            state.log(format!(
-                "本项结果：{}，{error}",
-                quality::metric_failure_text(command.metric, &error, true)
-            ));
         }
         state.finish_file(&path);
         // 清理本命令产物（3FUI 也在结束后删除临时文件）。
-        if let Some(path) = &command.stats_path {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(path) = &command.vmaf_log_path {
-            let _ = std::fs::remove_file(path);
-        }
+        remove_quality_artifacts(command);
     }
     if cancelled {
         state.finish(true, None);
     } else {
         state.finish(false, None);
+    }
+}
+
+/// 单次质量评测命令（主命令或软件回退命令）的执行结果。
+enum QualityAttemptOutcome {
+    /// 无法启动/读取 stderr（不触发回退，直接判该项失败）。
+    SpawnFailed(String),
+    /// 用户取消；已终止子进程。
+    Cancelled,
+    /// 进程结束（`success` 为 exit 0）。
+    Finished { success: bool, stderr: String },
+}
+
+/// 执行一次质量评测命令并收集 stderr/进度；主命令与软件回退共用。
+fn run_quality_attempt(
+    program: &Path,
+    command: &ToolCommand,
+    state: &QualityRunState,
+    path: &str,
+    metric: quality::QualityMetric,
+) -> QualityAttemptOutcome {
+    let mut child = match std::process::Command::new(program)
+        .args(&command.argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return QualityAttemptOutcome::SpawnFailed(format!("无法启动 ffmpeg：{error}"))
+        }
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return QualityAttemptOutcome::SpawnFailed("无法读取 ffmpeg 输出".to_owned());
+    };
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::Builder::new()
+        .name("freefui-quality-stderr".to_owned())
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if tx.send(buffer[..count].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    let mut stderr_text = String::new();
+    let mut exit_status = None;
+    let mut cancelled = false;
+    loop {
+        if state.cancel_requested() {
+            cancelled = true;
+            let _ = child.kill();
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            exit_status = Some(status);
+            break;
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            let text = String::from_utf8_lossy(&chunk).into_owned();
+            stderr_text.push_str(&text);
+            for frames in parse_progress_frames(&text) {
+                state.set_processed_frames(path, metric, frames);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if let Ok(handle) = reader {
+        let _ = handle.join();
+    }
+    let _ = child.wait();
+    // 进程结束后把剩余 stderr 全部取回（取消时也保留已输出内容）。
+    while let Ok(chunk) = rx.try_recv() {
+        let text = String::from_utf8_lossy(&chunk).into_owned();
+        stderr_text.push_str(&text);
+        for frames in parse_progress_frames(&text) {
+            state.set_processed_frames(path, metric, frames);
+        }
+    }
+    if cancelled {
+        return QualityAttemptOutcome::Cancelled;
+    }
+    QualityAttemptOutcome::Finished {
+        success: exit_status.map(|status| status.success()).unwrap_or(false),
+        stderr: stderr_text,
+    }
+}
+
+/// 读取当前命令的 stats/JSON 文本（主命令与回退命令共用路径）。
+fn quality_stats_text(command: &QualityCommand) -> String {
+    command
+        .stats_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .or_else(|| {
+            command
+                .vmaf_log_path
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+        })
+        .unwrap_or_default()
+}
+
+/// 删除本命令的临时 stats/JSON 产物（失败重试前也用于清理部分结果）。
+fn remove_quality_artifacts(command: &QualityCommand) {
+    if let Some(path) = &command.stats_path {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(path) = &command.vmaf_log_path {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1519,6 +1587,235 @@ exit 0
             "PSNR 单元格应完成：{snapshot:?}"
         );
         assert_eq!(snapshot.files[0].cells[0].summary, Some(41.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_runner_retries_software_decode_after_hwaccel_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("freefui-quality-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+for arg in "$@"; do
+  case "$arg" in
+    *stats_file=*)
+      file="${{arg#*stats_file=}}"
+      file="${{file%%:*}}"
+      printf 'n:1 psnr_avg:40.000000\n' > "$file"
+      ;;
+  esac
+done
+case " $* " in
+  *" -hwaccel auto "*)
+    echo 'hardware decode failed' >&2
+    exit 1
+    ;;
+esac
+printf 'average:41.000000\n' >&2
+exit 0
+"#,
+            invocations.display()
+        );
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
+        let fake_ffprobe = dir.join("ffprobe");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![quality::QualityMetric::Psnr],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: false,
+        };
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        for _ in 0..100 {
+            snapshot = state.snapshot();
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        assert_eq!(
+            snapshot.files[0].cells[0].state,
+            QualityCellState::Done,
+            "软件回退成功后 PSNR 应完成：{snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.files[0].cells[0].summary,
+            Some(41.0),
+            "应按软件回退命令的结果计分：{snapshot:?}"
+        );
+        assert!(
+            snapshot
+                .log
+                .iter()
+                .any(|line| line == "硬解失败，回退软件解码"),
+            "日志应说明硬解失败回退：{:?}",
+            snapshot.log
+        );
+        let invocations = std::fs::read_to_string(&invocations).expect("读取调用记录");
+        // AppToolsHost 构造时可能用同一 ffmpeg 扫描 `-filters`，只统计质量评测调用。
+        let calls: Vec<&str> = invocations
+            .lines()
+            .filter(|line| line.contains("-lavfi"))
+            .collect();
+        assert_eq!(calls.len(), 2, "应先硬解失败再软件重试一次：{invocations}");
+        assert!(calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        assert!(calls[1].contains("-hwaccel none"), "{}", calls[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_runner_cuda_vmaf_falls_back_to_software_decode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "freefui-quality-cuda-fallback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+for arg in "$@"; do
+  case "$arg" in
+    *log_path=*)
+      file="${{arg#*log_path=}}"
+      file="${{file%%:*}}"
+      printf '{{"frames":[],"pooled_metrics":{{"vmaf":{{"mean":90.5}}}}}}' > "$file"
+      ;;
+  esac
+done
+case " $* " in
+  *" -hwaccel cuda "*)
+    echo 'CUDA hardware decode failed' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+            invocations.display()
+        );
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
+        let fake_ffprobe = dir.join("ffprobe");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![quality::QualityMetric::Vmaf],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: true,
+        };
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        for _ in 0..100 {
+            snapshot = state.snapshot();
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        assert_eq!(
+            snapshot.files[0].cells[2].state,
+            QualityCellState::Done,
+            "CUDA 失败后软件回退应完成 VMAF：{snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.files[0].cells[2].summary,
+            Some(90.5),
+            "应按软件回退的 JSON 计分：{snapshot:?}"
+        );
+        assert!(
+            snapshot
+                .log
+                .iter()
+                .any(|line| line == "硬解失败，回退软件解码"),
+            "日志应说明硬解失败回退：{:?}",
+            snapshot.log
+        );
+        let invocations = std::fs::read_to_string(&invocations).expect("读取调用记录");
+        // AppToolsHost 构造时可能用同一 ffmpeg 扫描 `-filters`，只统计质量评测调用。
+        let calls: Vec<&str> = invocations
+            .lines()
+            .filter(|line| line.contains("-lavfi"))
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "应先 CUDA 硬解失败再软件重试一次：{invocations}"
+        );
+        assert!(calls[0].contains("-hwaccel cuda"), "{}", calls[0]);
+        assert!(calls[0].contains("libvmaf_cuda="), "{}", calls[0]);
+        assert!(calls[1].contains("-hwaccel none"), "{}", calls[1]);
+        assert!(calls[1].contains("libvmaf="), "{}", calls[1]);
+        assert!(!calls[1].contains("libvmaf_cuda"), "{}", calls[1]);
+        assert!(!calls[1].contains("scale_cuda"), "{}", calls[1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,7 +11,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**当前版本：v0.6.7**
+**当前版本：v0.6.8**
 
 ## 功能特性
 
@@ -111,9 +111,9 @@ scripts/e2e.sh               # 无窗口端到端自检（真实 ffmpeg）
 scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screenshots/）
 ```
 
-**v0.6.7 验收基线**：`test --workspace` **1004 passed / 0 failed / 6 ignored**；`fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；
-e2e 7 段全绿；release 二进制 **43,891,608 字节（≈41.9 MiB）**（`FreeFUI 0.6.7`），release `--self-test` **7.5s** 全通过；
-**40 页**深色截图矩阵 + **6 张**浅色截图（已按 v0.6.7 重拍）。
+**v0.6.8 验收基线**：`test --workspace` **1038 passed / 0 failed / 6 ignored**；`fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；
+e2e 7 段全绿；release 二进制 **44,125,408 字节（≈42.1 MiB）**（`FreeFUI 0.6.8`），release `--self-test` **7.5s** 全通过；
+**40 页**深色截图矩阵 + **6 张**浅色截图（已按 v0.6.8 重拍）。
 
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
@@ -176,6 +176,18 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.6.8**（2026-12-05，持久化/日志/质量评测/UI 打磨）：
+  - **R8 队列 journal v2**：持久化从全量快照双写升级为「检查点 + 增量 journal」（自有格式标识与英文 schema），
+    仅追加变化任务；增量 ≥ max(4 MiB, 检查点) 时压缩；保留旧全量 JSON 兼容、主/备择新、尾截断忽略、
+    `.corrupt-*` 归档与既有可靠性语义，显著降低持续写盘。
+  - **R9 单窗多任务 Tab**：任务日志窗口支持多任务 Tab（打开/切换/关闭、每 Tab 独立缓存/显示模式/滚动），
+    适配层支持同时请求/缓存多个任务日志；多 viewport 仍留待后续。
+  - **R10 质量评测硬解回退**：普通指标输入侧 `-hwaccel auto`，失败自动 `-hwaccel none` 重试；CUDA VMAF
+    失败自动回退软件 `libvmaf`；修正 libvmaf_cuda 输入像素格式 `yuv444p16le`。
+  - **LakeUI S1–S3 UI 打磨**：导航/勾选/开关过渡动效（跟随主题动画开关）、浮层/模态入场淡入、
+    spinner 改为 33ms 重绘节流；截图模式自动关闭动画保证首帧稳定。
+  - **验证**：test **1038 passed / 0 failed / 6 ignored**；fmt/clippy 0；e2e 7 段全绿；release
+    **44,125,408 字节（≈42.1 MiB）**（`FreeFUI 0.6.8`）、self-test **7.5s**；40 页深色 + 6 张浅色已重拍。
 - **v0.6.7**（2026-12-04，Windows 支持 + 跨平台发布）：
   - **Windows 平台支持**：进程控制改为跨平台实现——Windows 用 **Job Object**（`KILL_ON_JOB_CLOSE`）终止整棵
     进程树、ntdll `NtSuspendProcess/NtResumeProcess` 暂停/恢复、后台子进程 `CREATE_NO_WINDOW` 隐藏控制台；

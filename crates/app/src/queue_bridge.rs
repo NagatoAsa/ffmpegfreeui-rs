@@ -5,12 +5,13 @@
 //!   `QueueUiSnapshot`（每帧调用，全部走内存缓存，无阻塞 IO）；
 //! - `send()`：`QueueUiCommand` → 引擎 `QueueCommand`（通过 [`QueueWiring`] 语义化方法）；
 //! - 引擎 `QueueEvent::TaskLog` 由事件转发线程推入本桥的按任务日志缓冲，供
-//!   `RequestLog(id)` 打开日志窗口时读取全量有界日志；
+//!   `RequestLog(id)` 打开日志窗口时读取全量有界日志；R9 起支持同时请求多个任务
+//!   （`requested_logs`），快照按 task_id 提供 `logs` 映射供单窗口多 Tab 展示；
 //! - 3FUI 6.5.2 对齐：视图参数总览（`preset::overview::render_overview`）、实际命令行
 //!   （步骤快照/设置进程名）、大小超输入标记、暂停冻结耗时、完成 `(xx%)`、
 //!   最新原始日志行（仅运行/暂停/错误）、按 `log_keep` 限制的日志缓冲与结构版本重建。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,12 +51,36 @@ struct BridgeState {
     progress: HashMap<String, Progress>,
     /// 运行中任务的本地耗时（暂停时冻结）。
     timers: HashMap<String, ElapsedTracker>,
-    requested_log: Option<String>,
+    /// 已请求日志的任务 id（R9 多 Tab：可同时查看多个任务；`RequestLog` 幂等插入）。
+    requested_logs: BTreeSet<String>,
     /// 任务级展示缓存（命令行/参数总览/预设 JSON；按修订号失效）。
     task_cache: HashMap<String, TaskUiCache>,
     /// 性能计数器采样器（仅日志窗口打开时惰性创建）。
     monitor: Option<Monitor>,
-    last_performance: Option<(String, Instant, QueuePerformanceUi)>,
+    /// 按任务 id 的性能计数器缓存（1s 节流；多 Tab 各自采样）。
+    last_performance: HashMap<String, (Instant, QueuePerformanceUi)>,
+}
+
+impl BridgeState {
+    /// 请求任务日志（幂等；首次请求清掉该任务性能缓存以便立即采样）。
+    fn request_log(&mut self, task_id: impl Into<String>) {
+        let task_id = task_id.into();
+        if self.requested_logs.insert(task_id.clone()) {
+            self.last_performance.remove(&task_id);
+        }
+    }
+
+    /// 关闭单个任务日志（其它已请求任务不受影响）。
+    fn close_log_task(&mut self, task_id: &str) {
+        self.requested_logs.remove(task_id);
+        self.last_performance.remove(task_id);
+    }
+
+    /// 关闭全部任务日志（日志窗口关闭）。
+    fn close_logs(&mut self) {
+        self.requested_logs.clear();
+        self.last_performance.clear();
+    }
 }
 
 #[derive(Default)]
@@ -222,20 +247,6 @@ impl UiQueueBridge {
         }
     }
 
-    fn task_log_ui(&self, task_id: &str, task_name: &str) -> Option<QueueLogUi> {
-        let mut state = self.state.lock().ok()?;
-        let performance = self.performance_ui(None, &mut state);
-        let cache = state.logs.get(task_id)?;
-        Some(QueueLogUi {
-            task_id: task_id.to_owned(),
-            task_name: task_name.to_owned(),
-            version: cache.version,
-            structure_version: cache.structure_version,
-            entries: cache.entries.iter().cloned().collect(),
-            performance,
-        })
-    }
-
     /// 任务性能计数器（3FUI `更新任务性能计数器`；1s 节流，仅日志窗口打开时采样）。
     fn performance_ui(
         &self,
@@ -258,8 +269,8 @@ impl UiQueueBridge {
             };
         };
         let task_id = summary.id.as_str().to_owned();
-        if let Some((cached_id, at, ui)) = &state.last_performance {
-            if cached_id == &task_id && at.elapsed() < Duration::from_secs(1) {
+        if let Some((at, ui)) = state.last_performance.get(&task_id) {
+            if at.elapsed() < Duration::from_secs(1) {
                 return ui.clone();
             }
         }
@@ -288,7 +299,9 @@ impl UiQueueBridge {
                 ..QueuePerformanceUi::default()
             },
         };
-        state.last_performance = Some((task_id, Instant::now(), ui.clone()));
+        state
+            .last_performance
+            .insert(task_id, (Instant::now(), ui.clone()));
         ui
     }
 
@@ -377,29 +390,45 @@ impl QueueBridge for UiQueueBridge {
             );
             tasks.push(task);
         }
-        let requested = state.requested_log.clone();
-        let performance = requested.as_deref().and_then(|task_id| {
-            summaries
-                .iter()
-                .find(|summary| summary.id.as_str() == task_id)
-                .map(|summary| self.performance_ui(Some(summary), &mut state))
-        });
+        // R9：清理已不在队列中的请求（任务移除后不再保留过期请求与性能缓存）。
+        let present: HashSet<String> = summaries
+            .iter()
+            .map(|summary| summary.id.as_str().to_owned())
+            .collect();
+        let stale: Vec<String> = state
+            .requested_logs
+            .iter()
+            .filter(|task_id| !present.contains(task_id.as_str()))
+            .cloned()
+            .collect();
+        for task_id in stale {
+            state.close_log_task(&task_id);
+        }
+        // 只给已请求任务采集性能计数器（多 Tab 各自 1s 节流）。
+        let mut performance: HashMap<String, QueuePerformanceUi> = HashMap::new();
+        for summary in &summaries {
+            let task_id = summary.id.as_str();
+            if state.requested_logs.contains(task_id) {
+                performance.insert(
+                    task_id.to_owned(),
+                    self.performance_ui(Some(summary), &mut state),
+                );
+            }
+        }
+        let logs = assemble_logs(&state.requested_logs, &summaries, &state, &performance);
+        // 兼容单日志字段：取第一个已请求任务（既有单日志调用方/截图与测试使用）。
+        let log = state
+            .requested_logs
+            .iter()
+            .next()
+            .and_then(|task_id| logs.get(task_id).cloned());
         let stats = freefui_ui::pages::queue::QueueStats::from_tasks(&tasks);
         drop(state);
-        let log = requested.as_deref().and_then(|task_id| {
-            let summary = summaries
-                .iter()
-                .find(|summary| summary.id.as_str() == task_id)?;
-            let mut log = self.task_log_ui(task_id, &summary.name)?;
-            if let Some(performance) = performance {
-                log.performance = performance;
-            }
-            Some(log)
-        });
         QueueUiSnapshot {
             tasks,
             stats,
             log,
+            logs,
             input_paths,
             presets,
             progress_texts,
@@ -436,13 +465,17 @@ impl QueueBridge for UiQueueBridge {
             }
             QueueUiCommand::RequestLog(id) => {
                 if let Ok(mut state) = self.state.lock() {
-                    state.requested_log = Some(id);
-                    state.last_performance = None;
+                    state.request_log(id);
+                }
+            }
+            QueueUiCommand::CloseLogTask(id) => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.close_log_task(&id);
                 }
             }
             QueueUiCommand::CloseLog => {
                 if let Ok(mut state) = self.state.lock() {
-                    state.requested_log = None;
+                    state.close_logs();
                 }
             }
         }
@@ -772,6 +805,46 @@ fn format_log_time(time: SystemTime) -> String {
     freefui_core::queue::log::format_wall_time_hms(time)
 }
 
+/// 由桥缓存生成单个任务日志快照。
+///
+/// 已请求但尚未产生日志的任务返回空日志（版本 0），UI 据此区分「加载中」（快照无该任务）
+/// 与「该任务暂无日志」（已请求、空内容），不会一直停在加载态。
+fn task_log_ui_from(state: &BridgeState, task_id: &str, task_name: &str) -> QueueLogUi {
+    let cache = state.logs.get(task_id);
+    QueueLogUi {
+        task_id: task_id.to_owned(),
+        task_name: task_name.to_owned(),
+        version: cache.map_or(0, |cache| cache.version),
+        structure_version: cache.map_or(0, |cache| cache.structure_version),
+        entries: cache
+            .map(|cache| cache.entries.iter().cloned().collect())
+            .unwrap_or_default(),
+        performance: QueuePerformanceUi::default(),
+    }
+}
+
+/// 组装按任务 id 的日志快照（R9 多 Tab）：仅包含「已请求且仍在队列中」的任务。
+fn assemble_logs(
+    requested: &BTreeSet<String>,
+    summaries: &[TaskSummary],
+    state: &BridgeState,
+    performance: &HashMap<String, QueuePerformanceUi>,
+) -> HashMap<String, QueueLogUi> {
+    let mut logs = HashMap::with_capacity(requested.len());
+    for task_id in requested {
+        let Some(summary) = summaries
+            .iter()
+            .find(|summary| summary.id.as_str() == task_id)
+        else {
+            continue;
+        };
+        let mut log = task_log_ui_from(state, task_id, &summary.name);
+        log.performance = performance.get(task_id).cloned().unwrap_or_default();
+        logs.insert(task_id.clone(), log);
+    }
+    logs
+}
+
 #[cfg(test)]
 #[cfg(test)]
 mod tests {
@@ -783,6 +856,7 @@ mod tests {
     use crate::queue_wiring::QueueRuntime;
     use freefui_core::preset::PresetV6;
     use freefui_core::settings::{DataPaths, Settings};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -842,6 +916,13 @@ mod tests {
             preset: None,
             command_line_args: None,
         }
+    }
+
+    fn summary_for_id(id: &str, state: TaskState) -> TaskSummary {
+        let mut summary = summary_for(state);
+        summary.id = freefui_core::queue::TaskId::from_string(id);
+        summary.name = format!("任务 {id}");
+        summary
     }
 
     fn log_entry(seq: u64, text: &str) -> LogEntry {
@@ -904,6 +985,89 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["e", "f"]
         );
+    }
+
+    /// R9：多任务日志请求幂等、可单独关闭；`CloseLog` 清空全部。
+    #[test]
+    fn requested_logs_support_multiple_tasks_and_individual_close() {
+        let mut state = BridgeState::default();
+        state.request_log("task-a");
+        state.request_log("task-b");
+        // 同一任务重复请求幂等。
+        state.request_log("task-a");
+        assert_eq!(
+            state.requested_logs.iter().cloned().collect::<Vec<_>>(),
+            vec!["task-a".to_owned(), "task-b".to_owned()]
+        );
+        // 关闭单个 Tab：只移除该任务，其它任务继续请求。
+        state.close_log_task("task-a");
+        assert_eq!(state.requested_logs.len(), 1);
+        assert!(state.requested_logs.contains("task-b"));
+        // 关闭整个窗口：清空全部请求。
+        state.close_logs();
+        assert!(state.requested_logs.is_empty());
+    }
+
+    /// R9：`snapshot.logs` 同时提供多个已请求任务的日志；未请求任务不进入快照。
+    #[test]
+    fn multiple_requested_logs_are_assembled_per_task() {
+        let mut state = BridgeState::default();
+        state.request_log("task-a");
+        state.request_log("task-b");
+        let mut cache_a = TaskLogCache::default();
+        apply_log_event(&mut cache_a, &[log_entry(1, "a-log")], 3, 1, true, 0);
+        let mut cache_b = TaskLogCache::default();
+        apply_log_event(&mut cache_b, &[log_entry(1, "b-log")], 2, 1, true, 0);
+        state.logs.insert("task-a".to_owned(), cache_a);
+        state.logs.insert("task-b".to_owned(), cache_b);
+        // task-c 有缓存但未请求：不进入快照（避免为未打开 Tab 复制日志）。
+        let mut cache_c = TaskLogCache::default();
+        apply_log_event(&mut cache_c, &[log_entry(1, "c-log")], 1, 1, true, 0);
+        state.logs.insert("task-c".to_owned(), cache_c);
+        let summaries = vec![
+            summary_for_id("task-a", TaskState::Running),
+            summary_for_id("task-b", TaskState::Error),
+            summary_for_id("task-c", TaskState::Completed),
+        ];
+        let mut performance = HashMap::new();
+        performance.insert(
+            "task-a".to_owned(),
+            QueuePerformanceUi {
+                cpu_percent: Some(12.5),
+                ..QueuePerformanceUi::default()
+            },
+        );
+        let logs = assemble_logs(&state.requested_logs, &summaries, &state, &performance);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs["task-a"].entries[0].text, "a-log");
+        assert_eq!(logs["task-a"].task_name, "任务 task-a");
+        assert_eq!(logs["task-b"].entries[0].text, "b-log");
+        assert_eq!(logs["task-a"].version, 3);
+        assert_eq!(
+            logs["task-a"].performance.cpu_percent,
+            Some(12.5),
+            "性能计数器按任务填充"
+        );
+        assert!(!logs.contains_key("task-c"), "未请求任务不得进入日志快照");
+        // 单独关闭 a 后只保留 b。
+        state.close_log_task("task-a");
+        let logs = assemble_logs(&state.requested_logs, &summaries, &state, &performance);
+        assert_eq!(
+            logs.keys().cloned().collect::<Vec<_>>(),
+            vec!["task-b".to_owned()]
+        );
+    }
+
+    /// R9：已请求但尚无日志数据的任务返回空日志（UI 显示「暂无日志」而非一直加载）。
+    #[test]
+    fn requested_log_without_cache_is_empty_not_missing() {
+        let state = BridgeState::default();
+        let log = task_log_ui_from(&state, "task-a", "任务 A");
+        assert_eq!(log.task_id, "task-a");
+        assert_eq!(log.task_name, "任务 A");
+        assert_eq!(log.version, 0);
+        assert_eq!(log.structure_version, 0);
+        assert!(log.entries.is_empty());
     }
 
     /// C-17：对话框/拖放目录递归展开（3FUI Directory.GetFiles AllDirectories）。

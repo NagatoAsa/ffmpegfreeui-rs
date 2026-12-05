@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.6.7）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.6.8）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -109,12 +109,23 @@
 
 ## 10. 验证与证据
 
-- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-04 基线 **1004 passed / 0 failed / 6 ignored**（v0.6.7）。
+- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-05 基线 **1038 passed / 0 failed / 6 ignored**（v0.6.8）。
 - 截图：40 页深色矩阵（`docs/screenshots/page-*.png`、`param-*.png`、`settings-*.png`、`tools-*.png` 等）
   + 6 张浅色主题截图；详细说明见 [TESTING.md](TESTING.md)。
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.6.8（持久化 journal / 多任务日志 Tab / 硬解回退 / UI 打磨）
+
+- **R8 队列 journal v2**：检查点 + 增量 journal、4 MiB/检查点压缩阈值、主/备择新、尾截断忽略、旧全量 JSON
+  兼容重建、`.corrupt-*` 归档保留；稳态只追加变化任务，降低写放大。
+- **R9 单窗多任务 Tab**：日志窗口多任务 Tab（独立缓存/显示模式/滚动），适配层多任务日志请求；多 viewport 后续。
+- **R10 质量评测硬解优先/回退**：`-hwaccel auto` → 失败回退 `-hwaccel none`；CUDA VMAF 失败回退软件
+  `libvmaf`；CUDA 输入像素格式修正为 `yuv444p16le`（CUDA 实机待验证）。
+- **LakeUI S1–S3**：导航/勾选/开关过渡、浮层/模态入场淡入、spinner 33ms 节流；截图模式关闭动画。
+- **验证**：**1038 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；release **44,125,408 字节**
+  （`FreeFUI 0.6.8`）、self-test 7.5s；40 页深色 + 6 张浅色已重拍。
 
 ### v0.6.7（Windows 支持 + 跨平台发布）
 
@@ -134,7 +145,7 @@
   dnxhd/mpeg2video/qoi；内置预设 x264 8bit/10bit 拆分；旧预设未知值兼容。
 - **R7 队列日志**：进度日志独立上限（0/100/200/300，默认关闭）、「进度日志」模式、单行截断。
 - **R6 错误引导**：队列失败/ffmpeg 缺失引导 + 今日/本月/永久免打扰（与永久「不再提示」共存）。
-- **未做**：R8 journal v2、R9 每任务窗口、R10 硬解回退（后置）；LakeUI 不跟进。
+- **未做（v0.6.8 已完成 R8/R9 第一步/R10）**：R8 journal v2、R9 每任务窗口、R10 硬解回退；LakeUI 不跟进。
 - **验证**：`test --workspace` **1004 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；
   release **43,892,208 字节**（`FreeFUI 0.6.6`）、self-test 7.6s；40 页深色矩阵 + 6 张浅色截图已重拍。
 

@@ -24,7 +24,7 @@ scripts/screenshot.sh --all artifacts/screenshots        # 40 页截图矩阵（
 | 集成测试 | `crates/*/tests/*.rs` | 跨模块链路；黄金快照在 `crates/core/tests/golden/` |
 | 真实外部程序 | `FREEFUI_TEST_*` 环境变量门控 | 调用本机 ffmpeg/ffprobe；默认不跑，普通 `cargo test` 不依赖外部程序 |
 | 无窗口自检（e2e） | `scripts/e2e.sh` | 命令生成 → 编码队列 → 质量评测 → 比特率 → 混流 → 抽流 全链路 |
-| 截图矩阵 | `scripts/screenshot.sh --all` | 40 页深色 + 6 张浅色；用于人工检查中文排版/主题/布局 |
+| 截图矩阵 | `scripts/screenshot.sh --all` | 40 页深色 + 6 张浅色；用于人工检查中文排版/主题/布局（v0.6.8 起任务日志窗口含多任务 Tab） |
 | 发布前检查 | 见 §6 | release 构建 + 二进制冒烟 + 体积/启动时间 + 跨平台编译检查 |
 
 真实外部程序测试的环境变量（示例）：
@@ -113,7 +113,13 @@ target/release/freefui --self-test artifacts/self-test
 # 5) 截图矩阵（发布版 UI 变化时）
 FREEFUI_BACKEND=x11 scripts/screenshot.sh --all docs/screenshots
 
-# 6) 跨平台编译检查（CI 的 cross-check job 自动执行；本机需先 rustup target add）
+# 6) 新增能力回归（v0.6.8：journal / 多任务 Tab / 硬解回退）
+cargo test -p freefui-core queue::
+cargo test -p freefui-ui queue_log::
+cargo test -p freefui-core tools::quality
+cargo test -p freefui-app tool_host
+
+# 7) 跨平台编译检查（CI 的 cross-check job 自动执行；本机需先 rustup target add）
 cargo check --workspace --target x86_64-pc-windows-msvc
 cargo check --workspace --target aarch64-pc-windows-msvc
 cargo check --workspace --target aarch64-unknown-linux-gnu
@@ -129,5 +135,8 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 - GPU 监控为系统级尽力而为：NVIDIA（`nvidia-smi`）/AMD（`sysfs`）/Intel（i915/xe sysfs + fdinfo）；
   无 GPU 时降级；未做进程级/每引擎拆分。
 - VMAF 分数依赖本机 FFmpeg 构建与模型文件；v0.6.6 起对齐方式为等比缩放+补黑、取段为精准 seek，
-  与旧版本成绩不可直接比较。
+  与旧版本成绩不可直接比较；v0.6.8 起质量评测默认硬解优先，失败自动回退软件解码（CUDA 路径待实机验证）。
+- 队列持久化 v0.6.8 起为「检查点 + 增量 journal」；旧版全量 JSON 会在下次保存时自动重建，无需手工迁移。
+- 任务日志窗口 v0.6.8 起为单窗多任务 Tab；每任务独立多 viewport 尚未实现。
+- 导航/勾选/开关过渡与浮层/模态入场动画受设置「动画」开关控制；`--screenshot` 截图模式强制关闭动画。
 - 播放器使用外部 `ffplay`/`mpv`，不嵌入窗口。

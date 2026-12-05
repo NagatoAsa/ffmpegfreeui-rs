@@ -3,9 +3,15 @@
 //! 对照 3FUI 6.6.6（`250a15a` / `2b7cbd5` / `7c6c99f`）：
 //! ```text
 //! ffmpeg -hide_banner -nostdin -probesize 50M [-copyts -start_at_zero] \
-//!   [-ss <秒> -noaccurate_seek] -i "<dist>" [-ss <秒> -noaccurate_seek] -i "<ref>" \
+//!   [-hwaccel auto] [-ss <秒> -noaccurate_seek] -i "<dist>" \
+//!   [-hwaccel auto] [-ss <秒> -noaccurate_seek] -i "<ref>" \
 //!   -frames:v <N> -lavfi "<graph>" -f null -
 //! ```
+//! 输入硬解优先：普通指标两路各 `-hwaccel auto`；CUDA VMAF 用
+//! `-hwaccel cuda -hwaccel_output_format cuda`（滤镜用 `libvmaf_cuda`，高位深
+//! 输入统一 `yuv444p16le`）。主命令 exit != 0 时执行器自动执行 planner 预生成的
+//! 软件回退命令一次（`-hwaccel none`；CUDA VMAF 改为 `libvmaf` 软件图、无
+//! `scale_cuda`），回退成功按回退结果计分，回退也失败才判该项失败。
 //! 起点 >0 时对两路输入做快速 seek，再用 `-copyts -start_at_zero` 保留时间戳、
 //! 滤镜侧 `settb=AVTB,trim=start_pts=<微秒>,setpts=PTS-STARTPTS` 精确裁掉关键帧预滚；
 //! 起点为 0 时不 seek（并保留旧的 `-r <源帧率>` 输入帧率参数）。
@@ -771,6 +777,11 @@ pub struct QualityCommand {
     pub candidate: PathBuf,
     /// 可执行命令。
     pub command: ToolCommand,
+    /// 软件解码回退命令：硬解命令 exit != 0 时由执行器重试一次。
+    ///
+    /// 普通指标回退为 `-hwaccel none`（滤镜图不变）；CUDA VMAF 回退为软件
+    /// `libvmaf` 滤镜图（无 CUDA hwaccel/`scale_cuda`）。预失败项为 `None`。
+    pub fallback: Option<ToolCommand>,
     /// 逐帧 stats 文件（PSNR/SSIM/XPSNR；VMAF 为 `None`）。
     pub stats_path: Option<PathBuf>,
     /// VMAF JSON 日志（仅 VMAF）。
@@ -799,11 +810,92 @@ impl QualityCommand {
             metric,
             candidate,
             command: ToolCommand::new(ToolProgram::Ffmpeg, Vec::new(), description, None),
+            fallback: None,
             stats_path: None,
             vmaf_log_path: None,
             prefailed: Some(error.into()),
         }
     }
+}
+
+/// 质量评测输入解码方式：普通指标硬解优先、失败回退软件；CUDA VMAF 主命令
+/// 使用 CUDA 硬解，回退命令使用软件解码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareDecode {
+    /// `-hwaccel cuda -hwaccel_output_format cuda`（仅 CUDA VMAF 主命令）。
+    Cuda,
+    /// `-hwaccel auto`（普通指标主命令）。
+    Auto,
+    /// `-hwaccel none`（回退命令）。
+    Software,
+}
+
+impl HardwareDecode {
+    /// 追加到每路输入 `-i` 前的硬解参数。
+    fn append_input_options(self, argv: &mut Vec<String>) {
+        match self {
+            Self::Cuda => argv.extend([
+                "-hwaccel".to_string(),
+                "cuda".to_string(),
+                "-hwaccel_output_format".to_string(),
+                "cuda".to_string(),
+            ]),
+            Self::Auto => argv.extend(["-hwaccel".to_string(), "auto".to_string()]),
+            Self::Software => argv.extend(["-hwaccel".to_string(), "none".to_string()]),
+        }
+    }
+}
+
+/// 一条指标命令的 argv（不含滤镜图构建，图由调用方按主/回退分别传入）。
+#[allow(clippy::too_many_arguments)]
+fn quality_command_argv(
+    job: &QualityJob,
+    candidate: &Path,
+    candidate_fps: f64,
+    reference_fps: f64,
+    graph: &str,
+    frames: u64,
+    decode: HardwareDecode,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "-hide_banner".to_string(),
+        "-nostdin".to_string(),
+        "-probesize".to_string(),
+        "50M".to_string(),
+    ];
+    // 3FUI `追加FFMetrics输入参数`：起点 >0 时输入侧快速 seek + 原始时间戳，
+    // 有 seek 时不再写 `-r`（避免重置输入帧率破坏时间戳）。
+    let seek_seconds = seek_seconds_text(job.start);
+    if !seek_seconds.is_empty() {
+        argv.push("-copyts".to_string());
+        argv.push("-start_at_zero".to_string());
+    }
+    // 输入参数顺序：distorted → reference，每路硬解优先（或回退软件解码）。
+    for (path, fps) in [(candidate, candidate_fps), (&job.reference, reference_fps)] {
+        decode.append_input_options(&mut argv);
+        if !seek_seconds.is_empty() {
+            argv.push("-ss".to_string());
+            argv.push(seek_seconds.clone());
+            argv.push("-noaccurate_seek".to_string());
+        } else if fps.is_finite() && fps > 0.0 {
+            argv.push("-r".to_string());
+            argv.push(format!("{fps:.2}"));
+        }
+        argv.push("-i".to_string());
+        argv.push(path_arg(path));
+    }
+    if frames > 0 {
+        argv.push("-frames:v".to_string());
+        argv.push(frames.to_string());
+    }
+    argv.extend([
+        "-lavfi".to_string(),
+        graph.to_owned(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ]);
+    argv
 }
 
 /// 一个指标的结果。
@@ -989,52 +1081,58 @@ pub fn plan_jobs_with_vmaf_error(
                 }
                 Err(error) => return Err(error),
             };
-            let mut argv: Vec<String> = vec![
-                "-hide_banner".to_string(),
-                "-nostdin".to_string(),
-                "-probesize".to_string(),
-                "50M".to_string(),
-            ];
-            // 3FUI `追加FFMetrics输入参数`：起点 >0 时输入侧快速 seek + 原始时间戳，
-            // 有 seek 时不再写 `-r`（避免重置输入帧率破坏时间戳）。
-            let seek_seconds = seek_seconds_text(job.start);
-            if !seek_seconds.is_empty() {
-                argv.push("-copyts".to_string());
-                argv.push("-start_at_zero".to_string());
-            }
-            // 输入参数顺序：distorted → reference，每路可带 CUDA 硬件解码。
-            for (path, fps) in [
-                (&candidate.path, candidate_fps),
-                (&job.reference, reference_fps),
-            ] {
-                if use_cuda {
-                    argv.push("-hwaccel".to_string());
-                    argv.push("cuda".to_string());
-                    argv.push("-hwaccel_output_format".to_string());
-                    argv.push("cuda".to_string());
+            // 软件回退图：普通指标复用同一图（仅硬解参数不同）；CUDA VMAF
+            // 重新构建 software 图（`libvmaf`、去掉 CUDA hwaccel/`scale_cuda`）。
+            let fallback_graph = if use_cuda {
+                match build_filter_graph(
+                    job,
+                    *metric,
+                    reference_video,
+                    candidate_video,
+                    &vmaf_model,
+                    stats_path.as_deref(),
+                    vmaf_log_path.as_deref(),
+                    threads,
+                    false,
+                ) {
+                    Ok(graph) => graph,
+                    Err(error) if *metric == QualityMetric::Vmaf => {
+                        commands.push(QualityCommand::prefailed(
+                            *metric,
+                            candidate.path.clone(),
+                            error.to_string(),
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
-                if !seek_seconds.is_empty() {
-                    argv.push("-ss".to_string());
-                    argv.push(seek_seconds.clone());
-                    argv.push("-noaccurate_seek".to_string());
-                } else if fps.is_finite() && fps > 0.0 {
-                    argv.push("-r".to_string());
-                    argv.push(format!("{fps:.2}"));
-                }
-                argv.push("-i".to_string());
-                argv.push(path_arg(path));
-            }
-            if frames > 0 {
-                argv.push("-frames:v".to_string());
-                argv.push(frames.to_string());
-            }
-            argv.extend([
-                "-lavfi".to_string(),
-                graph,
-                "-f".to_string(),
-                "null".to_string(),
-                "-".to_string(),
-            ]);
+            } else {
+                graph.clone()
+            };
+            let main_decode = if use_cuda {
+                HardwareDecode::Cuda
+            } else {
+                HardwareDecode::Auto
+            };
+            let argv = quality_command_argv(
+                job,
+                &candidate.path,
+                candidate_fps,
+                reference_fps,
+                &graph,
+                frames,
+                main_decode,
+            );
+            // 硬解失败时执行器自动重试一次；回退命令复用同一统计路径。
+            let fallback_argv = quality_command_argv(
+                job,
+                &candidate.path,
+                candidate_fps,
+                reference_fps,
+                &fallback_graph,
+                frames,
+                HardwareDecode::Software,
+            );
             let description = if frames > 0 {
                 format!(
                     "质量评测 {}：{}（开始 {:.2}s，{} 帧{}）",
@@ -1052,10 +1150,17 @@ pub fn plan_jobs_with_vmaf_error(
                     if use_cuda { "，CUDA" } else { "" }
                 )
             };
+            let fallback_description = format!("{description}（软件解码回退）");
             commands.push(QualityCommand {
                 metric: *metric,
                 candidate: candidate.path.clone(),
                 command: ToolCommand::new(ToolProgram::Ffmpeg, argv, description, None),
+                fallback: Some(ToolCommand::new(
+                    ToolProgram::Ffmpeg,
+                    fallback_argv,
+                    fallback_description,
+                    None,
+                )),
                 stats_path,
                 vmaf_log_path,
                 prefailed: None,
@@ -1479,15 +1584,15 @@ fn has_odd_size((width, height): (u32, u32)) -> bool {
 
 /// 4:4:4 回退像素格式（3FUI 的深度规则）。
 ///
-/// CUDA 保持现有 `yuv444p16`（libvmaf_cuda 只接受 420p/444p16 CUDA 帧）；
-/// `yuv444p16le` 的 CUDA 修正属后续硬解批次。
+/// CUDA 固定 `yuv444p16le`（libvmaf_cuda 的输入格式；3FUI `250a15a`）；
+/// 非 CUDA 按位深选择 `yuv444p`/`yuv444p10le`/`yuv444p12le`/`yuv444p16le`。
 fn vmaf_444_pixel_format(
     final_format: Option<&str>,
     reference_format: Option<&str>,
     use_cuda: bool,
 ) -> &'static str {
     if use_cuda {
-        return "yuv444p16";
+        return "yuv444p16le";
     }
     let depth = pixel_format_bit_depth(final_format.or(reference_format));
     if depth > 12 {
@@ -1526,7 +1631,8 @@ fn pixel_format_bit_depth(format: Option<&str>) -> u32 {
 }
 
 /// 3FUI 像素格式：同格式不插入 format；不同格式统一 `yuv420p10le`。
-/// CUDA 仅支持 `yuv420p`/`yuv444p16`，高位深素材用后者。
+/// CUDA 高位深使用 `yuv444p16le`（libvmaf_cuda 输入格式，3FUI `250a15a`），
+/// 8bit 使用 `yuv420p`。
 fn metric_pixel_format(
     _metric: QualityMetric,
     reference_format: Option<&str>,
@@ -1544,7 +1650,7 @@ fn metric_pixel_format(
                     .iter()
                     .any(|needle| value.to_ascii_lowercase().contains(needle))
             });
-        return Some(if high_bit { "yuv444p16" } else { "yuv420p" });
+        return Some(if high_bit { "yuv444p16le" } else { "yuv420p" });
     }
     if reference.is_some() && reference == candidate {
         None
@@ -1987,14 +2093,24 @@ mod tests {
         job
     }
 
-    fn graph_of(command: &QualityCommand) -> String {
-        let argv = &command.command.argv;
+    fn graph_of_argv(argv: &[String]) -> String {
         let index = argv
             .iter()
             .position(|arg| arg == "-lavfi")
             .expect("质量评测命令应包含 -lavfi")
             + 1;
         argv[index].clone()
+    }
+
+    fn graph_of(command: &QualityCommand) -> String {
+        graph_of_argv(&command.command.argv)
+    }
+
+    fn hwaccel_values(argv: &[String]) -> Vec<&str> {
+        argv.windows(2)
+            .filter(|pair| pair[0] == "-hwaccel")
+            .map(|pair| pair[1].as_str())
+            .collect()
     }
 
     fn argv_index_after(command: &QualityCommand, option: &str) -> Option<String> {
@@ -2495,26 +2611,31 @@ mod tests {
             // 起点 0.5s：-copyts -start_at_zero，两路输入各 -ss 0.5 -noaccurate_seek，无 -r。
             assert_eq!(argv[4], "-copyts");
             assert_eq!(argv[5], "-start_at_zero");
-            assert_eq!(argv[6], "-ss");
-            assert_eq!(argv[7], "0.5");
-            assert_eq!(argv[8], "-noaccurate_seek");
-            assert_eq!(argv[9], "-i");
-            assert!(argv[10].contains("对比"));
-            assert_eq!(argv[11], "-ss");
-            assert_eq!(argv[12], "0.5");
-            assert_eq!(argv[13], "-noaccurate_seek");
-            assert_eq!(argv[14], "-i");
-            assert!(argv[15].contains("参考"));
+            // 普通指标硬解优先：两路输入各 `-hwaccel auto`。
+            assert_eq!(argv[6], "-hwaccel");
+            assert_eq!(argv[7], "auto");
+            assert_eq!(argv[8], "-ss");
+            assert_eq!(argv[9], "0.5");
+            assert_eq!(argv[10], "-noaccurate_seek");
+            assert_eq!(argv[11], "-i");
+            assert!(argv[12].contains("对比"));
+            assert_eq!(argv[13], "-hwaccel");
+            assert_eq!(argv[14], "auto");
+            assert_eq!(argv[15], "-ss");
+            assert_eq!(argv[16], "0.5");
+            assert_eq!(argv[17], "-noaccurate_seek");
+            assert_eq!(argv[18], "-i");
+            assert!(argv[19].contains("参考"));
             assert!(!argv.iter().any(|arg| arg == "-r"));
-            assert_eq!(argv[16], "-frames:v");
-            assert_eq!(argv[17], "25", "ceil(1.0 * 25fps)");
-            assert_eq!(argv[18], "-lavfi");
-            assert!(argv[20..].starts_with(&[
+            assert_eq!(argv[20], "-frames:v");
+            assert_eq!(argv[21], "25", "ceil(1.0 * 25fps)");
+            assert_eq!(argv[22], "-lavfi");
+            assert!(argv[24..].starts_with(&[
                 "-f".to_string(),
                 "null".to_string(),
                 "-".to_string()
             ]));
-            let graph = &argv[19];
+            let graph = &argv[23];
             assert!(graph.starts_with("[0:v]settb=AVTB,trim=start_pts=500000,setpts=PTS-STARTPTS"));
             assert!(graph.contains("[1:v]settb=AVTB,trim=start_pts=500000"));
             match command.metric {
@@ -2552,7 +2673,100 @@ mod tests {
                 .command
                 .description()
                 .contains(command.metric.label()));
+            // 普通指标预生成软件回退命令：除硬解参数外与主命令一致。
+            let fallback = command
+                .fallback
+                .as_ref()
+                .expect("普通指标应生成软件回退命令");
+            assert_eq!(hwaccel_values(&fallback.argv), vec!["none", "none"]);
+            assert_eq!(graph_of_argv(&fallback.argv), graph.as_str());
         }
+    }
+
+    #[test]
+    fn plan_quality_commands_prefer_hwaccel_and_have_software_fallback() {
+        let job = sample_job(vec![QualityMetric::Psnr]);
+        let command = plan_jobs(&job).expect("应规划成功").remove(0);
+        assert_eq!(hwaccel_values(&command.command.argv), vec!["auto", "auto"]);
+        let fallback = command
+            .fallback
+            .as_ref()
+            .expect("普通指标应生成软件解码回退命令");
+        assert_eq!(hwaccel_values(&fallback.argv), vec!["none", "none"]);
+        assert_eq!(graph_of_argv(&fallback.argv), graph_of(&command));
+        assert!(fallback.description().contains("软件"));
+    }
+
+    #[test]
+    fn plan_cuda_vmaf_main_command_has_software_fallback() {
+        let mut job = geometry_job((1920, 1080), (1920, 1080), vec![QualityMetric::Vmaf]);
+        job.vmaf_cuda = true;
+        let command = plan_jobs(&job).expect("应规划成功").remove(0);
+        assert_eq!(hwaccel_values(&command.command.argv), vec!["cuda", "cuda"]);
+        assert_eq!(
+            argv_index_after(&command, "-hwaccel_output_format").as_deref(),
+            Some("cuda")
+        );
+        let main_graph = graph_of(&command);
+        assert!(
+            main_graph.contains("[dist][ref]libvmaf_cuda="),
+            "{main_graph}"
+        );
+        assert!(main_graph.contains("scale_cuda="), "{main_graph}");
+
+        let fallback = command
+            .fallback
+            .as_ref()
+            .expect("CUDA VMAF 应生成软件解码回退命令");
+        assert_eq!(hwaccel_values(&fallback.argv), vec!["none", "none"]);
+        assert!(
+            !fallback.argv.iter().any(|arg| arg == "cuda"),
+            "软件回退不应残留 CUDA 硬解参数：{:?}",
+            fallback.argv
+        );
+        let fallback_graph = graph_of_argv(&fallback.argv);
+        assert!(
+            fallback_graph.contains("[dist][ref]libvmaf="),
+            "{fallback_graph}"
+        );
+        assert!(!fallback_graph.contains("libvmaf_cuda"), "{fallback_graph}");
+        assert!(!fallback_graph.contains("scale_cuda"), "{fallback_graph}");
+        // 回退命令复用主命令的统计路径。
+        let vmaf_log_path = command
+            .vmaf_log_path
+            .as_ref()
+            .expect("VMAF 应有 JSON 日志路径")
+            .to_string_lossy();
+        assert!(main_graph.contains(vmaf_log_path.as_ref()), "{main_graph}");
+        assert!(
+            fallback_graph.contains(vmaf_log_path.as_ref()),
+            "{fallback_graph}"
+        );
+        assert!(command.stats_path.is_none());
+    }
+
+    #[test]
+    fn plan_cuda_vmaf_uses_yuv444p16le_for_libvmaf_cuda_input() {
+        // 高位深 CUDA VMAF：libvmaf_cuda 的输入像素格式应为 yuv444p16le。
+        let mut job = sample_job(vec![QualityMetric::Vmaf]);
+        job.start = 0.0;
+        job.vmaf_cuda = true;
+        let high_bit_media = media_with_video(320, 240, "yuv420p10le", None);
+        job.reference_media = Some(high_bit_media.clone());
+        job.candidates = vec![QualityCandidate::new(
+            "/videos/对比.mkv",
+            Some(high_bit_media),
+        )];
+        let graph = graph_of(&plan_jobs(&job).expect("应规划成功")[0]);
+        assert!(graph.contains("libvmaf_cuda="), "{graph}");
+        assert!(graph.contains("format=yuv444p16le"), "{graph}");
+
+        // 8bit 奇数边触发 4:4:4 回退时，CUDA 同样使用 yuv444p16le。
+        let mut job = geometry_job((321, 241), (321, 241), vec![QualityMetric::Vmaf]);
+        job.vmaf_cuda = true;
+        let graph = graph_of(&plan_jobs(&job).expect("应规划成功")[0]);
+        assert!(graph.contains("libvmaf_cuda="), "{graph}");
+        assert!(graph.contains("format=yuv444p16le"), "{graph}");
     }
 
     #[test]
@@ -2571,10 +2785,16 @@ mod tests {
         let commands = plan_jobs(&job).expect("应规划成功");
         let argv = &commands[0].command.argv;
         // 严格对齐 3FUI：无 seek 时候选 30.00 / 参考 25.00，各自写自己的源帧率。
-        assert_eq!(argv[4], "-r");
-        assert_eq!(argv[5], "30.00");
-        assert_eq!(argv[8], "-r");
-        assert_eq!(argv[9], "25.00");
+        assert_eq!(argv[4], "-hwaccel");
+        assert_eq!(argv[5], "auto");
+        assert_eq!(argv[6], "-r");
+        assert_eq!(argv[7], "30.00");
+        assert_eq!(argv[8], "-i");
+        assert_eq!(argv[10], "-hwaccel");
+        assert_eq!(argv[11], "auto");
+        assert_eq!(argv[12], "-r");
+        assert_eq!(argv[13], "25.00");
+        assert_eq!(argv[14], "-i");
         let frames = argv
             .iter()
             .position(|arg| arg == "-frames:v")

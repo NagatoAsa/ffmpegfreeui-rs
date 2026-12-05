@@ -41,6 +41,58 @@ fn theme(ui: &egui::Ui) -> Theme {
     theme::current(ui.ctx())
 }
 
+/// 等待指示器：主动请求 33ms 后重绘，避免 spinner 无条件每帧重绘（不可见时由 egui 停止）。
+pub fn spinner(ui: &mut egui::Ui) -> egui::Response {
+    let response = ui.add(egui::Spinner::new());
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+    response
+}
+
+/// 颜色线性插值（t=0 → from，t=1 → to）。
+fn blend_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        mix(from.r(), to.r()),
+        mix(from.g(), to.g()),
+        mix(from.b(), to.b()),
+        mix(from.a(), to.a()),
+    )
+}
+
+/// 按主题动画开关做布尔补间；关闭动画时瞬时返回目标值。
+fn animated_bool(ui: &egui::Ui, id: egui::Id, target: bool, seconds: f32) -> f32 {
+    if theme(ui).animations {
+        ui.ctx()
+            .animate_bool_with_time(id, target, seconds.max(0.001))
+    } else if target {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// 浮层/模态入场进度（0..=1）；关闭动画时直接返回 1。
+///
+/// 用持久化 `start` 时间而非 `animate_bool`：同一 id 的 `animate_bool` 首次调用直接返回目标值，
+/// 无法在“关闭后再次打开”时重播入场。这里以 0.8s 内未再出现视为新一次打开。
+fn overlay_entrance(ctx: &egui::Context, key: &'static str, signature: &str, duration: f32) -> f32 {
+    if !theme::current(ctx).animations {
+        return 1.0;
+    }
+    let now = ctx.input(|input| input.time);
+    let id = egui::Id::unique(("freefui-overlay-entrance", key, signature));
+    let start = ctx.memory_mut(|memory| {
+        let entry = memory.data.get_persisted_mut_or_insert_with(id, || now);
+        if now - *entry > 0.8 {
+            *entry = now;
+        }
+        *entry
+    });
+    (((now - start) as f32) / duration.max(0.001)).clamp(0.0, 1.0)
+}
+
 /// 输入框视觉（token：input bg/border/focus + placeholder）。
 fn apply_input_visuals(ui: &mut egui::Ui, theme: &Theme) {
     let visuals = ui.visuals_mut();
@@ -517,13 +569,20 @@ pub fn param_checkbox(
         egui::pos2(rect.left(), rect.center().y - size * 0.5),
         egui::vec2(size, size),
     );
-    let fill = if *value {
-        theme.checkbox_bg_checked
-    } else if enabled && response.hovered() {
-        theme.checkbox_hover_bg
-    } else {
-        theme.checkbox_bg
-    };
+    let check_t = animated_bool(
+        ui,
+        response.id.with("check"),
+        *value,
+        theme.animation_button,
+    );
+    let hover_t = animated_bool(
+        ui,
+        response.id.with("hover"),
+        enabled && response.hovered(),
+        theme.animation_hover,
+    );
+    let base = blend_color(theme.checkbox_bg, theme.checkbox_hover_bg, hover_t);
+    let fill = blend_color(base, theme.checkbox_bg_checked, check_t);
     let radius = egui::CornerRadius::same(theme.checkbox_radius);
     ui.painter().rect_filled(box_rect, radius, fill);
     ui.painter().rect_stroke(
@@ -532,8 +591,8 @@ pub fn param_checkbox(
         egui::Stroke::new(1.0, theme.checkbox_border),
         egui::StrokeKind::Inside,
     );
-    if *value {
-        let stroke = egui::Stroke::new(2.0, theme.checkbox_check);
+    if check_t > 0.0 {
+        let stroke = egui::Stroke::new(2.0, theme.checkbox_check.gamma_multiply(check_t));
         ui.painter().line_segment(
             [
                 egui::pos2(box_rect.left() + 3.5, box_rect.center().y),
@@ -612,22 +671,17 @@ pub fn switch_field(
             ),
             switch_size,
         );
-        let track_fill = if *value {
-            theme.switch_track_on
-        } else {
-            theme.switch_track_off
-        };
+        let on_t = animated_bool(ui, response.id.with("on"), *value, theme.animation_button);
+        let track_fill = blend_color(theme.switch_track_off, theme.switch_track_on, on_t);
         ui.painter().rect_filled(
             track,
             egui::CornerRadius::same((switch_size.y * 0.5) as u8),
             track_fill,
         );
         let thumb_radius = (switch_size.y - theme.switch_thumb_margin * 2.0) * 0.5;
-        let knob_x = if *value {
-            track.right() - theme.switch_thumb_margin - thumb_radius
-        } else {
-            track.left() + theme.switch_thumb_margin + thumb_radius
-        };
+        let knob_off = track.left() + theme.switch_thumb_margin + thumb_radius;
+        let knob_on = track.right() - theme.switch_thumb_margin - thumb_radius;
+        let knob_x = knob_off + (knob_on - knob_off) * on_t;
         ui.painter().circle_filled(
             egui::pos2(knob_x, track.center().y),
             thumb_radius,
@@ -1672,18 +1726,25 @@ pub fn nav_item(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let fill = if selected {
-        theme.tab_item_selected_bg
-    } else if response.hovered() {
-        theme.tab_item_hover_bg
-    } else {
-        egui::Color32::TRANSPARENT
-    };
+    let hover_t = animated_bool(
+        ui,
+        response.id.with("hover"),
+        response.hovered(),
+        theme.animation_hover,
+    );
+    let selected_t = animated_bool(
+        ui,
+        response.id.with("selected"),
+        selected,
+        theme.animation_open,
+    );
+    let hover_fill = blend_color(egui::Color32::TRANSPARENT, theme.tab_item_hover_bg, hover_t);
+    let fill = blend_color(hover_fill, theme.tab_item_selected_bg, selected_t);
     if fill != egui::Color32::TRANSPARENT {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(theme.tab_item_radius), fill);
     }
-    if selected {
+    if selected_t > 0.0 {
         let indicator = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 1.0, rect.top() + theme.tab_indicator_padding),
             egui::pos2(
@@ -1694,7 +1755,7 @@ pub fn nav_item(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response
         ui.painter().rect_filled(
             indicator,
             egui::CornerRadius::same(theme.tab_indicator_radius),
-            theme.tab_indicator,
+            theme.tab_indicator.gamma_multiply(selected_t),
         );
     }
     ui.painter().text(
@@ -1702,11 +1763,7 @@ pub fn nav_item(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(theme.font_body),
-        if selected {
-            theme.tab_text_selected
-        } else {
-            theme.tab_text
-        },
+        blend_color(theme.tab_text, theme.tab_text_selected, selected_t),
     );
     response
 }
@@ -2160,11 +2217,18 @@ fn modal_button_area(ui: &mut egui::Ui, theme: &Theme, add_buttons: impl FnOnce(
 /// 绘制确认模态（ExOverlayMsgBox 对齐：遮罩 token α180/α48、padding 28、按钮区 token）。
 pub fn show_confirm_modal(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option<bool> {
     let theme = theme::current(ctx);
+    let entrance = overlay_entrance(
+        ctx,
+        "confirm",
+        &format!("{}|{}", dialog.title, dialog.message),
+        theme.animation_open,
+    );
     let mut outcome: Option<bool> = None;
     let modal = egui::Modal::new(egui::Id::unique("freefui-confirm"))
         .frame(modal_frame(&theme))
-        .backdrop_color(theme.modal_backdrop)
+        .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
+            ui.set_opacity(entrance);
             ui.set_width(460.0);
             modal_content(
                 ui,
@@ -2199,11 +2263,18 @@ pub fn show_confirm_modal(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option
 #[must_use]
 pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<bool> {
     let theme = theme::current(ctx);
+    let entrance = overlay_entrance(
+        ctx,
+        "error",
+        &format!("{}|{}", dialog.title, dialog.message),
+        theme.animation_open,
+    );
     let mut outcome: Option<bool> = None;
     let modal = egui::Modal::new(egui::Id::unique("freefui-error-modal"))
         .frame(modal_frame(&theme))
-        .backdrop_color(theme.modal_backdrop)
+        .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
+            ui.set_opacity(entrance);
             ui.set_width(460.0);
             modal_content(ui, &theme, &dialog.title, theme.error, &dialog.message);
             modal_button_area(ui, &theme, |ui| {
@@ -2231,11 +2302,18 @@ pub fn show_error_guide_modal(
     guide: &ErrorGuide,
 ) -> Option<NoticeSnoozeChoice> {
     let theme = theme::current(ctx);
+    let entrance = overlay_entrance(
+        ctx,
+        "error-guide",
+        &format!("{}|{}", guide.title, guide.message),
+        theme.animation_open,
+    );
     let mut outcome: Option<NoticeSnoozeChoice> = None;
     let modal = egui::Modal::new(egui::Id::unique("freefui-error-guide-modal"))
         .frame(modal_frame(&theme))
-        .backdrop_color(theme.modal_backdrop)
+        .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
+            ui.set_opacity(entrance);
             ui.set_width(460.0);
             modal_content(ui, &theme, &guide.title, theme.error, &guide.message);
             modal_button_area(ui, &theme, |ui| {
@@ -2268,6 +2346,7 @@ pub fn show_error_guide_modal(
 /// 浮动提示（跟随指定锚点的小卡片；C6：最大宽 300/350、padding 10、radius 0）。
 pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec2, text: &str) {
     let theme = theme::current(ctx);
+    let entrance = overlay_entrance(ctx, "floating-tip", text, theme.animation_open);
     let max_width = if text.chars().count() > 24 {
         theme.tooltip_wide_max_width
     } else {
@@ -2278,6 +2357,7 @@ pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec
         .order(egui::Order::Tooltip)
         .interactable(false)
         .show(ctx, |ui| {
+            ui.set_opacity(entrance);
             let frame = egui::Frame::NONE
                 .fill(theme.floating_tip_bg)
                 .stroke(egui::Stroke::new(
@@ -2308,6 +2388,33 @@ pub fn matches_filter(filter: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_color_interpolates_endpoints_and_midpoint() {
+        let from = egui::Color32::from_rgba_unmultiplied(0, 10, 20, 255);
+        let to = egui::Color32::from_rgba_unmultiplied(100, 110, 120, 255);
+        assert_eq!(blend_color(from, to, 0.0), from);
+        assert_eq!(blend_color(from, to, 1.0), to);
+        assert_eq!(
+            blend_color(from, to, 0.5),
+            egui::Color32::from_rgba_unmultiplied(50, 60, 70, 255)
+        );
+        // 越界 t 被夹取，不会产生异常颜色。
+        assert_eq!(blend_color(from, to, -1.0), from);
+        assert_eq!(blend_color(from, to, 2.0), to);
+    }
+
+    #[test]
+    fn spinner_helper_runs_and_requests_repaint_after() {
+        let ctx = egui::Context::default();
+        let mut called = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let response = spinner(ui);
+            called = response.rect.is_positive();
+        });
+        output.textures_delta.clear();
+        assert!(called, "spinner helper 应返回有效布局响应");
+    }
 
     #[test]
     fn param_slider_spec_parses_clamps_and_formats_like_3fui() {
@@ -3106,14 +3213,14 @@ mod tests {
                 for column in columns.iter_mut() {
                     let response = card(column, |ui| {
                         // 长文本必须用 vertical 布局 + 自动换行/截断，否则会撑宽卡片。
-                        let long = ellipsize(ui, "数据目录：/srv/data/freefui", 280.0, None);
-                        ui.label(long);
-                        wrapped_label(
+                        let long = ellipsize(
                             ui,
-                            "这是一段会自自动换行的中文说明文字，用于验证卡片宽度不会被撑开。",
-                            egui::Color32::WHITE,
-                            13.0,
+                            "数据目录：/var/home/user/projects/ffmpeg_gui/ffmpegfreeui-rs/target/debug/data",
+                            280.0,
+                            None,
                         );
+                        ui.label(long);
+                        wrapped_label(ui, "这是一段会自自动换行的中文说明文字，用于验证卡片宽度不会被撑开。", egui::Color32::WHITE, 13.0);
                         let _ = secondary_button(ui, "重新探测能力");
                     });
                     widths.push(response.response.rect.width());

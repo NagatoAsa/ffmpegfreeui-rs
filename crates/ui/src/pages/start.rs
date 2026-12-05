@@ -22,6 +22,12 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.6.8",
+        "队列持久化升级为检查点+增量 journal（降低写放大）；任务日志窗口支持多任务 Tab（单窗多任务）；\
+         质量评测硬解优先并在失败时自动回退软件解码，修正 CUDA VMAF 像素格式；补控件过渡/浮层入场/\
+         等待指示器重绘节流等 UI 打磨。",
+    ),
+    (
         "v0.6.7",
         "新增 Windows 平台编译与运行支持（Job Object 进程树终止、ntdll 暂停/恢复、后台子进程隐藏控制台）；\
          发布工作流新增 Linux ARM64 / Windows ARM64 构建，并补跨平台编译检查。",
@@ -203,7 +209,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if state.capabilities_probing {
-                            ui.spinner();
+                            crate::widgets::spinner(ui);
                             ui.label(
                                 egui::RichText::new("正在探测 ffmpeg…")
                                     .size(theme.font_small)

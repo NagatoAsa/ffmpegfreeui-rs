@@ -14,7 +14,7 @@
 //! Enter 开始 / Delete 移除 / Space 暂停恢复、名称内联编辑、拖动排序（运行中拒绝）、
 //! 拖文件进列表批量加任务、双击（完成→打开输出 / 未处理→查看参数 / 其它→任务日志）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -268,8 +268,11 @@ pub struct QueueUiSnapshot {
     pub tasks: Vec<QueueTaskUi>,
     /// 统计（适配层可在 `tasks` 基础上给全量统计；为 0 时页面按 tasks 重算）。
     pub stats: QueueStats,
-    /// 当前查看的任务日志（仅在 `RequestLog` 后提供）。
+    /// 当前查看的任务日志（兼容单日志入口：等于 `logs` 中第一个已请求任务）。
     pub log: Option<QueueLogUi>,
+    /// 按任务 id 的日志快照（R9 多 Tab：仅包含已 `RequestLog` 的任务；
+    /// 已请求但尚无日志数据的任务提供空日志，UI 据此区分「加载中」与「暂无日志」）。
+    pub logs: HashMap<String, QueueLogUi>,
     /// 各任务输入文件路径（定位输出回退到输入文件用）。
     pub input_paths: std::collections::HashMap<String, String>,
     /// 各任务预设 JSON（预设任务；「将任务参数覆盖到参数面板」用）。
@@ -353,9 +356,11 @@ pub enum QueueUiCommand {
         /// `PresetV6` 的 JSON 序列化。
         preset_json: String,
     },
-    /// 请求某任务的日志（打开日志窗口时发送一次）。
+    /// 请求某任务的日志（打开/激活日志 Tab 时发送；重复请求幂等）。
     RequestLog(String),
-    /// 关闭日志窗口（停止继续推送日志）。
+    /// 关闭某任务的日志（关闭单个 Tab；停止该任务的日志推送，其它 Tab 不受影响）。
+    CloseLogTask(String),
+    /// 关闭整个日志窗口（停止继续推送全部任务的日志）。
     CloseLog,
 }
 
@@ -443,6 +448,8 @@ pub struct QueuePageState {
     pub params_view: queue_view_params::ParamsViewState,
     /// 上次日志窗口是否打开（检测关闭事件发送 `CloseLog`）。
     log_was_open: bool,
+    /// 上次同步到日志窗口的单个选中任务（避免关闭 Tab 后同一选择下一帧又被自动重开）。
+    log_synced_selection: Option<String>,
     /// 正在后台定位（防重入：同一时刻只允许一个批量定位任务）。
     pub locate_in_flight: bool,
     /// 后台定位完成信号：线程结束（或发送失败）时页面轮询清除防重入标记。
@@ -1046,6 +1053,7 @@ pub fn snapshot_from_app_state(state: &AppState) -> QueueUiSnapshot {
         tasks,
         stats,
         log: None,
+        logs: HashMap::new(),
         input_paths: std::collections::HashMap::new(),
         presets: std::collections::HashMap::new(),
         progress_texts: std::collections::HashMap::new(),
@@ -1169,38 +1177,65 @@ fn obtain_snapshot(
         .unwrap_or_else(|| snapshot_from_app_state(state))
 }
 
-/// 3FUI 任务日志窗口 `同步选择`：未选择 →「未选择任务」；多选 →「多选时不显示任务日志」。
+/// 3FUI 任务日志窗口 `同步选择`（R9 多 Tab 适配）：
+/// - 队列中已被移除的任务：关闭对应 Tab（发送 `CloseLogTask`）；最后一个 Tab 移除后
+///   保留窗口并显示「任务已移除」空态（与旧单窗口行为一致）；
+/// - 单选任务变化时新增/激活 Tab（同一任务只激活），并发送 `RequestLog`；
+/// - 多选/未选择时保留已打开 Tab（多 Tab 场景下不再用空态覆盖已打开日志）；
+///   仅在窗口没有任何 Tab 时显示原来的空态文案。
 fn sync_log_selection(page: &mut QueuePageState, snapshot: &QueueUiSnapshot) {
     if !page.log_view.open {
+        page.log_synced_selection = None;
         return;
     }
-    if let Some(task_id) = page.log_view.task_id.as_deref() {
-        if !snapshot.tasks.iter().any(|task| task.id == task_id) {
+    // 1) 任务被移除：关闭其 Tab，避免继续请求已不存在任务的日志。
+    let removed: Vec<String> = page
+        .log_view
+        .tabs()
+        .iter()
+        .map(|tab| tab.task_id().to_owned())
+        .filter(|task_id| !snapshot.tasks.iter().any(|task| task.id == *task_id))
+        .collect();
+    if !removed.is_empty() {
+        for task_id in &removed {
+            page.log_view.close_tab(task_id);
+            let _ = send_command(QueueUiCommand::CloseLogTask(task_id.clone()));
+        }
+        page.invalidate_snapshot();
+        page.log_synced_selection = None;
+        if page.log_view.tab_count() == 0 {
             // 3FUI `队列已变化`：当前任务被移除后显示「任务已移除」空状态。
             page.log_view.show_notice("任务已移除");
             let _ = send_command(QueueUiCommand::CloseLog);
-            return;
         }
+        return;
     }
+
     let selected = selected_ids(&snapshot.tasks, &page.selected);
     match selected.as_slice() {
-        [] => {
-            if page.log_view.task_id.is_some() || page.log_view.notice.is_none() {
-                page.log_view.show_notice("未选择任务");
-                let _ = send_command(QueueUiCommand::CloseLog);
-            }
-        }
         [id] => {
-            if page.log_view.task_id.as_deref() != Some(id.as_str()) {
+            // 只在「选择变化」时新增/激活 Tab：用户关闭当前 Tab 后同一选择不再被自动重开。
+            if page.log_synced_selection.as_deref() != Some(id.as_str()) {
                 page.log_view.open_task(id.clone());
-                let _ = send_command(QueueUiCommand::RequestLog(id.clone()));
+                if send_command(QueueUiCommand::RequestLog(id.clone())) {
+                    page.log_view.mark_load_requested(id);
+                }
                 page.invalidate_snapshot();
+                page.log_synced_selection = Some(id.clone());
             }
         }
         _ => {
-            if page.log_view.notice.as_deref() != Some("多选时不显示任务日志") {
-                page.log_view.show_notice("多选时不显示任务日志");
-                let _ = send_command(QueueUiCommand::CloseLog);
+            page.log_synced_selection = None;
+            if page.log_view.tab_count() == 0 {
+                let notice = if selected.is_empty() {
+                    "未选择任务"
+                } else {
+                    "多选时不显示任务日志"
+                };
+                if page.log_view.notice.as_deref() != Some(notice) {
+                    page.log_view.show_notice(notice);
+                    let _ = send_command(QueueUiCommand::CloseLog);
+                }
             }
         }
     }
@@ -1501,14 +1536,22 @@ fn render_task_menu(
 }
 
 /// 打开选中任务日志；3FUI `同步选择`：未选择/多选时显示对应空状态文本。
+/// R9：单选时新增/激活 Tab（已有 Tab 只激活）；同步记录当前选择，避免下一帧重复打开。
 fn open_log_for_selection(page: &mut QueuePageState, pending: &mut Pending, selected: &[String]) {
     match selected {
-        [] => page.log_view.show_notice("未选择任务"),
+        [] => {
+            page.log_view.show_notice("未选择任务");
+            page.log_synced_selection = None;
+        }
         [id] => {
             page.log_view.open_task(id.clone());
+            page.log_synced_selection = Some(id.clone());
             pending.open_log = Some(id.clone());
         }
-        _ => page.log_view.show_notice("多选时不显示任务日志"),
+        _ => {
+            page.log_view.show_notice("多选时不显示任务日志");
+            page.log_synced_selection = None;
+        }
     }
 }
 
@@ -2032,7 +2075,10 @@ fn apply_pending(
     }
     if let Some(id) = pending.open_log {
         page.log_view.open_task(id.clone());
-        if send_command(QueueUiCommand::RequestLog(id)) {
+        page.log_synced_selection = Some(id.clone());
+        if send_command(QueueUiCommand::RequestLog(id.clone())) {
+            // 已在打开的 Tab 中；标记已请求，避免日志窗同帧重复请求。
+            page.log_view.mark_load_requested(&id);
             page.invalidate_snapshot();
         }
     }
@@ -2168,26 +2214,44 @@ fn render_windows(
     page: &mut QueuePageState,
     state: &AppState,
 ) {
-    let target_log_id = page.log_view.task_id.clone();
-    let log = snapshot
-        .log
-        .as_ref()
-        .filter(|log| target_log_id.as_deref().is_some_and(|id| id == log.task_id));
-    let current_stage = target_log_id
-        .as_deref()
-        .and_then(|id| snapshot.current_stages.get(id))
-        .map(String::as_str);
+    // 快照任务名 → Tab 标题（新建 Tab 立即显示任务名，重命名即时刷新）。
+    page.log_view.sync_task_names(
+        snapshot
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.name.as_str())),
+    );
     let was_open = page.log_was_open;
-    let log_outcome = queue_log::show_with_context(
+    let log_outcome = queue_log::show_with_logs(
         ctx,
         *theme,
         &mut page.log_view,
-        log,
-        current_stage,
+        &snapshot.logs,
+        &snapshot.current_stages,
         state.settings.queue.log_performance,
     );
+    // 关闭单个 Tab → 停止该任务日志推送（其它 Tab 不受影响）。
+    for task_id in &log_outcome.closed_tasks {
+        let _ = send_command(QueueUiCommand::CloseLogTask(task_id.clone()));
+        page.invalidate_snapshot();
+    }
+    // 激活 Tab 尚无数据 → 请求加载（关闭同帧的 Tab 不再请求）。
+    for task_id in &log_outcome.load_requests {
+        if page
+            .log_view
+            .tabs()
+            .iter()
+            .any(|tab| tab.task_id() == task_id)
+        {
+            let _ = send_command(QueueUiCommand::RequestLog(task_id.clone()));
+            page.invalidate_snapshot();
+        }
+    }
     if log_outcome.closed || (was_open && !page.log_view.open) {
+        // 窗口关闭（X 或关闭最后一个 Tab）→ 停止全部日志推送。
         let _ = send_command(QueueUiCommand::CloseLog);
+        page.log_synced_selection = None;
+        page.invalidate_snapshot();
     }
     page.log_was_open = page.log_view.open;
 
@@ -2955,6 +3019,88 @@ mod tests {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<QueuePageState>();
         assert_send_sync::<QueueUiSnapshot>();
+    }
+
+    // ---- R9：单窗口多任务日志 Tab（选择同步 / 打开 / 移除） ----
+
+    #[test]
+    fn open_log_for_selection_opens_one_tab_and_records_synced_selection() {
+        let mut page = QueuePageState::default();
+        let mut pending = Pending::default();
+        open_log_for_selection(&mut page, &mut pending, &["a".to_owned()]);
+        assert_eq!(pending.open_log.as_deref(), Some("a"));
+        assert_eq!(page.log_synced_selection.as_deref(), Some("a"));
+        assert_eq!(page.log_view.active_task_id(), Some("a"));
+        // 同一任务再次打开：只激活，不重复新增。
+        let mut pending = Pending::default();
+        open_log_for_selection(&mut page, &mut pending, &["a".to_owned()]);
+        assert_eq!(page.log_view.tab_count(), 1);
+        // 多选/未选择：显示空态，不设置同步选择（已有 Tab 保留）。
+        open_log_for_selection(&mut page, &mut pending, &["a".to_owned(), "b".to_owned()]);
+        assert_eq!(
+            page.log_view.notice.as_deref(),
+            Some("多选时不显示任务日志")
+        );
+        assert!(page.log_synced_selection.is_none());
+        assert_eq!(page.log_view.tab_count(), 1, "多选不得清掉已打开 Tab");
+    }
+
+    #[test]
+    fn log_selection_sync_opens_tabs_without_reopening_closed_tab() {
+        let snapshot = snapshot_with(
+            vec![
+                task("a", QueueTaskState::Running),
+                task("b", QueueTaskState::Running),
+                task("c", QueueTaskState::Pending),
+            ],
+            &[],
+        );
+        let mut page = QueuePageState::default();
+        // 工具栏/双击打开 a：新增 Tab 并记录同步选择。
+        page.log_view.open_task("a");
+        page.log_synced_selection = Some("a".to_owned());
+        // 选中 b（单选变化）→ 同步新增/激活 b Tab。
+        page.selected = set(&["b"]);
+        sync_log_selection(&mut page, &snapshot);
+        assert_eq!(page.log_view.tab_count(), 2);
+        assert_eq!(page.log_view.active_task_id(), Some("b"));
+        // 用户关闭 b Tab 后，同一选择不得被自动重开。
+        assert_eq!(page.log_view.close_active_tab().as_deref(), Some("b"));
+        sync_log_selection(&mut page, &snapshot);
+        assert_eq!(page.log_view.tab_count(), 1);
+        // 切回 a：只激活已有 Tab，不重复新增。
+        page.selected = set(&["a"]);
+        sync_log_selection(&mut page, &snapshot);
+        assert_eq!(page.log_view.tab_count(), 1);
+        assert_eq!(page.log_view.active_task_id(), Some("a"));
+        // 多选/空选保留已打开 Tab（多 Tab 场景不再用空态覆盖日志）。
+        page.selected = set(&["a", "b"]);
+        sync_log_selection(&mut page, &snapshot);
+        assert_eq!(page.log_view.tab_count(), 1);
+        page.selected.clear();
+        sync_log_selection(&mut page, &snapshot);
+        assert_eq!(page.log_view.tab_count(), 1);
+    }
+
+    #[test]
+    fn removed_task_closes_its_log_tab_and_last_removal_shows_notice() {
+        let mut page = QueuePageState {
+            selected: set(&["b"]),
+            ..QueuePageState::default()
+        };
+        page.log_view.open_task("a");
+        page.log_view.open_task("b");
+        // 移除 b：其 Tab 关闭，相邻 a 激活。
+        let without_b = snapshot_with(vec![task("a", QueueTaskState::Running)], &[]);
+        sync_log_selection(&mut page, &without_b);
+        assert_eq!(page.log_view.tab_count(), 1);
+        assert_eq!(page.log_view.active_task_id(), Some("a"));
+        assert!(!page.log_view.tabs().iter().any(|tab| tab.task_id() == "b"));
+        // 移除最后一个日志任务：窗口保留「任务已移除」空态（旧单窗口行为）。
+        sync_log_selection(&mut page, &snapshot_with(Vec::new(), &[]));
+        assert!(page.log_view.open);
+        assert_eq!(page.log_view.tab_count(), 0);
+        assert_eq!(page.log_view.notice.as_deref(), Some("任务已移除"));
     }
 
     // ---- P1-B / P2-E：批量定位分类、复制文本、右键选择、异步完成轮询 ----

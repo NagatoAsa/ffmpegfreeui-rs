@@ -902,7 +902,8 @@ impl AppState {
             self.navigate(Page::Queue);
             self.demo_queue_log_data = Some(demo_queue_log_data());
             let mut window = LogWindowState::default();
-            window.open_task("demo-task-1");
+            // R9：演示态也走多 Tab 窗口（单 Tab 也渲染 Tab 栏）。
+            window.open_task_with_title("demo-task-1", "样例任务 01 —— 动画电影片段.mkv");
             self.demo_queue_log_window = Some(window);
             return true;
         }
@@ -993,7 +994,7 @@ impl AppState {
                 {
                     self.notify(
                         NotificationLevel::Warning,
-                        "长通知布局验收：这是一段很长的通知文本，用于检查右对齐、自动换行与最多四行省略处理。它不应该把通知区撑宽，也不应该把其他短通知挤出屏幕左边界。路径示例：/srv/output/very-long-directory-name/another-directory/file.mkv",
+                        "长通知布局验收：这是一段很长的通知文本，用于检查右对齐、自动换行与最多四行省略处理。它不应该把通知区撑宽，也不应该把其他短通知挤出屏幕左边界。路径示例：/var/home/user/projects/output/very-long-directory-name/another-directory/file.mkv",
                     );
                 }
                 // 截图/调试时延长通知寿命，避免自动化截图时通知已淡出。
@@ -1630,5 +1631,35 @@ mod tests {
         let state = state();
         assert_eq!(state.preset_display_name(), "未命名预设");
         assert!(!state.preset_modified);
+    }
+
+    /// R9 截图/演示兼容：`--page queue-log`（及别名）注入演示日志数据 + 单 Tab 窗口状态。
+    #[test]
+    fn queue_log_demo_page_opens_single_tab_window() {
+        let mut app = self::state();
+        assert!(app.apply_page_id("queue-log"));
+        assert_eq!(app.page, Page::Queue);
+        let window = app
+            .demo_queue_log_window
+            .as_ref()
+            .expect("queue-log 演示应注入日志窗口状态");
+        assert!(window.open);
+        assert_eq!(window.tab_count(), 1);
+        assert_eq!(window.active_task_id(), Some("demo-task-1"));
+        assert_eq!(
+            window.tabs()[0].display_title(),
+            "样例任务 01 —— 动画电影片段.mkv"
+        );
+        let data = app
+            .demo_queue_log_data
+            .as_ref()
+            .expect("queue-log 演示应注入日志数据");
+        assert_eq!(data.task_id, "demo-task-1");
+        assert!(!data.entries.is_empty());
+        // 别名（queue-log-demo / queue-log-window）同样注入。
+        let mut aliased = self::state();
+        assert!(aliased.apply_page_id("queue-log-window"));
+        assert!(aliased.demo_queue_log_window.is_some());
+        assert!(aliased.demo_queue_log_data.is_some());
     }
 }
