@@ -1597,7 +1597,7 @@ fn utc_now_rfc3339() -> String {
     format_utc_rfc3339(SystemTime::now())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::field_reassign_with_default)] // 测试里逐个设置字段更直观
 

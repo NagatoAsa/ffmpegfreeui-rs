@@ -1869,10 +1869,19 @@ mod tests {
 
         let mut settings = Settings::default();
         settings.queue.concurrency = 0;
-        settings.paths.ffmpeg = "/不存在的路径/ffmpeg".to_owned();
+        // 不存在的「绝对路径」：Windows 需要盘符，Unix 用 `/` 前缀（平台差异，测试用条件路径）。
+        settings.paths.ffmpeg = if cfg!(windows) {
+            r"C:\不存在的路径\ffmpeg".to_owned()
+        } else {
+            "/不存在的路径/ffmpeg".to_owned()
+        };
         settings.paths.ffprobe = ffmpeg_file_text.clone();
         settings.paths.ffplay = "ffplay".to_owned(); // 相对名称/ PATH 名称保留
-        settings.paths.work_dir = "/不存在的路径/工作目录".to_owned();
+        settings.paths.work_dir = if cfg!(windows) {
+            r"C:\不存在的路径\工作目录".to_owned()
+        } else {
+            "/不存在的路径/工作目录".to_owned()
+        };
         let warnings = settings.validate_and_fix();
         assert_eq!(settings.queue.concurrency, 1);
         assert!(settings.paths.ffmpeg.is_empty(), "不存在的绝对路径应清空");
@@ -1949,6 +1958,13 @@ mod tests {
         let text = "\u{feff}{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"D:/Tools/ffmpeg/bin/ffmpeg.exe\",\"工作目录\":\"\",\"图形DX抗锯齿\":1,\"窗口样式\":2,\"自定义视频编码器列表\":[\"libx264\"]}";
         let imported = Settings::from_3fui_settings_json(text).expect("导入 3FUI 设置");
         assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
+        // 导入会做路径校验：Windows 上不存在的盘符路径（D:）会被清空；Unix 保留。
+        #[cfg(windows)]
+        assert!(
+            imported.settings.paths.ffmpeg.is_empty(),
+            "Windows 上不存在的 D: 路径应在校验时清空"
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             imported.settings.paths.ffmpeg,
             "D:/Tools/ffmpeg/bin/ffmpeg.exe"

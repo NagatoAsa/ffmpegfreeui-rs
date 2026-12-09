@@ -372,7 +372,7 @@ fn open_directory(directory: &Path) -> Result<(), RevealError> {
 #[cfg(windows)]
 fn open_directory(directory: &Path) -> Result<(), RevealError> {
     // Windows：资源管理器打开目录（分离启动，不等待）。
-    std::process::Command::new("explorer")
+    crate::command::new("explorer")
         .arg(directory)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -427,7 +427,7 @@ fn spawn_detached(
     prefix_args: &[&'static str],
     directory: &Path,
 ) -> std::io::Result<()> {
-    std::process::Command::new(program)
+    crate::command::new(program)
         .args(prefix_args)
         .arg(directory)
         .spawn()
@@ -502,6 +502,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_uri_percent_encodes_reserved_and_non_ascii() {
         assert_eq!(
@@ -519,6 +520,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn dedupe_and_directory_grouping() {
         let paths = vec![
@@ -583,6 +585,7 @@ mod tests {
         assert!(outcome.summary().contains("已定位 2 个文件"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reveal_many_falls_back_to_grouped_directories() {
         let launcher = FakeLauncher::new(FakeShow::Ok(false));
@@ -602,6 +605,7 @@ mod tests {
         assert!(outcome.summary().contains("已打开 2 个目录"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reveal_many_falls_back_on_show_items_error_and_reports_failures() {
         let launcher = FakeLauncher::new(FakeShow::Err);

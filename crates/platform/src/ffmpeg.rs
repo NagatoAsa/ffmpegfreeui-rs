@@ -725,7 +725,7 @@ fn run_ffmpeg(
     args: &[&str],
     command: &'static str,
 ) -> Result<String, FfmpegError> {
-    let output = std::process::Command::new(executable)
+    let output = crate::command::new(executable)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1093,7 +1093,7 @@ pub(crate) mod test_support {
 // 单元测试（内部搜索逻辑 / 解析边界）
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::test_support::{write_fake_exe, TempDir};
     use super::*;

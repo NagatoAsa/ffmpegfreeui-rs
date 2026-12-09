@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine_adapter::{platform_planner, platform_runner};
@@ -578,8 +578,11 @@ impl SelfTest {
                 }
             }
 
-            // 暂停第 2 个任务（队列顺序第二）：等它产生一点可观测进度后再暂停，
-            // 使「暂停期间进度冻结」的断言更有意义（最多等待 1.2 秒）。
+            // 暂停第 2 个任务（队列顺序第二）：等它产生一点可观测进度后再暂停。
+            // 等待窗口不能太长：快速机器或新版本编码器可能在 1.2s 内就完成 2s 素材编码，
+            // 导致暂停指令还没发出任务已完成。250ms 足以让任务进入可暂停的 Running 状态，
+            // 同时保留「有进度再暂停」的观测机会。
+            let target_wait = Duration::from_millis(250);
             if !pause.sent {
                 let running: Vec<&TaskSummary> = latest
                     .iter()
@@ -599,7 +602,7 @@ impl SelfTest {
                     if let Some(target) = latest.iter().find(|task| task.id == target_id) {
                         let waited_long_enough = pause
                             .candidate_since
-                            .is_some_and(|since| since.elapsed() >= Duration::from_millis(1200));
+                            .is_some_and(|since| since.elapsed() >= target_wait);
                         let target_percent = progress_by_id.get(&target_id).copied().unwrap_or(0.0);
                         let has_progress = target_percent > 0.05;
                         match target.state {
@@ -1023,7 +1026,7 @@ fn build_preset(environment: &Environment) -> PresetV6 {
 
 /// 执行命令并检查退出码；失败时给出 stderr 尾部。
 fn run_checked(program: &Path, args: &[String], what: &str) -> Result<Output, String> {
-    let output = Command::new(program)
+    let output = crate::command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1044,7 +1047,7 @@ fn run_tool(environment: &Environment, command: &ToolCommand) -> Result<Output, 
         ToolProgram::Ffmpeg => &environment.paths.ffmpeg,
         ToolProgram::Ffprobe => &environment.paths.ffprobe,
     };
-    let output = Command::new(program)
+    let output = crate::command::new(program)
         .args(&command.argv)
         .stdin(Stdio::null())
         .output()

@@ -251,7 +251,7 @@ impl ToolsHost for AppToolsHost {
     fn vmaf_filter_help(&self) -> Option<String> {
         self.vmaf_help
             .get_or_init(|| {
-                let output = std::process::Command::new(&self.paths.ffmpeg)
+                let output = freefui_platform::command::new(&self.paths.ffmpeg)
                     .args(["-hide_banner", "-h", "filter=libvmaf"])
                     .output()
                     .ok()?;
@@ -527,7 +527,7 @@ fn run_stream_probe(
 ) {
     use std::process::Stdio;
 
-    let mut command = std::process::Command::new(ffprobe);
+    let mut command = freefui_platform::command::new(ffprobe);
     command
         .args(["-hide_banner"])
         .arg(media)
@@ -670,7 +670,7 @@ fn limit_agent_text(text: &str, max_length: usize) -> String {
 /// 用指定 ffprobe 探测媒体信息。
 fn probe_media_with(paths: &FfmpegPaths, path: &Path) -> Result<MediaInfo, String> {
     let args = freefui_core::probe::commands::media_info_args(path);
-    let output = std::process::Command::new(&paths.ffprobe)
+    let output = freefui_platform::command::new(&paths.ffprobe)
         .args(&args)
         .output()
         .map_err(|error| format!("执行 ffprobe 失败：{error}"))?;
@@ -716,7 +716,7 @@ fn run_extract_commands(
             ToolProgram::Ffmpeg => paths.ffmpeg.clone(),
             ToolProgram::Ffprobe => paths.ffprobe.clone(),
         };
-        let mut child = match std::process::Command::new(&program)
+        let mut child = match freefui_platform::command::new(&program)
             .args(&command.argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -851,7 +851,7 @@ fn run_bitrate_analysis(
             continue;
         }
         let command = bitrate::sample_packets_command(&request.path);
-        let mut child = match std::process::Command::new(&paths.ffprobe)
+        let mut child = match freefui_platform::command::new(&paths.ffprobe)
             .args(&command.argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -954,7 +954,7 @@ fn validate_vmaf_model_process_cancellable(
     use std::process::Stdio;
 
     let args = freefui_core::tools::quality::validate_vmaf_model_args(model);
-    let mut command = std::process::Command::new(ffmpeg);
+    let mut command = freefui_platform::command::new(ffmpeg);
     command
         .args(&args)
         .stdin(Stdio::null())
@@ -990,13 +990,8 @@ fn configure_background_command(command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：GUI 进程启动后台 ffprobe 时不闪控制台窗口。
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    // Windows：CREATE_NO_WINDOW（GUI 进程启动后台控制台程序时不闪窗）。
+    freefui_platform::command::configure(command);
 }
 
 /// 杀掉子进程及其进程组（Unix `kill -KILL -<pgid>`；Windows `taskkill /T /F`）。
@@ -1011,7 +1006,7 @@ fn kill_process_group_id(pid: u32) {
     #[cfg(windows)]
     {
         // taskkill 由 Windows 自带；/T 终止子进程树，/F 强制。
-        let _ = std::process::Command::new("taskkill")
+        let _ = freefui_platform::command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1034,7 +1029,7 @@ fn kill_process_group_id(pid: u32) {
 fn vmaf_filters_query_error(ffmpeg: &Path) -> Option<String> {
     use std::process::Stdio;
 
-    match std::process::Command::new(ffmpeg)
+    match freefui_platform::command::new(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1394,7 +1389,7 @@ fn last_stderr_error(stderr: &str) -> String {
         .unwrap_or_else(|| "FFmpeg 执行失败".to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use freefui_core::tools::quality::QualityCandidate;

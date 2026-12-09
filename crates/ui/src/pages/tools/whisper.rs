@@ -617,10 +617,19 @@ mod tests {
             ..WhisperPageState::default()
         };
         sync_auto_destination(&mut page);
-        assert_eq!(page.destination, "/videos/sample.srt");
+        // 组装使用 Path::join，Windows 分隔符为 `\`，断言按平台路径构造。
+        let expected_srt = Path::new("/videos")
+            .join("sample.srt")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(page.destination, expected_srt);
         page.format = WhisperFormat::Json;
         sync_auto_destination(&mut page);
-        assert_eq!(page.destination, "/videos/sample.json");
+        let expected_json = Path::new("/videos")
+            .join("sample.json")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(page.destination, expected_json);
         // 用户手填后不再覆盖。
         page.destination = "/outputs/custom.srt".to_owned();
         page.last_auto_destination.clear();

@@ -914,7 +914,7 @@ fn resolve_preset(spec: &str, store: &PresetStore) -> Result<PresetV6, String> {
         .map_err(|error: PresetError| format!("加载预设「{spec}」失败：{error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::cli::parse_startup_args;

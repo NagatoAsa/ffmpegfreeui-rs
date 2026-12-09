@@ -4,6 +4,9 @@
 //! Unix 特定实现走 `#[cfg(unix)]`；Windows 分支后续补齐（接口先留出，不影响 Linux 优先目标）。
 
 pub mod cleanup;
+pub mod command;
+#[cfg(windows)]
+pub mod console;
 pub mod engine_adapter;
 pub mod ffmpeg;
 pub mod monitor;

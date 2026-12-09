@@ -190,9 +190,11 @@ mod tests {
     #[test]
     fn manifest_display_uses_data_dir_guid_name() {
         let path = new_concat_manifest_path(Path::new("/data"), "0123456789abcdef0123456789abcdef");
-        assert_eq!(
-            manifest_display(&path),
-            "/data/ffmpeg_concat_demuxer_v6_0123456789abcdef0123456789abcdef.txt"
-        );
+        // Path::join 在 Windows 用 `\`；断言按平台路径构造。
+        let expected = Path::new("/data")
+            .join("ffmpeg_concat_demuxer_v6_0123456789abcdef0123456789abcdef.txt")
+            .display()
+            .to_string();
+        assert_eq!(manifest_display(&path), expected);
     }
 }

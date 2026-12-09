@@ -68,7 +68,12 @@ fn settings_validation_clamps_queue_concurrency() {
     let mut settings = Settings::default();
     settings.queue.concurrency = 0;
     settings.paths.ffmpeg = ffmpeg_file.to_string_lossy().into_owned();
-    settings.paths.ffprobe = "/不存在/ffprobe".to_owned();
+    // 不存在的「绝对路径」：Windows 需要盘符，Unix 用 `/` 前缀。
+    settings.paths.ffprobe = if cfg!(windows) {
+        r"C:\不存在\ffprobe".to_owned()
+    } else {
+        "/不存在/ffprobe".to_owned()
+    };
     settings.paths.work_dir = dir.to_string_lossy().into_owned();
     let warnings = settings.validate_and_fix();
     assert_eq!(settings.queue.concurrency, 1, "并发下限 clamp 到 1");
@@ -130,11 +135,20 @@ fn settings_persistence_roundtrips_custom_encoders_and_font() {
 
 #[test]
 fn settings_from_3fui_json_migrates_font_and_alt_process_path() {
-    let text = "\u{feff}{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"D:/ffmpeg/bin/ffmpeg.exe\",\"工作目录\":\"D:/work\",\"图形DX抗锯齿\":1,\"窗口样式\":2}";
-    let imported = Settings::from_3fui_settings_json(text).expect("导入 3FUI 设置");
+    // 3FUI 导入会校验路径存在性：用当前可执行文件/临时目录保证跨平台存在；
+    // 3FUI 侧使用 `/` 分隔符，这里同样转换后再断言原样保留。
+    let ffmpeg_path = std::env::current_exe()
+        .expect("当前可执行文件")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let work_dir = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+    let text = format!(
+        "\u{feff}{{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"{ffmpeg_path}\",\"工作目录\":\"{work_dir}\",\"图形DX抗锯齿\":1,\"窗口样式\":2}}"
+    );
+    let imported = Settings::from_3fui_settings_json(&text).expect("导入 3FUI 设置");
     assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
-    assert_eq!(imported.settings.paths.ffmpeg, "D:/ffmpeg/bin/ffmpeg.exe");
-    assert_eq!(imported.settings.paths.work_dir, "D:/work");
+    assert_eq!(imported.settings.paths.ffmpeg, ffmpeg_path);
+    assert_eq!(imported.settings.paths.work_dir, work_dir);
     assert!(imported
         .warnings
         .iter()

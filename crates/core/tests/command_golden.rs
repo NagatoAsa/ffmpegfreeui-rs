@@ -85,7 +85,10 @@ fn assert_golden(name: &str, actual: &str) {
     std::fs::create_dir_all(&directory).expect("创建快照目录");
     let path = directory.join(format!("{name}.txt"));
     if path.exists() {
-        let expected = std::fs::read_to_string(&path).expect("读取黄金快照");
+        // Windows 上 git 可能把快照转成 CRLF；生成器始终写 LF，比较前统一行尾。
+        let expected = std::fs::read_to_string(&path)
+            .expect("读取黄金快照")
+            .replace("\r\n", "\n");
         assert_eq!(
             actual,
             expected,

@@ -13,7 +13,7 @@
 
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -664,7 +664,7 @@ fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     use std::os::unix::process::CommandExt;
 
     let program_display = spec.program.to_string_lossy().into_owned();
-    let mut command = Command::new(&spec.program);
+    let mut command = crate::command::new(&spec.program);
     command
         .args(&spec.argv)
         .stdin(Stdio::null())
@@ -806,19 +806,14 @@ fn wait_readable(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
 #[cfg(windows)]
 fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
-
-    /// `CREATE_NO_WINDOW`：GUI 进程启动 ffmpeg 时不闪控制台窗口。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let program_display = spec.program.to_string_lossy().into_owned();
-    let mut command = Command::new(&spec.program);
+    let mut command = crate::command::new(&spec.program);
     command
         .args(&spec.argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::piped());
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }

@@ -3500,7 +3500,7 @@ fn parse_probe_duration(output_cache: &[String]) -> Option<f64> {
 // 单测：C2 公平调度 + 断开/恢复/Detach（W3-2；三层测试都放在本文件内以遵守写作用域）
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

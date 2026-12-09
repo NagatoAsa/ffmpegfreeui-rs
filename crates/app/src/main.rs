@@ -15,6 +15,9 @@
 //! 第二次启动通过单实例 socket 把参数转发给已运行实例。
 
 #![forbid(unsafe_code)]
+// 发布版 Windows 使用 GUI 子系统：双击不弹命令行窗口；CLI 输出由
+// `freefui_platform::console::prepare_stdio` 在检测到父控制台时恢复（调试版保留控制台便于开发）。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bus;
 mod cli;
@@ -34,6 +37,11 @@ use bus::{AppBus, NoticeLevel};
 use single_instance::{AcquireOutcome, SingleInstanceListener};
 
 fn main() -> ExitCode {
+    // GUI 子系统下从终端运行时，先接回父控制台，保证 `--version`/`--help`/`--self-test`
+    // 等 CLI 输出可见；从资源管理器双击时无父控制台，此调用为空操作。
+    #[cfg(windows)]
+    freefui_platform::console::prepare_stdio();
+
     // 原始参数保留一份：单实例转发时原样转给已运行实例。
     let raw_args: Vec<String> = std::env::args_os()
         .skip(1)

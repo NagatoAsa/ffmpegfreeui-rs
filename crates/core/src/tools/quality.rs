@@ -1712,16 +1712,25 @@ fn filter_path_value(path: &Path) -> String {
     path_arg(path).replace('\\', "/")
 }
 
-/// 滤镜参数值转义：单引号包一层（3FUI `转义过滤器值` 等价行为）。
+/// 滤镜参数值转义：FFmpeg 滤镜图需要**两层**转义（filtergraph 层 + 选项值层）。
+///
+/// - 盘符冒号：最终图里必须是 `\\:`（两个反斜杠），例如 `stats_file=C\\:/…`；
+/// - 单引号：最终图里必须是 `\\\'`（三个反斜杠）；
+/// - 空格无需转义（滤镜选项值允许空格）；
+/// - 路径分隔符已由 [`filter_path_value`] 统一为 `/`，无需再处理反斜杠。
+///
+/// 旧实现用单引号包裹整值（`'C:/…'`），FFmpeg 9 会报
+/// `No option name near '…'`（Windows 实机回归：`--self-test` 质量评测失败）。
 fn filter_escape_arg(value: &str) -> String {
-    if value
-        .chars()
-        .any(|ch| ch == ':' || ch == ' ' || ch == '\'' || ch == '"')
-    {
-        format!("'{}'", value.replace('\'', "\\'"))
-    } else {
-        value.to_string()
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            ':' => escaped.push_str("\\\\:"),
+            '\'' => escaped.push_str("\\\\\\'"),
+            other => escaped.push(other),
+        }
     }
+    escaped
 }
 
 fn size_of(stream: &StreamInfo) -> Option<(u32, u32)> {
@@ -2735,11 +2744,12 @@ mod tests {
         let vmaf_log_path = command
             .vmaf_log_path
             .as_ref()
-            .expect("VMAF 应有 JSON 日志路径")
-            .to_string_lossy();
-        assert!(main_graph.contains(vmaf_log_path.as_ref()), "{main_graph}");
+            .expect("VMAF 应有 JSON 日志路径");
+        // 滤镜图里的路径经过 `/` 归一化 + 两层转义（Windows 盘符冒号），不能直接比较原始路径。
+        let vmaf_log_graph_value = filter_escape_arg(&filter_path_value(vmaf_log_path));
+        assert!(main_graph.contains(&vmaf_log_graph_value), "{main_graph}");
         assert!(
-            fallback_graph.contains(vmaf_log_path.as_ref()),
+            fallback_graph.contains(&vmaf_log_graph_value),
             "{fallback_graph}"
         );
         assert!(command.stats_path.is_none());
@@ -2767,6 +2777,23 @@ mod tests {
         let graph = graph_of(&plan_jobs(&job).expect("应规划成功")[0]);
         assert!(graph.contains("libvmaf_cuda="), "{graph}");
         assert!(graph.contains("format=yuv444p16le"), "{graph}");
+    }
+
+    #[test]
+    fn filter_escape_arg_uses_two_level_escaping_for_windows_paths() {
+        // Windows 盘符冒号：最终图里为 `\\:`（两个反斜杠），不能用单引号包裹
+        // （FFmpeg 9 会报 "No option name near ..."）。
+        assert_eq!(
+            filter_escape_arg("C:/Users/测试/quality/psnr.log"),
+            r"C\\:/Users/测试/quality/psnr.log"
+        );
+        // 单引号：最终图里为 `\\\'`（三个反斜杠 + 单引号）。
+        assert_eq!(filter_escape_arg("C:/a'b/x.log"), r"C\\:/a\\\'b/x.log");
+        // Unix 路径不受影响。
+        assert_eq!(
+            filter_escape_arg("/tmp/quality/psnr.log"),
+            "/tmp/quality/psnr.log"
+        );
     }
 
     #[test]

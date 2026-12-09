@@ -692,6 +692,7 @@ mod tests {
     ///
     /// 1) 无进程时幂等返回 0（可重复调用）；
     /// 2) 用真实子进程（`sh -c 'sleep 5'`）模拟播放器句柄：调用后进程消失、槽位清空、再次调用为 0。
+    #[cfg(unix)]
     #[test]
     fn shutdown_player_process_is_idempotent_and_terminates_spawned_child() {
         // 清理可能残留（其它测试/并行）。

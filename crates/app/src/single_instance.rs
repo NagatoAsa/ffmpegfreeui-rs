@@ -334,7 +334,7 @@ fn accept_loop(
 ) {
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

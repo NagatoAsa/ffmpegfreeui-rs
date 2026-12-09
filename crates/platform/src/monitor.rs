@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+#[cfg(windows)]
+#[path = "monitor_windows.rs"]
+mod windows_impl;
+
 // ---------------------------------------------------------------------------
 // CPU
 // ---------------------------------------------------------------------------
@@ -186,15 +190,24 @@ pub fn cpu_groups_from_parts(model_name: Option<&str>, core_count: usize) -> Vec
 /// 名称取 `/proc/cpuinfo` 的 `model name`，读取失败时降级为「处理器组 0」。
 #[must_use]
 pub fn detect_cpu_groups() -> Vec<CpuGroup> {
-    let core_count = std::fs::read_to_string("/proc/stat")
-        .ok()
-        .map(|text| parse_proc_stat(&text).cores.len())
-        .filter(|count| *count > 0)
-        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
-        .unwrap_or(1);
-    let model_name = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|text| parse_cpuinfo_model_name(&text));
+    #[cfg(windows)]
+    let (core_count, model_name) = (
+        windows_impl::logical_core_count(),
+        windows_impl::cpu_model_name(),
+    );
+    #[cfg(not(windows))]
+    let (core_count, model_name) = {
+        let core_count = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .map(|text| parse_proc_stat(&text).cores.len())
+            .filter(|count| *count > 0)
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(1);
+        let model_name = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|text| parse_cpuinfo_model_name(&text));
+        (core_count, model_name)
+    };
     cpu_groups_from_parts(model_name.as_deref(), core_count)
 }
 
@@ -425,7 +438,11 @@ pub fn page_size() -> u64 {
             4096
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_impl::page_size()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         4096
     }
@@ -683,7 +700,17 @@ fn detect_backend(
 #[must_use]
 pub fn detect_gpus() -> Vec<GpuDevice> {
     let mut devices = Vec::new();
-    if let Some(executable) = find_in_path("nvidia-smi") {
+    let nvidia_smi = find_in_path("nvidia-smi").or_else(|| {
+        #[cfg(windows)]
+        {
+            nvidia_smi_from_system32()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    });
+    if let Some(executable) = nvidia_smi {
         if let Some(gpus) = query_nvidia_gpus(&executable) {
             devices.extend(gpus.into_iter().map(|(index, name)| GpuDevice {
                 name,
@@ -753,7 +780,7 @@ fn mib_to_bytes(mib: f64) -> u64 {
 
 /// 运行一次 nvidia-smi 查询并解析指定 GPU（多卡用 `-i <index>`）。
 fn query_nvidia(executable: &Path, index: usize) -> Option<GpuSnapshot> {
-    let output = std::process::Command::new(executable)
+    let output = crate::command::new(executable)
         .args([
             "-i",
             &index.to_string(),
@@ -793,7 +820,7 @@ pub fn parse_nvidia_smi_gpu_list(output: &str) -> Vec<(usize, String)> {
 
 /// 查询全部 NVIDIA GPU 的索引与名称；nvidia-smi 不可用/失败时返回 None。
 fn query_nvidia_gpus(executable: &Path) -> Option<Vec<(usize, String)>> {
-    let output = std::process::Command::new(executable)
+    let output = crate::command::new(executable)
         .args([
             "--query-gpu",
             "index,name",
@@ -1286,12 +1313,31 @@ fn read_trimmed(path: PathBuf) -> Option<String> {
         .map(|text| text.trim().to_string())
 }
 
-/// 在 PATH 中查找可执行文件。
+/// 在 PATH 中查找可执行文件（Windows 自动补 `.exe`）。
 fn find_in_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(program))
-        .find(|candidate| is_executable(candidate))
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(program);
+        if is_executable(&direct) {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{program}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+/// Windows：即使 PATH 被裁剪，也从 System32 找 nvidia-smi。
+#[cfg(windows)]
+fn nvidia_smi_from_system32() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")?;
+    let candidate = PathBuf::from(root).join("System32").join("nvidia-smi.exe");
+    candidate.is_file().then_some(candidate)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1361,8 +1407,14 @@ pub fn disk_usage(path: impl AsRef<Path>) -> Result<DiskSnapshot, std::io::Error
     })
 }
 
-/// 非 Unix 平台暂无 statvfs 实现。
-#[cfg(not(unix))]
+/// Windows：`GetDiskFreeSpaceExW`。
+#[cfg(windows)]
+pub fn disk_usage(path: impl AsRef<Path>) -> Result<DiskSnapshot, std::io::Error> {
+    windows_impl::disk_usage(path.as_ref())
+}
+
+/// 其它平台暂无容量查询实现。
+#[cfg(not(any(unix, windows)))]
 pub fn disk_usage(_path: impl AsRef<Path>) -> Result<DiskSnapshot, std::io::Error> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -1500,27 +1552,55 @@ impl Monitor {
 }
 
 fn read_proc_stat() -> CpuTimes {
-    std::fs::read_to_string("/proc/stat")
-        .map(|text| parse_proc_stat(&text))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        windows_impl::cpu_times()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string("/proc/stat")
+            .map(|text| parse_proc_stat(&text))
+            .unwrap_or_default()
+    }
 }
 
 fn read_meminfo() -> MemSnapshot {
-    std::fs::read_to_string("/proc/meminfo")
-        .map(|text| parse_meminfo(&text))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        windows_impl::mem_snapshot()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .map(|text| parse_meminfo(&text))
+            .unwrap_or_default()
+    }
 }
 
 fn read_proc_pid_stat(pid: u32) -> Option<ProcPidStat> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|text| parse_proc_pid_stat(&text))
+    #[cfg(windows)]
+    {
+        windows_impl::process_stat(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|text| parse_proc_pid_stat(&text))
+    }
 }
 
 fn read_proc_status(pid: u32) -> Option<ProcStatus> {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .map(|text| parse_proc_status(&text))
+    #[cfg(windows)]
+    {
+        windows_impl::process_status(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .map(|text| parse_proc_status(&text))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,5 +2121,45 @@ drm-total-vram: 1 GiB
             other => panic!("第二次采样应为 Intel 快照：{other:?}"),
         }
         eprintln!("first = {first:#?}\nsecond = {second:#?}");
+    }
+}
+
+/// Windows 真实系统计数器冒烟测试：验证 `NtQuerySystemInformation` / `GlobalMemoryStatusEx` /
+/// `GetDiskFreeSpaceExW` / `GetProcessMemoryInfo` 在实机上可用（不依赖 GPU）。
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_monitor_reads_real_system_counters() {
+        let cpu = read_proc_stat();
+        assert!(!cpu.cores.is_empty(), "应读到每个逻辑核心的累计时间");
+        assert!(cpu.total.total_ticks > 0, "CPU 累计时间应非 0");
+
+        let mem = read_meminfo();
+        assert!(mem.total_bytes > 0, "应读到物理内存总量");
+        assert!(mem.available_bytes > 0, "应读到可用内存");
+
+        let disk = disk_usage(std::env::temp_dir()).expect("应读到临时目录所在卷容量");
+        assert!(disk.total_bytes > 0);
+        assert!(disk.available_bytes <= disk.total_bytes);
+
+        let mut monitor = Monitor::new();
+        let first = monitor.sample();
+        assert!(first.mem.total_bytes > 0);
+        assert_eq!(first.cpu.per_core.len(), cpu.cores.len());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let second = monitor.sample();
+        assert!(
+            (0.0..=100.0).contains(&second.cpu.total),
+            "CPU 占用应在 0..=100：{}",
+            second.cpu.total
+        );
+
+        let process = monitor
+            .sample_process(std::process::id())
+            .expect("应能采样本进程");
+        assert_eq!(process.pid, std::process::id());
+        assert!(process.rss_bytes > 0, "本进程工作集应大于 0");
     }
 }
