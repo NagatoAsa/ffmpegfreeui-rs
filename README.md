@@ -112,7 +112,7 @@ scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screensh
 ```
 
 **v0.6.9 验收基线**：Linux CI `fmt / clippy / test` 全绿；Windows 实机 `849 passed / 0 failed / 4 ignored`；
-Windows release **36,922,880 字节（≈35.2 MiB）**（`FreeFUI 0.6.9`，SHA256 `100E583B9626F1EADC74E97D362F2CC210ABE2B1A9249C866AEE680A451383F1`）；
+Windows 发布资产 `freefui-0.6.9-windows-x86_64.zip` 可运行（`FreeFUI 0.6.9`，SHA256 见 Release 同名 `.sha256`）；
 监控页 0 控制台闪窗；截图矩阵沿用 v0.6.8（v0.6.9 仅 Windows GPU 监控页布局变化，Linux 采样逻辑未改）。
 
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
