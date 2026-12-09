@@ -1,8 +1,7 @@
 //! 子进程命令构造统一入口。
 //!
 //! FreeFUI 发布版是 Windows GUI 子系统（无控制台）。若直接 `Command::new` 启动
-//! `ffmpeg` / `ffprobe` / `nvidia-smi` / `taskkill` 等控制台程序，Windows 会为每个
-//! 子进程创建并闪现一个命令行窗口（性能监控每秒一次 nvidia-smi 时尤其明显）。
+//! `ffmpeg` / `ffprobe` 等控制台程序，Windows 会为每个子进程创建并闪现一个命令行窗口。
 //! 统一通过本模块构造命令：Windows 加 `CREATE_NO_WINDOW`，Unix 调用方再按需设置进程组。
 
 use std::ffi::OsStr;

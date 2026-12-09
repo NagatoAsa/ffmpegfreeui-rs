@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use freefui_platform::gpu::{EngineKind, EngineUsage};
 use freefui_platform::monitor::{
     detect_cpu_groups, detect_gpus, CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot,
     SystemSample,
@@ -42,9 +43,9 @@ const GPU_SOURCE_WATER: &str = "选择显卡数据来源";
 const CPU_GROUP_ALL: &str = "全部核心";
 /// 本项目内置 GPU 数据源名称。
 const GPU_SOURCE_BUILTIN: &str = "内置监控";
-/// 内置 GPU 数据源说明。
+/// 内置 GPU 数据源说明（Windows 原生 / Linux 旧路径）。
 const GPU_SOURCE_BUILTIN_TOOLTIP: &str =
-    "内置监控：NVIDIA（nvidia-smi）/AMD（sysfs）/Intel（i915/xe sysfs + fdinfo）";
+    "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA nvidia-smi / AMD sysfs / Intel i915+xe）";
 /// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
 const SOURCE_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -163,12 +164,21 @@ impl MonitorPageState {
     }
 
     /// 当前下拉选中的 GPU 快照：后台采样对应的默认卡复用 `sample.gpu`；
+    /// Windows 原生后端直接按枚举序号从 `sample.gpus` 取（UI 线程不触发采样）；
     /// 其它卡（含同名双卡的第 2 块）按 1s 节流单独采样。
     fn effective_gpu(&mut self, sample: &SystemSample) -> GpuSnapshot {
         let selected = self.gpu_selected;
         let Some(device) = self.gpu_devices.get(selected).cloned() else {
             return sample.gpu.clone();
         };
+        // Windows：后台线程已采样全部适配器，UI 只读快照。
+        if matches!(device.backend, GpuBackend::Native { .. }) {
+            return sample
+                .gpus
+                .get(selected)
+                .cloned()
+                .unwrap_or_else(|| sample.gpu.clone());
+        }
         // 默认卡身份按 backend + NVIDIA 索引 / AMD sysfs card 判等，不能只比名称：
         // 两块同名 GPU 时选中第 2 块不能被误判成第 1 块。
         let is_background_gpu = background_gpu_device(&self.gpu_devices, &sample.gpu)
@@ -190,6 +200,18 @@ impl MonitorPageState {
                 .as_ref()
                 .map_or_else(|| sample.gpu.clone(), |(_, _, snapshot)| snapshot.clone())
         }
+    }
+
+    /// 当前选中 GPU 的逐引擎占用（与 [`Self::effective_gpu`] 共用 `gpu_selected`）。
+    ///
+    /// Windows 原生后端在后台线程按枚举顺序采好全部引擎；Linux/首帧为空列表，
+    /// 返回空切片让 UI 自动隐藏引擎区块。不重新采样。
+    fn effective_engines<'a>(&self, sample: &'a SystemSample) -> &'a [EngineUsage] {
+        sample
+            .gpu_engines
+            .get(self.gpu_selected)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -382,8 +404,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let theme = theme::current(ui.ctx());
 
     widgets::page_scroll(ui, "monitor-page", |ui| {
-        // 3FUI 913×632 内容区：页内再留右侧 20px（避免最后列图表压到窗口右缘被裁），
-        // 宽度不足 920 时下方降级为纵向堆叠滚动（见三列分支）。
+        // 3FUI 913×632 内容区：页内再留右侧 20px（避免右侧图表压到窗口右缘被裁），
+        // 内容宽不足 900 时降级为纵向堆叠滚动（见两栏分支）。
         let content_width = (ui.available_width() - 20.0).max(200.0);
         ui.set_max_width(content_width);
         // ---- 概览状态条 ----
@@ -452,67 +474,71 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             return;
         };
 
-        // ---- 左：CPU 每核网格；右：GPU + 内存（窄窗口上下堆叠，避免右侧越界）----
-        // U6 I-03 修复：原 920pt 断点在 125%（内容约 1050pt）仍启用三列，单列仅约 343pt，
-        // CPU 网格降为 2 列 9 行、GPU/内存下方大片留白。提高到 1200pt：125% 改为整宽纵排，
-        // 100%（1600pt）仍保留 3FUI 三列仪表。
-        let available_width = ui.available_width();
-        if monitor_three_columns(available_width) {
-            // 3FUI `Form_v6_性能监控` 913×632 三列仪表：CPU / GPU / 内存等宽三列。
-            // 用显式列宽（而非 ui.columns）保证各列控件/图表严格落在列内，右列不压出内容区。
+        // 选中 GPU 的逐引擎占用：Windows 原生后端才有数据，Linux/首帧为空（卡片内隐藏）。
+        let engines = page.effective_engines(&sample);
+
+        // ---- 3FUI 原版 40/60 两栏：左栏 CPU；右栏 GPU + 内存（窄窗口上下堆叠，避免越界）----
+        // 内容宽 ≥ 900 启用两栏；低于断点整宽纵排，避免右栏过窄挤压 GPU 表盘。
+        if monitor_two_columns(content_width) {
+            // 3FUI `Form_v6_性能监控` 版式：左 40% CPU、右 60% GPU+内存。
+            // 用显式列宽（而非 ui.columns）保证各列控件/图表严格落在列内，右栏不再二次分栏。
             let gap = 10.0;
-            let col_width = ((content_width - gap * 2.0) / 3.0).max(180.0);
+            let left_width = (content_width - gap) * 0.4;
+            let right_width = content_width - gap - left_width;
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(col_width, 0.0),
+                    egui::vec2(left_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(col_width);
+                        ui.set_width(left_width);
                         cpu_card(ui, page, &sample);
                     },
                 );
                 ui.add_space(gap);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(col_width, 0.0),
+                    egui::vec2(right_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(col_width);
-                        gpu_card(ui, page, effective_gpu.as_ref().unwrap_or(&sample.gpu));
-                    },
-                );
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(col_width);
+                        ui.set_width(right_width);
+                        gpu_card(
+                            ui,
+                            page,
+                            effective_gpu.as_ref().unwrap_or(&sample.gpu),
+                            engines,
+                        );
+                        ui.add_space(gap);
                         memory_card(ui, &mem_history);
                     },
                 );
             });
         } else {
-            // 窄宽整宽纵排：不留三列下的空白，滚动查看 GPU/内存。
+            // 窄宽整宽纵排：不留两栏下的空白，滚动查看 GPU/内存。
             cpu_card(ui, page, &sample);
             ui.add_space(10.0);
-            gpu_card(ui, page, effective_gpu.as_ref().unwrap_or(&sample.gpu));
+            gpu_card(
+                ui,
+                page,
+                effective_gpu.as_ref().unwrap_or(&sample.gpu),
+                engines,
+            );
             ui.add_space(10.0);
             memory_card(ui, &mem_history);
         }
     });
 }
 
-/// 监控页三列仪表断点（U6 I-03：920 → 1200；125% 有效内容约 1050pt 时纵排）。
-pub const MONITOR_THREE_COLUMN_MIN_WIDTH: f32 = 1200.0;
+/// 监控页 40/60 两栏断点：内容宽 ≥ 900 时左 CPU / 右 GPU+内存，低于则整宽纵排。
+pub const MONITOR_TWO_COLUMN_MIN_WIDTH: f32 = 900.0;
 
-/// 可用宽是否足以启用 CPU/GPU/内存三列。
+/// 内容宽是否足以启用 40/60 两栏。
 #[must_use]
-fn monitor_three_columns(available_width: f32) -> bool {
-    available_width >= MONITOR_THREE_COLUMN_MIN_WIDTH
+fn monitor_two_columns(content_width: f32) -> bool {
+    content_width >= MONITOR_TWO_COLUMN_MIN_WIDTH
 }
 
 /// CPU 卡片：来源下拉 + 概览 + 总占用曲线 + 每核网格（每格含迷你曲线）。
 fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSample) {
-    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     let group_options = cpu_group_options(&page.cpu_groups);
@@ -718,9 +744,14 @@ fn draw_cpu_total_chart(ui: &mut egui::Ui, page: &MonitorPageState) {
     }
 }
 
-/// GPU 卡片：来源/显卡下拉 + 可用时环形表盘 + 不可用时降级说明。
-fn gpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, gpu: &GpuSnapshot) {
-    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+/// GPU 卡片：来源/显卡下拉 + 4 张环形表盘 + 3 列状态卡网格 + 不可用时降级说明。
+fn gpu_card(
+    ui: &mut egui::Ui,
+    page: &mut MonitorPageState,
+    gpu: &GpuSnapshot,
+    engines: &[EngineUsage],
+) {
+    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     let source_options = gpu_source_options();
@@ -750,33 +781,95 @@ fn gpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, gpu: &GpuSnapshot) {
             );
         });
         ui.add_space(6.0);
-        match gpu {
-            GpuSnapshot::Unavailable => {
+        let Some(vitals) = GpuVitals::from_snapshot(gpu) else {
+            // 不可用：保留原有降级说明（Intel 再补充 i915/xe 降级文案）。
+            widgets::wrapped_label(
+                ui,
+                "不可用：未检测到可读取的 GPU 数据源（Windows：DXGI+PDH；\
+                 Linux：NVIDIA nvidia-smi、AMD sysfs 或 Intel i915/xe sysfs）。\
+                 状态栏显示「不可用」属正常降级；安装对应驱动/工具后重新探测即可。",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            if selected_intel_device(page).is_some() {
+                ui.add_space(4.0);
                 widgets::wrapped_label(
                     ui,
-                    "不可用：未检测到可读取的 GPU 数据源（NVIDIA nvidia-smi、AMD sysfs 或 Intel i915/xe sysfs）。\
-                     状态栏显示「不可用」属正常降级；安装对应驱动/工具后重新探测即可。",
+                    "已检测到 Intel 显卡，但读取 i915/xe 的 rc6_residency_ms 失败。Intel 内置监控（rc6 估算）\
+                     需要该 sysfs 对当前用户可读（通常不需要 root，部分内核/权限策略会限制）；\
+                     共享显存来自 fdinfo，只统计当前用户可读的 DRM 客户端，无权限时显示 0。",
                     theme.text_secondary,
                     theme.font_small,
                 );
-                if selected_intel_device(page).is_some() {
-                    ui.add_space(4.0);
-                    widgets::wrapped_label(
-                        ui,
-                        "已检测到 Intel 显卡，但读取 i915/xe 的 rc6_residency_ms 失败。Intel 内置监控（rc6 估算）\
-                         需要该 sysfs 对当前用户可读（通常不需要 root，部分内核/权限策略会限制）；\
-                         共享显存来自 fdinfo，只统计当前用户可读的 DRM 客户端，无权限时显示 0。",
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                }
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for label in ["显存", "利用率", "温度", "功耗"] {
-                        draw_gauge(ui, 0.0, label, &theme, true);
-                    }
-                });
             }
+            return;
+        };
+        // 显卡名（保留现有自动换行标签）。
+        widgets::wrapped_label(ui, vitals.name, theme.text_strong, 13.0);
+        ui.add_space(6.0);
+        // 3FUI 原版 GPU 区：4 张环形表盘（视频解码/视频编码/显存/功耗）。
+        gpu_gauge_row(ui, &theme, &vitals, engines);
+        ui.add_space(10.0);
+        // 状态卡网格（3 列）：总占用、温度、逐引擎占用。
+        gpu_status_grid(ui, &theme, &vitals, engines);
+        // Intel 共享/专用显存与 rc6 说明：保留原有信息文案，放在状态卡网格下方。
+        if let GpuSnapshot::Intel {
+            memory_shared_bytes,
+            memory_dedicated_bytes,
+            ..
+        } = gpu
+        {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                widgets::chip(
+                    ui,
+                    &format!("共享显存 {}", human_bytes(*memory_shared_bytes)),
+                    theme.accent,
+                );
+                if *memory_dedicated_bytes > 0 {
+                    widgets::chip(
+                        ui,
+                        &format!("专用显存 {}", human_bytes(*memory_dedicated_bytes)),
+                        theme.completed,
+                    );
+                } else {
+                    widgets::chip(ui, "专用显存 0（iGPU）", theme.text_secondary);
+                }
+            });
+            ui.add_space(6.0);
+            widgets::wrapped_label(
+                ui,
+                "Intel 内置监控（rc6 估算）：利用率按两次采样间 rc6 空闲驻留时间差分估算（首次 0%）；\
+                 共享显存来自 /proc/*/fdinfo，按 drm-client-id 去重且只统计当前用户可读的 DRM 客户端；\
+                 温度/功耗无数据时显示 —。",
+                theme.text_weak,
+                theme.font_small,
+            );
+        }
+    });
+}
+
+/// 统一后的 GPU 指标：三种快照变体 → 一套表盘/状态卡渲染。
+struct GpuVitals<'a> {
+    /// 显卡名。
+    name: &'a str,
+    /// 整卡利用率（0..=100）。
+    overall_percent: f64,
+    /// 已用显存（字节；未知为 None，Intel 为共享+专用合计）。
+    vram_used_bytes: Option<u64>,
+    /// 显存总量（字节；Amd sysfs 缺失 / Intel 无总量时为 None）。
+    vram_total_bytes: Option<u64>,
+    /// 温度（摄氏度）。
+    temperature_c: Option<f64>,
+    /// 功耗（瓦）。
+    power_watts: Option<f64>,
+}
+
+impl<'a> GpuVitals<'a> {
+    /// 从快照提取统一指标；`Unavailable` 返回 None（由调用方渲染降级说明）。
+    fn from_snapshot(snapshot: &'a GpuSnapshot) -> Option<Self> {
+        match snapshot {
+            GpuSnapshot::Unavailable => None,
             GpuSnapshot::Nvidia {
                 name,
                 utilization_percent,
@@ -784,89 +877,29 @@ fn gpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, gpu: &GpuSnapshot) {
                 memory_total_bytes,
                 temperature_c,
                 power_watts,
-            } => {
-                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
-                ui.add_space(6.0);
-                let memory_percent = if *memory_total_bytes > 0 {
-                    *memory_used_bytes as f64 / *memory_total_bytes as f64 * 100.0
-                } else {
-                    0.0
-                };
-                ui.horizontal_wrapped(|ui| {
-                    draw_gauge(
-                        ui,
-                        memory_percent,
-                        &format!("显存 {}", human_bytes(*memory_used_bytes)),
-                        &theme,
-                        false,
-                    );
-                    draw_gauge(
-                        ui,
-                        *utilization_percent,
-                        &format!("GPU {:.0}%", utilization_percent),
-                        &theme,
-                        false,
-                    );
-                    draw_gauge(
-                        ui,
-                        temperature_c.unwrap_or(0.0),
-                        &format!(
-                            "温度{}",
-                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
-                        ),
-                        &theme,
-                        temperature_c.is_none(),
-                    );
-                    draw_gauge(
-                        ui,
-                        power_watts.unwrap_or(0.0),
-                        &format!(
-                            "功耗{}",
-                            power_watts.map_or(String::new(), |power| format!(" {power:.0}W"))
-                        ),
-                        &theme,
-                        power_watts.is_none(),
-                    );
-                });
-            }
+            } => Some(Self {
+                name: name.as_str(),
+                overall_percent: *utilization_percent,
+                vram_used_bytes: Some(*memory_used_bytes),
+                vram_total_bytes: Some(*memory_total_bytes),
+                temperature_c: *temperature_c,
+                power_watts: *power_watts,
+            }),
             GpuSnapshot::Amd {
                 name,
                 busy_percent,
                 vram_used_bytes,
                 vram_total_bytes,
                 temperature_c,
-            } => {
-                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
-                ui.add_space(6.0);
-                let vram_percent = match (vram_used_bytes, vram_total_bytes) {
-                    (Some(used), Some(total)) if *total > 0 => *used as f64 / *total as f64 * 100.0,
-                    _ => 0.0,
-                };
-                let vram_label = vram_used_bytes.map_or_else(
-                    || "显存 —".to_string(),
-                    |used| format!("显存 {}", human_bytes(used)),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    draw_gauge(ui, vram_percent, &vram_label, &theme, false);
-                    draw_gauge(
-                        ui,
-                        *busy_percent,
-                        &format!("GPU {busy_percent:.0}%"),
-                        &theme,
-                        false,
-                    );
-                    draw_gauge(
-                        ui,
-                        temperature_c.unwrap_or(0.0),
-                        &format!(
-                            "温度{}",
-                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
-                        ),
-                        &theme,
-                        temperature_c.is_none(),
-                    );
-                });
-            }
+            } => Some(Self {
+                name: name.as_str(),
+                overall_percent: *busy_percent,
+                vram_used_bytes: *vram_used_bytes,
+                vram_total_bytes: *vram_total_bytes,
+                temperature_c: *temperature_c,
+                // AMD sysfs 不提供功耗。
+                power_watts: None,
+            }),
             GpuSnapshot::Intel {
                 name,
                 utilization_percent,
@@ -874,95 +907,84 @@ fn gpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, gpu: &GpuSnapshot) {
                 memory_dedicated_bytes,
                 temperature_c,
                 power_watts,
-            } => {
-                widgets::wrapped_label(ui, name, theme.text_strong, 13.0);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    draw_gauge(
-                        ui,
-                        *utilization_percent,
-                        &format!("GPU {utilization_percent:.0}%"),
-                        &theme,
-                        false,
-                    );
-                    draw_gauge(
-                        ui,
-                        temperature_c.unwrap_or(0.0),
-                        &format!(
-                            "温度{}",
-                            temperature_c.map_or(String::new(), |temp| format!(" {temp:.0}°C"))
-                        ),
-                        &theme,
-                        temperature_c.is_none(),
-                    );
-                    draw_gauge(
-                        ui,
-                        power_watts.unwrap_or(0.0),
-                        &format!(
-                            "功耗{}",
-                            power_watts.map_or(String::new(), |power| format!(" {power:.0}W"))
-                        ),
-                        &theme,
-                        power_watts.is_none(),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    widgets::chip(
-                        ui,
-                        &format!("共享显存 {}", human_bytes(*memory_shared_bytes)),
-                        theme.accent,
-                    );
-                    if *memory_dedicated_bytes > 0 {
-                        widgets::chip(
-                            ui,
-                            &format!("专用显存 {}", human_bytes(*memory_dedicated_bytes)),
-                            theme.completed,
-                        );
-                    } else {
-                        widgets::chip(ui, "专用显存 0（iGPU）", theme.text_secondary);
-                    }
-                });
-                ui.add_space(6.0);
-                widgets::wrapped_label(
-                    ui,
-                    "Intel 内置监控（rc6 估算）：利用率按两次采样间 rc6 空闲驻留时间差分估算（首次 0%）；\
-                     共享显存来自 /proc/*/fdinfo，按 drm-client-id 去重且只统计当前用户可读的 DRM 客户端；\
-                     温度/功耗无数据时显示 —。",
-                    theme.text_weak,
-                    theme.font_small,
-                );
-            }
+            } => Some(Self {
+                name: name.as_str(),
+                overall_percent: *utilization_percent,
+                // Intel 无显存总量：显存表盘中心显示 —，标题用共享+专用合计。
+                vram_used_bytes: Some(
+                    (*memory_shared_bytes).saturating_add(*memory_dedicated_bytes),
+                ),
+                vram_total_bytes: None,
+                temperature_c: *temperature_c,
+                power_watts: *power_watts,
+            }),
         }
+    }
+
+    /// 显存占用百分比：总量 0/None 时无意义（表盘中心显示 —）。
+    fn vram_percent(&self) -> Option<f64> {
+        match (self.vram_used_bytes, self.vram_total_bytes) {
+            (Some(used), Some(total)) if total > 0 => Some(used as f64 / total as f64 * 100.0),
+            _ => None,
+        }
+    }
+
+    /// 功耗百分比：3FUI 无功耗墙回退 `power / 1000.0 * 100`。
+    fn power_percent(&self) -> Option<f64> {
+        self.power_watts.map(|power| power / 1000.0 * 100.0)
+    }
+}
+
+/// 4 张环形表盘卡片：横排 4 等分（间距 10），卡高 140。
+fn gpu_gauge_row(
+    ui: &mut egui::Ui,
+    theme: &theme::Theme,
+    vitals: &GpuVitals<'_>,
+    engines: &[EngineUsage],
+) {
+    let card_width = ((ui.available_width() - 30.0) / 4.0).max(1.0);
+    let decode = engine_percent(engines, EngineKind::VideoDecode);
+    let encode = engine_percent(engines, EngineKind::VideoEncode);
+    let vram_title = vitals.vram_used_bytes.map_or_else(
+        || "显存 —".to_owned(),
+        |used| format!("显存 {}", human_bytes(used)),
+    );
+    let power_title = vitals
+        .power_watts
+        .map_or_else(|| "功耗".to_owned(), |power| format!("功耗 {power:.0}W"));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        draw_gauge_card(ui, theme, card_width, "视频解码", decode);
+        draw_gauge_card(ui, theme, card_width, "视频编码", encode);
+        draw_gauge_card(ui, theme, card_width, &vram_title, vitals.vram_percent());
+        draw_gauge_card(ui, theme, card_width, &power_title, vitals.power_percent());
     });
 }
 
-/// 当前下拉选中的设备是否为 Intel（不可用/降级文案用）。
-fn selected_intel_device(page: &MonitorPageState) -> Option<&GpuDevice> {
-    let device = page.gpu_devices.get(page.gpu_selected)?;
-    matches!(device.backend, GpuBackend::Intel { .. }).then_some(device)
-}
-
-/// 环形表盘：`percent` 决定填充弧长；`unavailable` 时画灰色空环。
-fn draw_gauge(
+/// 单张环形表盘卡：顶部标题居中、整圆轨道 12 点起顺时针、中心 15pt 百分比。
+fn draw_gauge_card(
     ui: &mut egui::Ui,
-    percent: f64,
-    label: &str,
     theme: &theme::Theme,
-    unavailable: bool,
+    width: f32,
+    title: &str,
+    percent: Option<f64>,
 ) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(78.0, 94.0), egui::Sense::hover());
-    let center = egui::pos2(rect.center().x, rect.min.y + 34.0);
-    let radius = 26.0;
-    let track = theme.gauge_track;
-    let painter = ui.painter();
-    painter.circle_stroke(center, radius, egui::Stroke::new(7.0, track));
-    let color = if unavailable {
-        theme.text_weak
-    } else {
-        usage_color(theme, percent)
-    };
-    if !unavailable {
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, 140.0), egui::Sense::hover());
+    // 卡宽不足时按卡裁剪，避免长标题/数值溢出到相邻卡片。
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, theme.corner_lg(), theme.card);
+    painter.text(
+        egui::pos2(rect.center().x, rect.min.y + 10.0),
+        egui::Align2::CENTER_TOP,
+        title,
+        egui::FontId::proportional(10.0),
+        theme.text_secondary,
+    );
+    let center = egui::pos2(rect.center().x, rect.center().y + 4.0);
+    // 轨道粗 8；半径随卡宽收缩（窄卡也不越界）。
+    let radius = (width / 2.0 - 10.0).clamp(14.0, 44.0);
+    painter.circle_stroke(center, radius, egui::Stroke::new(8.0, theme.gauge_track));
+    if let Some(percent) = percent {
         let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
         if fraction > 0.0 {
             let start = -std::f32::consts::FRAC_PI_2;
@@ -977,39 +999,120 @@ fn draw_gauge(
                     )
                 })
                 .collect();
-            painter.add(egui::Shape::line(points, egui::Stroke::new(7.0, color)));
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(8.0, usage_color(theme, percent)),
+            ));
         }
     }
+    let (value, color) = match percent {
+        Some(percent) => (format!("{percent:.0}"), theme.text_strong),
+        None => ("—".to_owned(), theme.text_weak),
+    };
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
-        if unavailable {
-            "—".to_string()
-        } else {
-            format!("{percent:.0}")
-        },
+        value,
         egui::FontId::proportional(15.0),
-        if unavailable {
-            theme.text_weak
-        } else {
-            theme.text_strong
-        },
+        color,
+    );
+}
+
+/// 3 列状态卡网格：卡高 55、间距 10，每卡两行（值 / 标签）。
+fn gpu_status_grid(
+    ui: &mut egui::Ui,
+    theme: &theme::Theme,
+    vitals: &GpuVitals<'_>,
+    engines: &[EngineUsage],
+) {
+    let cards = gpu_status_cards(vitals.overall_percent, vitals.temperature_c, engines);
+    let card_width = ((ui.available_width() - 20.0) / 3.0).max(1.0);
+    for (index, row) in cards.chunks(3).enumerate() {
+        if index > 0 {
+            ui.add_space(10.0);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (value, label) in row {
+                draw_status_card(ui, theme, card_width, value, label);
+            }
+        });
+    }
+}
+
+/// 单张状态卡：左上值 10pt、下方标签 9pt，内边距 10。
+fn draw_status_card(ui: &mut egui::Ui, theme: &theme::Theme, width: f32, value: &str, label: &str) {
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, 55.0), egui::Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, theme.corner_lg(), theme.card);
+    painter.text(
+        egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0),
+        egui::Align2::LEFT_TOP,
+        value,
+        egui::FontId::proportional(10.0),
+        theme.text_strong,
     );
     painter.text(
-        egui::pos2(rect.center().x, rect.max.y - 4.0),
-        egui::Align2::CENTER_BOTTOM,
+        egui::pos2(rect.min.x + 10.0, rect.min.y + 30.0),
+        egui::Align2::LEFT_TOP,
         label,
-        egui::FontId::proportional(10.5),
+        egui::FontId::proportional(9.0),
         theme.text_secondary,
     );
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+}
+
+/// 状态卡内容（值、标签）：总占用 → 温度 → 逐引擎；渲染与单测共用。
+fn gpu_status_cards(
+    overall: f64,
+    temperature: Option<f64>,
+    engines: &[EngineUsage],
+) -> Vec<(String, String)> {
+    let mut cards = vec![(format!("{overall:.1}%"), "总占用".to_owned())];
+    if let Some(temperature) = temperature {
+        cards.push((format!("{temperature:.0} °C"), "温度".to_owned()));
     }
+    for engine in engines {
+        // 空「其它」不占卡片（保留原 chips 的过滤规则）。
+        if engine.kind == EngineKind::Other && engine.utilization_percent < 0.5 {
+            continue;
+        }
+        cards.push((
+            format!("{:.1}%", engine.utilization_percent),
+            format!("引擎 {}", engine_engtype(engine.kind)),
+        ));
+    }
+    cards
+}
+
+/// 逐引擎占用（0..=100）；没有该引擎数据时为 None（表盘中心显示 —）。
+fn engine_percent(engines: &[EngineUsage], kind: EngineKind) -> Option<f64> {
+    engines
+        .iter()
+        .find(|engine| engine.kind == kind)
+        .map(|engine| engine.utilization_percent.clamp(0.0, 100.0))
+}
+
+/// 引擎类型 → 3FUI 原版 engtype 文本（不用中文展示名）。
+fn engine_engtype(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::ThreeD => "3D",
+        EngineKind::Copy => "Copy",
+        EngineKind::VideoDecode => "VideoDecode",
+        EngineKind::VideoEncode => "VideoEncode",
+        EngineKind::Compute => "Compute",
+        EngineKind::Other => "Other",
+    }
+}
+
+/// 当前下拉选中的设备是否为 Intel（不可用/降级文案用）。
+fn selected_intel_device(page: &MonitorPageState) -> Option<&GpuDevice> {
+    let device = page.gpu_devices.get(page.gpu_selected)?;
+    matches!(device.backend, GpuBackend::Intel { .. }).then_some(device)
 }
 
 /// 内存卡片：堆叠面积曲线 + 数字明细。
 fn memory_card(ui: &mut egui::Ui, history: &[MemPoint]) {
-    // U4b：三列仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     flat_group(ui, |ui| {
@@ -1059,8 +1162,8 @@ fn draw_memory_chart(ui: &mut egui::Ui, history: &[MemPoint], theme: &theme::The
         .map(|point| point.total)
         .fold(0.0_f64, f64::max)
         .max(1.0);
-    let color_used = theme.chart_series_1;
-    let color_cached = theme.chart_series_5;
+    let color_used = theme.accent;
+    let color_cached = theme.completed;
     let color_free = theme.gauge_track;
     if history.len() >= 2 {
         // 每个采样占一个等宽柱；柱数 = 采样数，最后一柱右缘恰好落在 rect.max.x（避免越界绘制）。
@@ -1225,6 +1328,8 @@ mod tests {
                 ..MemSnapshot::default()
             },
             gpu: GpuSnapshot::Unavailable,
+            gpus: vec![GpuSnapshot::Unavailable],
+            gpu_engines: vec![Vec::new()],
         }
     }
 
@@ -1237,7 +1342,7 @@ mod tests {
         assert_eq!(GPU_SOURCE_BUILTIN, "内置监控");
         assert_eq!(
             GPU_SOURCE_BUILTIN_TOOLTIP,
-            "内置监控：NVIDIA（nvidia-smi）/AMD（sysfs）/Intel（i915/xe sysfs + fdinfo）"
+            "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA nvidia-smi / AMD sysfs / Intel i915+xe）"
         );
 
         let groups = vec![
@@ -1433,6 +1538,243 @@ mod tests {
     }
 
     #[test]
+    fn native_gpu_uses_background_snapshot_without_sampling() {
+        use freefui_platform::gpu::GpuVendor;
+
+        let first = GpuSnapshot::Nvidia {
+            name: "GPU A".to_owned(),
+            utilization_percent: 10.0,
+            memory_used_bytes: 100,
+            memory_total_bytes: 200,
+            temperature_c: Some(40.0),
+            power_watts: None,
+        };
+        let second = GpuSnapshot::Amd {
+            name: "GPU B".to_owned(),
+            busy_percent: 20.0,
+            vram_used_bytes: Some(300),
+            vram_total_bytes: Some(400),
+            temperature_c: None,
+        };
+        let mut page = MonitorPageState {
+            gpu_devices: vec![
+                GpuDevice::native(0, "GPU A", GpuVendor::Nvidia),
+                GpuDevice::native(1, "GPU B", GpuVendor::Amd),
+            ],
+            gpu_selected: 1,
+            ..MonitorPageState::default()
+        };
+        let mut sample = sample(4, 10.0);
+        sample.gpu = first.clone();
+        sample.gpus = vec![first.clone(), second.clone()];
+
+        // 选中第 2 块时直接取后台快照，不调用 device.sample()。
+        assert_eq!(page.effective_gpu(&sample), second);
+        // 选中第 1 块取默认快照。
+        page.gpu_selected = 0;
+        assert_eq!(page.effective_gpu(&sample), first);
+        // 热插拔导致索引越界时回退默认卡。
+        page.gpu_selected = 9;
+        assert_eq!(page.effective_gpu(&sample), first);
+    }
+
+    #[test]
+    fn native_gpu_engines_follow_selected_gpu() {
+        use freefui_platform::gpu::GpuVendor;
+
+        let first = vec![EngineUsage {
+            kind: EngineKind::ThreeD,
+            utilization_percent: 12.0,
+        }];
+        let second = vec![
+            EngineUsage {
+                kind: EngineKind::ThreeD,
+                utilization_percent: 30.0,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoDecode,
+                utilization_percent: 55.0,
+            },
+        ];
+        let mut page = MonitorPageState {
+            gpu_devices: vec![
+                GpuDevice::native(0, "GPU A", GpuVendor::Nvidia),
+                GpuDevice::native(1, "GPU B", GpuVendor::Amd),
+            ],
+            gpu_selected: 1,
+            ..MonitorPageState::default()
+        };
+        let mut sample = sample(4, 10.0);
+        sample.gpu_engines = vec![first.clone(), second.clone()];
+
+        assert_eq!(
+            page.effective_engines(&sample),
+            second.as_slice(),
+            "选中第 2 块应取第 2 组引擎"
+        );
+        page.gpu_selected = 0;
+        assert_eq!(page.effective_engines(&sample), first.as_slice());
+        // 热插拔导致索引越界时没有对应引擎数据（卡片内隐藏该区块）。
+        page.gpu_selected = 9;
+        assert!(page.effective_engines(&sample).is_empty());
+        // Linux 采样恒为空列表，不显示引擎区块。
+        sample.gpu_engines = vec![Vec::new()];
+        page.gpu_selected = 0;
+        assert!(page.effective_engines(&sample).is_empty());
+    }
+
+    #[test]
+    fn gpu_status_cards_list_overall_temperature_and_engines() {
+        let engines = vec![
+            EngineUsage {
+                kind: EngineKind::ThreeD,
+                utilization_percent: 5.0,
+            },
+            EngineUsage {
+                kind: EngineKind::Copy,
+                utilization_percent: 2.4,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoDecode,
+                utilization_percent: 4.0,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoEncode,
+                utilization_percent: 0.0,
+            },
+            EngineUsage {
+                kind: EngineKind::Other,
+                utilization_percent: 0.0,
+            },
+        ];
+        let cards = gpu_status_cards(5.0, Some(51.0), &engines);
+        for expected in [
+            ("5.0%", "总占用"),
+            ("51 °C", "温度"),
+            ("5.0%", "引擎 3D"),
+            ("2.4%", "引擎 Copy"),
+            ("4.0%", "引擎 VideoDecode"),
+            ("0.0%", "引擎 VideoEncode"),
+        ] {
+            assert!(
+                cards.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "缺少状态卡 {expected:?}：{cards:?}"
+            );
+        }
+        assert!(
+            !cards.iter().any(|(_, label)| label.contains("Other")),
+            "空「其它」不应出现：{cards:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_status_cards_without_engines_keep_overall_and_temperature_only() {
+        assert_eq!(
+            gpu_status_cards(12.3, None, &[]),
+            vec![("12.3%".to_owned(), "总占用".to_owned())]
+        );
+        assert_eq!(
+            gpu_status_cards(0.0, Some(45.6), &[]),
+            vec![
+                ("0.0%".to_owned(), "总占用".to_owned()),
+                ("46 °C".to_owned(), "温度".to_owned()),
+            ]
+        );
+        // 已知引擎的 0 值仍要显示；Other 仅 <0.5% 才跳过。
+        let engines = vec![
+            EngineUsage {
+                kind: EngineKind::VideoDecode,
+                utilization_percent: 0.0,
+            },
+            EngineUsage {
+                kind: EngineKind::Other,
+                utilization_percent: 0.6,
+            },
+        ];
+        let cards = gpu_status_cards(1.0, None, &engines);
+        assert!(cards.contains(&("0.0%".to_owned(), "引擎 VideoDecode".to_owned())));
+        assert!(cards.contains(&("0.6%".to_owned(), "引擎 Other".to_owned())));
+    }
+
+    #[test]
+    fn gpu_card_renders_gauge_row_and_status_grid_without_chips() {
+        use freefui_platform::gpu::GpuVendor;
+
+        let mut page = MonitorPageState {
+            gpu_devices: vec![GpuDevice::native(0, "GPU A", GpuVendor::Nvidia)],
+            ..MonitorPageState::default()
+        };
+        let gpu = GpuSnapshot::Nvidia {
+            name: "GPU A".to_owned(),
+            utilization_percent: 30.0,
+            memory_used_bytes: 100,
+            memory_total_bytes: 200,
+            temperature_c: Some(51.0),
+            power_watts: None,
+        };
+        let engines = vec![
+            EngineUsage {
+                kind: EngineKind::ThreeD,
+                utilization_percent: 5.0,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoDecode,
+                utilization_percent: 4.0,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoEncode,
+                utilization_percent: 0.0,
+            },
+        ];
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(raw(), |ui| gpu_card(ui, &mut page, &gpu, &engines));
+        let texts = collect_texts(&output);
+        output.textures_delta.clear();
+        // 4 张表盘标题（有显存总量时标题带已用量）。
+        for title in ["视频解码", "视频编码", "显存 100 B", "功耗"] {
+            assert!(
+                texts.iter().any(|text| text == title),
+                "缺少表盘「{title}」：{texts:?}"
+            );
+        }
+        // 状态卡：总占用/温度/逐引擎（英文 engtype）；旧的「引擎占用」chips 行已删除。
+        for expected in [
+            "30.0%",
+            "总占用",
+            "51 °C",
+            "温度",
+            "引擎 3D",
+            "引擎 VideoDecode",
+            "引擎 VideoEncode",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "缺少状态卡文本「{expected}」：{texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "引擎占用"), "{texts:?}");
+
+        // 无逐引擎数据（Linux/首帧）时只保留总占用/温度卡，不显示引擎卡。
+        let mut empty_page = MonitorPageState::default();
+        let mut output = ctx.run_ui(raw(), |ui| gpu_card(ui, &mut empty_page, &gpu, &[]));
+        let texts = collect_texts(&output);
+        output.textures_delta.clear();
+        assert!(texts.iter().any(|text| text == "总占用"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "温度"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.starts_with("引擎 ")),
+            "无引擎数据时不应出现引擎状态卡：{texts:?}"
+        );
+    }
+
+    #[test]
     fn intel_default_gpu_matches_background_sample_by_card_path() {
         let first = GpuDevice::intel("Intel Arc Graphics", "/sys/class/drm/card1", "i915");
         let second = GpuDevice::intel("Intel Arc Graphics", "/sys/class/drm/card2", "i915");
@@ -1481,7 +1823,7 @@ mod tests {
             )),
             ..egui::RawInput::default()
         };
-        let mut output = ctx.run_ui(raw, |ui| gpu_card(ui, &mut page, &gpu));
+        let mut output = ctx.run_ui(raw, |ui| gpu_card(ui, &mut page, &gpu, &[]));
         let texts = collect_texts(&output);
         output.textures_delta.clear();
         assert!(
@@ -1491,8 +1833,8 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text == "GPU 42%"),
-            "Intel 利用率表盘缺失：{texts:?}"
+            texts.iter().any(|text| text == "42.0%") && texts.iter().any(|text| text == "总占用"),
+            "Intel 总占用状态卡缺失：{texts:?}"
         );
         assert!(
             texts.iter().any(|text| text.contains("共享显存 1.5 GiB")),
@@ -1634,13 +1976,14 @@ mod tests {
     }
 
     #[test]
-    fn monitor_breakpoint_stacks_at_125_percent_width() {
-        // 125% 档：1600 点 / 1.25 = 1280 点宽，扣一级侧栏 200 与页面 padding 20 后约 1050。
-        assert!(!monitor_three_columns(1050.0));
-        assert!(!monitor_three_columns(920.0));
-        assert!(monitor_three_columns(1200.0));
-        assert!(monitor_three_columns(1400.0));
-        assert_eq!(MONITOR_THREE_COLUMN_MIN_WIDTH, 1200.0);
+    fn monitor_breakpoint_switches_to_two_columns_at_900() {
+        // 125% 档：1600 点 / 1.25 = 1280 点宽，扣一级侧栏 200 与页面 padding 20 后约 1050 → 仍两栏。
+        assert!(!monitor_two_columns(899.0));
+        assert!(!monitor_two_columns(800.0));
+        assert!(monitor_two_columns(900.0));
+        assert!(monitor_two_columns(1050.0));
+        assert!(monitor_two_columns(1400.0));
+        assert_eq!(MONITOR_TWO_COLUMN_MIN_WIDTH, 900.0);
     }
 
     #[test]

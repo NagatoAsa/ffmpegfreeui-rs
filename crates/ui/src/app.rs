@@ -1686,6 +1686,7 @@ mod tests {
         total: u64,
         gpu: GpuSnapshot,
     ) -> freefui_platform::monitor::SystemSample {
+        let gpus = vec![gpu.clone()];
         freefui_platform::monitor::SystemSample {
             cpu: CpuSnapshot {
                 per_core: Vec::new(),
@@ -1698,6 +1699,8 @@ mod tests {
                 ..MemSnapshot::default()
             },
             gpu,
+            gpus,
+            gpu_engines: vec![Vec::new()],
         }
     }
 

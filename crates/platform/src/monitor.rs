@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::gpu::{self, GpuReading, GpuVendor};
+
 #[cfg(windows)]
 #[path = "monitor_windows.rs"]
 mod windows_impl;
@@ -476,6 +478,13 @@ pub enum GpuBackend {
         /// 内核驱动名（`i915` / `xe`）。
         driver: String,
     },
+    /// Windows：DXGI + PDH 原生采样（厂商中立，无子进程）。
+    Native {
+        /// 适配器枚举序号（与 [`crate::gpu::enumerate_adapters`] 顺序一致）。
+        index: usize,
+        /// 厂商。
+        vendor: GpuVendor,
+    },
     /// 没有可用 GPU 数据源。
     Unavailable,
 }
@@ -547,6 +556,16 @@ impl GpuDevice {
         }
     }
 
+    /// 新建 Windows 原生设备描述（`index` 与 `gpu::enumerate_adapters` 顺序一致）。
+    #[must_use]
+    pub fn native(index: usize, name: impl Into<String>, vendor: GpuVendor) -> Self {
+        Self {
+            name: name.into(),
+            backend: GpuBackend::Native { index, vendor },
+            nvidia_index: None,
+        }
+    }
+
     /// 是否同一块物理卡：NVIDIA 比较索引，AMD/Intel 比较 sysfs `cardN` 目录。
     ///
     /// 展示名可能重复（两块同名显卡），不能只按名称判断默认卡。
@@ -558,11 +577,15 @@ impl GpuDevice {
             }
             (GpuBackend::Amd { card: a, .. }, GpuBackend::Amd { card: b, .. }) => a == b,
             (GpuBackend::Intel { card: a, .. }, GpuBackend::Intel { card: b, .. }) => a == b,
+            (GpuBackend::Native { index: a, .. }, GpuBackend::Native { index: b, .. }) => a == b,
             _ => false,
         }
     }
 
     /// 按此设备采样一次；失败时返回 `Unavailable`（不 panic）。
+    ///
+    /// Windows 原生设备由 [`Monitor`] 每帧统一采样，UI 应从 `SystemSample::gpus`
+    /// 取数据；此方法仅为旧调用方/测试保留。
     #[must_use]
     pub fn sample(&self) -> GpuSnapshot {
         match &self.backend {
@@ -576,7 +599,7 @@ impl GpuDevice {
             GpuBackend::Intel { card, name, .. } => {
                 sample_intel(card, name).unwrap_or(GpuSnapshot::Unavailable)
             }
-            GpuBackend::Unavailable => GpuSnapshot::Unavailable,
+            GpuBackend::Native { .. } | GpuBackend::Unavailable => GpuSnapshot::Unavailable,
         }
     }
 }
@@ -653,6 +676,7 @@ impl GpuSnapshot {
             GpuBackend::Intel { card, name, .. } => {
                 sample_intel(card, name).unwrap_or(GpuSnapshot::Unavailable)
             }
+            GpuBackend::Native { .. } => GpuSnapshot::Unavailable,
             GpuBackend::Unavailable => GpuSnapshot::Unavailable,
         }
     }
@@ -672,6 +696,13 @@ fn detect_backend(
     devices: &[GpuDevice],
     mut nvidia_available: impl FnMut(&Path) -> bool,
 ) -> GpuBackend {
+    // Windows 原生后端优先（DXGI+PDH，不依赖 nvidia-smi）。
+    if let Some(device) = devices
+        .iter()
+        .find(|device| matches!(device.backend, GpuBackend::Native { .. }))
+    {
+        return device.backend.clone();
+    }
     if let Some(device) = devices
         .iter()
         .find(|device| matches!(device.backend, GpuBackend::Nvidia { .. }))
@@ -699,33 +730,37 @@ fn detect_backend(
 /// Linux 下 NVIDIA 走 `nvidia-smi`，AMD/Intel 走 `/sys/class/drm`，都没有时返回空。
 #[must_use]
 pub fn detect_gpus() -> Vec<GpuDevice> {
-    let mut devices = Vec::new();
-    // Windows 额外回退到 System32 下的 nvidia-smi；只在 PATH 未命中时才探测。
     #[cfg(windows)]
-    let nvidia_smi = find_in_path("nvidia-smi").or_else(nvidia_smi_from_system32);
+    let devices: Vec<GpuDevice> = gpu::enumerate_adapters()
+        .into_iter()
+        .map(|adapter| GpuDevice::native(adapter.index, adapter.name, adapter.vendor))
+        .collect();
     #[cfg(not(windows))]
-    let nvidia_smi = find_in_path("nvidia-smi");
-    if let Some(executable) = nvidia_smi {
-        if let Some(gpus) = query_nvidia_gpus(&executable) {
-            devices.extend(gpus.into_iter().map(|(index, name)| GpuDevice {
-                name,
-                backend: GpuBackend::Nvidia {
-                    executable: executable.clone(),
-                },
-                nvidia_index: Some(index),
-            }));
+    let devices = {
+        let mut devices = Vec::new();
+        if let Some(executable) = find_in_path("nvidia-smi") {
+            if let Some(gpus) = query_nvidia_gpus(&executable) {
+                devices.extend(gpus.into_iter().map(|(index, name)| GpuDevice {
+                    name,
+                    backend: GpuBackend::Nvidia {
+                        executable: executable.clone(),
+                    },
+                    nvidia_index: Some(index),
+                }));
+            }
         }
-    }
-    for (card, name) in detect_amd_cards() {
-        devices.push(GpuDevice {
-            name: name.clone(),
-            backend: GpuBackend::Amd { card, name },
-            nvidia_index: None,
-        });
-    }
-    for card in detect_intel_cards_in(Path::new("/sys/class/drm")) {
-        devices.push(GpuDevice::intel(card.name, card.card, card.driver));
-    }
+        for (card, name) in detect_amd_cards() {
+            devices.push(GpuDevice {
+                name: name.clone(),
+                backend: GpuBackend::Amd { card, name },
+                nvidia_index: None,
+            });
+        }
+        for card in detect_intel_cards_in(Path::new("/sys/class/drm")) {
+            devices.push(GpuDevice::intel(card.name, card.card, card.driver));
+        }
+        devices
+    };
     devices
 }
 
@@ -814,6 +849,7 @@ pub fn parse_nvidia_smi_gpu_list(output: &str) -> Vec<(usize, String)> {
 }
 
 /// 查询全部 NVIDIA GPU 的索引与名称；nvidia-smi 不可用/失败时返回 None。
+#[cfg(not(windows))]
 fn query_nvidia_gpus(executable: &Path) -> Option<Vec<(usize, String)>> {
     let output = crate::command::new(executable)
         .args([
@@ -838,6 +874,7 @@ fn query_nvidia_gpus(executable: &Path) -> Option<Vec<(usize, String)>> {
 }
 
 /// 探测全部 AMD GPU（存在可读的 `gpu_busy_percent` 即认为是 AMD）。
+#[cfg(not(windows))]
 fn detect_amd_cards() -> Vec<(PathBuf, String)> {
     let Ok(entries) = std::fs::read_dir(Path::new("/sys/class/drm")) else {
         return Vec::new();
@@ -1308,33 +1345,16 @@ fn read_trimmed(path: PathBuf) -> Option<String> {
         .map(|text| text.trim().to_string())
 }
 
-/// 在 PATH 中查找可执行文件（Windows 自动补 `.exe`）。
+/// 在 PATH 中查找可执行文件（仅 Linux 旧路径使用；Windows 走原生 DXGI）。
+#[cfg(not(windows))]
 fn find_in_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let direct = dir.join(program);
-        if is_executable(&direct) {
-            return Some(direct);
-        }
-        #[cfg(windows)]
-        {
-            let with_exe = dir.join(format!("{program}.exe"));
-            if with_exe.is_file() {
-                return Some(with_exe);
-            }
-        }
-    }
-    None
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable(candidate))
 }
 
-/// Windows：即使 PATH 被裁剪，也从 System32 找 nvidia-smi。
-#[cfg(windows)]
-fn nvidia_smi_from_system32() -> Option<PathBuf> {
-    let root = std::env::var_os("SystemRoot")?;
-    let candidate = PathBuf::from(root).join("System32").join("nvidia-smi.exe");
-    candidate.is_file().then_some(candidate)
-}
-
+#[cfg(not(windows))]
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1421,6 +1441,51 @@ pub fn disk_usage(_path: impl AsRef<Path>) -> Result<DiskSnapshot, std::io::Erro
 // 监控器
 // ---------------------------------------------------------------------------
 
+/// 把厂商中立的原生采样映射为 UI 现有的 [`GpuSnapshot`]。
+///
+/// M1 只映射性能监控页已展示的字段；`Metric` 的「不可用原因」暂不进入 UI
+/// （后续统一数据模型时再展示）。
+fn snapshot_from_reading(reading: &GpuReading) -> GpuSnapshot {
+    let name = reading.name.clone();
+    match reading.vendor {
+        GpuVendor::Nvidia => GpuSnapshot::Nvidia {
+            name,
+            utilization_percent: reading.utilization.copied().unwrap_or(0.0),
+            memory_used_bytes: reading.vram_used.copied().unwrap_or(0),
+            memory_total_bytes: reading.vram_total.copied().unwrap_or(0),
+            temperature_c: reading.temperature_c.copied(),
+            power_watts: reading.power_watts.copied(),
+        },
+        GpuVendor::Amd => GpuSnapshot::Amd {
+            name,
+            busy_percent: reading.utilization.copied().unwrap_or(0.0),
+            vram_used_bytes: reading.vram_used.copied(),
+            vram_total_bytes: reading.vram_total.copied(),
+            temperature_c: reading.temperature_c.copied(),
+        },
+        GpuVendor::Intel => GpuSnapshot::Intel {
+            name,
+            utilization_percent: reading.utilization.copied().unwrap_or(0.0),
+            memory_shared_bytes: 0,
+            memory_dedicated_bytes: reading.vram_used.copied().unwrap_or(0),
+            temperature_c: reading.temperature_c.copied(),
+            power_watts: reading.power_watts.copied(),
+        },
+        // 其它厂商暂不进入 UI 的 GPU 卡片（保留位置以对齐枚举序号）。
+        GpuVendor::Other => GpuSnapshot::Unavailable,
+    }
+}
+
+/// 从原生采样提取逐引擎占用（与 `gpus` 一一对应；无数据时为空的内部列表）。
+///
+/// Windows PDH 按固定顺序填充 `EngineKind`；非原生平台返回的空列表让 UI 隐藏该区块。
+fn engine_rows(readings: &[GpuReading]) -> Vec<Vec<gpu::EngineUsage>> {
+    readings
+        .iter()
+        .map(|reading| reading.engines.clone())
+        .collect()
+}
+
 /// 一次系统采样（标题栏/性能监控页每秒刷新）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemSample {
@@ -1428,8 +1493,12 @@ pub struct SystemSample {
     pub cpu: CpuSnapshot,
     /// 内存。
     pub mem: MemSnapshot,
-    /// GPU（不可用时为 Unavailable）。
+    /// 默认 GPU（等于 `gpus` 第一项；不可用时为 Unavailable）。
     pub gpu: GpuSnapshot,
+    /// 全部 GPU 的本次采样（Windows 原生按枚举顺序；其它平台暂为单元素）。
+    pub gpus: Vec<GpuSnapshot>,
+    /// 与 `gpus` 一一对应的逐引擎占用；空 = 当前平台/本次采样无逐引擎数据。
+    pub gpu_engines: Vec<Vec<crate::gpu::EngineUsage>>,
 }
 
 /// 进程 CPU 差分用的上次状态。
@@ -1439,11 +1508,12 @@ struct ProcessCpuState {
     total_ticks: u64,
 }
 
-/// 系统监控器：持有上次 CPU 采样做差分，并缓存 GPU 后端探测结果。
+/// 系统监控器：持有上次 CPU 采样做差分，并缓存 GPU 后端/原生采样器。
 #[derive(Debug)]
 pub struct Monitor {
     previous_cpu: Option<CpuTimes>,
     gpu_backend: GpuBackend,
+    gpu_sampler: Option<gpu::GpuSampler>,
     previous_process: HashMap<u32, ProcessCpuState>,
 }
 
@@ -1454,11 +1524,19 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    /// 新建监控器（会探测一次 GPU 后端，约几十毫秒）。
+    /// 新建监控器（Windows 会初始化 DXGI/PDH 采样器；其它平台探测旧后端）。
     pub fn new() -> Self {
+        let gpu_sampler = gpu::GpuSampler::new();
+        // Windows 原生采样器可用时不再探测 nvidia-smi 后端。
+        let gpu_backend = if gpu_sampler.is_some() {
+            GpuBackend::Unavailable
+        } else {
+            GpuSnapshot::detect()
+        };
         Self {
             previous_cpu: None,
-            gpu_backend: GpuSnapshot::detect(),
+            gpu_backend,
+            gpu_sampler,
             previous_process: HashMap::new(),
         }
     }
@@ -1488,10 +1566,28 @@ impl Monitor {
             },
         };
         self.previous_cpu = Some(current);
+        // Windows 原生采样器按枚举顺序一次采全部卡；其它平台仍走旧单卡后端。
+        let (gpus, gpu_engines): (Vec<GpuSnapshot>, Vec<Vec<gpu::EngineUsage>>) =
+            match self.gpu_sampler.as_mut() {
+                Some(sampler) => {
+                    let readings = sampler.sample();
+                    (
+                        readings.iter().map(snapshot_from_reading).collect(),
+                        engine_rows(&readings),
+                    )
+                }
+                None => (
+                    vec![GpuSnapshot::sample(&self.gpu_backend)],
+                    vec![Vec::new()],
+                ),
+            };
+        let gpu = gpus.first().cloned().unwrap_or(GpuSnapshot::Unavailable);
         SystemSample {
             cpu,
             mem: read_meminfo(),
-            gpu: GpuSnapshot::sample(&self.gpu_backend),
+            gpu,
+            gpus,
+            gpu_engines,
         }
     }
 
@@ -2116,6 +2212,47 @@ drm-total-vram: 1 GiB
             other => panic!("第二次采样应为 Intel 快照：{other:?}"),
         }
         eprintln!("first = {first:#?}\nsecond = {second:#?}");
+    }
+
+    fn reading_with_engines(engines: Vec<gpu::EngineUsage>) -> GpuReading {
+        GpuReading {
+            adapter_id: gpu::GpuAdapterId::Fallback(0),
+            name: "GPU".to_owned(),
+            vendor: GpuVendor::Nvidia,
+            utilization: gpu::Metric::known(10.0),
+            engines,
+            vram_used: gpu::Metric::known(1024),
+            vram_total: gpu::Metric::known(2048),
+            temperature_c: gpu::Metric::Unsupported("测试无温度"),
+            power_watts: gpu::Metric::Unsupported("测试无功耗"),
+            source: "测试",
+        }
+    }
+
+    #[test]
+    fn engine_rows_stay_aligned_with_gpu_readings() {
+        let readings = vec![
+            reading_with_engines(vec![
+                gpu::EngineUsage {
+                    kind: gpu::EngineKind::ThreeD,
+                    utilization_percent: 12.4,
+                },
+                gpu::EngineUsage {
+                    kind: gpu::EngineKind::Other,
+                    utilization_percent: 0.0,
+                },
+            ]),
+            reading_with_engines(Vec::new()),
+        ];
+        let rows = engine_rows(&readings);
+        assert_eq!(
+            rows.len(),
+            readings.len(),
+            "gpu_engines 必须与 gpus 一一对应"
+        );
+        assert_eq!(rows[0], readings[0].engines);
+        assert!(rows[1].is_empty(), "无逐引擎数据的卡保留空列表");
+        assert!(engine_rows(&[]).is_empty());
     }
 }
 

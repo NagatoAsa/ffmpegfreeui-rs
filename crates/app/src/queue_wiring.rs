@@ -848,10 +848,17 @@ fn handle_startup_args(
     warnings
 }
 
-/// 播放整批任务结束提示音（Linux best-effort：`paplay` → `aplay`；都不可用时静默）。
+/// 播放整批任务结束提示音（Windows 系统事件音；Linux freedesktop best-effort）。
+#[cfg(windows)]
+fn play_completion_sound(has_error: bool) {
+    freefui_platform::sound::play_completion(has_error);
+}
+
+/// 播放批次完成/失败提示音（Linux：freedesktop 声音主题）。
 ///
 /// 3FUI 用内嵌 `完成.wav` / `错误.wav`；本移植使用 freedesktop 声音主题的对应音效，
 /// 找不到命令/音效时 no-op（并记录调试日志），不阻塞 UI。
+#[cfg(not(windows))]
 fn play_completion_sound(has_error: bool) {
     use std::process::{Command, Stdio};
     const SUCCESS: &[&str] = &[

@@ -1007,6 +1007,80 @@ mod win {
     }
 }
 
+/// Windows：原生终止进程及其后代（替代 `taskkill /T /F`，不启动控制台窗口）。
+///
+/// 先对进程快照做父子索引，收集全部后代后从叶子向根 `TerminateProcess`；
+/// 只用于本进程自己启动的短生命周期工具进程（ffprobe/ffmpeg 工具宿主）。
+#[cfg(windows)]
+pub fn terminate_process_tree(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: 标准 Toolhelp 快照调用；失败时返回 INVALID_HANDLE_VALUE。
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut parents = Vec::new();
+    // SAFETY: snapshot 有效、entry 可写且 dwSize 已设置。
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            parents.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            // SAFETY: 同上；枚举结束时返回 0。
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: 关闭本函数持有的快照句柄。
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+
+    // 收集 pid 的全部后代（快照里的父子关系）。
+    let mut targets = vec![pid];
+    let mut index = 0;
+    while index < targets.len() {
+        let parent = targets[index];
+        index += 1;
+        for (child, child_parent) in &parents {
+            if *child_parent == parent && !targets.contains(child) {
+                targets.push(*child);
+            }
+        }
+    }
+
+    // 从叶子向根终止，避免父进程先退出导致子进程成为孤儿。
+    for target in targets.iter().rev() {
+        // SAFETY: 标准 Win32 调用；失败（进程已退出/无权限）时忽略。
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                *target,
+            )
+        };
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: handle 有效且本函数独占；终止后关闭。
+        unsafe {
+            let _ = TerminateProcess(handle, 1);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------

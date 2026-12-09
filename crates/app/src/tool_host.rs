@@ -994,7 +994,7 @@ fn configure_background_command(command: &mut std::process::Command) {
     freefui_platform::command::configure(command);
 }
 
-/// 杀掉子进程及其进程组（Unix `kill -KILL -<pgid>`；Windows `taskkill /T /F`）。
+/// 杀掉子进程及其进程组（Unix `kill -KILL -<pgid>`；Windows 原生终止进程树）。
 fn kill_process_group(child: &mut std::process::Child) {
     kill_process_group_id(child.id());
     let _ = child.kill();
@@ -1005,13 +1005,8 @@ fn kill_process_group(child: &mut std::process::Child) {
 fn kill_process_group_id(pid: u32) {
     #[cfg(windows)]
     {
-        // taskkill 由 Windows 自带；/T 终止子进程树，/F 强制。
-        let _ = freefui_platform::command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // 原生 Toolhelp + TerminateProcess：不启动 taskkill 控制台子进程。
+        freefui_platform::process::terminate_process_tree(pid);
     }
     #[cfg(unix)]
     {
@@ -1247,7 +1242,7 @@ fn run_quality_attempt(
     path: &str,
     metric: quality::QualityMetric,
 ) -> QualityAttemptOutcome {
-    let mut child = match std::process::Command::new(program)
+    let mut child = match freefui_platform::command::new(program)
         .args(&command.argv)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

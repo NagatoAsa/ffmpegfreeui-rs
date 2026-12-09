@@ -9,10 +9,12 @@ pub mod command;
 pub mod console;
 pub mod engine_adapter;
 pub mod ffmpeg;
+pub mod gpu;
 pub mod monitor;
 pub mod paths;
 pub mod process;
 pub mod self_test;
+pub mod sound;
 
 pub use engine_adapter::{
     map_command_stage, platform_planner, platform_runner, AdapterChildHandle, CorePlanProvider,

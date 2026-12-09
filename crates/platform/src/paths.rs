@@ -371,18 +371,52 @@ fn open_directory(directory: &Path) -> Result<(), RevealError> {
 
 #[cfg(windows)]
 fn open_directory(directory: &Path) -> Result<(), RevealError> {
-    // Windows：资源管理器打开目录（分离启动，不等待）。
-    crate::command::new("explorer")
-        .arg(directory)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|source| RevealError::Spawn {
-            program: "explorer",
-            source,
-        })
+    // Windows：ShellExecuteW 交给系统外壳打开目录（不直接 spawn explorer）。
+    open_with_shell(directory).map_err(|error| RevealError::Spawn {
+        program: "ShellExecuteW",
+        source: std::io::Error::other(error),
+    })
+}
+
+/// Windows：用默认关联程序打开文件（`ShellExecuteW`，不创建控制台窗口）。
+#[cfg(windows)]
+pub fn open_file(path: &Path) -> Result<(), String> {
+    open_with_shell(path)
+}
+
+/// Windows：`ShellExecuteW("open", path)`；文件/目录共用。
+#[cfg(windows)]
+fn open_with_shell(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 两个 PCWSTR 都以 NUL 结尾且在调用期间存活；hwnd/参数/目录传空表示默认。
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(format!(
+            "ShellExecuteW 打开失败（{}）：返回 {}",
+            path.display(),
+            result as isize
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

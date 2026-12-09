@@ -2198,7 +2198,12 @@ fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
+    freefui_platform::paths::open_file(path).map_err(std::io::Error::other)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open")
         .arg(path)
