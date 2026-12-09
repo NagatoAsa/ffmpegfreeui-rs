@@ -700,16 +700,11 @@ fn detect_backend(
 #[must_use]
 pub fn detect_gpus() -> Vec<GpuDevice> {
     let mut devices = Vec::new();
-    let nvidia_smi = find_in_path("nvidia-smi").or_else(|| {
-        #[cfg(windows)]
-        {
-            nvidia_smi_from_system32()
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    });
+    // Windows 额外回退到 System32 下的 nvidia-smi；只在 PATH 未命中时才探测。
+    #[cfg(windows)]
+    let nvidia_smi = find_in_path("nvidia-smi").or_else(nvidia_smi_from_system32);
+    #[cfg(not(windows))]
+    let nvidia_smi = find_in_path("nvidia-smi");
     if let Some(executable) = nvidia_smi {
         if let Some(gpus) = query_nvidia_gpus(&executable) {
             devices.extend(gpus.into_iter().map(|(index, name)| GpuDevice {
