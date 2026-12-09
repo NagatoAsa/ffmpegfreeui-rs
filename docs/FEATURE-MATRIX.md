@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.6.8）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.6.9）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -72,7 +72,7 @@
 | --- | --- | --- | --- |
 | ffprobe 媒体信息（结构化+原始） | ✅ | 单元测试 + 截图 | 原始输出为 JSON（保留工具调用） |
 | 外部播放器 | ✅ | e2e / 手动 | 不嵌入窗口 |
-| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | v0.6.2 新增 Intel i915/xe（rc6 估算/utilization/显存/fdinfo）；无 GPU 时降级；Intel xe 路径/dGPU 显存/真实 fdinfo 客户端/hwmon 未全实机确认；NVIDIA/AMD 未在本机硬件验证；系统级监控（无进程级/每引擎拆分）；Windows/macOS 未支持 |
+| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | **Windows：DXGI+PDH+NVML（三厂适配器/逐引擎/显存/温度/功耗，无 nvidia-smi）**；Linux：仍为 `/proc`/sysfs + `nvidia-smi`（v0.6.2 Intel i915/xe rc6/显存/fdinfo；Linux 原生 GPU provider 待后续）；无 GPU 时降级；macOS 未支持；系统级监控（无进程级/每引擎拆分，Windows 已有逐引擎） |
 | 软件设置 4 页 | ✅ | UI 测试 + 截图 | 系统状态项未实现（占位）；关于信息只在主导航 |
 | 主题/DPI | ✅ | 18/18 DPI 截图 + 浅色 6/6 | 150% 队列用压缩列；150%+浅色组合未单独截图 |
 
@@ -115,6 +115,18 @@
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.6.9（Windows 原生 GPU 遥测 + 3FUI 监控页）
+
+- **Windows GPU 原生遥测**：DXGI 枚举 + PDH `GPU Engine`/`GPU Adapter Memory` + NVML（N 卡温度/功耗），
+  三厂适配器、逐引擎占用、显存/温度/功耗；产品路径不再启动 `nvidia-smi`；虚拟显示器重复适配器自动去重。
+- **监控页 3FUI 版式**：内容宽 ≥900 时 40/60 两栏（左 CPU / 右 GPU+内存）；GPU 区 4 张环形表盘
+  （视频解码/视频编码/显存/功耗）+ 3 列状态卡（总占用/温度/引擎 3D/Copy/VideoDecode/VideoEncode/Compute）。
+- **外部命令清理**：进程树终止改原生 Toolhelp+TerminateProcess（移除 `taskkill`）；打开文件/目录改
+  `ShellExecuteW`（移除 `explorer`/`xdg-open` 的 Windows 分支）；完成提示音改 `PlaySoundW`；质量评测
+  命令补 `CREATE_NO_WINDOW` 统一入口。
+- **验证**：Windows `849 passed / 0 failed / 4 ignored`、fmt 通过、监控页 0 控制台闪窗；Linux CI
+  `fmt/clippy/test` 全绿；Linux 采样逻辑未改（原生 GPU provider 待上游接续）。
 
 ### v0.6.8（持久化 journal / 多任务日志 Tab / 硬解回退 / UI 打磨）
 

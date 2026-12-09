@@ -11,7 +11,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**当前版本：v0.6.8**
+**当前版本：v0.6.9**
 
 ## 功能特性
 
@@ -23,7 +23,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 | 编码器数据库 | 视频/图片 **74 项**、音频 **39 项**、分类 30 个；容器能力表、自定义编码器、质量参数与像素格式支持信息 |
 | 编码队列 | 状态机、并发、暂停/恢复/停止、进度与日志（进度日志独立上限/「进度日志」模式/单行截断）；`QueueTasks.json` **主/备双写**持久化（损坏归档/NUL 容错/重复 ID 校验）、启动静默恢复、断开态身份校验、公平调度、退出 Detach；多任务批量定位、复制命令行；失败引导与今日/本月免打扰 |
 | 集成工具 | 合并、混流、抽流、质量评测（VMAF：运行时模型验证、AUTO 自动选型、等比对齐+补黑、失败隔离、精准取段）、比特率分析、Whisper 字幕命令生成；二级导航 6 个工具页 + 2 个分隔（无占位项） |
-| 媒体页面 | ffprobe 媒体信息（结构化 + 原始文本）、外部播放器、性能监控（/proc、/sys；**NVIDIA / AMD / Intel i915/xe**；可选 nvidia-smi） |
+| 媒体页面 | ffprobe 媒体信息（结构化 + 原始文本）、外部播放器、性能监控（**Windows：DXGI+PDH+NVML 原生；Linux：/proc、/sys、NVIDIA/AMD/Intel i915/xe**） |
 | 软件设置 | 界面显示、性能调度、功能设定、高级 **4 个页面**（关于页只保留在主导航）；字体即时应用、自定义编码器、数据目录 |
 | 主题与视觉 | **跟随系统 / 浅色模式 / 深色模式**三项（默认深色），深色纯色背景/浅色保留背景图，Palette 集中色槽，DPI/界面缩放，内置字体 HarmonyOS Sans SC |
 | 媒体流选择器 | 可视化视频/音频/字幕流勾选，回写流映射参数；详见下方「已知限制」 |
@@ -111,9 +111,9 @@ scripts/e2e.sh               # 无窗口端到端自检（真实 ffmpeg）
 scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screenshots/）
 ```
 
-**v0.6.8 验收基线**：`test --workspace` **1038 passed / 0 failed / 6 ignored**；`fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；
-e2e 7 段全绿；release 二进制 **44,125,408 字节（≈42.1 MiB）**（`FreeFUI 0.6.8`），release `--self-test` **7.5s** 全通过；
-**40 页**深色截图矩阵 + **6 张**浅色截图（已按 v0.6.8 重拍）。
+**v0.6.9 验收基线**：Linux CI `fmt / clippy / test` 全绿；Windows 实机 `849 passed / 0 failed / 4 ignored`；
+Windows release **36,922,880 字节（≈35.2 MiB）**（`FreeFUI 0.6.9`，SHA256 `100E583B9626F1EADC74E97D362F2CC210ABE2B1A9249C866AEE680A451383F1`）；
+监控页 0 控制台闪窗；截图矩阵沿用 v0.6.8（v0.6.9 仅 Windows GPU 监控页布局变化，Linux 采样逻辑未改）。
 
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
@@ -176,6 +176,16 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.6.9**（2026-12-09，Windows 原生 GPU 监控 + 3FUI 监控页）：
+  - **Windows GPU 原生遥测**：DXGI + PDH + NVML，三厂适配器/逐引擎占用；不再每秒启动 `nvidia-smi`；
+    虚拟显示器重复适配器自动去重。
+  - **监控页 3FUI 版式**：内容宽 ≥900 时 40/60 两栏；GPU 区 4 张环形表盘（视频解码/视频编码/显存/功耗）
+    + 3 列状态卡（总占用/温度/引擎 3D/Copy/VideoDecode/VideoEncode/Compute）。
+  - **外部命令清理**：进程树终止改原生 Toolhelp+TerminateProcess（移除 `taskkill`）；打开文件/目录改
+    `ShellExecuteW`（移除 `explorer`/`xdg-open` 的 Windows 分支）；提示音 `PlaySoundW`；质量评测命令补
+    `CREATE_NO_WINDOW`。
+  - **验证**：Windows `849 passed / 0 failed / 4 ignored`、fmt 通过、监控页 0 控制台闪窗；Linux CI
+    fmt/clippy/test 全绿；未改 Linux 采样逻辑。
 - **v0.6.8**（2026-12-05，持久化/日志/质量评测/UI 打磨）：
   - **R8 队列 journal v2**：持久化从全量快照双写升级为「检查点 + 增量 journal」（自有格式标识与英文 schema），
     仅追加变化任务；增量 ≥ max(4 MiB, 检查点) 时压缩；保留旧全量 JSON 兼容、主/备择新、尾截断忽略、

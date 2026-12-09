@@ -22,6 +22,13 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.6.9",
+        "Windows 性能监控改为原生 DXGI + PDH（三厂适配器/逐引擎占用）+ NVML（N 卡温度/功耗），\
+         不再每秒启动 nvidia-smi；监控页按 3FUI 原版重做为 40/60 两栏、4 张表盘与 3 列引擎状态卡；\
+         进程树终止、打开文件/目录、完成提示音改用原生 API（移除 taskkill/explorer），质量评测命令补隐藏控制台。\
+         Windows 实机 849 passed / 0 failed / 4 ignored；Linux CI fmt/clippy/test 全绿。",
+    ),
+    (
         "v0.6.8",
         "队列持久化升级为检查点+增量 journal（降低写放大）；任务日志窗口支持多任务 Tab（单窗多任务）；\
          质量评测硬解优先并在失败时自动回退软件解码，修正 CUDA VMAF 像素格式；补控件过渡/浮层入场/\

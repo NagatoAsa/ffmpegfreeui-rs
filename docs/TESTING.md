@@ -16,6 +16,10 @@ scripts/screenshot.sh --all artifacts/screenshots        # 40 页截图矩阵（
 在受限环境（无系统 C 工具链 / `crates.io` 直连不稳定）中，构建与测试统一走 `scripts/cargo.sh …`；
 普通开发机也可以直接使用标准 `cargo`。
 
+> **v0.6.9 验收**：Windows 原生 GPU 监控/3FUI 监控页；Windows 实机 `849 passed / 0 failed / 4 ignored`，
+> `fmt --check` 通过，监控页 0 控制台闪窗；Linux CI `fmt / clippy / test` 全绿。Linux 采样逻辑未改，
+> 详细平台差异见 [FEATURE-MATRIX.md](FEATURE-MATRIX.md)。
+
 ## 2. 测试分层
 
 | 层级 | 位置/命令 | 说明 |
