@@ -232,18 +232,44 @@ impl ErrorGuide {
 
     /// 队列任务失败引导（带最近日志）：在通用日志入口之外，对硬件编码/解码初始化失败
     /// 追加一条跨平台提示（QSV/VAAPI/CUDA 等），避免用户只看到「Invalid argument」。
+    ///
+    /// 「缺少解码器」与「硬件初始化失败」分开提示：前者通常是 ffmpeg 构建被裁剪
+    /// （如 Fedora 的 ffmpeg-free 不含 HEVC 解码器）或仍指向旧二进制，给硬件驱动建议
+    /// 会误导用户；日志里出现 `av1_qsv`/`vaapi` 等编码器名也不等于硬件初始化失败。
     #[must_use]
     pub fn queue_task_failed_with_log(task_name: &str, latest_log: Option<&str>) -> Self {
         let mut guide = Self::queue_task_failed(task_name);
-        let log = latest_log.unwrap_or_default().to_ascii_lowercase();
-        let hardware_failure = log.contains("failed to create a vaapi device")
-            || log.contains("no decoder found for:")
-            || log.contains("error while opening encoder")
-            || log.contains("cannot load libcuda")
-            || log.contains("qsv")
-            || log.contains("cuvid")
-            || log.contains("vaapi")
-            || log.contains("nvenc");
+        let raw_log = latest_log.unwrap_or_default();
+        if let Some(codec) = missing_decoder_codec(raw_log) {
+            guide.message.push_str(&format!(
+                "\n\n检测到当前 ffmpeg 缺少 `{codec}` 解码器（常见于发行版裁剪版 ffmpeg，\
+                 如 Fedora 的 ffmpeg-free，或 ffmpeg 路径仍指向旧二进制）：\n                 \
+                 • 打开「设置 → 功能设定」，在 ffmpeg 路径 / ffprobe 路径指定完整构建的 \
+                 ffmpeg（含所需解码器），保存后重新开始任务；\n                 \
+                 • 编码队列会即时使用新路径；工具页与探测需重启 FreeFUI 后生效；\n                 \
+                 • 可用 `ffmpeg -hide_banner -decoders | grep {codec}` 验证该二进制是否\
+                 包含对应解码器。"
+            ));
+            return guide;
+        }
+        let log = raw_log.to_ascii_lowercase();
+        let hardware_failure = [
+            "failed to create a vaapi device",
+            "failed to initialise vaapi",
+            "failed to initialize vaapi",
+            "cannot load libcuda",
+            "no device available",
+            "device creation failed",
+            "failed to create a qsv device",
+            "error initializing an internal mfx session",
+            "libmfx",
+            "cannot load nvencodeapi",
+            "failed to create nvenc",
+            "amf failed",
+            "amfinitializ",
+        ]
+        .iter()
+        .any(|needle| log.contains(needle));
         if hardware_failure {
             guide.message.push_str(
                 "\n\n检测到硬件编码/解码器初始化失败：\n                 • 确认显卡驱动、对应硬件编码器（Intel QSV / NVIDIA NVENC / AMD AMF）已安装并可用；\n                 • Linux 需要可访问 `/dev/dri`（当前用户属于 `video`/`render` 组）；容器/沙箱可能未暴露 GPU；\n                 • 可先改用软件编码器（如 libsvtav1 / libaom-av1 / libx264 / libx265）验证流程；\n                 • 详细错误以上方完整日志为准。",
@@ -272,6 +298,26 @@ impl ErrorGuide {
             "未找到 ffmpeg / ffprobe",
             message,
         )
+    }
+}
+
+/// 从 ffmpeg 日志提取「缺少解码器」的编码名。
+///
+/// 对应 FFmpeg 输出：`Decoding requested, but no decoder found for: hevc`。
+/// 返回小写编码名（如 `hevc`）；日志不含该错误或编码名异常时返回 `None`。
+fn missing_decoder_codec(log: &str) -> Option<String> {
+    const MARKER: &str = "no decoder found for:";
+    let lower = log.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let codec: String = log[start..]
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .collect();
+    if codec.is_empty() || codec.len() > 32 {
+        None
+    } else {
+        Some(codec.to_ascii_lowercase())
     }
 }
 
@@ -697,17 +743,42 @@ mod tests {
     fn queue_task_failure_guide_adds_hardware_hint_only_when_relevant() {
         let generic = ErrorGuide::queue_task_failed_with_log("任务", Some("普通错误：文件不存在"));
         assert!(!generic.message.contains("硬件编码/解码器初始化失败"));
+        assert!(!generic.message.contains("缺少"));
         let qsv = ErrorGuide::queue_task_failed_with_log(
             "任务",
             Some("Failed to create a VAAPI device.\nError while opening encoder"),
         );
         assert!(qsv.message.contains("硬件编码/解码器初始化失败"));
         assert!(qsv.message.contains("libsvtav1"));
+        // 日志里出现编码器名（av1_qsv）不等于硬件初始化失败，不能误导用户去查驱动。
+        let encoder_name_only = ErrorGuide::queue_task_failed_with_log(
+            "任务",
+            Some("-c:v:0 av1_qsv -global_quality:v:0 25\nInvalid argument"),
+        );
+        assert!(!encoder_name_only
+            .message
+            .contains("硬件编码/解码器初始化失败"));
+    }
+
+    #[test]
+    fn queue_task_failure_guide_explains_missing_decoder() {
         let hevc = ErrorGuide::queue_task_failed_with_log(
             "任务",
-            Some("Decoding requested, but no decoder found for: hevc"),
+            Some(
+                "[vist#0:1/hevc] Decoding requested, but no decoder found for: hevc\n\
+                  Error opening output files: Invalid argument",
+            ),
         );
-        assert!(hevc.message.contains("硬件编码/解码器初始化失败"));
+        assert!(hevc.message.contains("缺少 `hevc` 解码器"));
+        assert!(hevc.message.contains("ffmpeg-free"));
+        assert!(!hevc.message.contains("硬件编码/解码器初始化失败"));
+        assert!(!hevc.message.contains("/dev/dri"));
+        // 大小写/标点不影响编码名提取。
+        assert_eq!(
+            missing_decoder_codec("DECODING REQUESTED, BUT NO DECODER FOUND FOR: HEVC.").as_deref(),
+            Some("hevc")
+        );
+        assert_eq!(missing_decoder_codec("普通错误"), None);
     }
 
     #[test]

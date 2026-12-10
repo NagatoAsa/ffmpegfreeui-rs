@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.6.11）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.6.12）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -72,7 +72,7 @@
 | --- | --- | --- | --- |
 | ffprobe 媒体信息（结构化+原始） | ✅ | 单元测试 + 截图 | 原始输出为 JSON（保留工具调用） |
 | 外部播放器 | ✅ | e2e / 手动 | 不嵌入窗口 |
-| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | **Windows：DXGI+PDH+NVML（三厂适配器/逐引擎/显存/温度/功耗，无 nvidia-smi）**；**Linux：原生 GPU provider（NVML `.so` / amdgpu sysfs / i915+xe fdinfo+rc6，无子进程）**；无 GPU 时降级；macOS 未支持；系统级监控（无进程级/每引擎拆分，Windows 已有逐引擎；NVIDIA 无逐引擎，AMD 仅 3D） |
+| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | **Windows：DXGI+PDH+NVML（三厂适配器/逐引擎/显存/温度/功耗，无 nvidia-smi）**；**Linux：原生 GPU provider（NVML `.so` / amdgpu sysfs / i915+xe fdinfo+rc6，无子进程）**；无 GPU 时降级；macOS 未支持；系统级监控（无进程级/每引擎拆分，Windows 已有逐引擎；NVIDIA 无逐引擎，AMD 仅 3D；**Intel Linux 仅 VCS 汇总（解码+编码共用）+ VEBOX，无独立编码百分比**） |
 | 软件设置 4 页 | ✅ | UI 测试 + 截图 | 系统状态项未实现（占位）；关于信息只在主导航 |
 | 主题/DPI | ✅ | 18/18 DPI 截图 + 浅色 6/6 | 150% 队列用压缩列；150%+浅色组合未单独截图 |
 
@@ -109,12 +109,21 @@
 
 ## 10. 验证与证据
 
-- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-05 基线 **1038 passed / 0 failed / 6 ignored**（v0.6.8）。
+- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-10 基线 **1073 passed / 0 failed / 6 ignored**（v0.6.12）。
 - 截图：40 页深色矩阵（`docs/screenshots/page-*.png`、`param-*.png`、`settings-*.png`、`tools-*.png` 等）
   + 6 张浅色主题截图；详细说明见 [TESTING.md](TESTING.md)。
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.6.12（ffmpeg 路径热重载 / Intel 监控引擎口径）
+
+- 设置页运行中修改 ffmpeg/ffprobe 路径后，新任务立即使用新路径；修复「界面显示新路径、实际仍 spawn 启动时旧
+  ffmpeg」的问题（`PlanProvider::update_programs` + platform `CorePlanProvider` 的 `RwLock` 热更新）。
+- 错误引导区分「缺少解码器」（如 Fedora ffmpeg-free 无 HEVC）与硬件初始化失败；启动/失败日志补充实际路径与最近日志。
+- Intel Linux 监控口径修正：i915/xe 的 VCS `video` 为解码+编码共用、`video-enhance` 为 VEBOX 视频增强，
+  新增 `EngineKind::VideoEnhance`；UI 显示「视频编解码」+「视频增强」，不再把「视频编码」误显示为 0%。
+- 验证：**1073 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,197,752 B**、self-test 7.5s。
 
 ### v0.6.11（错误弹窗/参数总览/身份信息修复）
 

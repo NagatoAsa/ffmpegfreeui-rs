@@ -462,6 +462,13 @@ pub trait PlanProvider: Send + Sync {
 
     /// 生成 `ffprobe 获取时长` 阶段（计划里该阶段 argv 为空时引擎会调用）。
     fn probe_duration(&self, input: &Path) -> GeneratedStage;
+
+    /// 运行时更新 ffmpeg/ffprobe 路径（设置热重载）。
+    ///
+    /// 默认实现忽略：固定/测试计划端口通常把可执行文件路径写死在阶段里；
+    /// 生产计划端口（platform 的 `CorePlanProvider`）必须实现，否则设置页修改
+    /// 路径后新任务仍会启动旧 ffmpeg（而界面/日志显示新路径）。
+    fn update_programs(&self, _ffmpeg: &Path, _ffprobe: &Path) {}
 }
 
 /// 生产用计划提供者：直接调用 `core::command::generate_plan`（Task 15）。
@@ -1732,6 +1739,11 @@ impl EngineState {
         }
         self.config.ffmpeg_display = settings.ffmpeg_display;
         self.config.ffprobe_display = settings.ffprobe_display;
+        // 计划端口可能在启动时把路径写死进阶段；把当前路径同步给它，
+        // 保证之后启动的任务用新 ffmpeg（见 `PlanProvider::update_programs`）。
+        self.config
+            .planner
+            .update_programs(&self.config.ffmpeg, &self.config.ffprobe);
         // 3FUI 性能调度「处理器核心」与「任务名称混淆」即时生效：
         // - 处理器核心在**下一次子进程启动**时应用（3FUI 原文「仅对新任务生效」）；
         // - 名称混淆只在入队时套用，已存在任务名称不回改（3FUI 同样在添加任务时套用）。
@@ -2447,6 +2459,15 @@ impl EngineState {
                 runtime.progress_dirty = false;
                 runtime.last_progress_emit = Instant::now();
                 let program_display = program_display(&self.config, stage.stage);
+                // 显示名可能只是 `ffmpeg`（自动探测）或设置里的路径；实际 spawn 的路径
+                // 与显示不同时补一行，避免排查「命令看起来一样却失败」时缺少线索。
+                let actual_display =
+                    crate::queue::format_process_name(&program.display().to_string());
+                if actual_display != program_display {
+                    self.tasks[index]
+                        .log
+                        .append_system(&display, format!("[FreeFUI] 实际程序：{actual_display}"));
+                }
                 if let Some(step) = self.tasks[index].steps.get_mut(step_index as usize) {
                     step.state = StepState::Running;
                     step.actual_program = program_display.clone();
@@ -3644,11 +3665,17 @@ mod tests {
     #[derive(Default)]
     struct FakeRunner {
         spawned: Mutex<Vec<Vec<String>>>,
+        programs: Mutex<Vec<PathBuf>>,
     }
 
     impl FakeRunner {
         fn spawned_argv(&self) -> Vec<Vec<String>> {
             self.spawned.lock().expect("spawn 锁").clone()
+        }
+
+        /// 按启动顺序记录的可执行文件路径。
+        fn spawned_programs(&self) -> Vec<PathBuf> {
+            self.programs.lock().expect("program 锁").clone()
         }
 
         fn spawn_count(&self) -> usize {
@@ -3672,6 +3699,10 @@ mod tests {
 
     impl ProcessRunner for FakeRunner {
         fn spawn(&self, spec: SpawnSpec) -> Result<Box<dyn ChildHandle>, ProcessError> {
+            self.programs
+                .lock()
+                .expect("program 锁")
+                .push(spec.program.clone());
             self.spawned.lock().expect("spawn 锁").push(spec.argv);
             Ok(Box::new(FakeChild {
                 stdout_rx: empty_lines(),
@@ -5646,6 +5677,86 @@ mod tests {
             "立即保存的文件必须已带进程身份"
         );
         shutdown(&tx, &rx);
+    }
+
+    #[test]
+    fn reload_settings_updates_planner_programs_for_later_spawns() {
+        // 回归：计划端口在引擎启动时把 ffmpeg/ffprobe 绝对路径写进阶段
+        // （platform 的 CorePlanProvider）。设置页运行中改路径后，引擎必须把新路径
+        // 同步给计划端口，否则新任务仍会启动旧 ffmpeg（界面/日志显示新路径，
+        // 实际仍用 /usr/bin/ffmpeg，HEVC 等解码器缺失）。
+        struct StampingPlanner {
+            programs: Mutex<(PathBuf, PathBuf)>,
+        }
+
+        impl PlanProvider for StampingPlanner {
+            fn plan(
+                &self,
+                _preset: &PresetV6,
+                input: &Path,
+                _output: &Path,
+                _media_duration_seconds: Option<f64>,
+            ) -> CommandPlan {
+                let (ffmpeg, _) = self.programs.lock().expect("program 锁").clone();
+                let mut stage = GeneratedStage::new(
+                    CommandStage::NormalSingle,
+                    format!("input={}", input.display()),
+                );
+                stage.program = ffmpeg;
+                stage.argv = vec!["true".to_owned()];
+                CommandPlan::new(vec![stage])
+            }
+
+            fn probe_duration(&self, _input: &Path) -> GeneratedStage {
+                let (_, ffprobe) = self.programs.lock().expect("program 锁").clone();
+                let mut stage = GeneratedStage::new(CommandStage::ProbeDuration, "probe");
+                stage.program = ffprobe;
+                stage.argv = vec!["probe".to_owned()];
+                stage
+            }
+
+            fn update_programs(&self, ffmpeg: &Path, ffprobe: &Path) {
+                *self.programs.lock().expect("program 锁") =
+                    (ffmpeg.to_path_buf(), ffprobe.to_path_buf());
+            }
+        }
+
+        let dir = TempDir::new("eng-reload-ffmpeg");
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(StampingPlanner {
+            programs: Mutex::new((
+                PathBuf::from("/opt/old/ffmpeg"),
+                PathBuf::from("/opt/old/ffprobe"),
+            )),
+        });
+        let config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_programs("/opt/old/ffmpeg", "/opt/old/ffprobe");
+        let (tx, _rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+        state.tasks.push(auto_task(&dir, "A"));
+        let id = state.tasks[0].id.clone();
+
+        state.handle_command(QueueCommand::ReloadSettings(Box::new(RuntimeSettings {
+            concurrency_setting: 0,
+            auto_start: false,
+            log_keep: 0,
+            progress_log_keep: 0,
+            failed_output_delete: FailedOutputDelete::DoNothing,
+            ffmpeg: PathBuf::from("/opt/new/ffmpeg"),
+            ffprobe: PathBuf::from("/opt/new/ffprobe"),
+            ffmpeg_display: "/opt/new/ffmpeg".to_owned(),
+            ffprobe_display: "/opt/new/ffprobe".to_owned(),
+            affinity_cores: Vec::new(),
+            task_name_obfuscation: TaskNameObfuscation::None,
+        })));
+        state.handle_command(QueueCommand::Start(vec![id]));
+
+        assert_eq!(
+            runner.spawned_programs(),
+            vec![PathBuf::from("/opt/new/ffmpeg")],
+            "重载设置后新任务必须启动新 ffmpeg，而不是计划端口固化的旧值"
+        );
     }
 
     #[test]

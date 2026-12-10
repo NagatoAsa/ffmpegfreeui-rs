@@ -99,6 +99,8 @@ pub enum EngineKind {
     VideoDecode,
     /// 视频编码。
     VideoEncode,
+    /// 视频增强/后处理（Intel VEBOX 等：去隔行、降噪、色彩转换等，不是编码引擎）。
+    VideoEnhance,
     /// 计算。
     Compute,
     /// 其它/未知引擎。
@@ -114,6 +116,7 @@ impl EngineKind {
             "copy" => Self::Copy,
             "videodecode" => Self::VideoDecode,
             "videoencode" => Self::VideoEncode,
+            "videoenhance" | "videoprocessing" => Self::VideoEnhance,
             "compute" => Self::Compute,
             _ => Self::Other,
         }
@@ -127,6 +130,7 @@ impl EngineKind {
             Self::Copy => "复制",
             Self::VideoDecode => "视频解码",
             Self::VideoEncode => "视频编码",
+            Self::VideoEnhance => "视频增强",
             Self::Compute => "计算",
             Self::Other => "其它",
         }

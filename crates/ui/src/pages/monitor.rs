@@ -807,7 +807,10 @@ fn gpu_card(
         widgets::wrapped_label(ui, vitals.name, theme.text_strong, 13.0);
         ui.add_space(6.0);
         // 3FUI 原版 GPU 区：4 张环形表盘（视频解码/视频编码/显存/功耗）。
-        gpu_gauge_row(ui, &theme, &vitals, engines);
+        // Linux Intel 的 fdinfo 只有 VCS 汇总与 VEBOX，没有独立编码引擎；
+        // 表盘标题/提示词按平台调整，避免把 VEBOX 误显示成「视频编码 0%」。
+        let linux_intel = cfg!(target_os = "linux") && matches!(gpu, GpuSnapshot::Intel { .. });
+        gpu_gauge_row(ui, &theme, &vitals, engines, linux_intel);
         ui.add_space(10.0);
         // 状态卡网格（3 列）：总占用、温度、逐引擎占用。
         gpu_status_grid(ui, &theme, &vitals, engines);
@@ -844,6 +847,17 @@ fn gpu_card(
                 theme.text_weak,
                 theme.font_small,
             );
+            if cfg!(target_os = "linux") {
+                ui.add_space(4.0);
+                widgets::wrapped_label(
+                    ui,
+                    "引擎口径：i915/xe fdinfo 只提供 VCS 汇总占用（解码与编码共用）与 VEBOX\
+                     （视频增强/后处理），没有独立的编码引擎计数；因此「视频编解码」是两者合计，\
+                     并不表示 0% 编码失败。",
+                    theme.text_weak,
+                    theme.font_small,
+                );
+            }
         }
     });
 }
@@ -935,15 +949,46 @@ impl<'a> GpuVitals<'a> {
 }
 
 /// 4 张环形表盘卡片：横排 4 等分（间距 10），卡高 140。
+///
+/// `linux_intel` 为真时按 Intel Linux 的实际 fdinfo 口径显示：
+/// VCS 汇总（解码+编码共用）与 VEBOX（视频增强），不伪造独立编码百分比。
 fn gpu_gauge_row(
     ui: &mut egui::Ui,
     theme: &theme::Theme,
     vitals: &GpuVitals<'_>,
     engines: &[EngineUsage],
+    linux_intel: bool,
 ) {
+    let (decode_title, decode_value, decode_tip) = if linux_intel {
+        (
+            "视频编解码",
+            engine_percent(engines, EngineKind::VideoDecode),
+            Some("Intel i915/xe 的 fdinfo 只提供 VCS 汇总占用：解码与编码共用该引擎，无法分列。"),
+        )
+    } else {
+        (
+            "视频解码",
+            engine_percent(engines, EngineKind::VideoDecode),
+            None,
+        )
+    };
+    let (encode_title, encode_value, encode_tip) = if linux_intel {
+        (
+            "视频增强",
+            engine_percent(engines, EngineKind::VideoEnhance),
+            Some(
+                "显示 VEBOX（视频增强/后处理）占用，不是编码引擎；\
+                 Intel Linux 没有独立编码计数，编码占用计入左侧「视频编解码」。",
+            ),
+        )
+    } else {
+        (
+            "视频编码",
+            engine_percent(engines, EngineKind::VideoEncode),
+            None,
+        )
+    };
     let card_width = ((ui.available_width() - 30.0) / 4.0).max(1.0);
-    let decode = engine_percent(engines, EngineKind::VideoDecode);
-    let encode = engine_percent(engines, EngineKind::VideoEncode);
     let vram_title = vitals.vram_used_bytes.map_or_else(
         || "显存 —".to_owned(),
         |used| format!("显存 {}", human_bytes(used)),
@@ -953,10 +998,38 @@ fn gpu_gauge_row(
         .map_or_else(|| "功耗".to_owned(), |power| format!("功耗 {power:.0}W"));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        draw_gauge_card(ui, theme, card_width, "视频解码", decode);
-        draw_gauge_card(ui, theme, card_width, "视频编码", encode);
-        draw_gauge_card(ui, theme, card_width, &vram_title, vitals.vram_percent());
-        draw_gauge_card(ui, theme, card_width, &power_title, vitals.power_percent());
+        draw_gauge_card(
+            ui,
+            theme,
+            card_width,
+            decode_title,
+            decode_value,
+            decode_tip,
+        );
+        draw_gauge_card(
+            ui,
+            theme,
+            card_width,
+            encode_title,
+            encode_value,
+            encode_tip,
+        );
+        draw_gauge_card(
+            ui,
+            theme,
+            card_width,
+            &vram_title,
+            vitals.vram_percent(),
+            None,
+        );
+        draw_gauge_card(
+            ui,
+            theme,
+            card_width,
+            &power_title,
+            vitals.power_percent(),
+            None,
+        );
     });
 }
 
@@ -967,8 +1040,12 @@ fn draw_gauge_card(
     width: f32,
     title: &str,
     percent: Option<f64>,
+    tooltip: Option<&str>,
 ) {
-    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, 140.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 140.0), egui::Sense::hover());
+    if let Some(tooltip) = tooltip {
+        response.on_hover_text(tooltip);
+    }
     // 卡宽不足时按卡裁剪，避免长标题/数值溢出到相邻卡片。
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, theme.corner_lg(), theme.card);
@@ -1098,6 +1175,7 @@ fn engine_engtype(kind: EngineKind) -> &'static str {
         EngineKind::Copy => "Copy",
         EngineKind::VideoDecode => "VideoDecode",
         EngineKind::VideoEncode => "VideoEncode",
+        EngineKind::VideoEnhance => "VideoEnhance",
         EngineKind::Compute => "Compute",
         EngineKind::Other => "Other",
     }
@@ -1848,6 +1926,76 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("Intel 内置监控（rc6 估算）")),
             "{texts:?}"
+        );
+    }
+
+    /// Linux Intel 没有独立编码引擎：表盘应显示 VCS 汇总与 VEBOX，避免误导成「编码 0%」。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intel_linux_engines_show_combined_video_and_vebox() {
+        let mut page = MonitorPageState {
+            gpu_devices: vec![GpuDevice::intel(
+                "Meteor Lake-P [Intel Arc Graphics]",
+                "/sys/class/drm/card1",
+                "i915",
+            )],
+            gpu_selected: 0,
+            ..MonitorPageState::default()
+        };
+        let gpu = GpuSnapshot::Intel {
+            name: "Meteor Lake-P [Intel Arc Graphics]".to_owned(),
+            utilization_percent: 50.0,
+            memory_shared_bytes: 0,
+            memory_dedicated_bytes: 0,
+            temperature_c: None,
+            power_watts: None,
+        };
+        let engines = [
+            EngineUsage {
+                kind: EngineKind::VideoDecode,
+                utilization_percent: 50.0,
+            },
+            EngineUsage {
+                kind: EngineKind::VideoEnhance,
+                utilization_percent: 0.0,
+            },
+        ];
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| gpu_card(ui, &mut page, &gpu, &engines));
+        let texts = collect_texts(&output);
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text == "视频编解码"),
+            "缺少「视频编解码」表盘：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "视频增强"),
+            "缺少「视频增强」表盘：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "视频解码" || text == "视频编码"),
+            "Linux Intel 不应把 VCS/VEBOX 标成独立解码/编码表盘：{texts:?}"
+        );
+        for expected in ["引擎 VideoDecode", "引擎 VideoEnhance"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "缺少状态卡「{expected}」：{texts:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("没有独立的编码引擎计数")),
+            "缺少 Intel 引擎口径说明：{texts:?}"
         );
     }
 

@@ -1157,7 +1157,10 @@ fn parse_fdinfo(text: &str) -> Option<ParsedFdinfo> {
 
 /// fdinfo 的 `drm-engine-*` 键归一化为 [`gpu::EngineKind`]。
 ///
-/// i915/xe 常见键：`render`（3D）、`copy`、`video`（解码）、`video-enhance`；
+/// i915/xe 常见键：`render`（3D）、`copy`、`video`（VCS：**解码与编码共用**）、
+/// `video-enhance`（VEBOX：视频增强/后处理，不承担编码）。因此 Intel Linux 上
+/// 「视频解码」实际是 VCS 汇总占用，不能据此分列编码/解码；只有驱动显式提供
+/// `drm-engine-video-encode` 时才归入 [`gpu::EngineKind::VideoEncode`]。
 /// 其余 `drm-engine-*` 归入 `Other`。`drm-engine-capacity-*` 不是忙碌计数，
 /// 由 [`parse_engine_busy_ns`] 的单位检查丢弃。
 fn engine_kind_from_fdinfo_key(key: &str) -> Option<gpu::EngineKind> {
@@ -1167,9 +1170,11 @@ fn engine_kind_from_fdinfo_key(key: &str) -> Option<gpu::EngineKind> {
         "drm-engine-video" | "drm-engine-video-decode" | "drm-engine-vcs" => {
             Some(gpu::EngineKind::VideoDecode)
         }
-        "drm-engine-video-enhance" | "drm-engine-video-encode" | "drm-engine-vebox" => {
-            Some(gpu::EngineKind::VideoEncode)
-        }
+        "drm-engine-video-encode" => Some(gpu::EngineKind::VideoEncode),
+        "drm-engine-video-enhance"
+        | "drm-engine-video-processing"
+        | "drm-engine-vebox"
+        | "drm-engine-vecs" => Some(gpu::EngineKind::VideoEnhance),
         "drm-engine-compute" | "drm-engine-compute-cs" | "drm-engine-ccs" => {
             Some(gpu::EngineKind::Compute)
         }
@@ -2102,6 +2107,7 @@ drm-engine-render: 123 ns
 drm-engine-copy: 0 ns
 drm-engine-video: 5 ns
 drm-engine-video-enhance: 6 ns
+drm-engine-video-encode: 8 ns
 drm-engine-compute: 7 ns
 drm-engine-capacity-render: 1
 drm-engine-foo: 42 ns
@@ -2120,7 +2126,10 @@ drm-memory-system: 1 KiB
         assert_eq!(busy(gpu::EngineKind::ThreeD), Some(123));
         assert_eq!(busy(gpu::EngineKind::Copy), Some(0));
         assert_eq!(busy(gpu::EngineKind::VideoDecode), Some(5));
-        assert_eq!(busy(gpu::EngineKind::VideoEncode), Some(6));
+        // i915/xe 的 video-enhance 是 VEBOX（视频增强），不是编码引擎。
+        assert_eq!(busy(gpu::EngineKind::VideoEnhance), Some(6));
+        // 只有显式 video-encode 键才算独立编码引擎。
+        assert_eq!(busy(gpu::EngineKind::VideoEncode), Some(8));
         assert_eq!(busy(gpu::EngineKind::Compute), Some(7));
         assert_eq!(busy(gpu::EngineKind::Other), Some(42));
         // `drm-engine-capacity-*` 没有 ns 单位，不应被当成忙碌计数。

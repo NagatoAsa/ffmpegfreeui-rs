@@ -10,6 +10,9 @@
 //!   hwmon 温度/功耗）；`gpu_busy_percent` 作为 3D 引擎占用（无逐引擎数据源）；
 //! - Intel：i915/xe sysfs（`rc6_residency_ms` 差分）+ `/proc/<pid>/fdinfo`
 //!   `drm-engine-*` 忙碌纳秒差分 + hwmon；共用 [`crate::monitor`] 现有解析器。
+//!   注意：i915/xe 的 `video`（VCS）是**解码与编码共用**，`video-enhance`（VEBOX）
+//!   是视频增强/后处理而不是编码引擎；驱动不暴露独立编码计数，UI 按「视频编解码」
+//!   +「视频增强」口径展示，不伪造编码占用。
 //!
 //! 采样器在构造时只枚举一次适配器、只加载一次 NVML；每次 [`GpuSampler::sample`]
 //! 只读 sysfs/proc，不重新枚举、不重建句柄，也不 spawn 子进程。容器/无 DRM/权限

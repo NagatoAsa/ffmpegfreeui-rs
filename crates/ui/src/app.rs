@@ -348,6 +348,29 @@ struct FreeFuiApp {
     close_gate: CloseRequestGate,
 }
 
+/// 任务失败时把最近若干行日志写到 stderr（journald/终端可回看；UI 日志窗口仍保留全量）。
+///
+/// 只在运行中/暂停 → 错误的转变时调用一次；限制行数与单行长度，避免刷屏。
+fn log_failed_task_to_stderr(name: &str, latest_log: Option<&str>) {
+    /// 最多输出的日志行数。
+    const MAX_LINES: usize = 40;
+    /// 单行最大字符数（防止超长 ffmpeg 行占满 journald）。
+    const MAX_LINE_CHARS: usize = 500;
+
+    let Some(log) = latest_log else {
+        return;
+    };
+    let lines: Vec<&str> = log.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    eprintln!("[freefui][队列] 任务失败：{name}");
+    for line in lines.iter().skip(lines.len().saturating_sub(MAX_LINES)) {
+        let truncated: String = line.chars().take(MAX_LINE_CHARS).collect();
+        eprintln!("[freefui][队列]   {truncated}");
+    }
+}
+
 /// 队列状态监听：每 500ms 拉一次全局队列桥快照，检测任务完成/错误并弹出通知。
 ///
 /// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver()`；
@@ -393,6 +416,9 @@ impl QueueWatcher {
                         crate::events::NotificationLevel::Error,
                         format!("编码任务出错：{}", task.name),
                     );
+                    // 失败时把最近日志写到 stderr：从桌面启动时 journald 可查，
+                    // 便于用户反馈「界面已关闭但任务失败」时定位 ffmpeg 真正报错。
+                    log_failed_task_to_stderr(&task.name, task.latest_log.as_deref());
                     // 3FUI 6.6.2 新手引导：队列失败时说明日志入口/ffmpeg 路径入口，
                     // 并支持今日/本月/永久免打扰（已有引导或已免打扰时自动忽略）。
                     // 启动进程失败（spawn 失败，常见于 ffmpeg 路径失效）改用缺失引导，

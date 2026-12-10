@@ -117,6 +117,21 @@ fn main() -> ExitCode {
             .unwrap_or_default();
         resolve_ffmpeg(&settings.paths, &exe_dir).ok()
     };
+    // 启动日志记录实际解析结果：从桌面启动时可在 journalctl 中确认用的是哪个 ffmpeg
+    // （自动探测可能命中发行版裁剪版，如 Fedora 的 ffmpeg-free）。
+    match &resolved_ffmpeg_paths {
+        Some(paths) => eprintln!(
+            "[freefui] ffmpeg：{}；ffprobe：{}{}",
+            paths.ffmpeg.display(),
+            paths.ffprobe.display(),
+            if settings.paths.ffmpeg.trim().is_empty() {
+                "（ffmpeg 路径留空，自动探测）"
+            } else {
+                ""
+            }
+        ),
+        None => eprintln!("[freefui][警告] 未找到可用的 ffmpeg / ffprobe"),
+    }
 
     // 队列引擎接线（Task 31a）：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
     // W3-4：启动恢复由引擎 `startup()` 静默完成（3FUI `FormMain_v6_Shown → 恢复持久化队列()`，

@@ -26,7 +26,7 @@
 //! ```
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -264,24 +264,29 @@ fn forward_events(
 // ---------------------------------------------------------------------------
 
 /// 命令计划的生产实现：调用 `core::command::generate_plan` 并映射为引擎端口类型。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 路径放在 [`RwLock`] 中，支持设置页运行中修改 ffmpeg 路径后由引擎
+/// [`PlanProvider::update_programs`] 热更新；否则后续任务仍会启动旧二进制。
+#[derive(Debug, Clone)]
 pub struct CorePlanProvider {
-    /// ffmpeg 可执行文件路径（写入每个 ffmpeg 阶段的 `program`）。
-    pub ffmpeg: std::path::PathBuf,
-    /// ffprobe 可执行文件路径（写入 ProbeDuration 阶段的 `program`）。
-    pub ffprobe: std::path::PathBuf,
+    programs: Arc<RwLock<ProgramPaths>>,
     /// 帧服务器脚本后缀（3FUI `生成脚本文件名` 语义）。
     pub script_suffix: String,
+}
+
+/// 计划端口当前写入各阶段的程序路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProgramPaths {
+    /// ffmpeg 可执行文件路径（写入每个 ffmpeg 阶段的 `program`）。
+    ffmpeg: std::path::PathBuf,
+    /// ffprobe 可执行文件路径（写入 ProbeDuration 阶段的 `program`）。
+    ffprobe: std::path::PathBuf,
 }
 
 impl CorePlanProvider {
     /// 由 ffmpeg/ffprobe 路径构造（脚本后缀用默认值）。
     pub fn new(paths: &FfmpegPaths) -> Self {
-        Self {
-            ffmpeg: paths.ffmpeg.clone(),
-            ffprobe: paths.ffprobe.clone(),
-            script_suffix: DEFAULT_SCRIPT_SUFFIX.to_string(),
-        }
+        Self::from_programs(paths.ffmpeg.clone(), paths.ffprobe.clone())
     }
 
     /// 由两个程序路径构造。
@@ -290,8 +295,10 @@ impl CorePlanProvider {
         ffprobe: impl Into<std::path::PathBuf>,
     ) -> Self {
         Self {
-            ffmpeg: ffmpeg.into(),
-            ffprobe: ffprobe.into(),
+            programs: Arc::new(RwLock::new(ProgramPaths {
+                ffmpeg: ffmpeg.into(),
+                ffprobe: ffprobe.into(),
+            })),
             script_suffix: DEFAULT_SCRIPT_SUFFIX.to_string(),
         }
     }
@@ -307,9 +314,31 @@ impl CorePlanProvider {
         &self.script_suffix
     }
 
+    /// 当前 ffmpeg 路径（热重载最新值）。
+    pub fn ffmpeg(&self) -> std::path::PathBuf {
+        self.programs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ffmpeg
+            .clone()
+    }
+
+    /// 当前 ffprobe 路径（热重载最新值）。
+    pub fn ffprobe(&self) -> std::path::PathBuf {
+        self.programs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ffprobe
+            .clone()
+    }
+
     /// 把 `command::GeneratedStage` 映射为引擎端口 `GeneratedStage`。
     pub fn map_stage(&self, stage: &CommandGeneratedStage) -> QueueGeneratedStage {
-        map_command_stage(stage, &self.ffmpeg, &self.ffprobe)
+        let programs = self
+            .programs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map_command_stage(stage, &programs.ffmpeg, &programs.ffprobe)
     }
 }
 
@@ -339,6 +368,15 @@ impl PlanProvider for CorePlanProvider {
 
     fn probe_duration(&self, input: &Path) -> QueueGeneratedStage {
         self.map_stage(&probe_duration_command(input))
+    }
+
+    fn update_programs(&self, ffmpeg: &Path, ffprobe: &Path) {
+        let mut programs = self
+            .programs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        programs.ffmpeg = ffmpeg.to_path_buf();
+        programs.ffprobe = ffprobe.to_path_buf();
     }
 }
 
@@ -528,6 +566,31 @@ mod tests {
             assert!(mapped_stage.temp_files.is_empty());
             assert!(mapped_stage.temp_prefixes.is_empty());
         }
+    }
+
+    #[test]
+    fn planner_hot_reloads_program_paths() {
+        // 设置页运行中修改 ffmpeg/ffprobe 路径后，计划端口必须使用新路径；
+        // 否则新任务显示新路径却启动旧二进制（见 core 引擎回归测试）。
+        let provider =
+            CorePlanProvider::from_programs("/usr/bin/old-ffmpeg", "/usr/bin/old-ffprobe");
+        assert_eq!(provider.ffmpeg(), PathBuf::from("/usr/bin/old-ffmpeg"));
+        assert_eq!(provider.ffprobe(), PathBuf::from("/usr/bin/old-ffprobe"));
+        let preset = PresetV6::default();
+        let input = Path::new("/videos/in.mkv");
+        let output = Path::new("/out.mkv");
+        let plan = provider.plan(&preset, input, output, Some(1.0));
+        assert_eq!(plan.stages[0].program, PathBuf::from("/usr/bin/old-ffmpeg"));
+
+        provider.update_programs(Path::new("/opt/new/ffmpeg"), Path::new("/opt/new/ffprobe"));
+        assert_eq!(provider.ffmpeg(), PathBuf::from("/opt/new/ffmpeg"));
+        assert_eq!(provider.ffprobe(), PathBuf::from("/opt/new/ffprobe"));
+        let plan = provider.plan(&preset, input, output, Some(1.0));
+        assert_eq!(plan.stages[0].program, PathBuf::from("/opt/new/ffmpeg"));
+        assert_eq!(
+            provider.probe_duration(input).program,
+            PathBuf::from("/opt/new/ffprobe")
+        );
     }
 
     #[test]

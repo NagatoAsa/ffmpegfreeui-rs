@@ -46,11 +46,12 @@ const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 ///
 /// [`EngineKind`] 没有实现 `Ord`，这里用数组下标作为 `BTreeMap` 的键，保证
 /// `GpuReading::engines` 的顺序稳定、可单测。
-const ENGINE_ORDER: [EngineKind; 6] = [
+const ENGINE_ORDER: [EngineKind; 7] = [
     EngineKind::ThreeD,
     EngineKind::Copy,
     EngineKind::VideoDecode,
     EngineKind::VideoEncode,
+    EngineKind::VideoEnhance,
     EngineKind::Compute,
     EngineKind::Other,
 ];
