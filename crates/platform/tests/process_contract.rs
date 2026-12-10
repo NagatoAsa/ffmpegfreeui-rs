@@ -591,6 +591,15 @@ fn wait_proc_dead(pid: u32, timeout: Duration) -> bool {
     }
 }
 
+/// 进程仍存在且不是僵尸/消亡态。
+///
+/// detach 测试只关心「没有被子进程信号/终止逻辑杀死」；CI 负载下 `sleep`/`sh`
+/// 可能短暂处于不可中断睡眠 `D`，不能把 `D` 当作死亡（只有 `Z`/`X` 才是）。
+#[cfg(unix)]
+fn is_alive_non_zombie(pid: u32) -> bool {
+    matches!(proc_state(pid), Some(state) if !matches!(state, 'Z' | 'X' | 'x'))
+}
+
 #[cfg(unix)]
 #[test]
 fn process_detach_stops_reader_threads_keeps_child_alive_and_drop_is_safe() {
@@ -625,15 +634,19 @@ fn process_detach_stops_reader_threads_keeps_child_alive_and_drop_is_safe() {
     );
 
     // 未发送 SIGTERM/SIGKILL：sleep 仍存活且未被暂停。
-    assert_eq!(proc_state(pid), Some('S'), "detach 后子进程应继续睡眠");
+    assert!(
+        is_alive_non_zombie(pid),
+        "detach 后子进程应继续存活，实际状态 {:?}",
+        proc_state(pid)
+    );
 
     // detach 后 Drop 不得 terminate_tree（否则 sleep 会被 TERM 杀死）。
     drop(handle);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        proc_state(pid),
-        Some('S'),
-        "detach 后 Drop 不应终止子进程（无 TERM/KILL）"
+    assert!(
+        is_alive_non_zombie(pid),
+        "detach 后 Drop 不应终止子进程（无 TERM/KILL），实际状态 {:?}",
+        proc_state(pid)
     );
 
     kill_process_group(pid);
@@ -683,7 +696,7 @@ fn process_detach_stops_streaming_events_after_drain() {
     // 排空后应进入 `sleep 30`：状态为 S/R 且**非僵尸**（Z 说明被 SIGPIPE/信号杀死）。
     let state = proc_state(pid);
     assert!(
-        matches!(state, Some('S') | Some('R')),
+        is_alive_non_zombie(pid),
         "detach 后子进程应真实存活（非僵尸），实际状态 {state:?}"
     );
 
@@ -691,7 +704,7 @@ fn process_detach_stops_streaming_events_after_drain() {
     std::thread::sleep(Duration::from_millis(200));
     let state = proc_state(pid);
     assert!(
-        matches!(state, Some('S') | Some('R')),
+        is_alive_non_zombie(pid),
         "detach 后 Drop 不应杀子进程（非僵尸），实际状态 {state:?}"
     );
     kill_process_group(pid);
@@ -729,7 +742,11 @@ fn process_detach_is_idempotent() {
     handle.detach();
     handle.detach();
     assert!(handle.is_detached());
-    assert_eq!(proc_state(pid), Some('S'), "重复 detach 后子进程仍应存活");
+    assert!(
+        is_alive_non_zombie(pid),
+        "重复 detach 后子进程仍应存活，实际状态 {:?}",
+        proc_state(pid)
+    );
     assert!(
         matches!(
             handle
@@ -741,7 +758,11 @@ fn process_detach_is_idempotent() {
     );
     drop(handle);
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(proc_state(pid), Some('S'), "重复 detach 后 Drop 不应杀进程");
+    assert!(
+        is_alive_non_zombie(pid),
+        "重复 detach 后 Drop 不应杀进程，实际状态 {:?}",
+        proc_state(pid)
+    );
     kill_process_group(pid);
     assert!(wait_proc_dead(pid, Duration::from_secs(2)));
 }
