@@ -16,7 +16,7 @@ freefui-platform = { path = "crates/platform" }
 freefui-ui = { path = "crates/ui" }
 
 # GUI（eframe 0.37 + wgpu 已在本机 X11/llvmpipe 软件渲染下验证）
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "wgpu",
     "x11",
     "wayland",
