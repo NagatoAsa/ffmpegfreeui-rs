@@ -404,7 +404,10 @@ impl QueueWatcher {
                     let guide = if spawn_failed {
                         events::ErrorGuide::ffmpeg_missing(task.latest_log.as_deref())
                     } else {
-                        events::ErrorGuide::queue_task_failed(&task.name)
+                        events::ErrorGuide::queue_task_failed_with_log(
+                            &task.name,
+                            task.latest_log.as_deref(),
+                        )
                     };
                     state.show_error_guide(guide);
                 }

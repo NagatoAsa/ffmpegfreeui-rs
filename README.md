@@ -7,11 +7,11 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **项目性质**：FreeFUI 是 FFmpegFreeUI（3FUI）的**跨平台重实现**，由第三方开发者维护，**非原作者、非官方项目**。
 > 原项目仅面向 Windows + .NET WinForms，本项目因其跨平台支持不足，参考原项目公开源码与界面/交互行为，
 > 用 Rust + egui 独立重写：**不直接使用原项目代码，也不使用原项目的 UI 架构（LakeUI）**。
-> 项目自身代码以 **MIT** 许可发布（Copyright (c) 2026 FreeFUI contributors）；参考项目 FFmpegFreeUI 同为
+> 项目自身代码以 **MIT** 许可发布（Copyright (c) 2026 NagatoAsa）；参考项目 FFmpegFreeUI 同为
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**当前版本：v0.6.10**
+**当前版本：v0.6.11**
 
 ## 功能特性
 
@@ -115,9 +115,9 @@ scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screensh
 Windows 发布资产 `freefui-0.6.9-windows-x86_64.zip` 可运行（`FreeFUI 0.6.9`，SHA256 见 Release 同名 `.sha256`）；
 监控页 0 控制台闪窗；截图矩阵沿用 v0.6.8（v0.6.9 仅 Windows GPU 监控页布局变化，Linux 采样逻辑未改）。
 
-**v0.6.10 验收基线**：`test --workspace` **1067 passed / 0 failed / 6 ignored**；fmt/clippy 0；
-e2e 7 段全绿；release 二进制 **44,199,552 字节（≈42.2 MiB）**（`FreeFUI 0.6.10`），`--self-test` **7.3s**；
-Linux 产品路径已无 `nvidia-smi` 子进程（`ps`/集成测试验证）；40 页深色 + 6 张浅色截图已重拍。
+**v0.6.11 验收基线**：`test --workspace` **1069 passed / 0 failed / 6 ignored**；fmt/clippy 0；
+e2e 7 段全绿；release 二进制 **44,202,960 字节（≈42.2 MiB）**（`FreeFUI 0.6.11`），`--self-test` **7.4s**；
+40 页深色 + 6 张浅色截图已重拍。
 
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
@@ -181,6 +181,11 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.6.11**（2026-12-10，修复体验/身份信息）：
+  - 修复错误提示浮层持续闪烁（入场动画不再每帧重置 start；仅首次出现淡入）。
+  - 参数总览左右两栏改为**全高**布局、各自滚动，不再只显示一小块；`max_height(460)` 旧限制移除。
+  - 硬件编码/解码失败时错误提示补充驱动、`/dev/dri` 权限与软件编码器建议。
+  - 关于页补充开发者 `NagatoAsa`、项目主页；Cargo 作者/License 版权改为 `NagatoAsa`。
 - **v0.6.10**（2026-12-10，Linux 原生 GPU provider）：NVML `.so`（NVIDIA）、amdgpu sysfs（AMD）、
   i915/xe fdinfo+rc6（Intel）统一到 `GpuSampler`/`GpuReading`，删除 Linux 产品路径 `nvidia-smi`；
   监控页复用 3FUI 布局；Linux `1067 passed / 0 failed / 6 ignored`，e2e 7 段、self-test 7.3s、release 44,199,552 B。

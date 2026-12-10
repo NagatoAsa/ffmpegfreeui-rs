@@ -83,6 +83,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ("产品", freefui_core::PRODUCT_NAME.to_owned()),
                 ("版本", freefui_core::VERSION.to_owned()),
                 ("构建", build.to_owned()),
+                ("开发者", "NagatoAsa".to_owned()),
+                (
+                    "项目主页",
+                    "https://github.com/NagatoAsa/ffmpegfreeui-rs".to_owned(),
+                ),
                 ("ffmpeg 状态", ffmpeg_status),
                 ("数据目录", state.data.root.display().to_string()),
             ] {
@@ -101,7 +106,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             for (title, body) in [
                 (
                     "本程序许可",
-                    "FreeFUI 以 MIT 许可发布。Copyright (c) FreeFUI contributors。\
+                    "FreeFUI 以 MIT 许可发布。Copyright (c) 2026 NagatoAsa。\
                      完整许可文本见仓库根目录 LICENSE。",
                 ),
                 (

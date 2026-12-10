@@ -40,35 +40,44 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         .collect::<Vec<_>>()
         .join("\n");
 
-    widgets::param_page_scroll(ui, "param-overview", |ui| {
+    // 参数总览是双栏全高页面：左右各占满内容高度，各自滚动；不再套外层垂直 ScrollArea，
+    // 否则内层 ScrollArea 只能拿到 0 高度（旧 max_height(460) 被压缩成一小块）。
+    let full_height = ui.available_height().max(240.0);
+    ui.horizontal_top(|ui| {
         let width = ui.available_width();
         let left_width = (width * 0.47).max(240.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    widgets::param_group_title(ui, "参数总览");
-                    ui.horizontal(|ui| {
-                        copy_line(ui, state, "参数总览", &overview_text);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            widgets::chip(ui, "实时刷新", theme.accent);
-                        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_width, full_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(full_height);
+                widgets::param_group_title(ui, "参数总览");
+                ui.horizontal(|ui| {
+                    copy_line(ui, state, "参数总览", &overview_text);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        widgets::chip(ui, "实时刷新", theme.accent);
                     });
-                    ui.add_space(4.0);
-                    let scroll_output = egui::ScrollArea::vertical()
-                        .id_salt("overview-lines")
-                        .auto_shrink([false, false])
-                        .max_height(460.0)
-                        .show(ui, |ui| render_overview_lines(ui, state, &lines));
-                    #[cfg(test)]
-                    record_test_scroll_output(&scroll_output);
-                    #[cfg(not(test))]
-                    let _ = &scroll_output;
-                },
-            );
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
+                });
+                ui.add_space(4.0);
+                let pane_height = ui.available_height().max(120.0);
+                let scroll_output = egui::ScrollArea::vertical()
+                    .id_salt("overview-lines")
+                    .auto_shrink([false, false])
+                    .max_height(pane_height)
+                    .show(ui, |ui| render_overview_lines(ui, state, &lines));
+                #[cfg(test)]
+                record_test_scroll_output(&scroll_output);
+                #[cfg(not(test))]
+                let _ = &scroll_output;
+            },
+        );
+        ui.add_space(16.0);
+        let right_width = ui.available_width().max(240.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_width, full_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(full_height);
                 widgets::param_group_title(ui, "命令行模板");
                 ui.horizontal(|ui| {
                     copy_line(ui, state, "命令行模板", &command);
@@ -80,10 +89,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     theme.font_small,
                 );
                 let wrap_width = (ui.available_width() - 8.0).max(240.0);
+                let pane_height = ui.available_height().max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("command-preview")
                     .auto_shrink([false, false])
-                    .max_height(460.0)
+                    .max_height(pane_height)
                     .show(ui, |ui| {
                         let job = widgets::cjk_layout_job(
                             command.clone(),
@@ -93,8 +103,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         );
                         ui.add(egui::Label::new(job).selectable(true));
                     });
-            });
-        });
+            },
+        );
     });
 }
 

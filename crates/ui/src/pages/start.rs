@@ -22,6 +22,12 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.6.11",
+        "修复错误提示浮层持续闪烁（入场动画不再每帧重置）；参数总览左右两栏改为全高、各自滚动，\
+         不再只显示一小块；硬件编码/解码失败时错误提示补充驱动/设备权限与软件编码器建议；\
+         关于页补充开发者与项目主页，作者信息更新。",
+    ),
+    (
         "v0.6.10",
         "Linux 原生 GPU 遥测：NVML .so / amdgpu sysfs / i915+xe fdinfo，性能监控不再调用 nvidia-smi；\
          与 Windows 共用 GpuSampler/GpuReading 数据模型与监控页。",
@@ -571,7 +577,7 @@ mod tests {
             "数据目录",
             "变更日志",
             "v0.1.x",
-            "v0.6.10",
+            "v0.6.11",
             "重新探测 ffmpeg",
             "清理内存",
         ] {

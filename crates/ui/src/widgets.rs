@@ -75,20 +75,25 @@ fn animated_bool(ui: &egui::Ui, id: egui::Id, target: bool, seconds: f32) -> f32
 
 /// 浮层/模态入场进度（0..=1）；关闭动画时直接返回 1。
 ///
-/// 用持久化 `start` 时间而非 `animate_bool`：同一 id 的 `animate_bool` 首次调用直接返回目标值，
-/// 无法在“关闭后再次打开”时重播入场。这里以 0.8s 内未再出现视为新一次打开。
+/// 用持久化 `start` 时间而非 `animate_bool`：同一 id 的 `animate_bool` 首次调用直接返回
+/// 目标值，无法在“关闭后再次打开”时重播入场。
+///
+/// 注意：**不能**在连续绘制时重置 start（曾用“距 start >0.8s 重置”，导致模态每帧
+/// alpha 归零、弹窗持续闪烁）。这里的取舍是：同一文案的浮层只在**首次出现**时淡入，
+/// 关闭后再次打开不再重播；不同文案/任务会生成不同 id，仍会重新淡入。这比闪烁安全。
 fn overlay_entrance(ctx: &egui::Context, key: &'static str, signature: &str, duration: f32) -> f32 {
     if !theme::current(ctx).animations {
         return 1.0;
     }
     let now = ctx.input(|input| input.time);
-    let id = egui::Id::unique(("freefui-overlay-entrance", key, signature));
+    let start_id = egui::Id::unique(("freefui-overlay-entrance", key, signature)).with("start");
     let start = ctx.memory_mut(|memory| {
-        let entry = memory.data.get_persisted_mut_or_insert_with(id, || now);
-        if now - *entry > 0.8 {
-            *entry = now;
+        if let Some(start) = memory.data.get_persisted::<f64>(start_id) {
+            start
+        } else {
+            memory.data.insert_persisted(start_id, now);
+            now
         }
-        *entry
     });
     (((now - start) as f32) / duration.max(0.001)).clamp(0.0, 1.0)
 }
@@ -2402,6 +2407,43 @@ mod tests {
         // 越界 t 被夹取，不会产生异常颜色。
         assert_eq!(blend_color(from, to, -1.0), from);
         assert_eq!(blend_color(from, to, 2.0), to);
+    }
+
+    #[test]
+    fn overlay_entrance_stays_visible_while_called_every_frame() {
+        // 回归：旧实现“距 start >0.8s 就重置”会在模态持续显示时每帧把 alpha 拉回 0，
+        // 导致错误弹窗一直闪烁。连续调用时 alpha 必须单调到 1 并保持。
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut values = Vec::new();
+        for time in [0.0, 0.05, 0.15, 0.30, 0.60, 0.90, 1.50, 2.50] {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                values.push(overlay_entrance(
+                    ui.ctx(),
+                    "test-modal",
+                    "same-signature",
+                    0.18,
+                ));
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            values.windows(2).all(|pair| pair[1] + 1e-4 >= pair[0]),
+            "入场进度不应回退：{values:?}"
+        );
+        assert!(
+            *values.last().expect("至少一帧") > 0.999,
+            "持续显示的模态最终应完全可见：{values:?}"
+        );
     }
 
     #[test]

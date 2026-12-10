@@ -230,6 +230,28 @@ impl ErrorGuide {
         )
     }
 
+    /// 队列任务失败引导（带最近日志）：在通用日志入口之外，对硬件编码/解码初始化失败
+    /// 追加一条跨平台提示（QSV/VAAPI/CUDA 等），避免用户只看到「Invalid argument」。
+    #[must_use]
+    pub fn queue_task_failed_with_log(task_name: &str, latest_log: Option<&str>) -> Self {
+        let mut guide = Self::queue_task_failed(task_name);
+        let log = latest_log.unwrap_or_default().to_ascii_lowercase();
+        let hardware_failure = log.contains("failed to create a vaapi device")
+            || log.contains("no decoder found for:")
+            || log.contains("error while opening encoder")
+            || log.contains("cannot load libcuda")
+            || log.contains("qsv")
+            || log.contains("cuvid")
+            || log.contains("vaapi")
+            || log.contains("nvenc");
+        if hardware_failure {
+            guide.message.push_str(
+                "\n\n检测到硬件编码/解码器初始化失败：\n                 • 确认显卡驱动、对应硬件编码器（Intel QSV / NVIDIA NVENC / AMD AMF）已安装并可用；\n                 • Linux 需要可访问 `/dev/dri`（当前用户属于 `video`/`render` 组）；容器/沙箱可能未暴露 GPU；\n                 • 可先改用软件编码器（如 libsvtav1 / libaom-av1 / libx264 / libx265）验证流程；\n                 • 详细错误以上方完整日志为准。",
+            );
+        }
+        guide
+    }
+
     /// ffmpeg/ffprobe 缺失或路径失效引导（能力探测失败 / 启动进程失败）。
     #[must_use]
     pub fn ffmpeg_missing(detail: Option<&str>) -> Self {
@@ -669,6 +691,23 @@ mod tests {
             patch.clip_edit_method,
             freefui_core::preset::EditMethod::Rough
         );
+    }
+
+    #[test]
+    fn queue_task_failure_guide_adds_hardware_hint_only_when_relevant() {
+        let generic = ErrorGuide::queue_task_failed_with_log("任务", Some("普通错误：文件不存在"));
+        assert!(!generic.message.contains("硬件编码/解码器初始化失败"));
+        let qsv = ErrorGuide::queue_task_failed_with_log(
+            "任务",
+            Some("Failed to create a VAAPI device.\nError while opening encoder"),
+        );
+        assert!(qsv.message.contains("硬件编码/解码器初始化失败"));
+        assert!(qsv.message.contains("libsvtav1"));
+        let hevc = ErrorGuide::queue_task_failed_with_log(
+            "任务",
+            Some("Decoding requested, but no decoder found for: hevc"),
+        );
+        assert!(hevc.message.contains("硬件编码/解码器初始化失败"));
     }
 
     #[test]
