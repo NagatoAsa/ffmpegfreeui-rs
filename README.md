@@ -11,6 +11,10 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
+[![CI](https://github.com/NagatoAsa/ffmpegfreeui-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/NagatoAsa/ffmpegfreeui-rs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/NagatoAsa/ffmpegfreeui-rs)](https://github.com/NagatoAsa/ffmpegfreeui-rs/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **当前版本：v0.6.12**
 
 ## 功能特性
@@ -101,6 +105,14 @@ FreeFUI **不随包分发 FFmpeg**，运行前需自行安装 `ffmpeg`、`ffprob
 | `FREEFUI_SCREENSHOT_SIZE=<W>x<H>` | 截图模式逻辑尺寸（默认 1280×960） |
 | `FREEFUI_INTERNAL_PICKER=1` | 强制使用内置文件选择器 |
 | `FREEFUI_NO_SINGLE_INSTANCE=1` | 禁用单实例转发（并行截图/测试用） |
+
+## 反馈、贡献与安全
+
+- **Bug / 功能建议**：使用 [Issue 模板](https://github.com/NagatoAsa/ffmpegfreeui-rs/issues/new/choose)；
+- **使用问题 / 参数交流**：[Discussions](https://github.com/NagatoAsa/ffmpegfreeui-rs/discussions)；
+- **安全漏洞**：请勿公开披露，按 [SECURITY.md](SECURITY.md) 私密报告；
+- **参与开发**：[CONTRIBUTING.md](CONTRIBUTING.md)；维护者流程见 [docs/MAINTAINING.md](docs/MAINTAINING.md)；
+- **社区行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 
 ## 测试与验收
 

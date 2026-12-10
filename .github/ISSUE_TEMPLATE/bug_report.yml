@@ -1,0 +1,129 @@
+name: Bug 报告
+description: 报告崩溃、编码失败、界面异常等可复现问题
+title: "[Bug] "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 提交前请先确认
+
+        - 已搜索 [现有 Issue](https://github.com/NagatoAsa/ffmpegfreeui-rs/issues) 与
+          [功能矩阵 / 已知差异](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/FEATURE-MATRIX.md)；
+        - 这是 FreeFUI 的问题，而不是 FFmpeg、显卡驱动或 FFmpegFreeUI（3FUI）原项目的问题；
+        - 日志与截图已删除个人路径、文件名、账号等隐私信息。
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 确认项
+      options:
+        - label: 我已搜索现有 Issue，未发现重复
+          required: true
+        - label: 我使用的是最新 Release 或 main 最新构建
+          required: true
+        - label: 我已删除日志/截图中的隐私信息
+          required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简明描述发生了什么，以及出现的频率（每次必现 / 偶发）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开……
+        2. 选择预设/参数……
+        3. 点击“开始”……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请包含错误提示、退出码或日志关键行；没有报错的卡死/闪退也请说明。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Linux
+        - Windows
+        - macOS
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: FreeFUI 版本
+      description: 运行 `freefui --version`；自行编译请注明 commit。
+      placeholder: FreeFUI 0.6.12（commit abc1234）
+    validations:
+      required: true
+
+  - type: input
+    id: ffmpeg
+    attributes:
+      label: FFmpeg 版本与来源
+      description: 运行 `ffmpeg -version | head -1`，并注明系统包 / 自编译 / 其他来源。
+      placeholder: ffmpeg version 9.0.2（系统包）
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU 与编码器
+      description: 例如 Intel Arc / NVIDIA RTX 3070 / AMD；软件编码请注明。
+      placeholder: Intel Meteor Lake-P，av1_qsv
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      options:
+        - 转码 / 命令生成
+        - 编码队列
+        - 预设 / 参数面板
+        - 集成工具
+        - 性能监控 / GPU
+        - 设置 / 界面
+        - 安装 / 打包 / 发布
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: |
+        将文件拖入此框即可上传。Linux 桌面启动时可用以下命令取任务失败日志：
+        `journalctl --user -b --no-pager | grep -A50 '任务失败'`
+        UI 内也可在编码队列双击错误任务，打开完整日志后复制。
+      render: shell
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 例如是否只在特定容器/参数/硬件组合下出现，或最近是否更换过 ffmpeg 路径。

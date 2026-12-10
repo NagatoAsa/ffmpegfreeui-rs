@@ -1,0 +1,83 @@
+name: 功能建议
+description: 建议新功能或改进现有行为
+title: "[Feature] "
+labels:
+  - enhancement
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 项目范围
+
+        当前范围：核心转码、编码队列、集成工具、媒体信息、性能监控、设置与主题。
+
+        **不包含**：Agent、插件系统、社区功能、在线更新器、原项目的 LakeUI 架构。
+        建议前请先查看 [功能矩阵](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/FEATURE-MATRIX.md)；
+        与 FFmpeg 本身或 FFmpegFreeUI 原项目有关的需求，请先确认是否属于本项目范围。
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 确认项
+      options:
+        - label: 我已搜索现有 Issue 与功能矩阵，未发现相同建议
+          required: true
+        - label: 该建议属于上述项目范围
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 请描述当前的使用场景与痛点，而不是只给出方案。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的方案
+      description: 希望界面/行为如何变化；如有参考截图或同类工具，可一并说明。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 你目前如何绕过这个问题？
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台侧重
+      options:
+        - 跨平台
+        - Linux 优先
+        - Windows 优先
+        - macOS 优先
+        - 与平台无关
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      options:
+        - 转码 / 命令生成
+        - 编码队列
+        - 预设 / 参数面板
+        - 集成工具
+        - 性能监控 / GPU
+        - 设置 / 界面
+        - 安装 / 打包 / 发布
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
