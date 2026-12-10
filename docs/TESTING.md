@@ -117,7 +117,10 @@ target/release/freefui --self-test artifacts/self-test
 # 5) 截图矩阵（发布版 UI 变化时）
 FREEFUI_BACKEND=x11 scripts/screenshot.sh --all docs/screenshots
 
-# 6) 新增能力回归（v0.6.8：journal / 多任务 Tab / 硬解回退）
+# 6) 新增能力回归（v0.6.10：Linux 原生 GPU provider / journal / 多任务 Tab / 硬解回退）
+cargo test -p freefui-platform gpu::linux
+cargo test -p freefui-platform --test linux_gpu_native
+# ps 确认性能监控运行期间无 nvidia-smi 子进程
 cargo test -p freefui-core queue::
 cargo test -p freefui-ui queue_log::
 cargo test -p freefui-core tools::quality
@@ -136,8 +139,9 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 - ARM64 产物由 CI 交叉构建，未在 ARM64 实机跑 GUI 冒烟（本地/CI 仅做 `cargo check` + 原生 x86_64 冒烟）。
 - 文件选择器默认走系统原生对话框；无 XDG Desktop Portal 时可用内置选择器降级。
 - Wayland 原生后端受 winit 拖放实现限制，暂不支持从文件管理器拖拽文件；可用 X11/XWayland 或「浏览文件/粘贴路径」。
-- GPU 监控为系统级尽力而为：NVIDIA（`nvidia-smi`）/AMD（`sysfs`）/Intel（i915/xe sysfs + fdinfo）；
-  无 GPU 时降级；未做进程级/每引擎拆分。
+- GPU 监控为系统级尽力而为：Windows 走 DXGI+PDH+NVML；Linux 走原生 provider
+  （NVIDIA NVML `.so`、AMD `sysfs`、Intel i915/xe fdinfo+rc6），产品路径不再 spawn `nvidia-smi`；
+  无 GPU/权限时降级。NVIDIA 无逐引擎、AMD 仅 3D、Intel 逐引擎依赖内核 fdinfo；未做进程级归属。
 - VMAF 分数依赖本机 FFmpeg 构建与模型文件；v0.6.6 起对齐方式为等比缩放+补黑、取段为精准 seek，
   与旧版本成绩不可直接比较；v0.6.8 起质量评测默认硬解优先，失败自动回退软件解码（CUDA 路径待实机验证）。
 - 队列持久化 v0.6.8 起为「检查点 + 增量 journal」；旧版全量 JSON 会在下次保存时自动重建，无需手工迁移。

@@ -11,7 +11,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 > **MIT** 许可（Copyright (c) 1059 Studio）。运行时调用用户自行安装的 FFmpeg，不捆绑、不链接、不修改 FFmpeg。
 > 第三方依赖、参考项目与字体许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**当前版本：v0.6.9**
+**当前版本：v0.6.10**
 
 ## 功能特性
 
@@ -23,7 +23,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 | 编码器数据库 | 视频/图片 **74 项**、音频 **39 项**、分类 30 个；容器能力表、自定义编码器、质量参数与像素格式支持信息 |
 | 编码队列 | 状态机、并发、暂停/恢复/停止、进度与日志（进度日志独立上限/「进度日志」模式/单行截断）；`QueueTasks.json` **主/备双写**持久化（损坏归档/NUL 容错/重复 ID 校验）、启动静默恢复、断开态身份校验、公平调度、退出 Detach；多任务批量定位、复制命令行；失败引导与今日/本月免打扰 |
 | 集成工具 | 合并、混流、抽流、质量评测（VMAF：运行时模型验证、AUTO 自动选型、等比对齐+补黑、失败隔离、精准取段）、比特率分析、Whisper 字幕命令生成；二级导航 6 个工具页 + 2 个分隔（无占位项） |
-| 媒体页面 | ffprobe 媒体信息（结构化 + 原始文本）、外部播放器、性能监控（**Windows：DXGI+PDH+NVML 原生；Linux：/proc、/sys、NVIDIA/AMD/Intel i915/xe**） |
+| 媒体页面 | ffprobe 媒体信息（结构化 + 原始文本）、外部播放器、性能监控（**Windows：DXGI+PDH+NVML 原生；Linux：NVML `.so` / amdgpu sysfs / i915+xe fdinfo+rc6 原生，无子进程**） |
 | 软件设置 | 界面显示、性能调度、功能设定、高级 **4 个页面**（关于页只保留在主导航）；字体即时应用、自定义编码器、数据目录 |
 | 主题与视觉 | **跟随系统 / 浅色模式 / 深色模式**三项（默认深色），深色纯色背景/浅色保留背景图，Palette 集中色槽，DPI/界面缩放，内置字体 HarmonyOS Sans SC |
 | 媒体流选择器 | 可视化视频/音频/字幕流勾选，回写流映射参数；详见下方「已知限制」 |
@@ -115,6 +115,10 @@ scripts/screenshot.sh --all  # 40 页截图矩阵（输出到 artifacts/screensh
 Windows 发布资产 `freefui-0.6.9-windows-x86_64.zip` 可运行（`FreeFUI 0.6.9`，SHA256 见 Release 同名 `.sha256`）；
 监控页 0 控制台闪窗；截图矩阵沿用 v0.6.8（v0.6.9 仅 Windows GPU 监控页布局变化，Linux 采样逻辑未改）。
 
+**v0.6.10 验收基线**：`test --workspace` **1067 passed / 0 failed / 6 ignored**；fmt/clippy 0；
+e2e 7 段全绿；release 二进制 **44,199,552 字节（≈42.2 MiB）**（`FreeFUI 0.6.10`），`--self-test` **7.3s**；
+Linux 产品路径已无 `nvidia-smi` 子进程（`ps`/集成测试验证）；40 页深色 + 6 张浅色截图已重拍。
+
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
 
@@ -144,10 +148,11 @@ git push origin v0.6.6
   （`FREEFUI_INTERNAL_PICKER=1`）。
 - **Wayland 原生后端不支持从文件管理器拖拽文件**：请用「浏览文件/文件夹」「粘贴路径」，或切换 X11/XWayland。
 - **播放器不嵌入**：以外部 `ffplay`/`mpv` 进程预览，不提供窗口内嵌播放。
-- **GPU 监控为尽力而为（Linux）**：NVIDIA（`nvidia-smi`）优先，AMD 走 `amdgpu` sysfs，Intel 走 i915/xe sysfs + fdinfo；
-  无 GPU/驱动时显示「不可用」并降级。Intel 利用率为 rc6 差分估算（系统级、非每引擎），共享显存按 fdinfo 聚合、
-  只统计当前用户可读客户端；Intel xe 路径、i915 dGPU 专用显存、真实 fdinfo 客户端、hwmon 温度/功耗尚未全部实机确认。
-  监控为系统级（无进程级/每引擎拆分），Windows/macOS 分支尚未实现；本机仅实机验证 Intel，NVIDIA/AMD 路径为单元测试/夹具验证。
+- **GPU 监控为尽力而为（Linux 原生 provider）**：NVIDIA 走 NVML `.so`（利用率/显存/温度/功耗），
+  AMD 走 `amdgpu` sysfs（busy/VRAM/hwmon），Intel 走 i915/xe fdinfo + rc6（利用率、共享/专用显存、hwmon）；
+  产品路径不再 spawn `nvidia-smi`/`taskkill`。无 GPU/驱动/权限时显示「不可用」并降级。
+  本机仅实机验证 Intel（Meteor Lake-P），NVIDIA/AMD 路径为注入 sysfs/NVML 夹具验证；NVIDIA 无逐引擎数据，
+  AMD 逐引擎仅 3D，Intel 逐引擎依赖内核 fdinfo `drm-engine-*`；macOS 原生 GPU 仍待实现。
 - **Whisper 字幕**：需要本机 FFmpeg 构建含 `whisper` 滤镜，缺失时会明确提示。
 - **AV1 进度**：部分 AV1 软件编码器在 flush 前不报告时间，进度可能保持 0%（效率/大小/码率仍刷新）。
 - **日志导出**：任务日志窗口支持复制/清空，暂不导出为独立文件。
@@ -176,6 +181,9 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.6.10**（2026-12-10，Linux 原生 GPU provider）：NVML `.so`（NVIDIA）、amdgpu sysfs（AMD）、
+  i915/xe fdinfo+rc6（Intel）统一到 `GpuSampler`/`GpuReading`，删除 Linux 产品路径 `nvidia-smi`；
+  监控页复用 3FUI 布局；Linux `1067 passed / 0 failed / 6 ignored`，e2e 7 段、self-test 7.3s、release 44,199,552 B。
 - **v0.6.9**（2026-12-09，Windows 原生 GPU 监控 + 3FUI 监控页）：
   - **Windows GPU 原生遥测**：DXGI + PDH + NVML，三厂适配器/逐引擎占用；不再每秒启动 `nvidia-smi`；
     虚拟显示器重复适配器自动去重。

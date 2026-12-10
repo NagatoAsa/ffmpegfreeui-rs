@@ -4,8 +4,8 @@
 //! - 后台监控线程（`crate::app`）每秒调用 `platform::monitor::Monitor::sample()`，
 //!   通过 `UiEvent::SystemSample` 写入 [`crate::state::AppState::sample`]；
 //! - 本页只做展示与历史环形缓冲，不重复采样（避免重复读 `/proc`）；
-//! - GPU 不可用时显示降级说明（无 NVIDIA `nvidia-smi`/AMD sysfs 且无 Intel i915/xe
-//!   sysfs → `Unavailable`；Intel 内部使用 rc6 差分估算利用率）。
+//! - GPU 不可用时显示降级说明（容器/无 DRM/权限不足 → `Unavailable`；Windows 走原生
+//!   DXGI+PDH+NVML，Linux 走 NVML `.so` + amdgpu sysfs + i915/xe fdinfo/rc6）。
 //!
 //! 3FUI `Form_v6_性能监控` 三个来源下拉（U6b）：
 //! - `MCB_选择 CPU 组`：`全部核心` + `CpuMonitor.GetProcessorGroupName(i)`（Linux 单组=CPU 型号）；
@@ -45,7 +45,7 @@ const CPU_GROUP_ALL: &str = "全部核心";
 const GPU_SOURCE_BUILTIN: &str = "内置监控";
 /// 内置 GPU 数据源说明（Windows 原生 / Linux 旧路径）。
 const GPU_SOURCE_BUILTIN_TOOLTIP: &str =
-    "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA nvidia-smi / AMD sysfs / Intel i915+xe）";
+    "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA NVML .so / AMD sysfs / Intel i915+xe fdinfo+rc6，无子进程）";
 /// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
 const SOURCE_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -76,8 +76,8 @@ struct MonitorPageState {
     gpu_selected: usize,
     /// 非默认 GPU 的按需采样缓存（索引、时间、快照）。
     ///
-    /// 已知风险：非默认卡每 1s 节流后在 UI 线程同步跑一次 `nvidia-smi`；
-    /// 单卡机器不会走到该分支，后续可改为后台线程采样（U6b 白名单）。
+    /// 仅旧平台/兼容后端使用；Windows/Linux 原生适配器走 Native 分支，直接从
+    /// 后台 `SystemSample.gpus/gpu_engines` 读取，UI 线程不再采样。
     manual_gpu: Option<(usize, Instant, GpuSnapshot)>,
 }
 
@@ -163,9 +163,8 @@ impl MonitorPageState {
         self.last_source_scan = Some(Instant::now());
     }
 
-    /// 当前下拉选中的 GPU 快照：后台采样对应的默认卡复用 `sample.gpu`；
-    /// Windows 原生后端直接按枚举序号从 `sample.gpus` 取（UI 线程不触发采样）；
-    /// 其它卡（含同名双卡的第 2 块）按 1s 节流单独采样。
+    /// 当前下拉选中的 GPU 快照：原生后端（Windows/Linux）直接按枚举序号从
+    /// `sample.gpus` 取（UI 线程不采样）；仅旧平台兼容后端保留 1s 节流回退。
     fn effective_gpu(&mut self, sample: &SystemSample) -> GpuSnapshot {
         let selected = self.gpu_selected;
         let Some(device) = self.gpu_devices.get(selected).cloned() else {
@@ -183,7 +182,7 @@ impl MonitorPageState {
         // 两块同名 GPU 时选中第 2 块不能被误判成第 1 块。
         let is_background_gpu = background_gpu_device(&self.gpu_devices, &sample.gpu)
             .is_some_and(|default| device.same_device(default));
-        // 后台无可用快照（如 nvidia-smi 失败）时没有可误用的数据，保留旧的首项降级。
+        // 后台无可用快照时没有可误用的数据，保留旧的首项降级（仅旧后端）。
         let is_degraded_default = !sample.gpu.is_available() && selected == 0;
         if is_background_gpu || is_degraded_default {
             return sample.gpu.clone();
@@ -204,7 +203,7 @@ impl MonitorPageState {
 
     /// 当前选中 GPU 的逐引擎占用（与 [`Self::effective_gpu`] 共用 `gpu_selected`）。
     ///
-    /// Windows 原生后端在后台线程按枚举顺序采好全部引擎；Linux/首帧为空列表，
+    /// 原生后端在后台线程按枚举顺序采好全部引擎；首帧/无数据为空列表，
     /// 返回空切片让 UI 自动隐藏引擎区块。不重新采样。
     fn effective_engines<'a>(&self, sample: &'a SystemSample) -> &'a [EngineUsage] {
         sample
@@ -308,8 +307,8 @@ fn gpu_display_names(devices: &[GpuDevice]) -> Vec<String> {
 /// `MCB_选择显卡数据来源` 选项：只列实际可用来源。
 ///
 /// 3FUI Designer 的两项中，`LakeUI.GpuMonitor` 对应本复刻内置的 platform 监控
-/// （nvidia-smi / AMD sysfs / Intel i915/xe sysfs + fdinfo），在任何 Linux 环境
-/// 都是已实现的来源；`LibreHardwareMonitor` 为 3FUI 的 Windows 专用模块，
+/// （Windows DXGI+PDH+NVML；Linux NVML .so / amdgpu sysfs / i915+xe fdinfo+rc6，
+/// 无子进程），在任何平台都是已实现的来源；`LibreHardwareMonitor` 为 3FUI 的 Windows 专用模块，
 /// 本复刻没有对应实现，因此不编造该项（Linux 下只显示单一可用来源）。
 fn gpu_source_options() -> Vec<String> {
     vec![GPU_SOURCE_BUILTIN.to_owned()]
@@ -786,7 +785,7 @@ fn gpu_card(
             widgets::wrapped_label(
                 ui,
                 "不可用：未检测到可读取的 GPU 数据源（Windows：DXGI+PDH；\
-                 Linux：NVIDIA nvidia-smi、AMD sysfs 或 Intel i915/xe sysfs）。\
+                 Linux：NVIDIA NVML .so、amdgpu sysfs 或 i915/xe fdinfo/rc6，均无需子进程）。\
                  状态栏显示「不可用」属正常降级；安装对应驱动/工具后重新探测即可。",
                 theme.text_secondary,
                 theme.font_small,
@@ -795,9 +794,9 @@ fn gpu_card(
                 ui.add_space(4.0);
                 widgets::wrapped_label(
                     ui,
-                    "已检测到 Intel 显卡，但读取 i915/xe 的 rc6_residency_ms 失败。Intel 内置监控（rc6 估算）\
-                     需要该 sysfs 对当前用户可读（通常不需要 root，部分内核/权限策略会限制）；\
-                     共享显存来自 fdinfo，只统计当前用户可读的 DRM 客户端，无权限时显示 0。",
+                    "已检测到 Intel 显卡，但原生遥测读取失败（i915/xe rc6 或 fdinfo 权限不足）。\
+                     该 sysfs 通常不需要 root，但部分内核/权限策略会限制；共享显存来自 fdinfo，\
+                     只统计当前用户可读的 DRM 客户端，无权限时显示 0。",
                     theme.text_secondary,
                     theme.font_small,
                 );
@@ -839,9 +838,9 @@ fn gpu_card(
             ui.add_space(6.0);
             widgets::wrapped_label(
                 ui,
-                "Intel 内置监控（rc6 估算）：利用率按两次采样间 rc6 空闲驻留时间差分估算（首次 0%）；\
-                 共享显存来自 /proc/*/fdinfo，按 drm-client-id 去重且只统计当前用户可读的 DRM 客户端；\
-                 温度/功耗无数据时显示 —。",
+                "Intel 内置监控（rc6 估算）：由原生 Linux GPU provider 读取 i915/xe rc6 与 /proc/*/fdinfo\
+                 （无子进程）；利用率按两次采样间 rc6 空闲驻留时间差分估算（首次 0%）；\
+                 共享显存按 drm-client-id 去重且只统计当前用户可读的 DRM 客户端；温度/功耗无数据时显示 —。",
                 theme.text_weak,
                 theme.font_small,
             );
@@ -1342,7 +1341,7 @@ mod tests {
         assert_eq!(GPU_SOURCE_BUILTIN, "内置监控");
         assert_eq!(
             GPU_SOURCE_BUILTIN_TOOLTIP,
-            "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA nvidia-smi / AMD sysfs / Intel i915+xe）"
+            "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA NVML .so / AMD sysfs / Intel i915+xe fdinfo+rc6，无子进程）"
         );
 
         let groups = vec![

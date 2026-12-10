@@ -22,6 +22,11 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.6.10",
+        "Linux 原生 GPU 遥测：NVML .so / amdgpu sysfs / i915+xe fdinfo，性能监控不再调用 nvidia-smi；\
+         与 Windows 共用 GpuSampler/GpuReading 数据模型与监控页。",
+    ),
+    (
         "v0.6.9",
         "Windows 性能监控改为原生 DXGI + PDH（三厂适配器/逐引擎占用）+ NVML（N 卡温度/功耗），\
          不再每秒启动 nvidia-smi；监控页参考原项目版式重做为 40/60 两栏、4 张表盘与 3 列引擎状态卡；\
@@ -566,7 +571,7 @@ mod tests {
             "数据目录",
             "变更日志",
             "v0.1.x",
-            "v0.6.9",
+            "v0.6.10",
             "重新探测 ffmpeg",
             "清理内存",
         ] {

@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.6.9）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.6.10）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -72,7 +72,7 @@
 | --- | --- | --- | --- |
 | ffprobe 媒体信息（结构化+原始） | ✅ | 单元测试 + 截图 | 原始输出为 JSON（保留工具调用） |
 | 外部播放器 | ✅ | e2e / 手动 | 不嵌入窗口 |
-| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | **Windows：DXGI+PDH+NVML（三厂适配器/逐引擎/显存/温度/功耗，无 nvidia-smi）**；Linux：仍为 `/proc`/sysfs + `nvidia-smi`（v0.6.2 Intel i915/xe rc6/显存/fdinfo；Linux 原生 GPU provider 待后续）；无 GPU 时降级；macOS 未支持；系统级监控（无进程级/每引擎拆分，Windows 已有逐引擎） |
+| 性能监控（CPU/GPU/内存） | ✅ | 单元测试 + 手动 | **Windows：DXGI+PDH+NVML（三厂适配器/逐引擎/显存/温度/功耗，无 nvidia-smi）**；**Linux：原生 GPU provider（NVML `.so` / amdgpu sysfs / i915+xe fdinfo+rc6，无子进程）**；无 GPU 时降级；macOS 未支持；系统级监控（无进程级/每引擎拆分，Windows 已有逐引擎；NVIDIA 无逐引擎，AMD 仅 3D） |
 | 软件设置 4 页 | ✅ | UI 测试 + 截图 | 系统状态项未实现（占位）；关于信息只在主导航 |
 | 主题/DPI | ✅ | 18/18 DPI 截图 + 浅色 6/6 | 150% 队列用压缩列；150%+浅色组合未单独截图 |
 
@@ -115,6 +115,13 @@
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.6.10（Linux 原生 GPU provider）
+
+- `gpu/linux.rs`：sysfs 适配器枚举（PCI BDF/去重/虚拟卡过滤）、NVIDIA NVML `.so`、amdgpu sysfs、
+  i915/xe fdinfo+rc6；`Monitor` 统一走 `GpuSampler`/`SystemSample.gpu_engines`。
+- 删除 Linux 产品路径 `nvidia-smi`；新增 21 个测试（provider/monitor/NVML 坏路径/产品路径契约）。
+- 验证：Linux **1067 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,199,552 B**、self-test 7.3s。
 
 ### v0.6.9（Windows 原生 GPU 遥测 + 3FUI 监控页）
 

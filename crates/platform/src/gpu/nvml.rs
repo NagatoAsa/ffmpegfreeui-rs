@@ -1,23 +1,23 @@
-//! NVML 动态加载（Windows：`nvml.dll`；Linux M2 将使用 `libnvidia-ml.so.1`）。
+//! NVML 动态加载（Windows：`nvml.dll`；Linux：`libnvidia-ml.so.1`）。
 //!
-//! 由 `gpu::windows` 在枚举到 NVIDIA 适配器时按需加载；加载失败/符号缺失只影响
-//! 温度、功耗等附加指标，不影响 DXGI/PDH 的主数据。**不 spawn 任何子进程。**
+//! 由 `gpu::windows` / `gpu::linux` 在枚举到 NVIDIA 适配器时按需加载；加载失败/符号缺失
+//! 只影响 NVIDIA 指标，不影响其它厂商的主数据。**不 spawn 任何子进程。**
 //!
 //! 实现要点：
-//! - 只用 `LoadLibraryW` 加载**绝对路径**，不经过当前目录/`PATH` 搜索，避免 DLL 劫持；
+//! - 只用绝对路径加载，不经过当前目录/`PATH`/`LD_LIBRARY_PATH` 搜索，避免库劫持：
+//!   Windows 用 `LoadLibraryW`，Linux 用 `dlopen(RTLD_NOW | RTLD_LOCAL)`；
 //! - 必需符号（init/shutdown/count/handle）齐全且 `nvmlInit_v2` 返回 0 才算加载成功，
-//!   否则立即 `FreeLibrary` 并返回 `None`；
+//!   否则立即释放模块句柄并返回 `None`；
 //! - 可选指标符号按需解析，缺失时对应 getter 返回 `None`；任何调用失败也返回 `None`，
 //!   绝不 panic；
-//! - `Drop` 中 `nvmlShutdown` + `FreeLibrary` 各调用一次。
+//! - `Drop` 中 `nvmlShutdown` + 释放模块句柄各调用一次；
+//! - 平台 ABI：Windows 为 `extern "system"`，Linux 为 `extern "C"`；结构布局均镜像
+//!   `nvml.h`（公开 ABI，历代驱动不变）。
+//!
+//! Linux 测试/非标准安装可用环境变量 `FREEFUI_NVML_PATH` 指向一个**绝对路径**的库；
+//! 设置后只尝试该路径（相对路径直接视为无效），便于验证缺失/损坏库的降级行为。
 
 use std::ffi::c_char;
-use std::mem::size_of;
-use std::path::{Path, PathBuf};
-
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, FARPROC, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// NVML 成功返回码（`NVML_SUCCESS`）。
 const NVML_SUCCESS: i32 = 0;
@@ -39,40 +39,6 @@ type NvmlDevice = *mut core::ffi::c_void;
 
 /// `nvmlReturn_t` 在 ABI 上是 C 枚举，等价于 `int`。
 type NvmlReturn = i32;
-
-// —— FFI 函数类型（签名摘自 nvml.h） ——
-
-/// `nvmlReturn_t nvmlInit_v2(void)`。
-type FnInit = unsafe extern "system" fn() -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlShutdown(void)`。
-type FnShutdown = unsafe extern "system" fn() -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount)`。
-type FnDeviceGetCount = unsafe extern "system" fn(*mut u32) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device)`。
-type FnDeviceGetHandleByIndex = unsafe extern "system" fn(u32, *mut NvmlDevice) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t device, char *name, unsigned int length)`。
-type FnDeviceGetName = unsafe extern "system" fn(NvmlDevice, *mut c_char, u32) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t device, nvmlUtilization_t *utilization)`。
-type FnDeviceGetUtilizationRates =
-    unsafe extern "system" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory)`。
-type FnDeviceGetMemoryInfo = unsafe extern "system" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t device, nvmlTemperatureSensors_t sensorType, unsigned int *temp)`。
-type FnDeviceGetTemperature = unsafe extern "system" fn(NvmlDevice, u32, *mut u32) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t device, unsigned int *power)`。
-type FnDeviceGetPowerUsage = unsafe extern "system" fn(NvmlDevice, *mut u32) -> NvmlReturn;
-
-/// `nvmlReturn_t nvmlDeviceGetPciInfo_v3(nvmlDevice_t device, nvmlPciInfo_t *pci)`
-/// （v2/旧入口签名相同）。
-type FnDeviceGetPciInfo = unsafe extern "system" fn(NvmlDevice, *mut NvmlPciInfo) -> NvmlReturn;
 
 // —— FFI 结构（`#[repr(C)]` 镜像 nvml.h） ——
 
@@ -122,7 +88,55 @@ struct NvmlPciInfo {
     bus_id: [c_char; NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE],
 }
 
-/// 从 DLL 解析出的 NVML 入口集合。
+// —— FFI 函数类型（签名摘自 nvml.h；ABI 按平台选择） ——
+
+/// 按平台 ABI 声明 NVML 入口类型。
+macro_rules! nvml_fn_types {
+    ($abi:literal) => {
+        /// `nvmlReturn_t nvmlInit_v2(void)`。
+        type FnInit = unsafe extern $abi fn() -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlShutdown(void)`。
+        type FnShutdown = unsafe extern $abi fn() -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount)`。
+        type FnDeviceGetCount = unsafe extern $abi fn(*mut u32) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device)`。
+        type FnDeviceGetHandleByIndex = unsafe extern $abi fn(u32, *mut NvmlDevice) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t device, char *name, unsigned int length)`。
+        type FnDeviceGetName =
+            unsafe extern $abi fn(NvmlDevice, *mut c_char, u32) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t device, nvmlUtilization_t *utilization)`。
+        type FnDeviceGetUtilizationRates =
+            unsafe extern $abi fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory)`。
+        type FnDeviceGetMemoryInfo =
+            unsafe extern $abi fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t device, nvmlTemperatureSensors_t sensorType, unsigned int *temp)`。
+        type FnDeviceGetTemperature =
+            unsafe extern $abi fn(NvmlDevice, u32, *mut u32) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t device, unsigned int *power)`。
+        type FnDeviceGetPowerUsage = unsafe extern $abi fn(NvmlDevice, *mut u32) -> NvmlReturn;
+
+        /// `nvmlReturn_t nvmlDeviceGetPciInfo_v3(nvmlDevice_t device, nvmlPciInfo_t *pci)`
+        /// （v2/旧入口签名相同）。
+        type FnDeviceGetPciInfo =
+            unsafe extern $abi fn(NvmlDevice, *mut NvmlPciInfo) -> NvmlReturn;
+    };
+}
+
+#[cfg(windows)]
+nvml_fn_types!("system");
+#[cfg(target_os = "linux")]
+nvml_fn_types!("C");
+
+/// 从动态库解析出的 NVML 入口集合。
 struct Symbols {
     init: FnInit,
     shutdown: FnShutdown,
@@ -139,8 +153,8 @@ struct Symbols {
 /// 已加载的 NVML 句柄。
 #[derive(Debug)]
 pub struct Nvml {
-    /// `HMODULE` 的地址位。用 `usize` 保存是为了让 `Nvml` 自动满足 `Send + Sync`
-    /// （驱动 DLL 是进程级资源；`Drop` 时还原成 [`HMODULE`]）。
+    /// 动态库模块句柄的地址位（`HMODULE`/`dlopen` 指针）。用 `usize` 保存是为了让
+    /// `Nvml` 自动满足 `Send + Sync`（驱动库是进程级资源）。
     module: usize,
     /// `nvmlShutdown`，`Drop` 中调用一次。
     shutdown: FnShutdown,
@@ -160,8 +174,8 @@ pub struct Nvml {
     get_power_usage: Option<FnDeviceGetPowerUsage>,
     /// `nvmlDeviceGetPciInfo_v3`/`_v2`/旧入口（可选）。
     ///
-    /// M2 用 PCI BDF 把 NVML 设备与 DXGI 适配器精确对齐后启用；M1 按枚举顺序映射，
-    /// 因此这里暂时允许未使用。
+    /// Linux provider 用 PCI BDF 把 NVML 设备与 sysfs 适配器精确对齐；Windows 侧仍按
+    /// 枚举顺序近似，因此该入口在 Windows 下允许未使用。
     #[allow(dead_code)]
     get_pci_info: Option<FnDeviceGetPciInfo>,
 }
@@ -170,22 +184,22 @@ impl Nvml {
     /// 尝试加载 NVML；系统没有 NVIDIA 驱动/库时返回 `None`。
     #[must_use]
     pub fn load() -> Option<Self> {
-        let module = load_library()?;
-        // SAFETY: `module` 由 `load_library` 里的 LoadLibraryW 打开且尚未释放。
+        let module = platform::load_library()?;
+        // SAFETY: `module` 由 `platform::load_library` 打开且尚未释放。
         let Some(symbols) = (unsafe { resolve_symbols(module) }) else {
             // SAFETY: 同上；必需符号缺失，释放刚打开的模块句柄。
-            unsafe { free_library(module) };
+            unsafe { platform::free_library(module) };
             return None;
         };
         // SAFETY: `nvmlInit_v2` 是无参函数并返回 nvmlReturn_t，符号已按准确签名解析；
         // 此时模块句柄仍有效。返回非 0 表示初始化失败，无需（也不应）调用 shutdown。
         if unsafe { (symbols.init)() } != NVML_SUCCESS {
             // SAFETY: 初始化未成功，直接释放模块句柄（仅此一次）。
-            unsafe { free_library(module) };
+            unsafe { platform::free_library(module) };
             return None;
         }
         Some(Self {
-            module: module.0 as usize,
+            module,
             shutdown: symbols.shutdown,
             get_count: symbols.get_count,
             get_handle_by_index: symbols.get_handle_by_index,
@@ -212,9 +226,9 @@ impl Nvml {
         }
     }
 
-    /// PCI bus id（`00000000:01:00.0`），用于和 DXGI 适配器对齐。
+    /// PCI bus id（`00000000:01:00.0`），用于和 sysfs/适配器 PCI BDF 对齐。
     ///
-    /// M1 尚未启用（DXGI 侧没有 BDF 字段）；保留给 M2 的精确对齐。
+    /// Windows 侧暂按枚举顺序映射（未使用），Linux 用它与 sysfs BDF 精确对齐。
     #[allow(dead_code)]
     #[must_use]
     pub fn pci_bus_id(&self, index: u32) -> Option<String> {
@@ -341,97 +355,49 @@ impl Drop for Nvml {
         unsafe {
             (self.shutdown)();
         }
-        let module = HMODULE(self.module as *mut core::ffi::c_void);
-        // SAFETY: `module` 由 LoadLibraryW 返回并在此恰好释放一次，之后不再使用该句柄。
+        // SAFETY: `module` 由平台 load 返回并在此恰好释放一次，之后不再使用该句柄。
         unsafe {
-            let _ = FreeLibrary(module);
+            platform::free_library(self.module);
         }
     }
-}
-
-/// 依次尝试已知的绝对路径，返回第一个成功加载的 NVML 模块句柄。
-fn load_library() -> Option<HMODULE> {
-    for path in candidate_paths() {
-        let wide = to_wide_null(&path);
-        // SAFETY: `wide` 在调用期间存活且以 NUL 结尾；传入的是绝对路径，
-        // LoadLibraryW 不会走当前目录/`PATH` 搜索（避免 DLL 劫持）。加载失败只返回
-        // Err，继续尝试下一个候选路径。
-        if let Ok(module) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
-            return Some(module);
-        }
-    }
-    None
-}
-
-/// 候选 DLL 绝对路径（顺序即优先级）：
-///
-/// 1. `%SystemRoot%\System32\nvml.dll` —— DCH 驱动随显示驱动把 NVML 装进 System32；
-/// 2. `%ProgramW6432%\NVIDIA Corporation\NVSMI\nvml.dll` —— 旧式/标准安装的回退位置。
-fn candidate_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(2);
-    if let Some(root) = absolute_env_path("SystemRoot") {
-        paths.push(root.join("System32").join("nvml.dll"));
-    }
-    if let Some(root) = absolute_env_path("ProgramW6432") {
-        paths.push(
-            root.join("NVIDIA Corporation")
-                .join("NVSMI")
-                .join("nvml.dll"),
-        );
-    }
-    paths
-}
-
-/// 读取环境变量并只接受绝对路径；相对路径/空值直接丢弃，避免触发搜索路径。
-fn absolute_env_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os(name)?);
-    path.is_absolute().then_some(path)
-}
-
-/// 把路径转换为 NUL 结尾的 UTF-16（`LoadLibraryW` 的输入）。
-fn to_wide_null(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 /// 解析并校验全部 NVML 符号；任一必需符号缺失时返回 `None`。
 ///
 /// # Safety
 ///
-/// `module` 必须是由 [`LoadLibraryW`] 打开且尚未释放的 NVML 模块句柄。
-unsafe fn resolve_symbols(module: HMODULE) -> Option<Symbols> {
+/// `module` 必须是已打开且尚未释放的 NVML 模块句柄。
+unsafe fn resolve_symbols(module: usize) -> Option<Symbols> {
     // SAFETY: 调用方保证 `module` 有效；符号名以 NUL 结尾，类型与 nvml.h 声明一致。
-    let init = unsafe { resolve_symbol(module, b"nvmlInit_v2\0") }?;
+    let init = unsafe { platform::resolve_symbol(module, b"nvmlInit_v2\0") }?;
     // SAFETY: 同上。
-    let shutdown = unsafe { resolve_symbol(module, b"nvmlShutdown\0") }?;
+    let shutdown = unsafe { platform::resolve_symbol(module, b"nvmlShutdown\0") }?;
     // SAFETY: 同上。
-    let get_count = unsafe { resolve_symbol(module, b"nvmlDeviceGetCount_v2\0") }?;
+    let get_count = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetCount_v2\0") }?;
     // SAFETY: 同上。
     let get_handle_by_index =
-        unsafe { resolve_symbol(module, b"nvmlDeviceGetHandleByIndex_v2\0") }?;
+        unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetHandleByIndex_v2\0") }?;
     // SAFETY: 同上；以下均为可选符号，缺失只影响对应指标。
-    let get_name = unsafe { resolve_symbol(module, b"nvmlDeviceGetName\0") };
+    let get_name = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetName\0") };
     // SAFETY: 同上。
     let get_utilization_rates =
-        unsafe { resolve_symbol(module, b"nvmlDeviceGetUtilizationRates\0") };
+        unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetUtilizationRates\0") };
     // 内存信息固定使用初代入口：`nvmlMemory_v2_t` 额外含 version/reserved 字段，
     // 不同驱动版本的结构布局存在差异；初代 `nvmlMemory_t { total, free, used }`
     // 布局最稳定，足够这一用途。
     // SAFETY: 同上。
-    let get_memory_info = unsafe { resolve_symbol(module, b"nvmlDeviceGetMemoryInfo\0") };
+    let get_memory_info = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetMemoryInfo\0") };
     // SAFETY: 同上。
-    let get_temperature = unsafe { resolve_symbol(module, b"nvmlDeviceGetTemperature\0") };
+    let get_temperature =
+        unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetTemperature\0") };
     // SAFETY: 同上。
-    let get_power_usage = unsafe { resolve_symbol(module, b"nvmlDeviceGetPowerUsage\0") };
+    let get_power_usage = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetPowerUsage\0") };
     // SAFETY: 同上；PCI 信息优先用 v3，其次 v2/旧入口（三者签名与结构相同）。
-    let pci_v3 = unsafe { resolve_symbol(module, b"nvmlDeviceGetPciInfo_v3\0") };
+    let pci_v3 = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetPciInfo_v3\0") };
     // SAFETY: 同上。
-    let pci_v2 = unsafe { resolve_symbol(module, b"nvmlDeviceGetPciInfo_v2\0") };
+    let pci_v2 = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetPciInfo_v2\0") };
     // SAFETY: 同上。
-    let pci_v1 = unsafe { resolve_symbol(module, b"nvmlDeviceGetPciInfo\0") };
+    let pci_v1 = unsafe { platform::resolve_symbol(module, b"nvmlDeviceGetPciInfo\0") };
     Some(Symbols {
         init,
         shutdown,
@@ -444,38 +410,6 @@ unsafe fn resolve_symbols(module: HMODULE) -> Option<Symbols> {
         get_power_usage,
         get_pci_info: pci_v3.or(pci_v2).or(pci_v1),
     })
-}
-
-/// 解析一个导出符号并转换成函数指针。
-///
-/// `name` 必须是以 NUL 结尾的 ASCII 字节串。
-///
-/// # Safety
-///
-/// - `module` 必须是仍存活的 DLL 模块句柄；
-/// - `T` 必须是 `name` 对应导出函数的**准确**签名（ABI、参数、返回值全部一致），
-///   否则调用该函数指针是未定义行为。
-unsafe fn resolve_symbol<T: Copy>(module: HMODULE, name: &'static [u8]) -> Option<T> {
-    debug_assert_eq!(name.last(), Some(&0), "符号名必须以 NUL 结尾");
-    debug_assert_eq!(size_of::<T>(), size_of::<FARPROC>(), "函数指针宽度应一致");
-    // SAFETY: 调用方保证 `module` 有效；`name` 是以 NUL 结尾的 ASCII 字节串，
-    // 满足 GetProcAddress 对 PCSTR 的要求。
-    let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
-    // SAFETY: `address` 非空且与 `T` 同为函数指针宽度（见上面的 debug_assert）；
-    // 调用方保证 `T` 是该符号的准确签名，因此可按 `T` 读取这段指针宽度内存。
-    Some(unsafe { core::mem::transmute_copy::<FARPROC, T>(&Some(address)) })
-}
-
-/// 释放动态库句柄。
-///
-/// # Safety
-///
-/// `module` 必须由 [`LoadLibraryW`] 返回且此前未被释放；调用后不得再使用该句柄。
-unsafe fn free_library(module: HMODULE) {
-    // SAFETY: 调用方保证句柄有效且只释放一次；返回值只表示引用计数是否归零，忽略即可。
-    unsafe {
-        let _ = FreeLibrary(module);
-    }
 }
 
 /// 从定长 C 字符数组里读取 NUL 结尾的 ASCII 字符串，不越界读取。
@@ -491,15 +425,230 @@ fn bus_id_string(raw: &[c_char]) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+// ---------------------------------------------------------------------------
+// 平台动态库加载
+// ---------------------------------------------------------------------------
+
+/// Windows：`LoadLibraryW` 绝对路径 + `GetProcAddress`。
+#[cfg(windows)]
+mod platform {
+    use std::mem::size_of;
+    use std::path::PathBuf;
+
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{FreeLibrary, FARPROC, HMODULE};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    /// 打开 NVML 动态库，返回可用于 `GetProcAddress`/`FreeLibrary` 的地址位。
+    pub(super) fn load_library() -> Option<usize> {
+        for path in candidate_paths() {
+            let wide = to_wide_null(&path);
+            // SAFETY: `wide` 在调用期间存活且以 NUL 结尾；传入的是绝对路径，
+            // LoadLibraryW 不会走当前目录/`PATH` 搜索（避免 DLL 劫持）。加载失败只返回
+            // Err，继续尝试下一个候选路径。
+            if let Ok(module) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
+                return Some(module.0 as usize);
+            }
+        }
+        None
+    }
+
+    /// 解析一个导出符号并转换成函数指针。
+    ///
+    /// # Safety
+    ///
+    /// - `module` 必须是仍存活的 DLL 模块句柄地址；
+    /// - `T` 必须是 `name` 对应导出函数的**准确**签名（ABI、参数、返回值全部一致），
+    ///   否则调用该函数指针是未定义行为。
+    pub(super) unsafe fn resolve_symbol<T: Copy>(module: usize, name: &'static [u8]) -> Option<T> {
+        debug_assert_eq!(name.last(), Some(&0), "符号名必须以 NUL 结尾");
+        debug_assert_eq!(size_of::<T>(), size_of::<FARPROC>(), "函数指针宽度应一致");
+        let module = HMODULE(module as *mut core::ffi::c_void);
+        // SAFETY: 调用方保证 `module` 有效；`name` 是以 NUL 结尾的 ASCII 字节串，
+        // 满足 GetProcAddress 对 PCSTR 的要求。
+        let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
+        // SAFETY: `address` 非空且与 `T` 同为函数指针宽度（见上面的 debug_assert）；
+        // 调用方保证 `T` 是该符号的准确签名，因此可按 `T` 读取这段指针宽度内存。
+        Some(unsafe { core::mem::transmute_copy::<FARPROC, T>(&Some(address)) })
+    }
+
+    /// 释放动态库句柄。
+    ///
+    /// # Safety
+    ///
+    /// `module` 必须由 [`load_library`] 返回且此前未被释放；调用后不得再使用该句柄。
+    pub(super) unsafe fn free_library(module: usize) {
+        let module = HMODULE(module as *mut core::ffi::c_void);
+        // SAFETY: 调用方保证句柄有效且只释放一次；返回值只表示引用计数是否归零，忽略即可。
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+    }
+
+    /// 候选 DLL 绝对路径（顺序即优先级）：
+    ///
+    /// 1. `%SystemRoot%\System32\nvml.dll` —— DCH 驱动随显示驱动把 NVML 装进 System32；
+    /// 2. `%ProgramW6432%\NVIDIA Corporation\NVSMI\nvml.dll` —— 旧式/标准安装的回退位置。
+    fn candidate_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(2);
+        if let Some(root) = absolute_env_path("SystemRoot") {
+            paths.push(root.join("System32").join("nvml.dll"));
+        }
+        if let Some(root) = absolute_env_path("ProgramW6432") {
+            paths.push(
+                root.join("NVIDIA Corporation")
+                    .join("NVSMI")
+                    .join("nvml.dll"),
+            );
+        }
+        paths
+    }
+
+    /// 读取环境变量并只接受绝对路径；相对路径/空值直接丢弃，避免触发搜索路径。
+    fn absolute_env_path(name: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(std::env::var_os(name)?);
+        path.is_absolute().then_some(path)
+    }
+
+    /// 把路径转换为 NUL 结尾的 UTF-16（`LoadLibraryW` 的输入）。
+    fn to_wide_null(path: &std::path::Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+}
+
+/// Linux：`dlopen` 绝对路径 + `dlsym`。
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    /// 打开 NVML 动态库，返回 `dlopen` 句柄的地址位。
+    pub(super) fn load_library() -> Option<usize> {
+        for path in candidate_paths() {
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                // 路径含 NUL 字节，跳过（不 panic）。
+                continue;
+            };
+            // SAFETY: `c_path` 在调用期间存活且以 NUL 结尾；使用 RTLD_NOW | RTLD_LOCAL
+            // 立即解析全部符号并避免污染全局符号表。加载失败返回空指针。
+            let handle =
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !handle.is_null() {
+                return Some(handle as usize);
+            }
+        }
+        None
+    }
+
+    /// 解析一个导出符号并转换成函数指针。
+    ///
+    /// # Safety
+    ///
+    /// - `module` 必须是仍存活的 `dlopen` 句柄地址；
+    /// - `T` 必须是 `name` 对应导出函数的**准确**签名（ABI、参数、返回值全部一致），
+    ///   否则调用该函数指针是未定义行为。
+    pub(super) unsafe fn resolve_symbol<T: Copy>(module: usize, name: &'static [u8]) -> Option<T> {
+        debug_assert_eq!(name.last(), Some(&0), "符号名必须以 NUL 结尾");
+        debug_assert_eq!(
+            std::mem::size_of::<T>(),
+            std::mem::size_of::<*mut core::ffi::c_void>(),
+            "函数指针宽度应一致"
+        );
+        // SAFETY: 调用方保证 `module` 有效；`name` 是以 NUL 结尾的 ASCII 字节串。
+        // `dlsym` 在符号缺失时返回空指针，同时也可能合法返回空值（本用途不会）。
+        let symbol = unsafe {
+            libc::dlsym(
+                module as *mut core::ffi::c_void,
+                name.as_ptr().cast::<core::ffi::c_char>(),
+            )
+        };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: `symbol` 非空且与 `T` 同为函数指针宽度（见上面的 debug_assert）；
+        // 调用方保证 `T` 是该符号的准确签名，因此可按 `T` 读取这段指针宽度内存。
+        Some(unsafe { core::mem::transmute_copy::<*mut core::ffi::c_void, T>(&symbol) })
+    }
+
+    /// 关闭动态库句柄。
+    ///
+    /// # Safety
+    ///
+    /// `module` 必须由 [`load_library`] 返回且此前未被关闭；调用后不得再使用该句柄。
+    pub(super) unsafe fn free_library(module: usize) {
+        // SAFETY: 调用方保证句柄有效且只关闭一次。
+        unsafe {
+            libc::dlclose(module as *mut core::ffi::c_void);
+        }
+    }
+
+    /// 候选 `.so` 绝对路径（顺序即优先级）。
+    ///
+    /// 覆盖 Fedora/Arch 的 `/usr/lib64`、Debian/Ubuntu 的 multiarch 目录、
+    /// NVIDIA 容器工具链的 `/usr/local/nvidia/lib64`，以及不带 soname 的安装。
+    fn candidate_paths() -> Vec<PathBuf> {
+        // 测试/非标准安装的显式覆盖：只接受绝对路径，且设置后不再回退到默认候选，
+        // 便于验证「坏路径 → load 返回 None，不 panic」。
+        if let Some(requested) = std::env::var_os("FREEFUI_NVML_PATH") {
+            let requested = PathBuf::from(requested);
+            return if requested.is_absolute() {
+                vec![requested]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut paths = vec![PathBuf::from("/usr/lib64/libnvidia-ml.so.1")];
+        if let Some(multiarch) = multiarch_libdir() {
+            paths.push(
+                PathBuf::from("/usr/lib")
+                    .join(multiarch)
+                    .join("libnvidia-ml.so.1"),
+            );
+        }
+        paths.push(PathBuf::from("/usr/lib/libnvidia-ml.so.1"));
+        paths.push(PathBuf::from("/usr/local/nvidia/lib64/libnvidia-ml.so.1"));
+        // 没有 soname 的安装（部分容器/手动安装）。
+        paths.push(PathBuf::from("/usr/lib64/libnvidia-ml.so"));
+        paths.push(PathBuf::from("/usr/lib/libnvidia-ml.so"));
+        paths
+    }
+
+    /// 当前架构的 Debian multiarch 目录名；未知架构返回 `None`。
+    fn multiarch_libdir() -> Option<&'static str> {
+        match std::env::consts::ARCH {
+            "x86_64" => Some("x86_64-linux-gnu"),
+            "aarch64" => Some("aarch64-linux-gnu"),
+            "riscv64" => Some("riscv64-linux-gnu"),
+            "powerpc64le" => Some("powerpc64le-linux-gnu"),
+            "s390x" => Some("s390x-linux-gnu"),
+            "i686" => Some("i386-linux-gnu"),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::Nvml;
+
+    /// 串行化修改 `FREEFUI_NVML_PATH` 的测试，避免与其它 `Nvml::load` 并发。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// `load` 在有无 NVIDIA 驱动时都不 panic；有设备时检查指标自洽。
     #[test]
     fn load_is_safe_and_metrics_are_consistent() {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(nvml) = Nvml::load() else {
-            eprintln!("NVML 不可用（未安装 NVIDIA 驱动或 nvml.dll 不存在），跳过指标检查");
+            eprintln!("NVML 不可用（未安装 NVIDIA 驱动或 nvml 库不存在），跳过指标检查");
             return;
         };
 
@@ -522,7 +671,6 @@ mod tests {
         }
 
         // 触摸全部可选 getter：符号缺失或调用失败只应返回 None，不应 panic。
-        // 输出实际值便于人工确认真实驱动上的读取结果（测试默认不打印，`--nocapture` 可见）。
         eprintln!(
             "设备 0：name={:?} pci={:?} util={:?}% temp={:?}℃ power={:?}W",
             nvml.device_name(0),
@@ -541,5 +689,68 @@ mod tests {
         // 非法索引同样不应 panic。
         let _ = nvml.pci_bus_id(u32::MAX);
         let _ = nvml.memory_used_total(u32::MAX);
+    }
+
+    /// `FREEFUI_NVML_PATH` 指向不存在/损坏的库时必须安全返回 `None`。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broken_nvml_override_returns_none_without_panic() {
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        /// 测试结束后恢复 `FREEFUI_NVML_PATH`，即使断言失败也不污染其它测试。
+        struct EnvGuard {
+            previous: Option<OsString>,
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.previous {
+                    Some(value) => std::env::set_var("FREEFUI_NVML_PATH", value),
+                    None => std::env::remove_var("FREEFUI_NVML_PATH"),
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "freefui-nvml-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("创建临时目录");
+        let broken = root.join("libnvidia-ml.so.1");
+        std::fs::write(&broken, b"not an ELF shared object").expect("写入坏库文件");
+
+        let _guard = EnvGuard {
+            previous: std::env::var_os("FREEFUI_NVML_PATH"),
+        };
+
+        // 1) 路径存在但不是有效动态库。
+        std::env::set_var("FREEFUI_NVML_PATH", &broken);
+        assert!(
+            Nvml::load().is_none(),
+            "损坏的 NVML 库应降级为 None，不应 panic"
+        );
+
+        // 2) 路径不存在。
+        let missing = root.join("missing.so");
+        std::env::set_var("FREEFUI_NVML_PATH", &missing);
+        assert!(Nvml::load().is_none(), "缺失的 NVML 库应降级为 None");
+
+        // 3) 相对路径被拒绝（避免 LD_LIBRARY_PATH / cwd 搜索）。
+        std::env::set_var("FREEFUI_NVML_PATH", Path::new("relative/libnvidia-ml.so.1"));
+        assert!(Nvml::load().is_none(), "相对路径覆盖应被拒绝");
+
+        // 4) 空值同样安全。
+        std::env::set_var("FREEFUI_NVML_PATH", PathBuf::new());
+        assert!(Nvml::load().is_none(), "空路径覆盖应降级为 None");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

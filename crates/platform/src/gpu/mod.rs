@@ -1,8 +1,8 @@
 //! 原生 GPU 遥测（方案 B）。
 //!
-//! 目标：性能监控不再 spawn `nvidia-smi`，Windows 用 DXGI + PDH（三厂通用），
-//! NVIDIA 的温度/功耗可选走动态加载的 NVML；Linux 后续接 NVML `.so` + sysfs
-//! （M2，本模块先保留空实现，旧路径继续工作）。
+//! 目标：性能监控不再 spawn `nvidia-smi`。Windows 用 DXGI + PDH（三厂通用），
+//! NVIDIA 的温度/功耗可选走动态加载的 NVML；Linux 用 sysfs（DRM/amdgpu/i915/xe +
+//! `/proc/<pid>/fdinfo`）并配合 NVML `.so`，与 Windows 共用同一套数据模型与 UI。
 //!
 //! 设计要点：
 //! - [`Metric<T>`] 区分「读不到」与「值就是 0」；
@@ -192,10 +192,12 @@ pub struct GpuReading {
     pub utilization: Metric<f64>,
     /// 各引擎占用。
     pub engines: Vec<EngineUsage>,
-    /// 已用显存（字节）。
+    /// 已用专用显存（字节）。
     pub vram_used: Metric<u64>,
     /// 显存总量（字节）。
     pub vram_total: Metric<u64>,
+    /// 已用共享内存/显存（字节；Linux Intel fdinfo、AMD GTT；其它平台未接入）。
+    pub shared_vram_used: Metric<u64>,
     /// 温度（摄氏度）。
     pub temperature_c: Metric<f64>,
     /// 功耗（瓦）。
@@ -204,20 +206,24 @@ pub struct GpuReading {
     pub source: &'static str,
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(windows, target_os = "linux"))]
 mod nvml;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::{enumerate_adapters, GpuSampler};
 #[cfg(windows)]
 pub use windows::{enumerate_adapters, GpuSampler};
 
-/// 非 Windows 平台暂不启用原生 GPU 采样（Linux M2 接入 NVML/sysfs）。
-#[cfg(not(windows))]
+/// 其它平台暂不启用原生 GPU 采样（调用方回退旧路径/显示不可用）。
+#[cfg(not(any(windows, target_os = "linux")))]
 #[derive(Debug)]
 pub struct GpuSampler;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl GpuSampler {
     /// 当前平台暂无原生实现。
     #[must_use]
@@ -231,8 +237,8 @@ impl GpuSampler {
     }
 }
 
-/// 非 Windows 平台暂不枚举原生适配器（调用方回退旧路径）。
-#[cfg(not(windows))]
+/// 其它平台暂不枚举原生适配器（调用方回退旧路径）。
+#[cfg(not(any(windows, target_os = "linux")))]
 #[must_use]
 pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
     Vec::new()

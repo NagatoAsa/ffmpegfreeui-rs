@@ -994,7 +994,7 @@ impl AppState {
                 {
                     self.notify(
                         NotificationLevel::Warning,
-                        "长通知布局验收：这是一段很长的通知文本，用于检查右对齐、自动换行与最多四行省略处理。它不应该把通知区撑宽，也不应该把其他短通知挤出屏幕左边界。路径示例：/var/home/user/projects/output/very-long-directory-name/another-directory/file.mkv",
+                        "长通知布局验收：这是一段很长的通知文本，用于检查右对齐、自动换行与最多四行省略处理。它不应该把通知区撑宽，也不应该把其他短通知挤出屏幕左边界。路径示例：/srv/output/very-long-directory-name/another-directory/file.mkv",
                     );
                 }
                 // 截图/调试时延长通知寿命，避免自动化截图时通知已淡出。

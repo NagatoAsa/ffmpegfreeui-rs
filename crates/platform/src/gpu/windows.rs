@@ -795,6 +795,8 @@ fn build_reading(
         engines,
         vram_used,
         vram_total,
+        // PDH 只采集 Dedicated Usage；Windows 侧暂不区分共享显存占用（Linux 才填）。
+        shared_vram_used: Metric::Unsupported("PDH 未接入共享显存占用"),
         temperature_c,
         power_watts,
         source,

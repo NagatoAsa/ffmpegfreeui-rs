@@ -4,10 +4,9 @@
 //! - CPU：`/proc/stat` 每核 `cpuN` 行差分（user+nice+system+irq+softirq+steal / total）；
 //! - 内存：`/proc/meminfo`（MemTotal/MemAvailable/Committed_AS/CommitLimit 等）；
 //! - 进程：`/proc/<pid>/stat`（utime/stime/starttime/rss/vsize）+ `/proc/<pid>/status`；
-//! - GPU：`nvidia-smi` 优先，其次 AMD sysfs（`gpu_busy_percent` / `mem_info_vram_*` /
-//!   hwmon 温度），其次 Intel i915/xe sysfs（`gt/gt0/rc6_residency_ms` 差分估算利用率、
-//!   `/proc/<pid>/fdinfo` 聚合共享显存、`pci.ids` 取名称），都没有则
-//!   [`GpuSnapshot::Unavailable`]——任何情况下不 panic；
+//! - GPU：原生 `gpu::GpuSampler`（Windows：DXGI+PDH+NVML；Linux：NVML `.so` +
+//!   amdgpu sysfs + i915/xe fdinfo/rc6），不再 spawn `nvidia-smi`；无硬件/容器环境
+//!   降级为 [`GpuSnapshot::Unavailable`]——任何情况下不 panic；
 //! - 磁盘：`statvfs(3)`。
 //!
 //! 所有解析函数都可注入字符串做单测；真实 `/proc` 的 smoke test 见集成测试。
@@ -455,11 +454,14 @@ pub fn page_size() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// GPU 探测后端（启动时探测一次，每秒 sample）。
+///
+/// Windows/Linux 产品路径使用原生 [`crate::gpu::GpuSampler`]；本枚举保留旧后端描述，
+/// 供兼容 API/测试使用（Linux 已不再通过 `nvidia-smi` 采样）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuBackend {
-    /// NVIDIA：通过 `nvidia-smi` 查询。
+    /// 旧 Linux NVIDIA 后端（`nvidia-smi`）。产品路径不再产生该后端。
     Nvidia {
-        /// nvidia-smi 路径。
+        /// 旧 nvidia-smi 路径（仅兼容 API/测试保留）。
         executable: PathBuf,
     },
     /// AMD：通过 `/sys/class/drm/cardN/device` 读取。
@@ -508,9 +510,9 @@ pub struct IntelCard {
 pub struct GpuDevice {
     /// 展示名（GPU 名称）。
     pub name: String,
-    /// 采样后端（AMD 使用 sysfs；NVIDIA 使用 nvidia-smi）。
+    /// 采样后端（旧 AMD/Intel sysfs 后端或原生后端）。
     pub backend: GpuBackend,
-    /// NVIDIA 多卡索引（传给 `nvidia-smi -i`；AMD 为 None）。
+    /// 旧 NVIDIA 多卡索引（兼容字段；产品路径已不使用）。
     nvidia_index: Option<usize>,
 }
 
@@ -525,7 +527,7 @@ impl GpuDevice {
         }
     }
 
-    /// 新建 NVIDIA 多卡设备描述（`index` 传给 `nvidia-smi -i`）。
+    /// 新建旧 Linux NVIDIA 设备描述（兼容 API/测试；产品路径不再使用 nvidia-smi）。
     #[must_use]
     pub fn nvidia(name: impl Into<String>, executable: impl Into<PathBuf>, index: usize) -> Self {
         Self {
@@ -584,15 +586,13 @@ impl GpuDevice {
 
     /// 按此设备采样一次；失败时返回 `Unavailable`（不 panic）。
     ///
-    /// Windows 原生设备由 [`Monitor`] 每帧统一采样，UI 应从 `SystemSample::gpus`
-    /// 取数据；此方法仅为旧调用方/测试保留。
+    /// 原生设备由 [`Monitor`] 每帧统一采样，UI 应从 `SystemSample::gpus` 取数据；
+    /// 此方法仅为旧调用方/测试保留。旧 NVIDIA 后端已不 spawn `nvidia-smi`，返回
+    /// `Unavailable`。
     #[must_use]
     pub fn sample(&self) -> GpuSnapshot {
         match &self.backend {
-            GpuBackend::Nvidia { executable } => {
-                query_nvidia(executable, self.nvidia_index.unwrap_or(0))
-                    .unwrap_or(GpuSnapshot::Unavailable)
-            }
+            GpuBackend::Nvidia { .. } => GpuSnapshot::Unavailable,
             GpuBackend::Amd { card, name } => {
                 sample_amd(card, name).unwrap_or(GpuSnapshot::Unavailable)
             }
@@ -655,21 +655,20 @@ pub enum GpuSnapshot {
 }
 
 impl GpuSnapshot {
-    /// 探测本机可用的 GPU 数据源（NVIDIA 完整采样成功优先 → AMD → Unavailable）。
+    /// 探测本机可用的 GPU 数据源（原生后端优先，其次旧 AMD/Intel sysfs 后端）。
     ///
-    /// 恢复旧语义：`nvidia-smi --query-gpu=index,name` 能列出 N 卡、但完整指标采样失败时，
-    /// 不固守 NVIDIA 后端，而是回退到 AMD sysfs。
+    /// Linux/Windows 的产品路径由 [`Monitor`] 直接使用 `gpu::GpuSampler`；此方法仅为
+    /// 兼容旧调用方/测试保留，不再 spawn `nvidia-smi`。
     pub fn detect() -> GpuBackend {
         let devices = detect_gpus();
-        detect_backend(&devices, |executable| query_nvidia(executable, 0).is_some())
+        detect_backend(&devices, |_| false)
     }
 
     /// 按后端采样一次 GPU 状态；失败时返回 `Unavailable`（降级但不报错）。
     pub fn sample(backend: &GpuBackend) -> GpuSnapshot {
         match backend {
-            GpuBackend::Nvidia { executable } => {
-                query_nvidia(executable, 0).unwrap_or(GpuSnapshot::Unavailable)
-            }
+            // 产品路径已改用原生 GpuSampler（Linux NVML），不再 spawn nvidia-smi。
+            GpuBackend::Nvidia { .. } => GpuSnapshot::Unavailable,
             GpuBackend::Amd { card, name } => {
                 sample_amd(card, name).unwrap_or(GpuSnapshot::Unavailable)
             }
@@ -724,54 +723,31 @@ fn detect_backend(
         .map_or(GpuBackend::Unavailable, |device| device.backend.clone())
 }
 
-/// 枚举本机所有可用 GPU（NVIDIA 在前，AMD 其次，Intel 最后）。
+/// 枚举本机所有可用 GPU（原生后端；无 DRM/容器环境返回空）。
 ///
 /// 3FUI `GpuMonitor.Sample()` 返回全部 GPU 供 `MCB_选择显卡` 选择；
-/// Linux 下 NVIDIA 走 `nvidia-smi`，AMD/Intel 走 `/sys/class/drm`，都没有时返回空。
+/// Windows 走 DXGI、Linux 走 `/sys/class/drm` + PCI BDF，都不再 spawn `nvidia-smi`。
+/// UI 按枚举序号从 `SystemSample.gpus`/`gpu_engines` 读取快照。
 #[must_use]
 pub fn detect_gpus() -> Vec<GpuDevice> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let devices: Vec<GpuDevice> = gpu::enumerate_adapters()
         .into_iter()
         .map(|adapter| GpuDevice::native(adapter.index, adapter.name, adapter.vendor))
         .collect();
-    #[cfg(not(windows))]
-    let devices = {
-        let mut devices = Vec::new();
-        if let Some(executable) = find_in_path("nvidia-smi") {
-            if let Some(gpus) = query_nvidia_gpus(&executable) {
-                devices.extend(gpus.into_iter().map(|(index, name)| GpuDevice {
-                    name,
-                    backend: GpuBackend::Nvidia {
-                        executable: executable.clone(),
-                    },
-                    nvidia_index: Some(index),
-                }));
-            }
-        }
-        for (card, name) in detect_amd_cards() {
-            devices.push(GpuDevice {
-                name: name.clone(),
-                backend: GpuBackend::Amd { card, name },
-                nvidia_index: None,
-            });
-        }
-        for card in detect_intel_cards_in(Path::new("/sys/class/drm")) {
-            devices.push(GpuDevice::intel(card.name, card.card, card.driver));
-        }
-        devices
-    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let devices: Vec<GpuDevice> = Vec::new();
     devices
 }
 
-/// NVIDIA 查询字段（`--query-gpu`）。
-const NVIDIA_QUERY: &str =
-    "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw";
-
 /// 解析 `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` 输出。
+///
+/// **仅单测保留**：Linux 产品路径已改用原生 [`crate::gpu::GpuSampler`]（NVML + sysfs），
+/// 不再 spawn `nvidia-smi`；这里只固定历史输出格式的解析行为。
 ///
 /// 行格式：`NVIDIA GeForce RTX 3060, 35, 1024, 12288, 55, 110.5`；
 /// 显存单位为 MiB（`nounits`），转换为字节；`[N/A]` 视为缺失。
+#[cfg(test)]
 pub fn parse_nvidia_smi(output: &str) -> Option<GpuSnapshot> {
     let line = output
         .lines()
@@ -799,39 +775,23 @@ pub fn parse_nvidia_smi(output: &str) -> Option<GpuSnapshot> {
     })
 }
 
+/// 解析 nvidia-smi 的单个数值字段（仅测试用）。
+#[cfg(test)]
 fn parse_metric(text: &str) -> Option<f64> {
     let value = text.trim().parse::<f64>().ok()?;
     value.is_finite().then_some(value)
 }
 
+/// MiB → 字节（仅测试用）。
+#[cfg(test)]
 fn mib_to_bytes(mib: f64) -> u64 {
     (mib * 1024.0 * 1024.0).round() as u64
 }
 
-/// 运行一次 nvidia-smi 查询并解析指定 GPU（多卡用 `-i <index>`）。
-fn query_nvidia(executable: &Path, index: usize) -> Option<GpuSnapshot> {
-    let output = crate::command::new(executable)
-        .args([
-            "-i",
-            &index.to_string(),
-            "--query-gpu",
-            NVIDIA_QUERY,
-            "--format",
-            "csv,noheader,nounits",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_nvidia_smi(&text)
-}
-
-/// 解析 `nvidia-smi --query-gpu=index,name --format=csv,noheader` 输出。
+/// 解析 `nvidia-smi --query-gpu=index,name --format=csv,noheader` 输出（仅单测保留）。
 ///
 /// 每行 `0, NVIDIA GeForce RTX 3060`；空行与 `[N/A]` 名称会被丢弃。
+#[cfg(test)]
 #[must_use]
 pub fn parse_nvidia_smi_gpu_list(output: &str) -> Vec<(usize, String)> {
     output
@@ -848,64 +808,8 @@ pub fn parse_nvidia_smi_gpu_list(output: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// 查询全部 NVIDIA GPU 的索引与名称；nvidia-smi 不可用/失败时返回 None。
-#[cfg(not(windows))]
-fn query_nvidia_gpus(executable: &Path) -> Option<Vec<(usize, String)>> {
-    let output = crate::command::new(executable)
-        .args([
-            "--query-gpu",
-            "index,name",
-            "--format",
-            "csv,noheader,nounits",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let devices = parse_nvidia_smi_gpu_list(&text);
-    if devices.is_empty() {
-        None
-    } else {
-        Some(devices)
-    }
-}
-
-/// 探测全部 AMD GPU（存在可读的 `gpu_busy_percent` 即认为是 AMD）。
-#[cfg(not(windows))]
-fn detect_amd_cards() -> Vec<(PathBuf, String)> {
-    let Ok(entries) = std::fs::read_dir(Path::new("/sys/class/drm")) else {
-        return Vec::new();
-    };
-    let mut devices = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_drm_card_name(&name) {
-            continue;
-        }
-        let card = entry.path();
-        if !card.join("device/gpu_busy_percent").is_file() {
-            continue;
-        }
-        let gpu_name = read_trimmed(card.join("device/product_name"))
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                read_trimmed(card.join("device/uevent")).and_then(|uevent| {
-                    uevent
-                        .lines()
-                        .find_map(|line| line.strip_prefix("DRIVER=").map(str::to_string))
-                })
-            })
-            .unwrap_or_else(|| format!("AMD GPU ({name})"));
-        devices.push((card, gpu_name));
-    }
-    devices
-}
-
 /// `/sys/class/drm` 下只认 `card` + 纯数字（排除 `card1-DP-1` 这类连接器）。
-fn is_drm_card_name(name: &str) -> bool {
+pub(crate) fn is_drm_card_name(name: &str) -> bool {
     name.strip_prefix("card")
         .map(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or(false)
@@ -931,7 +835,7 @@ fn sample_amd(card: &Path, name: &str) -> Option<GpuSnapshot> {
 }
 
 /// 从 `cardN/device/hwmon/hwmon*/temp1_input` 读取温度（毫摄氏度 → 摄氏度）。
-fn read_hwmon_temperature(card: &Path) -> Option<f64> {
+pub(crate) fn read_hwmon_temperature(card: &Path) -> Option<f64> {
     let entries = std::fs::read_dir(card.join("device/hwmon")).ok()?;
     for entry in entries.flatten() {
         let value = read_trimmed(entry.path().join("temp1_input"))?;
@@ -955,8 +859,17 @@ const PCI_IDS_PATHS: &[&str] = &[
     "/usr/share/pci.ids",
 ];
 
+/// 找到系统 `pci.ids` 的路径（按 [`PCI_IDS_PATHS`] 顺序；缺失时 `None`）。
+#[must_use]
+pub(crate) fn pci_ids_path() -> Option<PathBuf> {
+    PCI_IDS_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
 /// 解析 sysfs 的十六进制 id（`0x8086` / `8086` 均可）。
-fn parse_hex_id(text: &str) -> Option<u16> {
+pub(crate) fn parse_hex_id(text: &str) -> Option<u16> {
     let text = text.trim();
     let text = text
         .strip_prefix("0x")
@@ -1013,8 +926,8 @@ pub fn read_pci_gpu_name(ids_path: &Path, vendor: u16, device: u16) -> Option<St
     None
 }
 
-/// 读取 Intel GPU 的驱动名（`i915` / `xe`）；优先 `device/driver` 符号链接。
-fn read_intel_driver(card: &Path) -> Option<String> {
+/// 读取 GPU 驱动名（`i915` / `xe` / `amdgpu` / `nvidia`）；优先 `device/driver` 符号链接。
+pub(crate) fn read_intel_driver(card: &Path) -> Option<String> {
     if let Ok(target) = std::fs::read_link(card.join("device/driver")) {
         if let Some(name) = target.file_name().and_then(std::ffi::OsStr::to_str) {
             return Some(name.to_ascii_lowercase());
@@ -1031,7 +944,7 @@ fn read_intel_driver(card: &Path) -> Option<String> {
 ///
 /// 只用于排序：有 render 节点的卡优先，但不会因此丢弃没有 `/dev/dri` 的环境
 /// （例如容器/无设备节点的会话仍可读 sysfs）。
-fn has_render_node(card: &Path) -> bool {
+pub(crate) fn has_render_node(card: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(card.join("device/drm")) else {
         return false;
     };
@@ -1047,10 +960,7 @@ fn has_render_node(card: &Path) -> bool {
 /// 结果按「有 render 节点优先」稳定排序。
 #[must_use]
 pub fn detect_intel_cards_in(drm_root: &Path) -> Vec<IntelCard> {
-    let ids_path = PCI_IDS_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file());
+    let ids_path = pci_ids_path();
     detect_intel_cards_with_ids(drm_root, ids_path.as_deref())
 }
 
@@ -1097,7 +1007,7 @@ fn detect_intel_cards_with_ids(drm_root: &Path, ids_path: Option<&Path>) -> Vec<
 }
 
 /// i915 的 rc6 驻留毫秒计数（xe 回退到 device/tile0/gt0 布局）。
-fn read_intel_rc6(card: &Path) -> Option<u64> {
+pub(crate) fn read_intel_rc6(card: &Path) -> Option<u64> {
     [
         card.join("gt/gt0/rc6_residency_ms"),
         card.join("device/tile0/gt0/rc6_residency_ms"),
@@ -1163,16 +1073,36 @@ pub struct GpuFdinfoMemory {
     pub vram_bytes: u64,
 }
 
-/// 解析一份 `/proc/<pid>/fdinfo/<fd>` 的 DRM 显存行；没有显存行时返回 `None`。
+/// 一份 DRM fdinfo 的解析结果（显存 + 各引擎累计 busy 纳秒）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ParsedFdinfo {
+    client_id: Option<u64>,
+    pci_slot: Option<String>,
+    system_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+    engines_busy_ns: Vec<(gpu::EngineKind, u64)>,
+}
+
+/// 解析一份 `/proc/<pid>/fdinfo/<fd>`；没有显存行也没有引擎行时返回 `None`。
 ///
-/// 兼容旧字段 `drm-memory-system` / `drm-memory-vram` 与新字段
-/// `drm-total-system` / `drm-total-vram`。值单位为 KiB（显式单位也支持）。
-#[must_use]
+/// 显存兼容旧字段 `drm-memory-system` / `drm-memory-vram` 与新字段
+/// `drm-total-system` / `drm-total-vram`，值单位为 KiB（显式单位也支持）。
 pub fn parse_fdinfo_gpu_memory(text: &str) -> Option<GpuFdinfoMemory> {
-    let mut client_id = None;
-    let mut pci_slot = None;
-    let mut system_bytes = None;
-    let mut vram_bytes = None;
+    let parsed = parse_fdinfo(text)?;
+    if parsed.system_bytes.is_none() && parsed.vram_bytes.is_none() {
+        return None;
+    }
+    Some(GpuFdinfoMemory {
+        client_id: parsed.client_id,
+        pci_slot: parsed.pci_slot,
+        system_bytes: parsed.system_bytes.unwrap_or(0),
+        vram_bytes: parsed.vram_bytes.unwrap_or(0),
+    })
+}
+
+/// 解析 fdinfo 全文（显存 + 逐引擎 busy 累计值）。
+fn parse_fdinfo(text: &str) -> Option<ParsedFdinfo> {
+    let mut parsed = ParsedFdinfo::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -1180,34 +1110,80 @@ pub fn parse_fdinfo_gpu_memory(text: &str) -> Option<GpuFdinfoMemory> {
         let key = key.trim();
         let value = value.trim();
         match key {
-            "drm-client-id" => client_id = value.parse::<u64>().ok(),
+            "drm-client-id" => parsed.client_id = value.parse::<u64>().ok(),
             "drm-pdev" => {
                 if !value.is_empty() {
-                    pci_slot = Some(value.to_ascii_lowercase());
+                    parsed.pci_slot = Some(value.to_ascii_lowercase());
                 }
             }
             "drm-memory-system" | "drm-total-system" => {
                 if let Some(bytes) = parse_drm_memory_value(value) {
-                    system_bytes = Some(system_bytes.map_or(bytes, |old: u64| old.max(bytes)));
+                    parsed.system_bytes =
+                        Some(parsed.system_bytes.map_or(bytes, |old: u64| old.max(bytes)));
                 }
             }
             "drm-memory-vram" | "drm-total-vram" => {
                 if let Some(bytes) = parse_drm_memory_value(value) {
-                    vram_bytes = Some(vram_bytes.map_or(bytes, |old: u64| old.max(bytes)));
+                    parsed.vram_bytes =
+                        Some(parsed.vram_bytes.map_or(bytes, |old: u64| old.max(bytes)));
                 }
             }
-            _ => {}
+            _ => {
+                let Some(kind) = engine_kind_from_fdinfo_key(key) else {
+                    continue;
+                };
+                let Some(busy_ns) = parse_engine_busy_ns(value) else {
+                    continue;
+                };
+                match parsed
+                    .engines_busy_ns
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == kind)
+                {
+                    Some((_, total)) => *total = (*total).max(busy_ns),
+                    None => parsed.engines_busy_ns.push((kind, busy_ns)),
+                }
+            }
         }
     }
-    if system_bytes.is_none() && vram_bytes.is_none() {
+    if parsed.system_bytes.is_none()
+        && parsed.vram_bytes.is_none()
+        && parsed.engines_busy_ns.is_empty()
+    {
         return None;
     }
-    Some(GpuFdinfoMemory {
-        client_id,
-        pci_slot,
-        system_bytes: system_bytes.unwrap_or(0),
-        vram_bytes: vram_bytes.unwrap_or(0),
-    })
+    Some(parsed)
+}
+
+/// fdinfo 的 `drm-engine-*` 键归一化为 [`gpu::EngineKind`]。
+///
+/// i915/xe 常见键：`render`（3D）、`copy`、`video`（解码）、`video-enhance`；
+/// 其余 `drm-engine-*` 归入 `Other`。`drm-engine-capacity-*` 不是忙碌计数，
+/// 由 [`parse_engine_busy_ns`] 的单位检查丢弃。
+fn engine_kind_from_fdinfo_key(key: &str) -> Option<gpu::EngineKind> {
+    match key {
+        "drm-engine-render" | "drm-engine-3d" => Some(gpu::EngineKind::ThreeD),
+        "drm-engine-copy" | "drm-engine-blt" => Some(gpu::EngineKind::Copy),
+        "drm-engine-video" | "drm-engine-video-decode" | "drm-engine-vcs" => {
+            Some(gpu::EngineKind::VideoDecode)
+        }
+        "drm-engine-video-enhance" | "drm-engine-video-encode" | "drm-engine-vebox" => {
+            Some(gpu::EngineKind::VideoEncode)
+        }
+        "drm-engine-compute" | "drm-engine-compute-cs" | "drm-engine-ccs" => {
+            Some(gpu::EngineKind::Compute)
+        }
+        key if key.starts_with("drm-engine-") => Some(gpu::EngineKind::Other),
+        _ => None,
+    }
+}
+
+/// 解析 fdinfo 的引擎忙碌累计值（`12345 ns`）；只有明确 `ns` 单位才接受。
+fn parse_engine_busy_ns(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let number = parts.next()?.parse::<u64>().ok()?;
+    let unit = parts.next()?;
+    unit.eq_ignore_ascii_case("ns").then_some(number)
 }
 
 /// 解析 fdinfo 的显存值（`1024 KiB`），换算为字节。
@@ -1230,7 +1206,7 @@ fn parse_drm_memory_value(value: &str) -> Option<u64> {
 }
 
 /// 读取该卡在 uevent 中的 PCI 地址（`0000:00:02.0`）。
-fn read_intel_pci_slot(card: &Path) -> Option<String> {
+pub(crate) fn read_intel_pci_slot(card: &Path) -> Option<String> {
     if let Ok(uevent) = std::fs::read_to_string(card.join("device/uevent")) {
         if let Some(slot) = uevent.lines().find_map(|line| {
             line.strip_prefix("PCI_SLOT_NAME=")
@@ -1247,15 +1223,57 @@ fn read_intel_pci_slot(card: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// 聚合当前用户可读的全部 DRM 客户端显存（按 `drm-client-id` 去重）。
+/// 同一 `drm-client-id` 在多个 fd 上的聚合值（显存取 max）。
+#[derive(Debug, Clone, Default)]
+struct ClientFdinfoAggregate {
+    system_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+    engines_busy_ns: Vec<(gpu::EngineKind, u64)>,
+}
+
+impl ClientFdinfoAggregate {
+    /// 合并同一客户端的另一份 fdinfo（显存/引擎均取 max，避免重复计数）。
+    fn merge(&mut self, parsed: &ParsedFdinfo) {
+        if let Some(bytes) = parsed.system_bytes {
+            self.system_bytes = Some(self.system_bytes.map_or(bytes, |old| old.max(bytes)));
+        }
+        if let Some(bytes) = parsed.vram_bytes {
+            self.vram_bytes = Some(self.vram_bytes.map_or(bytes, |old| old.max(bytes)));
+        }
+        for &(kind, busy_ns) in &parsed.engines_busy_ns {
+            match self
+                .engines_busy_ns
+                .iter_mut()
+                .find(|(existing, _)| *existing == kind)
+            {
+                Some((_, total)) => *total = (*total).max(busy_ns),
+                None => self.engines_busy_ns.push((kind, busy_ns)),
+            }
+        }
+    }
+}
+
+/// 当前可读的全部 DRM 客户端的聚合结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DrmFdinfoAggregate {
+    /// system 内存（字节）。
+    pub system_bytes: u64,
+    /// vram（字节）。
+    pub vram_bytes: u64,
+    /// 各引擎累计忙碌纳秒（按客户端求和）。
+    pub engines_busy_ns: Vec<(gpu::EngineKind, u64)>,
+}
+
+/// 聚合当前用户可读的全部 DRM 客户端（按 `drm-client-id` 去重）。
 ///
-/// 扫描 `/proc/<pid>/fdinfo/*`；权限不足/进程退出/字段缺失全部静默跳过，返回
-/// `(system, vram)` 字节数。同一客户端多个 fd 报告的是同一份总量，取 max 后按客户端求和。
-fn scan_intel_fdinfo_memory(pci_slot: Option<&str>) -> (u64, u64) {
-    let mut by_client: HashMap<u64, (u64, u64)> = HashMap::new();
-    let mut without_client: Vec<(u64, u64)> = Vec::new();
-    let Ok(processes) = std::fs::read_dir("/proc") else {
-        return (0, 0);
+/// 扫描 `<proc_root>/<pid>/fdinfo/*`；权限不足/进程退出/字段缺失全部静默跳过。
+/// 同一客户端多个 fd 报告的是同一份累计值（显存与引擎），取 max 后按客户端求和。
+pub(crate) fn scan_drm_fdinfo_in(proc_root: &Path, pci_slot: Option<&str>) -> DrmFdinfoAggregate {
+    let mut aggregate = DrmFdinfoAggregate::default();
+    let mut by_client: HashMap<u64, ClientFdinfoAggregate> = HashMap::new();
+    let mut without_client: Vec<ClientFdinfoAggregate> = Vec::new();
+    let Ok(processes) = std::fs::read_dir(proc_root) else {
+        return aggregate;
     };
     for process in processes.flatten() {
         let pid = process.file_name();
@@ -1272,35 +1290,53 @@ fn scan_intel_fdinfo_memory(pci_slot: Option<&str>) -> (u64, u64) {
             let Ok(text) = std::fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Some(memory) = parse_fdinfo_gpu_memory(&text) else {
+            let Some(parsed) = parse_fdinfo(&text) else {
                 continue;
             };
-            if let (Some(expected), Some(actual)) = (pci_slot, memory.pci_slot.as_deref()) {
+            if let (Some(expected), Some(actual)) = (pci_slot, parsed.pci_slot.as_deref()) {
                 if !expected.eq_ignore_ascii_case(actual) {
                     continue;
                 }
             }
-            match memory.client_id {
-                Some(client_id) => {
-                    let totals = by_client.entry(client_id).or_insert((0, 0));
-                    totals.0 = totals.0.max(memory.system_bytes);
-                    totals.1 = totals.1.max(memory.vram_bytes);
+            match parsed.client_id {
+                Some(client_id) => by_client.entry(client_id).or_default().merge(&parsed),
+                None => {
+                    without_client.push(ClientFdinfoAggregate::default());
+                    if let Some(client) = without_client.last_mut() {
+                        client.merge(&parsed);
+                    }
                 }
-                None => without_client.push((memory.system_bytes, memory.vram_bytes)),
             }
         }
     }
-    let mut system_bytes = 0_u64;
-    let mut vram_bytes = 0_u64;
-    for (system, vram) in by_client.values().chain(without_client.iter()) {
-        system_bytes = system_bytes.saturating_add(*system);
-        vram_bytes = vram_bytes.saturating_add(*vram);
+    for client in by_client.values().chain(without_client.iter()) {
+        aggregate.system_bytes = aggregate
+            .system_bytes
+            .saturating_add(client.system_bytes.unwrap_or(0));
+        aggregate.vram_bytes = aggregate
+            .vram_bytes
+            .saturating_add(client.vram_bytes.unwrap_or(0));
+        for &(kind, busy_ns) in &client.engines_busy_ns {
+            match aggregate
+                .engines_busy_ns
+                .iter_mut()
+                .find(|(existing, _)| *existing == kind)
+            {
+                Some((_, total)) => *total = total.saturating_add(busy_ns),
+                None => aggregate.engines_busy_ns.push((kind, busy_ns)),
+            }
+        }
     }
-    (system_bytes, vram_bytes)
+    aggregate
+}
+
+/// 聚合真实 `/proc` 下的全部 DRM 客户端。
+pub(crate) fn scan_drm_fdinfo(pci_slot: Option<&str>) -> DrmFdinfoAggregate {
+    scan_drm_fdinfo_in(Path::new("/proc"), pci_slot)
 }
 
 /// 从 hwmon 读取功耗（`power1_average` / `power1_input`，微瓦 → 瓦）。
-fn read_hwmon_power(card: &Path) -> Option<f64> {
+pub(crate) fn read_hwmon_power(card: &Path) -> Option<f64> {
     let entries = std::fs::read_dir(card.join("device/hwmon")).ok()?;
     for entry in entries.flatten() {
         for file in ["power1_average", "power1_input"] {
@@ -1326,47 +1362,23 @@ fn sample_intel(card: &Path, name: &str) -> Option<GpuSnapshot> {
     let now = Instant::now();
     let utilization_percent = update_intel_rc6(card, rc6_ms, now);
     let pci_slot = read_intel_pci_slot(card);
-    let (fdinfo_system_bytes, fdinfo_vram_bytes) = scan_intel_fdinfo_memory(pci_slot.as_deref());
+    let fdinfo = scan_drm_fdinfo(pci_slot.as_deref());
     let sysfs_vram_bytes = read_trimmed(card.join("device/mem_info_vram_used"))
         .and_then(|value| value.parse::<u64>().ok());
     Some(GpuSnapshot::Intel {
         name: name.to_owned(),
         utilization_percent,
-        memory_shared_bytes: fdinfo_system_bytes,
-        memory_dedicated_bytes: sysfs_vram_bytes.unwrap_or(fdinfo_vram_bytes),
+        memory_shared_bytes: fdinfo.system_bytes,
+        memory_dedicated_bytes: sysfs_vram_bytes.unwrap_or(fdinfo.vram_bytes),
         temperature_c: read_hwmon_temperature(card),
         power_watts: read_hwmon_power(card),
     })
 }
 
-fn read_trimmed(path: PathBuf) -> Option<String> {
+pub(crate) fn read_trimmed(path: PathBuf) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_string())
-}
-
-/// 在 PATH 中查找可执行文件（仅 Linux 旧路径使用；Windows 走原生 DXGI）。
-#[cfg(not(windows))]
-fn find_in_path(program: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(program))
-        .find(|candidate| is_executable(candidate))
-}
-
-#[cfg(not(windows))]
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,8 +1455,9 @@ pub fn disk_usage(_path: impl AsRef<Path>) -> Result<DiskSnapshot, std::io::Erro
 
 /// 把厂商中立的原生采样映射为 UI 现有的 [`GpuSnapshot`]。
 ///
-/// M1 只映射性能监控页已展示的字段；`Metric` 的「不可用原因」暂不进入 UI
-/// （后续统一数据模型时再展示）。
+/// 只映射性能监控页已展示的字段；`Metric` 的「不可用原因」暂不进入 UI
+/// （后续统一数据模型时再展示）。Intel 的共享/专用显存分别来自
+/// `shared_vram_used`（Linux fdinfo）与 `vram_used`（sysfs 专用显存）。
 fn snapshot_from_reading(reading: &GpuReading) -> GpuSnapshot {
     let name = reading.name.clone();
     match reading.vendor {
@@ -1466,7 +1479,8 @@ fn snapshot_from_reading(reading: &GpuReading) -> GpuSnapshot {
         GpuVendor::Intel => GpuSnapshot::Intel {
             name,
             utilization_percent: reading.utilization.copied().unwrap_or(0.0),
-            memory_shared_bytes: 0,
+            // Linux fdinfo 提供共享内存占用；Windows PDH 未接入该指标（Unsupported → 0）。
+            memory_shared_bytes: reading.shared_vram_used.copied().unwrap_or(0),
             memory_dedicated_bytes: reading.vram_used.copied().unwrap_or(0),
             temperature_c: reading.temperature_c.copied(),
             power_watts: reading.power_watts.copied(),
@@ -1478,7 +1492,7 @@ fn snapshot_from_reading(reading: &GpuReading) -> GpuSnapshot {
 
 /// 从原生采样提取逐引擎占用（与 `gpus` 一一对应；无数据时为空的内部列表）。
 ///
-/// Windows PDH 按固定顺序填充 `EngineKind`；非原生平台返回的空列表让 UI 隐藏该区块。
+/// Windows PDH 与 Linux fdinfo 按固定顺序填充 `EngineKind`；空列表让 UI 隐藏该区块。
 fn engine_rows(readings: &[GpuReading]) -> Vec<Vec<gpu::EngineUsage>> {
     readings
         .iter()
@@ -1495,7 +1509,7 @@ pub struct SystemSample {
     pub mem: MemSnapshot,
     /// 默认 GPU（等于 `gpus` 第一项；不可用时为 Unavailable）。
     pub gpu: GpuSnapshot,
-    /// 全部 GPU 的本次采样（Windows 原生按枚举顺序；其它平台暂为单元素）。
+    /// 全部 GPU 的本次采样（原生平台按枚举顺序；无原生实现时为单元素）。
     pub gpus: Vec<GpuSnapshot>,
     /// 与 `gpus` 一一对应的逐引擎占用；空 = 当前平台/本次采样无逐引擎数据。
     pub gpu_engines: Vec<Vec<crate::gpu::EngineUsage>>,
@@ -1524,10 +1538,10 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    /// 新建监控器（Windows 会初始化 DXGI/PDH 采样器；其它平台探测旧后端）。
+    /// 新建监控器（Windows/Linux 初始化原生 GPU 采样器；其它平台探测旧后端）。
     pub fn new() -> Self {
         let gpu_sampler = gpu::GpuSampler::new();
-        // Windows 原生采样器可用时不再探测 nvidia-smi 后端。
+        // 原生采样器可用时不再探测旧 nvidia-smi/sysfs 后端。
         let gpu_backend = if gpu_sampler.is_some() {
             GpuBackend::Unavailable
         } else {
@@ -1566,7 +1580,7 @@ impl Monitor {
             },
         };
         self.previous_cpu = Some(current);
-        // Windows 原生采样器按枚举顺序一次采全部卡；其它平台仍走旧单卡后端。
+        // 原生采样器按枚举顺序一次采全部卡；仅无原生实现的平台走旧单卡后端。
         let (gpus, gpu_engines): (Vec<GpuSnapshot>, Vec<Vec<gpu::EngineUsage>>) =
             match self.gpu_sampler.as_mut() {
                 Some(sampler) => {
@@ -2080,6 +2094,143 @@ drm-total-vram: 1 GiB
     }
 
     #[test]
+    fn fdinfo_engine_busy_is_parsed_and_unknown_engines_kept_as_other() {
+        let text = "\
+drm-client-id: 9
+drm-pdev: 0000:00:02.0
+drm-engine-render: 123 ns
+drm-engine-copy: 0 ns
+drm-engine-video: 5 ns
+drm-engine-video-enhance: 6 ns
+drm-engine-compute: 7 ns
+drm-engine-capacity-render: 1
+drm-engine-foo: 42 ns
+drm-memory-system: 1 KiB
+";
+        let parsed = parse_fdinfo(text).expect("应解析 fdinfo");
+        assert_eq!(parsed.client_id, Some(9));
+        assert_eq!(parsed.pci_slot.as_deref(), Some("0000:00:02.0"));
+        let busy = |kind| {
+            parsed
+                .engines_busy_ns
+                .iter()
+                .find(|(existing, _)| *existing == kind)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(busy(gpu::EngineKind::ThreeD), Some(123));
+        assert_eq!(busy(gpu::EngineKind::Copy), Some(0));
+        assert_eq!(busy(gpu::EngineKind::VideoDecode), Some(5));
+        assert_eq!(busy(gpu::EngineKind::VideoEncode), Some(6));
+        assert_eq!(busy(gpu::EngineKind::Compute), Some(7));
+        assert_eq!(busy(gpu::EngineKind::Other), Some(42));
+        // `drm-engine-capacity-*` 没有 ns 单位，不应被当成忙碌计数。
+        assert!(!parsed
+            .engines_busy_ns
+            .iter()
+            .any(|(kind, value)| *kind == gpu::EngineKind::Other && *value == 1));
+        // 只有引擎行的 fdinfo 不满足旧显存 API 的语义。
+        assert!(parse_fdinfo_gpu_memory("drm-engine-render: 1 ns\n").is_none());
+    }
+
+    #[test]
+    fn drm_fdinfo_scan_dedupes_clients_and_filters_pci_slot() {
+        let root = unique_temp_dir("fdinfo-scan");
+        // 同一客户端两个 fd 报告同一份总量 → 取 max 后只算一次。
+        write_file(
+            &root.join("100/fdinfo/3"),
+            "drm-client-id: 1\ndrm-pdev: 0000:00:02.0\ndrm-memory-system: 1 MiB\ndrm-engine-render: 100 ns\n",
+        );
+        write_file(
+            &root.join("100/fdinfo/4"),
+            "drm-client-id: 1\ndrm-pdev: 0000:00:02.0\ndrm-memory-system: 1 MiB\ndrm-engine-render: 100 ns\n",
+        );
+        write_file(
+            &root.join("200/fdinfo/5"),
+            "drm-client-id: 2\ndrm-pdev: 0000:00:02.0\ndrm-memory-system: 2 MiB\ndrm-engine-render: 50 ns\n",
+        );
+        // 另一块 GPU 的客户端：按 drm-pdev 过滤时不计入。
+        write_file(
+            &root.join("300/fdinfo/6"),
+            "drm-client-id: 3\ndrm-pdev: 0000:01:00.0\ndrm-memory-system: 4 MiB\n",
+        );
+        // 非数字 pid 目录应跳过。
+        write_file(
+            &root.join("not-a-pid/fdinfo/7"),
+            "drm-client-id: 4\ndrm-memory-system: 8 MiB\n",
+        );
+
+        let filtered = scan_drm_fdinfo_in(&root, Some("0000:00:02.0"));
+        assert_eq!(filtered.system_bytes, 3 * 1024 * 1024);
+        assert!(filtered
+            .engines_busy_ns
+            .contains(&(gpu::EngineKind::ThreeD, 150)));
+
+        let all = scan_drm_fdinfo_in(&root, None);
+        assert_eq!(all.system_bytes, 7 * 1024 * 1024);
+        // 不存在/不可读的根目录降级为空，不 panic。
+        assert_eq!(
+            scan_drm_fdinfo_in(&root.join("missing"), None),
+            DrmFdinfoAggregate::default()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn snapshot_from_reading_maps_intel_shared_and_dedicated_memory() {
+        let mut reading = reading_with_engines(Vec::new());
+        reading.vendor = GpuVendor::Intel;
+        reading.vram_used = gpu::Metric::Known(100);
+        reading.shared_vram_used = gpu::Metric::Known(900);
+        reading.vram_total = gpu::Metric::Unsupported("iGPU 无专用显存总量");
+        match snapshot_from_reading(&reading) {
+            GpuSnapshot::Intel {
+                memory_shared_bytes,
+                memory_dedicated_bytes,
+                ..
+            } => {
+                assert_eq!(memory_shared_bytes, 900);
+                assert_eq!(memory_dedicated_bytes, 100);
+            }
+            other => panic!("应为 Intel 快照：{other:?}"),
+        }
+
+        // AMD / NVIDIA 的共享字段不参与 UI 映射（保持原有行为）。
+        let mut reading = reading_with_engines(Vec::new());
+        reading.vendor = GpuVendor::Amd;
+        reading.vram_used = gpu::Metric::Known(2048);
+        reading.temperature_c = gpu::Metric::Known(50.0);
+        match snapshot_from_reading(&reading) {
+            GpuSnapshot::Amd {
+                vram_used_bytes,
+                temperature_c,
+                ..
+            } => {
+                assert_eq!(vram_used_bytes, Some(2048));
+                assert_eq!(temperature_c, Some(50.0));
+            }
+            other => panic!("应为 AMD 快照：{other:?}"),
+        }
+
+        let mut reading = reading_with_engines(Vec::new());
+        reading.vendor = GpuVendor::Other;
+        assert_eq!(snapshot_from_reading(&reading), GpuSnapshot::Unavailable);
+    }
+
+    #[test]
+    fn detect_gpus_matches_native_adapter_enumeration() {
+        let devices = detect_gpus();
+        let adapters = gpu::enumerate_adapters();
+        assert_eq!(devices.len(), adapters.len());
+        for (device, adapter) in devices.iter().zip(adapters.iter()) {
+            assert_eq!(device.name, adapter.name);
+            match &device.backend {
+                GpuBackend::Native { index, .. } => assert_eq!(*index, adapter.index),
+                other => panic!("探测结果应为原生后端：{other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn intel_sample_uses_rc6_delta_and_first_sample_is_zero() {
         let root = unique_temp_dir("sample");
         let card = fake_intel_card(
@@ -2182,34 +2333,18 @@ drm-total-vram: 1 GiB
     #[test]
     #[ignore = "需要本机 Intel i915/xe GPU 且 rc6 sysfs 可读"]
     fn intel_gpu_real_sample_two_samples() {
-        let devices = detect_gpus();
-        eprintln!("detect_gpus() = {devices:#?}");
-        let device = devices
-            .iter()
-            .find(|device| matches!(device.backend, GpuBackend::Intel { .. }))
-            .expect("本机应检测到 Intel GPU");
-        let first = device.sample();
-        assert!(
-            matches!(first, GpuSnapshot::Intel { .. }),
-            "首次采样应为 Intel 快照：{first:?}"
-        );
+        // L1：Linux 已统一走原生 GpuSampler（不再按旧 GpuBackend::Intel 采样）。
+        let mut sampler = gpu::GpuSampler::new().expect("本机应能创建原生 GPU 采样器");
+        let first = sampler.sample();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let second = device.sample();
-        match &second {
-            GpuSnapshot::Intel {
-                name,
-                utilization_percent,
-                memory_shared_bytes,
-                memory_dedicated_bytes,
-                ..
-            } => {
-                assert!(!name.is_empty());
-                assert!((0.0..=100.0).contains(utilization_percent));
-                eprintln!(
-                    "second: name={name} util={utilization_percent} shared={memory_shared_bytes} dedicated={memory_dedicated_bytes}"
-                );
-            }
-            other => panic!("第二次采样应为 Intel 快照：{other:?}"),
+        let second = sampler.sample();
+        assert_eq!(first.len(), second.len());
+        let intel = second
+            .iter()
+            .find(|reading| reading.vendor == GpuVendor::Intel)
+            .expect("本机应检测到 Intel GPU");
+        if let gpu::Metric::Known(utilization) = intel.utilization {
+            assert!((0.0..=100.0).contains(&utilization));
         }
         eprintln!("first = {first:#?}\nsecond = {second:#?}");
     }
@@ -2223,6 +2358,7 @@ drm-total-vram: 1 GiB
             engines,
             vram_used: gpu::Metric::known(1024),
             vram_total: gpu::Metric::known(2048),
+            shared_vram_used: gpu::Metric::Unsupported("测试无共享显存"),
             temperature_c: gpu::Metric::Unsupported("测试无温度"),
             power_watts: gpu::Metric::Unsupported("测试无功耗"),
             source: "测试",
