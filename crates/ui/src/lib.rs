@@ -14,6 +14,8 @@ pub mod background;
 pub mod benchmark;
 pub mod events;
 pub mod file_picker;
+#[cfg(test)]
+mod layout_probe;
 pub mod native_picker;
 pub mod pages;
 pub mod screenshot;

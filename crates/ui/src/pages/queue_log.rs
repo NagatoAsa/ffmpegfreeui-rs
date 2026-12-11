@@ -8,14 +8,18 @@
 //! - 只显示日志条目的原始文本（3FUI `获取日志条目显示文本` 仅去掉 CR/LF，不添加时间/阶段前缀）；
 //! - 「当前阶段输出」按当前步骤显示名精确过滤，阶段变化时强制重载；
 //! - 日志行按 `FFmpeg输出语法高亮器_v6` 的 token 规则多色渲染（错误/警告整行优先）；
+//! - 日志视图默认虚拟化（只布局可见行，固定行高、长行横向滚动），工具栏「选择文本」
+//!   切换为整块可选文本（跨行选择 + Ctrl+C，同一套着色；选择模式暂停自动滚动）；
 //! - 底部性能计数器按设置显示，文案对齐 3FUI（无进程/不可用/CPU+RAM+GPU）；
 //! - 活动 Tab 无日志数据时返回加载请求（`LogWindowOutcome::load_requests`），不阻塞 UI。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod log_view;
+
 use eframe::egui;
-use freefui_core::queue::log::{highlight_spans, TokenKind};
+use freefui_core::queue::log::{highlight_spans, ColorSpan, TokenKind};
 
 use crate::pages::queue::{
     QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, PERFORMANCE_NO_PROCESS,
@@ -23,6 +27,7 @@ use crate::pages::queue::{
 };
 use crate::theme::Theme;
 use crate::widgets;
+use log_view::{LogView, LogViewMode};
 
 /// 日志显示模式（对应 3FUI 任务日志窗口「显示模式」下拉）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,14 +94,18 @@ impl LogDisplayMode {
 /// 已格式化的日志行（渲染缓存）。
 #[derive(Debug, Clone)]
 pub struct LogLineView {
-    /// 原始文本（3FUI 只显示 `条目.文本`）。
+    /// 原始文本（3FUI 只显示 `条目.文本`，不添加时间/阶段前缀）。
     pub text: String,
+    /// 条目时间文本（`HH:MM:SS`；随行缓存保留，不参与显示前缀）。
+    pub time_text: String,
+    /// 条目阶段显示名（随行缓存保留，不参与显示前缀）。
+    pub stage: String,
     /// 行颜色（错误红 / 警告黄 / 系统蓝 / 普通）。
     pub color: egui::Color32,
     /// 是否为错误行。
     pub is_error: bool,
     /// 语法高亮片段（字节偏移；来自 `core::queue::log::highlight_spans`）。
-    pub spans: Vec<freefui_core::queue::log::ColorSpan>,
+    pub spans: Vec<ColorSpan>,
 }
 
 /// 单个任务日志 Tab 的局部状态（缓存 / 显示模式 / 滚动跟随 Tab）。
@@ -120,8 +129,12 @@ pub struct LogTab {
     cached_mode: Option<LogDisplayMode>,
     /// 缓存：上次重建时的当前阶段名。
     cached_stage: Option<String>,
+    /// 缓存：上次重建时的主题（主题切换同时刷新行颜色与语法高亮色）。
+    cached_theme: Option<Theme>,
     /// 缓存：已格式化的行。
     cached_lines: Vec<LogLineView>,
+    /// 日志文本视图（虚拟化 / 选择模式 / 行缓存）。
+    view: LogView,
     /// 是否已发送过日志加载请求（避免切换 Tab 后每帧重复请求）。
     load_requested: bool,
 }
@@ -138,7 +151,9 @@ impl LogTab {
             cached_structure_version: u64::MAX,
             cached_mode: None,
             cached_stage: None,
+            cached_theme: None,
             cached_lines: Vec::new(),
+            view: LogView::default(),
             load_requested: false,
         }
     }
@@ -170,12 +185,41 @@ impl LogTab {
     }
 
     /// 失效渲染缓存。
+    ///
+    /// 选择模式已冻结日志快照：保留 `cached_lines` 与整块可选内容（避免选区失效），
+    /// 只把 `cached_*` 置脏；退出选择模式后由 [`Self::set_selectable`] 的 dirty 标记
+    /// 在下一帧按最新设置/日志整体重建。
     fn invalidate(&mut self) {
         self.cached_version = u64::MAX;
         self.cached_structure_version = u64::MAX;
         self.cached_mode = None;
         self.cached_stage = None;
+        self.cached_theme = None;
+        if self.view.is_selectable() {
+            return;
+        }
         self.cached_lines.clear();
+        self.view.reset_lines();
+    }
+
+    /// 切换「选择文本」模式。
+    ///
+    /// - 进入：视图在下一次渲染时按**当时**的 `cached_lines` 冻结整块文本；
+    /// - 退出：释放冻结快照并置 dirty，下一帧 `rebuild` 拉取冻结期间新增的最新日志
+    ///   （虚拟化恢复实时刷新与原有滚动位置）。
+    fn set_selectable(&mut self, selectable: bool) {
+        if self.view.is_selectable() == selectable {
+            return;
+        }
+        self.view.set_mode(if selectable {
+            LogViewMode::Selectable
+        } else {
+            LogViewMode::Virtualized
+        });
+        if !selectable {
+            self.cached_version = u64::MAX;
+            self.cached_structure_version = u64::MAX;
+        }
     }
 
     /// 手动复制反馈。
@@ -183,11 +227,12 @@ impl LogTab {
         self.copied_at = Some(Instant::now());
     }
 
-    /// 按当前日志数据/显示模式/阶段重建渲染缓存。
+    /// 按当前日志数据/显示模式/阶段/主题重建渲染缓存。
     fn rebuild(&mut self, log: Option<&QueueLogUi>, stage: Option<&str>, theme: Theme) {
         let stage_owned = stage.map(str::to_owned);
         let rebuild = self.cached_mode != Some(self.mode)
             || self.cached_stage != stage_owned
+            || self.cached_theme != Some(theme)
             || log.is_some_and(|log| {
                 log.version != self.cached_version
                     || log.structure_version != self.cached_structure_version
@@ -204,6 +249,8 @@ impl LogTab {
                 }
                 lines.push(LogLineView {
                     text: entry.text.clone(),
+                    time_text: entry.time_text.clone(),
+                    stage: entry.stage.clone(),
                     color: log_line_color(theme, entry),
                     is_error: entry.is_error || entry.level == QueueLogLevel::Error,
                     spans: highlight_spans(&entry.text),
@@ -211,10 +258,12 @@ impl LogTab {
             }
         }
         self.cached_lines = lines;
+        self.view.reset_lines();
         self.cached_version = log.map_or(u64::MAX, |log| log.version);
         self.cached_structure_version = log.map_or(u64::MAX, |log| log.structure_version);
         self.cached_mode = Some(self.mode);
         self.cached_stage = stage_owned;
+        self.cached_theme = Some(theme);
     }
 }
 
@@ -513,7 +562,13 @@ where
         let task_id = state.tabs[index].task_id().to_owned();
         let log = lookup(&task_id);
         let stage = stage_lookup(&task_id).filter(|stage| !stage.is_empty());
-        state.tabs[index].rebuild(log, stage, theme);
+        // 选择模式已冻结日志快照：跳过 rebuild（不更新 cached_lines/version/theme），
+        // 避免每帧 O(n) 高亮重建并使选区稳定；退出选择模式后置 dirty 一次性刷新。
+        let frozen =
+            state.tabs[index].view.is_selectable() && state.tabs[index].view.is_selection_frozen();
+        if !frozen {
+            state.tabs[index].rebuild(log, stage, theme);
+        }
         if log.is_none() && !state.tabs[index].load_requested {
             state.tabs[index].load_requested = true;
             outcome.load_requests.push(task_id);
@@ -523,13 +578,11 @@ where
     let mut window_open = state.open;
     let title = window_title(state);
     let mut closed_tasks: Vec<String> = Vec::new();
-    egui::Window::new(title)
-        .id(egui::Id::unique("freefui-task-log-window"))
+    widgets::secondary_window(egui::Id::unique("freefui-task-log-window"), title)
         .open(&mut window_open)
         // 3FUI `Form_v6_编码队列_任务日志` ClientSize 634×461（最小 650×500 为外框尺寸）。
         .fixed_size(egui::vec2(634.0, 461.0))
         .resizable(false)
-        .collapsible(false)
         .show(ctx, |ui| {
             // ---- Tab 栏（横向滚动，避免多任务时换行挤压内容区） ----
             if !state.tabs.is_empty() {
@@ -573,7 +626,7 @@ where
             }
             ui.add_space(4.0);
 
-            // ---- 工具行（显示模式 / 自动滚动 / 复制当前视图；随激活 Tab 独立） ----
+            // ---- 工具行（显示模式 / 自动滚动 / 选择文本 / 复制当前视图；随激活 Tab 独立） ----
             if let Some(index) = state.active_index() {
                 ui.horizontal(|ui| {
                     let mut mode = state.tabs[index].mode;
@@ -596,14 +649,30 @@ where
                     }
                     ui.add_space(8.0);
                     let mut auto_scroll = state.tabs[index].auto_scroll;
-                    let _ = widgets::switch_field(
+                    let auto_scroll_resp = widgets::switch_field(
                         ui,
                         "log-auto-scroll",
                         &mut auto_scroll,
                         "自动滚动到底部",
                     );
+                    let _ = auto_scroll_resp
+                        .on_hover_text("新日志到达时自动滚动到底部；选择文本时暂停滚动（切回虚拟化后恢复）");
                     if auto_scroll != state.tabs[index].auto_scroll {
                         state.tabs[index].auto_scroll = auto_scroll;
+                    }
+                    ui.add_space(8.0);
+                    // 虚拟化（默认）/ 选择模式切换：选择模式用单个可选 Label 承载整块日志。
+                    let selectable = state.tabs[index].view.is_selectable();
+                    let select_resp = widgets::secondary_button(
+                        ui,
+                        if selectable { "退出选择" } else { "选择文本" },
+                    );
+                    let select_clicked = select_resp.clicked();
+                    let _ = select_resp.on_hover_text(
+                        "选择文本：整块日志可选择（可跨行选择，Ctrl+C 复制）；选择模式下自动滚动暂停",
+                    );
+                    if select_clicked {
+                        state.tabs[index].set_selectable(!selectable);
                     }
                     ui.add_space(8.0);
                     let copied_recently = state.tabs[index]
@@ -623,6 +692,20 @@ where
                         state.tabs[index].mark_copied();
                     }
                 });
+                if state.tabs[index].view.is_selectable()
+                    && state.tabs[index].view.is_selection_frozen()
+                    && !state.tabs[index].cached_lines.is_empty()
+                {
+                    // 冻结提示（中性文案，不新增弹窗）：仅在「选择模式且已实际冻结
+                    // 非空日志」时提示；空日志/尚未冻结时不显示误导性的「已冻结」。
+                    ui.add_space(2.0);
+                    widgets::wrapped_label(
+                        ui,
+                        "已冻结选择时的日志；退出选择后更新",
+                        theme.text_secondary,
+                        theme.font_small,
+                    );
+                }
             } else if let Some(notice) = state.notice.as_deref() {
                 widgets::wrapped_label(ui, notice, theme.text_secondary, theme.font_body);
             }
@@ -663,39 +746,22 @@ where
                 );
                 return;
             }
-            let tab = &state.tabs[index];
+            let tab = &mut state.tabs[index];
             if tab.cached_lines.is_empty() && log.is_some_and(|log| log.entries.is_empty()) {
                 ui.add_space(4.0);
                 widgets::wrapped_label(ui, "该任务暂无日志", theme.text_secondary, theme.font_body);
                 return;
             }
 
-            let mono = egui::FontId::monospace(theme.font_mono.max(11.0));
-            // `ScrollArea` id 按任务区分：每个 Tab 保留自己的滚动位置。
-            egui::ScrollArea::vertical()
-                .id_salt(("task-log-scroll", tab.task_id()))
-                .auto_shrink([false, false])
-                .stick_to_bottom(tab.auto_scroll)
-                .show(ui, |ui| {
-                    for line in &tab.cached_lines {
-                        let mut job = egui::text::LayoutJob::default();
-                        if line.spans.is_empty() {
-                            job.append(
-                                &line.text,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: mono.clone(),
-                                    color: line.color,
-                                    ..Default::default()
-                                },
-                            );
-                        } else {
-                            append_highlighted(&mut job, &line.text, &line.spans, &mono, theme);
-                        }
-                        job.wrap.max_width = ui.available_width();
-                        ui.label(job);
-                    }
-                });
+            // 滚动区 id 按任务区分：每个 Tab 保留自己的滚动位置；视图模式再派生不同
+            // 后缀，选择模式不会清掉虚拟化模式的滚动位置（切回即恢复）。
+            tab.view.show(
+                ui,
+                theme,
+                &tab.cached_lines,
+                tab.auto_scroll,
+                ("task-log-scroll", task_id.as_str()),
+            );
         });
 
     if !window_open {
@@ -990,11 +1056,16 @@ mod tests {
         let with_stage = entry(QueueLogLevel::Output, "开始编码", "编码");
         let lines = vec![LogLineView {
             text: with_stage.text.clone(),
+            time_text: with_stage.time_text.clone(),
+            stage: with_stage.stage.clone(),
             color: log_line_color(Theme::dark(), &with_stage),
             is_error: false,
             spans: highlight_spans(&with_stage.text),
         }];
         assert_eq!(log_text(&lines), "开始编码");
+        // 时间/阶段仅随行缓存保留，显示（与复制）仍是 3FUI 的原始文本。
+        assert_eq!(lines[0].time_text, "12:00:00");
+        assert_eq!(lines[0].stage, "编码");
     }
 
     #[test]
@@ -1368,6 +1439,362 @@ mod tests {
         );
         // 窗口标题跟随激活 Tab。
         assert!(texts.iter().any(|text| text.contains("任务日志 - 任务 B")));
+    }
+
+    #[test]
+    fn view_mode_defaults_to_virtualized_and_is_per_tab() {
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        state.open_task("b");
+        assert!(!state.tabs[0].view.is_selectable(), "默认虚拟化");
+        assert!(!state.tabs[1].view.is_selectable());
+        assert!(state.tabs[0].auto_scroll, "默认自动滚动");
+        // 只把 b 切到选择模式 / 关闭自动滚动：a 不受影响。
+        state.tabs[1].set_selectable(true);
+        state.tabs[1].auto_scroll = false;
+        assert!(!state.tabs[0].view.is_selectable());
+        assert!(state.tabs[0].auto_scroll);
+        assert!(state.tabs[1].view.is_selectable());
+        assert!(!state.tabs[1].auto_scroll);
+        state.activate("a");
+        assert!(!state.tabs[0].view.is_selectable());
+    }
+
+    #[test]
+    fn selectable_mode_renders_all_lines_as_one_text_and_keeps_auto_scroll_setting() {
+        let logs = HashMap::from([(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                1,
+                vec![
+                    entry(QueueLogLevel::Output, "line-1", ""),
+                    entry(QueueLogLevel::Output, "line-2", ""),
+                    entry(QueueLogLevel::Error, "line-3", ""),
+                ],
+            ),
+        )]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        // 默认虚拟化：逐行 Label。
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(texts.iter().any(|text| text == "line-1"));
+        assert!(texts.iter().any(|text| text == "line-3"));
+        // 选择模式：单个可选 Label 承载全部行（跨行选择 + Ctrl+C 的基础）。
+        state.tabs[0].set_selectable(true);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        let full = "line-1\nline-2\nline-3";
+        assert!(
+            texts.iter().any(|text| text == full),
+            "选择模式应渲染整块文本：{texts:#?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "line-1"),
+            "选择模式不再逐行渲染"
+        );
+        assert!(state.tabs[0].view.is_selection_frozen());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "已冻结选择时的日志；退出选择后更新"),
+            "选择模式应显示冻结提示"
+        );
+        // 「自动滚动到底部」用户设置不被选择模式改写（暂停的是生效逻辑，切回即恢复）。
+        assert!(state.tabs[0].auto_scroll);
+        state.tabs[0].set_selectable(false);
+        assert!(state.tabs[0].auto_scroll);
+        assert!(!state.tabs[0].view.is_selection_frozen());
+    }
+
+    #[test]
+    fn selectable_mode_freezes_log_snapshot_and_refreshes_on_exit() {
+        let mut logs = HashMap::from([(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                1,
+                vec![
+                    entry(QueueLogLevel::Output, "old-1", ""),
+                    entry(QueueLogLevel::Output, "old-2", ""),
+                ],
+            ),
+        )]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 2);
+        assert!(texts.iter().any(|text| text == "old-1"));
+
+        // 进入选择模式：首帧按当前行缓存冻结。
+        state.tabs[0].set_selectable(true);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(state.tabs[0].view.is_selection_frozen());
+        let builds = state.tabs[0].view.selection_builds();
+        assert!(texts.iter().any(|text| text == "old-1\nold-2"));
+        assert!(texts
+            .iter()
+            .any(|text| text == "已冻结选择时的日志；退出选择后更新"));
+
+        // 冻结后日志追加 2 条（version 提升）：不重建 cached_lines / 整块 Job，不渲染新行。
+        logs.insert(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                2,
+                vec![
+                    entry(QueueLogLevel::Output, "old-1", ""),
+                    entry(QueueLogLevel::Output, "old-2", ""),
+                    entry(QueueLogLevel::Output, "new-1", ""),
+                    entry(QueueLogLevel::Output, "new-2", ""),
+                ],
+            ),
+        );
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(
+            state.tabs[0].line_count(),
+            2,
+            "冻结期间不得重建 cached_lines"
+        );
+        assert_eq!(
+            state.tabs[0].view.selection_builds(),
+            builds,
+            "冻结期间不得重建整块 LayoutJob"
+        );
+        assert!(
+            texts.iter().any(|text| text == "old-1\nold-2"),
+            "选择内容保持进入时快照"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("new-1")),
+            "冻结期间不显示追加的新行"
+        );
+
+        // 退出选择：本次（下一帧）重建即刷新到最新 4 行，提示消失。
+        state.tabs[0].set_selectable(false);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 4, "退出后一次性刷新到最新");
+        assert!(!state.tabs[0].view.is_selectable());
+        assert!(!state.tabs[0].view.is_selection_frozen());
+        assert!(texts.iter().any(|text| text == "new-2"));
+        assert!(!texts
+            .iter()
+            .any(|text| text == "已冻结选择时的日志；退出选择后更新"));
+    }
+
+    #[test]
+    fn display_mode_change_while_frozen_keeps_selection_snapshot() {
+        let logs = HashMap::from([(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                1,
+                vec![
+                    entry(QueueLogLevel::Output, "out-1", ""),
+                    entry(QueueLogLevel::Error, "err-1", ""),
+                ],
+            ),
+        )]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        state.tabs[0].set_selectable(true);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(state.tabs[0].view.is_selection_frozen());
+        let builds = state.tabs[0].view.selection_builds();
+        assert!(texts.iter().any(|text| text == "out-1\nerr-1"));
+
+        // 选择模式中切换显示模式（工具栏仍可操作）：invalidate 保留冻结快照。
+        state.tabs[0].mode = LogDisplayMode::ErrorsOnly;
+        state.tabs[0].invalidate();
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(state.tabs[0].view.is_selection_frozen());
+        assert_eq!(state.tabs[0].view.selection_builds(), builds);
+        assert_eq!(state.tabs[0].line_count(), 2, "冻结期间保留已冻结的渲染行");
+        assert!(
+            texts.iter().any(|text| text == "out-1\nerr-1"),
+            "冻结内容不因显示模式变化而改变"
+        );
+
+        // 退出后按新显示模式重建（仅错误行）。
+        state.tabs[0].set_selectable(false);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 1);
+        assert!(texts.iter().any(|text| text == "err-1"));
+        assert!(!texts.iter().any(|text| text == "out-1"));
+    }
+
+    #[test]
+    fn selectable_mode_on_empty_log_waits_for_data_without_panic() {
+        let mut logs = HashMap::from([("a".to_owned(), log_ui("a", "任务 A", 0, Vec::new()))]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        state.tabs[0].set_selectable(true);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 0);
+        assert!(texts.iter().any(|text| text == "该任务暂无日志"));
+        assert!(
+            !state.tabs[0].view.is_selection_frozen(),
+            "空态未进入日志视图，不应冻结"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "已冻结选择时的日志；退出选择后更新"),
+            "空日志进入选择模式不应显示「已冻结」误导提示"
+        );
+
+        // 日志到达：允许一次重建后冻结（不会一直空白）。
+        logs.insert(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                1,
+                vec![
+                    entry(QueueLogLevel::Output, "late-1", ""),
+                    entry(QueueLogLevel::Output, "late-2", ""),
+                ],
+            ),
+        );
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 2);
+        assert!(state.tabs[0].view.is_selection_frozen());
+        assert!(texts.iter().any(|text| text == "late-1\nlate-2"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "已冻结选择时的日志；退出选择后更新"),
+            "数据到达并实际冻结后应显示冻结提示"
+        );
+        let builds = state.tabs[0].view.selection_builds();
+
+        // 之后的追加仍保持冻结。
+        logs.insert(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                2,
+                vec![
+                    entry(QueueLogLevel::Output, "late-1", ""),
+                    entry(QueueLogLevel::Output, "late-2", ""),
+                    entry(QueueLogLevel::Output, "late-3", ""),
+                ],
+            ),
+        );
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert_eq!(state.tabs[0].line_count(), 2);
+        assert_eq!(state.tabs[0].view.selection_builds(), builds);
+        assert!(!texts.iter().any(|text| text.contains("late-3")));
+    }
+
+    #[test]
+    fn log_cache_follows_trimmed_entries_and_ui_limit() {
+        let mut tab = LogTab::new("a".to_owned());
+        let full: Vec<_> = (0..600)
+            .map(|index| entry(QueueLogLevel::Output, &format!("line-{index}"), ""))
+            .collect();
+        let log = log_ui("a", "任务 A", 10, full);
+        let started = Instant::now();
+        tab.rebuild(Some(&log), None, Theme::dark());
+        let elapsed = started.elapsed();
+        assert_eq!(tab.line_count(), 600, "UI 按引擎给出的条数缓存，不额外截断");
+        assert_eq!(tab.cached_lines[599].text, "line-599");
+        // 日志裁剪（上限/进度上限）：structure_version 递增后 UI 缓存跟随收缩。
+        let mut trimmed = log_ui(
+            "a",
+            "任务 A",
+            11,
+            (0..100)
+                .map(|index| entry(QueueLogLevel::Output, &format!("line-{index}"), ""))
+                .collect(),
+        );
+        trimmed.structure_version = 2;
+        tab.rebuild(Some(&trimmed), None, Theme::dark());
+        assert_eq!(tab.line_count(), 100);
+        assert_eq!(tab.cached_lines[99].text, "line-99");
+        eprintln!("[queue_log] 600 行重建缓存：{elapsed:?}");
+    }
+
+    #[test]
+    fn theme_switch_rebuilds_line_colors() {
+        let mut tab = LogTab::new("a".to_owned());
+        let log = log_ui(
+            "a",
+            "任务 A",
+            1,
+            vec![entry(QueueLogLevel::Output, "hello", "")],
+        );
+        tab.rebuild(Some(&log), None, Theme::dark());
+        assert_eq!(tab.cached_lines[0].color, Theme::dark().text);
+        tab.rebuild(Some(&log), None, Theme::light());
+        assert_eq!(tab.cached_lines[0].color, Theme::light().text);
+        assert_eq!(tab.cached_theme, Some(Theme::light()));
+    }
+
+    #[test]
+    fn empty_time_stage_and_long_line_render_without_panic() {
+        let long = "x".repeat(20_000);
+        let entries = vec![
+            QueueLogEntryUi {
+                time_text: String::new(),
+                stage: String::new(),
+                text: "no-timestamp".to_owned(),
+                level: QueueLogLevel::Output,
+                is_error: false,
+            },
+            QueueLogEntryUi {
+                time_text: "12:00:00".to_owned(),
+                stage: "编码".to_owned(),
+                text: long.clone(),
+                level: QueueLogLevel::Output,
+                is_error: false,
+            },
+        ];
+        let logs = HashMap::from([("a".to_owned(), log_ui("a", "任务 A", 1, entries))]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        // 虚拟化：超长行不换行（固定行高），单行文本仍完整。
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(texts.iter().any(|text| text == "no-timestamp"));
+        assert!(
+            texts.iter().any(|text| text == &long),
+            "虚拟化模式长行不换行、不丢文本"
+        );
+        // 选择模式：同样不 panic 且完整。
+        state.tabs[0].set_selectable(true);
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(texts.iter().any(|text| text.starts_with("no-timestamp\n")));
+        assert!(texts.iter().any(|text| text.contains(&long)));
+    }
+
+    #[test]
+    fn fifty_thousand_lines_rebuild_cache_is_bounded() {
+        let entries: Vec<_> = (0..50_000)
+            .map(|index| QueueLogEntryUi {
+                time_text: "12:00:00".to_owned(),
+                stage: "编码".to_owned(),
+                text: format!("frame={index:>6} fps= 25 q=28.0 size= {index:>6}KiB"),
+                level: QueueLogLevel::Output,
+                is_error: false,
+            })
+            .collect();
+        let log = log_ui("big", "大日志", 1, entries);
+        let mut tab = LogTab::new("big".to_owned());
+        let started = Instant::now();
+        tab.rebuild(Some(&log), None, Theme::dark());
+        let rebuild = started.elapsed();
+        assert_eq!(tab.line_count(), 50_000);
+        // 渲染（虚拟化）在 log_view 单测中验证只布局可见行；这里只保证长日志缓存
+        // 重建不会出现平方级退化。
+        assert!(
+            rebuild < Duration::from_secs(10),
+            "5 万行重建缓存耗时过高：{rebuild:?}"
+        );
+        eprintln!("[queue_log] 5 万行重建渲染缓存：{rebuild:?}");
     }
 
     #[test]

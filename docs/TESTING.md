@@ -165,7 +165,7 @@ scripts/screenshot.sh --all docs/screenshots
 
 11 个滤镜弹窗（参数面板「画面帧」页）的截图由 demo 注入单独生成（非 `--all` 页面矩阵）：
 `FREEFUI_DIALOG_DEMO=<key> freefui --screenshot docs/screenshots/dialog-<key>.png --page preset-panel/frame`，
-现有 `dialog-*.png` 共 11 张。
+现有 `dialog-*.png` 共 13 张。
 
 **浅色主题截图（v0.4.3，6 张）**：`theme-light-{start,queue,param-quality,settings,tools-quality,monitor}.png`
 （`FREEFUI_DATA_DIR=<独立目录>` 下 `Settings.json` 设 `"theme":"light","scale":1.0` 后逐页截图；
@@ -208,17 +208,17 @@ FREEFUI_SCREENSHOT_SIZE=1184x661 scripts/screenshot.sh artifacts/screenshots/u6-
 ```
 
 记录：二进制体积、截图模式启动耗时、以上命令是否全绿。
-> **v0.7.0 验收基线**：`test --workspace` **1139 passed / 0 failed / 6 ignored**；
+> **v0.7.1 验收基线**：`test --workspace` **1175 passed / 0 failed / 6 ignored**；
 > `fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；e2e 7 段全绿；release 二进制
-> **44,439,800 字节（≈42.38 MiB）**（`FreeFUI 0.7.0`），`--self-test` **7.5s** 全通过；
-> 截图矩阵 **40 页**（深色）+ **6 张浅色**（中性数据目录、`/usr/bin/ffmpeg` 重拍）。其余数字为历史基线。
+> **44,529,312 字节（≈42.47 MiB）**（`FreeFUI 0.7.1`），`--self-test` **7.5s** 全通过；
+> 截图矩阵 **40 页**（深色）+ **6 张浅色** + **13 张滤镜弹窗**（中性数据目录、`/usr/bin/ffmpeg` 重拍）。其余数字为历史基线。
 若 release 构建因**团队其他成员未提交的 WIP** 失败，记录具体错误文件并在其提交后重试（不要修改他人代码来绕过）。
 
 ## 7. W3 队列持久化/恢复/断开验收（v0.4.0 已完成；v0.6.2 全量回归）
 
-> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.7.0**（上游 6.6.8 对齐：基准测试/预设保存/音频色彩/UI）全量回归为
-> `test --workspace` **1139 passed / 0 failed / 6 ignored**、fmt 0 diff、clippy 0、e2e 7 段全绿、
-> release 二进制 **44,439,800 字节（≈42.38 MiB）**、release `--self-test` **7.5s** 全通过、40 页深色 + 6 张浅色截图。
+> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.7.1**（日志视图/二级窗口样式/布局回归工具）全量回归为
+> `test --workspace` **1175 passed / 0 failed / 6 ignored**、fmt 0 diff、clippy 0、e2e 7 段全绿、
+> release 二进制 **44,529,312 字节（≈42.47 MiB）**、release `--self-test` **7.5s** 全通过、40 页深色 + 6 张浅色 + 13 张弹窗截图。
 
 ### 7.1 自动化（无头）
 
@@ -238,7 +238,7 @@ scripts/cargo.sh test -p freefui-ui --lib
 # Detach 停读管道/不杀子进程/Drop 安全/幂等（真实 sh 子进程）
 scripts/cargo.sh test -p freefui-platform --test process_contract
 
-# 总回归（含 W3/U1/U2/U3/U4/U5/U6/C4/C7/C5 + L1）：1139 passed / 0 failed / 6 ignored（v0.7.0）
+# 总回归（含 W3/U1/U2/U3/U4/U5/U6/C4/C7/C5 + L1）：1175 passed / 0 failed / 6 ignored（v0.7.1）
 scripts/cargo.sh test --workspace
 ```
 
@@ -642,6 +642,27 @@ FREEFUI_BACKEND=x11 scripts/screenshot.sh artifacts/screenshots/v065-queue.png -
 - **队列交互**：多选定位分类/异步/失败明细；复制命令行单换行+计数；右键未选中先选中（ui 单测）。
 - **全量回归**：test **970 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release/self-test、40 页矩阵 + 6 浅色。
 
+### 16.12 v0.7.1：日志视图 / 二级窗口 / 布局回归工具
+
+```bash
+./scripts/layout-regression.sh                      # B1：150 次渲染矩阵
+scripts/cargo.sh test -p freefui-ui layout_probe    # B1：越界断言 + 敏感度
+scripts/cargo.sh test -p freefui-ui queue_log       # B2：虚拟化/选择/冻结/性能
+scripts/cargo.sh test -p freefui-ui widgets::tests::secondary_window  # B3：入场动画
+scripts/cargo.sh test --workspace
+```
+
+验收项：
+- **B1**：15 个参数页 × 5 窗口（1184×661…1920×1080）× 缩放 1.0/1.25，断言参数控件不越水平视口；
+  预设管理行 B、音频质量行、质量参数行回归；敏感度用例证明越界会失败。仅 `cfg(test)`。
+- **B2**：日志默认虚拟化（5 万行只布局可见行；实测 3 帧 ~8ms）；「选择文本」跨行选择 + Ctrl+C；
+  选择模式冻结快照，追加日志不丢选区；`AlwaysVisible` 滚动条固定宽度，50k 冻结帧 2–4 帧 <300ms；
+  退出后刷新到最新；空日志/长行/多 Tab/主题/滚动回归。
+- **B3**：二级窗口统一 Frame/标题/尺寸 + 0.15s 淡入 8px 滑入；`animations=false` 立即完成；
+  迁移日志/查看参数/13 滤镜/教程/质量图表/基准确认；关闭重开重播。
+- **附加**：`docs/TESTING.md` §19 记录 B1 未覆盖项（自定义参数子页、非参数页、弹窗展开态、浅色主题）。
+- **全量回归**：1175 passed / 0 failed / 6 ignored、fmt/clippy 0、e2e 7 段、release/self-test。
+
 ### 16.11 v0.7.0：上游 6.6.8 对齐（基准测试 / 预设保存 / 音频色彩 / UI）
 
 ```bash
@@ -780,3 +801,44 @@ cargo build --release -p freefui-app
 FREEFUI_PREPARE_QUEUE_DEMO=1 FREEFUI_PREPARE_QUEUE_DEMO_DIR=artifacts/demo-media \
   DISPLAY=:0 ./target/debug/freefui --screenshot docs/screenshots/queue-after-add.png --page prepare
 ```
+
+## 19. 布局越界自动回归（B1）
+
+把「窄窗/高缩放参数控件被挤出水平视口」（如 t6 F1 预设行按钮、F3 音频行裁切）从人工看截图
+变成 headless 断言；不依赖显示器/GPU/真实 ffmpeg。
+
+```bash
+scripts/layout-regression.sh
+# 等价的单项命令：
+scripts/cargo.sh test -p freefui-ui --lib layout_probe -- --nocapture
+```
+
+机制（`crates/ui/src/layout_probe.rs`，仅 `#[cfg(test)]` 引入）：
+
+- 线程局部记录器：测试内启用后，`widgets` 的 `text_field` / `editable_combo` /
+  `secondary_button` / `labeled_row` 记录自身 rect 与当时的水平视口（`Ui::clip_rect()`）；
+  未启用时不产生记录，不影响其他测试。表格行内控件不记录（避免横向滚动误报）。
+- 逐页 harness：`AppState` + 临时 `DataPaths`，复刻 app 外壳几何（标题栏 42 + 一级导航 200），
+  渲染 15 个参数面板子页（含预设管理）。
+- 断言：控件 rect 不超出水平视口；垂直越界允许（参数页纵向滚动是正常行为）。
+  失败信息包含页面 / 窗口尺寸 / 缩放 / 控件标识 / rect / 视口。
+
+矩阵与被覆盖页：
+
+| 维度 | 取值 |
+| --- | --- |
+| 窗口（逻辑点） | 1184×661、1280×800、1280×960、1440×900、1920×1080 |
+| `ui.scale` | 1.0、1.25 |
+| 参数页 | 15 个子页全部渲染；除「自定义参数」默认说明子页外，每页至少断言一个已记录控件 |
+
+命名回归：预设管理行 B（覆盖保存当前 / 名称框 / 变更名称）@1184×661；音频质量两行
+@1184×661、1280×960；视频质量参数行 @1184×661（均含缩放 1.0/1.25）。
+
+敏感度证明（测试内置，不需要手改代码）：`probe_flags_controls_pushed_out_of_narrow_viewport`
+在 160px 视口里放 6 个不换行按钮，断言记录器报越界且报告含页面/rect/视口；
+`probe_reports_real_page_overflow_below_min_window_width` 把质量页放进低于 `MIN_INNER_SIZE`
+的 800×661 视口，断言真实页面/harness 同样能报越界。
+
+未覆盖项：`custom-args` 默认「自定义参数说明」子页只有说明文本（无探针控件类型），
+其余 3 个子页切换状态是页面私有 egui 临时数据，harness 无法注入，故该页只渲染不产生控件断言；
+弹窗/下拉展开态、字体族差异、浅色主题不在本探针矩阵内（截图验收仍负责这些）。

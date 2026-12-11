@@ -435,11 +435,10 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
 fn chapter_tutorial_window(ui: &egui::Ui, open: &mut bool) {
     let mut visible = *open;
     let mut close_clicked = false;
-    egui::Window::new("教程")
+    widgets::secondary_window(egui::Id::unique("freefui-chapter-tutorial-window"), "教程")
         .open(&mut visible)
-        .collapsible(false)
         .resizable(true)
-        .default_width(640.0)
+        .default_size(egui::vec2(640.0, 420.0))
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(420.0)
@@ -1098,5 +1097,26 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn chapter_tutorial_window_renders_headless_with_secondary_style() {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut open = true;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                chapter_tutorial_window(ui, &mut open);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(open, "无输入时教程窗口应保持打开");
     }
 }

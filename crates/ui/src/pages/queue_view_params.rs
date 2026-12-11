@@ -116,131 +116,132 @@ pub fn show(
         return outcome;
     }
     let mut open = state.open;
-    egui::Window::new(window_title(state, task))
-        .id(egui::Id::unique("freefui-queue-params-window"))
-        .open(&mut open)
-        // 3FUI `Form_v6_编码队列_查看参数` ClientSize 742×537：左参数总览 370 + 右命令行 372。
-        .fixed_size(egui::vec2(742.0, 537.0))
-        .resizable(false)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            let Some(task) = task else {
-                // 3FUI 窗口以打开时的快照构造；任务被移除后不再显示内容。
-                return;
-            };
-            // 3FUI 双栏：左「参数总览」370 宽 + 右「实际命令行」372 宽，各列底部复制按钮。
-            let column_height = (ui.available_height() - 6.0).max(120.0);
-            ui.horizontal_top(|ui| {
-                let left_width = 370.0_f32.min((ui.available_width() - 8.0) * 0.5);
-                let right_width = (ui.available_width() - left_width - 8.0).max(240.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(left_width);
-                        ui.horizontal(|ui| {
-                            widgets::section_title(ui, "参数总览");
+    widgets::secondary_window(
+        egui::Id::unique("freefui-queue-params-window"),
+        window_title(state, task),
+    )
+    .open(&mut open)
+    // 3FUI `Form_v6_编码队列_查看参数` ClientSize 742×537：左参数总览 370 + 右命令行 372。
+    .fixed_size(egui::vec2(742.0, 537.0))
+    .resizable(false)
+    .show(ctx, |ui| {
+        let Some(task) = task else {
+            // 3FUI 窗口以打开时的快照构造；任务被移除后不再显示内容。
+            return;
+        };
+        // 3FUI 双栏：左「参数总览」370 宽 + 右「实际命令行」372 宽，各列底部复制按钮。
+        let column_height = (ui.available_height() - 6.0).max(120.0);
+        ui.horizontal_top(|ui| {
+            let left_width = 370.0_f32.min((ui.available_width() - 8.0) * 0.5);
+            let right_width = (ui.available_width() - left_width - 8.0).max(240.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_width, column_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left_width);
+                    ui.horizontal(|ui| {
+                        widgets::section_title(ui, "参数总览");
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("queue-params-overview-scroll")
+                        .auto_shrink([false, false])
+                        .max_height((column_height - 36.0).max(80.0))
+                        .show(ui, |ui| {
+                            let overview = overview_lines(&task.parameter_overview);
+                            if overview.is_empty() {
+                                widgets::wrapped_label(
+                                    ui,
+                                    "没有可显示的任务参数",
+                                    theme.text_secondary,
+                                    theme.font_small,
+                                );
+                            } else {
+                                for line in overview {
+                                    widgets::wrapped_label(
+                                        ui,
+                                        line.to_owned(),
+                                        overview_line_color(theme, line),
+                                        theme.font_small,
+                                    );
+                                }
+                            }
                         });
-                        egui::ScrollArea::vertical()
-                            .id_salt("queue-params-overview-scroll")
-                            .auto_shrink([false, false])
-                            .max_height((column_height - 36.0).max(80.0))
-                            .show(ui, |ui| {
-                                let overview = overview_lines(&task.parameter_overview);
-                                if overview.is_empty() {
-                                    widgets::wrapped_label(
-                                        ui,
-                                        "没有可显示的任务参数",
-                                        theme.text_secondary,
-                                        theme.font_small,
-                                    );
-                                } else {
-                                    for line in overview {
-                                        widgets::wrapped_label(
-                                            ui,
-                                            line.to_owned(),
-                                            overview_line_color(theme, line),
-                                            theme.font_small,
+                    ui.add_space(4.0);
+                    let copied_recently = state.copied_recently();
+                    if queue_params_button(
+                        ui,
+                        if copied_recently {
+                            "已复制参数总览"
+                        } else {
+                            "复制参数总览"
+                        },
+                        left_width - 8.0,
+                    )
+                    .clicked()
+                    {
+                        ctx.copy_text(task.parameter_overview.clone());
+                        state.mark_copied();
+                    }
+                },
+            );
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_width, column_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(right_width);
+                    widgets::section_title(ui, "实际命令行");
+                    egui::ScrollArea::both()
+                        .id_salt("queue-params-command-scroll")
+                        .auto_shrink([false, false])
+                        .max_height((column_height - 36.0).max(80.0))
+                        .show(ui, |ui| {
+                            if task.command_line.trim().is_empty() {
+                                widgets::wrapped_label(
+                                    ui,
+                                    "没有可显示的命令行快照",
+                                    theme.text_secondary,
+                                    theme.font_small,
+                                );
+                            } else {
+                                let mono = egui::FontId::monospace(theme.font_mono.max(11.0));
+                                egui::Frame::NONE
+                                    .fill(theme.input_bg)
+                                    .corner_radius(theme.corner_md())
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&task.command_line)
+                                                    .font(mono)
+                                                    .color(theme.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
                                         );
-                                    }
-                                }
-                            });
-                        ui.add_space(4.0);
-                        let copied_recently = state.copied_recently();
-                        if queue_params_button(
-                            ui,
-                            if copied_recently {
-                                "已复制参数总览"
-                            } else {
-                                "复制参数总览"
-                            },
-                            left_width - 8.0,
-                        )
-                        .clicked()
-                        {
-                            ctx.copy_text(task.parameter_overview.clone());
-                            state.mark_copied();
-                        }
-                    },
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(right_width);
-                        widgets::section_title(ui, "实际命令行");
-                        egui::ScrollArea::both()
-                            .id_salt("queue-params-command-scroll")
-                            .auto_shrink([false, false])
-                            .max_height((column_height - 36.0).max(80.0))
-                            .show(ui, |ui| {
-                                if task.command_line.trim().is_empty() {
-                                    widgets::wrapped_label(
-                                        ui,
-                                        "没有可显示的命令行快照",
-                                        theme.text_secondary,
-                                        theme.font_small,
-                                    );
-                                } else {
-                                    let mono = egui::FontId::monospace(theme.font_mono.max(11.0));
-                                    egui::Frame::NONE
-                                        .fill(theme.input_bg)
-                                        .corner_radius(theme.corner_md())
-                                        .inner_margin(egui::Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&task.command_line)
-                                                        .font(mono)
-                                                        .color(theme.text),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                        });
-                                }
-                            });
-                        ui.add_space(4.0);
-                        let copied_recently = state.copied_recently();
-                        if queue_params_button(
-                            ui,
-                            if copied_recently {
-                                "已复制实际命令行"
-                            } else {
-                                "复制实际命令行"
-                            },
-                            right_width - 8.0,
-                        )
-                        .clicked()
-                        {
-                            ctx.copy_text(task.command_line.clone());
-                            state.mark_copied();
-                        }
-                    },
-                );
-            });
+                                    });
+                            }
+                        });
+                    ui.add_space(4.0);
+                    let copied_recently = state.copied_recently();
+                    if queue_params_button(
+                        ui,
+                        if copied_recently {
+                            "已复制实际命令行"
+                        } else {
+                            "复制实际命令行"
+                        },
+                        right_width - 8.0,
+                    )
+                    .clicked()
+                    {
+                        ctx.copy_text(task.command_line.clone());
+                        state.mark_copied();
+                    }
+                },
+            );
         });
+    });
     state.open = open;
     if !open {
         state.close();
@@ -292,5 +293,36 @@ mod tests {
         assert!(state.copied_recently());
         state.close();
         assert!(!state.open);
+    }
+
+    #[test]
+    fn window_renders_headless_with_secondary_style() {
+        let ctx = egui::Context::default();
+        Theme::dark().apply(&ctx, 1.0);
+        let mut state = ParamsViewState::default();
+        state.open_task("task-1");
+        let task = QueueTaskUi {
+            id: "task-1".to_owned(),
+            name: "任务一".to_owned(),
+            parameter_overview: "视频编码器：libx264\n警告：没有指定输出容器".to_owned(),
+            command_line: "ffmpeg -i in.mkv out.mp4".to_owned(),
+            ..QueueTaskUi::default()
+        };
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            // 二级窗口是 ctx 级 Area（不在根 Ui 内），用 run_pass 直接驱动两帧。
+            let mut output = ctx.run_pass(input, |ctx| {
+                let outcome = show(ctx, Theme::dark(), &mut state, Some(&task));
+                assert!(!outcome.closed, "窗口应保持打开");
+            });
+            output.textures_delta.clear();
+        }
+        assert!(state.open, "无输入时窗口应保持打开");
     }
 }

@@ -687,30 +687,32 @@ fn render_benchmark_confirm(state: &mut AppState, ui: &egui::Ui) {
     let resolution = state.benchmark.resolution();
     let theme = state.theme;
     let mut action: Option<bool> = None;
-    egui::Window::new("确认基准测试")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ui.ctx(), |ui| {
-            widgets::wrapped_label(
-                ui,
-                format!(
-                    "确认使用当前视频参数测试 {}（{}×{}）？测试约 10 秒，输出直接丢弃不写入文件。",
-                    resolution.label, resolution.width, resolution.height
-                ),
-                theme.text,
-                theme.font_body,
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("开始测试").clicked() {
-                    action = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    action = Some(false);
-                }
-            });
+    widgets::secondary_window(
+        egui::Id::unique("freefui-benchmark-confirm-window"),
+        "确认基准测试",
+    )
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .show(ui.ctx(), |ui| {
+        widgets::wrapped_label(
+            ui,
+            format!(
+                "确认使用当前视频参数测试 {}（{}×{}）？测试约 10 秒，输出直接丢弃不写入文件。",
+                resolution.label, resolution.width, resolution.height
+            ),
+            theme.text,
+            theme.font_body,
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("开始测试").clicked() {
+                action = Some(true);
+            }
+            if ui.button("取消").clicked() {
+                action = Some(false);
+            }
         });
+    });
     match action {
         Some(true) => start_benchmark(state),
         Some(false) => state.benchmark.cancel_confirm(),

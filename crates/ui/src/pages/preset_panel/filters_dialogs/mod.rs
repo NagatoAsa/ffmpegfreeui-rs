@@ -254,14 +254,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     let mut window_open = true;
     let mut close = false;
 
-    egui::Window::new(kind.title())
-        .id(egui::Id::unique("freefui-filter-dialog"))
+    widgets::secondary_window(egui::Id::unique("freefui-filter-dialog"), kind.title())
         .open(&mut window_open)
-        .collapsible(false)
         .resizable(true)
         .default_size(kind.default_size())
-        .min_width(kind.min_size()[0])
-        .min_height(kind.min_size()[1])
+        .min_size(egui::vec2(kind.min_size()[0], kind.min_size()[1]))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
@@ -772,5 +769,35 @@ mod tests {
             Some(FilterDialogKind::MotionBlur)
         );
         assert_eq!(FilterDialogKind::from_env_key("nope"), None);
+    }
+
+    #[test]
+    fn dialog_window_renders_headless_with_secondary_style() {
+        use freefui_core::settings::{DataPaths, Settings};
+
+        let root = std::env::temp_dir().join(format!(
+            "freefui-filter-dialog-window-test-{}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        for kind in FilterDialogKind::ALL {
+            open(&state, kind);
+            assert!(is_open(), "弹窗应处于打开状态");
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |_ui| show(&ctx, &mut state));
+                output.textures_delta.clear();
+            }
+            close();
+            assert!(!is_open(), "关闭后应清空弹窗状态");
+        }
     }
 }

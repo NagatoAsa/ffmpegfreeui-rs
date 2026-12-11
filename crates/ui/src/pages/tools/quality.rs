@@ -2232,29 +2232,31 @@ fn render_overwrite_prompt(
         return;
     };
     let mut action: Option<u8> = None;
-    egui::Window::new("覆盖已有成绩")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.label(format!(
-                "检测到 {} 个已勾选项目已经有成绩，请选择是否覆盖已有对应成绩。",
-                prepared.existing
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if widgets::primary_button(ui, "确认覆盖").clicked() {
-                    action = Some(0);
-                }
-                if ui.button("不覆盖（只跑缺失项）").clicked() {
-                    action = Some(1);
-                }
-                if ui.button("取消").clicked() {
-                    action = Some(2);
-                }
-            });
-            let _ = snapshot;
+    widgets::secondary_window(
+        egui::Id::unique("freefui-quality-overwrite-window"),
+        "覆盖已有成绩",
+    )
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .show(ctx, |ui| {
+        ui.label(format!(
+            "检测到 {} 个已勾选项目已经有成绩，请选择是否覆盖已有对应成绩。",
+            prepared.existing
+        ));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::primary_button(ui, "确认覆盖").clicked() {
+                action = Some(0);
+            }
+            if ui.button("不覆盖（只跑缺失项）").clicked() {
+                action = Some(1);
+            }
+            if ui.button("取消").clicked() {
+                action = Some(2);
+            }
         });
+        let _ = snapshot;
+    });
     match action {
         Some(0) => {
             page.pending_run = None;
@@ -2671,72 +2673,74 @@ fn render_chart_window(
     theme: theme::Theme,
 ) {
     let mut open = page.show_chart;
-    egui::Window::new("质量评测图表")
-        .open(&mut open)
-        .default_size(egui::vec2(960.0, 560.0))
-        .min_width(720.0)
-        .min_height(420.0)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (index, label) in ["PSNR", "SSIM", "VMAF", "XPSNR"].iter().enumerate() {
-                    ui.selectable_value(&mut page.chart_metric, index, *label);
-                }
-                ui.add_space(12.0);
-                if ui.small_button("－").on_hover_text("缩小").clicked() {
-                    page.chart_zoom = (page.chart_zoom / 1.5).max(1.0);
-                    if page.chart_zoom <= 1.0 {
-                        page.chart_offset = 0.0;
-                    }
-                }
-                if ui.small_button("＋").on_hover_text("放大").clicked() {
-                    page.chart_zoom = (page.chart_zoom * 1.5).min(50.0);
-                }
-                if ui.small_button("重置").clicked() {
-                    page.chart_zoom = 1.0;
+    widgets::secondary_window(
+        egui::Id::unique("freefui-quality-chart-window"),
+        "质量评测图表",
+    )
+    .open(&mut open)
+    .default_size(egui::vec2(960.0, 560.0))
+    .min_size(egui::vec2(720.0, 420.0))
+    .show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            for (index, label) in ["PSNR", "SSIM", "VMAF", "XPSNR"].iter().enumerate() {
+                ui.selectable_value(&mut page.chart_metric, index, *label);
+            }
+            ui.add_space(12.0);
+            if ui.small_button("－").on_hover_text("缩小").clicked() {
+                page.chart_zoom = (page.chart_zoom / 1.5).max(1.0);
+                if page.chart_zoom <= 1.0 {
                     page.chart_offset = 0.0;
                 }
-                ui.label(
-                    egui::RichText::new(format!("{:.1}×（滚轮缩放 / 拖动平移）", page.chart_zoom))
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-            });
-            ui.add_space(4.0);
-            let metric = QUALITY_METRICS[page.chart_metric.min(3)];
-            let series: Vec<ChartSeries> = snapshot
-                .files
-                .iter()
-                .filter_map(|file| {
-                    let cell = &file.cells[metric_index(metric)];
-                    if cell.frames.len() < 2 {
-                        return None;
-                    }
-                    let name = Path::new(&file.path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| file.path.clone());
-                    Some((
-                        name,
-                        cell.summary.unwrap_or(f64::NAN),
-                        cell.frames.clone(),
-                        file.fps,
-                        file.start_seconds,
-                    ))
-                })
-                .collect();
-            if series.is_empty() {
-                widgets::wrapped_label(ui, "暂无帧级数据", theme.text_weak, theme.font_small);
-                return;
             }
-            multi_line_chart(
-                ui,
-                &series,
-                metric,
-                theme,
-                &mut page.chart_zoom,
-                &mut page.chart_offset,
+            if ui.small_button("＋").on_hover_text("放大").clicked() {
+                page.chart_zoom = (page.chart_zoom * 1.5).min(50.0);
+            }
+            if ui.small_button("重置").clicked() {
+                page.chart_zoom = 1.0;
+                page.chart_offset = 0.0;
+            }
+            ui.label(
+                egui::RichText::new(format!("{:.1}×（滚轮缩放 / 拖动平移）", page.chart_zoom))
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
             );
         });
+        ui.add_space(4.0);
+        let metric = QUALITY_METRICS[page.chart_metric.min(3)];
+        let series: Vec<ChartSeries> = snapshot
+            .files
+            .iter()
+            .filter_map(|file| {
+                let cell = &file.cells[metric_index(metric)];
+                if cell.frames.len() < 2 {
+                    return None;
+                }
+                let name = Path::new(&file.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.path.clone());
+                Some((
+                    name,
+                    cell.summary.unwrap_or(f64::NAN),
+                    cell.frames.clone(),
+                    file.fps,
+                    file.start_seconds,
+                ))
+            })
+            .collect();
+        if series.is_empty() {
+            widgets::wrapped_label(ui, "暂无帧级数据", theme.text_weak, theme.font_small);
+            return;
+        }
+        multi_line_chart(
+            ui,
+            &series,
+            metric,
+            theme,
+            &mut page.chart_zoom,
+            &mut page.chart_offset,
+        );
+    });
     page.show_chart = open;
 }
 
@@ -3430,5 +3434,80 @@ mod tests {
             .find(|item| !item.is_auto)
             .expect("应包含内置模型");
         assert_eq!(model_row_label(builtin), "vmaf_v1.0.16_3d0h");
+    }
+
+    #[test]
+    fn secondary_windows_render_headless_without_panic() {
+        let ctx = egui::Context::default();
+        let theme = theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        // 图表窗口需要至少 2 帧的逐帧数据才会画序列。
+        let snapshot = QualityRunSnapshot {
+            metrics: QUALITY_METRICS.to_vec(),
+            files: vec![QualityFileSnapshot {
+                path: "/tmp/dist.mkv".to_owned(),
+                state: QualityCellState::Done,
+                fps: 30.0,
+                start_seconds: 0.0,
+                cells: [
+                    QualityCellSnapshot {
+                        state: QualityCellState::Done,
+                        summary: Some(40.0),
+                        frames: vec![(0, 40.0), (1, 41.0), (2, 39.5)],
+                        ..QualityCellSnapshot::default()
+                    },
+                    QualityCellSnapshot::default(),
+                    QualityCellSnapshot::default(),
+                    QualityCellSnapshot::default(),
+                ],
+                ..QualityFileSnapshot::default()
+            }],
+            ..QualityRunSnapshot::default()
+        };
+        let mut chart_page = QualityPageState {
+            show_chart: true,
+            ..QualityPageState::default()
+        };
+        let mut overwrite_page = QualityPageState {
+            pending_run: Some(PreparedQualityRun {
+                job: QualityJob {
+                    reference: PathBuf::from("/tmp/ref.mkv"),
+                    reference_media: None,
+                    candidates: Vec::new(),
+                    metrics: Vec::new(),
+                    model: None,
+                    subsample: 1,
+                    pool: VmafPool::Mean,
+                    start: 0.0,
+                    duration: None,
+                    stats_dir: PathBuf::from("/tmp"),
+                    threads: None,
+                    vmaf_cuda: false,
+                },
+                commands: Vec::new(),
+                note: "AUTO".to_owned(),
+                existing: 1,
+            }),
+            ..QualityPageState::default()
+        };
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| {
+                render_chart_window(&ctx, &mut chart_page, &snapshot, theme);
+                render_overwrite_prompt(&ctx, &mut overwrite_page, &snapshot);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(chart_page.show_chart, "无输入时图表窗口应保持打开");
+        assert!(
+            overwrite_page.pending_run.is_some(),
+            "无输入时覆盖确认应保持待确认"
+        );
     }
 }

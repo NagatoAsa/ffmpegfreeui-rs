@@ -12,6 +12,7 @@
 //! - 页面容器：[`page_scroll`]、[`card`]、[`section_title`]、[`page_header`]；
 //! - 浮层：[`show_notifications`]（浮动通知）、[`show_confirm_modal`]（暗色确认模态）、
 //!   [`floating_tip`]；
+//! - 二级窗口：[`secondary_window`]（统一 Frame/标题样式 + 淡入/滑入入场，B3）；
 //! - 按钮与标记：[`primary_button`]、[`secondary_button`]、[`danger_button`]、
 //!   [`toolbar_button`]、[`chip`]。
 
@@ -251,6 +252,16 @@ pub fn labeled_row<'a>(
     if let Some(tooltip) = label.tooltip {
         row_response = row_response.on_hover_text(tooltip);
     }
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        crate::layout_probe::KIND_LABELED_ROW,
+        || match label.param {
+            Some(param) => format!("{}（{param}）", label.text),
+            None => label.text.to_owned(),
+        },
+        &row_response,
+        ui,
+    );
     row_response
 }
 
@@ -263,20 +274,29 @@ pub fn text_field(
     width: f32,
 ) -> egui::Response {
     let theme = theme(ui);
-    ui.push_id(id_salt, |ui| {
-        // 小窗口下不让固定宽度把卡片撑出右边界。
-        let width = width.min(ui.available_width()).max(48.0);
-        input_scope(ui, |ui| {
-            ui.add_sized(
-                egui::vec2(width, theme.control_height),
-                egui::TextEdit::singleline(buffer)
-                    .hint_text(placeholder)
-                    .margin(egui::Margin::symmetric(8, 4))
-                    .align(egui::Align2::LEFT_CENTER),
-            )
+    let response = ui
+        .push_id(&id_salt, |ui| {
+            // 小窗口下不让固定宽度把卡片撑出右边界。
+            let width = width.min(ui.available_width()).max(48.0);
+            input_scope(ui, |ui| {
+                ui.add_sized(
+                    egui::vec2(width, theme.control_height),
+                    egui::TextEdit::singleline(buffer)
+                        .hint_text(placeholder)
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .align(egui::Align2::LEFT_CENTER),
+                )
+            })
         })
-    })
-    .inner
+        .inner;
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        crate::layout_probe::KIND_TEXT_FIELD,
+        || format!("id={id_salt:?} 水印={placeholder}"),
+        &response,
+        ui,
+    );
+    response
 }
 
 /// 路径输入方式。
@@ -437,7 +457,7 @@ pub fn editable_combo(
     let arrow_width = 26.0;
     let field_width = (width - arrow_width - 2.0).max(60.0);
     // 统一底色 + 圆角：文本与箭头在同一控件框内（3FUI ModernComboBox 外观）。
-    let (text_response, arrow_response) = egui::Frame::NONE
+    let frame = egui::Frame::NONE
         .fill(theme.input_bg)
         .corner_radius(6)
         .stroke(egui::Stroke::new(1.0, theme.border))
@@ -479,8 +499,8 @@ pub fn editable_combo(
                 (text, arrow)
             })
             .inner
-        })
-        .inner;
+        });
+    let (text_response, arrow_response) = frame.inner;
     let arrow_response = arrow_response
         .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
     let mut chosen: Option<String> = None;
@@ -514,10 +534,15 @@ pub fn editable_combo(
     } else if text_response.changed() {
         changed = true;
     }
-    FieldResponse {
-        changed,
-        response: text_response.union(arrow_response),
-    }
+    let response = text_response.union(arrow_response);
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        crate::layout_probe::KIND_EDITABLE_COMBO,
+        || format!("id={id_salt:?} 水印={water_text}"),
+        &response.union(frame.response),
+        ui,
+    );
+    FieldResponse { changed, response }
 }
 
 /// 下拉框显示文本（空值显示占位）。
@@ -1296,6 +1321,10 @@ fn dyn_table_impl(
             body.rows(row_height, row_count, |mut row| {
                 let index = row.index();
                 row.set_selected(selected.contains(&index));
+                // B1：表格行内控件不进入布局探针（表格可能横向滚动/裁剪，记录会误报）。
+                #[cfg(test)]
+                crate::layout_probe::pause_recording(|| add_row(index, &mut row));
+                #[cfg(not(test))]
                 add_row(index, &mut row);
                 if columns.is_empty() {
                     return;
@@ -1618,12 +1647,20 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 /// 次按钮（白色低 alpha 填充）。
 pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let theme = theme(ui);
-    ui.add(
+    let response = ui.add(
         egui::Button::new(egui::RichText::new(text).size(theme.font_button))
             .min_size(egui::vec2(0.0, theme.button_height))
             .fill(theme.button_bg)
             .corner_radius(theme.corner_sm()),
-    )
+    );
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        crate::layout_probe::KIND_SECONDARY_BUTTON,
+        || text.to_owned(),
+        &response,
+        ui,
+    );
+    response
 }
 
 /// 危险按钮（红色调，用于删除/重置/退出）。
@@ -2417,6 +2454,251 @@ pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec
                 ui.add(egui::Label::new(job));
             });
         });
+}
+
+// ---------------------------------------------------------------------------
+// 二级窗口（B3）：统一样式与入场动效
+// ---------------------------------------------------------------------------
+
+/// 二级窗口统一内边距（逻辑点）。
+const SECONDARY_WINDOW_MARGIN: i8 = 12;
+/// 二级窗口标题栏上下内边距（逻辑点）。
+const SECONDARY_WINDOW_TITLE_MARGIN_Y: i8 = 6;
+/// 二级窗口入场时长（秒）：淡入 + 纵向滑入。
+const SECONDARY_WINDOW_ENTRANCE_SECONDS: f32 = 0.15;
+/// 二级窗口入场纵向位移（逻辑点）。
+const SECONDARY_WINDOW_SLIDE: f32 = 8.0;
+
+/// 二级窗口入场进度（纯函数；ease-out cubic，返回 0..=1）。
+///
+/// - `elapsed`：窗口可见后的秒数（非有限值按 0 处理）；
+/// - `duration`：入场时长；非有限值或 ≤0 视为“无动画”，直接返回 1
+///   （`theme.animations=false` 时按 0 时长调用，即立即完成）。
+#[must_use]
+pub fn secondary_window_progress(elapsed: f32, duration: f32) -> f32 {
+    if !duration.is_finite() || duration <= 0.0 {
+        return 1.0;
+    }
+    let elapsed = if elapsed.is_finite() { elapsed } else { 0.0 };
+    let t = (elapsed / duration).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    1.0 - remaining * remaining * remaining
+}
+
+/// 二级窗口入场状态（已入场时长 + 滑入偏移）。
+#[derive(Debug, Clone, Copy)]
+struct SecondaryWindowEntrance {
+    /// 窗口可见后的秒数。
+    elapsed: f32,
+    /// 纵向滑入偏移（逻辑点；完成时为 0）。
+    offset_y: f32,
+}
+
+/// 计算二级窗口入场状态。
+///
+/// 淡入由 egui `Area` 自带（同一套“上一帧该层是否可见”的判定），这里负责纵向滑入与
+/// “是否仍在入场”（用于把 `Area` 淡入时长对齐到 0.15s）。`ctx.data` 以窗口 id 记录
+/// 首次可见时间：窗口关闭后 `visible_last_frame` 变 false，再次打开会重新播放入场；
+/// eframe 静止时长时间无帧不会误判为重开。
+fn secondary_window_entrance(ctx: &egui::Context, id: egui::Id) -> SecondaryWindowEntrance {
+    let theme = theme::current(ctx);
+    if !theme.animations {
+        return SecondaryWindowEntrance {
+            elapsed: f32::INFINITY,
+            offset_y: 0.0,
+        };
+    }
+    let layer_id = egui::LayerId::new(egui::Order::Middle, id);
+    let visible_last_frame = ctx.memory(|memory| memory.areas().visible_last_frame(&layer_id));
+    let now = ctx.input(|input| input.time);
+    let start_id = id.with("freefui-secondary-window-entrance");
+    let started_at = ctx.data_mut(|data| match data.get_temp::<f64>(start_id) {
+        Some(started_at) if visible_last_frame => started_at,
+        _ => {
+            data.insert_temp(start_id, now);
+            now
+        }
+    });
+    let elapsed = (now - started_at) as f32;
+    let progress = secondary_window_progress(elapsed, SECONDARY_WINDOW_ENTRANCE_SECONDS);
+    if progress < 1.0 {
+        // 入场期间主动请求续帧：主界面静止时 eframe/egui 默认不重绘。
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    SecondaryWindowEntrance {
+        elapsed,
+        offset_y: (1.0 - progress) * SECONDARY_WINDOW_SLIDE,
+    }
+}
+
+/// 二级窗口统一 Frame：主题 window fill/边框/圆角/阴影 + 统一内边距。
+///
+/// 取色与 egui 全局窗口保持一致（`Theme::apply` 写入的
+/// `window_fill`/`window_stroke`/`window_corner_radius`/`window_shadow` 同源 token），
+/// 让任务日志/查看参数/滤镜弹窗/教程/质量评测图表等二级窗口外观统一。
+fn secondary_window_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.dropdown_bg)
+        .stroke(egui::Stroke::new(1.0, theme.window_border))
+        .corner_radius(egui::CornerRadius::same(theme.radius_dialog))
+        .inner_margin(egui::Margin::same(SECONDARY_WINDOW_MARGIN))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: theme.shadow_window,
+        })
+}
+
+/// 二级窗口标题栏 Frame：与窗口同底色，统一标题内边距（字号/颜色在
+/// [`SecondaryWindow::show`] 中按 `font_heading`/`text` 统一）。
+fn secondary_window_title_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.dropdown_bg)
+        .inner_margin(egui::Margin::symmetric(
+            SECONDARY_WINDOW_MARGIN,
+            SECONDARY_WINDOW_TITLE_MARGIN_Y,
+        ))
+}
+
+/// 二级窗口构建器：统一 Frame / 尺寸 / 折叠策略 + 入场动效。
+///
+/// 用 egui 原生 `Window` 实现（不复制 LakeUI）：
+/// - Frame：主题 window fill/边框/圆角/阴影 + 统一内边距；标题字号/颜色统一；
+/// - 尺寸：固定尺寸或默认/最小尺寸；默认可缩放（按窗口需要关闭）；
+/// - 折叠：统一禁用（二级窗口没有折叠语义，标题栏不出现折叠三角）；
+/// - 入场：首次可见时淡入（egui `Area`）+ 0.15s 纵向滑入 8px；`theme.animations=false`
+///   时立即完成；滑入只平移绘制/命中坐标，不改变布局矩形，结束后布局稳定。
+pub struct SecondaryWindow<'a> {
+    title: String,
+    id: egui::Id,
+    open: Option<&'a mut bool>,
+    fixed_size: Option<egui::Vec2>,
+    default_size: Option<egui::Vec2>,
+    min_size: Option<egui::Vec2>,
+    resizable: bool,
+    anchor: Option<(egui::Align2, egui::Vec2)>,
+}
+
+/// 创建二级窗口构建器；`id` 必须全局唯一且稳定（用作窗口 id 与入场动画 id）。
+#[must_use]
+pub fn secondary_window(id: egui::Id, title: impl Into<String>) -> SecondaryWindow<'static> {
+    SecondaryWindow {
+        title: title.into(),
+        id,
+        open: None,
+        fixed_size: None,
+        default_size: None,
+        min_size: None,
+        resizable: true,
+        anchor: None,
+    }
+}
+
+impl<'a> SecondaryWindow<'a> {
+    /// 标题栏关闭按钮（`Window::open`）；`*open == false` 时不显示窗口。
+    #[must_use]
+    pub fn open(mut self, open: &'a mut bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    /// 固定外框尺寸（含内边距/标题栏；不可缩放窗口用）。
+    #[must_use]
+    pub fn fixed_size(mut self, size: impl Into<egui::Vec2>) -> Self {
+        self.fixed_size = Some(size.into());
+        self
+    }
+
+    /// 默认外框尺寸（可缩放窗口用）。
+    #[must_use]
+    pub fn default_size(mut self, size: impl Into<egui::Vec2>) -> Self {
+        self.default_size = Some(size.into());
+        self
+    }
+
+    /// 最小外框尺寸（可缩放窗口用）。
+    #[must_use]
+    pub fn min_size(mut self, size: impl Into<egui::Vec2>) -> Self {
+        self.min_size = Some(size.into());
+        self
+    }
+
+    /// 是否允许拖拽缩放（默认 `true`）。
+    #[must_use]
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    /// 锚定到窗口内某点（居中类确认/弹窗用）。
+    #[must_use]
+    pub fn anchor(mut self, align: egui::Align2, offset: impl Into<egui::Vec2>) -> Self {
+        self.anchor = Some((align, offset.into()));
+        self
+    }
+
+    /// 渲染窗口；返回 `None` 表示窗口处于关闭状态（或正在淡出结束）。
+    pub fn show<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<egui::InnerResponse<Option<R>>> {
+        let theme = theme::current(ctx);
+        let entrance = secondary_window_entrance(ctx, self.id);
+        // egui `Area` 的淡入时长固定取全局 `animation_time`（主题为 0.2s）。入场期间临时
+        // 对齐到二级窗口入场时长，使淡入与滑入同时完成；show 后立即恢复，不影响同帧后续
+        // 控件。动画关闭时 `animation_time == 0`，不进入该分支（`Area` 淡入瞬时完成）。
+        let animation_time = ctx.global_style().animation_time;
+        let restore_animation_time = if entrance.elapsed < animation_time {
+            ctx.global_style_mut(|style| style.animation_time = SECONDARY_WINDOW_ENTRANCE_SECONDS);
+            Some(animation_time)
+        } else {
+            None
+        };
+
+        let title = egui::RichText::new(self.title)
+            .size(theme.font_heading)
+            .color(theme.text);
+        let mut window = egui::Window::new(title)
+            .id(self.id)
+            .collapsible(false)
+            .resizable(self.resizable)
+            .frame(secondary_window_frame(&theme))
+            .title_frame(secondary_window_title_frame(&theme));
+        if let Some(open) = self.open {
+            window = window.open(open);
+        }
+        match self.fixed_size {
+            Some(size) => window = window.fixed_size(size),
+            None => {
+                if let Some(size) = self.default_size {
+                    window = window.default_size(size);
+                }
+                if let Some(size) = self.min_size {
+                    window = window.min_size(size);
+                }
+            }
+        }
+        if let Some((align, offset)) = self.anchor {
+            window = window.anchor(align, offset);
+        }
+
+        // 滑入只平移该层的绘制/命中坐标（层变换），不改变窗口布局矩形：动画结束后稳定。
+        let layer_id = egui::LayerId::new(egui::Order::Middle, self.id);
+        ctx.set_transform_layer(
+            layer_id,
+            egui::emath::TSTransform::from_translation(egui::vec2(0.0, entrance.offset_y)),
+        );
+        let response = window.show(ctx, add_contents);
+        if entrance.offset_y <= f32::EPSILON || response.is_none() {
+            ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
+        }
+        if let Some(previous) = restore_animation_time {
+            ctx.global_style_mut(|style| style.animation_time = previous);
+        }
+        response
+    }
 }
 
 /// 快捷过滤辅助：返回常量 `true`（占位，保持 API 稳定给页面用）。
@@ -3716,5 +3998,220 @@ mod tests {
             );
             y += size.y + NOTIFICATION_ANCHOR_GAP;
         }
+    }
+
+    /// 1024×768 测试视口输入。
+    fn secondary_window_test_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..egui::RawInput::default()
+        }
+    }
+
+    #[test]
+    fn secondary_window_progress_covers_boundaries_and_disabled_animation() {
+        let duration = SECONDARY_WINDOW_ENTRANCE_SECONDS;
+        assert_eq!(secondary_window_progress(0.0, duration), 0.0);
+        // ease-out cubic：半程已完成 87.5%。
+        let mid = secondary_window_progress(duration / 2.0, duration);
+        assert!((mid - 0.875).abs() < 1e-5, "半程进度应为 0.875：{mid}");
+        assert_eq!(secondary_window_progress(duration, duration), 1.0);
+        assert_eq!(secondary_window_progress(10.0, duration), 1.0, "越界夹到 1");
+        assert_eq!(
+            secondary_window_progress(-1.0, duration),
+            0.0,
+            "负时间夹到 0"
+        );
+        assert_eq!(secondary_window_progress(f32::NAN, duration), 0.0);
+        // theme.animations=false → 时长为 0 → 立即完成。
+        assert_eq!(secondary_window_progress(0.0, 0.0), 1.0);
+        assert_eq!(secondary_window_progress(0.0, -1.0), 1.0);
+        assert_eq!(secondary_window_progress(f32::NAN, f32::NAN), 1.0);
+        // 单调不回退。
+        let mut previous = 0.0;
+        for step in 0..=20 {
+            let value = secondary_window_progress(step as f32 * 0.01, duration);
+            assert!(
+                value + 1e-6 >= previous,
+                "进度不应回退：{value} < {previous}"
+            );
+            previous = value;
+        }
+    }
+
+    #[test]
+    fn secondary_window_frame_uses_theme_tokens() {
+        let theme = Theme::dark();
+        let frame = secondary_window_frame(&theme);
+        assert_eq!(frame.fill, theme.dropdown_bg);
+        assert_eq!(frame.stroke.color, theme.window_border);
+        assert_eq!(frame.stroke.width, 1.0);
+        assert_eq!(
+            frame.corner_radius,
+            egui::CornerRadius::same(theme.radius_dialog)
+        );
+        assert_eq!(
+            frame.inner_margin,
+            egui::Margin::same(SECONDARY_WINDOW_MARGIN)
+        );
+        assert_eq!(frame.shadow.color, theme.shadow_window);
+        assert_eq!(frame.shadow.offset, [0, 6]);
+        assert_eq!(frame.shadow.blur, 18);
+        let title = secondary_window_title_frame(&theme);
+        assert_eq!(title.fill, theme.dropdown_bg);
+        assert_eq!(
+            title.inner_margin,
+            egui::Margin::symmetric(SECONDARY_WINDOW_MARGIN, SECONDARY_WINDOW_TITLE_MARGIN_Y)
+        );
+    }
+
+    #[test]
+    fn secondary_window_fades_in_and_slides_then_settles() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = true;
+        theme.apply(&ctx, 1.0);
+        let id = egui::Id::unique("freefui-secondary-window-motion-test");
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut opacities = Vec::new();
+        let mut offsets = Vec::new();
+        let mut rects = Vec::new();
+        for _ in 0..14 {
+            let mut sizing_pass = false;
+            let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {
+                let response = secondary_window(id, "测试二级窗口")
+                    .default_size(egui::vec2(360.0, 240.0))
+                    .show(&ctx, |ui| {
+                        // 窗口首帧是一次“不可见 sizing pass”，此时 disabled 透明度会干扰断言；
+                        // 只记录真正绘制帧。
+                        sizing_pass = ui.is_sizing_pass();
+                        if !sizing_pass {
+                            opacities.push(ui.opacity());
+                        }
+                        ui.label("内容");
+                    })
+                    .expect("窗口打开时应返回响应");
+                if !sizing_pass {
+                    rects.push(response.response.rect);
+                }
+            });
+            output.textures_delta.clear();
+            offsets.push(
+                ctx.layer_transform_to_global(layer)
+                    .map_or(0.0, |transform| transform.translation.y),
+            );
+        }
+        assert!(
+            opacities.first().is_some_and(|opacity| *opacity < 1.0),
+            "首个绘制帧应处于淡入中（opacity<1）：{opacities:?}"
+        );
+        assert!(
+            opacities.windows(2).all(|pair| pair[1] + 1e-4 >= pair[0]),
+            "淡入进度不应回退：{opacities:?}"
+        );
+        assert!(
+            opacities
+                .last()
+                .is_some_and(|opacity| (*opacity - 1.0).abs() < 1e-4),
+            "稳定后 opacity 应为 1：{opacities:?}"
+        );
+        assert!(
+            offsets.first().is_some_and(|offset| *offset > 1.0),
+            "首帧应有纵向滑入偏移：{offsets:?}"
+        );
+        assert!(
+            offsets.windows(2).all(|pair| pair[1] <= pair[0] + 1e-4),
+            "滑入偏移应单调收敛：{offsets:?}"
+        );
+        assert_eq!(
+            offsets.last().copied(),
+            Some(0.0),
+            "动画结束后层变换应复位：{offsets:?}"
+        );
+        let stable = rects.last().copied().expect("至少一帧");
+        for rect in &rects[rects.len() - 3..] {
+            assert_eq!(*rect, stable, "动画结束后布局矩形应稳定：{rects:?}");
+        }
+        assert_eq!(
+            rects.first().map(|rect| rect.size()),
+            Some(stable.size()),
+            "滑入不应改变窗口尺寸"
+        );
+    }
+
+    #[test]
+    fn secondary_window_replays_entrance_after_reopen() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = true;
+        theme.apply(&ctx, 1.0);
+        let id = egui::Id::unique("freefui-secondary-window-reopen-test");
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let show_frame = |ctx: &egui::Context, opacities: &mut Vec<f32>| {
+            let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {
+                let _ = secondary_window(id, "重开测试窗口")
+                    .fixed_size(egui::vec2(320.0, 200.0))
+                    .show(ctx, |ui| opacities.push(ui.opacity()));
+            });
+            output.textures_delta.clear();
+        };
+        // 首次打开：入场完成。
+        let mut first_open = Vec::new();
+        for _ in 0..14 {
+            show_frame(&ctx, &mut first_open);
+        }
+        assert!(first_open
+            .last()
+            .is_some_and(|opacity| (*opacity - 1.0).abs() < 1e-4));
+        // 关闭两帧（不渲染窗口），再打开：应重新播放入场。
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {});
+            output.textures_delta.clear();
+        }
+        let mut second_open = Vec::new();
+        show_frame(&ctx, &mut second_open);
+        assert!(
+            second_open.first().is_some_and(|opacity| *opacity < 1.0),
+            "关闭后重开应重新淡入：{second_open:?}"
+        );
+        assert!(
+            ctx.layer_transform_to_global(layer)
+                .is_some_and(|transform| transform.translation.y > 1.0),
+            "关闭后重开应重新滑入"
+        );
+    }
+
+    #[test]
+    fn secondary_window_respects_animations_off() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let id = egui::Id::unique("freefui-secondary-window-no-animation-test");
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut painted_opacity = None;
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {
+                let response = secondary_window(id, "无动画窗口")
+                    .default_size(egui::vec2(300.0, 180.0))
+                    .show(&ctx, |ui| {
+                        if !ui.is_sizing_pass() && painted_opacity.is_none() {
+                            painted_opacity = Some(ui.opacity());
+                        }
+                        ui.label("内容");
+                    });
+                assert!(response.is_some());
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(painted_opacity, Some(1.0), "关闭动画时首个绘制帧应完全可见");
+        assert_eq!(
+            ctx.layer_transform_to_global(layer),
+            None,
+            "关闭动画时不应有滑入层变换"
+        );
     }
 }
