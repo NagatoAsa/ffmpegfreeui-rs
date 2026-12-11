@@ -1,6 +1,6 @@
 # FreeFUI 功能矩阵
 
-本文件列出 FreeFUI（v0.7.1）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 FreeFUI（v0.7.2）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
@@ -113,13 +113,18 @@
 
 ## 10. 验证与证据
 
-- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-12 基线 **1175 passed / 0 failed / 6 ignored**（v0.7.1）。
+- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-12 基线 **1175 passed / 0 failed / 6 ignored**（v0.7.2）。
 - 布局回归：`scripts/layout-regression.sh`（15 参数页 × 5 窗口 × 缩放矩阵，无头断言）。
 - 截图：40 页深色矩阵（`docs/screenshots/page-*.png`、`param-*.png`、`settings-*.png`、`tools-*.png` 等）
   + 6 张浅色主题截图；详细说明见 [TESTING.md](TESTING.md)。
 - 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
 
 ## 11. 近期变更
+
+### v0.7.2（查看参数窗标题栏覆盖修复）
+
+- 修复查看参数窗双栏重复间距撑宽固定宽度窗口、标题栏右侧露出窗口底色的问题；新增窗口宽度回归断言。
+- 验证：**1175 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,530,192 B**、self-test 7.6s。
 
 ### v0.7.1（日志视图 / 二级窗口样式 / 布局回归工具）
 

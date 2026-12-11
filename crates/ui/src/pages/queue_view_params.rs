@@ -51,6 +51,8 @@ impl ParamsViewState {
 pub struct ParamsWindowOutcome {
     /// 用户关闭窗口（本帧）。
     pub closed: bool,
+    /// 本帧二级窗口外框矩形（无窗口时为 `None`；布局回归测试用）。
+    pub window_rect: Option<egui::Rect>,
 }
 
 /// 参数总览的分行结果（去空行、保留原文）。
@@ -116,7 +118,7 @@ pub fn show(
         return outcome;
     }
     let mut open = state.open;
-    widgets::secondary_window(
+    let window = widgets::secondary_window(
         egui::Id::unique("freefui-queue-params-window"),
         window_title(state, task),
     )
@@ -184,7 +186,9 @@ pub fn show(
                     }
                 },
             );
-            ui.add_space(8.0);
+            // 水平布局的 item_spacing 已提供 8px 列间距；不再显式 add_space，
+            // 否则列宽 + 双倍间距会超出窗口宽度，把固定尺寸窗口撑宽约 8px，
+            // 导致标题栏右侧露出一条窗口底色（用户反馈的“浅色边界未覆盖完整”）。
             ui.allocate_ui_with_layout(
                 egui::vec2(right_width, column_height),
                 egui::Layout::top_down(egui::Align::Min),
@@ -242,6 +246,9 @@ pub fn show(
             );
         });
     });
+    if let Some(response) = window {
+        outcome.window_rect = Some(response.response.rect);
+    }
     state.open = open;
     if !open {
         state.close();
@@ -308,6 +315,7 @@ mod tests {
             command_line: "ffmpeg -i in.mkv out.mp4".to_owned(),
             ..QueueTaskUi::default()
         };
+        let mut last_rect = None;
         for _ in 0..2 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -320,9 +328,15 @@ mod tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 let outcome = show(ctx, Theme::dark(), &mut state, Some(&task));
                 assert!(!outcome.closed, "窗口应保持打开");
+                last_rect = outcome.window_rect;
             });
             output.textures_delta.clear();
         }
         assert!(state.open, "无输入时窗口应保持打开");
+        let rect = last_rect.expect("应返回窗口外框矩形");
+        assert!(
+            (rect.width() - 742.0).abs() <= 1.0,
+            "固定尺寸 742 的查看参数窗不应被内容撑宽（否则标题栏右侧会露出窗口底色）：{rect:?}"
+        );
     }
 }

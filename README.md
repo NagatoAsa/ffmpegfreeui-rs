@@ -15,7 +15,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 [![Release](https://img.shields.io/github/v/release/NagatoAsa/ffmpegfreeui-rs)](https://github.com/NagatoAsa/ffmpegfreeui-rs/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**当前版本：v0.7.1**
+**当前版本：v0.7.2**
 
 ## 功能特性
 
@@ -139,6 +139,10 @@ e2e 7 段全绿；release 二进制 **44,439,800 字节（≈42.38 MiB）**（`F
 e2e 7 段全绿；release 二进制 **44,529,312 字节（≈42.47 MiB）**（`FreeFUI 0.7.1`），`--self-test` **7.5s**；
 40 页深色 + 6 张浅色 + **13 张滤镜弹窗**截图已用中性数据目录重拍。
 
+**v0.7.2 验收基线**：`test --workspace` **1175 passed / 0 failed / 6 ignored**；fmt/clippy 0；
+e2e 7 段全绿；release 二进制 **44,530,192 字节（≈42.47 MiB）**（`FreeFUI 0.7.2`），`--self-test` **7.6s**；
+截图矩阵同 v0.7.1（修复「查看参数」标题栏覆盖）。
+
 完整说明（测试分层、截图矩阵清单、报告字段、环境变量）见 [docs/TESTING.md](docs/TESTING.md)；
 逐功能状态与已知差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
 
@@ -149,8 +153,8 @@ e2e 7 段全绿；release 二进制 **44,529,312 字节（≈42.47 MiB）**（`F
 打包（`.tar.gz`/`.zip` 并附 `.sha256` 校验）→ 创建 GitHub Release。
 
 ```bash
-git tag v0.7.1
-git push origin v0.7.1
+git tag v0.7.2
+git push origin v0.7.2
 ```
 
 日常 push / PR 会运行 [CI workflow](.github/workflows/ci.yml)（Linux fmt/clippy/test + Windows/Linux ARM64
@@ -205,6 +209,11 @@ scripts/       # 构建/测试/截图/开发环境脚本
 
 ## 变更记录
 
+- **v0.7.2**（2026-12-12，修复「查看任务参数」标题栏覆盖）：
+  - 修复查看参数窗双栏重复间距把固定 742 宽窗口撑宽约 8px、标题栏右侧露出一条窗口底色的问题；
+    移除多余的列间距，新增窗口宽度回归断言（防止再次被内容撑宽）。
+  - 验证：`test --workspace` **1175 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、
+    release **44,530,192 字节**（`FreeFUI 0.7.2`）、self-test 7.6s。
 - **v0.7.1**（2026-12-12，日志视图 / 二级窗口样式 / 布局回归工具）：
   - 任务日志新增「选择文本」与默认虚拟化视图：默认只渲染可见行、长行横向滚动；选择模式可跨行
     选择并 Ctrl+C 复制，进入时冻结快照，追加日志不丢选区；退出后刷新到最新。

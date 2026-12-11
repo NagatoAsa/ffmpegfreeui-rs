@@ -208,17 +208,17 @@ FREEFUI_SCREENSHOT_SIZE=1184x661 scripts/screenshot.sh artifacts/screenshots/u6-
 ```
 
 记录：二进制体积、截图模式启动耗时、以上命令是否全绿。
-> **v0.7.1 验收基线**：`test --workspace` **1175 passed / 0 failed / 6 ignored**；
+> **v0.7.2 验收基线**：`test --workspace` **1175 passed / 0 failed / 6 ignored**；
 > `fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；e2e 7 段全绿；release 二进制
-> **44,529,312 字节（≈42.47 MiB）**（`FreeFUI 0.7.1`），`--self-test` **7.5s** 全通过；
+> **44,530,192 字节（≈42.47 MiB）**（`FreeFUI 0.7.2`），`--self-test` **7.6s** 全通过；
 > 截图矩阵 **40 页**（深色）+ **6 张浅色** + **13 张滤镜弹窗**（中性数据目录、`/usr/bin/ffmpeg` 重拍）。其余数字为历史基线。
 若 release 构建因**团队其他成员未提交的 WIP** 失败，记录具体错误文件并在其提交后重试（不要修改他人代码来绕过）。
 
 ## 7. W3 队列持久化/恢复/断开验收（v0.4.0 已完成；v0.6.2 全量回归）
 
-> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.7.1**（日志视图/二级窗口样式/布局回归工具）全量回归为
+> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.7.2**（查看参数标题栏覆盖修复）全量回归为
 > `test --workspace` **1175 passed / 0 failed / 6 ignored**、fmt 0 diff、clippy 0、e2e 7 段全绿、
-> release 二进制 **44,529,312 字节（≈42.47 MiB）**、release `--self-test` **7.5s** 全通过、40 页深色 + 6 张浅色 + 13 张弹窗截图。
+> release 二进制 **44,530,192 字节（≈42.47 MiB）**、release `--self-test` **7.6s** 全通过、40 页深色 + 6 张浅色 + 13 张弹窗截图。
 
 ### 7.1 自动化（无头）
 
@@ -641,6 +641,13 @@ FREEFUI_BACKEND=x11 scripts/screenshot.sh artifacts/screenshots/v065-queue.png -
 - **不再提示**：通知卡片按钮→抑制 key 持久化；旧 Settings 兼容；抑制后不再入队（core/ui/app 单测）。
 - **队列交互**：多选定位分类/异步/失败明细；复制命令行单换行+计数；右键未选中先选中（ui 单测）。
 - **全量回归**：test **970 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release/self-test、40 页矩阵 + 6 浅色。
+
+### 16.13 v0.7.2：查看参数窗标题栏覆盖修复
+
+- 根因：双栏之间同时使用显式 `add_space(8)` 与水平布局 `item_spacing=8`，列宽合计超出内容区 8px，
+  固定 742 宽窗口被撑宽，egui 标题栏布局矩形未能覆盖新增宽度。
+- 修复：移除显式列间距（保留 item_spacing）；`ParamsWindowOutcome.window_rect` + 测试断言窗口宽度保持 742±1，
+  旧代码下该断言会失败（实测 750）。
 
 ### 16.12 v0.7.1：日志视图 / 二级窗口 / 布局回归工具
 
