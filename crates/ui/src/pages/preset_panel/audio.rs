@@ -1,9 +1,12 @@
-//! 音频参数（与 3FUI `Form_v6_参数面板_音频参数` 对齐）：
+//! 音频参数（与 3FUI 6.6.8 `Form_v6_参数面板_音频参数` 对齐）：
 //! 音频编码器、质量（比特率/两组质量参数名+值）、规格（采样率/位深度/声道布局）、响度标准化。
 //!
 //! - 编码器 / 支持说明 / 可用性只作为下拉项 tooltip（3FUI `.vb`:58-70）；
 //! - 编码器为空、复制流或禁用时清空比特率/质量/规格并复位响度（3FUI `.vb`:33-56）；
-//! - 响度滑条范围/默认值/刻度文字按 Designer:174-202、:249-283、:330-370。
+//! - 响度滑条范围/默认值/刻度文字按 Designer:174-202、:249-283、:330-370；
+//! - C09：比特率与质量参数双向互斥清空，但**只在用户编辑时**触发；加载/初始化旧预设
+//!   不产生编辑事件，因此保留双方原值（Captain 决策 2，偏离上游“加载时清比特率”）；
+//! - C13：质量/规格控件使用常驻短标签，不靠水印表达含义（宪法 §10）。
 
 use std::sync::mpsc::Sender;
 
@@ -38,6 +41,26 @@ const WATER_QUALITY_VALUE: &str = "质量值";
 const WATER_SAMPLE_RATE: &str = "-ar";
 const WATER_BIT_DEPTH: &str = "-sample_fmt";
 const WATER_CHANNELS: &str = "-channel_layout";
+
+/// C13：质量分组的常驻短标签（不靠水印表达含义）。
+const LABEL_BITRATE: &str = "比特率";
+const LABEL_QUALITY_NAME: &str = "质量参数名";
+const LABEL_QUALITY_VALUE: &str = "质量值";
+const LABEL_QUALITY_NAME2: &str = "第二质量参数名";
+const LABEL_QUALITY_VALUE2: &str = "第二质量值";
+
+/// C09 互斥提示：上游没有额外提示，本实现按决策 9 补充常驻中性说明。
+const NOTE_AUDIO_MUTEX: &str =
+    "比特率与质量参数二选一：填写一侧会清空另一侧；加载旧预设时保留双方原值，保存前请自行取舍";
+
+/// C09 编辑来源：只有用户编辑才触发互斥清空（加载预设不产生编辑事件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioEdit {
+    /// 用户编辑了比特率。
+    Bitrate,
+    /// 用户编辑了任一组质量参数名/值。
+    Quality,
+}
 
 /// 3FUI 分组标题/说明原文（Designer:850、:798、:603、:404）。
 const TITLE_AUDIO_ENCODER: &str = "音频编码器";
@@ -186,6 +209,70 @@ fn clear_other_audio_params(preset: &mut PresetV6) -> bool {
     changed
 }
 
+/// C09：两组质量参数（参数名/值）是否已有内容（3FUI“已设置音频质量参数”）。
+fn quality_configured(preset: &PresetV6) -> bool {
+    [
+        preset.audio_quality_param_name.as_str(),
+        preset.audio_quality_value.as_str(),
+        preset.audio_quality_param_name2.as_str(),
+        preset.audio_quality_value2.as_str(),
+    ]
+    .iter()
+    .any(|text| !text.trim().is_empty())
+}
+
+/// C09：清空两组质量参数名/值，返回是否修改。
+fn clear_quality_params(preset: &mut PresetV6) -> bool {
+    let mut changed = false;
+    for field in [
+        &mut preset.audio_quality_param_name,
+        &mut preset.audio_quality_value,
+        &mut preset.audio_quality_param_name2,
+        &mut preset.audio_quality_value2,
+    ] {
+        if !field.is_empty() {
+            field.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// C09：清空比特率，返回是否修改。
+fn clear_bitrate(preset: &mut PresetV6) -> bool {
+    if preset.audio_bitrate.is_empty() {
+        false
+    } else {
+        preset.audio_bitrate.clear();
+        true
+    }
+}
+
+/// C09：按编辑来源执行互斥清空，返回是否修改。
+///
+/// - 用户把比特率改为非空 → 清空两组质量参数；
+/// - 用户编辑质量参数且质量参数已设置 → 清空比特率。
+///
+/// 该函数只由控件 `.changed()` 调用；加载/初始化预设不会经过这里，因而不清值。
+fn apply_audio_exclusion(preset: &mut PresetV6, edit: AudioEdit) -> bool {
+    match edit {
+        AudioEdit::Bitrate => {
+            if preset.audio_bitrate.trim().is_empty() {
+                false
+            } else {
+                clear_quality_params(preset)
+            }
+        }
+        AudioEdit::Quality => {
+            if quality_configured(preset) {
+                clear_bitrate(preset)
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// 音频编码器下拉：候选项使用 3FUI `下拉提示文本` 作为逐项 tooltip，未找到的 ID 原样显示。
 fn audio_encoder_combo(ui: &mut egui::Ui, state: &AppState, current_id: &str) -> Option<String> {
     let theme = crate::theme::current(ui.ctx());
@@ -276,79 +363,138 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         });
         ui.add_space(10.0);
 
-        // ---- 质量（3FUI：比特率 + 两组质量参数名/值）----
+        // ---- 质量（3FUI：比特率 + 两组质量参数名/值；C13 常驻标签 + C09 互斥）----
         widgets::param_flat_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 widgets::param_group_title(ui, TITLE_QUALITY);
                 widgets::wrapped_label(ui, NOTE_QUALITY, theme.text_secondary, theme.font_small);
+            });
+            ui.horizontal_wrapped(|ui| {
+                widgets::wrapped_label(ui, NOTE_AUDIO_MUTEX, theme.text_secondary, theme.font_small);
+                widgets::info_icon(
+                    ui,
+                    "互斥规则：比特率（CBR）与质量参数（VBR）二选一。加载旧预设时保留双方原值，避免静默丢失；保存前请自行取舍。",
+                );
             });
             ui.add_space(4.0);
             let bitrate_options: Vec<String> = AUDIO_BITRATE_OPTIONS
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect();
-            if widgets::editable_combo(
+            let mut bitrate_changed = false;
+            widgets::labeled_row(
                 ui,
-                "audio-bitrate",
-                &mut state.preset.audio_bitrate,
-                &bitrate_options,
-                200.0,
-                WATER_BITRATE,
-            )
-            .changed()
-            {
+                RowLabel::new(LABEL_BITRATE)
+                    .param("-b:a")
+                    .tooltip("填写比特率会清空两组质量参数（CBR 方式）；与质量参数二选一"),
+                |ui| {
+                    bitrate_changed = widgets::editable_combo(
+                        ui,
+                        "audio-bitrate",
+                        &mut state.preset.audio_bitrate,
+                        &bitrate_options,
+                        200.0,
+                        WATER_BITRATE,
+                    )
+                    .changed();
+                },
+            );
+            if bitrate_changed {
                 state.preset_modified = true;
+                // C09：仅在用户编辑比特率且非空时清空质量参数。
+                if apply_audio_exclusion(&mut state.preset, AudioEdit::Bitrate) {
+                    state.preset_modified = true;
+                }
             }
             ui.add_space(4.0);
             // 质量参数候选：来自音频编码器数据库并集（3FUI 行为）。
             let quality_options: Vec<String> = audio_quality_arg_candidates();
-            ui.horizontal_wrapped(|ui| {
-                let mut name1 = state.preset.audio_quality_param_name.clone();
-                if widgets::editable_combo(
-                    ui,
-                    "audio-quality-name-1",
-                    &mut name1,
-                    &quality_options,
-                    200.0,
-                    WATER_QUALITY_NAME,
-                )
-                .changed()
-                {
-                    state.preset.audio_quality_param_name = name1;
+            let mut quality_changed = false;
+            // F3：两组质量参数各占一行（行标签 + 下拉 + 常驻值标签 + 输入框），
+            // 窄窗口不再靠 horizontal_wrapped 把标签/输入框拆到不同行而裁切。
+            let mut name1 = state.preset.audio_quality_param_name.clone();
+            widgets::labeled_row(
+                ui,
+                RowLabel::new(LABEL_QUALITY_NAME)
+                    .tooltip("质量参数名：来自音频编码器数据库的合法参数名；与比特率互斥"),
+                |ui| {
+                    if widgets::editable_combo(
+                        ui,
+                        "audio-quality-name-1",
+                        &mut name1,
+                        &quality_options,
+                        200.0,
+                        WATER_QUALITY_NAME,
+                    )
+                    .changed()
+                    {
+                        state.preset.audio_quality_param_name = name1.clone();
+                        quality_changed = true;
+                    }
+                    ui.add_space(8.0);
+                    inline_label(
+                        ui,
+                        LABEL_QUALITY_VALUE,
+                        "质量值：该质量参数的取值；与比特率互斥",
+                    );
+                    if widgets::text_field(
+                        ui,
+                        "audio-quality-value-1",
+                        &mut state.preset.audio_quality_value,
+                        WATER_QUALITY_VALUE,
+                        80.0,
+                    )
+                    .changed()
+                    {
+                        quality_changed = true;
+                    }
+                },
+            );
+            let mut name2 = state.preset.audio_quality_param_name2.clone();
+            widgets::labeled_row(
+                ui,
+                RowLabel::new(LABEL_QUALITY_NAME2)
+                    .tooltip("第二质量参数名：可再指定一组质量参数；与比特率互斥"),
+                |ui| {
+                    if widgets::editable_combo(
+                        ui,
+                        "audio-quality-name-2",
+                        &mut name2,
+                        &quality_options,
+                        200.0,
+                        WATER_QUALITY_NAME2,
+                    )
+                    .changed()
+                    {
+                        state.preset.audio_quality_param_name2 = name2.clone();
+                        quality_changed = true;
+                    }
+                    ui.add_space(8.0);
+                    inline_label(
+                        ui,
+                        LABEL_QUALITY_VALUE2,
+                        "第二质量值：第二组质量参数的取值；与比特率互斥",
+                    );
+                    if widgets::text_field(
+                        ui,
+                        "audio-quality-value-2",
+                        &mut state.preset.audio_quality_value2,
+                        WATER_QUALITY_VALUE,
+                        80.0,
+                    )
+                    .changed()
+                    {
+                        quality_changed = true;
+                    }
+                },
+            );
+            if quality_changed {
+                state.preset_modified = true;
+                // C09：仅在用户编辑质量参数且已设置时清空比特率。
+                if apply_audio_exclusion(&mut state.preset, AudioEdit::Quality) {
                     state.preset_modified = true;
                 }
-                ui.add_space(10.0);
-                widgets::text_field(
-                    ui,
-                    "audio-quality-value-1",
-                    &mut state.preset.audio_quality_value,
-                    WATER_QUALITY_VALUE,
-                    80.0,
-                );
-                ui.add_space(16.0);
-                let mut name2 = state.preset.audio_quality_param_name2.clone();
-                if widgets::editable_combo(
-                    ui,
-                    "audio-quality-name-2",
-                    &mut name2,
-                    &quality_options,
-                    200.0,
-                    WATER_QUALITY_NAME2,
-                )
-                .changed()
-                {
-                    state.preset.audio_quality_param_name2 = name2;
-                    state.preset_modified = true;
-                }
-                ui.add_space(10.0);
-                widgets::text_field(
-                    ui,
-                    "audio-quality-value-2",
-                    &mut state.preset.audio_quality_value2,
-                    WATER_QUALITY_VALUE,
-                    80.0,
-                );
-            });
+            }
         });
         ui.add_space(10.0);
 
@@ -444,6 +590,17 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             });
         });
     });
+}
+
+/// C13 常驻短标签（带 tooltip）；不依赖水印表达含义。
+fn inline_label(ui: &mut egui::Ui, text: &'static str, tooltip: &'static str) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.font_body)
+            .color(theme.text),
+    )
+    .on_hover_text(tooltip);
 }
 
 /// 规格行：可编辑下拉框 + 右侧灰色说明。
@@ -708,6 +865,97 @@ mod tests {
     }
 
     #[test]
+    fn mutual_exclusion_clears_other_side_only_on_user_edit() {
+        // 用户把比特率改为非空 → 清空两组质量参数名/值。
+        let mut preset = test_preset();
+        preset.audio_quality_param_name = "-q:a".to_owned();
+        preset.audio_quality_value = "2".to_owned();
+        preset.audio_quality_param_name2 = "-aac_at_quality".to_owned();
+        preset.audio_quality_value2 = "1".to_owned();
+        assert!(quality_configured(&preset));
+        preset.audio_bitrate = "320k".to_owned();
+        assert!(apply_audio_exclusion(&mut preset, AudioEdit::Bitrate));
+        assert!(preset.audio_bitrate == "320k", "比特率本身保留");
+        assert!(!quality_configured(&preset), "质量参数应被清空");
+        assert!(preset.audio_quality_value.is_empty());
+        assert!(preset.audio_quality_value2.is_empty());
+
+        // 用户编辑质量参数且已设置 → 清空比特率。
+        let mut preset = test_preset();
+        preset.audio_bitrate = "320k".to_owned();
+        preset.audio_quality_value = "4".to_owned();
+        assert!(apply_audio_exclusion(&mut preset, AudioEdit::Quality));
+        assert!(preset.audio_bitrate.is_empty(), "比特率应被清空");
+        assert_eq!(preset.audio_quality_value, "4", "质量值本身保留");
+
+        // 空比特率不触发清空；质量参数全空时不触发清空（上游边界语义）。
+        let mut preset = test_preset();
+        preset.audio_quality_param_name = "-q:a".to_owned();
+        assert!(!apply_audio_exclusion(&mut preset, AudioEdit::Bitrate));
+        assert!(!preset.audio_quality_param_name.is_empty());
+
+        let mut preset = test_preset();
+        preset.audio_bitrate = "128k".to_owned();
+        assert!(!apply_audio_exclusion(&mut preset, AudioEdit::Quality));
+        assert_eq!(preset.audio_bitrate, "128k");
+    }
+
+    /// C09 加载抑制：加载的旧预设同时含比特率与质量参数时，渲染期间不得清值。
+    #[test]
+    fn renders_audio_page_preserves_loaded_bitrate_and_quality() {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-audio-load-test")),
+            Settings::default(),
+        );
+        // 使用普通编码器，避免“编码器为空 → 清空其他音频参数”路径干扰断言。
+        let normal = audio_encoders()
+            .iter()
+            .find(|data| !data.is_copy && !data.is_disabled && !data.private_id.is_empty())
+            .expect("音频编码器数据库应有普通编码器")
+            .private_id
+            .clone();
+        state.preset.audio_encoder_id = normal;
+        state.preset.audio_bitrate = "320k".to_owned();
+        state.preset.audio_quality_param_name = "-q:a".to_owned();
+        state.preset.audio_quality_value = "2".to_owned();
+        state.preset.audio_quality_param_name2 = "-aac_at_quality".to_owned();
+        state.preset.audio_quality_value2 = "1".to_owned();
+
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1000.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(state.preset.audio_bitrate, "320k", "加载的比特率不得被清空");
+        assert_eq!(state.preset.audio_quality_param_name, "-q:a");
+        assert_eq!(state.preset.audio_quality_value, "2");
+        assert_eq!(state.preset.audio_quality_param_name2, "-aac_at_quality");
+        assert_eq!(state.preset.audio_quality_value2, "1");
+    }
+
+    /// C13：质量控件使用常驻短标签（不靠水印），互斥提示常驻可读。
+    #[test]
+    fn persistent_labels_describe_quality_controls() {
+        assert_eq!(LABEL_BITRATE, "比特率");
+        assert_eq!(LABEL_QUALITY_NAME, "质量参数名");
+        assert_eq!(LABEL_QUALITY_VALUE, "质量值");
+        assert_eq!(LABEL_QUALITY_NAME2, "第二质量参数名");
+        assert_eq!(LABEL_QUALITY_VALUE2, "第二质量值");
+        assert!(NOTE_AUDIO_MUTEX.contains("二选一"));
+        assert!(NOTE_AUDIO_MUTEX.contains("加载旧预设时保留"));
+    }
+
+    #[test]
     fn renders_audio_page_without_panic() {
         let mut state = AppState::new(
             DataPaths::from_root(std::env::temp_dir().join("freefui-audio-ui-test")),
@@ -727,6 +975,102 @@ mod tests {
                 render(&mut state, ui, &cmd_tx);
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（布局几何断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// F3 回归：1184/1280/1440 窗口对应的内容宽度下，质量区标签与输入框不被裁切，
+    /// 第二组质量参数独立成行。
+    #[test]
+    fn quality_rows_fit_supported_widths() {
+        // 内容宽 = 窗口宽 - 一级导航 200 - 参数面板二级导航 210 - 页面边距 40。
+        for content_width in [734.0_f32, 830.0, 990.0] {
+            let mut state = AppState::new(
+                DataPaths::from_root(
+                    std::env::temp_dir().join(format!("freefui-audio-layout-{content_width}")),
+                ),
+                Settings::default(),
+            );
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 960.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_width, 960.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| render(&mut state, ui, &cmd_tx),
+                    );
+                });
+                texts = collect_text_rects(&output);
+                output.textures_delta.clear();
+            }
+            let find = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .unwrap_or_else(|| {
+                        panic!("宽度 {content_width} 下缺少文本「{needle}」：{texts:#?}")
+                    })
+                    .1
+            };
+            for label in ["质量参数名", "质量值", "第二质量参数名", "第二质量值"]
+            {
+                let rect = find(label);
+                assert!(
+                    rect.right() <= content_width + 0.5,
+                    "宽度 {content_width} 下「{label}」被裁切：{rect:?}"
+                );
+            }
+            for (text, rect) in &texts {
+                if text == WATER_QUALITY_VALUE {
+                    assert!(
+                        rect.right() <= content_width + 0.5,
+                        "宽度 {content_width} 下质量值输入框水印被裁切：{rect:?}"
+                    );
+                }
+            }
+            // 第二组质量参数独立成行：行标签与值标签同一行。
+            let name2 = find("第二质量参数名");
+            let value2 = find("第二质量值");
+            assert!(
+                (name2.center().y - value2.center().y).abs() <= 2.0,
+                "宽度 {content_width} 下第二质量参数名/第二质量值不在同一行：{name2:?} vs {value2:?}"
+            );
+            let name1 = find("质量参数名");
+            assert!(
+                name2.center().y > name1.center().y + 10.0,
+                "第二组质量参数应独立成行：{name1:?} vs {name2:?}"
+            );
         }
     }
 }

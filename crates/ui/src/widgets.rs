@@ -1400,6 +1400,41 @@ pub fn wrapped_label(
     ui.add(egui::Label::new(job).wrap())
 }
 
+/// 信息图标直径（逻辑像素）。
+pub const INFO_ICON_SIZE: f32 = 14.0;
+
+/// 信息图标（ⓘ）：painter 绘制圆环 + ASCII `i`，悬停显示说明文本。
+///
+/// 不能依赖 U+24D8（`ⓘ`）字形：HarmonyOS/Ubuntu/NotoEmoji 等字体都没有该码位，
+/// epaint 回退为空白 `.notdef`，图标会不可见（t6 F2）。这里用图元绘制圆环，再用
+/// 一定存在的 ASCII `i` 作为中心字符，保证任意字体环境下都可辨认。
+pub fn info_icon(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let theme = theme(ui);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(INFO_ICON_SIZE, INFO_ICON_SIZE),
+        egui::Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let color = theme.text_secondary;
+        ui.painter().circle_stroke(
+            rect.center(),
+            INFO_ICON_SIZE * 0.5 - 1.0,
+            egui::Stroke::new(1.2, color),
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "i",
+            egui::FontId::proportional(9.0),
+            color,
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+    }
+    response.on_hover_text(tooltip)
+}
+
 // ---------------------------------------------------------------------------
 // 3FUI 参数面板布局原语（U3）：ModernPanel1.Padding=20 平铺 + HtmlColorLabel 分组标题
 // + 固定 42 高行；无卡片、无自造页头。依据：
@@ -3285,6 +3320,86 @@ mod tests {
         assert_eq!(label.tooltip, Some("选择容器格式"));
         let from_str: RowLabel = "简单".into();
         assert_eq!(from_str.text, "简单");
+    }
+
+    /// F2 回归：ⓘ 图标必须由图元绘制（不依赖 U+24D8 字形），且 hover 热区有效。
+    #[test]
+    fn info_icon_draws_ring_and_ascii_letter_and_is_hoverable() {
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 120.0));
+        let make_input = |events: Vec<egui::Event>, time: f64| egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            events,
+            ..egui::RawInput::default()
+        };
+
+        let mut icon_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(make_input(Vec::new(), 0.0), |ui| {
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                icon_rect = info_icon(ui, "图标说明").rect;
+            });
+        });
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut shapes);
+        }
+        let circle = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Circle(circle) => Some(*circle),
+                _ => None,
+            })
+            .expect("信息图标应绘制圆环图元");
+        assert!(circle.radius >= 4.0, "圆环半径过小：{}", circle.radius);
+        assert!(circle.radius <= INFO_ICON_SIZE * 0.5);
+        assert!(
+            (circle.center - icon_rect.center()).length() <= 1.0,
+            "圆环应位于图标热区中心"
+        );
+        assert!(icon_rect.width() >= 12.0 && icon_rect.height() >= 12.0);
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Text(text) if text.galley.text() == "i"
+            )),
+            "信息图标应包含 ASCII i 字符（不依赖 ⓘ 字形）"
+        );
+        assert!(
+            !shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Text(text) if text.galley.text().contains('ⓘ')
+            )),
+            "信息图标不应再依赖 U+24D8 字形"
+        );
+        output.textures_delta.clear();
+
+        // hover：第二帧把指针移到图标中心，热区应命中。
+        let mut hovered = false;
+        let mut output = ctx.run_ui(
+            make_input(vec![egui::Event::PointerMoved(icon_rect.center())], 0.2),
+            |ui| {
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    hovered = info_icon(ui, "图标说明").hovered();
+                });
+            },
+        );
+        output.textures_delta.clear();
+        assert!(hovered, "鼠标位于图标中心时应命中 hover 热区");
     }
     /// 回归（用户反馈：准备文件表格无法选中）：通用 `dyn_table` 的行必须可点击。
     /// 与队列表格同样的 egui_extras `Sense::hover()` 默认值问题。

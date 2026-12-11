@@ -31,7 +31,10 @@ use windows::Win32::System::Performance::{
 };
 
 use super::nvml::Nvml;
-use super::{EngineKind, EngineUsage, GpuAdapterId, GpuAdapterInfo, GpuReading, GpuVendor, Metric};
+use super::{
+    process_engine_utilization, EngineKind, EngineUsage, GpuAdapterId, GpuAdapterInfo, GpuReading,
+    GpuVendor, Metric,
+};
 
 // ---------------------------------------------------------------------------
 // 常量与 LUID
@@ -376,6 +379,110 @@ impl PdhQuery {
 impl Drop for PdhQuery {
     fn drop(&mut self) {
         // SAFETY: query 由 PdhQuery::new 中的 PdhOpenQueryW 成功创建，且只在这里关闭一次；
+        // 关闭查询会一并释放其计数器。
+        let _ = unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+/// 按进程采样 `\GPU Engine(*)\Utilization Percentage` 的常驻 PDH 查询（基准测试 C05）。
+///
+/// 与 [`GpuSampler`] 用同一个计数器路径，但**保持独立查询**：整卡采样与逐进程采样
+/// 的采集节奏互不影响（PDH 百分比依赖两次采集的间隔，混用会互相拉低口径）。
+/// 实例名按前缀 `pid_<pid>_` 过滤本进程，同一进程多个引擎取最大值（对齐上游
+/// max-engine 口径，不是相加）。
+#[derive(Debug)]
+pub struct ProcessGpuSampler {
+    /// 目标进程号。
+    pid: u32,
+    /// 查询句柄（[`Drop`] 里关闭）。
+    query: PDH_HQUERY,
+    /// `\GPU Engine(*)\Utilization Percentage`。
+    engine_utilization: PDH_HCOUNTER,
+    /// 是否已经有过一次成功采集（速率计数器的基线）。
+    has_baseline: bool,
+}
+
+// SAFETY: 与 [`PdhQuery`] 相同：PDH 句柄是进程级资源、无线程亲和性；
+// [`ProcessGpuSampler`] 只通过 `&mut self` 使用，由调用方串行访问。
+unsafe impl Send for ProcessGpuSampler {}
+
+impl ProcessGpuSampler {
+    /// 建立按进程查询；系统缺少 GPU 引擎计数器时返回 `None`（展示 N/A）。
+    ///
+    /// 查询/计数器只在这里建立一次，之后每次采样只做一次 `PdhCollectQueryData`
+    /// 与一次实例数组读取，避免每次重建查询的秒级开销。
+    #[must_use]
+    pub fn new(pid: u32) -> Option<Self> {
+        let mut query = PDH_HQUERY::default();
+        // SAFETY: PdhOpenQueryW 成功时写入有效句柄，句柄所有权归本结构，Drop 里关闭。
+        let open_status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+        if open_status != 0 {
+            return None;
+        }
+
+        let mut engine_utilization = PDH_HCOUNTER::default();
+        // SAFETY: query 由上一行成功创建；计数器路径是静态 NUL 结尾宽字符串；
+        // engine_utilization 是只写输出参数。
+        let counter_status = unsafe {
+            PdhAddEnglishCounterW(
+                query,
+                windows::core::w!(r"\GPU Engine(*)\Utilization Percentage"),
+                0,
+                &mut engine_utilization,
+            )
+        };
+        if counter_status != 0 {
+            // SAFETY: query 由 PdhOpenQueryW 成功创建，这里只关闭这一次。
+            let _ = unsafe { PdhCloseQuery(query) };
+            return None;
+        }
+
+        Some(Self {
+            pid,
+            query,
+            engine_utilization,
+            has_baseline: false,
+        })
+    }
+
+    /// 采集一次并返回本进程 GPU 占用（`0.0..=100.0`，多引擎取最大值）。
+    ///
+    /// - 首次成功采集只建立速率基线，返回 `None`（上游同样不产生首拍样本）；
+    /// - 采集/读取失败或没有任何有效实例返回 `None`（展示 N/A，不记 0）；
+    /// - 有有效实例但没有本进程实例时返回 `Some(0.0)`（进程确实没在用 GPU）。
+    pub fn sample(&mut self) -> Option<f32> {
+        // SAFETY: query 由本结构持有且只在 Drop 中关闭。
+        let collect_status = unsafe { PdhCollectQueryData(self.query) };
+        if collect_status != 0 {
+            return None;
+        }
+        if !self.has_baseline {
+            self.has_baseline = true;
+            return None;
+        }
+
+        let items = read_counter_array(self.engine_utilization, CounterFormat::Percent).ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let mut samples = Vec::with_capacity(items.len());
+        for (name, value) in &items {
+            let CounterValue::Percent(percent) = *value else {
+                continue;
+            };
+            let Some((pid, _luid, _kind)) = parse_engine_instance(name) else {
+                continue;
+            };
+            samples.push((pid, percent));
+        }
+        // 有有效实例时：命中本进程取最大值；没有命中 → 0.0（进程没在用 GPU）。
+        Some(process_engine_utilization(&samples, self.pid))
+    }
+}
+
+impl Drop for ProcessGpuSampler {
+    fn drop(&mut self) {
+        // SAFETY: query 由 ProcessGpuSampler::new 成功创建，且只在这里关闭一次；
         // 关闭查询会一并释放其计数器。
         let _ = unsafe { PdhCloseQuery(self.query) };
     }
@@ -979,6 +1086,22 @@ mod tests {
         let totals = aggregate_memory_usage(&[(7, 100), (7, 50), (8, 10)]);
         assert_eq!(totals.get(&7).copied(), Some(150));
         assert_eq!(totals.get(&8).copied(), Some(10));
+    }
+
+    #[test]
+    fn process_sampler_is_best_effort_and_never_panics() {
+        // 无 GPU/计数器或缺权限时静默降级 N/A；有计数器时首拍仅建立基线。
+        let Some(mut sampler) = ProcessGpuSampler::new(std::process::id()) else {
+            eprintln!("PDH GPU Engine 计数器不可用，跳过采样断言");
+            return;
+        };
+        assert_eq!(sampler.sample(), None, "首拍只建立基线，不应产生样本");
+        if let Some(value) = sampler.sample() {
+            assert!(
+                (0.0..=100.0).contains(&value),
+                "占用必须在 0..=100（max-engine 口径）：{value}"
+            );
+        }
     }
 
     fn fake_adapter(luid: u64, has_output: bool) -> HardwareAdapter {

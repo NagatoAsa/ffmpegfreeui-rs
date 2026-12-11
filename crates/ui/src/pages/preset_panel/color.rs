@@ -124,9 +124,21 @@ const NOTE_COLOR_SPACE: &str = "在此处转换色彩空间，如果不转换色
 /// 简易调色分组说明（Designer:464）。
 const NOTE_COLOR_ADJUST: &str = "高级调色去用达芬奇，勾选才会使用";
 
+/// C10 不可用原因提示（上游没有提示，本实现按宪法 §10 补充）。
+const TOOLTIP_COLOR_GATE: &str = "选择色彩滤镜后即可编辑对应参数；色调映射只能配合 libplacebo 使用。为避免旧预设数据丢失，禁用不会清空已保存或已加载的值。";
+/// C10 未选择滤镜时的常驻原因。
+const REASON_NO_FILTER: &str = "未选择色彩滤镜：色彩参数暂不可编辑（已保存的值会保留）";
+/// C10 zscale 下色调映射不可用的常驻原因。
+const REASON_ZSCALE_TONEMAP: &str =
+    "色调映射仅限 libplacebo：当前 zscale 滤镜下不可编辑（已保存的值会保留）";
+
 /// 最终输出 / 预先转换标签（Designer:1021、:970）。
 const LABEL_FINAL_OUTPUT: &str = "最终输出";
 const LABEL_PRECONVERT: &str = "预先转换";
+
+/// C13/F5：上游 `PrefixText` 语义的常驻行标签（色彩空间区）。
+const LABEL_COLOR_FILTER: &str = "色彩滤镜";
+const LABEL_PROCESS_MODE: &str = "操作方式";
 
 /// 下拉框水印（Designer `WaterText`）。
 const WATER_PIXEL_FORMAT: &str = "-pix_fmt";
@@ -421,6 +433,58 @@ const CONTRAST_TICKS: &[&str] = &["最高", "原点", "最低"];
 const SATURATION_TICKS: &[&str] = &["最高", "原点", "最低"];
 const GAMMA_TICKS: &[&str] = &["最亮", "原点", "最暗"];
 
+/// C10：色彩参数可用性（按“选择滤镜”文本计算；只有非空滤镜才允许编辑色彩参数）。
+///
+/// 与上游的差异（Captain 决策 1）：上游在未选滤镜/zscale 时会**清空**受控值，
+/// 本实现只禁用、不清空，保证已保存/已加载的旧预设不丢数据；禁用原因用 tooltip 补充。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorGate {
+    /// 未选择滤镜：矩阵/色域/传输/范围/色调映射/操作方式全部禁用。
+    NoFilter,
+    /// zscale：色调映射禁用，其余启用。
+    Zscale,
+    /// 其他非空滤镜（libplacebo 等）：全部启用。
+    Other,
+}
+
+impl ColorGate {
+    /// 由“选择滤镜”文本判定可用性（`zscale` 大小写不敏感；空文本 = 未选择）。
+    fn from_filter(filter: &str) -> Self {
+        let filter = filter.trim();
+        if filter.is_empty() {
+            Self::NoFilter
+        } else if filter.eq_ignore_ascii_case("zscale") {
+            Self::Zscale
+        } else {
+            Self::Other
+        }
+    }
+
+    /// 矩阵/色域/传输/范围/操作方式是否可编辑。
+    fn color_params_enabled(self) -> bool {
+        !matches!(self, Self::NoFilter)
+    }
+
+    /// 色调映射算法是否可编辑（只有 libplacebo 真正生效，zscale 下禁用）。
+    fn tonemap_enabled(self) -> bool {
+        matches!(self, Self::Other)
+    }
+
+    /// 页面上的常驻禁用原因提示（无禁用项时为 `None`）。
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::NoFilter => Some(REASON_NO_FILTER),
+            Self::Zscale => Some(REASON_ZSCALE_TONEMAP),
+            Self::Other => None,
+        }
+    }
+
+    /// 禁用控件的悬停原因提示。
+    fn disabled_reason(self) -> Option<&'static str> {
+        self.hint()
+    }
+}
+
 /// 取某个候选项的逐项 tooltip（没有配置时返回 `None`）。
 fn item_tooltip(tooltips: &[(&'static str, &'static str)], value: &str) -> Option<&'static str> {
     tooltips
@@ -505,6 +569,46 @@ fn combo_row(
         widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
     });
     changed
+}
+
+/// 一行「常驻行标签 + 下拉框 + 说明」（C13/F5：上游 `PrefixText` 语义）。
+///
+/// 只用于规格明确要求常驻前缀的 `选择滤镜` / `操作方式` 两行；说明文字不再重复标签名。
+#[allow(clippy::too_many_arguments)]
+fn labeled_combo_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    id_salt: &'static str,
+    value: &mut String,
+    options: &[&str],
+    tooltips: &[(&'static str, &'static str)],
+    water: &str,
+    note: &str,
+) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let mut changed = false;
+    widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
+        changed = item_combo(ui, id_salt, value, options, tooltips, water, 175.0);
+        ui.add_space(10.0);
+        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
+    });
+    changed
+}
+
+/// C10：按可用性渲染一行色彩下拉；禁用时附“不可用原因”提示（只禁用、不清空值）。
+fn gated_combo_row(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    reason: Option<&'static str>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let response = ui.add_enabled_ui(enabled, add_contents);
+    if !enabled {
+        if let Some(reason) = reason {
+            response.response.on_disabled_hover_text(reason);
+        }
+    }
+    response.inner
 }
 
 /// 最终输出像素格式候选：跟随当前视频编码器（3FUI Designer:1065）。
@@ -600,81 +704,106 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             heading.on_hover_text(TOOLTIP_COLOR_SPACE);
             ui.add_space(6.0);
 
-            if combo_row(
+            if labeled_combo_row(
                 ui,
+                LABEL_COLOR_FILTER,
                 "color-filter-choice",
                 &mut state.preset.color_filter_choice,
                 COLOR_FILTER_OPTIONS,
                 COLOR_FILTER_TOOLTIPS,
                 WATER_COLOR_FILTER,
-                "选择滤镜   zscale 使用 CPU 兼容性好，libplacebo 使用 GPU 速度更快",
+                "zscale 使用 CPU 兼容性好，libplacebo 使用 GPU 速度更快",
             ) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-matrix",
-                &mut state.preset.color_matrix,
-                COLOR_MATRICES,
-                MATRIX_TOOLTIPS,
-                WATER_MATRIX,
-                "矩阵系数 / 颜色格式   决定了 亮度和色度 的分配方式",
-            ) {
+
+            // C10：色彩参数可用性 gating（只禁用、不清空已保存值；禁用原因常驻 + tooltip）。
+            let gate = ColorGate::from_filter(&state.preset.color_filter_choice);
+            if let Some(reason) = gate.hint() {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::wrapped_label(ui, reason, theme.warning, theme.font_small);
+                    widgets::info_icon(ui, TOOLTIP_COLOR_GATE);
+                });
+                ui.add_space(2.0);
+            }
+            let color_reason = gate.disabled_reason();
+            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
+                combo_row(
+                    ui,
+                    "color-matrix",
+                    &mut state.preset.color_matrix,
+                    COLOR_MATRICES,
+                    MATRIX_TOOLTIPS,
+                    WATER_MATRIX,
+                    "矩阵系数 / 颜色格式   决定了 亮度和色度 的分配方式",
+                )
+            }) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-primaries",
-                &mut state.preset.color_primaries,
-                COLOR_PRIMARIES,
-                PRIMARIES_TOOLTIPS,
-                WATER_PRIMARIES,
-                "色域   指定采用哪一套色彩标准",
-            ) {
+            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
+                combo_row(
+                    ui,
+                    "color-primaries",
+                    &mut state.preset.color_primaries,
+                    COLOR_PRIMARIES,
+                    PRIMARIES_TOOLTIPS,
+                    WATER_PRIMARIES,
+                    "色域   指定采用哪一套色彩标准",
+                )
+            }) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-transfer",
-                &mut state.preset.color_transfer,
-                COLOR_TRANSFERS,
-                TRANSFER_TOOLTIPS,
-                WATER_TRANSFER,
-                "传输特性   描述数值与实际光亮度之间的非线性关系",
-            ) {
+            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
+                combo_row(
+                    ui,
+                    "color-transfer",
+                    &mut state.preset.color_transfer,
+                    COLOR_TRANSFERS,
+                    TRANSFER_TOOLTIPS,
+                    WATER_TRANSFER,
+                    "传输特性   描述数值与实际光亮度之间的非线性关系",
+                )
+            }) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-range",
-                &mut state.preset.color_range,
-                COLOR_RANGES,
-                RANGE_TOOLTIPS,
-                WATER_RANGE,
-                "色彩范围   实际上大多数视频是有限范围而不是完全范围",
-            ) {
+            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
+                combo_row(
+                    ui,
+                    "color-range",
+                    &mut state.preset.color_range,
+                    COLOR_RANGES,
+                    RANGE_TOOLTIPS,
+                    WATER_RANGE,
+                    "色彩范围   实际上大多数视频是有限范围而不是完全范围",
+                )
+            }) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-tonemap",
-                &mut state.preset.color_tonemap_algorithm,
-                TONEMAP_ALGORITHMS,
-                TONEMAP_TOOLTIPS,
-                WATER_TONEMAP,
-                "色调映射算法   可选   仅限 libplacebo 使用",
-            ) {
+            if gated_combo_row(ui, gate.tonemap_enabled(), gate.disabled_reason(), |ui| {
+                combo_row(
+                    ui,
+                    "color-tonemap",
+                    &mut state.preset.color_tonemap_algorithm,
+                    TONEMAP_ALGORITHMS,
+                    TONEMAP_TOOLTIPS,
+                    WATER_TONEMAP,
+                    "色调映射算法   可选   仅限 libplacebo 使用",
+                )
+            }) {
                 state.preset_modified = true;
             }
-            if combo_row(
-                ui,
-                "color-process-mode",
-                &mut state.preset.color_process_mode,
-                PROCESS_MODES,
-                PROCESS_MODE_TOOLTIPS,
-                WATER_PROCESS_MODE,
-                "操作方式   对于标准的转换操作应该选择 写入元数据并转换",
-            ) {
+            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
+                labeled_combo_row(
+                    ui,
+                    LABEL_PROCESS_MODE,
+                    "color-process-mode",
+                    &mut state.preset.color_process_mode,
+                    PROCESS_MODES,
+                    PROCESS_MODE_TOOLTIPS,
+                    WATER_PROCESS_MODE,
+                    "对于标准的转换操作应该选择 写入元数据并转换",
+                )
+            }) {
                 state.preset_modified = true;
             }
         });
@@ -1042,6 +1171,76 @@ mod tests {
         );
     }
 
+    /// C10：可用性规则与上游一致（未选滤镜全禁用；zscale 仅色调映射禁用；libplacebo 全启用）。
+    #[test]
+    fn color_gate_matches_upstream_availability_rules() {
+        assert_eq!(ColorGate::from_filter(""), ColorGate::NoFilter);
+        assert!(!ColorGate::NoFilter.color_params_enabled());
+        assert!(!ColorGate::NoFilter.tonemap_enabled());
+        assert_eq!(ColorGate::NoFilter.hint(), Some(REASON_NO_FILTER));
+
+        assert_eq!(ColorGate::from_filter("  zscale "), ColorGate::Zscale);
+        assert_eq!(ColorGate::from_filter("ZSCALE"), ColorGate::Zscale);
+        assert!(ColorGate::Zscale.color_params_enabled());
+        assert!(!ColorGate::Zscale.tonemap_enabled());
+        assert_eq!(ColorGate::Zscale.hint(), Some(REASON_ZSCALE_TONEMAP));
+
+        assert_eq!(ColorGate::from_filter("libplacebo"), ColorGate::Other);
+        assert!(ColorGate::Other.color_params_enabled());
+        assert!(ColorGate::Other.tonemap_enabled());
+        assert_eq!(ColorGate::Other.hint(), None);
+        assert_eq!(ColorGate::Other.disabled_reason(), None);
+    }
+
+    /// C10：gating 只禁用控件，不清空已保存/已加载的值（含 zscale 下的色调映射）。
+    #[test]
+    fn renders_color_page_preserves_values_when_gated() {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-color-gate-test")),
+            Settings::default(),
+        );
+        state.preset.color_filter_choice.clear();
+        state.preset.color_matrix = "bt709".to_owned();
+        state.preset.color_primaries = "bt2020".to_owned();
+        state.preset.color_transfer = "smpte2084".to_owned();
+        state.preset.color_range = "tv 有限 16~235".to_owned();
+        state.preset.color_tonemap_algorithm = "bt.2390".to_owned();
+        state.preset.color_process_mode = "写入元数据并转换".to_owned();
+
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw(), |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(state.preset.color_matrix, "bt709");
+        assert_eq!(state.preset.color_primaries, "bt2020");
+        assert_eq!(state.preset.color_transfer, "smpte2084");
+        assert_eq!(state.preset.color_range, "tv 有限 16~235");
+        assert_eq!(state.preset.color_tonemap_algorithm, "bt.2390");
+        assert_eq!(state.preset.color_process_mode, "写入元数据并转换");
+
+        // zscale：色调映射控件禁用，但已保存值保留。
+        state.preset.color_filter_choice = "zscale".to_owned();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw(), |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(state.preset.color_tonemap_algorithm, "bt.2390");
+        assert_eq!(state.preset.color_matrix, "bt709");
+    }
+
     #[test]
     fn renders_color_page_without_panic() {
         let mut state = AppState::new(
@@ -1062,6 +1261,64 @@ mod tests {
                 render(&mut state, ui, &cmd_tx);
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// 收集一帧中所有文本形状的文本（结构断言用）。
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// F5：`选择滤镜` / `操作方式` 两行有常驻行标签（不靠水印），水印保持不变。
+    #[test]
+    fn color_filter_and_process_mode_have_persistent_labels() {
+        assert_eq!(LABEL_COLOR_FILTER, "色彩滤镜");
+        assert_eq!(LABEL_PROCESS_MODE, "操作方式");
+        // 水印保持不变（仍作为空值输入提示）。
+        assert_eq!(WATER_COLOR_FILTER, "选择滤镜");
+        assert_eq!(WATER_PROCESS_MODE, "选择操作方式");
+
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-color-labels-test")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        for label in [LABEL_COLOR_FILTER, LABEL_PROCESS_MODE] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "色彩页缺少常驻行标签「{label}」：{texts:#?}"
+            );
         }
     }
 }

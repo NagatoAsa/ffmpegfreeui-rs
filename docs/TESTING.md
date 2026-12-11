@@ -208,17 +208,17 @@ FREEFUI_SCREENSHOT_SIZE=1184x661 scripts/screenshot.sh artifacts/screenshots/u6-
 ```
 
 记录：二进制体积、截图模式启动耗时、以上命令是否全绿。
-> **v0.6.12 验收基线**：`test --workspace` **1073 passed / 0 failed / 6 ignored**；
+> **v0.7.0 验收基线**：`test --workspace` **1139 passed / 0 failed / 6 ignored**；
 > `fmt --check` 0 diff；clippy `--workspace --all-targets -- -D warnings` 0；e2e 7 段全绿；release 二进制
-> **44,197,752 字节（≈42.15 MiB）**（`FreeFUI 0.6.12`），`--self-test` **7.5s** 全通过；
-> 截图矩阵 **40 页**（深色）+ **6 张浅色**（已重拍）。其余数字为历史基线。
+> **44,439,800 字节（≈42.38 MiB）**（`FreeFUI 0.7.0`），`--self-test` **7.5s** 全通过；
+> 截图矩阵 **40 页**（深色）+ **6 张浅色**（中性数据目录、`/usr/bin/ffmpeg` 重拍）。其余数字为历史基线。
 若 release 构建因**团队其他成员未提交的 WIP** 失败，记录具体错误文件并在其提交后重试（不要修改他人代码来绕过）。
 
 ## 7. W3 队列持久化/恢复/断开验收（v0.4.0 已完成；v0.6.2 全量回归）
 
-> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.6.12**（ffmpeg 路径热重载 / 监控引擎口径修复）全量回归为
-> `test --workspace` **1073 passed / 0 failed / 6 ignored**、fmt 0 diff、clippy 0、e2e 7 段全绿、
-> release 二进制 **44,197,752 字节（≈42.15 MiB）**、release `--self-test` **7.5s** 全通过、40 页深色 + 6 张浅色截图。
+> 版本说明：W3 随 **v0.4.0** 发布；当前 **v0.7.0**（上游 6.6.8 对齐：基准测试/预设保存/音频色彩/UI）全量回归为
+> `test --workspace` **1139 passed / 0 failed / 6 ignored**、fmt 0 diff、clippy 0、e2e 7 段全绿、
+> release 二进制 **44,439,800 字节（≈42.38 MiB）**、release `--self-test` **7.5s** 全通过、40 页深色 + 6 张浅色截图。
 
 ### 7.1 自动化（无头）
 
@@ -238,7 +238,7 @@ scripts/cargo.sh test -p freefui-ui --lib
 # Detach 停读管道/不杀子进程/Drop 安全/幂等（真实 sh 子进程）
 scripts/cargo.sh test -p freefui-platform --test process_contract
 
-# 总回归（含 W3/U1/U2/U3/U4/U5/U6/C4/C7/C5 + L1）：1073 passed / 0 failed / 6 ignored（v0.6.12）
+# 总回归（含 W3/U1/U2/U3/U4/U5/U6/C4/C7/C5 + L1）：1139 passed / 0 failed / 6 ignored（v0.7.0）
 scripts/cargo.sh test --workspace
 ```
 
@@ -641,6 +641,27 @@ FREEFUI_BACKEND=x11 scripts/screenshot.sh artifacts/screenshots/v065-queue.png -
 - **不再提示**：通知卡片按钮→抑制 key 持久化；旧 Settings 兼容；抑制后不再入队（core/ui/app 单测）。
 - **队列交互**：多选定位分类/异步/失败明细；复制命令行单换行+计数；右键未选中先选中（ui 单测）。
 - **全量回归**：test **970 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release/self-test、40 页矩阵 + 6 浅色。
+
+### 16.11 v0.7.0：上游 6.6.8 对齐（基准测试 / 预设保存 / 音频色彩 / UI）
+
+```bash
+scripts/cargo.sh test -p freefui-core benchmark
+scripts/cargo.sh test -p freefui-core preset::io
+scripts/cargo.sh test -p freefui-ui benchmark
+scripts/cargo.sh test -p freefui-ui pages::preset_panel
+scripts/cargo.sh test --workspace
+```
+
+验收项：
+- **基准测试**：命令快照（testsrc2、`-f null -`、`-an`、`-progress pipe:1`、保留 `-init_hw_device`/`-filter_hw_device`、
+  copy/disabled 报错）；runner 取消/首帧 15s 超时/退出码/stderr 尾部；UI 卡片、确认框、八档评价。
+- **预设管理**：`save_new` 重名 `-2/-3…` 避让、排他写绝不覆盖、空名时间戳、导入避让；覆盖仅用户预设+二次确认；
+  默认来源「用户自定义」；拖拽排序写 `.preset-order.txt`。
+- **音频/色彩**：仅用户编辑时双向互斥；加载旧预设保留双值；色彩 gating 只禁用不清空，附原因提示。
+- **数据与文案**：GIF `-loop`（默认 0、范围 -1..65535）；libaom 中性描述；常驻标签/中性 tooltip；
+  `ⓘ` painter 图标；媒体信息页单滚动。
+- **已知边界**：C05 Windows 逐进程 GPU 仅交叉编译 + 单测，运行时未验证。
+- **全量回归**：1139 passed / 0 failed / 6 ignored、fmt/clippy 0、e2e 7 段、release/self-test。
 
 ### 16.10 v0.6.12：ffmpeg 路径热重载 / Intel 监控引擎口径
 

@@ -1,14 +1,17 @@
-//! 预设管理：来源、读取/保存/导入/导出、变更名称/备注、重置参数面板与预览。
+//! 预设管理：来源、保存新预设/覆盖保存、导入/导出、拖拽排序、变更名称/备注、
+//! 重置整个面板与只读预览。
 //!
-//! 对齐 3FUI 6.5.2 `Form_v6_参数面板_预设管理(.Designer).vb`：
-//! - 工具条按钮集：保存 / 读取 / 导出 / 导入 / 重置所有 + 来源下拉 + 额外保存输出位置；
+//! 对齐 3FUI 6.6.8 `Form_v6_参数面板_预设管理(.Designer).vb`：
+//! - 工具条两行：来源 + `保存新预设` + `额外保存输出位置` + `导入` + `导出` +
+//!   `重置整个面板`；第二行：`覆盖保存当前` + 预设名称 + `变更名称`；底部：预设备注 + `变更备注`；
 //! - 单击列表项 = 预览（右侧参数总览/命令行预览），双击 = 读取到参数面板；
-//! - 用户/社区预设选中后按 Delete 删除（3FUI 删除到回收站；Linux 无回收站，
-//!   本实现为永久删除，属平台限制，见审计 B-07）；
-//! - 内置来源只读：保存/导入/导出/变更名称/变更备注/删除均不可用。
+//! - `保存新预设` 永远创建新文件：重名自动追加 `-2`、`-3`…，绝不覆盖已有文件；
+//! - `覆盖保存当前` 只对“用户自定义”来源且已选中项可用，执行前二次确认；
+//! - 用户来源可拖拽排序（顺序写入 `.preset-order.txt`）；内置/社区来源顺序固定；
+//! - 用户/社区预设选中后按 Delete 删除；Linux 无回收站，本实现永久删除且删除前确认。
 //!
-//! 移植差异：3FUI 用原生文件对话框导入/导出（本实现同样使用 `rfd`）；列表三栏
-//! （列表/总览/命令行）在 egui 中改为左列表 + 右预览，文字内容不变。
+//! 移植差异：三栏比例、提示条位置、Linux 永久删除语义（见对齐规格 §5.1 合理差异）。
+//! 上游 6.6.8 已移除旧“读取”按钮，加载改为双击列表项；本实现同步移除。
 
 use std::sync::mpsc::Sender;
 
@@ -21,11 +24,33 @@ use freefui_core::preset::PresetV6;
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines, PreviewLine};
 use crate::state::{AppState, PresetListEntry, PresetSource};
+use crate::theme::Theme;
 use crate::widgets;
 use crate::widgets::RowLabel;
 
 /// 预览缓存 key（egui 临时存储，不写入 `AppState`）。
 const PREVIEW_KEY: &str = "preset-manager-preview";
+/// 待确认操作 key（保存新预设/覆盖保存/重置整个面板/删除）。
+const PENDING_KEY: &str = "preset-manager-pending";
+/// 拖拽排序临时状态 key（仅用户来源）。
+const DRAG_KEY: &str = "preset-manager-drag";
+
+/// 页面说明（语义对齐上游 Designer:437，按平台差异重写，不照抄文案）。
+const PAGE_DESC: &str = "先选择预设来源，双击列表项加载；用户预设可拖拽排序；Delete 删除选中项（Linux 为永久删除，删除前确认）";
+/// 保存按钮说明（C07：保存新预设与覆盖保存的语义差异）。
+const NOTE_SAVE: &str = "保存新预设会创建新文件（重名自动追加序号，不会覆盖）；覆盖保存当前会改写选中的用户预设文件，需确认";
+/// 名称输入框水印（C08）。
+const WATER_NAME: &str = "这里显示选中的预设项名称，主用于显示完整名称，也可在此直接重命名";
+/// 备注输入框水印（C08）。
+const WATER_NOTE: &str =
+    "这里显示选中的预设项备注，备注会在鼠标移上时显示在侧边，如果有相同的名称则会显示一样的";
+
+/// 行 B 名称输入框的最小宽度（F1：再窄就无法辨认完整名称）。
+const NAME_ROW_MIN_WIDTH: f32 = 160.0;
+/// 行 B 相邻控件间距：item_spacing.x（8）+ 显式 `add_space(8)`。
+const NAME_ROW_GAP: f32 = 16.0;
+/// 宽度预算的安全余量（文字 galley 的亚像素取整）。
+const NAME_ROW_SAFETY: f32 = 4.0;
 
 /// 3FUI `MCB_预设来源` 三项文案（Designer:418-420）。
 #[must_use]
@@ -37,10 +62,186 @@ pub fn source_label(source: PresetSource) -> &'static str {
     }
 }
 
+/// 待确认操作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PendingKind {
+    /// 保存新预设（确认框显示最终唯一名）。
+    SaveNew,
+    /// 覆盖保存当前预设。
+    Overwrite,
+    /// 重置整个参数面板（`Default` 仅为 egui 临时数据移除所需的占位值）。
+    #[default]
+    Reset,
+    /// 删除选中预设。
+    Delete,
+}
+
+/// 待确认操作（确认框正文 + 目标名称）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PendingConfirm {
+    kind: PendingKind,
+    /// 目标预设名称（重置整个面板时无意义，为空）。
+    name: String,
+}
+
+impl PendingConfirm {
+    /// 确认框正文（语义对齐上游，中文自写）。
+    fn message(&self) -> String {
+        match self.kind {
+            PendingKind::SaveNew => format!("确认新建用户预设：{}？", self.name),
+            PendingKind::Overwrite => format!("确认覆盖当前预设：{}？", self.name),
+            PendingKind::Reset => "确认重置当前参数面板的全部参数？".to_owned(),
+            PendingKind::Delete => {
+                format!(
+                    "确认删除预设：{}？（Linux 为永久删除，不可恢复）",
+                    self.name
+                )
+            }
+        }
+    }
+}
+
+/// 拖拽排序临时状态：`from` 为拖动项下标，`insert_at` 为插入位置（0..=列表长度）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DragState {
+    from: usize,
+    insert_at: usize,
+}
+
+fn pending_id() -> egui::Id {
+    egui::Id::unique(PENDING_KEY)
+}
+
+fn drag_id() -> egui::Id {
+    egui::Id::unique(DRAG_KEY)
+}
+
+fn load_pending(ui: &egui::Ui) -> Option<PendingConfirm> {
+    ui.data(|data| data.get_temp(pending_id()))
+}
+
+fn store_pending(ui: &egui::Ui, pending: Option<PendingConfirm>) {
+    ui.data_mut(|data| match pending {
+        Some(pending) => {
+            data.insert_temp(pending_id(), pending);
+        }
+        None => {
+            data.remove_temp::<PendingConfirm>(pending_id());
+        }
+    });
+}
+
+fn clear_drag(ui: &egui::Ui) {
+    ui.data_mut(|data| data.remove_temp::<DragState>(drag_id()));
+}
+
+/// 给按钮/复选框加 tooltip：启用时提示用途，禁用时说明原因（宪法 §10）。
+fn button_tooltip(
+    response: egui::Response,
+    enabled_text: &str,
+    disabled_text: &str,
+) -> egui::Response {
+    if response.enabled() {
+        response.on_hover_text(enabled_text)
+    } else {
+        response.on_disabled_hover_text(disabled_text)
+    }
+}
+
+/// 行 B「预设名称」输入框的布局（F1）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NameRowLayout {
+    /// 名称输入框宽度。
+    name_width: f32,
+    /// 名称输入框与「变更名称」是否另起一行（窄窗口兜底，绝不裁掉按钮）。
+    on_own_row: bool,
+}
+
+/// 计算行 B 名称输入框布局（纯函数，供几何回归测试）。
+///
+/// - `available_width`：行 B 当前行剩余宽度（`available_rect_before_wrap`；注意
+///   `horizontal_wrapped` 的 `available_width()` 返回整行最大宽度，不能直接用，见 F1）；
+/// - `content_width`：整行可用宽度（另起一行时使用）；
+/// - `rename_width`：「变更名称」按钮的实际测量宽度。
+fn name_row_layout(available_width: f32, content_width: f32, rename_width: f32) -> NameRowLayout {
+    let available_width = available_width.max(0.0);
+    let same_row_name = available_width - rename_width - NAME_ROW_GAP - NAME_ROW_SAFETY;
+    if same_row_name >= NAME_ROW_MIN_WIDTH {
+        NameRowLayout {
+            name_width: same_row_name.min(1200.0),
+            on_own_row: false,
+        }
+    } else {
+        NameRowLayout {
+            name_width: (content_width - rename_width - NAME_ROW_GAP - NAME_ROW_SAFETY)
+                .clamp(120.0, 1200.0),
+            on_own_row: true,
+        }
+    }
+}
+
+/// 估算按钮宽度（文本 galley + theme 的按钮水平 padding），用于名称行宽度预算。
+fn button_width_for(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
+    let padding = ui.style().spacing.button_padding.x;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(font_size),
+        crate::theme::current(ui.ctx()).text,
+    );
+    galley.size().x + padding * 2.0
+}
+
+/// 行 B 的「预设名称输入框 + 变更名称按钮」片段（F1：同一行或独立一行复用）。
+fn preset_name_and_rename(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    store: &PresetStore,
+    builtin: bool,
+    name_width: f32,
+) {
+    // 内置来源下名称只读（3FUI `更新操作可用状态`），避免误以为可改名。
+    ui.add_enabled_ui(!builtin, |ui| {
+        widgets::text_field(
+            ui,
+            "preset-name",
+            &mut state.preset_name_input,
+            WATER_NAME,
+            name_width,
+        );
+    });
+    ui.add_space(8.0);
+    let rename = ui
+        .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更名称"))
+        .inner;
+    let rename = button_tooltip(
+        rename,
+        "把选中预设重命名为名称输入框中的名称",
+        "内置预设只读：切换到“用户自定义”后可改名",
+    );
+    if rename.clicked() {
+        rename_preset(state, ui, store);
+    }
+}
+
+/// 覆盖保存是否可用：仅“用户自定义”来源且已选中文件（对齐规格决策 7）。
+fn can_overwrite(state: &AppState) -> bool {
+    state.preset_source == PresetSource::User && state.selected_preset_name.is_some()
+}
+
+/// `保存新预设` 的基名：取名称输入框（3FUI `Trim()` 后作为基名）。
+///
+/// 输入框为空时返回空串，由 `safe_file_name` 回退时间戳名 `预设-yyyyMMdd-HHmmss`
+/// （选中列表项时名称输入框会自动回填，因此常规路径仍以选中项名称为基名并自动避让）。
+fn requested_save_name(state: &AppState) -> String {
+    state.preset_name_input.trim().to_owned()
+}
+
 /// 预设管理页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let store = PresetStore::new(state.data.preset_dir.clone());
     if state.preset_list_dirty {
+        // 列表内容变化（来源切换/刷新/保存后）时取消进行中的拖拽，避免用旧下标写排序文件。
+        clear_drag(ui);
         refresh_list(state, &store);
     }
     // 选中项的预览只依赖预设文件；选择变化时按需读取一次（与 3FUI 选中即预览一致）。
@@ -50,16 +251,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
     let preview = load_preview(ui);
     let theme = state.theme;
+    let mut pending = load_pending(ui);
 
     widgets::page_scroll(ui, "param-manager", |ui| {
-        widgets::param_page_title(
-            ui,
-            "预设管理",
-            "先选择预设来源，双击或读取来加载，用户和社区预设选中后按 Delete 删除到回收站",
-        );
+        widgets::param_page_title(ui, "预设管理", PAGE_DESC);
 
-        // ---- 工具条（3FUI `Panel1`）----
+        // ---- 工具条（3FUI `Panel1` 两行）----
         widgets::param_flat_card(ui, |ui| {
+            let builtin = state.preset_source == PresetSource::Builtin;
+
+            // 行 A：来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板。
             ui.horizontal_wrapped(|ui| {
                 let mut source = state.preset_source;
                 let sources = [
@@ -76,226 +277,432 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     &mut source,
                     &sources,
                     150.0,
-                    None,
+                    Some("选择预设来源：开发者内置只读；用户自定义可保存、覆盖与拖拽排序；从社区下载只读"),
                 );
                 if response.changed && source != state.preset_source {
                     state.preset_source = source;
                     state.preset_list_dirty = true;
                     state.selected_preset_name = None;
                     state.preset_name_input.clear();
+                    pending = None;
+                    store_pending(ui, None);
                     clear_preview(ui);
                 }
                 ui.add_space(8.0);
 
-                let builtin = state.preset_source == PresetSource::Builtin;
-                // 3FUI `更新操作可用状态`：内置来源禁用保存/导入/导出/变更。
-                ui.add_enabled_ui(!builtin, |ui| {
-                    let save = widgets::secondary_button(ui, "保存");
-                    if save.clicked() {
-                        save_preset(state, ui, &store, Some(save.rect));
-                    }
-                });
-                if widgets::secondary_button(ui, "读取").clicked() {
-                    load_preset(state, ui, &store);
+                // 保存新预设（C07：永不覆盖，重名自动避让）。
+                let save_new = ui
+                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "保存新预设"))
+                    .inner;
+                let save_new = button_tooltip(
+                    save_new,
+                    "创建新的用户预设文件：重名自动追加 -2/-3…，绝不覆盖已有文件",
+                    "内置预设只读：切换到“用户自定义”后可保存",
+                );
+                if save_new.clicked() {
+                    pending = request_save_new(state, &store);
                 }
-                ui.add_enabled_ui(!builtin, |ui| {
-                    if widgets::secondary_button(ui, "导出").clicked() {
-                        export_preset(state, &store);
-                    }
-                    if widgets::secondary_button(ui, "导入").clicked() {
-                        import_preset(state, ui, &store);
-                    }
-                });
-                if widgets::secondary_button(ui, "重置所有").clicked() {
-                    // 3FUI `MB_重置所有预设参数` = 重置当前参数面板（`.vb:658-662`）；
-                    // 本实现按任务要求增加一次确认，避免误点清空面板。
-                    let id = egui::Id::unique("preset-reset-confirm");
-                    ui.data_mut(|data| data.insert_temp(id, true));
+
+                // 额外保存输出位置（复选框语义：是否把输出目录/起始点/机器名写入预设）。
+                let extra = ui
+                    .add_enabled_ui(!builtin, |ui| {
+                        widgets::param_checkbox(
+                            ui,
+                            "额外保存输出位置",
+                            &mut state.preset.extra_save_output_location,
+                        )
+                    })
+                    .inner;
+                let _ = button_tooltip(
+                    extra,
+                    "把输出目录、保留子文件夹结构的起始点与计算机名一并写入预设",
+                    "内置预设只读：切换到“用户自定义”后可修改",
+                );
+
+                let import = ui
+                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导入"))
+                    .inner;
+                let import = button_tooltip(
+                    import,
+                    "从 3FUI 预设 JSON 导入到用户目录（同名自动追加序号，不覆盖）",
+                    "内置预设只读：切换到“用户自定义”后可导入",
+                );
+                if import.clicked() {
+                    import_preset(state, ui, &store);
                 }
-                ui.add_enabled_ui(!builtin, |ui| {
-                    widgets::param_checkbox(
-                        ui,
-                        "额外保存输出位置",
-                        &mut state.preset.extra_save_output_location,
-                    );
-                });
+
+                let export = ui
+                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导出"))
+                    .inner;
+                let export = button_tooltip(
+                    export,
+                    "把选中的用户/社区预设复制导出为 JSON 文件",
+                    "内置预设只读：切换到“用户自定义”后可导出",
+                );
+                if export.clicked() {
+                    export_preset(state, &store);
+                }
+
+                let reset = widgets::secondary_button(ui, "重置整个面板");
+                let reset = button_tooltip(
+                    reset,
+                    "把当前参数面板的全部参数页恢复默认值，并清空预设名称（重置前需确认）",
+                    "",
+                );
+                if reset.clicked() {
+                    pending = Some(PendingConfirm {
+                        kind: PendingKind::Reset,
+                        name: String::new(),
+                    });
+                }
             });
 
-            let confirm_id = egui::Id::unique("preset-reset-confirm");
-            let mut confirming = ui
-                .data(|data| data.get_temp::<bool>(confirm_id))
-                .unwrap_or(false);
-            if confirming {
+            // 行 B：覆盖保存当前 → 预设名称 → 变更名称。
+            // F1：`horizontal_wrapped` 的 `available_width()` 返回整行最大宽度（不是当前行
+            // 剩余宽度），不能用来算名称框；改用 `available_rect_before_wrap()` + 按钮实测
+            // 宽度，窄窗口让名称输入与「变更名称」独立成行，保证按钮始终可见。
+            ui.add_space(2.0);
+            let content_width = ui.available_width();
+            let rename_width = button_width_for(ui, "变更名称", theme.font_button);
+            let mut row_layout = NameRowLayout {
+                name_width: NAME_ROW_MIN_WIDTH,
+                on_own_row: false,
+            };
+            ui.horizontal_wrapped(|ui| {
+                let overwrite = ui
+                    .add_enabled_ui(can_overwrite(state), |ui| {
+                        widgets::secondary_button(ui, "覆盖保存当前")
+                    })
+                    .inner;
+                let overwrite = button_tooltip(
+                    overwrite,
+                    "用当前参数面板内容覆盖选中的用户预设文件（需二次确认）",
+                    "仅“用户自定义”预设可覆盖：请先在左侧列表选择一个用户预设",
+                );
+                if overwrite.clicked() {
+                    pending = request_overwrite(state);
+                }
+                ui.add_space(8.0);
+                row_layout = name_row_layout(
+                    ui.available_rect_before_wrap().width(),
+                    content_width,
+                    rename_width,
+                );
+                if !row_layout.on_own_row {
+                    preset_name_and_rename(ui, state, &store, builtin, row_layout.name_width);
+                }
+            });
+            if row_layout.on_own_row {
                 ui.horizontal_wrapped(|ui| {
-                    widgets::wrapped_label(
-                        ui,
-                        "确认重置当前参数面板的全部参数？",
-                        theme.warning,
-                        theme.font_small,
-                    );
-                    if widgets::danger_button(ui, "重置").clicked() {
-                        reset_panel(state);
-                        confirming = false;
+                    preset_name_and_rename(ui, state, &store, builtin, row_layout.name_width);
+                });
+            }
+            widgets::wrapped_label(ui, NOTE_SAVE, theme.text_secondary, theme.font_small);
+
+            // 二次确认区（保存新预设 / 覆盖保存 / 重置整个面板；删除确认也在列表触发后显示）。
+            if let Some(confirm) = pending.clone() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    widgets::wrapped_label(ui, confirm.message(), theme.warning, theme.font_small);
+                    let confirmed = match confirm.kind {
+                        PendingKind::SaveNew => widgets::secondary_button(ui, "保存").clicked(),
+                        PendingKind::Overwrite => widgets::danger_button(ui, "覆盖").clicked(),
+                        PendingKind::Reset => widgets::danger_button(ui, "重置").clicked(),
+                        PendingKind::Delete => widgets::danger_button(ui, "删除").clicked(),
+                    };
+                    if confirmed {
+                        match confirm.kind {
+                            PendingKind::SaveNew => {
+                                perform_save_new(state, ui, &store, &confirm.name);
+                            }
+                            PendingKind::Overwrite => {
+                                perform_overwrite(state, ui, &store, &confirm.name);
+                            }
+                            PendingKind::Reset => reset_panel(state),
+                            PendingKind::Delete => {
+                                delete_preset(state, ui, &store, &confirm.name);
+                            }
+                        }
+                        pending = None;
                     }
                     if widgets::secondary_button(ui, "取消").clicked() {
-                        confirming = false;
+                        pending = None;
                     }
                 });
             }
-            ui.data_mut(|data| data.insert_temp(confirm_id, confirming));
+        });
+        store_pending(ui, pending.clone());
+        ui.add_space(10.0);
+
+        // ---- 主区三栏：预设列表 | 参数总览（只读） | 命令行预览（只读）----
+        let available = ui.available_size();
+        let column_width = ((available.x - 24.0) / 3.0).max(220.0);
+        let column_height = (available.y - 110.0).max(300.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(column_width, column_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| list_column(ui, state, &store, theme, column_height),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(column_width, column_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width().max(column_width), column_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
+            );
         });
         ui.add_space(10.0);
 
-        let available = ui.available_size();
-        let list_width = 300.0_f32.min((available.x * 0.34).max(240.0));
-        ui.horizontal_top(|ui| {
-            // ---- 左：预设列表（单击预览 / 双击读取）----
-            ui.allocate_ui_with_layout(
-                egui::vec2(list_width, available.y.max(260.0)),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    widgets::param_flat_card(ui, |ui| {
-                        widgets::param_group_title(
-                            ui,
-                            format!(
-                                "{}预设（{}）",
-                                source_label(state.preset_source),
-                                state.preset_list.len()
-                            ),
-                        );
-                        ui.add_space(4.0);
-                        let list_height = (available.y - 120.0).max(200.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("preset-list")
-                            .auto_shrink([false, false])
-                            .max_height(list_height)
-                            .show(ui, |ui| {
-                                let entries = state.preset_list.clone();
-                                for entry in entries {
-                                    let selected = state
-                                        .selected_preset_name
-                                        .as_deref()
-                                        .is_some_and(|name| name == entry.name);
-                                    let name_text = widgets::ellipsize(
-                                        ui,
-                                        &entry.name,
-                                        ui.available_width() - 12.0,
-                                        None,
-                                    );
-                                    let response = ui.selectable_label(
-                                        selected,
-                                        egui::RichText::new(name_text).size(theme.font_body),
-                                    );
-                                    let response = if entry.note.trim().is_empty() {
-                                        response
-                                    } else {
-                                        response.on_hover_text(entry.note.trim())
-                                    };
-                                    if response.double_clicked() {
-                                        select_entry(ui, state, &store, &entry);
-                                        load_preset(state, ui, &store);
-                                    } else if response.clicked() {
-                                        select_entry(ui, state, &store, &entry);
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            });
-                        // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项；输入框聚焦时不响应。
-                        let typing = ui.ctx().memory(|memory| memory.focused().is_some());
-                        if !typing && ui.input(|input| input.key_pressed(egui::Key::Delete)) {
-                            delete_preset(state, ui, &store);
-                        }
-                    });
-                },
-            );
-            ui.add_space(12.0);
-
-            // ---- 右：名称/备注 + 预览 ----
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), available.y.max(260.0)),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    let builtin = state.preset_source == PresetSource::Builtin;
-                    widgets::param_flat_card(ui, |ui| {
-                        widgets::param_group_title(ui, "预设信息");
-                        widgets::labeled_row(ui, RowLabel::new("预设名称"), |ui| {
-                            let width = (ui.available_width() - 120.0).clamp(160.0, 520.0);
-                            widgets::text_field(
-                                ui,
-                                "preset-name",
-                                &mut state.preset_name_input,
-                                "这里显示选中的预设项名称，主用于显示完整名称，也可在此直接重命名",
-                                width,
-                            );
-                            ui.add_enabled_ui(!builtin, |ui| {
-                                if widgets::secondary_button(ui, "变更名称").clicked() {
-                                    rename_preset(state, ui, &store);
-                                }
-                            });
-                        });
-                        widgets::labeled_row(ui, RowLabel::new("预设备注"), |ui| {
-                            let width = (ui.available_width() - 120.0).clamp(160.0, 900.0);
-                            widgets::multiline_field(
-                                ui,
-                                "preset-note",
-                                &mut state.preset.preset_note,
-                                2,
-                                width,
-                                "这里显示选中的预设项备注，备注会在鼠标移上时显示在侧边，如果有相同的名称则会显示一样的",
-                            );
-                            ui.add_enabled_ui(!builtin, |ui| {
-                                if widgets::secondary_button(ui, "变更备注").clicked() {
-                                    update_note(state, ui, &store);
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(10.0);
-
-                    widgets::param_flat_card(ui, |ui| {
-                        widgets::param_group_title(ui, "参数总览");
-                        if let Some(preview) = &preview {
-                            egui::ScrollArea::vertical()
-                                .id_salt("preset-overview-preview")
-                                .max_height(180.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    for line in &preview.lines {
-                                        let color =
-                                            if line.danger { theme.error } else { theme.text };
-                                        widgets::wrapped_label(
-                                            ui,
-                                            line.text.clone(),
-                                            color,
-                                            theme.font_small,
-                                        );
-                                    }
-                                });
-                        }
-                    });
-                    ui.add_space(10.0);
-                    widgets::param_flat_card(ui, |ui| {
-                        widgets::param_group_title(ui, "命令行预览");
-                        if let Some(preview) = &preview {
-                            let wrap_width = (ui.available_width() - 8.0).max(240.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("preset-command-preview")
-                                .max_height(140.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let job = widgets::cjk_layout_job(
-                                        preview.command.clone(),
-                                        egui::FontId::monospace(theme.font_mono),
-                                        theme.text,
-                                        wrap_width,
-                                    );
-                                    ui.add(egui::Label::new(job).selectable(true));
-                                });
-                        }
-                    });
-                },
-            );
+        // ---- 底部行：预设备注（Fill）+ 变更备注 ----
+        widgets::param_flat_card(ui, |ui| {
+            let builtin = state.preset_source == PresetSource::Builtin;
+            widgets::labeled_row(ui, RowLabel::new("预设备注"), |ui| {
+                let width = (ui.available_width() - 130.0).clamp(160.0, 1200.0);
+                // 内置来源下备注只读（3FUI `更新操作可用状态`）。
+                ui.add_enabled_ui(!builtin, |ui| {
+                    widgets::multiline_field(
+                        ui,
+                        "preset-note",
+                        &mut state.preset.preset_note,
+                        2,
+                        width,
+                        WATER_NOTE,
+                    );
+                });
+                ui.add_space(8.0);
+                let note = ui
+                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
+                    .inner;
+                let note = button_tooltip(
+                    note,
+                    "把备注写回选中的用户/社区预设文件",
+                    "内置预设只读：切换到“用户自定义”后可修改备注",
+                );
+                if note.clicked() {
+                    update_note(state, ui, &store);
+                }
+            });
         });
+    });
+}
+
+/// 左侧预设列表栏（单击预览、双击加载、用户来源拖拽排序、Delete 删除）。
+fn list_column(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    store: &PresetStore,
+    theme: Theme,
+    height: f32,
+) {
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(
+            ui,
+            format!(
+                "{}预设（{}）",
+                source_label(state.preset_source),
+                state.preset_list.len()
+            ),
+        );
+        ui.add_space(4.0);
+        let can_drag = state.preset_source == PresetSource::User;
+        let list_height = (height - 70.0).max(200.0);
+        let mut drag = ui.data(|data| data.get_temp::<DragState>(drag_id()));
+        let mut drag_released = false;
+        egui::ScrollArea::vertical()
+            .id_salt("preset-list")
+            .auto_shrink([false, false])
+            .max_height(list_height)
+            .show(ui, |ui| {
+                let entries = state.preset_list.clone();
+                let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(entries.len());
+                for (index, entry) in entries.iter().enumerate() {
+                    let selected = state
+                        .selected_preset_name
+                        .as_deref()
+                        .is_some_and(|name| name == entry.name);
+                    let name_text =
+                        widgets::ellipsize(ui, &entry.name, ui.available_width() - 12.0, None);
+                    let mut button = egui::Button::selectable(
+                        selected,
+                        egui::RichText::new(name_text).size(theme.font_body),
+                    );
+                    if can_drag {
+                        button = button.sense(egui::Sense::click_and_drag());
+                    }
+                    let response = ui.add(button);
+                    let response = if entry.note.trim().is_empty() {
+                        response
+                    } else {
+                        response.on_hover_text(entry.note.trim())
+                    };
+                    row_rects.push(response.rect);
+                    if can_drag {
+                        if response.drag_started() {
+                            drag = Some(DragState {
+                                from: index,
+                                insert_at: index,
+                            });
+                        }
+                        if response.drag_stopped() {
+                            drag_released = true;
+                        }
+                    }
+                    if response.double_clicked() {
+                        select_entry(ui, state, store, entry);
+                        load_preset(state, ui, store);
+                    } else if response.clicked() {
+                        select_entry(ui, state, store, entry);
+                    }
+                    ui.add_space(2.0);
+                }
+
+                // 拖拽落点指示与排序落盘（C24：仅用户来源；顺序写入 `.preset-order.txt`）。
+                if can_drag {
+                    if let Some(mut active) = drag {
+                        if let Some(pointer_y) = ui
+                            .ctx()
+                            .input(|input| input.pointer.interact_pos())
+                            .map(|pos| pos.y)
+                        {
+                            active.insert_at = drop_index(pointer_y, &row_rects);
+                        }
+                        if let Some(first) = row_rects.first() {
+                            let boundary = row_rects.get(active.insert_at).map_or_else(
+                                || {
+                                    row_rects
+                                        .last()
+                                        .map_or_else(|| first.bottom(), |rect| rect.bottom())
+                                },
+                                |rect| rect.top(),
+                            );
+                            ui.painter().hline(
+                                first.x_range(),
+                                boundary,
+                                egui::Stroke::new(2.0, theme.accent),
+                            );
+                        }
+                        if drag_released {
+                            if !reorder_is_noop(active.from, active.insert_at) {
+                                let reordered = reordered_entries(
+                                    &state.preset_list,
+                                    active.from,
+                                    active.insert_at,
+                                );
+                                match store.write_order(&order_file_names(&reordered)) {
+                                    Ok(()) => {
+                                        state.preset_list = reordered;
+                                        state.info("已更新用户预设排序");
+                                    }
+                                    Err(error) => {
+                                        state.error(format!("保存预设排序失败：{error}"));
+                                        // 失败时回退为磁盘顺序（下一次刷新重新读取排序文件）。
+                                        state.preset_list_dirty = true;
+                                    }
+                                }
+                            }
+                            drag = None;
+                        } else {
+                            drag = Some(active);
+                        }
+                    }
+                }
+            });
+        ui.data_mut(|data| match drag {
+            Some(active) => {
+                data.insert_temp(drag_id(), active);
+            }
+            None => {
+                data.remove_temp::<DragState>(drag_id());
+            }
+        });
+
+        // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项；输入框聚焦或拖拽中不响应。
+        let typing = ui.ctx().memory(|memory| memory.focused().is_some());
+        if !typing && drag.is_none() && ui.input(|input| input.key_pressed(egui::Key::Delete)) {
+            if let Some(confirm) = request_delete(state) {
+                store_pending(ui, Some(confirm));
+            }
+        }
+    });
+}
+
+/// 参数总览只读预览栏。
+fn overview_preview_card(
+    ui: &mut egui::Ui,
+    preview: Option<&PresetPreview>,
+    theme: Theme,
+    height: f32,
+) {
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "参数总览");
+        let Some(preview) = preview else {
+            widgets::wrapped_label(
+                ui,
+                "选择预设后显示参数总览",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            return;
+        };
+        if let Some(error) = &preview.error {
+            widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("preset-overview-preview")
+            .auto_shrink([false, false])
+            .max_height((height - 52.0).max(160.0))
+            .show(ui, |ui| {
+                for line in &preview.lines {
+                    let color = if line.danger { theme.error } else { theme.text };
+                    widgets::wrapped_label(ui, line.text.clone(), color, theme.font_small);
+                }
+            });
+    });
+}
+
+/// 命令行预览只读栏。
+fn command_preview_card(
+    ui: &mut egui::Ui,
+    preview: Option<&PresetPreview>,
+    theme: Theme,
+    height: f32,
+) {
+    widgets::param_flat_card(ui, |ui| {
+        widgets::param_group_title(ui, "命令行预览");
+        let Some(preview) = preview else {
+            widgets::wrapped_label(
+                ui,
+                "选择预设后显示命令行预览",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            return;
+        };
+        if let Some(error) = &preview.error {
+            widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+            return;
+        }
+        let wrap_width = (ui.available_width() - 8.0).max(240.0);
+        egui::ScrollArea::vertical()
+            .id_salt("preset-command-preview")
+            .auto_shrink([false, false])
+            .max_height((height - 52.0).max(160.0))
+            .show(ui, |ui| {
+                let job = widgets::cjk_layout_job(
+                    preview.command.clone(),
+                    egui::FontId::monospace(theme.font_mono),
+                    theme.text,
+                    wrap_width,
+                );
+                ui.add(egui::Label::new(job).selectable(true));
+            });
     });
 }
 
@@ -308,6 +715,8 @@ struct PresetPreview {
     lines: Vec<PreviewLine>,
     /// 命令行预览。
     command: String,
+    /// 读取失败原因（成功时为 `None`）。
+    error: Option<String>,
 }
 
 fn preview_id() -> egui::Id {
@@ -352,11 +761,13 @@ fn build_preview(store: &PresetStore, name: &str, source: PresetSource) -> Prese
             name: name.to_owned(),
             lines: preset_overview_lines(&preset),
             command: preset_command_preview(&preset),
+            error: None,
         },
-        Err(_) => PresetPreview {
+        Err(error) => PresetPreview {
             name: name.to_owned(),
             lines: Vec::new(),
             command: String::new(),
+            error: Some(format!("读取失败：{error}")),
         },
     }
 }
@@ -367,6 +778,7 @@ fn preview_from_current(state: &AppState, name: &str) -> PresetPreview {
         name: name.to_owned(),
         lines: preset_overview_lines(&state.preset),
         command: preset_command_preview(&state.preset),
+        error: None,
     }
 }
 
@@ -439,7 +851,7 @@ fn read_preset(store: &PresetStore, name: &str, source: PresetSource) -> Result<
     }
 }
 
-/// 载入预设到参数面板（双击/读取）。
+/// 载入预设到参数面板（双击）。
 fn load_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     let name = state
         .selected_preset_name
@@ -468,30 +880,69 @@ fn load_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     }
 }
 
-/// 保存当前参数面板到用户预设（3FUI `保存到用户预设`）。
-fn save_preset(
-    state: &mut AppState,
-    ui: &egui::Ui,
-    store: &PresetStore,
-    anchor: Option<egui::Rect>,
-) {
+/// “保存新预设”点击：计算最终唯一名并请求确认（C07）。
+fn request_save_new(state: &mut AppState, store: &PresetStore) -> Option<PendingConfirm> {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
-        return;
+        return None;
     }
-    let name = state.preset_name_input.trim().to_owned();
-    // 3FUI 重置后名称输入为空但列表选中项仍在：保存时沿用选中项名称。
-    let name = if name.is_empty() {
-        state.selected_preset_name.clone().unwrap_or_default()
-    } else {
-        name
-    };
-    if name.is_empty() {
-        state.error("预设名称不能为空");
+    let base = requested_save_name(state);
+    match store.unique_user_name(&base) {
+        Ok(name) => Some(PendingConfirm {
+            kind: PendingKind::SaveNew,
+            name,
+        }),
+        Err(error) => {
+            state.error(format!("无法为预设生成唯一名称：{error}"));
+            None
+        }
+    }
+}
+
+/// 确认后创建新用户预设（绝不覆盖；成功后切到用户来源并选中新项）。
+fn perform_save_new(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
+    match store.save_new(name, &state.preset, state.preset.extra_save_output_location) {
+        Ok(saved_name) => {
+            state.preset_source = PresetSource::User;
+            state.selected_preset_name = Some(saved_name.clone());
+            state.preset_name_input = saved_name.clone();
+            state.preset_modified = false;
+            state.preset_list_dirty = true;
+            refresh_list(state, store);
+            store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
+            state.info(format!("已新建预设：{saved_name}"));
+        }
+        Err(error) => state.error(format!("新建预设失败：{error}")),
+    }
+}
+
+/// “覆盖保存当前”点击：只允许用户来源且已选中（决策 7），请求二次确认。
+fn request_overwrite(state: &mut AppState) -> Option<PendingConfirm> {
+    if state.preset_source == PresetSource::Builtin {
+        state.error("内置预设只能读取");
+        return None;
+    }
+    if state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先用“保存新预设”另存到用户自定义，再修改");
+        return None;
+    }
+    let name = state.selected_preset_name.clone()?;
+    Some(PendingConfirm {
+        kind: PendingKind::Overwrite,
+        name,
+    })
+}
+
+/// 确认后覆盖选中用户预设（文件已不存在时刷新列表并提示）。
+fn perform_overwrite(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
+    if !store.user_preset_path(name).is_file() {
+        state.preset_list_dirty = true;
+        refresh_list(state, store);
+        state.error("选中的预设文件已不存在，列表已刷新");
         return;
     }
     match store.save_with_output_location(
-        &name,
+        name,
         &state.preset,
         state.preset.extra_save_output_location,
     ) {
@@ -501,14 +952,28 @@ fn save_preset(
             state.preset_name_input = saved_name.clone();
             state.preset_modified = false;
             state.preset_list_dirty = true;
+            refresh_list(state, store);
             store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
-            match anchor {
-                Some(anchor) => state.info_at(anchor, format!("已保存预设：{saved_name}")),
-                None => state.info(format!("已保存预设：{saved_name}")),
-            }
+            state.info(format!("已覆盖保存预设：{saved_name}"));
         }
-        Err(error) => state.error(format!("保存预设失败：{error}")),
+        Err(error) => state.error(format!("覆盖保存失败：{error}")),
     }
+}
+
+/// 删除请求：只做校验并返回待确认操作（C08：Linux 永久删除前确认）。
+fn request_delete(state: &mut AppState) -> Option<PendingConfirm> {
+    let Some(name) = state.selected_preset_name.clone() else {
+        state.error("请先在列表中选择要删除的预设");
+        return None;
+    };
+    if state.preset_source == PresetSource::Builtin {
+        state.error("内置预设不能删除");
+        return None;
+    }
+    Some(PendingConfirm {
+        kind: PendingKind::Delete,
+        name,
+    })
 }
 
 /// 变更选中预设的文件名（3FUI `变更名称`）。
@@ -572,15 +1037,11 @@ fn update_note(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     }
 }
 
-/// 删除选中的用户/社区预设（内置只读；Delete 键触发）。
+/// 删除指定用户/社区预设（内置只读；确认后调用）。
 ///
 /// 3FUI 删除到 Windows 回收站；Linux 没有等价回收站且本仓库未引入回收站依赖，
 /// 因此这里调用 `PresetStore::delete` 永久删除（平台限制，见审计 B-07）。
-fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
-    let Some(name) = state.selected_preset_name.clone() else {
-        state.error("请先在列表中选择要删除的预设");
-        return;
-    };
+fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设不能删除");
         return;
@@ -590,7 +1051,7 @@ fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
         .iter()
         .position(|entry| entry.name == name)
         .unwrap_or(0);
-    match store.delete(&name) {
+    match store.delete(name) {
         Ok(()) => {
             state.preset_list_dirty = true;
             refresh_list(state, store);
@@ -609,7 +1070,7 @@ fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     }
 }
 
-/// 从原生文件对话框导入 3FUI 预设（可多选，3FUI `.vb:514-535`）。
+/// 从原生文件对话框导入 3FUI 预设（可多选；同名自动追加序号，不覆盖）。
 fn import_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
@@ -671,8 +1132,8 @@ fn export_preset(state: &mut AppState, store: &PresetStore) {
     }
 }
 
-/// `重置所有`：把当前参数面板恢复为默认预设并清空名称（3FUI `重置面板`：
-/// 只重置面板 + 清空名称输入，列表选中项与预览保持不变）。
+/// `重置整个面板`：把当前参数面板恢复为默认预设并清空名称（3FUI `重置面板`：
+/// 重置所有参数页 + 清空名称输入，列表选中项与预览保持不变）。
 fn reset_panel(state: &mut AppState) {
     state.preset = PresetV6::default();
     state.preset_name_input.clear();
@@ -680,25 +1141,62 @@ fn reset_panel(state: &mut AppState) {
     state.info("已重置参数面板");
 }
 
+/// 拖拽落点下标（`0..=行数`）：按指针纵坐标与各行中心比较。
+fn drop_index(pointer_y: f32, rows: &[egui::Rect]) -> usize {
+    rows.iter()
+        .position(|rect| pointer_y < rect.center().y)
+        .unwrap_or(rows.len())
+}
+
+/// 落点是否为“无变化”（落在自身之前或之后紧邻位置）。
+fn reorder_is_noop(from: usize, insert_at: usize) -> bool {
+    insert_at == from || insert_at == from + 1
+}
+
+/// 按拖拽结果重排列表（`insert_at` 为删除前坐标，`0..=len`）。
+fn reordered_entries(
+    entries: &[PresetListEntry],
+    from: usize,
+    insert_at: usize,
+) -> Vec<PresetListEntry> {
+    if from >= entries.len() || reorder_is_noop(from, insert_at) {
+        return entries.to_vec();
+    }
+    let mut result = entries.to_vec();
+    let item = result.remove(from);
+    let target = if insert_at > from {
+        insert_at - 1
+    } else {
+        insert_at
+    };
+    result.insert(target.min(result.len()), item);
+    result
+}
+
+/// 排序文件行格式：每行一个含扩展名的文件名（C24/上游 `.preset-order.txt`）。
+fn order_file_names(entries: &[PresetListEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| format!("{}.json", entry.name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use freefui_core::settings::{DataPaths, Settings};
 
-    #[test]
-    fn source_labels_match_3fui_designer() {
-        assert_eq!(source_label(PresetSource::Builtin), "开发者内置");
-        assert_eq!(source_label(PresetSource::User), "用户自定义");
-        assert_eq!(source_label(PresetSource::Community), "从社区下载");
+    fn test_state(tag: &str) -> AppState {
+        let root =
+            std::env::temp_dir().join(format!("freefui-manager-{tag}-{}", std::process::id()));
+        // 保证默认“用户自定义”来源下的用户目录为空，避免历史残留影响列表断言。
+        let _ = std::fs::remove_dir_all(&root);
+        AppState::new(DataPaths::from_root(&root), Settings::default())
     }
 
-    #[test]
-    fn renders_manager_page_without_panic() {
-        let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-manager-ui-test")),
-            Settings::default(),
-        );
-        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+    /// 跑两帧无输入事件的管理器页（用于默认来源/列表刷新断言）。
+    fn render_manager_two_frames(state: &mut AppState) {
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
         let ctx = egui::Context::default();
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -709,20 +1207,378 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                render(&mut state, ui, &cmd_tx);
+                render(state, ui, &cmd_tx);
             });
             output.textures_delta.clear();
         }
+    }
+
+    fn entry(name: &str, source: PresetSource) -> PresetListEntry {
+        PresetListEntry {
+            name: name.to_owned(),
+            note: String::new(),
+            source,
+        }
+    }
+
+    #[test]
+    fn source_labels_match_3fui_designer() {
+        assert_eq!(source_label(PresetSource::Builtin), "开发者内置");
+        assert_eq!(source_label(PresetSource::User), "用户自定义");
+        assert_eq!(source_label(PresetSource::Community), "从社区下载");
+    }
+
+    #[test]
+    fn pending_confirm_messages_are_actionable() {
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::SaveNew,
+                name: "我的预设-2".to_owned(),
+            }
+            .message(),
+            "确认新建用户预设：我的预设-2？"
+        );
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::Overwrite,
+                name: "我的预设".to_owned(),
+            }
+            .message(),
+            "确认覆盖当前预设：我的预设？"
+        );
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::Reset,
+                name: String::new(),
+            }
+            .message(),
+            "确认重置当前参数面板的全部参数？"
+        );
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::Delete,
+                name: "旧预设".to_owned(),
+            }
+            .message(),
+            "确认删除预设：旧预设？（Linux 为永久删除，不可恢复）"
+        );
+    }
+
+    #[test]
+    fn can_overwrite_only_for_user_source_with_selection() {
+        let mut state = test_state("overwrite-gate");
+        state.preset_source = PresetSource::User;
+        assert!(!can_overwrite(&state), "未选中时不可覆盖");
+        state.selected_preset_name = Some("甲".to_owned());
+        assert!(can_overwrite(&state));
+        state.preset_source = PresetSource::Community;
+        assert!(!can_overwrite(&state), "社区预设只读");
+        state.preset_source = PresetSource::Builtin;
+        assert!(!can_overwrite(&state), "内置预设只读");
+        assert_eq!(
+            requested_save_name(&state),
+            "",
+            "名称输入为空时交给 safe_file_name 回退时间戳名"
+        );
+        state.preset_name_input = "  新名字  ".to_owned();
+        assert_eq!(
+            requested_save_name(&state),
+            "新名字",
+            "名称输入优先并清理空白"
+        );
+    }
+
+    #[test]
+    fn drop_index_maps_pointer_to_insert_position() {
+        let rows: Vec<egui::Rect> = (0..3)
+            .map(|index| {
+                egui::Rect::from_min_size(
+                    egui::pos2(0.0, index as f32 * 22.0),
+                    egui::vec2(200.0, 20.0),
+                )
+            })
+            .collect();
+        assert_eq!(drop_index(-5.0, &rows), 0, "列表上方 → 最前");
+        assert_eq!(drop_index(5.0, &rows), 0, "第一行上半 → 最前");
+        assert_eq!(drop_index(15.0, &rows), 1, "第一行下半 → 第二行之前");
+        assert_eq!(drop_index(35.0, &rows), 2);
+        assert_eq!(drop_index(100.0, &rows), 3, "列表下方 → 末尾");
+        assert_eq!(drop_index(0.0, &[]), 0, "空列表 → 0");
+    }
+
+    #[test]
+    fn reordered_entries_moves_item_to_drop_position() {
+        let entries = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+            entry("丙", PresetSource::User),
+            entry("丁", PresetSource::User),
+        ];
+        fn names(entries: &[PresetListEntry]) -> Vec<&str> {
+            entries.iter().map(|entry| entry.name.as_str()).collect()
+        }
+        // 甲 拖到 丙 之前（落点在原始列表下标 2）。
+        let moved = reordered_entries(&entries, 0, 2);
+        assert_eq!(names(&moved), vec!["乙", "甲", "丙", "丁"]);
+        // 丁 拖到最前。
+        let moved = reordered_entries(&entries, 3, 0);
+        assert_eq!(names(&moved), vec!["丁", "甲", "乙", "丙"]);
+        // 乙 拖到末尾。
+        let moved = reordered_entries(&entries, 1, 4);
+        assert_eq!(names(&moved), vec!["甲", "丙", "丁", "乙"]);
+        // 落在自身前后 = 无变化。
+        assert_eq!(names(&reordered_entries(&entries, 1, 1)), names(&entries));
+        assert_eq!(names(&reordered_entries(&entries, 1, 2)), names(&entries));
+        assert!(reorder_is_noop(3, 4));
+        assert!(!reorder_is_noop(0, 4));
+        // 排序文件行格式：含扩展名的文件名。
+        assert_eq!(
+            order_file_names(&entries),
+            vec!["甲.json", "乙.json", "丙.json", "丁.json"]
+        );
+    }
+
+    /// C24：拖拽重排后的顺序写入 `.preset-order.txt`，重新读取列表时保持。
+    #[test]
+    fn drag_order_is_persisted_and_reloaded() {
+        let root =
+            std::env::temp_dir().join(format!("freefui-manager-drag-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        for name in ["甲", "乙", "丙"] {
+            store
+                .save(name, &PresetV6::default())
+                .expect("保存排序测试预设");
+        }
+        let list: Vec<PresetListEntry> = store
+            .list_user()
+            .expect("列出用户预设")
+            .into_iter()
+            .map(|entry| PresetListEntry {
+                name: entry.name,
+                note: entry.note,
+                source: PresetSource::User,
+            })
+            .collect();
+        assert_eq!(
+            list.iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["甲", "乙", "丙"]
+        );
+        // 把“丙”拖到最前并落盘。
+        let reordered = reordered_entries(&list, 2, 0);
+        store
+            .write_order(&order_file_names(&reordered))
+            .expect("写入排序");
+        let reloaded = store.list_user().expect("重新列出用户预设");
+        assert_eq!(
+            reloaded
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["丙", "甲", "乙"]
+        );
+        // 新建预设仍追加到排序末尾，不破坏拖拽结果。
+        store
+            .save_new("丁", &PresetV6::default(), false)
+            .expect("保存新预设");
+        let after_new = store.list_user().expect("新建后列表");
+        assert_eq!(
+            after_new
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["丙", "甲", "乙", "丁"]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_new_flow_uses_unique_name_and_selects_it() {
+        let root =
+            std::env::temp_dir().join(format!("freefui-manager-save-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        store
+            .save("甲", &PresetV6::default())
+            .expect("保存既有预设");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        state.preset_source = PresetSource::User;
+        state.preset.preset_note = "新内容".to_owned();
+        state.preset_name_input = "甲".to_owned();
+
+        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut pending = None;
+        let mut output = ctx.run_ui(raw(), |_ui| {
+            pending = request_save_new(&mut state, &store);
+        });
+        output.textures_delta.clear();
+        let pending = pending.expect("保存新预设应进入确认流程");
+        assert_eq!(pending.kind, PendingKind::SaveNew);
+        assert_eq!(pending.name, "甲-2", "确认框应显示最终唯一名");
+        assert!(store.user_dir().join("甲.json").is_file());
+        assert!(
+            !store.user_dir().join("甲-2.json").exists(),
+            "确认前不得写入"
+        );
+
+        let mut output = ctx.run_ui(raw(), |ui| {
+            perform_save_new(&mut state, ui, &store, &pending.name);
+        });
+        output.textures_delta.clear();
+        assert!(store.user_dir().join("甲-2.json").is_file());
+        assert_eq!(
+            store.load("甲-2").expect("读取新预设").preset_note,
+            "新内容"
+        );
+        assert_eq!(state.selected_preset_name.as_deref(), Some("甲-2"));
+        assert_eq!(state.preset_source, PresetSource::User);
+        assert!(!state.preset_modified);
+        assert!(state.preset_list.iter().any(|entry| entry.name == "甲-2"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn delete_waits_for_confirmation_and_removes_after() {
+        let root =
+            std::env::temp_dir().join(format!("freefui-manager-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        store.save("待删", &PresetV6::default()).expect("保存预设");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        state.preset_source = PresetSource::User;
+        state.selected_preset_name = Some("待删".to_owned());
+        state.preset_name_input = "待删".to_owned();
+        state.preset_list = vec![entry("待删", PresetSource::User)];
+
+        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut pending = None;
+        let mut output = ctx.run_ui(raw(), |_ui| {
+            pending = request_delete(&mut state);
+        });
+        output.textures_delta.clear();
+        let pending = pending.expect("删除应进入确认流程");
+        assert_eq!(pending.kind, PendingKind::Delete);
+        assert_eq!(pending.name, "待删");
+        assert!(
+            store.user_dir().join("待删.json").is_file(),
+            "确认前不得删除"
+        );
+
+        let mut output = ctx.run_ui(raw(), |ui| {
+            delete_preset(&mut state, ui, &store, &pending.name);
+        });
+        output.textures_delta.clear();
+        assert!(!store.user_dir().join("待删.json").exists());
+        assert!(state.preset_list.is_empty());
+        assert!(state.selected_preset_name.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn overwrite_missing_file_refreshes_list_and_reports_error() {
+        let root = std::env::temp_dir().join(format!(
+            "freefui-manager-overwrite-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        state.preset_source = PresetSource::User;
+        state.selected_preset_name = Some("已消失".to_owned());
+
+        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                perform_overwrite(&mut state, ui, &store, "已消失");
+            },
+        );
+        output.textures_delta.clear();
+        assert!(!store.user_dir().join("已消失.json").exists());
+        assert!(!state.preset_list_dirty, "刷新列表后清空脏标记");
+        let last = state.notifications.back().expect("应提示文件已不存在");
+        assert!(last.text.contains("已不存在"), "提示：{}", last.text);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 断损坏的预设文件时，预览区显示“读取失败：…”而不是静默空白。
+    #[test]
+    fn broken_preset_preview_reports_read_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "freefui-manager-broken-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        std::fs::create_dir_all(store.user_dir()).expect("创建用户目录");
+        std::fs::write(store.user_dir().join("损坏.json"), b"{ not json").expect("写坏文件");
+        let preview = build_preview(&store, "损坏", PresetSource::User);
+        let error = preview.error.expect("应报告读取失败");
+        assert!(error.starts_with("读取失败："), "提示：{error}");
+        assert!(preview.lines.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 默认来源“用户自定义”+ 空用户目录：首帧列表为空、无选中、不 panic。
+    #[test]
+    fn renders_manager_page_with_default_user_source_and_empty_dir() {
+        let mut state = test_state("ui-user-empty");
+        assert_eq!(state.preset_source, PresetSource::User);
+        render_manager_two_frames(&mut state);
+        assert!(
+            state.preset_list.is_empty(),
+            "空用户目录应显示空列表：{:?}",
+            state.preset_list
+        );
+        assert!(!state.preset_list_dirty, "渲染后应完成列表刷新");
         // 首次刷新列表不自动选中（3FUI 空白选择 + 空预览）。
         assert!(state.selected_preset_name.is_none());
     }
 
+    /// 内置来源：列表加载开发者内置预设、不自动选中；只读门控仍生效。
+    #[test]
+    fn renders_manager_page_with_builtin_source_read_only() {
+        let mut state = test_state("ui-builtin");
+        state.preset_source = PresetSource::Builtin;
+        render_manager_two_frames(&mut state);
+        assert_eq!(state.preset_source, PresetSource::Builtin);
+        assert!(!state.preset_list.is_empty(), "内置来源应有开发者内置预设");
+        assert!(state
+            .preset_list
+            .iter()
+            .all(|entry| entry.source == PresetSource::Builtin));
+        assert!(state.selected_preset_name.is_none(), "首帧不自动选中");
+        assert!(!can_overwrite(&state), "内置来源不可覆盖");
+    }
+
     #[test]
     fn reset_panel_restores_default_preset_and_clears_name() {
-        let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-manager-reset-test")),
-            Settings::default(),
-        );
+        let mut state = test_state("reset");
         state.preset.output_container = ".mkv".to_owned();
         state.preset_name_input = "我的预设".to_owned();
         state.selected_preset_name = Some("我的预设".to_owned());
@@ -798,11 +1654,103 @@ mod tests {
 
         // Delete：Linux 无回收站 → 永久删除（平台限制）。
         let mut output = ctx.run_ui(raw(), |ui| {
-            delete_preset(&mut state, ui, &store);
+            delete_preset(&mut state, ui, &store, "乙");
         });
         output.textures_delta.clear();
         assert!(!store.user_dir().join("乙.json").exists());
         assert!(state.preset_list.is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（布局几何断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// F1：名称行布局预算——1184×661 最小窗口下名称框 ≥160 且名称+按钮+间距不超行宽。
+    #[test]
+    fn name_row_layout_keeps_rename_button_inside_row() {
+        const CONTENT_WIDTH: f32 = 734.0; // 1184 窗口 - 侧栏 200 - 二级导航 210 - 边距 40
+        const OVERWRITE_WIDTH: f32 = 100.0;
+        const RENAME_WIDTH: f32 = 74.0;
+        let available = CONTENT_WIDTH - OVERWRITE_WIDTH - NAME_ROW_GAP;
+        let layout = name_row_layout(available, CONTENT_WIDTH, RENAME_WIDTH);
+        assert!(!layout.on_own_row, "最小窗口下名称框仍可与按钮同行");
+        assert!(
+            layout.name_width >= NAME_ROW_MIN_WIDTH,
+            "名称框过窄：{}",
+            layout.name_width
+        );
+        assert!(
+            OVERWRITE_WIDTH + NAME_ROW_GAP + layout.name_width + NAME_ROW_GAP + RENAME_WIDTH
+                <= CONTENT_WIDTH,
+            "名称行总宽超出可用宽度：{:?}",
+            layout
+        );
+
+        // 极窄窗口：名称输入与按钮独立成行，按钮不得被裁掉。
+        let layout = name_row_layout(140.0, 300.0, RENAME_WIDTH);
+        assert!(layout.on_own_row);
+        assert!(layout.name_width >= 120.0);
+        assert!(layout.name_width + NAME_ROW_GAP + RENAME_WIDTH <= 300.0);
+    }
+
+    /// F1 渲染回归：1184×661 最小窗口（内容宽 734）下「变更名称」按钮仍在可视区内。
+    #[test]
+    fn rename_button_stays_visible_at_min_window_width() {
+        const CONTENT_WIDTH: f32 = 734.0;
+        let mut state = test_state("rename-visible");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 661.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CONTENT_WIDTH, 661.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        let (_, rename_rect) = texts
+            .iter()
+            .find(|(text, _)| text == "变更名称")
+            .expect("预设管理行 B 应渲染「变更名称」按钮");
+        assert!(
+            rename_rect.right() <= CONTENT_WIDTH,
+            "「变更名称」被挤出可视区：{rename_rect:?}，内容宽 {CONTENT_WIDTH}"
+        );
+        assert!(rename_rect.width() > 20.0, "「变更名称」宽度异常");
+        assert!(
+            texts.iter().any(|(text, _)| text == WATER_NAME),
+            "名称输入框水印应可见（保证名称控件已渲染）"
+        );
     }
 }

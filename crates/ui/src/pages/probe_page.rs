@@ -1,10 +1,13 @@
 //! ffprobe 媒体信息页（U6a 结构重做）：复刻 3FUI `Form_v6_媒体信息`。
 //!
 //! 3FUI 结构（`界面 v6 主页面/Form_v6_媒体信息.Designer.vb`，ClientSize 883×645）：
-//! - 顶部 `Panel2`（42 高）内一个整宽按钮 `MB_打开文件`（843×32），文案逐字：
-//!   「调用 ffprobe.exe 直接展示输出信息，可以把文件直接拖到下方区域；此功能不兼容转译模式！」；
-//! - 下方 `ModernTextBox1`（843×563，Dock Fill）承载 ffprobe 的**原始输出**，带行号；
-//!   后台逐行 Append（`.vb` 的 `显示媒体信息输出事件`），支持把文件拖到输出区。
+//! - 顶部 `Panel2`（42 高）内一个整宽按钮 `MB_打开文件`（843×32），文案按语义重写：
+//!   「调用 ffprobe 直接展示输出信息，可以把文件直接拖到下方区域；此功能不兼容转译模式！」；
+//!   跨平台差异：不写 Windows 专属的 `.exe` 后缀，也不再声称逐字对齐上游文案；
+//! - 下方 `ModernTextBox1`（3FUI Dock Fill；默认 843×563）承载 ffprobe 的**原始输出**，
+//!   带行号；后台逐行 Append（`.vb` 的 `显示媒体信息输出事件`），支持把文件拖到输出区。
+//! - C21（6.6.8 对齐）：页面只有输出文本区一个滚动容器，输出区高度随窗口剩余空间伸缩；
+//!   不再在页面外层再套一个滚动区域（避免滚轮双滚动跳动）。
 //!
 //! 本实现保留既有调用逻辑（后台线程启动 ffprobe `-show_format -show_streams -show_chapters
 //! -of json`，见 `freefui_core::probe::commands::media_info_args`）与原始输出内容；
@@ -33,13 +36,19 @@ use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
 
-/// 3FUI `MB_打开文件.Text`（`Form_v6_媒体信息.Designer.vb:78`，逐字）。
+/// 媒体信息按钮文案（语义对齐 3FUI `MB_打开文件.Text`；跨平台改写：ffprobe 不带 `.exe`）。
 const OPEN_FILE_BUTTON_TEXT: &str =
-    "调用 ffprobe.exe 直接展示输出信息，可以把文件直接拖到下方区域；此功能不兼容转译模式！";
+    "调用 ffprobe 直接展示输出信息，可以把文件直接拖到下方区域；此功能不兼容转译模式！";
 
 /// 3FUI `Form_v6_媒体信息` ClientSize 883×645 / `ModernTextBox1` 843×563。
 const PAGE_MAX_WIDTH: f32 = 883.0;
-const OUTPUT_HEIGHT_MAX: f32 = 563.0;
+/// 输出区最小高度（窗口极矮时兜底；正常窗口下输出区吃满按钮下方剩余高度）。
+const OUTPUT_HEIGHT_MIN: f32 = 200.0;
+
+/// 输出区高度（C21：页面不再套外层滚动，输出区作为唯一滚动容器占满剩余高度）。
+fn output_area_height(available_height: f32) -> f32 {
+    (available_height - 2.0).max(OUTPUT_HEIGHT_MIN)
+}
 
 /// 一次成功解析的结果（原始输出 + 解析后的结构，用于完成通知）。
 #[derive(Debug, Clone)]
@@ -172,30 +181,30 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let error = page.error.clone();
     let mut pick_file = false;
 
-    widgets::page_scroll(ui, "probe-page", |ui| {
-        ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        // 3FUI `MB_打开文件`：整宽按钮，文案逐字。
-        let button_width = ui.available_width();
-        let button = ui.add_sized(
-            egui::vec2(button_width, 32.0),
-            egui::Button::new(
-                egui::RichText::new(OPEN_FILE_BUTTON_TEXT)
-                    .size(theme.font_body)
-                    .color(theme.button_text),
-            )
-            .fill(theme.button_bg)
-            .stroke(egui::Stroke::new(1.0, theme.button_border))
-            .corner_radius(egui::CornerRadius::same(10)),
-        );
-        if button.clicked() {
-            pick_file = true;
-        }
-        ui.add_space(10.0);
+    // C21：页面本身不再套外层滚动（原 `page_scroll` + 内层 `ScrollArea` 双滚动已移除），
+    // 只有输出文本区是滚动容器；窗口高度变化时输出区随之伸缩。
+    ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
+    // 3FUI `MB_打开文件`：整宽按钮，文案逐字。
+    let button_width = ui.available_width();
+    let button = ui.add_sized(
+        egui::vec2(button_width, 32.0),
+        egui::Button::new(
+            egui::RichText::new(OPEN_FILE_BUTTON_TEXT)
+                .size(theme.font_body)
+                .color(theme.button_text),
+        )
+        .fill(theme.button_bg)
+        .stroke(egui::Stroke::new(1.0, theme.button_border))
+        .corner_radius(egui::CornerRadius::same(10)),
+    );
+    if button.clicked() {
+        pick_file = true;
+    }
+    ui.add_space(10.0);
 
-        // 输出区固定 563 高（3FUI `ModernTextBox1` 843×563）；窗口较矮时由页面滚动兜底。
-        let output_height = OUTPUT_HEIGHT_MAX;
-        let _ = output_box(ui, &lines, output_height, running, error.as_deref(), &theme);
-    });
+    // 输出区（3FUI `ModernTextBox1` Dock Fill）作为唯一滚动容器吃满按钮下方剩余高度。
+    let output_height = output_area_height(ui.available_height());
+    let _ = output_box(ui, &lines, output_height, running, error.as_deref(), &theme);
 
     // 3) 文件选择（系统原生对话框；与 3FUI `OpenFileDialog` 等价）。
     if pick_file {
@@ -593,6 +602,15 @@ mod tests {
     }
 
     #[test]
+    fn output_area_fills_remaining_height() {
+        // C21：页面只有输出区一个滚动容器；输出区高度吃满按钮下方剩余空间，
+        // 不再固定 Designer 的 563 高，也不依赖外层页面滚动。
+        assert_eq!(output_area_height(120.0), OUTPUT_HEIGHT_MIN);
+        assert_eq!(output_area_height(300.0), 298.0);
+        assert!(output_area_height(900.0) > 800.0);
+    }
+
+    #[test]
     fn line_numbers_start_at_one_and_are_padded() {
         assert_eq!(line_number_text(0), "   1");
         assert_eq!(line_number_text(9), "  10");
@@ -764,8 +782,12 @@ mod tests {
         output.textures_delta.clear();
         assert!(
             texts.iter().any(|text| text == OPEN_FILE_BUTTON_TEXT),
-            "应渲染 3FUI 整宽按钮文案：{texts:#?}"
+            "应渲染媒体信息整宽按钮文案：{texts:#?}"
         );
+        // t8：跨平台措辞——Linux 不写 ffprobe.exe；文案语义不变。
+        assert!(OPEN_FILE_BUTTON_TEXT.contains("ffprobe"));
+        assert!(!OPEN_FILE_BUTTON_TEXT.contains(".exe"));
+        assert!(OPEN_FILE_BUTTON_TEXT.contains("不兼容转译模式"));
         for old in [
             "结构化视图",
             "原始输出（JSON + 高亮）",

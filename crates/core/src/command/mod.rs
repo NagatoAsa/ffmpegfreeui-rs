@@ -10,6 +10,7 @@
 //! - 输出目标三态：正常写 `Q(输出)`；不附加不写；丢弃用 `-f null NUL`（Unix 改为 `-f null -`）。
 
 pub mod args;
+pub mod benchmark;
 pub mod encoders;
 pub mod extras;
 pub mod filters;
@@ -19,6 +20,7 @@ pub mod naming;
 pub mod output;
 
 pub use crate::preset::CommandStage;
+pub use benchmark::generate_benchmark_stage;
 
 use std::path::Path;
 
@@ -86,6 +88,19 @@ impl CommandPlan {
     }
 }
 
+/// 命令生成附加选项（普通输出使用 [`GenerateOptions::default`]）。
+///
+/// 基准测试等特殊场景不改变用户预设，只在生成时覆盖少量行为（[`generate_benchmark_stage`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenerateOptions {
+    /// 强制仅视频：滤镜图不连接音频/字幕，编码参数不生成音频，输出前追加 `-an`。
+    pub video_only: bool,
+    /// 强制单次阶段：不插入 FFprobe 获取时长 / 二次编码阶段（基准测试固定单次）。
+    pub force_single_stage: bool,
+    /// 主输入格式：在 `-i` 前写 `-f <格式>`（基准测试用 `lavfi`）。
+    pub input_format: Option<String>,
+}
+
 /// 生成阶段化命令计划（3FUI `生成阶段化命令行`）。
 ///
 /// `duration_secs` 为已探测到的媒体总时长（秒）；`None` 时会按 3FUI 规则决定是否插入
@@ -96,6 +111,25 @@ pub fn generate_plan(
     output: &Path,
     duration_secs: Option<f64>,
     script_suffix: &str,
+) -> CommandPlan {
+    generate_plan_with_options(
+        preset,
+        input,
+        output,
+        duration_secs,
+        script_suffix,
+        &GenerateOptions::default(),
+    )
+}
+
+/// 生成阶段化命令计划（可覆盖视频 only / 单阶段 / 输入格式等特殊场景行为）。
+pub fn generate_plan_with_options(
+    preset: &PresetV6,
+    input: &Path,
+    output: &Path,
+    duration_secs: Option<f64>,
+    script_suffix: &str,
+    options: &GenerateOptions,
 ) -> CommandPlan {
     let mut working = preset.clone();
     normalize(&mut working);
@@ -112,6 +146,7 @@ pub fn generate_plan(
             &duration_text,
             script_suffix,
             CommandStage::NormalSingle,
+            options,
         ));
         return CommandPlan { stages };
     }
@@ -120,7 +155,7 @@ pub fn generate_plan(
         working.clip_method,
         EditMethod::CutBothEnds | EditMethod::RemoveMiddle
     ) && duration_text.trim().is_empty();
-    if needs_duration {
+    if needs_duration && !options.force_single_stage {
         stages.push(generate_stage(
             &working,
             &input_text,
@@ -128,10 +163,11 @@ pub fn generate_plan(
             &duration_text,
             script_suffix,
             CommandStage::ProbeDuration,
+            options,
         ));
     }
 
-    if can_two_pass(&working) {
+    if can_two_pass(&working) && !options.force_single_stage {
         stages.push(generate_stage(
             &working,
             &input_text,
@@ -139,6 +175,7 @@ pub fn generate_plan(
             &duration_text,
             script_suffix,
             CommandStage::TwoPassFirst,
+            options,
         ));
         stages.push(generate_stage(
             &working,
@@ -147,6 +184,7 @@ pub fn generate_plan(
             &duration_text,
             script_suffix,
             CommandStage::TwoPassSecond,
+            options,
         ));
     } else {
         stages.push(generate_stage(
@@ -156,6 +194,7 @@ pub fn generate_plan(
             &duration_text,
             script_suffix,
             CommandStage::NormalSingle,
+            options,
         ));
     }
     CommandPlan { stages }
@@ -243,6 +282,7 @@ fn generate_stage(
     duration_text: &str,
     script_suffix: &str,
     stage: CommandStage,
+    options: &GenerateOptions,
 ) -> GeneratedStage {
     if stage == CommandStage::ProbeDuration {
         return probe_duration_command(Path::new(input_file));
@@ -319,8 +359,13 @@ fn generate_stage(
     );
     push_clean(&mut input_before, &clip.input_before);
     push_clean(&mut input_before, &decode_args(preset).join(" "));
-    let main_input = generate_main_input(preset, input_file, script_suffix);
-    let video_only = stage == CommandStage::TwoPassFirst;
+    let main_input = generate_main_input(
+        preset,
+        input_file,
+        script_suffix,
+        options.input_format.as_deref(),
+    );
+    let video_only = stage == CommandStage::TwoPassFirst || options.video_only;
 
     let graph = build_graph_with_io(preset, video_only, input_file, output_file, false);
     push_clean(&mut output_before, &clip.output_before);
@@ -341,7 +386,7 @@ fn generate_stage(
     if !preset.custom_video_params.trim().is_empty() {
         encoding.push(placeholders.apply(&preset.custom_video_params));
     }
-    if stage != CommandStage::TwoPassFirst {
+    if !video_only {
         encoding.extend(audio_codec_args(
             preset,
             &graph.audio_selectors,
@@ -359,11 +404,11 @@ fn generate_stage(
         stage,
     ));
     push_clean(&mut output_before, &encoding.join(" "));
-    if stage == CommandStage::TwoPassFirst {
+    if video_only {
         output_before.push("-an".to_owned());
     }
 
-    if stage != CommandStage::TwoPassFirst {
+    if !video_only {
         let mut extras = build_extras(
             preset,
             input_file,
@@ -480,7 +525,26 @@ fn push_clean(target: &mut Vec<String>, value: &str) {
 }
 
 /// 主输入参数（AviSynth / VapourSynth / 普通文件）。
-fn generate_main_input(preset: &PresetV6, input_file: &str, script_suffix: &str) -> Vec<String> {
+///
+/// `input_format` 非空时强制 `<格式>` 输入（基准测试：`-f lavfi -i <源>`），
+/// 此时不使用帧服务器脚本（与 3FUI 基准测试主输入替换一致）。
+fn generate_main_input(
+    preset: &PresetV6,
+    input_file: &str,
+    script_suffix: &str,
+    input_format: Option<&str>,
+) -> Vec<String> {
+    if let Some(format) = input_format
+        .map(str::trim)
+        .filter(|format| !format.is_empty())
+    {
+        return vec![
+            "-f".to_owned(),
+            format.to_owned(),
+            "-i".to_owned(),
+            quote_value(input_file),
+        ];
+    }
     if preset.frameserver_use_avisynth && !preset.frameserver_avs_script.trim().is_empty() {
         return vec![
             "-i".to_owned(),

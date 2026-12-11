@@ -368,6 +368,11 @@ pub struct ProcessSnapshot {
     pub rss_bytes: u64,
     /// 提交/虚拟内存字节数（VmSize）。
     pub commit_bytes: u64,
+    /// GPU 占用百分比（0..=100，同一进程多引擎取最大值的口径）。
+    ///
+    /// 仅 Windows 有逐进程 PDH 采样；其它平台、查询不可用或首拍基线时为 `None`
+    /// （界面展示 N/A，不用 0 冒充）。
+    pub gpu_percent: Option<f32>,
 }
 
 /// 解析 `/proc/<pid>/stat`。
@@ -1534,6 +1539,8 @@ pub struct Monitor {
     gpu_backend: GpuBackend,
     gpu_sampler: Option<gpu::GpuSampler>,
     previous_process: HashMap<u32, ProcessCpuState>,
+    /// 逐进程 GPU 采样器（Windows PDH；其它平台构造返回 `None`）。
+    process_gpu: Option<(u32, gpu::ProcessGpuSampler)>,
 }
 
 impl Default for Monitor {
@@ -1557,6 +1564,7 @@ impl Monitor {
             gpu_backend,
             gpu_sampler,
             previous_process: HashMap::new(),
+            process_gpu: None,
         }
     }
 
@@ -1652,7 +1660,25 @@ impl Monitor {
             } else {
                 stat.vsize_bytes
             },
+            gpu_percent: self.sample_process_gpu(pid),
         })
+    }
+
+    /// 采样指定 pid 的 GPU 占用（C05）。
+    ///
+    /// Windows 用常驻的 per-pid PDH 查询（首次调用建立查询，首拍只建立速率基线）；
+    /// 其它平台 [`gpu::ProcessGpuSampler::new`] 返回 `None`，即始终无样本 → N/A。
+    /// 同一 `Monitor` 换 pid 时重建查询，避免把旧查询的基线算到新进程上。
+    fn sample_process_gpu(&mut self, pid: u32) -> Option<f32> {
+        if let Some((sampled_pid, sampler)) = self.process_gpu.as_mut() {
+            if *sampled_pid == pid {
+                return sampler.sample();
+            }
+        }
+        let mut sampler = gpu::ProcessGpuSampler::new(pid)?;
+        let first = sampler.sample();
+        self.process_gpu = Some((pid, sampler));
+        first
     }
 
     /// 读取指定路径所在分区容量（失败返回 None，不阻塞监控循环）。
@@ -2358,6 +2384,19 @@ drm-memory-system: 1 KiB
         eprintln!("first = {first:#?}\nsecond = {second:#?}");
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn process_snapshot_has_no_gpu_on_non_windows() {
+        let mut monitor = Monitor::new();
+        let snapshot = monitor
+            .sample_process(std::process::id())
+            .expect("应能采样本进程");
+        assert_eq!(
+            snapshot.gpu_percent, None,
+            "非 Windows 平台没有逐进程 GPU 采样，应为 N/A（None）"
+        );
+    }
+
     fn reading_with_engines(engines: Vec<gpu::EngineUsage>) -> GpuReading {
         GpuReading {
             adapter_id: gpu::GpuAdapterId::Fallback(0),
@@ -2433,10 +2472,25 @@ mod windows_tests {
             second.cpu.total
         );
 
-        let process = monitor
-            .sample_process(std::process::id())
-            .expect("应能采样本进程");
-        assert_eq!(process.pid, std::process::id());
+        let pid = std::process::id();
+        let process = monitor.sample_process(pid).expect("应能采样本进程");
+        assert_eq!(process.pid, pid);
         assert!(process.rss_bytes > 0, "本进程工作集应大于 0");
+        assert!(
+            process.gpu_percent.is_none(),
+            "首次采样只建立 GPU 速率基线，不应有值：{:?}",
+            process.gpu_percent
+        );
+
+        // C05：第二次采样起 GPU 是 best-effort（无计数器/无权限 → None，不 panic）。
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let process = monitor.sample_process(pid).expect("第二次进程采样应成功");
+        assert!(
+            process
+                .gpu_percent
+                .is_none_or(|value| (0.0..=100.0).contains(&value)),
+            "逐进程 GPU 占用应在 0..=100（max-engine 口径）：{:?}",
+            process.gpu_percent
+        );
     }
 }

@@ -1777,6 +1777,7 @@ mod tests {
             cpu_percent: 40.0,
             rss_bytes: 200 * 1024 * 1024,
             commit_bytes: 300 * 1024 * 1024,
+            gpu_percent: None,
         });
         let text = titlebar_status_text(&state);
         assert!(text.contains("CPU 5.0%"), "实际：{text}");

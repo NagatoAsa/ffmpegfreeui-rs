@@ -1,9 +1,11 @@
 //! 视频参数 | 质量（与 3FUI `Form_v6_参数面板_质量` 对齐）。
 //!
 //! - 全局质量控制方式：空 / CRF（CPU 首选）/ VBR（GPU 首选）/ CQP / CBR / TPE；
-//! - 质量参数名：可编辑下拉框，候选为 3FUI 的 `["", "-crf", "-cq", "-global_quality", "-qp"]`
-//!   （预设中视频侧保存不带前导 `-`，与 3FUI 存储一致）；也可直接输入自定义值；
-//! - 比特率区与进阶质量控制区文案/预制条目均按 3FUI 原版。
+//! - 质量参数名：可编辑下拉框，候选为 `["", "-crf", "-cq", "-global_quality", "-qp"]`
+//!   （预设中视频侧保存不带前导 `-`）；也可直接输入自定义值；
+//! - 本页按 6.6.8 规格实现 C11/C13/C15：常驻短标签（质量控制方式 / 质量参数名 /
+//!   质量值）+ ⓘ 信息图标承载中性 tooltip；质量值固定在质量参数名右侧；
+//! - 比特率区与进阶质量控制区的结构不变；旧版调侃式 tooltip 已改写为中性说明。
 
 use std::sync::mpsc::Sender;
 
@@ -17,7 +19,8 @@ use crate::state::AppState;
 use crate::widgets;
 use crate::widgets::RowLabel;
 
-/// 3FUI 全局质量控制方式下拉项（索引顺序与 3FUI 一致，第一项为空）。
+/// 3FUI 内部使用的全局质量控制方式下拉项（索引顺序与上游一致，第一项为空；
+/// 文本按语义重写，不照抄上游原文）。
 const QUALITY_MODE_LABELS: [&str; 6] = [
     "",
     "恒定质量 CRF - CPU 编码首选",
@@ -27,22 +30,33 @@ const QUALITY_MODE_LABELS: [&str; 6] = [
     "二次编码 TPE - 使用基础码率",
 ];
 
-/// 3FUI 视频质量参数名候选（界面显示保留前导 `-`）。
+/// 视频质量参数名候选（界面显示保留前导 `-`）。
 const VIDEO_QUALITY_PARAM_OPTIONS: [&str; 5] = ["", "-crf", "-cq", "-global_quality", "-qp"];
 
-/// 3FUI 控件水印文本（Designer:523、:481、:440）。
-const QUALITY_MODE_WATER: &str = "选择控制方式 -rc";
-const QUALITY_PARAM_WATER: &str = "参数名";
-const QUALITY_VALUE_WATER: &str = "质量值";
+/// 常驻短标签（C13）：控件含义常驻显示，不依赖水印/占位符。
+const LABEL_QUALITY_MODE: &str = "质量控制方式";
+const LABEL_QUALITY_PARAM: &str = "质量参数名";
+const LABEL_QUALITY_VALUE: &str = "质量值";
 
-/// 3FUI `HCL_质量.ToolTipText`（Designer:540）。
-const TOOLTIP_QUALITY: &str = "看到了你还选错？别不信，根据人工大数据统计，真的有大量的人看到这儿写的还依旧选错，MAN~ what can i say？但是话又说回来，vvenc 还真不支持 crf，那只能用通用的 qp 了。";
+/// 控件水印：仅作输入提示，字段含义由常驻标签表达（决策 9：不复刻上游水印）。
+const QUALITY_MODE_WATER: &str = "未选择";
+const QUALITY_PARAM_WATER: &str = "选择或输入参数名";
+const QUALITY_VALUE_WATER: &str = "输入数值";
 
-/// 3FUI `HCL_比特率.ToolTipText`（Designer:406）。
-const TOOLTIP_BITRATE: &str = "追求质量又追求体积的压制只使用全局质量控制，如果你在设置比特率就说明质量不重要。单纯设置比特率是过时的思路，如果你要求质量那么就请走出历史包袱和惯性思维，不要让群友来给你强行传教。";
+/// 质量值 ⓘ 说明（C11 新语义）：编码器质量刻度差异、QP 语义与试值方法。
+const TOOLTIP_QUALITY_VALUE: &str = "不同编码器（CRF / CQ / global_quality 一类）的质量刻度各不相同，没有通用最佳值；建议按内容类型从常用区间小步试值。部分 CPU 编码器不支持 CRF，只能用 QP；QP 在未做特殊优化的编码器之间大致可比。";
 
-/// 3FUI `HCL_基础比特率.ToolTipText`（Designer:377）。
-const TOOLTIP_BASE_BITRATE: &str = "与任何质量控制不兼容！目标比特率是过时的思维！不要把那啥工具箱的惯性思维带到这来，小心群友压力你。";
+/// 控制方式 ⓘ 说明（C11 新语义）：编码器 rc 支持与二次编码限制。
+const TOOLTIP_QUALITY_MODE: &str = "只有编码器支持对应的码率控制方式时，命令里才会出现相应质量参数。二次编码（TPE）仅支持 x264 / x265 / aom-av1，其他编码器请使用恒定质量类方式。";
+
+/// 质量区说明标签的悬停说明（中性化改写：CPU→CRF、GPU→VBR 的对应关系）。
+const TOOLTIP_QUALITY_NOTE: &str = "CPU 编码通常首选 CRF；GPU 编码首选 VBR：NVIDIA 用 -cq，Intel 用 -global_quality；AMD 的 CQP 用进阶 -qp_i / -qp_p。质量刻度因编码器而异，需要按内容试值。";
+
+/// 比特率区悬停说明（中性化改写，不再使用上游嘲讽措辞）。
+const TOOLTIP_BITRATE: &str = "比特率与全局质量控制通常二选一：需要限制码率波动时，可设置最低 / 最高比特率与缓冲区；追求稳定画质时优先使用全局质量控制。";
+
+/// 基础比特率悬停说明（中性化改写）。
+const TOOLTIP_BASE_BITRATE: &str = "基础比特率与质量控制参数通常不兼容，请按用途二选一。";
 
 /// 3FUI 质量页「插入预制条目」菜单：说明项 / 分隔线 / 可插入条目。
 enum AdvancedEntry {
@@ -219,11 +233,12 @@ fn apply_quality_mode(state: &mut AppState, mode: QualityControlMode, amf: bool)
 }
 
 /// 质量控制方式下拉：首项空字符串显示为空白行（3FUI 不显示「（未选择）」），
-/// 未选择时显示 3FUI 水印文本；返回新索引（未变化时为 `None`）。
-fn quality_mode_combo(ui: &mut egui::Ui, current: usize) -> Option<usize> {
+/// 未选择时显示弱化水印；返回新索引（未变化时为 `None`）。
+fn quality_mode_combo(ui: &mut egui::Ui, current: usize, width: f32) -> Option<usize> {
     let theme = crate::theme::current(ui.ctx());
     let mut selected_mode = current;
     let mut changed = false;
+    let width = width.min(ui.available_width()).max(160.0);
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = theme.control_height;
         let selected_text = if QUALITY_MODE_LABELS[current].is_empty() {
@@ -232,11 +247,11 @@ fn quality_mode_combo(ui: &mut egui::Ui, current: usize) -> Option<usize> {
             egui::RichText::new(QUALITY_MODE_LABELS[current]).color(theme.text)
         };
         egui::ComboBox::from_id_salt("quality-mode")
-            .width(300.0)
+            .width(width)
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                ui.set_min_width(300.0);
+                ui.set_min_width(width);
                 for (index, label) in QUALITY_MODE_LABELS.iter().enumerate() {
                     if label.is_empty() {
                         // 3FUI 首项为空字符串：显示空白行，点击即清除选择。
@@ -293,7 +308,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 );
             });
             ui.add_space(4.0);
-            // 3FUI HCL_质量 提示（颜色近似原版：CRF/VBR 灰白、NVIDIA 黄绿、Intel 蓝、AMD 红）。
+            // 质量说明（C11：CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
             let quality_note_top = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(label_small("CPU 编码首选 ", theme.text_secondary));
@@ -305,7 +320,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     widgets::chip(ui, "VBR", theme.text);
                 })
                 .response;
-            quality_note_top.on_hover_text(TOOLTIP_QUALITY);
+            quality_note_top.on_hover_text(TOOLTIP_QUALITY_NOTE);
             let quality_note_bottom = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(label_small("NVIDIA", theme.running));
@@ -317,16 +332,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         " CQP 使用进阶 -qp_i / -qp_p",
                         theme.text_secondary,
                     ));
+                    widgets::info_icon(ui, TOOLTIP_QUALITY_NOTE);
                 })
                 .response;
-            quality_note_bottom.on_hover_text(TOOLTIP_QUALITY);
+            quality_note_bottom.on_hover_text(TOOLTIP_QUALITY_NOTE);
             ui.add_space(6.0);
 
-            // 3FUI Panel2：一行内「质量控制方式 / 质量参数名 / 质量值」；
-            // 原版无行标签，空值靠控件水印文本表达。
+            // C13/C15：常驻短标签 + 控件；控制方式占一行，参数名→质量值→ⓘ 占一行。
             let current_mode = mode_index(state.preset.video_quality_control_mode);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(selected_mode) = quality_mode_combo(ui, current_mode) {
+            widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_MODE), |ui| {
+                if let Some(selected_mode) = quality_mode_combo(ui, current_mode, 350.0) {
                     let mode = mode_from_index(selected_mode);
                     state.preset.video_quality_control_mode = mode;
                     apply_quality_mode(state, mode, amf);
@@ -336,7 +351,22 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         QUALITY_MODE_LABELS[selected_mode]
                     ));
                 }
-                ui.add_space(10.0);
+                widgets::info_icon(ui, TOOLTIP_QUALITY_MODE);
+            });
+
+            widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_PARAM), |ui| {
+                // 质量参数名（≤240）→ 质量值（100）→ ⓘ 同一行；窄窗口按可用宽度
+                // 收缩参数名/质量值，避免卡片内容溢出（C15）。
+                let available = ui.available_width();
+                let value_label_width = 44.0;
+                let icon_width = 22.0;
+                let spacing = 10.0;
+                let value_width = 100.0_f32
+                    .min((available - value_label_width - icon_width - spacing * 2.0).max(60.0));
+                let param_width = 240.0_f32.min(
+                    (available - value_label_width - value_width - icon_width - spacing * 2.0)
+                        .max(120.0),
+                );
                 let mut display = video_param_display(&state.preset.video_quality_param_name);
                 let options: Vec<String> = VIDEO_QUALITY_PARAM_OPTIONS
                     .iter()
@@ -347,7 +377,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "video-quality-param-name",
                     &mut display,
                     &options,
-                    150.0,
+                    param_width,
                     QUALITY_PARAM_WATER,
                 )
                 .changed()
@@ -355,19 +385,25 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.video_quality_param_name = video_param_store(&display);
                     state.preset_modified = true;
                 }
-                ui.add_space(10.0);
+                ui.add_space(spacing);
+                ui.label(
+                    egui::RichText::new(LABEL_QUALITY_VALUE)
+                        .size(theme.font_small)
+                        .color(theme.text_secondary),
+                );
                 widgets::text_field(
                     ui,
                     "video-quality-value",
                     &mut state.preset.video_quality_value,
                     QUALITY_VALUE_WATER,
-                    100.0,
+                    value_width,
                 );
+                widgets::info_icon(ui, TOOLTIP_QUALITY_VALUE);
             });
         });
         ui.add_space(10.0);
 
-        // ---- 比特率（3FUI 原版文案）----
+        // ---- 比特率（结构不变；说明文案中性化）----
         widgets::param_flat_card(ui, |ui| {
             let bitrate_note = ui
                 .horizontal_wrapped(|ui| {
@@ -425,7 +461,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         });
         ui.add_space(10.0);
 
-        // ---- 进阶质量控制（3FUI 原版文案与预制条目）----
+        // ---- 进阶质量控制（结构不变；预制条目按参数语义保留）----
         widgets::param_flat_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 widgets::param_group_title(ui, "进阶质量控制");
@@ -642,21 +678,141 @@ mod tests {
     }
 
     #[test]
-    fn water_texts_and_tooltips_match_3fui_designer() {
-        assert_eq!(QUALITY_MODE_WATER, "选择控制方式 -rc");
-        assert_eq!(QUALITY_PARAM_WATER, "参数名");
-        assert_eq!(QUALITY_VALUE_WATER, "质量值");
-        assert_eq!(
-            TOOLTIP_QUALITY,
-            "看到了你还选错？别不信，根据人工大数据统计，真的有大量的人看到这儿写的还依旧选错，MAN~ what can i say？但是话又说回来，vvenc 还真不支持 crf，那只能用通用的 qp 了。"
-        );
-        assert_eq!(
+    fn permanent_labels_cover_quality_controls() {
+        // C13：常驻短标签补齐上游只有水印的三个字段。
+        assert_eq!(LABEL_QUALITY_MODE, "质量控制方式");
+        assert_eq!(LABEL_QUALITY_PARAM, "质量参数名");
+        assert_eq!(LABEL_QUALITY_VALUE, "质量值");
+        // 决策 9：水印只提示输入方式，不再复刻上游水印。
+        assert_eq!(QUALITY_MODE_WATER, "未选择");
+        assert_eq!(QUALITY_PARAM_WATER, "选择或输入参数名");
+        assert_eq!(QUALITY_VALUE_WATER, "输入数值");
+    }
+
+    #[test]
+    fn tooltips_are_neutral_and_cover_encoder_and_two_pass_rules() {
+        // C11：质量值 tooltip 覆盖编码器差异 + QP 语义；控制方式 tooltip 覆盖 rc 与二压限制。
+        assert!(TOOLTIP_QUALITY_VALUE.contains("编码器"));
+        assert!(TOOLTIP_QUALITY_VALUE.contains("QP"));
+        assert!(TOOLTIP_QUALITY_VALUE.contains("CRF"));
+        assert!(TOOLTIP_QUALITY_MODE.contains("二次编码"));
+        assert!(TOOLTIP_QUALITY_MODE.contains("x264"));
+        assert!(TOOLTIP_QUALITY_MODE.contains("x265"));
+        assert!(TOOLTIP_QUALITY_MODE.contains("aom-av1"));
+        assert!(TOOLTIP_QUALITY_NOTE.contains("-cq"));
+        assert!(TOOLTIP_QUALITY_NOTE.contains("-global_quality"));
+        // 中性化：不再使用上游的嘲讽/调侃措辞（决策 9）。
+        for text in [
+            TOOLTIP_QUALITY_VALUE,
+            TOOLTIP_QUALITY_MODE,
+            TOOLTIP_QUALITY_NOTE,
             TOOLTIP_BITRATE,
-            "追求质量又追求体积的压制只使用全局质量控制，如果你在设置比特率就说明质量不重要。单纯设置比特率是过时的思路，如果你要求质量那么就请走出历史包袱和惯性思维，不要让群友来给你强行传教。"
-        );
-        assert_eq!(
             TOOLTIP_BASE_BITRATE,
-            "与任何质量控制不兼容！目标比特率是过时的思维！不要把那啥工具箱的惯性思维带到这来，小心群友压力你。"
+        ] {
+            for banned in ["群友", "MAN", "传教", "你还选错", "压力你", "历史包袱"] {
+                assert!(
+                    !text.contains(banned),
+                    "tooltip 不应包含上游调侃措辞「{banned}」：{text}"
+                );
+            }
+        }
+        // 注意：我方输入框未实现鼠标滚轮微调，因此 tooltip 不宣称该能力。
+        assert!(!TOOLTIP_QUALITY_VALUE.contains("滚轮"));
+    }
+
+    /// 收集一帧中所有文本形状的文本（结构断言用）。
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// 收集信息图标圆环数量（F2：图标改为图元绘制，不再产生 `ⓘ` 文本字形）。
+    fn count_info_icon_rings(output: &egui::FullOutput) -> usize {
+        fn walk(shape: &egui::Shape, count: &mut usize) {
+            match shape {
+                egui::Shape::Circle(circle)
+                    if (4.0..=widgets::INFO_ICON_SIZE * 0.5).contains(&circle.radius) =>
+                {
+                    *count += 1;
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, count);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut count = 0;
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut count);
+        }
+        count
+    }
+
+    #[test]
+    fn renders_quality_labels_and_info_icons() {
+        use freefui_core::settings::{DataPaths, Settings};
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("freefui-quality-labels-test")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        let mut info_icons = 0;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            texts = collect_texts(&output);
+            info_icons = count_info_icon_rings(&output);
+            output.textures_delta.clear();
+        }
+        // C13/C15：质量页三个控件都有常驻短标签（不再只靠水印）。
+        for expected in [
+            "全局质量控制",
+            "质量控制方式",
+            "质量参数名",
+            "质量值",
+            "比特率",
+            "进阶质量控制",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "质量页缺少常驻文本「{expected}」：{texts:#?}"
+            );
+        }
+        // C11/F2：说明/控制方式/质量值各有信息图标入口；图标为图元绘制（圆环），
+        // 不再依赖 `ⓘ`（U+24D8）字形。
+        assert!(
+            info_icons >= 3,
+            "质量页应渲染 3 个图元信息图标，实际 {info_icons} 个圆形图元"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "ⓘ"),
+            "信息图标不应再依赖 U+24D8 文本字形：{texts:#?}"
         );
     }
 

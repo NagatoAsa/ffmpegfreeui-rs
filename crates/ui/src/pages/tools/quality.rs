@@ -1198,13 +1198,8 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     .color(theme.text_secondary),
             );
             label_response.on_hover_text(METRIC_REFERENCE);
-            // 3FUI 的 HtmlColorLabel 带信息图标；点/悬停图标可读四项经验参考。
-            let info = ui.label(
-                egui::RichText::new("ⓘ")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            info.on_hover_text(METRIC_REFERENCE);
+            // 3FUI 的 HtmlColorLabel 带信息图标；用统一 painter 图标（不依赖 U+24D8 字形）。
+            widgets::info_icon(ui, METRIC_REFERENCE);
             ui.add_space(6.0);
             for (index, label) in ["PSNR", "SSIM", "VMAF", "XPSNR"].iter().enumerate() {
                 // D：原生 egui::Checkbox 不走 token；统一使用 16px/32 高 ModernCheckBox 实现。

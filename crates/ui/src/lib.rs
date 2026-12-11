@@ -11,6 +11,7 @@ pub const PRODUCT_SUBTITLE: &str = "FFmpeg 图形界面（Rust + egui）";
 
 pub mod app;
 pub mod background;
+pub mod benchmark;
 pub mod events;
 pub mod file_picker;
 pub mod native_picker;

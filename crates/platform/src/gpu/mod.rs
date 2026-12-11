@@ -220,7 +220,50 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{enumerate_adapters, GpuSampler};
 #[cfg(windows)]
-pub use windows::{enumerate_adapters, GpuSampler};
+pub use windows::{enumerate_adapters, GpuSampler, ProcessGpuSampler};
+
+/// 按 pid 聚合一次 `\GPU Engine(*)` 采样（基准测试 C05 口径）。
+///
+/// `samples` 是已经通过 PDH 状态校验的 `(pid, 占用百分比)` 实例。对齐上游行为：
+/// - 同一进程的多个引擎实例取**最大值**（不相加），并 clamp 到 `0.0..=100.0`；
+/// - 有有效实例但没有本进程实例时返回 `0.0`（进程确实没在用 GPU）；
+/// - 非有限值跳过，不参与取最大值。
+///
+/// 「没有任何有效实例」由调用方判为 `None`（读不到 → 展示 N/A），不经过本函数。
+#[must_use]
+pub fn process_engine_utilization(samples: &[(u32, f64)], pid: u32) -> f32 {
+    samples
+        .iter()
+        .filter(|(sample_pid, _)| *sample_pid == pid)
+        .map(|(_, percent)| *percent)
+        .filter(|percent| percent.is_finite())
+        .reduce(f64::max)
+        .map_or(0.0, |percent| (percent as f32).clamp(0.0, 100.0))
+}
+
+/// 单进程 GPU 占用采样器（基准测试 C05）：
+/// `\GPU Engine(*)\Utilization Percentage` 按实例名前缀 `pid_<pid>_` 过滤本进程，
+/// 同一进程多个引擎取最大值。查询在构造时建立一次、随采样器释放；首次采样只建立
+/// 速率计数器基线。
+///
+/// 非 Windows 平台暂不提供逐进程 GPU 采样：构造返回 `None`，基准测试结果展示 N/A。
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct ProcessGpuSampler;
+
+#[cfg(not(windows))]
+impl ProcessGpuSampler {
+    /// 当前平台暂无逐进程 GPU 采样实现。
+    #[must_use]
+    pub fn new(_pid: u32) -> Option<Self> {
+        None
+    }
+
+    /// 当前平台没有样本。
+    pub fn sample(&mut self) -> Option<f32> {
+        None
+    }
+}
 
 /// 其它平台暂不启用原生 GPU 采样（调用方回退旧路径/显示不可用）。
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -246,4 +289,50 @@ impl GpuSampler {
 #[must_use]
 pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
     Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// 测试（纯聚合逻辑；不依赖真实 GPU/PDH）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_engine_utilization_takes_max_for_pid() {
+        // 同一进程多个引擎实例：取最大值，不是相加（例如 3D 60 + Copy 30 → 60）。
+        let samples = [(1234, 60.0), (1234, 30.0), (1234, 12.5), (5678, 95.0)];
+        assert_eq!(process_engine_utilization(&samples, 1234), 60.0);
+        assert_eq!(process_engine_utilization(&samples, 5678), 95.0);
+    }
+
+    #[test]
+    fn process_engine_utilization_returns_zero_when_pid_has_no_instance() {
+        // 有有效实例但没有本进程实例 → 0.0（进程确实没在用 GPU），不是 N/A。
+        let samples = [(1, 10.0), (2, 20.0)];
+        assert_eq!(process_engine_utilization(&samples, 99), 0.0);
+    }
+
+    #[test]
+    fn process_engine_utilization_clamps_and_skips_non_finite() {
+        assert_eq!(process_engine_utilization(&[(7, 150.0)], 7), 100.0);
+        assert_eq!(process_engine_utilization(&[(7, -5.0)], 7), 0.0);
+        // NaN/无穷不参与取最大值；只剩非有限值时退化为 0.0。
+        let samples = [(7, f64::NAN), (7, 42.0), (7, f64::INFINITY)];
+        assert_eq!(process_engine_utilization(&samples, 7), 42.0);
+        assert_eq!(process_engine_utilization(&[(7, f64::NAN)], 7), 0.0);
+        // 空样本：调用方（Windows 读取路径）会先判为 None，这里仍不 panic。
+        assert_eq!(process_engine_utilization(&[], 7), 0.0);
+    }
+
+    #[test]
+    fn engine_kinds_parse_from_pdh_suffix() {
+        assert_eq!(
+            EngineKind::from_engtype("VideoEncode"),
+            EngineKind::VideoEncode
+        );
+        assert_eq!(EngineKind::from_engtype("3D"), EngineKind::ThreeD);
+        assert_eq!(EngineKind::from_engtype("unknown"), EngineKind::Other);
+    }
 }

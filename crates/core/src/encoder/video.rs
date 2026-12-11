@@ -772,7 +772,7 @@ fn build_video_encoders() -> Vec<VideoEncoderData> {
     list.push(
         venc(
             "libaom-av1",
-            "AOM AV1 软件编码，压缩强、速度慢。",
+            "AOM 官方 AV1 标准实现，倾向单线程，压缩强但速度慢。",
             "AV1",
             EncoderKind::Video,
         )
@@ -2034,6 +2034,13 @@ fn build_video_encoders() -> Vec<VideoEncoderData> {
     list.push(
         venc("gif", "GIF 调色板动图。", "GIF", EncoderKind::Image)
             .with_pixel_formats(pixfmt("rgb8 bgr8 rgb4_byte bgr4_byte gray pal8"))
+            // C18：GIF 图片质量参数为 `-loop`（规范化为无尾随空格的参数名），
+            // 默认 0 = 无限循环；空值表示不追加参数（使用 ffmpeg 默认）。
+            .with_picture_quality(picture_quality(
+                "-loop",
+                "循环次数：-1=不循环，0=无限（默认）；范围 -1~65535",
+                "0",
+            ))
             .with_required(specials(&[
                 "-loop 循环次数：默认 -1=不循环，0=无限",
                 "传统调色板滤镜：palettegen/paletteuse，已不推荐",
@@ -2595,6 +2602,14 @@ mod tests {
         assert_eq!(picture("libjxl").default, "1");
         assert_eq!(picture("libopenjpeg").arg, "-q:v");
         assert_eq!(picture("libopenjpeg").default, "", "0.0~1.0 不预填默认值");
+        // C18：GIF `-loop` 图片质量参数（参数名无尾随空格、默认 0、范围 -1..65535）。
+        let gif_picture = picture("gif");
+        assert_eq!(gif_picture.arg, "-loop");
+        assert_eq!(gif_picture.default, "0");
+        assert_eq!(
+            gif_picture.range_help,
+            "循环次数：-1=不循环，0=无限（默认）；范围 -1~65535"
+        );
         // 视频编码器没有图片质量参数。
         assert!(get("libx264").picture_quality.is_none());
         assert!(get("libsvtjpegxs").picture_quality.is_none());
@@ -2638,6 +2653,14 @@ mod tests {
         let get = |name: &str| {
             find_builtin_video_encoder(name).unwrap_or_else(|| panic!("缺少编码器 {name}"))
         };
+
+        // C19：libaom 描述更新为“AOM 官方 AV1 标准实现，倾向单线程”（中性意译，
+        // 不照抄上游原文）；其余参数不变。
+        assert_eq!(
+            get("libaom-av1").description,
+            "AOM 官方 AV1 标准实现，倾向单线程，压缩强但速度慢。"
+        );
+        assert_eq!(get("libaom-av1").preset.arg, "-cpu-used");
 
         // SVT-AV1 只支持 main profile（high/professional 会生成无效参数）。
         let svt = get("libsvtav1");
@@ -2989,7 +3012,7 @@ mod tests {
         ("mjpeg", "", 0, 6, "-q:v", 0, 0, 0),
         ("libwebp", "", 0, 3, "-quality", 2, 0, 0),
         ("libwebp_anim", "", 0, 3, "-quality", 1, 1, 0),
-        ("gif", "", 0, 6, "", 0, 8, 0),
+        ("gif", "", 0, 6, "-loop", 0, 8, 0),
         ("bmp", "", 0, 12, "", 0, 0, 0),
         ("libopenjpeg", "", 0, 51, "-q:v", 2, 0, 0),
         ("libjxl", "-effort", 9, 11, "-distance", 2, 0, 0),
@@ -3074,7 +3097,26 @@ mod tests {
             // VB 分类表叫 "JPEG LS"，但 jpegls 编码器的分类字段写成 "JPEG-LS"（3FUI 内部
             // 两处不一致）；Rust 统一为分类表名称，保证分类反查自洽。
             ("jpegls", "category", "JPEG-LS", "JPEG LS"),
+            // C19：fixture 由旧版 VB 数据库生成；6.6.8 起 libaom 描述更新
+            // （“AOM 官方 AV1 标准实现，倾向单线程”），Rust 采用中性意译。
+            (
+                "libaom-av1",
+                "description",
+                "AOM AV1 软件编码，压缩强、速度慢。",
+                "AOM 官方 AV1 标准实现，倾向单线程，压缩强但速度慢。",
+            ),
         ];
+
+        /// 6.6.8 新增、fixture 尚未包含的图片质量参数：`(编码器名, 参数名, 范围说明, 默认值)`。
+        ///
+        /// C18：GIF 在 6.6.8 增加 `-loop` 图片质量参数（上游参数名带尾随空格，属缺陷；
+        /// 我方规范化为 `-loop`）。
+        const FIXTURE_PICTURE_QUALITY_ADDITIONS: &[(&str, &str, &str, &str)] = &[(
+            "gif",
+            "-loop",
+            "循环次数：-1=不循环，0=无限（默认）；范围 -1~65535",
+            "0",
+        )];
 
         fn expected_field<'a>(
             item: &'a serde_json::Value,
@@ -3192,31 +3234,53 @@ mod tests {
                 .collect();
             check_eq!(actual_pixels, expected_pixels, "{name} 像素格式候选");
 
-            match item["picture_quality"].as_array() {
-                None => {
-                    if encoder.picture_quality.is_some() {
-                        errors.push(format!("{name} 不应有图片质量参数"));
-                    }
-                }
-                Some(parts) => match encoder.picture_quality.as_ref() {
-                    None => errors.push(format!("{name} 应有图片质量参数")),
+            let picture_addition = FIXTURE_PICTURE_QUALITY_ADDITIONS
+                .iter()
+                .find(|(encoder_name, ..)| *encoder_name == name);
+            match picture_addition {
+                // 6.6.8 新增项：以 Rust 数据为准（fixture 由旧版生成）。
+                Some((_, arg, range_help, default)) => match encoder.picture_quality.as_ref() {
+                    None => errors.push(format!("{name} 应有图片质量参数（6.6.8 对齐）")),
                     Some(picture) => {
-                        check_eq!(
-                            picture.arg,
-                            parts[0].as_str().unwrap(),
-                            "{name} 图片质量参数名"
-                        );
+                        check_eq!(picture.arg, *arg, "{name} 图片质量参数名（6.6.8 对齐）");
                         check_eq!(
                             picture.range_help,
-                            parts[1].as_str().unwrap(),
-                            "{name} 图片质量范围说明"
+                            *range_help,
+                            "{name} 图片质量范围说明（6.6.8 对齐）"
                         );
                         check_eq!(
                             picture.default,
-                            parts[2].as_str().unwrap(),
-                            "{name} 图片质量默认值"
+                            *default,
+                            "{name} 图片质量默认值（6.6.8 对齐）"
                         );
                     }
+                },
+                None => match item["picture_quality"].as_array() {
+                    None => {
+                        if encoder.picture_quality.is_some() {
+                            errors.push(format!("{name} 不应有图片质量参数"));
+                        }
+                    }
+                    Some(parts) => match encoder.picture_quality.as_ref() {
+                        None => errors.push(format!("{name} 应有图片质量参数")),
+                        Some(picture) => {
+                            check_eq!(
+                                picture.arg,
+                                parts[0].as_str().unwrap(),
+                                "{name} 图片质量参数名"
+                            );
+                            check_eq!(
+                                picture.range_help,
+                                parts[1].as_str().unwrap(),
+                                "{name} 图片质量范围说明"
+                            );
+                            check_eq!(
+                                picture.default,
+                                parts[2].as_str().unwrap(),
+                                "{name} 图片质量默认值"
+                            );
+                        }
+                    },
                 },
             }
 

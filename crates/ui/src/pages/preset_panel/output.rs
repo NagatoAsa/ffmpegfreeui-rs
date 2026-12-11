@@ -40,6 +40,15 @@ pub const IMAGE_SUFFIXES: [&str; 9] = [
 /// 3FUI 后缀菜单「常用容器」组（`.vb:97-99`）。
 pub const COMMON_SUFFIXES: [&str; 2] = [".mp4", ".mkv"];
 
+/// 起始点常驻标签（C13：上游 `PrefixText` 语义）。
+const STRUCTURE_ROOT_LABEL: &str = "保留子文件夹结构的起始点";
+
+/// 起始点输入框水印（C12：说明这是输入文件路径的一部分）。
+const STRUCTURE_ROOT_WATER: &str = "这是输入文件路径的一部分";
+
+/// 起始点说明（C12：用途、适用条件与右键清空）。
+const STRUCTURE_ROOT_TOOLTIP: &str = "这是输入文件路径的一部分：从输入文件所在目录开始截取，保留其下的子文件夹结构。仅在输出目录选择自定义目录时有效；切回「输出到原目录」会清空。右键点击输入框可直接清空。";
+
 /// 自动命名方式下拉选项（值 → 中文显示）。
 ///
 /// 显示文本逐字取自 `Form_v6_参数面板_输出文件设置.Designer.vb:445-457`；
@@ -275,15 +284,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             ui.add_space(2.0);
             widgets::wrapped_label(ui, status, theme.text_secondary, theme.font_small);
 
-            widgets::wrapped_label(
+            let structure_root_note = widgets::wrapped_label(
                 ui,
-                "要保留子文件夹结构时设置起始点（从根目录开始）右键点击清空",
+                "要保留子文件夹结构时设置起始点；仅在输出目录选择自定义目录时有效，右键点击可清空",
                 theme.text_secondary,
                 theme.font_small,
             );
+            structure_root_note.on_hover_text(STRUCTURE_ROOT_TOOLTIP);
             widgets::labeled_row(
                 ui,
-                RowLabel::new("保留子文件夹结构起始点"),
+                RowLabel::new(STRUCTURE_ROOT_LABEL).tooltip(STRUCTURE_ROOT_TOOLTIP),
                 |ui| {
                     let mut root = state.preset.output_location_structure_root.clone();
                     let options = ["浏览 ...".to_owned()];
@@ -293,8 +303,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         &mut root,
                         &options,
                         520.0,
-                        "保留子文件夹结构起始点，输入文件目录的一部分",
+                        STRUCTURE_ROOT_WATER,
                     );
+                    widgets::info_icon(ui, STRUCTURE_ROOT_TOOLTIP);
                     if response.changed {
                         if root == "浏览 ..." {
                             if let Some(path) = rfd::FileDialog::new()
@@ -490,6 +501,16 @@ mod tests {
         for value in ["", ".mkv", "mp4x", "x.mp4"] {
             assert!(!container_is_mp4(value), "{value}");
         }
+    }
+
+    #[test]
+    fn structure_root_copy_matches_spec() {
+        // C12/C13：常驻短标签 + “输入文件路径的一部分”语义 + 右键清空说明。
+        assert_eq!(STRUCTURE_ROOT_LABEL, "保留子文件夹结构的起始点");
+        assert_eq!(STRUCTURE_ROOT_WATER, "这是输入文件路径的一部分");
+        assert!(STRUCTURE_ROOT_TOOLTIP.contains("输入文件路径的一部分"));
+        assert!(STRUCTURE_ROOT_TOOLTIP.contains("自定义目录"));
+        assert!(STRUCTURE_ROOT_TOOLTIP.contains("右键"));
     }
 
     #[test]

@@ -10,7 +10,10 @@
 //!   `<root>/Community/*.json`（社区预设，按文件修改时间排序）；
 //! - 安全文件名：空名回退 `预设-yyyyMMdd-HHmmss`，Windows 非法字符替换为 `_`；
 //! - 保存输出位置三态：保存时按 `额外保存输出位置`/调用方开关决定是否清空
-//!   `计算机名称`、`输出位置`、`输出位置_保留子文件夹结构起始点`。
+//!   `计算机名称`、`输出位置`、`输出位置_保留子文件夹结构起始点`；
+//! - 保存语义（6.6.8 对齐 C07）：[`PresetStore::save_with_output_location`] 覆盖同名文件；
+//!   [`PresetStore::save_new`] 用于“保存新预设”，重名自动追加 `-2`/`-3`… 并以排他方式落位，
+//!   **绝不覆盖**已有文件；导入同名预设同样避让（对齐规格决策 7）。
 
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
@@ -29,6 +32,11 @@ pub const PRESET_ORDER_FILE_NAME: &str = ".preset-order.txt";
 pub const USER_DIR_NAME: &str = "User";
 /// 社区预设目录名。
 pub const COMMUNITY_DIR_NAME: &str = "Community";
+
+/// “保存新预设”重名避让的最大序号（`基名-2` … `基名-9999`）。
+const MAX_UNIQUE_SUFFIX: u32 = 9999;
+/// “保存新预设”排他落位的最大重试次数（文件名检查与落位之间存在竞态）。
+const SAVE_NEW_RETRIES: usize = 8;
 
 /// 预设读写错误（消息为简体中文，带可操作提示）。
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +68,9 @@ pub enum PresetError {
     /// 预设名称/文件路径无效。
     #[error("预设名称无效：{0}（名称不能为空，且不能包含路径分隔符）")]
     InvalidName(String),
+    /// 无法为“保存新预设”生成不冲突的文件名。
+    #[error("预设名称冲突：{0}（同名文件过多，已尝试追加序号；请改用其他名称）")]
+    NameConflict(String),
 }
 
 /// 预设 JSON 编解码器。
@@ -203,6 +214,8 @@ impl PresetStore {
     }
 
     /// 保存用户预设并显式指定是否保存输出位置（3FUI 预设管理页复选框语义）。
+    ///
+    /// 同名文件会被覆盖（“覆盖保存当前”语义）；如需“绝不覆盖”，使用 [`Self::save_new`]。
     pub fn save_with_output_location(
         &self,
         name: &str,
@@ -218,18 +231,79 @@ impl PresetStore {
         let path = dir.join(format!("{safe_name}.json"));
         let is_new = !path.exists();
 
-        let mut snapshot = preset.clone();
-        normalize(&mut snapshot);
-        if !save_output_location {
-            snapshot.machine_name.clear();
-            snapshot.output_location.clear();
-            snapshot.output_location_structure_root.clear();
-        }
+        let snapshot = snapshot_for_save(preset, save_output_location);
         PresetIo::save_atomic(&path, &snapshot)?;
         if is_new {
             self.append_order(&path)?;
         }
         Ok(safe_name)
+    }
+
+    /// 保存为**新**用户预设：绝不覆盖已有文件，重名时自动追加 `-2`、`-3`…（从 2 开始）。
+    ///
+    /// 名称规则同 [`safe_file_name`]：首尾空白清理、`.json` 后缀剥离、空名回退
+    /// `预设-yyyyMMdd-HHmmss`、Windows 非法字符替换为 `_`。落位采用排他原子写
+    /// （临时文件 + 无覆盖落位），目标已存在即失败，不会静默覆盖。
+    /// 成功后追加到 `.preset-order.txt` 末尾，返回最终安全文件名（不含 `.json`）。
+    pub fn save_new(
+        &self,
+        name: &str,
+        preset: &PresetV6,
+        save_output_location: bool,
+    ) -> Result<String, PresetError> {
+        let dir = self.user_dir();
+        std::fs::create_dir_all(&dir).map_err(|source| PresetError::Write {
+            path: dir.clone(),
+            source,
+        })?;
+        let snapshot = snapshot_for_save(preset, save_output_location);
+        let text = PresetIo::to_json_pretty(&snapshot);
+        // 名称检查与排他落位之间可能有竞态（其他进程/窗口抢先创建同名文件）：
+        // 落位返回 AlreadyExists 时重新计算唯一名再试。
+        for _ in 0..SAVE_NEW_RETRIES {
+            let safe_name = self.unique_user_name(name)?;
+            let path = dir.join(format!("{safe_name}.json"));
+            match write_atomic_new(&path, text.as_bytes()) {
+                Ok(()) => {
+                    self.append_order(&path)?;
+                    return Ok(safe_name);
+                }
+                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(PresetError::Write { path, source });
+                }
+            }
+        }
+        Err(PresetError::NameConflict(safe_file_name(name)))
+    }
+
+    /// 计算 [`Self::save_new`] 预计使用的唯一名称（不写盘；用于确认框与提示）。
+    ///
+    /// 与 `save_new` 同一规则：大小写不敏感地避让用户目录下已有的 `*.json`，
+    /// 依次尝试 `基名`、`基名-2`、`基名-3`…。
+    pub fn unique_user_name(&self, name: &str) -> Result<String, PresetError> {
+        let base = safe_file_name(name);
+        let existing: std::collections::HashSet<String> = json_files(&self.user_dir())?
+            .iter()
+            .map(|path| stem_lower(path))
+            .collect();
+        for suffix in 1..=MAX_UNIQUE_SUFFIX {
+            let candidate = if suffix == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{suffix}")
+            };
+            if !existing.contains(&candidate.to_lowercase()) {
+                return Ok(candidate);
+            }
+        }
+        Err(PresetError::NameConflict(base))
+    }
+
+    /// 用户预设文件路径（`<root>/User/<安全名称>.json`，不检查是否存在）。
+    pub fn user_preset_path(&self, name: &str) -> PathBuf {
+        self.user_dir()
+            .join(format!("{}.json", safe_file_name(name)))
     }
 
     /// 删除预设（先找用户预设，再找社区预设）；`.preset-order.txt` 不清理（与 3FUI 一致）。
@@ -278,6 +352,7 @@ impl PresetStore {
 
     /// 导入预设文件到用户目录（读取时规范化并重新写出；名称取源文件名）。
     ///
+    /// 与 3FUI 的差异（见对齐规格决策 7）：同名用户预设**不覆盖**，自动追加 `-2`、`-3`…
     /// 返回最终安全文件名（不含 `.json`）。
     pub fn import_file(&self, source_path: &Path) -> Result<String, PresetError> {
         let preset = PresetIo::load_file(source_path)?;
@@ -285,7 +360,9 @@ impl PresetStore {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.save(&stem, &preset)
+        let keep_output_location =
+            preset.extra_save_output_location || !preset.output_location.trim().is_empty();
+        self.save_new(&stem, &preset, keep_output_location)
     }
 
     /// 导出预设到指定文件（按 3FUI 行为复制用户/社区预设原始 JSON 文件）。
@@ -595,33 +672,90 @@ fn modified_time(path: &Path) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-/// 用「同目录临时文件 + rename」原子写入（UTF-8 无 BOM）。
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// 保存前快照：规范化，并按 `额外保存输出位置` 语义决定是否清空输出位置字段。
+fn snapshot_for_save(preset: &PresetV6, save_output_location: bool) -> PresetV6 {
+    let mut snapshot = preset.clone();
+    normalize(&mut snapshot);
+    if !save_output_location {
+        snapshot.machine_name.clear();
+        snapshot.output_location.clear();
+        snapshot.output_location_structure_root.clear();
+    }
+    snapshot
+}
+
+/// 同目录临时文件路径（`.文件名.tag-进程-序号`）。
+fn temp_path_for(path: &Path, tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "freefui-temp".to_owned());
-    let temp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
+    parent.join(format!(
+        ".{file_name}.{tag}-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    ))
+}
 
+/// 写入临时文件内容并落盘（不落位）；失败时清理临时文件。
+fn write_temp_file(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let temp_path = temp_path_for(path, "tmp");
     let result = (|| {
         let mut file = std::fs::File::create(&temp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
-        file.sync_all()?;
-        std::fs::rename(&temp_path, path)
+        file.sync_all()
     })();
+    match result {
+        Ok(()) => Ok(temp_path),
+        Err(err) => {
+            std::fs::remove_file(&temp_path).ok();
+            Err(err)
+        }
+    }
+}
+
+/// 用「同目录临时文件 + rename」原子写入（UTF-8 无 BOM；覆盖已有文件）。
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp_path = write_temp_file(path, bytes)?;
+    let result = std::fs::rename(&temp_path, path);
     if result.is_err() {
         std::fs::remove_file(&temp_path).ok();
     }
+    result
+}
+
+/// 排他原子写入：目标已存在时返回 [`io::ErrorKind::AlreadyExists`]，绝不覆盖。
+///
+/// 先写同目录临时文件，再用 `hard_link` 原子落位（目标存在即失败）；
+/// 文件系统不支持硬链接时退化为“目标不存在检查 + rename”。
+fn write_atomic_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp_path = write_temp_file(path, bytes)?;
+    let result = match std::fs::hard_link(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => {
+            // 某些文件系统/平台不支持硬链接：退化为存在性检查 + rename
+            //（单用户桌面场景下竞态窗口极小，重名避让仍由调用方兜底）。
+            if path.exists() {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "目标预设文件已存在",
+                ))
+            } else {
+                std::fs::rename(&temp_path, path)
+            }
+        }
+    };
+    // 硬链接/失败路径下临时文件仍在；rename 成功时它已不存在（remove 失败可忽略）。
+    std::fs::remove_file(&temp_path).ok();
     result
 }
 
@@ -800,6 +934,197 @@ mod tests {
             .all(|(index, ch)| index == 8 || ch.is_ascii_digit()));
         // 非法字符逐个替换为 _（与 3FUI 一致，不因全非法而回退）
         assert_eq!(safe_file_name("///"), "___");
+    }
+
+    /// “保存新预设”绝不覆盖已有文件：重名依次追加 `-2`、`-3`…
+    #[test]
+    fn save_new_avoids_existing_names_and_never_overwrites() {
+        let root = unique_temp_dir("save-new");
+        let store = PresetStore::new(&root);
+
+        let mut existing = PresetV6::default();
+        existing.preset_note = "原有内容".to_owned();
+        assert_eq!(
+            store.save("阿尔法", &existing).expect("保存既有预设"),
+            "阿尔法"
+        );
+        let existing_path = store.user_dir().join("阿尔法.json");
+        let existing_text = std::fs::read_to_string(&existing_path).expect("读取既有预设");
+
+        let mut fresh = PresetV6::default();
+        fresh.preset_note = "新预设".to_owned();
+        assert_eq!(
+            store.save_new("阿尔法", &fresh, false).expect("保存新预设"),
+            "阿尔法-2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&existing_path).expect("读取既有预设"),
+            existing_text,
+            "既有预设文件不得被覆盖"
+        );
+        assert_eq!(
+            store.load("阿尔法-2").expect("读取新预设").preset_note,
+            "新预设"
+        );
+        assert_eq!(
+            store
+                .save_new("阿尔法.json", &fresh, false)
+                .expect("保存新预设"),
+            "阿尔法-3",
+            "带 .json 后缀的名称应剥后缀后参与避让"
+        );
+        assert_eq!(
+            store
+                .save_new("  阿尔法  ", &fresh, false)
+                .expect("保存新预设"),
+            "阿尔法-4",
+            "首尾空白应清理后参与避让"
+        );
+        // 排序文件：新预设追加末尾，旧项保持在开头。
+        assert_eq!(
+            store.read_order(),
+            vec![
+                "阿尔法.json".to_owned(),
+                "阿尔法-2.json".to_owned(),
+                "阿尔法-3.json".to_owned(),
+                "阿尔法-4.json".to_owned(),
+            ]
+        );
+
+        // 大小写不敏感避让（与列表/排序文件的去重语义一致）。
+        assert_eq!(
+            store.save_new("Alpha", &fresh, false).expect("保存"),
+            "Alpha"
+        );
+        assert_eq!(
+            store.save_new("alpha", &fresh, false).expect("保存"),
+            "alpha-2"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_new_empty_name_uses_timestamp_and_stays_unique() {
+        let root = unique_temp_dir("save-new-empty");
+        let store = PresetStore::new(&root);
+        let first = store
+            .save_new("   ", &PresetV6::default(), false)
+            .expect("空名应回退时间戳名");
+        assert!(first.starts_with("预设-"), "空名回退名称：{first}");
+        let second = store
+            .save_new("", &PresetV6::default(), false)
+            .expect("再次空名保存");
+        assert!(second.starts_with("预设-"));
+        assert_ne!(first, second, "同一秒内再次保存也必须避让");
+        assert!(store.user_dir().join(format!("{first}.json")).is_file());
+        assert!(store.user_dir().join(format!("{second}.json")).is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unique_user_name_previews_without_writing() {
+        let root = unique_temp_dir("unique-preview");
+        let store = PresetStore::new(&root);
+        assert_eq!(store.unique_user_name("预览").expect("计算唯一名"), "预览");
+        assert!(
+            !store.user_dir().join("预览.json").exists(),
+            "仅计算唯一名时不应写盘"
+        );
+        std::fs::create_dir_all(store.user_dir()).expect("创建用户目录");
+        std::fs::write(store.user_dir().join("预览.json"), b"{}").expect("写占位预设");
+        assert_eq!(
+            store.unique_user_name("预览").expect("计算唯一名"),
+            "预览-2"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 覆盖保存（“覆盖当前”）沿用同一路径并改写内容。
+    #[test]
+    fn save_with_output_location_overwrites_same_user_preset() {
+        let root = unique_temp_dir("overwrite");
+        let store = PresetStore::new(&root);
+        let mut preset = PresetV6::default();
+        preset.preset_note = "第一版".to_owned();
+        assert_eq!(
+            store
+                .save_with_output_location("覆盖项", &preset, false)
+                .expect("首次保存"),
+            "覆盖项"
+        );
+        preset.preset_note = "第二版".to_owned();
+        assert_eq!(
+            store
+                .save_with_output_location("覆盖项", &preset, false)
+                .expect("覆盖保存"),
+            "覆盖项"
+        );
+        assert_eq!(store.load("覆盖项").expect("读取").preset_note, "第二版");
+        // 覆盖不产生 -2 文件，排序文件只有一行。
+        assert!(!store.user_dir().join("覆盖项-2.json").exists());
+        assert_eq!(store.read_order(), vec!["覆盖项.json".to_owned()]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 导入同名预设改为避让（与上游“会覆盖同名文件”的差异，见对齐规格决策 7）。
+    #[test]
+    fn import_file_avoids_overwriting_existing_user_preset() {
+        let root = unique_temp_dir("import-avoid");
+        let store = PresetStore::new(&root);
+        std::fs::create_dir_all(store.community_dir()).expect("创建社区目录");
+        let mut source = PresetV6::default();
+        source.preset_note = "社区来源".to_owned();
+        PresetIo::save_atomic(&store.community_dir().join("同名导入.json"), &source)
+            .expect("写社区预设");
+
+        let mut existing = PresetV6::default();
+        existing.preset_note = "用户原有".to_owned();
+        store.save("同名导入", &existing).expect("保存已有用户预设");
+
+        let imported = store
+            .import_file(&store.community_dir().join("同名导入.json"))
+            .expect("导入预设");
+        assert_eq!(imported, "同名导入-2");
+        assert_eq!(
+            store.load("同名导入").expect("读取原有预设").preset_note,
+            "用户原有",
+            "导入不得覆盖同名用户预设"
+        );
+        assert_eq!(
+            store.load("同名导入-2").expect("读取导入预设").preset_note,
+            "社区来源"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 排他原子写：目标存在时返回 `AlreadyExists` 且不改动原文件、不残留临时文件。
+    #[test]
+    fn write_atomic_new_refuses_existing_target() {
+        let root = unique_temp_dir("atomic-new");
+        let path = root.join("锁定.json");
+        std::fs::write(&path, "原始内容").expect("写原文件");
+        let error = write_atomic_new(&path, "新内容".as_bytes()).expect_err("目标存在应失败");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读取原文件"),
+            "原始内容"
+        );
+
+        let new_path = root.join("新文件.json");
+        write_atomic_new(&new_path, "新内容".as_bytes()).expect("新目标应写入");
+        assert_eq!(
+            std::fs::read_to_string(&new_path).expect("读取新文件"),
+            "新内容"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .expect("读取临时目录")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件：{leftovers:?}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

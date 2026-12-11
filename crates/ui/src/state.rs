@@ -15,6 +15,7 @@ use freefui_core::settings::{DataPaths, Settings};
 use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
 use freefui_platform::monitor::{ProcessSnapshot, SystemSample};
 
+use crate::benchmark::BenchmarkState;
 use crate::events::{
     ConfirmAction, ConfirmDialog, ErrorDialog, ErrorGuide, Notification, NotificationLevel,
 };
@@ -491,12 +492,14 @@ pub struct TaskSummary {
 }
 
 /// 预设来源（预设管理页顶部下拉）。
+///
+/// 默认“用户自定义”（3FUI 6.6.8 预设管理页 Designer 默认项，对齐规格 §5.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresetSource {
     /// 开发者内置预设（只读）。
-    #[default]
     Builtin,
     /// 用户预设（`Preset_v6/User/*.json`）。
+    #[default]
     User,
     /// 社区预设（`Preset_v6/Community/*.json`）。
     Community,
@@ -718,7 +721,7 @@ pub struct AppState {
     pub selected_preset_name: Option<String>,
     /// 当前预设是否有未保存修改。
     pub preset_modified: bool,
-    /// 预设管理页来源。
+    /// 预设管理页来源（默认用户自定义，对齐 3FUI 6.6.8 预设管理页）。
     pub preset_source: PresetSource,
     /// 预设管理页列表缓存（仅列表变化时刷新）。
     pub preset_list: Vec<PresetListEntry>,
@@ -744,6 +747,8 @@ pub struct AppState {
     pub sample: Option<SystemSample>,
     /// 本进程性能快照（标题栏 CPU/RAM 用；3FUI MainAppUsageCounter 口径）。
     pub process_sample: Option<ProcessSnapshot>,
+    /// 视频编码器基准测试状态（C01/C03/C04/C06；只操作克隆预设，不改用户当前数据）。
+    pub benchmark: BenchmarkState,
 
     // ---- 队列 / 文件 ----
     /// 队列任务摘要（占位；Task 31 接真实引擎）。
@@ -825,7 +830,7 @@ impl AppState {
             preset: PresetV6::default(),
             selected_preset_name: None,
             preset_modified: false,
-            preset_source: PresetSource::Builtin,
+            preset_source: PresetSource::default(),
             preset_list: Vec::new(),
             preset_list_dirty: true,
             preset_name_input: String::new(),
@@ -837,6 +842,7 @@ impl AppState {
             capabilities_probing: false,
             sample: None,
             process_sample: None,
+            benchmark: BenchmarkState::new(),
             queue: Vec::new(),
             queue_selected: None,
             prepared_files: Vec::new(),
@@ -1363,6 +1369,16 @@ mod tests {
             DataPaths::from_root("/tmp/freefui-test"),
             Settings::default(),
         )
+    }
+
+    /// 预设管理来源默认“用户自定义”（对齐规格 §5.1；此前误为“开发者内置”）。
+    #[test]
+    fn preset_source_defaults_to_user_like_3fui_668() {
+        let state = state();
+        assert_eq!(PresetSource::default(), PresetSource::User);
+        assert_eq!(state.preset_source, PresetSource::User);
+        assert!(state.preset_list_dirty, "首帧应重新扫描用户预设目录");
+        assert!(state.selected_preset_name.is_none());
     }
 
     #[test]

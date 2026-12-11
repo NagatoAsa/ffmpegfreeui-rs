@@ -1,9 +1,12 @@
-//! 视频参数 | 画面帧：分辨率、帧率与两个视频滤镜按钮组。
+//! 视频参数 | 画面帧：分辨率、帧率、插帧与滤镜按钮组。
 //!
-//! 逐项对齐 3FUI 6.5.2 `Form_v6_参数面板_画面帧.Designer.vb` / `.vb`：
+//! 逐项对齐 3FUI 6.6.8 `Form_v6_参数面板_画面帧.Designer.vb` / `.vb`（C13/C16）：
 //! - 分辨率/帧率均为可编辑下拉（3FUI `ModernComboBox.Editable = True`）；
 //! - 缩放滤镜与缩放算法的候选表随滤镜切换（CPU / CUDA 两套）；
-//! - 「内容」「增强」两个按钮组，按钮名逐字使用 3FUI 原文（B-39）；
+//! - 页面顺序：分辨率 → 帧率（强调帧率模式 → 指定帧率）→ 插帧按钮行
+//!   （CPU 简易插帧 → NV FRUC 插帧 → 抽帧设置）→ 增强（三行按钮）→ 内容（烧录字幕）；
+//! - 常驻标签使用上游 `PrefixText` 语义（缩放滤镜 / 宽度 / 高度 / 算法 /
+//!   强调帧率模式 / 指定帧率），不依赖水印；
 //! - 不渲染 3FUI 不存在的页头说明、配置状态标记与按钮 tooltip（B-40）。
 
 use std::sync::mpsc::Sender;
@@ -66,25 +69,36 @@ const CPU_SCALE_ALGORITHMS: &[&str] = &[
 /// 3FUI `CUDA缩放算法列表`（`.vb:10-12`，首项为空表示不指定）。
 const CUDA_SCALE_ALGORITHMS: &[&str] = &["", "lanczos", "bilinear", "nearest", "bicubic"];
 
-/// 「内容」组按钮（3FUI `MB_*` 原文；B-39）。
-const CONTENT_BUTTONS: [(&str, FilterDialogKind); 9] = [
-    ("抽帧设置", FilterDialogKind::FrameExtract),
+/// 插帧按钮行（3FUI 6.6.8 顺序：CPU 简易插帧 → NV FRUC 插帧 → 抽帧设置；C16）。
+const INTERP_BUTTONS: [(&str, FilterDialogKind); 3] = [
     ("CPU 简易插帧", FilterDialogKind::Interp),
     ("NV FRUC 插帧", FilterDialogKind::Fruc),
-    ("动态模糊", FilterDialogKind::MotionBlur),
-    ("着色器超分", FilterDialogKind::Superres),
-    ("传统降噪", FilterDialogKind::Denoise),
-    ("传统锐化", FilterDialogKind::Sharpen),
-    ("胶片颗粒", FilterDialogKind::Grain),
-    ("平滑断层", FilterDialogKind::Deband),
+    ("抽帧设置", FilterDialogKind::FrameExtract),
 ];
 
-/// 「增强」组按钮（3FUI `MB_*` 原文；B-39）。
-const ENHANCE_BUTTONS: [(&str, FilterDialogKind); 3] = [
-    ("扫描方式", FilterDialogKind::Interlace),
-    ("画面翻转", FilterDialogKind::Flip),
-    ("烧录字幕", FilterDialogKind::BurnSubtitles),
+/// 「增强」组三行（3FUI 6.6.8 顺序；C16）：
+/// 传统降噪 → 着色器超分；传统锐化 → 动态模糊 → 胶片颗粒；
+/// 扫描方式 → 画面翻转 → 平滑断层。
+const ENHANCE_BUTTON_ROWS: [&[(&str, FilterDialogKind)]; 3] = [
+    &[
+        ("传统降噪", FilterDialogKind::Denoise),
+        ("着色器超分", FilterDialogKind::Superres),
+    ],
+    &[
+        ("传统锐化", FilterDialogKind::Sharpen),
+        ("动态模糊", FilterDialogKind::MotionBlur),
+        ("胶片颗粒", FilterDialogKind::Grain),
+    ],
+    &[
+        ("扫描方式", FilterDialogKind::Interlace),
+        ("画面翻转", FilterDialogKind::Flip),
+        ("平滑断层", FilterDialogKind::Deband),
+    ],
 ];
+
+/// 「内容」组（3FUI 6.6.8：内容组只剩烧录字幕；C16）。
+const CONTENT_BUTTON_ROWS: [&[(&str, FilterDialogKind)]; 1] =
+    [&[("烧录字幕", FilterDialogKind::BurnSubtitles)]];
 
 /// 预设值 → 3FUI 下拉显示文本。
 fn frame_rate_mode_display(value: &str) -> &'static str {
@@ -161,26 +175,28 @@ fn note_with_tooltip(ui: &mut egui::Ui, theme: crate::theme::Theme, text: &str, 
     widgets::wrapped_label(ui, text, theme.text_weak, theme.font_small).on_hover_text(tooltip);
 }
 
-/// 一个滤镜按钮组（3FUI `HCL_画面内容标题` / `HCL_画面增强标题` + 按钮行）。
+/// 一个滤镜按钮组（3FUI `HCL_画面增强标题` / `HCL_画面内容标题` + 多行按钮）。
 fn filter_group(
     ui: &mut egui::Ui,
     state: &mut AppState,
     theme: crate::theme::Theme,
     title: &str,
     subtitle: &str,
-    buttons: &[(&str, FilterDialogKind)],
+    button_rows: &[&[(&str, FilterDialogKind)]],
 ) {
     widgets::param_flat_card(ui, |ui| {
         widgets::param_group_title(ui, title);
         note(ui, theme, subtitle);
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, kind) in buttons {
-                if widgets::toolbar_button(ui, label, 150.0).clicked() {
-                    filters_dialogs::open(state, *kind);
+        for row in button_rows {
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind) in *row {
+                    if widgets::toolbar_button(ui, label, 150.0).clicked() {
+                        filters_dialogs::open(state, *kind);
+                    }
                 }
-            }
-        });
+            });
+        }
     });
 }
 
@@ -191,7 +207,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         // ---- 分辨率 ----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "分辨率");
-            note(ui, theme, "推荐使用在滤镜中处理的单独缩放");
+            note(ui, theme, "推荐在滤镜里单独缩放");
 
             widgets::labeled_row(ui, RowLabel::new("直接指定"), |ui| {
                 let mut value = state.preset.video_resolution.clone();
@@ -202,7 +218,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     &mut value,
                     &options,
                     240.0,
-                    "直接指定",
+                    "如 1920x1080",
                 );
                 if response.changed() {
                     state.preset.video_resolution = value;
@@ -213,12 +229,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui,
                 theme,
                 "批量任务通常不使用直接指定的方式",
-                "更建议用滤镜去缩放。有人把这里与下面的滤镜缩放同时设置，你觉得那会变成什么呢！Oh~MAN!",
+                "同时设置直接指定分辨率与滤镜缩放时，滤镜链可能重复缩放；批量任务通常二者只用一种。",
             );
 
             ui.separator();
 
-            widgets::labeled_row(ui, RowLabel::new("指定缩放滤镜"), |ui| {
+            widgets::labeled_row(ui, RowLabel::new("缩放滤镜"), |ui| {
                 let mut display =
                     scale_filter_display(&state.preset.video_resolution_auto_scale_filter)
                         .to_owned();
@@ -244,13 +260,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             note_with_tooltip(
                 ui,
                 theme,
-                "更推荐使用这里的用滤镜缩放",
-                "宽度和高度可以只写一个来表示另一个按照原视频比例自动进行缩放，不选滤镜就是用 CPU 滤镜；cuda 滤镜需要进专门的流程，直接设置跑不起来",
+                "更推荐在这里用滤镜缩放",
+                "宽度和高度可以只填一个，另一个按原视频比例自动缩放；不选滤镜时使用 CPU scale，scale_cuda 需要对应硬件与滤镜链支持。",
             );
 
             ui.separator();
 
-            widgets::labeled_row(ui, RowLabel::new("宽度缩放"), |ui| {
+            widgets::labeled_row(ui, RowLabel::new("宽度"), |ui| {
                 let mut value = state.preset.video_resolution_auto_width.clone();
                 let options = owned(AUTO_WIDTH_OPTIONS);
                 let response = widgets::editable_combo(
@@ -259,14 +275,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     &mut value,
                     &options,
                     200.0,
-                    "宽度缩放",
+                    "如 iw",
                 );
                 if response.changed() {
                     state.preset.video_resolution_auto_width = value;
                     state.preset_modified = true;
                 }
             });
-            widgets::labeled_row(ui, RowLabel::new("高度缩放"), |ui| {
+            widgets::labeled_row(ui, RowLabel::new("高度"), |ui| {
                 let mut value = state.preset.video_resolution_auto_height.clone();
                 let options = owned(AUTO_HEIGHT_OPTIONS);
                 let response = widgets::editable_combo(
@@ -275,7 +291,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     &mut value,
                     &options,
                     200.0,
-                    "高度缩放",
+                    "如 ih",
                 );
                 if response.changed() {
                     state.preset.video_resolution_auto_height = value;
@@ -288,7 +304,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             let algorithm_options = owned(scale_algorithm_options(&filter_name));
             let algorithm_enabled = !filter_name.trim().is_empty();
             ui.add_enabled_ui(algorithm_enabled, |ui| {
-                widgets::labeled_row(ui, RowLabel::new("指定缩放算法"), |ui| {
+                widgets::labeled_row(ui, RowLabel::new("算法"), |ui| {
                     let mut value = state.preset.video_resolution_auto_scale_algorithm.clone();
                     let response = widgets::editable_combo(
                         ui,
@@ -296,7 +312,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         &mut value,
                         &algorithm_options,
                         240.0,
-                        "指定缩放算法",
+                        "如 lanczos",
                     );
                     if response.changed() {
                         state.preset.video_resolution_auto_scale_algorithm = value;
@@ -323,27 +339,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         });
         ui.add_space(10.0);
 
-        // ---- 帧率 ----
+        // ---- 帧率（C16：强调帧率模式 → 指定帧率 → 插帧按钮行）----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "帧率");
             note(ui, theme, "收藏内容切勿抽帧！");
 
-            widgets::labeled_row(ui, RowLabel::new("直接指定"), |ui| {
-                let mut value = state.preset.video_frame_rate.clone();
-                let options = owned(FRAME_RATE_OPTIONS);
-                let response = widgets::editable_combo(
-                    ui,
-                    "frame-rate",
-                    &mut value,
-                    &options,
-                    220.0,
-                    "直接指定",
-                );
-                if response.changed() {
-                    state.preset.video_frame_rate = value;
-                    state.preset_modified = true;
-                }
-            });
             widgets::labeled_row(ui, RowLabel::new("强调帧率模式"), |ui| {
                 let mut display =
                     frame_rate_mode_display(&state.preset.video_frame_rate_mode).to_owned();
@@ -361,26 +361,46 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset_modified = true;
                 }
             });
+            widgets::labeled_row(ui, RowLabel::new("指定帧率"), |ui| {
+                let mut value = state.preset.video_frame_rate.clone();
+                let options = owned(FRAME_RATE_OPTIONS);
+                let response =
+                    widgets::editable_combo(ui, "frame-rate", &mut value, &options, 220.0, "如 60");
+                if response.changed() {
+                    state.preset.video_frame_rate = value;
+                    state.preset_modified = true;
+                }
+            });
+
+            ui.separator();
+            // 插帧按钮行（3FUI 6.6.8 顺序：CPU 简易插帧 → NV FRUC 插帧 → 抽帧设置）。
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind) in INTERP_BUTTONS {
+                    if widgets::toolbar_button(ui, label, 150.0).clicked() {
+                        filters_dialogs::open(state, kind);
+                    }
+                }
+            });
         });
         ui.add_space(10.0);
 
-        // ---- 滤镜按钮组 ----
-        filter_group(
-            ui,
-            state,
-            theme,
-            "内容",
-            "专业需求请用剪辑和特效软件",
-            &CONTENT_BUTTONS,
-        );
-        ui.add_space(10.0);
+        // ---- 滤镜按钮组（C16：增强在前、内容在后）----
         filter_group(
             ui,
             state,
             theme,
             "增强",
             "专业需求请考虑行业软件或 AI 软件",
-            &ENHANCE_BUTTONS,
+            &ENHANCE_BUTTON_ROWS,
+        );
+        ui.add_space(10.0);
+        filter_group(
+            ui,
+            state,
+            theme,
+            "内容",
+            "专业需求请用剪辑和特效软件",
+            &CONTENT_BUTTON_ROWS,
         );
     });
     filters_dialogs::show(ui.ctx(), state);
@@ -502,30 +522,139 @@ mod tests {
     }
 
     #[test]
-    fn filter_button_groups_match_3fui_names_and_order() {
-        // B-39：内容 9 项、增强 3 项，名称逐字使用 Designer 原文。
-        let content: Vec<&str> = CONTENT_BUTTONS.iter().map(|(label, _)| *label).collect();
+    fn filter_button_groups_match_3fui_668_order() {
+        // C16（6.6.8）：插帧行顺序、增强三行、内容组只剩烧录字幕。
+        let interp: Vec<&str> = INTERP_BUTTONS.iter().map(|(label, _)| *label).collect();
+        assert_eq!(interp, ["CPU 简易插帧", "NV FRUC 插帧", "抽帧设置"]);
+        assert_eq!(INTERP_BUTTONS[0].1, FilterDialogKind::Interp);
+        assert_eq!(INTERP_BUTTONS[1].1, FilterDialogKind::Fruc);
+        assert_eq!(INTERP_BUTTONS[2].1, FilterDialogKind::FrameExtract);
+
+        let enhance: Vec<Vec<&str>> = ENHANCE_BUTTON_ROWS
+            .iter()
+            .map(|row| row.iter().map(|(label, _)| *label).collect())
+            .collect();
         assert_eq!(
-            content,
+            enhance,
             [
-                "抽帧设置",
-                "CPU 简易插帧",
-                "NV FRUC 插帧",
-                "动态模糊",
-                "着色器超分",
-                "传统降噪",
-                "传统锐化",
-                "胶片颗粒",
-                "平滑断层"
+                vec!["传统降噪", "着色器超分"],
+                vec!["传统锐化", "动态模糊", "胶片颗粒"],
+                vec!["扫描方式", "画面翻转", "平滑断层"],
             ]
         );
-        let enhance: Vec<&str> = ENHANCE_BUTTONS.iter().map(|(label, _)| *label).collect();
-        assert_eq!(enhance, ["扫描方式", "画面翻转", "烧录字幕"]);
-        assert_eq!(CONTENT_BUTTONS[0].1, FilterDialogKind::FrameExtract);
-        assert_eq!(CONTENT_BUTTONS[1].1, FilterDialogKind::Interp);
-        assert_eq!(CONTENT_BUTTONS[2].1, FilterDialogKind::Fruc);
-        assert_eq!(CONTENT_BUTTONS[3].1, FilterDialogKind::MotionBlur);
-        assert_eq!(ENHANCE_BUTTONS[2].1, FilterDialogKind::BurnSubtitles);
+        assert_eq!(ENHANCE_BUTTON_ROWS[0][1].1, FilterDialogKind::Superres);
+        assert_eq!(ENHANCE_BUTTON_ROWS[1][1].1, FilterDialogKind::MotionBlur);
+        assert_eq!(ENHANCE_BUTTON_ROWS[2][2].1, FilterDialogKind::Deband);
+
+        let content: Vec<&str> = CONTENT_BUTTON_ROWS
+            .iter()
+            .flat_map(|row| row.iter().map(|(label, _)| *label))
+            .collect();
+        assert_eq!(content, ["烧录字幕"]);
+        assert_eq!(CONTENT_BUTTON_ROWS[0][0].1, FilterDialogKind::BurnSubtitles);
+
+        // 全部 13 个滤镜入口都应仍可从页面打开（12 个按钮 + 画面裁剪单独入口）。
+        let mut kinds: Vec<FilterDialogKind> = INTERP_BUTTONS
+            .iter()
+            .map(|(_, kind)| *kind)
+            .chain(
+                ENHANCE_BUTTON_ROWS
+                    .iter()
+                    .flat_map(|row| row.iter().map(|(_, kind)| *kind)),
+            )
+            .chain(
+                CONTENT_BUTTON_ROWS
+                    .iter()
+                    .flat_map(|row| row.iter().map(|(_, kind)| *kind)),
+            )
+            .collect();
+        kinds.push(FilterDialogKind::Crop);
+        kinds.sort_by_key(|kind| *kind as u8);
+        kinds.dedup();
+        assert_eq!(kinds.len(), FilterDialogKind::ALL.len());
+    }
+
+    /// 收集一帧中所有文本形状的文本（结构断言用）。
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn frame_page_structure_follows_668_order() {
+        // C16：页面绘制顺序与 6.6.8 规格一致（分辨率 → 帧率 → 插帧 → 增强 → 内容）。
+        let mut state = test_state();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 1600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                render(&mut state, ui, &tx);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        let pos = |needle: &str| -> usize {
+            texts
+                .iter()
+                .position(|text| text == needle)
+                .unwrap_or_else(|| panic!("画面帧页缺少文本「{needle}」：{texts:#?}"))
+        };
+        let order = [
+            "分辨率",
+            "直接指定",
+            "缩放滤镜",
+            "宽度",
+            "高度",
+            "算法",
+            "画面裁剪交互",
+            "帧率",
+            "强调帧率模式",
+            "指定帧率",
+            "CPU 简易插帧",
+            "NV FRUC 插帧",
+            "抽帧设置",
+            "增强",
+            "传统降噪",
+            "着色器超分",
+            "传统锐化",
+            "动态模糊",
+            "胶片颗粒",
+            "扫描方式",
+            "画面翻转",
+            "平滑断层",
+            "内容",
+            "烧录字幕",
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                pos(pair[0]) < pos(pair[1]),
+                "绘制顺序应为「{}」在「{}」之前：{texts:#?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 
     #[test]
