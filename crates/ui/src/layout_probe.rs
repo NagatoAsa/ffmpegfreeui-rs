@@ -284,7 +284,7 @@ mod tests {
     /// 默认状态下没有探针控件类型的子页（仍完整渲染，只是没有可断言控件）：
     /// `CustomArgs` 默认「自定义参数说明」子页只有说明文本（`wrapped_label` / 可选中
     /// `Label`），其余 3 个子页的切换状态是页面私有 egui 临时数据（`CustomTab`），
-    /// harness 在写作用域内无法注入；该页覆盖缺口见 `docs/TESTING.md` §19。
+    /// harness 在写作用域内无法注入；该页覆盖缺口见项目内部测试记录。
     const PAGES_WITHOUT_PROBED_CONTROLS: &[ParamPage] = &[ParamPage::CustomArgs];
 
     /// 参数面板全部 15 个子页（含预设管理）。

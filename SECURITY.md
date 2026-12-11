@@ -15,7 +15,7 @@
 
 <https://github.com/NagatoAsa/ffmpegfreeui-rs/security/advisories/new>
 
-如果无法使用 GitHub，可发送邮件至 **NagatoSashi@outlook.com**，标题以 `[FreeFUI Security]` 开头，
+如果无法使用 GitHub，可发送邮件至 **NagatoSashi@outlook.com**，标题以 `[ffmpegfreeui-rs Security]` 开头，
 并尽量包含：
 
 - 受影响版本 / commit；
@@ -34,5 +34,5 @@
 
 - 本项目自身代码（`crates/`、`scripts/`、`.github/`）在范围内。
 - **FFmpeg / ffprobe、显卡驱动、操作系统的漏洞**属于上游项目，请报告给对应项目；
-  若 FreeFUI 的调用方式放大了风险，也欢迎一并告知。
+  若 ffmpegfreeui-rs 的调用方式放大了风险，也欢迎一并告知。
 - 本项目不捆绑 FFmpeg，不收集遥测数据，不包含在线更新器或远程控制功能。

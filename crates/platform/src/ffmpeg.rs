@@ -1003,7 +1003,7 @@ impl CapabilitiesCache {
         let capabilities = probe(paths)?;
         if let Err(err) = self.store(&capabilities) {
             // 缓存写失败只降级为"每次启动重新探测"，不阻塞使用。
-            eprintln!("[FreeFUI] 警告：{err}");
+            eprintln!("[ffmpegfreeui-rs] 警告：{err}");
         }
         Ok(capabilities)
     }

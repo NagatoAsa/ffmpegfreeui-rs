@@ -155,14 +155,14 @@ impl AppBus {
     /// 投递一条命令（接收端未接线时消息保留在通道里；失败仅说明总线已关闭）。
     pub fn send_command(&self, command: AppCommand) {
         if let Err(error) = self.command_tx.send(command) {
-            eprintln!("[freefui][调试] 应用命令总线已关闭：{error}");
+            eprintln!("[ffmpegfreeui-rs][调试] 应用命令总线已关闭：{error}");
         }
     }
 
     /// 投递一条事件。
     pub fn send_event(&self, event: AppEvent) {
         if let Err(error) = self.event_tx.send(event) {
-            eprintln!("[freefui][调试] 应用事件总线已关闭：{error}");
+            eprintln!("[ffmpegfreeui-rs][调试] 应用事件总线已关闭：{error}");
         }
     }
 

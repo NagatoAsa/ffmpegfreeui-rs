@@ -4,7 +4,7 @@
 //! `应用非冲突检测命名选项` / `应用存在检测命名选项` / `获取递增输出路径` /
 //! `获取补零结尾序号输出路径` / `清理文件名` 以及 `Module1.vb` 的 `随机字符串生成`。
 //!
-//! 接口（见 `.superpowers/sdd/freefui-v1/interfaces.md`）：
+//! 接口（内部接口约定）：
 //! - [`compute_output_path`]：`PresetV6 + 输入路径 + 已保留路径集合 + 当前时间 → 输出路径`；
 //! - [`AutoNamingMode`]：13 种自动命名策略（0..12，与 3FUI 枚举一一对应）；
 //! - [`format_timestamp_3fui`]：`_yyyy.MM.dd-HH.mm.ss` 本地时间戳；

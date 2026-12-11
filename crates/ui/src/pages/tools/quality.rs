@@ -2577,7 +2577,7 @@ fn export_text(
     exported_at: &str,
 ) -> String {
     let mut text = String::new();
-    text.push_str("FreeFUI 质量评测记录\n");
+    text.push_str("ffmpegfreeui-rs 质量评测记录\n");
     text.push_str(&format!("导出时间：{exported_at}\n"));
     text.push_str(&format!("原视频：{}\n", page.reference.trim()));
     text.push_str("当前文件列表：\n");
@@ -3190,7 +3190,7 @@ mod tests {
         };
         snapshot.files.push(file);
         let text = export_text(&page, &snapshot, "2026-11-21 16:30:05");
-        assert!(text.starts_with("FreeFUI 质量评测记录\n"), "{text}");
+        assert!(text.starts_with("ffmpegfreeui-rs 质量评测记录\n"), "{text}");
         assert!(text.contains("导出时间：2026-11-21 16:30:05"));
         assert!(text.contains("原视频：/videos/ref.mkv"));
         assert!(text.contains("当前文件列表："));

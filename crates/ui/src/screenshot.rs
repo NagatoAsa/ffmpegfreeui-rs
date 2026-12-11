@@ -100,8 +100,8 @@ pub fn request_screenshot(ctx: &egui::Context, path: PathBuf) {
     let close_ctx = ctx.clone();
     ctx.request_screenshot(move |color_image: Arc<egui::ColorImage>| {
         match save_color_image(&path, &color_image) {
-            Ok(()) => println!("[freefui] 截图已保存：{}", path.display()),
-            Err(err) => eprintln!("[freefui][错误] 保存截图失败：{err}"),
+            Ok(()) => println!("[ffmpegfreeui-rs] 截图已保存：{}", path.display()),
+            Err(err) => eprintln!("[ffmpegfreeui-rs][错误] 保存截图失败：{err}"),
         }
         close_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     });

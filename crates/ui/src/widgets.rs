@@ -1747,7 +1747,7 @@ pub fn combo_enum_field<T: Copy + PartialEq>(
     FieldResponse { response, changed }
 }
 
-/// 绘制 FreeFUI 应用图标（程序化占位：蓝色圆角方块 + 白色 F + 播放三角）。
+/// 绘制 ffmpegfreeui-rs 应用图标（程序化占位：蓝色圆角方块 + 白色 F + 播放三角）。
 pub fn paint_app_icon(painter: &egui::Painter, rect: egui::Rect) {
     let radius = egui::CornerRadius::same(6);
     painter.rect_filled(rect, radius, egui::Color32::from_rgb(0x14, 0x2A, 0x4A));
@@ -3572,7 +3572,8 @@ mod tests {
                 for column in columns.iter_mut() {
                     let response = card(column, |ui| {
                         // 长文本必须用 vertical 布局 + 自动换行/截断，否则会撑宽卡片。
-                        let long = ellipsize(ui, "数据目录：/srv/data/freefui", 280.0, None);
+                        let long =
+                            ellipsize(ui, "数据目录：/srv/data/ffmpegfreeui-rs", 280.0, None);
                         ui.label(long);
                         wrapped_label(
                             ui,

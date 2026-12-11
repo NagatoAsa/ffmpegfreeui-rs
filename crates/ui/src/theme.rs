@@ -799,7 +799,7 @@ pub static LIGHT: Palette = Palette {
     faint_bg: ca(0, 0, 0, 15),
 };
 
-/// FreeFUI 视觉主题：静态调色板 + 共享几何/字体/动画（全部 `Copy`）。
+/// ffmpegfreeui-rs 视觉主题：静态调色板 + 共享几何/字体/动画（全部 `Copy`）。
 ///
 /// 颜色字段通过 [`std::ops::Deref`] 从 [`Palette`] 读取（`theme.bg` 等原有写法不变）。
 #[derive(Debug, Clone, Copy, PartialEq)]

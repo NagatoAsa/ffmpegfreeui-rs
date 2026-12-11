@@ -1,6 +1,6 @@
-# FreeFUI 第三方依赖与许可声明
+# ffmpegfreeui-rs 第三方依赖与许可声明
 
-> 本文件汇总 FreeFUI 的**字体、图形资源、Rust 依赖与外部程序**的第三方许可信息。
+> 本文件汇总 ffmpegfreeui-rs 的**字体、图形资源、Rust 依赖与外部程序**的第三方许可信息。
 > 项目自身代码许可见 [`LICENSE`](LICENSE)（MIT）。
 > 依赖版本以仓库 `Cargo.lock` 为准；更新日期：2026-11-24。
 
@@ -52,7 +52,7 @@
 
 ## 4. FFmpeg（外部依赖，不随本项目分发）
 
-- FreeFUI **不捆绑、不链接、不修改** FFmpeg；仅在运行时以**子进程**方式调用用户提供的
+- ffmpegfreeui-rs **不捆绑、不链接、不修改** FFmpeg；仅在运行时以**子进程**方式调用用户提供的
   `ffmpeg`/`ffprobe`/`ffplay`（以及可选的 `mpv`）。
 - FFmpeg 的许可证取决于用户实际安装的构建：
   - 典型发行版构建为 **LGPL-2.1-or-later**；
@@ -64,7 +64,7 @@
 
 ## 5. 参考项目（非直接依赖）
 
-FreeFUI 是 **FFmpegFreeUI（简称 3FUI）的跨平台重实现**，由第三方开发者维护，**非原作者、非官方项目**。
+ffmpegfreeui-rs 是 **FFmpegFreeUI（简称 3FUI）的跨平台重实现**，由第三方开发者维护，**非原作者、非官方项目**。
 原项目仅面向 Windows + .NET WinForms；本项目因其跨平台支持不足而创建，参考原项目的公开源码与界面/交互行为，
 使用 Rust + egui 独立重写。
 

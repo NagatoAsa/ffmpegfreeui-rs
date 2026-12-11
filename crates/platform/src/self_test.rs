@@ -1,8 +1,8 @@
-//! FreeFUI 无窗口端到端自检（Task 37）。
+//! ffmpegfreeui-rs 无窗口端到端自检（Task 37）。
 //!
 //! 用法（两种入口共用本模块）：
 //! ```bash
-//! freefui --self-test artifacts/self-test   # app 子命令（推荐）
+//! ffmpegfreeui-rs --self-test artifacts/self-test   # app 子命令（推荐）
 //! scripts/cargo.sh run -p freefui-platform --bin freefui-self-test -- artifacts/self-test
 //! ```
 //!
@@ -325,7 +325,7 @@ impl SelfTest {
         write_error: Option<&std::io::Error>,
     ) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
-        lines.push("FreeFUI 自检（无窗口端到端）".to_owned());
+        lines.push("ffmpegfreeui-rs 自检（无窗口端到端）".to_owned());
         lines.push(format!("工作目录：{}", self.work_dir.display()));
         lines.push(String::new());
         let titles = [

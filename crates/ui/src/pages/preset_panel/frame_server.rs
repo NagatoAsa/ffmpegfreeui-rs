@@ -361,7 +361,7 @@ fn seed_demo(state: &mut AppState, app_dir: &Path) {
         app_dir,
         ScriptKind::AviSynth,
         "示例.avs",
-        "// FreeFUI 演示用 AviSynth 脚本（不会真正执行）\n\
+        "// ffmpegfreeui-rs 演示用 AviSynth 脚本（不会真正执行）\n\
          # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
          video = FFVideoSource(\"<FilePath>\")\n\
          return video\n",
@@ -373,7 +373,7 @@ fn seed_demo(state: &mut AppState, app_dir: &Path) {
         app_dir,
         ScriptKind::VapourSynth,
         "示例.vpy",
-        "# FreeFUI 演示用 VapourSynth 脚本（不会真正执行）\n\
+        "# ffmpegfreeui-rs 演示用 VapourSynth 脚本（不会真正执行）\n\
          # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
          import vapoursynth as vs\n\
          core = vs.core\n\

@@ -548,7 +548,7 @@ fn build_ffplay_args(
         "-volume".to_string(),
         (volume.clamp(0.0, 100.0) as i32).to_string(),
         "-window_title".to_string(),
-        "FreeFUI 预览".to_string(),
+        "ffmpegfreeui-rs 预览".to_string(),
     ];
     if loop_play {
         args.push("-loop".to_string());

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FreeFUI CLI 独立验收：--help/--version/--screenshot、启动参数、单实例（不含网络功能）。
+# ffmpegfreeui-rs CLI 独立验收：--help/--version/--screenshot、启动参数、单实例（不含网络功能）。
 #
 # 用法：
 #   scripts/verify-cli.sh [产物目录]     # 默认 artifacts/verification/cli
@@ -13,7 +13,7 @@ ARTIFACTS="${1:-$ROOT/artifacts/verification/cli}"
 cd "$ROOT"
 export DISPLAY="${DISPLAY:-:0}"
 
-BIN="$ROOT/target/debug/freefui"
+BIN="$ROOT/target/debug/ffmpegfreeui-rs"
 SAMPLE="${FREEFUI_TEST_MEDIA:-$ROOT/test-media/sample.mkv}"
 SOCKET="/tmp/freefui-$(id -u).sock"
 PASS=0
@@ -31,7 +31,7 @@ rm -rf "$ARTIFACTS"
 mkdir -p "$ARTIFACTS"
 rm -f "$SOCKET"
 "$ROOT/scripts/cargo.sh" build -p freefui-app >"$ARTIFACTS/build.log" 2>&1
-[ -x "$BIN" ] || { echo "未找到 freefui 可执行文件：$BIN" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "未找到 ffmpegfreeui-rs 可执行文件：$BIN" >&2; exit 1; }
 ok "构建 freefui-app"
 
 # ---------------------------------------------------------------------------
@@ -41,7 +41,7 @@ ok "构建 freefui-app"
 expect_grep "$ARTIFACTS/help.txt" '3FUI 兼容启动参数' "--help 输出 3FUI 启动参数说明"
 expect_grep "$ARTIFACTS/help.txt" 'FREEFUI_SOCKET_PATH' "--help 输出单实例环境变量说明"
 "$BIN" --version >"$ARTIFACTS/version.txt" 2>&1
-expect_grep "$ARTIFACTS/version.txt" 'FreeFUI [0-9]+\.[0-9]+\.[0-9]+' "--version 输出版本号"
+expect_grep "$ARTIFACTS/version.txt" 'ffmpegfreeui-rs [0-9]+\.[0-9]+\.[0-9]+' "--version 输出版本号"
 
 "$BIN" --screenshot "$ARTIFACTS/smoke.png" --page unsupported-page --data-dir "$ARTIFACTS/data-smoke" \
   >"$ARTIFACTS/screenshot.log" 2>&1

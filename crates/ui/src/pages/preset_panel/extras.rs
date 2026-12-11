@@ -834,15 +834,15 @@ fn seed_demo(state: &mut AppState) {
     state.preset.metadata_items = vec![
         MetadataItem {
             field_name: "title".to_owned(),
-            value: "FreeFUI 示例输出".to_owned(),
+            value: "ffmpegfreeui-rs 示例输出".to_owned(),
         },
         MetadataItem {
             field_name: "artist".to_owned(),
-            value: "FreeFUI".to_owned(),
+            value: "ffmpegfreeui-rs".to_owned(),
         },
         MetadataItem {
             field_name: "comment".to_owned(),
-            value: "由 FreeFUI 生成；支持 <InputFileName> 等通配字符串".to_owned(),
+            value: "由 ffmpegfreeui-rs 生成；支持 <InputFileName> 等通配字符串".to_owned(),
         },
     ];
     state.preset.chapter_source = ChapterSource::TextFile;

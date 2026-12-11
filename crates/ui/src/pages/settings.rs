@@ -874,7 +874,7 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         // 3FUI 关闭窗口时只有「确认退出」这一种选择（`功能/其他初始化.vb:166-179`）：
         // 运行中/暂停任务 > 0 时询问是否退出，确认后不停止任务；队列持久化由重启恢复。
         // 3FUI 没有面向用户的「退出时清除所有任务」设置（FormMain_v6.vb:6 的私有 flag 在
-        // :170 被无条件置 False，因此 :159 的停止分支永不执行），FreeFUI 也不提供该设置。
+        // :170 被无条件置 False，因此 :159 的停止分支永不执行），ffmpegfreeui-rs 也不提供该设置。
         widgets::labeled_row(
             ui,
             RowLabel::new("关闭行为").param("（v1 固定）"),
@@ -1043,7 +1043,7 @@ fn render_schedule(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                 .param("queue.processor_affinity")
                 .tooltip(
                     "指定处理器核心：逗号分隔 CPU 序号（如 0,2,4）；留空 = 不限制；\
-                     仅对新任务生效。FreeFUI 用 taskset 绑定队列引擎启动的每个新 \
+                     仅对新任务生效。ffmpegfreeui-rs 用 taskset 绑定队列引擎启动的每个新 \
                      ffmpeg/ffprobe 子进程；集成工具页的抽流/比特率/质量评测使用独立进程，\
                      不受此项影响。",
                 ),
@@ -1638,7 +1638,7 @@ mod tests {
         assert_has_text(&texts, "处理器核心");
         assert_has_text(&texts, "任务处理器里的处理器相关性，仅对新任务生效");
         // 3FUI `ModernTextBox2` 100×32 +「短文本框…」提示（Designer:215,242-256）；
-        // 6.5.2 无 handler，FreeFUI 只复刻 UI（报告记录「仅 UI」）。
+        // 6.5.2 无 handler，ffmpegfreeui-rs 只复刻 UI（报告记录「仅 UI」）。
         assert_has_text(&texts, "短文本框：输入 ?~? 然后 Enter 来快速填写");
         assert_has_text(&texts, "自动开始数量");
         assert_has_text(&texts, "同时进行 1 个任务");

@@ -1,4 +1,4 @@
-//! FreeFUI 平台适配层：ffmpeg/ffprobe/ffplay 定位与能力探测、子进程控制、
+//! ffmpegfreeui-rs 平台适配层：ffmpeg/ffprobe/ffplay 定位与能力探测、子进程控制、
 //! 系统监控、路径与临时文件清理。
 //!
 //! 跨平台：Linux 为主要开发验证平台，Windows 已实现平台集成，macOS 为实验性支持；

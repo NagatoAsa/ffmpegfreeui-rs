@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# FreeFUI 端到端验收（Task 37）：无窗口自检 + 报告断言。
+# ffmpegfreeui-rs 端到端验收（Task 37）：无窗口自检 + 报告断言。
 #
 # 用法：
 #   scripts/e2e.sh [工作目录]        # 默认 artifacts/self-test
 #
 # 依赖真实环境：ffmpeg / ffprobe 必须可用（自检要求，不静默跳过）。
-# 流程：构建并运行 `freefui --self-test <目录>`（lavfi 素材 → generate_plan → 编码队列 3 任务/并发 2/
+# 流程：构建并运行 `ffmpegfreeui-rs --self-test <目录>`（lavfi 素材 → generate_plan → 编码队列 3 任务/并发 2/
 #       暂停恢复 → 质量评测 → 比特率分析 → 混流/抽流），再用 Python 断言报告各段 ok、
 #       暂停期间进度冻结、输出文件存在。
 set -euo pipefail
@@ -17,7 +17,7 @@ cd "$ROOT"
 echo "[e2e] 清理旧自检产物：$ARTIFACTS"
 rm -rf "$ARTIFACTS"
 
-echo "[e2e] 运行 freefui --self-test（无窗口，真实 ffmpeg）..."
+echo "[e2e] 运行 ffmpegfreeui-rs --self-test（无窗口，真实 ffmpeg）..."
 "$ROOT/scripts/cargo.sh" run -q -p freefui-app -- --self-test "$ARTIFACTS"
 
 REPORT="$ARTIFACTS/self-test-report.json"

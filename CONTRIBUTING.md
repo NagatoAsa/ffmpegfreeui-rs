@@ -1,6 +1,6 @@
-# 参与 FreeFUI 开发
+# 参与 ffmpegfreeui-rs 开发
 
-感谢关注 FreeFUI。本项目是 FFmpegFreeUI（3FUI）的**跨平台重实现**，
+感谢关注 ffmpegfreeui-rs。本项目是 FFmpegFreeUI（3FUI）的**跨平台重实现**，
 不是原项目的官方分支；界面语言为简体中文，目标平台为 Linux / Windows / macOS
 （Linux 为主要开发与实机验证平台，Windows 为一等支持目标，macOS 为实验性支持、构建未签名）。
 
@@ -73,4 +73,4 @@ scripts/screenshot.sh --all artifacts/screenshots
 
 ## 维护者
 
-发布流程、标签与 triage 约定见 [docs/MAINTAINING.md](docs/MAINTAINING.md)。
+发布/维护者流程属于内部文档，不随公开仓发布。

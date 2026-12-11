@@ -55,7 +55,7 @@ pub const MAX_PROGRESS_LINE_CHARS: usize = 256;
 /// 日志类别（3FUI `编码任务日志类别_v6`：系统=0 / 输出=1 / 进度=2 / 错误=3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LogCategory {
-    /// 系统消息（`[FreeFUI] ...`）。
+    /// 系统消息（`[ffmpegfreeui-rs] ...`）。
     System,
     /// 普通输出。
     #[default]
@@ -308,7 +308,7 @@ impl LogBuffer {
         self.trim()
     }
 
-    /// 追加一条日志（由文本内容推断类别：错误关键字 → 错误；`[FreeFUI]` 前缀 → 系统；
+    /// 追加一条日志（由文本内容推断类别：错误关键字 → 错误；`[ffmpegfreeui-rs]` 前缀 → 系统；
     /// 进度行 → 进度；其余 → 输出）。
     ///
     /// 进度日志受节流限制；错误日志永不节流。空文本被忽略。
@@ -319,7 +319,7 @@ impl LogBuffer {
         }
         let category = if forced_error || is_error_output(&text) {
             LogCategory::Error
-        } else if text.starts_with("[FreeFUI]") {
+        } else if text.starts_with("[ffmpegfreeui-rs]") {
             LogCategory::System
         } else if is_progress_line(&text) {
             LogCategory::Progress
@@ -390,7 +390,7 @@ impl LogBuffer {
         self.trim();
     }
 
-    /// 追加系统消息（`[FreeFUI] ...`，不节流）。
+    /// 追加系统消息（`[ffmpegfreeui-rs] ...`，不节流）。
     pub fn append_system(&mut self, stage: &str, text: impl Into<String>) {
         self.append_with_category(stage, text, LogCategory::System, false);
     }
@@ -556,7 +556,7 @@ pub enum LineKind {
     Error,
     /// 告警行（整行黄：warning / deprecated）。
     Warning,
-    /// `[FreeFUI]` 系统消息。
+    /// `[ffmpegfreeui-rs]` 系统消息。
     System,
     /// ffmpeg 进度行。
     Progress,
@@ -571,7 +571,7 @@ pub enum TokenKind {
     Error,
     /// 告警。
     Warning,
-    /// 系统（`[FreeFUI]` / `Press [q] to stop`）。
+    /// 系统（`[ffmpegfreeui-rs]` / `Press [q] to stop`）。
     System,
     /// `Input #N` 标题。
     Input,
@@ -624,7 +624,7 @@ pub fn classify_line(text: &str) -> LineKind {
     if is_warning_output(text) {
         return LineKind::Warning;
     }
-    if text.starts_with("[FreeFUI]") {
+    if text.starts_with("[ffmpegfreeui-rs]") {
         return LineKind::System;
     }
     if is_progress_line(text) {
@@ -656,7 +656,7 @@ pub fn highlight_spans(text: &str) -> Vec<ColorSpan> {
 
     let mut spans: Vec<ColorSpan> = Vec::new();
 
-    add_contains(&mut spans, text, "[FreeFUI]", TokenKind::System);
+    add_contains(&mut spans, text, "[ffmpegfreeui-rs]", TokenKind::System);
     for captures in INPUT_OUTPUT_RE.captures_iter(text) {
         let Some(title) = captures.get(1) else {
             continue;

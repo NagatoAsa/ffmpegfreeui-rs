@@ -12,7 +12,7 @@ body:
 
         - 已搜索 [现有 Issue](https://github.com/NagatoAsa/ffmpegfreeui-rs/issues) 与
           [功能矩阵 / 已知差异](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/FEATURE-MATRIX.md)；
-        - 这是 FreeFUI 的问题，而不是 FFmpeg、显卡驱动或 FFmpegFreeUI（3FUI）原项目的问题；
+        - 这是 ffmpegfreeui-rs 的问题，而不是 FFmpeg、显卡驱动或 FFmpegFreeUI（3FUI）原项目的问题；
         - 日志与截图已删除个人路径、文件名、账号等隐私信息。
 
   - type: checkboxes
@@ -74,9 +74,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: FreeFUI 版本
-      description: 运行 `freefui --version`；自行编译请注明 commit。
-      placeholder: FreeFUI 0.6.12（commit abc1234）
+      label: ffmpegfreeui-rs 版本
+      description: 运行 `ffmpegfreeui-rs --version`；自行编译请注明 commit。
+      placeholder: ffmpegfreeui-rs 0.6.12（commit abc1234）
     validations:
       required: true
 

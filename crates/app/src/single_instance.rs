@@ -271,7 +271,7 @@ fn accept_loop(
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(error) => {
-                eprintln!("[freefui][警告] 单实例 socket 接受连接失败：{error}");
+                eprintln!("[ffmpegfreeui-rs][警告] 单实例 socket 接受连接失败：{error}");
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }

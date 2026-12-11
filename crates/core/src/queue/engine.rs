@@ -1398,7 +1398,7 @@ impl EngineState {
                     restored_event = Some((count, disconnected));
                     // 3FUI `恢复持久化队列()` 末尾：删除旧未处理任务缓存（新文件已确认有效）。
                     if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[freefui][警告] 删除旧未处理任务缓存失败：{error}");
+                        eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
                     }
                 } else {
                     // 合法空队列文件：3FUI 恢复结果 Count=0 提前返回 → 不迁移、不删旧缓存。
@@ -1419,11 +1419,11 @@ impl EngineState {
                     matches!(error, crate::queue::persistence::PersistError::Archived(_));
                 if recoverable {
                     eprintln!(
-                        "[freefui][警告] 恢复编码队列失败（坏文件已归档，稍后将重建）：{error}"
+                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（坏文件已归档，稍后将重建）：{error}"
                     );
                 } else {
                     eprintln!(
-                        "[freefui][警告] 恢复编码队列失败（已保留原文件、本会话暂停保存）：{error}"
+                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（已保留原文件、本会话暂停保存）：{error}"
                     );
                     self.queue_load_error = Some(error.to_string());
                 }
@@ -1449,14 +1449,14 @@ impl EngineState {
             match self.flush_queue_save() {
                 Ok(()) => {
                     if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[freefui][警告] 删除旧未处理任务缓存失败：{error}");
+                        eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
                     }
                 }
                 Err(error) => {
                     self.legacy_cache_keep = true;
                     let path = crate::queue::persistence::queue_file_path(&self.config.data);
                     eprintln!(
-                        "[freefui][警告] 迁移旧缓存后写入新队列失败（已保留旧缓存）：{error}"
+                        "[ffmpegfreeui-rs][警告] 迁移旧缓存后写入新队列失败（已保留旧缓存）：{error}"
                     );
                     let _ = self.event_tx.send(QueueEvent::QueueSaveFailed {
                         path,
@@ -1486,7 +1486,9 @@ impl EngineState {
                     // 旧缓存坏/版本不符：保留旧文件（退出也不得删/覆盖），不阻塞启动。
                     self.legacy_cache_keep = true;
                     let path = cache::cache_file_path(&self.config.data);
-                    eprintln!("[freefui][警告] 旧未处理任务缓存迁移失败（已保留）：{error}");
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 旧未处理任务缓存迁移失败（已保留）：{error}"
+                    );
                     let _ = self.event_tx.send(QueueEvent::QueueLoadFailed {
                         path,
                         error: format!(
@@ -1501,7 +1503,7 @@ impl EngineState {
         if tasks.is_empty() {
             // 旧缓存合法但无任务：3FUI 迁移后保存空快照（删除新文件）并删旧缓存。
             if let Err(error) = cache::delete_pending(&self.config.data) {
-                eprintln!("[freefui][警告] 删除旧未处理任务缓存失败：{error}");
+                eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
             }
             return false;
         }
@@ -1522,18 +1524,20 @@ impl EngineState {
                     match cache::save_pending(&self.config.data, &self.tasks) {
                         Ok(0) => {
                             if let Err(error) = cache::delete_pending(&self.config.data) {
-                                eprintln!("[freefui][警告] 删除未处理任务缓存失败：{error}");
+                                eprintln!(
+                                    "[ffmpegfreeui-rs][警告] 删除未处理任务缓存失败：{error}"
+                                );
                             }
                         }
                         Ok(_saved) => {}
                         Err(error) => {
-                            eprintln!("[freefui][警告] 保存未处理任务缓存失败：{error}");
+                            eprintln!("[ffmpegfreeui-rs][警告] 保存未处理任务缓存失败：{error}");
                         }
                     }
                 }
                 Some(ShutdownMode::StopRunning | ShutdownMode::Detach) | None => {
                     if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[freefui][警告] 删除未处理任务缓存失败：{error}");
+                        eprintln!("[ffmpegfreeui-rs][警告] 删除未处理任务缓存失败：{error}");
                     }
                 }
             }
@@ -1542,7 +1546,7 @@ impl EngineState {
         // Detach 已在 `begin_detach` 保存（此处幂等；坏文件时保留原文件不覆盖）。
         self.queue_dirty = true;
         if let Err(error) = self.flush_queue_save() {
-            eprintln!("[freefui][警告] 退出前保存编码队列失败：{error}");
+            eprintln!("[ffmpegfreeui-rs][警告] 退出前保存编码队列失败：{error}");
         }
         let _ = self.event_tx.send(QueueEvent::Finished {
             errors: self.stats.errors,
@@ -2076,7 +2080,7 @@ impl EngineState {
         // 下次启动按 PID starttime+boot_id 恢复为断开）；非法文件时不覆盖原文件。
         self.queue_dirty = true;
         if let Err(error) = self.flush_queue_save() {
-            eprintln!("[freefui][警告] Detach 前保存编码队列失败：{error}");
+            eprintln!("[ffmpegfreeui-rs][警告] Detach 前保存编码队列失败：{error}");
         }
         self.mark_snapshot();
     }
@@ -2296,7 +2300,7 @@ impl EngineState {
         let display_name = self.tasks[index].display_name();
         self.tasks[index]
             .log
-            .append_system("", format!("[FreeFUI] 任务开始：{display_name}"));
+            .append_system("", format!("[ffmpegfreeui-rs] 任务开始：{display_name}"));
         let mut runtime = RunningTask {
             token,
             child: None,
@@ -2432,7 +2436,7 @@ impl EngineState {
                             let stage_name = self.task_stage_name(index);
                             self.tasks[index].log.append_system(
                                 &stage_name,
-                                format!("[FreeFUI] 设置处理器核心失败：{error}"),
+                                format!("[ffmpegfreeui-rs] 设置处理器核心失败：{error}"),
                             );
                         }
                     }
@@ -2464,9 +2468,10 @@ impl EngineState {
                 let actual_display =
                     crate::queue::format_process_name(&program.display().to_string());
                 if actual_display != program_display {
-                    self.tasks[index]
-                        .log
-                        .append_system(&display, format!("[FreeFUI] 实际程序：{actual_display}"));
+                    self.tasks[index].log.append_system(
+                        &display,
+                        format!("[ffmpegfreeui-rs] 实际程序：{actual_display}"),
+                    );
                 }
                 if let Some(step) = self.tasks[index].steps.get_mut(step_index as usize) {
                     step.state = StepState::Running;
@@ -2480,14 +2485,14 @@ impl EngineState {
                 self.tasks[index].log.append_system(
                     &display,
                     format!(
-                        "[FreeFUI] 执行：{} {}",
+                        "[ffmpegfreeui-rs] 执行：{} {}",
                         program_display,
                         stage.display.trim()
                     ),
                 );
                 self.tasks[index]
                     .log
-                    .append_system(&display, format!("[FreeFUI] 开始阶段：{display}"));
+                    .append_system(&display, format!("[ffmpegfreeui-rs] 开始阶段：{display}"));
                 let id = self.tasks[index].id.clone();
                 self.notify_updated(&id);
                 true
@@ -2500,7 +2505,7 @@ impl EngineState {
                     .unwrap_or_default();
                 self.tasks[index].log.append(
                     &display,
-                    format!("[FreeFUI] 启动进程失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 启动进程失败：{error}"),
                     true,
                 );
                 if let Some(step) = self.tasks[index].steps.get_mut(step_index as usize) {
@@ -2549,7 +2554,7 @@ impl EngineState {
                 let stage_name = self.task_stage_name(index);
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[FreeFUI] 等待进程失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 等待进程失败：{error}"),
                     true,
                 );
                 self.tasks[index].mark_failed();
@@ -2620,7 +2625,7 @@ impl EngineState {
             // 进度变化标脏（3FUI 任务更新会请求保存；500ms 去抖合并）。
             self.queue_dirty = true;
         }
-        // 日志分类（错误关键字/`[FreeFUI]`/进度行）由 LogBuffer 内部完成。
+        // 日志分类（错误关键字/`[ffmpegfreeui-rs]`/进度行）由 LogBuffer 内部完成。
         self.tasks[index].log.append(&display, text, false);
     }
 
@@ -2682,7 +2687,7 @@ impl EngineState {
             }
             self.tasks[index].log.append(
                 &display,
-                format!("[FreeFUI] 阶段 {display} 退出码 {code_text}"),
+                format!("[ffmpegfreeui-rs] 阶段 {display} 退出码 {code_text}"),
                 true,
             );
             self.tasks[index].mark_failed();
@@ -2695,14 +2700,14 @@ impl EngineState {
         }
         self.tasks[index]
             .log
-            .append_system(&display, format!("[FreeFUI] 完成阶段：{display}"));
+            .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
 
         if stage == CommandStage::ProbeDuration {
             let duration = parse_probe_duration(&self.tasks[index].steps[step_index].output_cache);
             let Some(seconds) = duration else {
                 self.tasks[index].log.append(
                     &display,
-                    "[FreeFUI] ffprobe 未能获取媒体总时长",
+                    "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长",
                     true,
                 );
                 self.tasks[index].mark_failed();
@@ -2713,7 +2718,7 @@ impl EngineState {
             self.queue_dirty = true;
             self.tasks[index].log.append_system(
                 &display,
-                format!("[FreeFUI] 已获取媒体总时长：{seconds:.3}s"),
+                format!("[ffmpegfreeui-rs] 已获取媒体总时长：{seconds:.3}s"),
             );
             // 重建步骤并从第 0 步重跑（跳过 ffprobe 阶段）。
             if let Err(message) = self.rebuild_after_probe(index, &mut runtime) {
@@ -2772,7 +2777,7 @@ impl EngineState {
                 if let Err(error) = child.terminate_tree(self.config.stop_grace) {
                     self.tasks[index].log.append(
                         &stage_name,
-                        format!("[FreeFUI] 终止进程树失败：{error}"),
+                        format!("[ffmpegfreeui-rs] 终止进程树失败：{error}"),
                         true,
                     );
                 }
@@ -2782,13 +2787,14 @@ impl EngineState {
         if removed > 0 {
             self.tasks[index].log.append_system(
                 &stage_name,
-                format!("[FreeFUI] 已清理 {removed} 个临时产物"),
+                format!("[ffmpegfreeui-rs] 已清理 {removed} 个临时产物"),
             );
         }
         if !self.tasks[index].finish_execution(runtime.token) {
-            self.tasks[index]
-                .log
-                .append_system(&stage_name, "[FreeFUI] 执行令牌已过期，忽略本次收尾写入");
+            self.tasks[index].log.append_system(
+                &stage_name,
+                "[ffmpegfreeui-rs] 执行令牌已过期，忽略本次收尾写入",
+            );
         }
         match outcome {
             TaskOutcome::Completed => {
@@ -2796,7 +2802,7 @@ impl EngineState {
                 self.stats.completed += 1;
                 self.tasks[index]
                     .log
-                    .append_system("", "[FreeFUI] 任务完成");
+                    .append_system("", "[ffmpegfreeui-rs] 任务完成");
                 // 3FUI `编码任务_v6.vb:845-857` `完成后处理输出时间`。
                 let preset = self.tasks[index].preset.clone();
                 let input = self.tasks[index].input.clone();
@@ -2806,9 +2812,10 @@ impl EngineState {
                         if let Err(error) =
                             crate::command::output::apply_output_times(&preset, &input, &output)
                         {
-                            self.tasks[index]
-                                .log
-                                .append_system("", format!("[FreeFUI] 保留文件时间失败：{error}"));
+                            self.tasks[index].log.append_system(
+                                "",
+                                format!("[ffmpegfreeui-rs] 保留文件时间失败：{error}"),
+                            );
                         }
                     }
                 }
@@ -2899,7 +2906,7 @@ impl EngineState {
                 if recycle_file(&output) {
                     self.tasks[index].log.append_system(
                         "",
-                        format!("[FreeFUI] {reason}后已将报废 MP4 输出文件删除到回收站"),
+                        format!("[ffmpegfreeui-rs] {reason}后已将报废 MP4 输出文件删除到回收站"),
                     );
                 } else {
                     // Linux 无回收站实现（或回收站服务不可用）→ 记录后回退永久删除。
@@ -2907,12 +2914,12 @@ impl EngineState {
                         Ok(()) => self.tasks[index].log.append_system(
                             "",
                             format!(
-                                "[FreeFUI] {reason}后已永久删除报废 MP4 输出文件（系统无回收站支持）"
+                                "[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件（系统无回收站支持）"
                             ),
                         ),
                         Err(error) => self.tasks[index].log.append_system(
                             "",
-                            format!("[FreeFUI] {reason}后删除报废 MP4 输出文件失败：{error}"),
+                            format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}"),
                         ),
                     }
                 }
@@ -2920,11 +2927,11 @@ impl EngineState {
             FailedOutputDelete::Permanently => match fs::remove_file(&output) {
                 Ok(()) => self.tasks[index].log.append_system(
                     "",
-                    format!("[FreeFUI] {reason}后已永久删除报废 MP4 输出文件"),
+                    format!("[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件"),
                 ),
                 Err(error) => self.tasks[index].log.append_system(
                     "",
-                    format!("[FreeFUI] {reason}后删除报废 MP4 输出文件失败：{error}"),
+                    format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}"),
                 ),
             },
             FailedOutputDelete::DoNothing => {}
@@ -2950,7 +2957,7 @@ impl EngineState {
         // 3FUI `编码任务_v6.vb:579`：进程启动写 PID 后立即保存队列（退出后可按身份恢复断开）。
         self.last_queue_save = Instant::now();
         if let Err(error) = self.flush_queue_save() {
-            eprintln!("[freefui][警告] 进程启动后保存编码队列失败：{error}");
+            eprintln!("[ffmpegfreeui-rs][警告] 进程启动后保存编码队列失败：{error}");
         }
     }
 
@@ -3082,7 +3089,7 @@ impl EngineState {
         }
         self.last_queue_save = Instant::now();
         if let Err(error) = self.flush_queue_save() {
-            eprintln!("[freefui][警告] 保存编码队列失败：{error}");
+            eprintln!("[ffmpegfreeui-rs][警告] 保存编码队列失败：{error}");
         }
     }
 
@@ -3103,7 +3110,7 @@ impl EngineState {
         if !saved_identity_complete(&process) {
             self.tasks[index].log.append(
                 &stage_name,
-                format!("[FreeFUI] {action}失败：{IDENTITY_INCOMPLETE_ERROR}"),
+                format!("[ffmpegfreeui-rs] {action}失败：{IDENTITY_INCOMPLETE_ERROR}"),
                 true,
             );
             self.emit_task_log_snapshot(index);
@@ -3114,7 +3121,7 @@ impl EngineState {
         if !self.process_identity_matches(&process) {
             self.tasks[index].log.append(
                 &stage_name,
-                format!("[FreeFUI] {action}失败：恢复进程已结束"),
+                format!("[ffmpegfreeui-rs] {action}失败：恢复进程已结束"),
                 true,
             );
             self.mark_disconnected_stopped(index);
@@ -3132,13 +3139,13 @@ impl EngineState {
                         self.tasks[index].pause();
                         self.tasks[index]
                             .log
-                            .append_system(&stage_name, "[FreeFUI] 任务已暂停");
+                            .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已暂停");
                     }
                     ProcessSignal::Continue => {
                         self.tasks[index].resume();
                         self.tasks[index]
                             .log
-                            .append_system(&stage_name, "[FreeFUI] 任务已恢复");
+                            .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已恢复");
                     }
                     _ => {}
                 }
@@ -3149,7 +3156,7 @@ impl EngineState {
             Err(error) => {
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[FreeFUI] {action}失败：{error}"),
+                    format!("[ffmpegfreeui-rs] {action}失败：{error}"),
                     true,
                 );
                 self.notify_updated(&id);
@@ -3171,7 +3178,7 @@ impl EngineState {
         if !saved_identity_complete(&process) {
             self.tasks[index].log.append(
                 &stage_name,
-                format!("[FreeFUI] 停止失败：{IDENTITY_INCOMPLETE_ERROR}"),
+                format!("[ffmpegfreeui-rs] 停止失败：{IDENTITY_INCOMPLETE_ERROR}"),
                 true,
             );
             self.notify_updated(&id);
@@ -3193,7 +3200,7 @@ impl EngineState {
         // 3FUI `停止并报告是否停止执行`：先终止恢复进程，再记「正在停止任务」，手动停止置状态。
         self.tasks[index]
             .log
-            .append_system(&stage_name, "[FreeFUI] 正在停止任务");
+            .append_system(&stage_name, "[ffmpegfreeui-rs] 正在停止任务");
         self.tasks[index].request_stop();
         self.tasks[index].allow_auto_start = false;
         if let Some(step) = self.tasks[index].current_step_mut() {
@@ -3204,11 +3211,13 @@ impl EngineState {
         self.tasks[index].clear_disconnected();
         self.tasks[index]
             .log
-            .append_system(&stage_name, "[FreeFUI] 任务已手动停止");
+            .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
         if let Err(error) = signal_result {
-            self.tasks[index]
-                .log
-                .append(&stage_name, format!("[FreeFUI] 停止失败：{error}"), true);
+            self.tasks[index].log.append(
+                &stage_name,
+                format!("[ffmpegfreeui-rs] 停止失败：{error}"),
+                true,
+            );
         }
         self.notify_updated(&id);
         self.emit_task_log_snapshot(index);
@@ -3282,13 +3291,13 @@ impl EngineState {
                 self.tasks[index].pause();
                 self.tasks[index]
                     .log
-                    .append_system(&stage_name, "[FreeFUI] 任务已暂停");
+                    .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已暂停");
                 self.notify_updated(id);
             }
             Err(error) => {
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[FreeFUI] 暂停失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 暂停失败：{error}"),
                     true,
                 );
             }
@@ -3319,13 +3328,13 @@ impl EngineState {
                 self.tasks[index].resume();
                 self.tasks[index]
                     .log
-                    .append_system(&stage_name, "[FreeFUI] 任务已恢复");
+                    .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已恢复");
                 self.notify_updated(id);
             }
             Err(error) => {
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[FreeFUI] 恢复失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 恢复失败：{error}"),
                     true,
                 );
             }
@@ -3347,7 +3356,7 @@ impl EngineState {
         // 3FUI `停止并报告是否停止执行`：先记「正在停止任务」再终止/收尾。
         self.tasks[index]
             .log
-            .append_system(&stage_name, "[FreeFUI] 正在停止任务");
+            .append_system(&stage_name, "[ffmpegfreeui-rs] 正在停止任务");
         let was_executing = self.tasks[index].request_stop();
         // Spec §13：手动停止后关闭自动开始，避免被自动调度重新启动。
         self.tasks[index].allow_auto_start = false;
@@ -3358,7 +3367,7 @@ impl EngineState {
         }
         self.tasks[index]
             .log
-            .append_system(&stage_name, "[FreeFUI] 任务已手动停止");
+            .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
         if was_executing {
             if let Some(runtime) = self.running.remove(id) {
                 self.finalize_task(index, runtime, TaskOutcome::Stopped);
@@ -6045,10 +6054,10 @@ mod tests {
             .join("\n");
         // 3FUI `编码任务_v6.vb` 暂停/停止原文（恢复）+ 停止流程「正在停止任务」。
         for expected in [
-            "[FreeFUI] 任务已暂停",
-            "[FreeFUI] 任务已恢复",
-            "[FreeFUI] 正在停止任务",
-            "[FreeFUI] 任务已手动停止",
+            "[ffmpegfreeui-rs] 任务已暂停",
+            "[ffmpegfreeui-rs] 任务已恢复",
+            "[ffmpegfreeui-rs] 正在停止任务",
+            "[ffmpegfreeui-rs] 任务已手动停止",
         ] {
             assert!(
                 log_text.contains(expected),

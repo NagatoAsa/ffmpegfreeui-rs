@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FreeFUI 全页面截图矩阵（Task 28 独立验收）：遍历主页面/子页面路由 id 生成截图。
+# ffmpegfreeui-rs 全页面截图矩阵（Task 28 独立验收）：遍历主页面/子页面路由 id 生成截图。
 #
 # 用法：
 #   scripts/verify-screenshots.sh [产物目录]    # 默认 artifacts/verification/screenshots
@@ -77,7 +77,7 @@ for id in "${PAGES[@]}"; do
   if [ "$id" = "probe" ] && [ -f "$SAMPLE" ]; then
     env_prefix=(env "FREEFUI_PROBE_FILE=$SAMPLE")
   fi
-  "${env_prefix[@]}" "$ROOT/target/debug/freefui" "${args[@]}" >"$log" 2>&1
+  "${env_prefix[@]}" "$ROOT/target/debug/ffmpegfreeui-rs" "${args[@]}" >"$log" 2>&1
   exit_code=$?
   if [ -s "$output" ]; then
     size=$(stat -c '%s' "$output")

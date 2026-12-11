@@ -346,8 +346,11 @@ fn engine_runs_stages_in_order_and_marks_completed() {
 
     // 日志包含阶段开始/完成与任务完成；进度事件已送达。
     let log = collector.log_text(&summary.id);
-    assert!(log.contains("[FreeFUI] 开始阶段：编码"), "日志：{log}");
-    assert!(log.contains("[FreeFUI] 任务完成"), "日志：{log}");
+    assert!(
+        log.contains("[ffmpegfreeui-rs] 开始阶段：编码"),
+        "日志：{log}"
+    );
+    assert!(log.contains("[ffmpegfreeui-rs] 任务完成"), "日志：{log}");
     assert!(collector.saw_progress(&summary.id));
 
     command_tx

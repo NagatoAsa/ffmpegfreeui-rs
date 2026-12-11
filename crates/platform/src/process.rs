@@ -725,7 +725,7 @@ where
         // 降级：管道仍可读，但读取线程可能阻塞在 read 上（安静子进程不会自行退出）；
         // [`ChildHandle::detach`] 因此可能 join 超时（放弃 join，线程随子进程输出/EOF 退出）。
         eprintln!(
-            "[FreeFUI] 警告：无法设置 {stream} 管道非阻塞：{error}；detach 可能等待读取线程超时"
+            "[ffmpegfreeui-rs] 警告：无法设置 {stream} 管道非阻塞：{error}；detach 可能等待读取线程超时"
         );
     }
     let thread_name = format!("freefui-{stream}-reader");
@@ -759,7 +759,7 @@ where
         Ok(thread) => (receiver, Some(thread)),
         Err(error) => {
             // 线程创建失败：通道直接断开，调用方会看到 Disconnected。
-            eprintln!("[FreeFUI] 警告：无法创建 {stream} 读取线程：{error}");
+            eprintln!("[ffmpegfreeui-rs] 警告：无法创建 {stream} 读取线程：{error}");
             (receiver, None)
         }
     }
@@ -891,7 +891,7 @@ where
     match spawned {
         Ok(thread) => (receiver, Some(thread)),
         Err(error) => {
-            eprintln!("[FreeFUI] 警告：无法创建 {stream} 读取线程：{error}");
+            eprintln!("[ffmpegfreeui-rs] 警告：无法创建 {stream} 读取线程：{error}");
             (receiver, None)
         }
     }

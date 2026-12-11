@@ -405,7 +405,7 @@ impl StepSnapshot {
     }
 }
 
-/// 进度快照（3FUI `编码进度_v6` 的可持久化字段 + FreeFUI 展示附加字段）。
+/// 进度快照（3FUI `编码进度_v6` 的可持久化字段 + ffmpegfreeui-rs 展示附加字段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProgressSnapshot {
@@ -890,7 +890,9 @@ pub fn load(path: &Path) -> Result<Option<QueueFile>, PersistError> {
             let backup_candidate = match try_read_queue_file(&backup) {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    eprintln!("[freefui][警告] 读取队列备份失败（继续使用主文件）：{error}");
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 读取队列备份失败（继续使用主文件）：{error}"
+                    );
                     CandidateFile::Missing
                 }
             };
@@ -939,7 +941,7 @@ pub fn load(path: &Path) -> Result<Option<QueueFile>, PersistError> {
         }
         CandidateFile::Legacy(file) => {
             eprintln!(
-                "[freefui][警告] 队列主文件不可用，已从备份恢复旧版全量 JSON（下次保存重建 journal）：{}",
+                "[ffmpegfreeui-rs][警告] 队列主文件不可用，已从备份恢复旧版全量 JSON（下次保存重建 journal）：{}",
                 backup.display()
             );
             log_recovered_archives(&errors, archive_failed);
@@ -976,7 +978,7 @@ fn log_recovered_archives(errors: &[String], archive_failed: bool) {
         "损坏已归档"
     };
     eprintln!(
-        "[freefui][警告] 队列文件{state}（已继续使用可用副本）：\n{}",
+        "[ffmpegfreeui-rs][警告] 队列文件{state}（已继续使用可用副本）：\n{}",
         errors.join("\n")
     );
 }
@@ -985,7 +987,7 @@ fn log_recovered_archives(errors: &[String], archive_failed: bool) {
 fn warn_torn_tail(path: &Path, contents: &JournalContents) {
     if contents.torn_tail {
         eprintln!(
-            "[freefui][警告] 队列 journal 尾部记录不完整，已忽略（下次保存会重建检查点）：{}",
+            "[ffmpegfreeui-rs][警告] 队列 journal 尾部记录不完整，已忽略（下次保存会重建检查点）：{}",
             path.display()
         );
     }

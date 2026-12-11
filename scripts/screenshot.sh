@@ -2,7 +2,7 @@
 # 启动 GUI 并在首帧后自动截图（wgpu 的 ctx.request_screenshot，保存 PNG 后关闭窗口）。
 #
 # 用法：
-#   scripts/screenshot.sh [输出 PNG 路径] [freefui 启动参数...]
+#   scripts/screenshot.sh [输出 PNG 路径] [ffmpegfreeui-rs 启动参数...]
 #   scripts/screenshot.sh --all [输出目录]     # 批量截图页面矩阵（默认 artifacts/screenshots）
 #   scripts/screenshot.sh --list               # 列出可截图的页面 id 后退出
 #
@@ -110,7 +110,7 @@ PAGE_FILES=(
 
 build_app() {
   "$ROOT/scripts/cargo.sh" build -p freefui-app
-  BIN="$ROOT/target/debug/freefui"
+  BIN="$ROOT/target/debug/ffmpegfreeui-rs"
   [ -x "$BIN" ] || {
     printf '[screenshot][错误] 未找到可执行文件：%s\n' "$BIN" >&2
     exit 1

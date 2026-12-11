@@ -1,4 +1,4 @@
-//! FreeFUI 的 egui 界面层（eframe 0.37 + wgpu）。
+//! ffmpegfreeui-rs 的 egui 界面层（eframe 0.37 + wgpu）。
 //!
 //! 说明：eframe 0.37 的 `App` trait 使用 `fn ui(&mut self, ui, frame)`（没有 `update`）；
 //! 界面截图走 `egui::Context::request_screenshot`（wgpu 后端可用，

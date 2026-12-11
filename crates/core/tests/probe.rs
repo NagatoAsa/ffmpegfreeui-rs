@@ -89,7 +89,7 @@ fn parse_chapters_and_tags() {
     );
     assert_eq!(
         media.format.tags.get("ARTIST").map(String::as_str),
-        Some("FreeFUI 测试")
+        Some("ffmpegfreeui-rs 测试")
     );
 
     // 章节。

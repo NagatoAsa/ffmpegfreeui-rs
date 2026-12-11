@@ -184,7 +184,7 @@ impl Drop for TempArtifacts {
         let report = self.cleanup();
         for (path, reason) in report.failed {
             eprintln!(
-                "[FreeFUI] 警告：临时文件清理失败 {}：{reason}",
+                "[ffmpegfreeui-rs] 警告：临时文件清理失败 {}：{reason}",
                 path.display()
             );
         }

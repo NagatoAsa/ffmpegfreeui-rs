@@ -496,7 +496,7 @@ fn exec_metadata_chapters_attachments() {
     )
     .expect("写章节文件");
     let attachment = dir.path().join("note.txt");
-    std::fs::write(&attachment, "FreeFUI attachment test\n").expect("写附件文件");
+    std::fs::write(&attachment, "ffmpegfreeui-rs attachment test\n").expect("写附件文件");
     let output = dir.path().join("with-extras.mkv");
     let mut preset = base_preset();
     preset.metadata_option = MetadataOption::Keep;

@@ -1,6 +1,6 @@
 //! Windows 控制台辅助：GUI 子系统启动时按需连接到父控制台。
 //!
-//! 发布版 `freefui.exe` 使用 `windows_subsystem = "windows"`，双击不会弹出命令行窗口；
+//! 发布版 `ffmpegfreeui-rs.exe` 使用 `windows_subsystem = "windows"`，双击不会弹出命令行窗口；
 //! 从 cmd/PowerShell 直接运行 `--version`/`--help`/`--self-test` 时，需要重新连接父控制台
 //! 才能看到输出。stdout/stderr 被重定向（管道/文件）时保持原句柄，不破坏自动化采集。
 

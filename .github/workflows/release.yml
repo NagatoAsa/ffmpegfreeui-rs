@@ -49,37 +49,37 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            binary: freefui
+            binary: ffmpegfreeui-rs
             native: true
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-            binary: freefui.exe
+            binary: ffmpegfreeui-rs.exe
             native: true
           - name: linux-arm64
             os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-            binary: freefui
+            binary: ffmpegfreeui-rs
             native: false
           - name: windows-arm64
             os: windows-latest
             target: aarch64-pc-windows-msvc
             archive: zip
-            binary: freefui.exe
+            binary: ffmpegfreeui-rs.exe
             native: false
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-            binary: freefui
+            binary: ffmpegfreeui-rs
             native: true
           - name: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
-            binary: freefui
+            binary: ffmpegfreeui-rs
             native: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -129,7 +129,7 @@ jobs:
           out="$("target/${TARGET}/release/${BINARY}" --version)"
           echo "$out"
           case "$out" in
-            *"FreeFUI ${VERSION}"*) ;;
+            *"ffmpegfreeui-rs ${VERSION}"*) ;;
             *) echo "::error::--version 与 tag 版本不匹配"; exit 1;;
           esac
 
@@ -142,7 +142,7 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: |
           set -euo pipefail
-          pkg="freefui-${VERSION}-${NAME}"
+          pkg="ffmpegfreeui-rs-${VERSION}-${NAME}"
           rm -rf "dist/${pkg}" dist-release
           mkdir -p "dist/${pkg}" dist-release
           cp "target/${TARGET}/release/${BINARY}" "dist/${pkg}/"
@@ -157,7 +157,7 @@ jobs:
           NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          pkg="freefui-${VERSION}-${NAME}"
+          pkg="ffmpegfreeui-rs-${VERSION}-${NAME}"
           tar -C dist -czf "dist-release/${pkg}.tar.gz" "${pkg}"
 
       - name: Archive (zip)
@@ -167,7 +167,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           NAME: ${{ matrix.name }}
         run: |
-          $pkg = "freefui-$env:VERSION-$env:NAME"
+          $pkg = "ffmpegfreeui-rs-$env:VERSION-$env:NAME"
           Compress-Archive -Path "dist/$pkg" -DestinationPath "dist-release/$pkg.zip" -CompressionLevel Optimal
 
       - name: Checksums
@@ -218,30 +218,30 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: FreeFUI ${{ needs.version.outputs.version }}
+          name: ffmpegfreeui-rs ${{ needs.version.outputs.version }}
           draft: false
           prerelease: false
           fail_on_unmatched_files: true
           files: release/*
           body: |
-            FreeFUI ${{ needs.version.outputs.version }} 多平台构建产物。
+            ffmpegfreeui-rs ${{ needs.version.outputs.version }} 多平台构建产物。
 
             **运行依赖**：本项目不捆绑 FFmpeg，请自行安装 `ffmpeg` / `ffprobe`（可选 `ffplay`），
             并在设置中确认 FFmpeg 路径。
 
             | 文件 | 平台 |
             | --- | --- |
-            | `freefui-*-linux-x86_64.tar.gz` | Linux x86_64 |
-            | `freefui-*-linux-arm64.tar.gz` | Linux ARM64 |
-            | `freefui-*-windows-x86_64.zip` | Windows x86_64 |
-            | `freefui-*-windows-arm64.zip` | Windows ARM64 |
-            | `freefui-*-macos-arm64.tar.gz` | macOS Apple Silicon |
-            | `freefui-*-macos-x86_64.tar.gz` | macOS Intel |
+            | `ffmpegfreeui-rs-*-linux-x86_64.tar.gz` | Linux x86_64 |
+            | `ffmpegfreeui-rs-*-linux-arm64.tar.gz` | Linux ARM64 |
+            | `ffmpegfreeui-rs-*-windows-x86_64.zip` | Windows x86_64 |
+            | `ffmpegfreeui-rs-*-windows-arm64.zip` | Windows ARM64 |
+            | `ffmpegfreeui-rs-*-macos-arm64.tar.gz` | macOS Apple Silicon |
+            | `ffmpegfreeui-rs-*-macos-x86_64.tar.gz` | macOS Intel |
 
             每个压缩包附带同名 `.sha256` 校验文件。macOS 构建未签名/未公证，首次运行如被 Gatekeeper 拦截：
 
             ```bash
-            xattr -dr com.apple.quarantine freefui
+            xattr -dr com.apple.quarantine ffmpegfreeui-rs
             ```
 
             使用说明与已知限制见仓库 [README](https://github.com/${{ github.repository }}/blob/main/README.md)。

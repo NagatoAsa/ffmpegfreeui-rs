@@ -1,10 +1,9 @@
-# FreeFUI 功能矩阵
+# ffmpegfreeui-rs 功能矩阵
 
-本文件列出 FreeFUI（v0.7.2）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 ffmpegfreeui-rs（v0.8.0）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
-相关文档：[README](../README.md) · [测试指南](TESTING.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) ·
-[截图目录](screenshots/)
+相关文档：[README](../README.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) · [截图目录](screenshots/)
 
 ## 1. 总览
 
@@ -106,178 +105,19 @@
 | --- | --- | --- |
 | Linux（X11/Wayland） | ✅ | 主要开发与实机验证平台；Wayland 原生拖放暂不支持 |
 | Windows（x86_64 / arm64） | 🟡 | 一等支持目标（构建、平台集成、发布与问题修复优先）。已实现：Job Object 进程树终止、ntdll 暂停/恢复、后台子进程隐藏控制台、资源管理器定位、DXGI+PDH+NVML 监控、CI/Release 产物。已知缺口：断开态身份校验为 Linux-only、逐进程 GPU 运行时未实机验证、单实例未实现（允许多开） |
-| macOS（arm64 / x86_64） | 🟡 | 实验性支持，构建未签名；平台细节持续补齐，能力以本表与 `docs/TESTING.md` 为准 |
+| macOS（arm64 / x86_64） | 🟡 | 实验性支持，构建未签名；平台细节持续补齐，能力以本表与发布说明为准 |
 | 外部 FFmpeg | ✅（依赖） | 不捆绑；用户自备，许可取决于其构建 |
 | 日志导出文件 | ⬜ | 支持复制/清空，暂不导出独立文件 |
 | 完整键盘无障碍 | 🟡 | 媒体流选择器等局部未实现完整键盘导航 |
 | 剩余审计 P2 项 | 🟡 | 非 v0.5.0 范围，后续版本计划跟踪 |
 
-## 10. 验证与证据
+## 10. 验证方式
 
-- 自动化：`scripts/test.sh`、`scripts/e2e.sh`；2026-12-12 基线 **1175 passed / 0 failed / 6 ignored**（v0.7.2）。
-- 布局回归：`scripts/layout-regression.sh`（15 参数页 × 5 窗口 × 缩放矩阵，无头断言）。
-- 截图：40 页深色矩阵（`docs/screenshots/page-*.png`、`param-*.png`、`settings-*.png`、`tools-*.png` 等）
-  + 6 张浅色主题截图；详细说明见 [TESTING.md](TESTING.md)。
-- 手工/专项验证：DPI 1.0/1.25/1.5、窄窗 1184×661、VMAF 运行时模型、队列重启/恢复、媒体流选择器超时/取消。
+- 自动化测试与端到端脚本：`scripts/test.sh`、`scripts/e2e.sh`（贡献者可运行）。
+- 布局回归：`scripts/layout-regression.sh`。
+- 截图矩阵：`docs/screenshots/`（深色 / 浅色 / 弹窗）。
+- 具体版本、测试基线与发布验证记录不在此表维护，见 Releases 与项目发布记录。
 
-## 11. 近期变更
+## 11. 变更记录
 
-### v0.7.2（查看参数窗标题栏覆盖修复）
-
-- 修复查看参数窗双栏重复间距撑宽固定宽度窗口、标题栏右侧露出窗口底色的问题；新增窗口宽度回归断言。
-- 验证：**1175 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,530,192 B**、self-test 7.6s。
-
-### v0.7.1（日志视图 / 二级窗口样式 / 布局回归工具）
-
-- 任务日志默认虚拟化：只布局可见行，长行横向滚动；5 万行 3 帧约 8ms。
-- 新增「选择文本」：整块可选 LayoutJob 跨行选择 + Ctrl+C；进入即冻结快照，追加日志不丢选区，
-  退出后刷新到最新；固定滚动条宽度消除 50k 冻结帧整块重排（秒级 → ~10ms 级）。
-- 二级窗口统一样式与入场：任务日志/查看参数/13 滤镜弹窗/教程/质量图表/基准确认，圆角/阴影/
-  标题栏统一 + 0.15s 淡入 8px 滑入（动画开关尊重设置）。
-- 新增 B1 布局越界自动回归探针（`scripts/layout-regression.sh`，参数页 × 窗口 × 缩放）。
-- 依赖升级 `serde_json` 1.0.157、`regex` 1.13.2。
-- 验证：**1175 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,529,312 B**、self-test 7.5s。
-
-### v0.7.0（上游 6.6.8 对齐：基准测试 / 预设保存 / 音频色彩 / UI）
-
-- 视频编码器基准测试：testsrc2 1280×720 起、首帧后 10 秒窗口、平均/最低/最高 FPS 与八档评价；
-  CPU/RAM/GPU 资源采样（Windows 逐进程 GPU 走 PDH，运行时未实机验证）；首帧 15 秒超时、取消终止进程树。
-- 预设管理：`save_new` 重名 `-2/-3…` 避让 + 排他原子写绝不覆盖；覆盖仅用户预设且二次确认；
-  默认来源改「用户自定义」；用户预设拖拽排序写 `.preset-order.txt`；社区/内置只读。
-- 音频质量与比特率双向互斥（仅用户编辑触发，加载保留双值）；色彩参数按滤镜可用性禁用并说明原因（不清空旧值）。
-- GIF 新增 `-loop` 图片质量参数；libaom 描述中性化；质量/音频/输出/画面帧常驻标签与中性 tooltip；
-  `ⓘ` 改为 painter 图标；媒体信息页单滚动；修复预设行按钮溢出与音频行裁切。
-- 验证：**1139 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,439,800 B**、self-test 7.5s。
-
-### v0.6.12（ffmpeg 路径热重载 / Intel 监控引擎口径）
-
-- 设置页运行中修改 ffmpeg/ffprobe 路径后，新任务立即使用新路径；修复「界面显示新路径、实际仍 spawn 启动时旧
-  ffmpeg」的问题（`PlanProvider::update_programs` + platform `CorePlanProvider` 的 `RwLock` 热更新）。
-- 错误引导区分「缺少解码器」（如 Fedora ffmpeg-free 无 HEVC）与硬件初始化失败；启动/失败日志补充实际路径与最近日志。
-- Intel Linux 监控口径修正：i915/xe 的 VCS `video` 为解码+编码共用、`video-enhance` 为 VEBOX 视频增强，
-  新增 `EngineKind::VideoEnhance`；UI 显示「视频编解码」+「视频增强」，不再把「视频编码」误显示为 0%。
-- 验证：**1073 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,197,752 B**、self-test 7.5s。
-
-### v0.6.11（错误弹窗/参数总览/身份信息修复）
-
-- 错误提示浮层不再闪烁（入场动画只在新内容首次出现时淡入）。
-- 参数总览双栏全高、各自滚动；关于页开发者/项目主页与 Cargo/License 作者更新为 NagatoAsa。
-- 硬件编码失败提示补充驱动/设备权限/软件编码器建议。
-
-### v0.6.10（Linux 原生 GPU provider）
-
-- `gpu/linux.rs`：sysfs 适配器枚举（PCI BDF/去重/虚拟卡过滤）、NVIDIA NVML `.so`、amdgpu sysfs、
-  i915/xe fdinfo+rc6；`Monitor` 统一走 `GpuSampler`/`SystemSample.gpu_engines`。
-- 删除 Linux 产品路径 `nvidia-smi`；新增 21 个测试（provider/monitor/NVML 坏路径/产品路径契约）。
-- 验证：Linux **1067 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段、release **44,199,552 B**、self-test 7.3s。
-
-### v0.6.9（Windows 原生 GPU 遥测 + 3FUI 监控页）
-
-- **Windows GPU 原生遥测**：DXGI 枚举 + PDH `GPU Engine`/`GPU Adapter Memory` + NVML（N 卡温度/功耗），
-  三厂适配器、逐引擎占用、显存/温度/功耗；产品路径不再启动 `nvidia-smi`；虚拟显示器重复适配器自动去重。
-- **监控页 3FUI 版式**：内容宽 ≥900 时 40/60 两栏（左 CPU / 右 GPU+内存）；GPU 区 4 张环形表盘
-  （视频解码/视频编码/显存/功耗）+ 3 列状态卡（总占用/温度/引擎 3D/Copy/VideoDecode/VideoEncode/Compute）。
-- **外部命令清理**：进程树终止改原生 Toolhelp+TerminateProcess（移除 `taskkill`）；打开文件/目录改
-  `ShellExecuteW`（移除 `explorer`/`xdg-open` 的 Windows 分支）；完成提示音改 `PlaySoundW`；质量评测
-  命令补 `CREATE_NO_WINDOW` 统一入口。
-- **验证**：Windows `849 passed / 0 failed / 4 ignored`、fmt 通过、监控页 0 控制台闪窗；Linux CI
-  `fmt/clippy/test` 全绿；Linux 采样逻辑未改（原生 GPU provider 待上游接续）。
-
-### v0.6.8（持久化 journal / 多任务日志 Tab / 硬解回退 / UI 打磨）
-
-- **R8 队列 journal v2**：检查点 + 增量 journal、4 MiB/检查点压缩阈值、主/备择新、尾截断忽略、旧全量 JSON
-  兼容重建、`.corrupt-*` 归档保留；稳态只追加变化任务，降低写放大。
-- **R9 单窗多任务 Tab**：日志窗口多任务 Tab（独立缓存/显示模式/滚动），适配层多任务日志请求；多 viewport 后续。
-- **R10 质量评测硬解优先/回退**：`-hwaccel auto` → 失败回退 `-hwaccel none`；CUDA VMAF 失败回退软件
-  `libvmaf`；CUDA 输入像素格式修正为 `yuv444p16le`（CUDA 实机待验证）。
-- **LakeUI S1–S3**：导航/勾选/开关过渡、浮层/模态入场淡入、spinner 33ms 节流；截图模式关闭动画。
-- **验证**：**1038 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；release **44,125,408 字节**
-  （`FreeFUI 0.6.8`）、self-test 7.5s；40 页深色 + 6 张浅色已重拍。
-
-### v0.6.7（Windows 支持 + 跨平台发布）
-
-- **Windows 平台支持**：`platform` 层跨平台化——Job Object 进程树终止、ntdll 暂停/恢复、
-  `CREATE_NO_WINDOW` 后台进程、`explorer` 目录定位；单实例在 Windows 允许多开；Windows x64 编译通过。
-- **发布矩阵**：Linux x86_64/arm64、Windows x86_64/arm64、macOS arm64/x86_64 共 6 个产物；
-  CI 增加 Windows x64/ARM64 与 Linux ARM64 交叉 `cargo check`。
-- **验证**：`test --workspace` **1004 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；
-  release **43,891,608 字节**（`FreeFUI 0.6.7`）、self-test 7.5s；40 页深色矩阵 + 6 张浅色截图已重拍。
-
-### v0.6.6（跟进上游 FFmpegFreeUI 6.6.6：VMAF/数据/日志/引导）
-
-- **VMAF R1–R4**：等比缩放+对称补黑对齐（去模型分辨率缩放、奇数边/4:4:4 回退）；失败隔离（非 HDR、AUTO/模型
-  准备失败只废 VMAF 项）；精准取段（输入侧 `-ss` + `copyts` + `trim=start_pts` 微秒）；AUTO 4K 阈值
-  `max>2560 || min>1440`。**评分会变化**。
-- **R5 编码器库/预设**：视频 71→74、音频 35→39、分类 28→30；NVENC/SVT-AV1/AMF/QSV/AAC 参数修正；
-  dnxhd/mpeg2video/qoi；内置预设 x264 8bit/10bit 拆分；旧预设未知值兼容。
-- **R7 队列日志**：进度日志独立上限（0/100/200/300，默认关闭）、「进度日志」模式、单行截断。
-- **R6 错误引导**：队列失败/ffmpeg 缺失引导 + 今日/本月/永久免打扰（与永久「不再提示」共存）。
-- **未做（v0.6.8 已完成 R8/R9 第一步/R10）**：R8 journal v2、R9 每任务窗口、R10 硬解回退；LakeUI 不跟进。
-- **验证**：`test --workspace` **1004 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；
-  release **43,892,208 字节**（`FreeFUI 0.6.6`）、self-test 7.6s；40 页深色矩阵 + 6 张浅色截图已重拍。
-
-### v0.6.5（跟进上游 FFmpegFreeUI 6.6.0）
-
-- **P1-A 队列持久化加固 v2**：主文件 + `.bak` 双写（fsync）、加载回退、JSON NUL/BOM/空白容错、坏文件归档
-  `.corrupt-*` 后可重建、重复 TaskId 校验、保存异常容忍（行为参考上游 6.6.0，独立 Rust 实现）。
-- **P1-C「不再提示」**：通知卡片可持久关闭（`Settings.suppressed_notices`，旧配置兼容）。
-- **P1-B 多文件定位 + P2-E 交互细节**：队列多选定位（输出缺失回退输入、异步、失败明细、Linux FileManager1 +
-  回退打开目录）、复制命令行单换行+计数、右键未选中先选中。
-- **P3-F 调度语义**：已停止任务不自动启动、重置受全局自动开始约束、等待停止清理索引确定化 + 回归用例。
-- **未跟进**：P2-D 每任务窗口组（UI 架构，待评估）；上游 Windows/DirectX 图形后端与 LakeUI 更新不涉及。
-- **验证**：`test --workspace` **970 passed / 0 failed / 6 ignored**、fmt/clippy 0、e2e 7 段全绿；
-  release **43,771,416 字节**（`FreeFUI 0.6.5`）、self-test 7.3s；40 页深色矩阵 + 6 张浅色截图已重拍。
-
-### v0.6.4（删除转译辅助 + 缺字形修复）
-
-- **删除「转译辅助」设置页与「覆盖参数传递」功能**：源自原项目的多平台兼容辅助功能，本项目自身解决跨平台问题后已无用。
-  设置导航 **4 页**（界面显示/性能调度/功能设定/高级）；删除 `SettingsPage::Transcode`、该页 UI、`override_args_transfer`
-  设置字段与队列命令 `<args>` 覆盖逻辑；旧 `Settings.json` 该键被容忍忽略。ffmpeg 缺失提示改指「功能设定」。
-- **缺字形修复**：自定义滤镜列表删除按钮与排序页提示文案的 `✕`（捆绑字体缺字形、不可见）改为 `×`。
-- **文档/截图**：截图矩阵 **42→40 页**（删除 `settings-transcode.png`，并清理失效的 `settings/about` 重复截图路由 `settings-about.png`），README/FEATURE-MATRIX/TESTING 同步。
-- **验证**：`test --workspace` **935 passed / 0 failed / 4 ignored**、fmt/clippy 0、e2e 7 段全绿；
-  release **43,666,656 字节**（`FreeFUI 0.6.4`）、self-test 7.5s；40 页深色矩阵 + 6 张浅色截图已重拍。
-
-### v0.6.3（项目定位修正 + 通知排版修复）
-
-- **项目定位修正**：本项目是 **FFmpegFreeUI（3FUI）的跨平台重实现**——因原项目跨平台支持不足而创建，
-  由第三方开发者维护（**非原作者、非官方项目**）；参考原项目公开源码与界面/交互行为，用 Rust + egui 独立重写，
-  **不直接使用原项目代码，也不使用其 UI 架构（LakeUI）**。README、关于页、许可与第三方声明同步此定位；
-  修正 v0.6.0 文案中「独立项目/与任何既有项目无关联」的错误表述。
-- **通知浮层排版修复**：改用字体实际 galley 度量排版（旧实现用 `ui.horizontal` + 估算高度：
-  `horizontal` 按 `interact_size.y` 预分配行高，导致图标/正文上下错位、卡片偏高、叠放间距漂移）——
-  图标固定列宽 16 + 间距 8，图标与正文首行**基线对齐**，正文列左边界固定，单行正文垂直居中，
-  卡片高度 = 上下内边距 + 内容高度；四行省略仍保留。图标改用捆绑字体真实存在的字形
-  （`√ / ! / i / ×`；旧 `✓ / ✕` 缺字形 → 占位宽度但不可见且宽度不一致）。
-- **验证**：`test --workspace` **936 passed / 0 failed / 4 ignored**、fmt/clippy 0、e2e 7 段全绿；
-  release **43,675,096 字节**（`FreeFUI 0.6.3`）、self-test 7.5s；42 页深色矩阵 + 6 张浅色截图已按 v0.6.3 重拍
-  （关于页/起始页/浮层演示页变化）。
-
-### v0.6.2（功能与 UI 修复）
-
-- **VMAF AUTO 显示**：AUTO 行只显示「AUTO」，不再显示占位模型名/版本胶囊；补 `model_row_label` 单测。
-  自动选型按每个原视频的分辨率/帧率/HDR 选 V1/HDR，同档无 V1 回退 V0 NEG，并在结果注明。
-- **设置「关于」去重**：删除设置二级导航「关于」页（仅保留主导航「关于」），设置导航为 5 页。
-- **Intel GPU 监控**：新增 i915/xe 支持（vendor 0x8086、pci.ids 取名/去重/render 优先；rc6 差分估算利用率；
-  i915 dGPU 专用显存 sysfs；共享内存 fdinfo `drm-memory-*` 聚合；UI 名称/表盘/显存/温度功耗（可选）/
-  rc6 说明；数据来源下拉支持 Intel；tooltip 内置监控三厂商）。本机 Meteor Lake-P 实测可检测、采样 0.0%→97.5%。
-- **验证**：`test --workspace` **933 passed / 0 failed / 4 ignored**、fmt/clippy 0、e2e 7 段；release **43,680,128 字节**（`FreeFUI 0.6.2`）、self-test 7.5s；42 页深色矩阵 + 6 张浅色截图已重拍（监控页显示 Intel GPU）。
-
-### v0.6.1（小修版本）
-
-- **集成工具导航**：删除占位项，导航为 6 个工具页 + 2 个分隔。
-- **背景行为**：深色模式纯色背景（不绘制背景图），浅色模式保留背景图；背景绘制新增主题判定与测试。
-- **质量评测布局**：刷新/取消按钮与「选择 VMAF 模型」控件垂直对齐（标签行高度对齐下拉控件）。
-- 42 页深色矩阵（起始页/工具页变化）+ 6 张浅色截图重拍。
-
-### v0.6.0（界面整理改版）
-
-- **导航布局**：集成工具/软件设置二级导航改为与参数面板一致的贴边布局（页框架 padding 0，内容区 20px）。
-- **页面整理**：主导航旧占位项改为「关于」；关于页重写为项目信息（版本/MIT/第三方依赖/字体/外部 FFmpeg/
-  快捷键/数据目录）；起始页重写（文档与资源、版本与 ffmpeg、变更日志 v0.1–v0.6），删除外部链接/更新/系列产品/水印。
-- **设置精简**：导航精简为 6 页（界面显示/性能调度/功能设定/转译辅助/高级/关于；v0.6.2 起关于移出设置，共 5 页；v0.6.4 起删除转译辅助页，现为 4 页），删除占位页。
-- **主题/监控文案**：主题三项仅「跟随系统 / 浅色模式 / 深色模式」（默认深色）；GPU 数据来源改名「内置监控」。
-- **核心与 CLI 清理**：自动命名兼容后缀改为 `_compat`（`AppendCompat`、预设 JSON 键「附加_兼容后缀」+旧键导入兼容；旧标识仅保留导入兼容）；
-  日志前缀 `[FreeFUI]`；passlog `freefui-passlog-*`；CLI 新参数 `--preset-file/--in-point/--out-point`
-  （旧别名隐藏兼容）；`PRODUCT_SUBTITLE` 改为中性的产品形态描述。
-- **截图**：42 页深色矩阵 + 6 张浅色截图全部重拍；页面 id/矩阵数量不变。
+各版本的新增、修复与验证信息见 GitHub Releases；本表只维护当前功能状态与平台差异。

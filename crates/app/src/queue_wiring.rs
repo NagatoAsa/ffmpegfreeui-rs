@@ -274,7 +274,7 @@ impl QueueRuntime {
                         // （标题「恢复失败」逐字，正文逐字前缀 + 引擎错误文本）。
                         QueueEvent::QueueLoadFailed { path, error } => {
                             eprintln!(
-                                "[freefui][错误] 恢复编码队列失败：{error}（{}）",
+                                "[ffmpegfreeui-rs][错误] 恢复编码队列失败：{error}（{}）",
                                 path.display()
                             );
                             if let Some(sink) = crate::ui_event_sink::ui_event_sink() {
@@ -720,7 +720,7 @@ fn build_engine_config(
     config.ffmpeg = ffmpeg.ffmpeg.clone();
     config.ffprobe = ffmpeg.ffprobe.clone();
     // 3FUI 并发是「索引式」：引擎上限 = clamp(设置 + 1, 1, 10)；
-    // FreeFUI settings 存的是实际并发数，这里反推为索引值。
+    // ffmpegfreeui-rs settings 存的是实际并发数，这里反推为索引值。
     config.concurrency_setting = settings.queue.concurrency.saturating_sub(1);
     config.auto_start = settings.queue.auto_start;
     config.log_keep = settings.queue.log_keep;
@@ -873,7 +873,7 @@ fn play_completion_sound(has_error: bool) {
     ];
     let candidates = if has_error { ERROR } else { SUCCESS };
     let Some(sound) = candidates.iter().find(|path| Path::new(path).is_file()) else {
-        eprintln!("[freefui][队列] 未找到系统提示音音效，已跳过结束提示音");
+        eprintln!("[ffmpegfreeui-rs][队列] 未找到系统提示音音效，已跳过结束提示音");
         return;
     };
     for program in ["paplay", "aplay"] {

@@ -1,4 +1,4 @@
-//! FreeFUI 可执行入口：解析命令行 → 解析启动参数 → 单实例 → 数据目录/设置 →
+//! ffmpegfreeui-rs 可执行入口：解析命令行 → 解析启动参数 → 单实例 → 数据目录/设置 →
 //! 事件总线 → 启动 UI。
 //!
 //! 启动参数（Task 33a，与 3FUI 语义一致）：
@@ -66,7 +66,7 @@ fn main() -> ExitCode {
         Ok(Some(work_dir)) => return run_self_test_command(work_dir),
         Ok(None) => {}
         Err(message) => {
-            eprintln!("[freefui][错误] {message}");
+            eprintln!("[ffmpegfreeui-rs][错误] {message}");
             return ExitCode::FAILURE;
         }
     }
@@ -75,7 +75,7 @@ fn main() -> ExitCode {
     let paths = DataPaths::resolve(cli.data_dir.as_deref());
     if let Err(err) = paths.ensure_dirs() {
         eprintln!(
-            "[freefui][警告] 无法创建数据目录 {}：{err}",
+            "[ffmpegfreeui-rs][警告] 无法创建数据目录 {}：{err}",
             paths.root.display()
         );
     }
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
     if !paths.settings_file.is_file() {
         match paths.save_atomic(&settings) {
             Ok(()) => {}
-            Err(err) => eprintln!("[freefui][警告] 无法保存默认设置：{err}"),
+            Err(err) => eprintln!("[ffmpegfreeui-rs][警告] 无法保存默认设置：{err}"),
         }
     }
 
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
     // 否则启动恢复失败（`QueueLoadFailed`）的「恢复失败」Critical 模态事件会丢失。
     let ui_sink = std::sync::Arc::new(ui_event_sink::AppUiEventSink::new());
     if ui_event_sink::install_ui_event_sink(std::sync::Arc::clone(&ui_sink)).is_err() {
-        eprintln!("[freefui][警告] UI 事件 sink 已安装，跳过重复安装");
+        eprintln!("[ffmpegfreeui-rs][警告] UI 事件 sink 已安装，跳过重复安装");
     }
 
     // ffmpeg 路径（队列引擎内部也会解析一次；这里保留一份供工具宿主/日志使用）。
@@ -121,7 +121,7 @@ fn main() -> ExitCode {
     // （自动探测可能命中发行版裁剪版，如 Fedora 的 ffmpeg-free）。
     match &resolved_ffmpeg_paths {
         Some(paths) => eprintln!(
-            "[freefui] ffmpeg：{}；ffprobe：{}{}",
+            "[ffmpegfreeui-rs] ffmpeg：{}；ffprobe：{}{}",
             paths.ffmpeg.display(),
             paths.ffprobe.display(),
             if settings.paths.ffmpeg.trim().is_empty() {
@@ -130,7 +130,7 @@ fn main() -> ExitCode {
                 ""
             }
         ),
-        None => eprintln!("[freefui][警告] 未找到可用的 ffmpeg / ffprobe"),
+        None => eprintln!("[ffmpegfreeui-rs][警告] 未找到可用的 ffmpeg / ffprobe"),
     }
 
     // 队列引擎接线（Task 31a）：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
@@ -139,10 +139,10 @@ fn main() -> ExitCode {
     let mut queue_runtime =
         start_queue_engine_if_allowed(!single_instance.exit_now, &settings, &paths, &app_bus);
     if let Some(runtime) = &queue_runtime {
-        eprintln!("[freefui] 队列引擎已启动");
+        eprintln!("[ffmpegfreeui-rs] 队列引擎已启动");
         // 队列页桥必须在 UI 启动前全局安装一次（ui::pages::queue 每帧读取）。
         if freefui_ui::pages::queue::install_bridge(runtime.bridge()).is_err() {
-            eprintln!("[freefui][警告] 队列页桥已安装，跳过重复安装");
+            eprintln!("[ffmpegfreeui-rs][警告] 队列页桥已安装，跳过重复安装");
         }
         // 集成工具宿主（工具页执行/探测/加入队列）。
         if let Some(paths) = resolved_ffmpeg_paths.clone() {
@@ -153,7 +153,7 @@ fn main() -> ExitCode {
                 Some(queue_handle),
             ));
             if freefui_ui::pages::tools::install_host(tools_host).is_err() {
-                eprintln!("[freefui][警告] 工具宿主已安装，跳过重复安装");
+                eprintln!("[ffmpegfreeui-rs][警告] 工具宿主已安装，跳过重复安装");
             }
         }
     }
@@ -197,7 +197,7 @@ fn main() -> ExitCode {
             "队列已保存"
         };
         eprintln!(
-            "[freefui] 队列引擎已退出（{mode}；完成 {}，错误 {}，超时 {}）",
+            "[ffmpegfreeui-rs] 队列引擎已退出（{mode}；完成 {}，错误 {}，超时 {}）",
             summary.completed, summary.errors, summary.timed_out
         );
     }
@@ -205,19 +205,19 @@ fn main() -> ExitCode {
     // main 只在设置文件缺失时兜底写回本次启动读到的设置，避免用旧内存副本覆盖 UI 的新设置。
     if !paths.settings_file.is_file() {
         if let Err(err) = paths.save_atomic(&settings) {
-            eprintln!("[freefui][警告] 退出时保存设置失败：{err}");
+            eprintln!("[ffmpegfreeui-rs][警告] 退出时保存设置失败：{err}");
         }
     }
     // 3FUI `其他初始化.vb:163`：`If Form_v6_调试播放器.ffplayHandle <> IntPtr.Zero Then 停止()`
     // （源码顺序在保存设置之后）：停止 ffplay/mpv 外部播放器进程组，避免退出后残留窗口。
     let stopped_players = stop_external_players();
     if stopped_players > 0 {
-        eprintln!("[freefui] 已关闭外部播放器（{stopped_players} 个）");
+        eprintln!("[ffmpegfreeui-rs] 已关闭外部播放器（{stopped_players} 个）");
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("[freefui][错误] 窗口运行失败：{err}");
+            eprintln!("[ffmpegfreeui-rs][错误] 窗口运行失败：{err}");
             ExitCode::FAILURE
         }
     }
@@ -252,7 +252,7 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
     let socket_path = single_instance::default_socket_path();
     let outcome = single_instance::acquire(&socket_path, raw_args);
     if single_instance_exit_now(&outcome) {
-        eprintln!("[freefui] 已向正在运行的实例转发启动参数，本进程退出");
+        eprintln!("[ffmpegfreeui-rs] 已向正在运行的实例转发启动参数，本进程退出");
         return SingleInstanceStartup {
             listener: None,
             exit_now: true,
@@ -261,7 +261,7 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
     match outcome {
         AcquireOutcome::Primary(listener) => {
             eprintln!(
-                "[freefui] 单实例监听：{}（第二次启动的参数会转发到本实例）",
+                "[ffmpegfreeui-rs] 单实例监听：{}（第二次启动的参数会转发到本实例）",
                 listener.path().display()
             );
             SingleInstanceStartup {
@@ -270,7 +270,7 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
             }
         }
         AcquireOutcome::Unavailable { reason } => {
-            eprintln!("[freefui][警告] 单实例不可用，允许多开：{reason}");
+            eprintln!("[ffmpegfreeui-rs][警告] 单实例不可用，允许多开：{reason}");
             SingleInstanceStartup {
                 listener: None,
                 exit_now: false,
@@ -310,7 +310,7 @@ fn stop_external_players() -> usize {
 /// 运行无窗口端到端自检并输出中文摘要；返回进程退出码（全通过 0，否则 1）。
 fn run_self_test_command(work_dir: &Path) -> ExitCode {
     eprintln!(
-        "[freefui] 无窗口端到端自检开始：{}（不读写用户数据目录）",
+        "[ffmpegfreeui-rs] 无窗口端到端自检开始：{}（不读写用户数据目录）",
         work_dir.display()
     );
     let report = freefui_platform::self_test::run_self_test(work_dir);
@@ -338,17 +338,22 @@ fn dispatch_startup_args(app_bus: &AppBus, startup: cli::StartupArgs, source: &s
     if startup.is_empty() {
         return;
     }
-    eprintln!("[freefui][启动参数] 来源：{source}；{}", startup.summary());
+    eprintln!(
+        "[ffmpegfreeui-rs][启动参数] 来源：{source}；{}",
+        startup.summary()
+    );
     if startup.test_dialog {
         // 3FUI `-test` 弹「哔哔」；这里转成 UI 通知事件（UI 未接线时写日志）。
-        eprintln!("[freefui][启动参数] -test：哔哔");
+        eprintln!("[ffmpegfreeui-rs][启动参数] -test：哔哔");
         app_bus.notice(NoticeLevel::Info, "哔哔（-test 测试弹窗）");
     }
     if startup.fullscreen {
-        eprintln!("[freefui][调试] fullscreen 启动参数待窗口全屏接线后生效");
+        eprintln!("[ffmpegfreeui-rs][调试] fullscreen 启动参数待窗口全屏接线后生效");
     }
     if app_bus.submit_startup_args(startup) {
-        eprintln!("[freefui][调试] 启动参数已进入 app 总线（队列引擎/UI 接线后消费；Task 23/31）");
+        eprintln!(
+            "[ffmpegfreeui-rs][调试] 启动参数已进入 app 总线（队列引擎/UI 接线后消费；Task 23/31）"
+        );
     }
 }
 
@@ -379,7 +384,7 @@ fn spawn_event_logger(app_bus: AppBus, log_commands: bool) -> std::thread::JoinH
             loop {
                 crossbeam_channel::select! {
                     recv(commands) -> message => match message {
-                        Ok(command) => eprintln!("[freefui][调试] 应用命令（队列引擎未启动）：{command:?}"),
+                        Ok(command) => eprintln!("[ffmpegfreeui-rs][调试] 应用命令（队列引擎未启动）：{command:?}"),
                         Err(_) => break,
                     },
                     recv(events) -> message => match message {
@@ -401,31 +406,31 @@ fn spawn_event_logger(app_bus: AppBus, log_commands: bool) -> std::thread::JoinH
 fn log_app_event(event: &bus::AppEvent) {
     match event {
         bus::AppEvent::Notice { level, message } => {
-            eprintln!("[freefui][通知:{level:?}] {message}");
+            eprintln!("[ffmpegfreeui-rs][通知:{level:?}] {message}");
         }
         bus::AppEvent::StartupArgsReceived(startup) => {
-            eprintln!("[freefui][启动参数] {}", startup.summary());
+            eprintln!("[ffmpegfreeui-rs][启动参数] {}", startup.summary());
         }
         bus::AppEvent::PanelPatch(patch) => {
             eprintln!(
-                "[freefui][面板补丁] 入点={:?} 出点={:?}",
+                "[ffmpegfreeui-rs][面板补丁] 入点={:?} 出点={:?}",
                 patch.in_point, patch.out_point
             );
         }
         bus::AppEvent::Queue(queue_event) => match queue_event {
             freefui_core::queue::QueueEvent::Snapshot(tasks) => {
-                eprintln!("[freefui][队列] 快照：{} 个任务", tasks.len());
+                eprintln!("[ffmpegfreeui-rs][队列] 快照：{} 个任务", tasks.len());
             }
             freefui_core::queue::QueueEvent::QueueChanged => {
-                eprintln!("[freefui][队列] 队列已变化");
+                eprintln!("[ffmpegfreeui-rs][队列] 队列已变化");
             }
             freefui_core::queue::QueueEvent::Finished { errors, completed } => {
-                eprintln!("[freefui][队列] 引擎结束：完成 {completed}，错误 {errors}");
+                eprintln!("[ffmpegfreeui-rs][队列] 引擎结束：完成 {completed}，错误 {errors}");
             }
             _ => {}
         },
         bus::AppEvent::ShutdownRequested => {
-            eprintln!("[freefui][调试] 收到退出请求事件");
+            eprintln!("[ffmpegfreeui-rs][调试] 收到退出请求事件");
         }
     }
 }
@@ -467,7 +472,7 @@ fn log_ffmpeg_overrides(cli: &cli::Cli, settings: &Settings, app_bus: &AppBus) {
         .unwrap_or_default();
     match resolve_ffmpeg(&path_settings, &exe_dir) {
         Ok(paths) => eprintln!(
-            "[freefui][ffmpeg] 解析结果：ffmpeg={} ffprobe={} ffplay={}",
+            "[ffmpegfreeui-rs][ffmpeg] 解析结果：ffmpeg={} ffprobe={} ffplay={}",
             paths.ffmpeg.display(),
             paths.ffprobe.display(),
             paths
@@ -478,7 +483,7 @@ fn log_ffmpeg_overrides(cli: &cli::Cli, settings: &Settings, app_bus: &AppBus) {
         ),
         Err(err) => {
             let message = format!("ffmpeg 路径解析失败：{err}");
-            eprintln!("[freefui][警告] {message}");
+            eprintln!("[ffmpegfreeui-rs][警告] {message}");
             app_bus.notice(NoticeLevel::Error, message);
         }
     }
@@ -517,13 +522,13 @@ mod tests {
     #[test]
     fn startup_from_argv_parses_preset_task() {
         let startup = startup_from_argv(vec![
-            "freefui".to_string(),
+            "ffmpegfreeui-rs".to_string(),
             "-i".to_string(),
             "视频.mkv".to_string(),
             "--preset-file".to_string(),
             "预设A".to_string(),
         ]);
-        // 注意：第一项 `freefui` 会被当作未知启动参数忽略。
+        // 注意：第一项 `ffmpegfreeui-rs` 会被当作未知启动参数忽略。
         assert_eq!(startup.input.as_deref(), Some(Path::new("视频.mkv")));
         assert_eq!(startup.preset.as_deref(), Some("预设A"));
         assert!(matches!(

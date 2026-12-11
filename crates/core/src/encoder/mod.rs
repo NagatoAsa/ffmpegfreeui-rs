@@ -5,7 +5,7 @@
 //! [`container::capabilities`]；设计说明见 `项目设计说明`。
 //!
 //! 本模块**不依赖** `preset` 模块（避免循环依赖）：编码器大类使用本模块的
-//! [`EncoderKind`]；跨 crate 公开接口以 `.superpowers/sdd/freefui-v1/interfaces.md`
+//! [`EncoderKind`]；跨 crate 公开接口以项目内部接口约定
 //! 为准，下列 `pub use` 即为该契约。
 
 pub mod audio;

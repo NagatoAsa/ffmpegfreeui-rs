@@ -36,5 +36,5 @@
 - [ ] 未复制 FFmpegFreeUI / LakeUI 的代码或资源
 - [ ] 用户可见文案为简体中文，且没有暴露本机路径/账号等隐私
 - [ ] 新增/修改行为有对应测试；无法测试的原因已说明
-- [ ] 文档（README / TESTING / FEATURE-MATRIX / 变更日志）已同步（如适用）
+- [ ] 面向用户/贡献者的文档（README / FEATURE-MATRIX / 变更日志）已同步（如适用）
 - [ ] 没有提交密钥、token 或大体积构建产物

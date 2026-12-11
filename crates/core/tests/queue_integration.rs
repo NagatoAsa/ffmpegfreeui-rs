@@ -233,10 +233,13 @@ fn real_ffmpeg_full_queue_run() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        log_text.contains("[FreeFUI] 已获取媒体总时长"),
+        log_text.contains("[ffmpegfreeui-rs] 已获取媒体总时长"),
         "日志缺少 ffprobe 时长解析：{log_text}"
     );
-    assert!(log_text.contains("[FreeFUI] 任务完成"), "日志缺少任务完成");
+    assert!(
+        log_text.contains("[ffmpegfreeui-rs] 任务完成"),
+        "日志缺少任务完成"
+    );
     assert!(
         events
             .iter()

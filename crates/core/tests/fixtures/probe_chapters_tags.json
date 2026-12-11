@@ -219,7 +219,7 @@
         "tags": {
             "title": "示例章节媒体",
             "COMMENT": "章节/附件/字幕 fixture",
-            "ARTIST": "FreeFUI 测试",
+            "ARTIST": "ffmpegfreeui-rs 测试",
             "ENCODER": "Lavf62.12.103"
         }
     }

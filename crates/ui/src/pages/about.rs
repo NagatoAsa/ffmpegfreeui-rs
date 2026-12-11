@@ -25,7 +25,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         widgets::page_header(
             ui,
             "关于",
-            "FreeFUI 是 FFmpegFreeUI（3FUI）的跨平台重实现：用 Rust + egui 重写，非官方、非原作者项目。",
+            "ffmpegfreeui-rs 是 FFmpegFreeUI（3FUI）的跨平台重实现：用 Rust + egui 重写，非官方、非原作者项目。",
         );
 
         widgets::card(ui, |ui| {
@@ -57,7 +57,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             ui.add_space(8.0);
             widgets::wrapped_label(
                 ui,
-                "FreeFUI 通过调用外部 ffmpeg / ffprobe / ffplay 完成转码、探测与预览；界面使用 egui / eframe 渲染，\
+                "ffmpegfreeui-rs 通过调用外部 ffmpeg / ffprobe / ffplay 完成转码、探测与预览；界面使用 egui / eframe 渲染，\
                  支持 Linux、Windows 与 macOS 桌面运行。原项目 FFmpegFreeUI 仅面向 Windows + .NET WinForms，本项目参考其公开源码与\
                  界面/交互行为，用 Rust + egui 独立重写：不直接使用原项目代码，也不使用其 UI 架构（LakeUI）。\
                  本项目不捆绑 FFmpeg，也不包含原项目的界面框架或资源。",
@@ -106,7 +106,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             for (title, body) in [
                 (
                     "本程序许可",
-                    "FreeFUI 以 MIT 许可发布。Copyright (c) 2026 NagatoAsa。\
+                    "ffmpegfreeui-rs 以 MIT 许可发布。Copyright (c) 2026 NagatoAsa。\
                      完整许可文本见仓库根目录 LICENSE。",
                 ),
                 (
@@ -227,7 +227,7 @@ mod tests {
         }
         for needle in [
             "关于",
-            "FreeFUI",
+            "ffmpegfreeui-rs",
             "FFmpeg 图形界面（Rust + egui）",
             "FFmpegFreeUI",
             "跨平台重实现",

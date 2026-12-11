@@ -246,7 +246,7 @@ impl ErrorGuide {
                  如 Fedora 的 ffmpeg-free，或 ffmpeg 路径仍指向旧二进制）：\n                 \
                  • 打开「设置 → 功能设定」，在 ffmpeg 路径 / ffprobe 路径指定完整构建的 \
                  ffmpeg（含所需解码器），保存后重新开始任务；\n                 \
-                 • 编码队列会即时使用新路径；工具页与探测需重启 FreeFUI 后生效；\n                 \
+                 • 编码队列会即时使用新路径；工具页与探测需重启 ffmpegfreeui-rs 后生效；\n                 \
                  • 可用 `ffmpeg -hide_banner -decoders | grep {codec}` 验证该二进制是否\
                  包含对应解码器。"
             ));
@@ -282,7 +282,7 @@ impl ErrorGuide {
     #[must_use]
     pub fn ffmpeg_missing(detail: Option<&str>) -> Self {
         let mut message = String::from(
-            "未找到可用的 ffmpeg / ffprobe，FreeFUI 暂时无法执行编码或媒体探测。\n\n\
+            "未找到可用的 ffmpeg / ffprobe，ffmpegfreeui-rs 暂时无法执行编码或媒体探测。\n\n\
              • Linux：用发行版包管理器安装 FFmpeg（Ubuntu/Debian：sudo apt install ffmpeg；\
              Fedora：sudo dnf install ffmpeg；Arch：sudo pacman -S ffmpeg）。\n\
              • macOS：安装 FFmpeg（如 brew install ffmpeg）。\n\

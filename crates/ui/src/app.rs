@@ -85,7 +85,7 @@ pub fn run_app_with_page(
     let use_x11 = requested_backend == LinuxBackend::X11 && display_available;
     if requested_backend == LinuxBackend::X11 && !display_available {
         eprintln!(
-            "[freefui][警告] 已选择 X11 后端，但当前会话没有 DISPLAY（XWayland），\
+            "[ffmpegfreeui-rs][警告] 已选择 X11 后端，但当前会话没有 DISPLAY（XWayland），\
              回退到 Wayland 原生后端"
         );
     }
@@ -106,7 +106,7 @@ pub fn run_app_with_page(
         env_override.as_deref(),
     );
     eprintln!(
-        "[freefui] 窗口边框：{}（{}，设置={:?}{}）；后端={}{}",
+        "[ffmpegfreeui-rs] 窗口边框：{}（{}，设置={:?}{}）；后端={}{}",
         if system_chrome {
             "系统标题栏"
         } else {
@@ -129,7 +129,7 @@ pub fn run_app_with_page(
             .unwrap_or_default()
     );
     if requested_backend == LinuxBackend::X11 && !use_x11 {
-        eprintln!("[freefui] 后端回退：Wayland 原生（设置/环境变量请求 X11 但无 DISPLAY）");
+        eprintln!("[ffmpegfreeui-rs] 后端回退：Wayland 原生（设置/环境变量请求 X11 但无 DISPLAY）");
     }
 
     let window_title = if system_chrome {
@@ -151,7 +151,7 @@ pub fn run_app_with_page(
             .with_decorations(system_chrome)
             .with_resizable(true)
             .with_title(window_title)
-            .with_app_id("freefui"),
+            .with_app_id("ffmpegfreeui-rs"),
         // 3FUI `StartPosition=CenterScreen`：eframe 原生居中，避免首帧手算位置跳动/多显示器越界。
         // 截图模式保持窗口位置由测试脚本控制（X11 下固定尺寸即可）。
         centered: !screenshot_mode,
@@ -161,7 +161,7 @@ pub fn run_app_with_page(
 
     let page_for_demo = page.clone();
     eframe::run_native(
-        "freefui",
+        "ffmpegfreeui-rs",
         options,
         Box::new(move |creation| {
             // 数据目录：main.rs 传入的是 `DataPaths::root`。
@@ -169,7 +169,7 @@ pub fn run_app_with_page(
             state.platform_backend = platform_backend;
             if let Some(page_id) = page.as_deref() {
                 if !state.apply_page_id(page_id) {
-                    eprintln!("[freefui][警告] 未知页面 id：{page_id}（回退到起始页面）");
+                    eprintln!("[ffmpegfreeui-rs][警告] 未知页面 id：{page_id}（回退到起始页面）");
                 }
             }
             state.screenshot = screenshot.clone();
@@ -364,10 +364,10 @@ fn log_failed_task_to_stderr(name: &str, latest_log: Option<&str>) {
     if lines.is_empty() {
         return;
     }
-    eprintln!("[freefui][队列] 任务失败：{name}");
+    eprintln!("[ffmpegfreeui-rs][队列] 任务失败：{name}");
     for line in lines.iter().skip(lines.len().saturating_sub(MAX_LINES)) {
         let truncated: String = line.chars().take(MAX_LINE_CHARS).collect();
-        eprintln!("[freefui][队列]   {truncated}");
+        eprintln!("[ffmpegfreeui-rs][队列]   {truncated}");
     }
 }
 
@@ -1132,7 +1132,7 @@ impl FreeFuiApp {
             } else if !self.stream_selector_demo_env_warned {
                 self.stream_selector_demo_env_warned = true;
                 eprintln!(
-                    "[freefui][忽略] FREEFUI_STREAM_SELECTOR_DEMO=1 仅在截图模式或 \
+                    "[ffmpegfreeui-rs][忽略] FREEFUI_STREAM_SELECTOR_DEMO=1 仅在截图模式或 \
                      --page preset-panel/stream-selector 演示注入时生效；普通运行不打开演示窗口"
                 );
             }
@@ -1437,7 +1437,7 @@ fn caption_icon_rect(rect: egui::Rect) -> egui::Rect {
 
 /// 3FUI `FormMain_v6.vb:78-83` 标题串：标题 + CPU/RAM/GPU 合并为一个居中字符串。
 ///
-/// 分隔符固定 `"   |   "`；产品名保持 FreeFUI（白名单差异）。
+/// 分隔符固定 `"   |   "`；产品名为 ffmpegfreeui-rs（白名单差异）。
 #[must_use]
 fn titlebar_caption_text(state: &AppState) -> String {
     if !state.settings.ui.titlebar_status {
@@ -1960,7 +1960,7 @@ mod tests {
         // 3FUI：标题 + 状态为单个居中字符串，分隔符固定 `"   |   "`。
         let caption = titlebar_caption_text(&state);
         assert!(
-            caption.starts_with("FreeFUI   |   CPU 12.5%"),
+            caption.starts_with("ffmpegfreeui-rs   |   CPU 12.5%"),
             "实际：{caption}"
         );
         assert_eq!(caption.matches("   |   ").count(), 3, "实际：{caption}");

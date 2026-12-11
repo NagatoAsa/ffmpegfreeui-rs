@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FreeFUI 开发环境引导（无 gcc / glibc-devel 的 Fedora Kinoite 等不可变系统）
+# ffmpegfreeui-rs 开发环境引导（无 gcc / glibc-devel 的 Fedora Kinoite 等不可变系统）
 #
 # 作用：
 #   1. 系统已有 C 编译器（cc/gcc）→ 无需任何操作，标准 Rust 构建即可。

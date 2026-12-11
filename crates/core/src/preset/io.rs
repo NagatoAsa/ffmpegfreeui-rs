@@ -104,7 +104,7 @@ impl PresetIo {
             Err(err) => {
                 // PresetV6 只含可序列化类型：这里不可达；保留兜底避免 panic。
                 debug_assert!(false, "PresetV6 序列化不应失败：{err}");
-                eprintln!("[freefui][错误] 预设序列化失败：{err}");
+                eprintln!("[ffmpegfreeui-rs][错误] 预设序列化失败：{err}");
                 String::from("{}")
             }
         }

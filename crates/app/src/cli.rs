@@ -1,7 +1,7 @@
-//! 命令行参数解析（FreeFUI 自有选项 + 3FUI 兼容启动参数）。
+//! 命令行参数解析（ffmpegfreeui-rs 自有选项 + 3FUI 兼容启动参数）。
 //!
 //! 解析分两层：
-//! 1. [`Cli::parse`]：识别 FreeFUI 自有选项（`--data-dir`/`--screenshot`/`--page`/
+//! 1. [`Cli::parse`]：识别 ffmpegfreeui-rs 自有选项（`--data-dir`/`--screenshot`/`--page`/
 //!    `--ffmpeg`/`--ffprobe`/`--ffplay`/`--help`/`--version`），其余参数原样收进
 //!    [`Cli::startup_args`]；
 //! 2. [`parse_startup_args`]：把 3FUI 兼容启动参数翻译成 [`StartupArgs`]
@@ -528,10 +528,10 @@ fn help_text() -> String {
     ));
     out.push('\n');
     out.push('\n');
-    out.push_str("用法: freefui [选项] [启动参数...]");
+    out.push_str("用法: ffmpegfreeui-rs [选项] [启动参数...]");
     out.push('\n');
     out.push('\n');
-    out.push_str("FreeFUI 选项（双短横线，支持 --opt=value 写法）:");
+    out.push_str("ffmpegfreeui-rs 选项（双短横线，支持 --opt=value 写法）:");
     out.push('\n');
     out.push_str("  --data-dir <目录>    数据目录根（默认：可执行文件同目录 data/）");
     out.push('\n');
@@ -598,10 +598,7 @@ pub fn print_help() {
 pub fn print_version() {
     let mut out = String::new();
 
-    out.push_str(&format!(
-        "{PRODUCT_NAME} {VERSION}（{}）",
-        freefui_ui::PRODUCT_SUBTITLE
-    ));
+    out.push_str(&format!("{PRODUCT_NAME} {VERSION}"));
     out.push('\n');
 
     write_stdout(&out);

@@ -631,7 +631,7 @@ impl CustomVideoEncoder {
 enum CustomVideoEncoderRepr {
     /// 3FUI 旧格式：`"libx264"`（显示名 = 命令行名，无附加参数）。
     Name(String),
-    /// FreeFUI 新格式：`{"display_name": "...", "command_name": "...", "params": [...]}`。
+    /// ffmpegfreeui-rs 新格式：`{"display_name": "...", "command_name": "...", "params": [...]}`。
     Object(CustomVideoEncoder),
 }
 
@@ -693,7 +693,7 @@ pub struct Settings {
     ///
     /// serde 兼容两种表示：
     /// - 3FUI 旧格式：`["libx264", "libx265"]`（显示名 = 命令行名、无附加参数）；
-    /// - FreeFUI 新格式：`[{"display_name": "...", "command_name": "...", "params": [...]}]`；
+    /// - ffmpegfreeui-rs 新格式：`[{"display_name": "...", "command_name": "...", "params": [...]}]`；
     ///   混合数组也可读。写出统一为新格式。
     #[serde(default, deserialize_with = "deserialize_custom_video_encoders")]
     pub custom_video_encoders: Vec<CustomVideoEncoder>,
@@ -834,13 +834,13 @@ impl Settings {
 /// 3FUI `Settings.json` 导入结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsImport {
-    /// 迁移后的 FreeFUI 设置（未导入的 3FUI 项使用 FreeFUI 默认值）。
+    /// 迁移后的 ffmpegfreeui-rs 设置（未导入的 3FUI 项使用 ffmpegfreeui-rs 默认值）。
     pub settings: Settings,
     /// 警告列表：无法迁移/被忽略的 3FUI 设置项、类型不匹配、以及校验修正说明。
     pub warnings: Vec<String>,
 }
 
-/// 3FUI `Settings.json` 中可迁移到 FreeFUI 的字段。
+/// 3FUI `Settings.json` 中可迁移到 ffmpegfreeui-rs 的字段。
 const F3UI_SETTINGS_IMPORTED_KEYS: &[&str] = &[
     "字体",
     "替代进程文件名",
@@ -1018,7 +1018,9 @@ impl Settings {
 
         for key in object.keys() {
             if !F3UI_SETTINGS_IMPORTED_KEYS.contains(&key.as_str()) {
-                warnings.push(format!("旧版设置「{key}」在 FreeFUI 中没有对应项，已忽略"));
+                warnings.push(format!(
+                    "旧版设置「{key}」在 ffmpegfreeui-rs 中没有对应项，已忽略"
+                ));
             }
         }
 
@@ -1170,7 +1172,7 @@ impl DataPaths {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Settings::default(),
             Err(err) => {
                 eprintln!(
-                    "[freefui][警告] 读取设置失败，使用默认设置：{}（{err}）",
+                    "[ffmpegfreeui-rs][警告] 读取设置失败，使用默认设置：{}（{err}）",
                     self.settings_file.display()
                 );
                 return Settings::default();
@@ -1181,7 +1183,7 @@ impl DataPaths {
             Ok(settings) => settings,
             Err(err) => {
                 eprintln!(
-                    "[freefui][警告] 设置文件解析失败，使用默认设置：{}（{err}）",
+                    "[ffmpegfreeui-rs][警告] 设置文件解析失败，使用默认设置：{}（{err}）",
                     self.settings_file.display()
                 );
                 Settings::default()
@@ -1822,7 +1824,7 @@ mod tests {
         assert_eq!(settings.custom_video_encoders[1].command_name, "libx265");
         assert!(settings.custom_video_encoders[1].params.is_empty());
 
-        // FreeFUI 新格式：对象数组（含字段回退与空参数过滤）
+        // ffmpegfreeui-rs 新格式：对象数组（含字段回退与空参数过滤）
         let modern = r#"{
             "custom_video_encoders": [
                 {"display_name": "x264 自定义", "command_name": "libx264", "params": ["-preset", "medium", ""]},
@@ -1970,7 +1972,7 @@ mod tests {
             "D:/Tools/ffmpeg/bin/ffmpeg.exe"
         );
         assert!(imported.settings.paths.work_dir.is_empty());
-        // 其余设置保持 FreeFUI 默认
+        // 其余设置保持 ffmpegfreeui-rs 默认
         assert_eq!(imported.settings.queue, QueueSettings::default());
         assert!(imported
             .warnings
@@ -2219,11 +2221,8 @@ mod tests {
         );
         assert_eq!(import.settings.queue.processor_affinity, "0,2,4");
         assert!(
-            import
-                .warnings
-                .iter()
-                .all(|warning| !warning
-                    .contains("「有任务时系统保持状态选项」在 FreeFUI 中没有对应项")),
+            import.warnings.iter().all(|warning| !warning
+                .contains("「有任务时系统保持状态选项」在 ffmpegfreeui-rs 中没有对应项")),
             "新增迁移项不应再报「没有对应项」：{:?}",
             import.warnings
         );

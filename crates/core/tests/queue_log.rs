@@ -77,7 +77,7 @@ fn truncation_keeps_nonprogress_entries() {
     assert_eq!(buffer.limit(), 3);
 
     for _ in 0..5 {
-        buffer.append("编码", "[FreeFUI] 系统消息", false);
+        buffer.append("编码", "[ffmpegfreeui-rs] 系统消息", false);
     }
     assert_eq!(buffer.len(), 5, "只有非进度条目时允许超过软上限");
     assert_eq!(buffer.progress_count(), 0);
@@ -101,7 +101,7 @@ fn truncation_keeps_nonprogress_entries() {
     assert!(buffer.structure_version > structure_before);
     assert_eq!(
         buffer.entries.front().expect("有日志").text,
-        "[FreeFUI] 系统消息"
+        "[ffmpegfreeui-rs] 系统消息"
     );
 
     // 纯进度条目超限：删除最旧的进度，保留最新的。
@@ -139,7 +139,7 @@ fn versions_increase_on_append_and_structure() {
     assert_eq!(first.time_text().len(), 8, "时间文本应为 HH:MM:SS");
     assert_eq!(first.time_text().as_bytes()[2], b':');
 
-    buffer.append_system("编码", "[FreeFUI] 任务开始");
+    buffer.append_system("编码", "[ffmpegfreeui-rs] 任务开始");
     assert_eq!(buffer.version, 2);
     assert_eq!(buffer.structure_version, 0);
     let second = buffer.latest().expect("有日志").clone();
@@ -163,7 +163,7 @@ fn versions_increase_on_append_and_structure() {
 #[test]
 fn snapshot_modes_filter_correctly() {
     let mut buffer = LogBuffer::with_throttle(100, Duration::ZERO);
-    buffer.append_system("编码", "[FreeFUI] 任务开始");
+    buffer.append_system("编码", "[ffmpegfreeui-rs] 任务开始");
     buffer.append("编码", "Output #0, mp4, to 'out.mp4':", false);
     buffer.append(
         "编码",
@@ -176,7 +176,7 @@ fn snapshot_modes_filter_correctly() {
         "frame= 20 fps=25 q=23.0 size=2kB time=00:00:02.00 bitrate=100.0kbits/s speed=1x",
         false,
     );
-    buffer.append_system("二次编码 1/2", "[FreeFUI] 开始阶段：二次编码 1/2");
+    buffer.append_system("二次编码 1/2", "[ffmpegfreeui-rs] 开始阶段：二次编码 1/2");
     assert_eq!(buffer.len(), 6);
 
     assert_eq!(buffer.snapshot(LogMode::All).entries.len(), 6);
@@ -224,12 +224,12 @@ fn snapshot_modes_filter_correctly() {
     assert!(!buffer.text_for(LogMode::NonProgress).contains("frame="));
     assert!(buffer
         .text_for(LogMode::NonProgress)
-        .contains("[FreeFUI] 任务开始"));
+        .contains("[ffmpegfreeui-rs] 任务开始"));
 
     // 队列页底部日志行取最近一条非进度日志。
     assert_eq!(
         buffer.latest_non_progress().expect("有非进度日志").text,
-        "[FreeFUI] 开始阶段：二次编码 1/2"
+        "[ffmpegfreeui-rs] 开始阶段：二次编码 1/2"
     );
 
     // LogMode 的 3FUI 数值映射。
@@ -258,7 +258,10 @@ fn classification_and_highlight_spans() {
         classify_line("warning: deprecated pixel format used"),
         LineKind::Warning
     );
-    assert_eq!(classify_line("[FreeFUI] 任务开始"), LineKind::System);
+    assert_eq!(
+        classify_line("[ffmpegfreeui-rs] 任务开始"),
+        LineKind::System
+    );
     assert_eq!(
         classify_line("frame= 10 fps=25 time=00:00:01.00 bitrate=100.0kbits/s speed=1x"),
         LineKind::Progress
@@ -346,10 +349,15 @@ fn classification_and_highlight_spans() {
     assert!(has_span(&spans, line, TokenKind::Progress, "speed=1x"));
     assert_non_overlapping(&spans);
 
-    // `[FreeFUI]` 系统消息片段。
-    let line = "[FreeFUI] 执行：ffmpeg -hide_banner -y";
+    // `[ffmpegfreeui-rs]` 系统消息片段。
+    let line = "[ffmpegfreeui-rs] 执行：ffmpeg -hide_banner -y";
     let spans = highlight_spans(line);
-    assert!(has_span(&spans, line, TokenKind::System, "[FreeFUI]"));
+    assert!(has_span(
+        &spans,
+        line,
+        TokenKind::System,
+        "[ffmpegfreeui-rs]"
+    ));
     assert!(has_span(&spans, line, TokenKind::Option, "-hide_banner"));
     assert_non_overlapping(&spans);
 }

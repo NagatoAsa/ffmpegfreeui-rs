@@ -253,7 +253,7 @@ fn forward_events(
     match spawned {
         Ok(thread) => (receiver, Some(thread)),
         Err(error) => {
-            eprintln!("[FreeFUI] 警告：无法创建队列引擎 {stream} 行事件转发线程：{error}");
+            eprintln!("[ffmpegfreeui-rs] 警告：无法创建队列引擎 {stream} 行事件转发线程：{error}");
             (receiver, None)
         }
     }

@@ -2793,7 +2793,7 @@ mod tests {
                 quality: "CRF 23".to_owned(),
                 bitrate: String::new(),
                 remaining: String::new(),
-                latest_log: Some("[FreeFUI] 等待开始".to_owned()),
+                latest_log: Some("[ffmpegfreeui-rs] 等待开始".to_owned()),
             },
             TaskSummary {
                 name: "任务 B".to_owned(),
@@ -2837,7 +2837,7 @@ mod tests {
                 quality: String::new(),
                 bitrate: String::new(),
                 remaining: String::new(),
-                latest_log: Some("[FreeFUI] 等待开始".to_owned()),
+                latest_log: Some("[ffmpegfreeui-rs] 等待开始".to_owned()),
             },
             TaskSummary {
                 name: "任务 B".to_owned(),
