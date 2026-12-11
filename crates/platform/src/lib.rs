@@ -1,7 +1,8 @@
 //! FreeFUI 平台适配层：ffmpeg/ffprobe/ffplay 定位与能力探测、子进程控制、
-//! 系统监控（/proc、/sys）、路径与临时文件清理。
+//! 系统监控、路径与临时文件清理。
 //!
-//! Unix 特定实现走 `#[cfg(unix)]`；Windows 分支后续补齐（接口先留出，不影响 Linux 优先目标）。
+//! 跨平台：Linux 为主要开发验证平台，Windows 已实现平台集成，macOS 为实验性支持；
+//! 平台差异用 `#[cfg]` 隔离。
 
 pub mod cleanup;
 pub mod command;

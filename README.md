@@ -1,8 +1,11 @@
-# FreeFUI — Linux 优先的 FFmpeg 图形界面
+# FreeFUI — 跨平台 FFmpeg 图形界面
 
 FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFreeUI（3FUI）的 FFmpeg 图形界面，
-界面语言为**简体中文**，**Linux 优先、面向跨平台**。它把「加文件 → 调参数 → 存/取预设 → 加入队列 → 编码/监控」串成完整工作流，
+界面语言为**简体中文**，目标平台为 **Linux / Windows / macOS**。它把「加文件 → 调参数 → 存/取预设 → 加入队列 → 编码/监控」串成完整工作流，
 并内置预设、编码器数据库、队列管理、集成工具、媒体信息、性能监控与主题系统。
+
+**Linux** 是当前主要开发与实机验证平台；**Windows** 是一等支持目标（构建、平台集成、发布与问题修复优先）；
+**macOS** 为实验性支持、构建未签名。功能与验证差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
 
 > **项目性质**：FreeFUI 是 FFmpegFreeUI（3FUI）的**跨平台重实现**，由第三方开发者维护，**非原作者、非官方项目**。
 > 原项目仅面向 Windows + .NET WinForms，本项目因其跨平台支持不足，参考原项目公开源码与界面/交互行为，
@@ -56,7 +59,7 @@ FreeFUI 是一款开源桌面应用：用 **Rust + egui** 重新实现 FFmpegFre
 
 ## 构建
 
-要求：Rust stable（edition 2021）、Linux；有系统 C 工具链/`cc` 即可。普通开发机：
+要求：Rust stable（edition 2021）与系统 C 工具链（`cc`；Windows 使用 MSVC 构建工具）。普通开发机：
 
 ```bash
 cargo build --release -p freefui-app     # 产物：target/release/freefui
@@ -72,6 +75,9 @@ scripts/cargo.sh build --release -p freefui-app
 
 > 普通 Linux/Windows 开发机优先使用标准 Rust 工具链；`scripts/cargo.sh` 用于本机受限环境。
 > 构建缓存写入项目内（`.buildenv/`、`target/`，不提交 git）。
+>
+> 构建脚本（`scripts/*.sh`）以类 Unix shell 为前提；Windows 原生环境请使用等价的 `cargo` 命令，
+> 或使用 CI/交叉编译（测试与验收细节见 [docs/TESTING.md](docs/TESTING.md)）。
 
 ## 运行
 
@@ -165,9 +171,10 @@ git push origin v0.7.2
 ## 已知限制
 
 - **运行时依赖外部 FFmpeg**：不捆绑 FFmpeg，需用户自备；版本/组件差异会影响可用编码器与滤镜。
-- **平台支持**：**Linux**（x86_64 / arm64，X11/Wayland）为主验证平台；**Windows**（x86_64 / arm64）已实现
-  进程树终止（Job Object）、暂停/恢复（ntdll）、后台子进程隐藏控制台与资源管理器定位，单实例暂未实现（允许多开）；
-  **macOS**（arm64 / x86_64）为实验性支持且构建未签名。
+- **平台支持**：目标平台为 **Linux**（x86_64 / arm64）、**Windows**（x86_64 / arm64）、**macOS**（arm64 / x86_64，实验性、构建未签名）。
+  **Linux**（X11/Wayland）是当前主要开发与实机验证平台；**Windows** 是一等支持目标（构建、平台集成、发布与问题修复优先），
+  已实现 Job Object 进程树终止、ntdll 暂停/恢复、后台子进程隐藏控制台与资源管理器定位；单实例暂未实现（允许多开）。
+  功能与验证差异见 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)。
 - **文件选择器**：默认调用系统原生对话框（Linux 需 XDG Desktop Portal）；极简桌面可用内置选择器降级
   （`FREEFUI_INTERNAL_PICKER=1`）。
 - **Wayland 原生后端不支持从文件管理器拖拽文件**：请用「浏览文件/文件夹」「粘贴路径」，或切换 X11/XWayland。

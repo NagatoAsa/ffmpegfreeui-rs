@@ -49,15 +49,19 @@
    ./target/release/freefui --self-test <临时目录>
    ```
 4. 截图：使用中性数据目录（例如 `/tmp/freefui-public-data`，ffmpeg 用 `/usr/bin/ffmpeg`），
-   重拍 40 页深色 + 6 张浅色，避免泄露个人路径。
+   按截图脚本/矩阵清单重拍深色与浅色截图，避免泄露个人路径；页面与张数以当次脚本输出为准。
 5. 开发仓提交版本与文档，打 annotated tag：`git tag -a vX.Y.Z -m "FreeFUI vX.Y.Z ..."`。
 6. 同步公开发布仓（维护者操作，细节见内部发布记录）：
    - 公开仓与开发仓的对象格式不同，不能直接推送开发仓；
    - 从干净工作树导出**脱敏副本**（排除内部计划/研究/ledger、构建产物、开发工具等），
      在公开仓单独提交；
-   - 在公开仓提交上打 `vX.Y.Z` annotated tag，先推 `main` 再推 tag，Release CI 才会构建。
+   - 在公开仓提交上打 `vX.Y.Z` annotated tag，先推 `main` 再推 tag，Release CI 才会构建；
+   - 公开树**不包含**开发文档：`AGENTS.md`、`docs/DEVELOPMENT-CONSTITUTION.md`、内部评估报告/规格、
+     检查点/进度记录均不进入公开树；公开树只保留面向用户/贡献者的文档（README、CONTRIBUTING、
+     TESTING、MAINTAINING、FEATURE-MATRIX、LICENSE、SECURITY 等）。开发文档通过工作区或内部交接包传递。
 7. 等待 GitHub Actions：
-   - Release workflow 必须 8 个 job 全绿（版本校验 + 6 平台构建 + 发布），生成 12 个资产；
+   - Release workflow 全部 job 必须全绿（版本校验、各平台构建、发布），生成各平台产物与校验文件；
+     job/资产数以当次 workflow 输出为准；
    - CI 必须全绿（fmt / clippy / test + 跨目标 check）；
    - 下载 `linux-x86_64` 资产，核对 `.sha256` 与 `--version`。
 8. 清理临时构建目录（保留需要的数据目录/用户设置）。
@@ -68,7 +72,7 @@
 - 合并策略：squash-only，合并后删除分支。
 - `main` 保护：要求 CI 通过、禁止 force push/删除；发布 tag 不受影响。
 - Dependabot：Cargo 每周、GitHub Actions 每月，见 `.github/dependabot.yml`。
-- 公开前检查：README/截图/日志不含个人路径；不包含内部计划、研究文档与 ledger。
+- 公开前检查：README/截图/日志不含个人路径；不包含内部计划、研究文档、开发文档（AGENTS/宪法）与 ledger；公开文档相对链接有效。
 
 ## 5. 安全响应
 

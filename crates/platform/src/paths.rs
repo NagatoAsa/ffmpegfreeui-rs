@@ -1,12 +1,13 @@
-//! 路径相关平台功能（Task 19 / P1-B）：在文件管理器中定位文件。
+//! 路径相关平台功能（Task 19 / P1-B）：在文件管理器中定位/打开文件与目录。
+//! 跨平台：Linux 为主要开发验证平台，Windows 已实现平台集成，macOS 为实验性支持。
 //!
 //! - [`reveal_in_file_manager`]：单文件定位（打开所在目录，历史 API，行为不变）；
-//! - [`reveal_many`]：批量定位（上游 3FUI 6.6.0 P1-B 行为参考）：Linux 优先调用
+//! - [`reveal_many`]：批量定位（上游 3FUI 6.6.0 P1-B 行为参考）：Linux 下先尝试调用
 //!   `org.freedesktop.FileManager1.ShowItems`（`gdbus`/`dbus-send` 子进程，文件 URI
 //!   百分号编码）让文件管理器**多选高亮**；无 D-Bus / FileManager1 / 调用失败时
 //!   回退为按父目录去重后打开目录（`xdg-open`/`gio open`），并返回成功/失败明细。
 //!
-//! Windows 分支后续用 `explorer /select,` 实现（当前为 `todo!`，不阻塞 Linux 优先目标）。
+//! Windows 通过 `ShellExecuteW` 由系统外壳打开目录；其他平台回退打开目录。
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

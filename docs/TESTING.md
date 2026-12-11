@@ -787,7 +787,8 @@ cargo build --release -p freefui-app
 - core 逻辑 TDD；命令生成使用黄金快照（`crates/core/tests/golden/*.txt`）。
 - 真实 ffmpeg 相关测试必须环境变量门控（默认不跑），CI/普通 `cargo test` 不依赖外部程序。
 - 所有测试必须可在无网络、无 gcc、home 只读的环境下通过（依赖已预取/缓存）。
-- 纯文档改动无需跑真实 ffmpeg 用例，但仍需 `scripts/test.sh` 全绿。
+- 纯文档改动无需跑真实 ffmpeg 用例与全量代码门槛，至少检查 Markdown 相对链接与格式；
+  若同时修改脚本/配置/源码，再执行对应的 fmt/clippy/test/e2e 等适用门槛。
 
 ## 18. 调试/截图钩子（仅用于自动化验证，正常运行不触发）
 

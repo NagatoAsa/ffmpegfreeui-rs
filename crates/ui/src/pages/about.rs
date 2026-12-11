@@ -58,7 +58,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             widgets::wrapped_label(
                 ui,
                 "FreeFUI 通过调用外部 ffmpeg / ffprobe / ffplay 完成转码、探测与预览；界面使用 egui / eframe 渲染，\
-                 优先支持 Linux 桌面环境。原项目 FFmpegFreeUI 仅面向 Windows + .NET WinForms，本项目参考其公开源码与\
+                 支持 Linux、Windows 与 macOS 桌面运行。原项目 FFmpegFreeUI 仅面向 Windows + .NET WinForms，本项目参考其公开源码与\
                  界面/交互行为，用 Rust + egui 独立重写：不直接使用原项目代码，也不使用其 UI 架构（LakeUI）。\
                  本项目不捆绑 FFmpeg，也不包含原项目的界面框架或资源。",
                 theme.text,
@@ -138,7 +138,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 "GUI：egui / eframe / egui_extras 0.37，wgpu 渲染后端（MIT / Apache-2.0）。",
                 "Rust crates：serde / serde_json、regex、thiserror、sha2、image、libc、crossbeam-channel。",
                 "字体：HarmonyOS Sans SC Regular（华为，随应用捆绑）。",
-                "运行环境：Linux 优先；X11 与 Wayland 均可运行，文件拖放与截图在 X11 下验证。",
+                "运行环境：Linux / Windows / macOS（跨平台）；当前主要在 Linux（X11/Wayland）实机验证，Windows 为一等支持目标，macOS 为实验性支持。",
             ] {
                 widgets::wrapped_label(
                     ui,

@@ -658,7 +658,7 @@ fn send_group_signal(pgid: i32, signal: GroupSignal) -> Result<(), ProcessError>
     }
 }
 
-/// 启动真实子进程（Unix：独立进程组；Windows 后续用 Job Object）。
+/// 启动真实子进程（Unix：独立进程组）。
 #[cfg(unix)]
 fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     use std::os::unix::process::CommandExt;
