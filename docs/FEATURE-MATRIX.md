@@ -1,6 +1,6 @@
 # ffmpegfreeui-rs 功能矩阵
 
-本文件列出 ffmpegfreeui-rs（v0.9.0）已实现的功能、验证方式与已知差异。状态图例：
+本文件列出 ffmpegfreeui-rs（v0.9.1）已实现的功能、验证方式与已知差异。状态图例：
 **✅ 已实现并验证** · **🟡 部分实现 / 在途** · **⬜ 未实现** · **🔀 有意的行为差异**（平台/设计取舍）。
 
 相关文档：[README](../README.md) · [第三方声明](../THIRD-PARTY-NOTICES.md) · [截图目录](screenshots/)

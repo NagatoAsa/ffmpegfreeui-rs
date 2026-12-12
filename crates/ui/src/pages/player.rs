@@ -1,5 +1,5 @@
-//! 调试播放器页：按 3FUI `Form_v6_调试播放器` 的 849×638 布局，在页面内嵌视频画面 +
-//! ffplay 后台音频。
+//! 调试播放器页：沿用 3FUI `Form_v6_调试播放器` 的工具行/视频区结构，横向填满可用宽度，
+//! 在页面内嵌视频画面 + ffplay 后台音频。
 //!
 //! 布局/交互对齐（静态阅读上游 Designer/源码推断，独立实现，不复制代码与文案）：
 //! - 顶部 42 高工具行：左侧「打开」「关闭」两个 80×32 按钮（间距 10），右侧进度条占满
@@ -38,8 +38,7 @@ use crate::state::AppState;
 use crate::theme::{self, Theme};
 use crate::widgets;
 
-/// 3FUI `Form_v6_调试播放器` ClientSize 849×638：内容区限宽对齐，避免横向溢出。
-const MAX_PAGE_WIDTH: f32 = 849.0;
+/// 3FUI 工具行/视频区的结构语义；页面本身横向填满 CentralPanel 可用宽度，不再限宽 849。
 /// 工具行按钮宽 80（3FUI `MB_打开`/`MB_关闭` Size 80×32）。
 const TOOLBAR_BUTTON_WIDTH: f32 = 80.0;
 /// 工具行按钮间距 10（3FUI `JustEmptyControl` Width 10）。
@@ -224,9 +223,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let mut close_clicked = false;
     let mut commit_seek: Option<f64> = None;
 
-    // 3FUI `ModernPanel1.Padding=20` 由 CentralPanel 提供；这里只限制内容宽度并取消滚动。
-    // CentralPanel 的 Ui 已按面板宽度展开，`set_max_width` 不会缩小 `available_width`，
-    // 因此工具行/视频区的宽度都由下面显式给出（不再有第二套布局来源）。
+    // 3FUI `ModernPanel1.Padding=20` 由 CentralPanel 提供；这里横向填满可用宽度并取消滚动。
+    // CentralPanel 的 Ui 已按面板宽度展开，工具行/视频区都使用同一份内容宽度。
     let content_width = content_width(ui.available_width());
     ui.set_max_width(content_width);
     let progress_width = progress_bar_width(content_width);
@@ -285,12 +283,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 // 播放动作
 // ---------------------------------------------------------------------------
 
-/// 内容宽度：不超过 3FUI 客户区 849（页面本身已由 CentralPanel 提供 20 padding）。
+/// 内容宽度：横向填满可用宽度（页面本身已由 CentralPanel 提供 20 padding）。
 fn content_width(available_width: f32) -> f32 {
     if available_width.is_finite() {
-        available_width.clamp(1.0, MAX_PAGE_WIDTH)
+        available_width.max(1.0)
     } else {
-        MAX_PAGE_WIDTH
+        1.0
     }
 }
 
@@ -792,15 +790,14 @@ mod tests {
     }
 
     #[test]
-    fn content_width_is_capped_at_3fui_client_size() {
-        assert!((content_width(1600.0) - MAX_PAGE_WIDTH).abs() < f32::EPSILON);
-        assert!((content_width(MAX_PAGE_WIDTH) - MAX_PAGE_WIDTH).abs() < f32::EPSILON);
+    fn content_width_fills_available_width() {
+        assert!((content_width(1600.0) - 1600.0).abs() < f32::EPSILON);
+        assert!((content_width(849.0) - 849.0).abs() < f32::EPSILON);
         assert!((content_width(500.0) - 500.0).abs() < f32::EPSILON);
         assert!((content_width(0.0) - 1.0).abs() < f32::EPSILON);
-        // 进度条 = 849 - 80 - 10 - 80 - 10 = 669（3FUI Panel2 的 180..809 区间）。
-        assert!((progress_bar_width(MAX_PAGE_WIDTH) - 669.0).abs() < f32::EPSILON);
-        assert!((progress_bar_width(500.0) - 320.0).abs() < f32::EPSILON);
-        assert!((progress_bar_width(100.0) - 1.0).abs() < f32::EPSILON);
+        // 进度条 = 内容宽度 - 80 - 10 - 80 - 10；3FUI 原始 849 宽时仍为 669。
+        assert!((progress_bar_width(1600.0) - 1420.0).abs() < f32::EPSILON);
+        assert!((progress_bar_width(849.0) - 669.0).abs() < f32::EPSILON);
     }
 
     #[test]
