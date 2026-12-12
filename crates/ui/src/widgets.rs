@@ -21,7 +21,9 @@ use std::collections::VecDeque;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder, TableRow};
 
-use crate::events::{ConfirmDialog, ErrorDialog, ErrorGuide, NoticeSnoozeChoice, Notification};
+use crate::events::{
+    ConfirmDialog, ErrorDialog, ErrorGuide, MessageDialog, NoticeSnoozeChoice, Notification,
+};
 use crate::state::nav_filter_matches;
 use crate::theme::{self, Theme};
 
@@ -2355,6 +2357,41 @@ pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<boo
             ui.set_opacity(entrance);
             ui.set_width(460.0);
             modal_content(ui, &theme, &dialog.title, theme.error, &dialog.message);
+            modal_button_area(ui, &theme, |ui| {
+                if modal_button(ui, &theme, &dialog.confirm_text, true).clicked() {
+                    outcome = Some(true);
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        outcome = Some(false);
+    }
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        outcome = Some(false);
+    }
+    outcome
+}
+
+/// 绘制信息模态（`-test` 的「哔哔」；单「确定」，标题用强调色与 Critical 错误区分）。
+///
+/// 3FUI `功能/启动参数响应_v6.vb:43-44` 用 `MsgBox("哔哔", MsgBoxStyle.Information)`：
+/// 阻塞式信息框，因此这里用模态而不是浮动通知（审计 D-31）。
+pub fn show_message_modal(ctx: &egui::Context, dialog: &MessageDialog) -> Option<bool> {
+    let theme = theme::current(ctx);
+    let entrance = overlay_entrance(
+        ctx,
+        "message",
+        &format!("{}|{}", dialog.title, dialog.message),
+        theme.animation_open,
+    );
+    let mut outcome: Option<bool> = None;
+    let modal = egui::Modal::new(egui::Id::unique("ffmpegfreeui-rs-message-modal"))
+        .frame(modal_frame(&theme))
+        .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
+        .show(ctx, |ui| {
+            ui.set_opacity(entrance);
+            ui.set_width(460.0);
+            modal_content(ui, &theme, &dialog.title, theme.accent, &dialog.message);
             modal_button_area(ui, &theme, |ui| {
                 if modal_button(ui, &theme, &dialog.confirm_text, true).clicked() {
                     outcome = Some(true);

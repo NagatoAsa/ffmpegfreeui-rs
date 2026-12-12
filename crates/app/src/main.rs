@@ -5,7 +5,8 @@
 //! - `-i <文件>` + `--preset-file <预设>`：加入编码队列的预设任务；
 //! - `-ffmpeg <参数...>`：独立命令行任务（去掉开头 ffmpeg 可执行名）；
 //! - `--in-point` / `--out-point`：写参数面板并强制粗剪；
-//! - `-test`：测试弹窗；`fullscreen`：全屏启动。
+//! - `-test`：阻塞式信息模态「哔哔」（3FUI `MsgBox(..., Information)`）；
+//! - `fullscreen`：无边框最大化启动（3FUI `FormBorderStyle.None` + `WindowState.Maximized`）。
 //!
 //! 队列引擎（Task 23/31a）：启动时由 [`queue_wiring::QueueRuntime`] 接入 `AppBus`；
 //! 启动恢复由引擎静默完成（W3-4：`QueueTasks.json` → 断开判定/旧缓存迁移，无用户提示）；
@@ -96,6 +97,8 @@ fn main() -> ExitCode {
     // 否则第二实例在等待转发应答（最长 2s）期间，引擎 startup 的 500ms 去抖保存会与
     // 主实例并发写/删 `QueueTasks.json`；Forwarded 分支转发参数后立即退出、不启动引擎。
     let screenshot_mode = cli.screenshot.is_some();
+    // 3FUI `ApplicationEvents.vb:52-55`：`fullscreen` 只在首启生效（无边框最大化）。
+    let fullscreen = startup.fullscreen;
     let instance_enabled = should_use_single_instance(screenshot_mode);
     let single_instance = acquire_single_instance(instance_enabled, &raw_args);
     if single_instance.exit_now {
@@ -171,12 +174,19 @@ fn main() -> ExitCode {
     if let Some(listener) = single_instance.listener {
         workers.push(spawn_single_instance_dispatch(listener, app_bus.clone()));
     }
-    // 启动 UI（既有 CLI/截图行为保持不变）。
+    // 启动 UI（既有 CLI/截图行为保持不变；新增 fullscreen 启动参数）。
     let data_root = paths.root.clone();
-    let result = match cli.page {
-        Some(page) => ffmpegfreeui_rs_ui::run_app_with_page(data_root, cli.screenshot, Some(page)),
-        None => ffmpegfreeui_rs_ui::run_app(data_root, cli.screenshot),
-    };
+    let result = ffmpegfreeui_rs_ui::run_app_with_options(
+        data_root,
+        cli.screenshot,
+        cli.page.clone(),
+        fullscreen,
+    );
+
+    // 系统休眠抑制兜底释放：UI 正常退出已在 `finish_quit` / `on_exit` 调用 shutdown；
+    // 截图自动关闭或平台提前结束事件循环等路径在此再兜底一次，避免遗留
+    // `systemd-inhibit` / `caffeinate` 子进程让系统一直无法休眠（幂等）。
+    ffmpegfreeui_rs_platform::power::shutdown();
 
     // UI 退出：按 3FUI `FormClosing`（`其他初始化.vb:135-179`）语义收尾，顺序对齐源码：
     // - `:151` 立即保存队列（失败可取消退出）：由 UI 退出拦截流程调用
@@ -185,7 +195,7 @@ fn main() -> ExitCode {
     //   （停调度/停读管道/不杀子进程/立即保存；无运行任务时等价「保存后退出」），
     //   不触发 WaitRunning（旧 wait 会改写 Pending 的 allow_auto_start，3FUI FormClosing 不改任务字段）；
     // - `:161` 保存设置（UI 已保存，main 仅文件缺失兜底）；
-    // - `:163` 停止 ffplay/mpv 外部播放器。
+    // - `:163` 停止调试播放器进程（ffmpeg 视频 / ffplay 音频）。
     let had_running_or_paused = queue_runtime
         .as_ref()
         .is_some_and(|runtime| runtime.queue.has_running_or_paused());
@@ -209,10 +219,10 @@ fn main() -> ExitCode {
         }
     }
     // 3FUI `其他初始化.vb:163`：`If Form_v6_调试播放器.ffplayHandle <> IntPtr.Zero Then 停止()`
-    // （源码顺序在保存设置之后）：停止 ffplay/mpv 外部播放器进程组，避免退出后残留窗口。
-    let stopped_players = stop_external_players();
+    // （源码顺序在保存设置之后）：停止调试播放器进程组，避免退出后残留窗口。
+    let stopped_players = stop_debug_player();
     if stopped_players > 0 {
-        eprintln!("[ffmpegfreeui-rs] 已关闭外部播放器（{stopped_players} 个）");
+        eprintln!("[ffmpegfreeui-rs] 已关闭调试播放器（{stopped_players} 个）");
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -298,12 +308,12 @@ fn start_queue_engine_if_allowed(
     }
 }
 
-/// 3FUI `其他初始化.vb:163`：退出时停止 ffplay/mpv 外部播放器（幂等）。
+/// 3FUI `其他初始化.vb:163`：退出时停止调试播放器（幂等）。
 ///
 /// 播放器进程句柄由 `ffmpegfreeui_rs_ui::pages::player` 静态持有（UI 侧
 /// `shutdown_player_process()`：停止读管道、`terminate_tree(1s)` 终止进程组）；
-/// 返回实际停止的播放器数量（没有外部播放器时为 0）。
-fn stop_external_players() -> usize {
+/// 返回实际停止的播放器数量（没有调试播放器时为 0）。
+fn stop_debug_player() -> usize {
     ffmpegfreeui_rs_ui::pages::player::shutdown_player_process()
 }
 
@@ -343,12 +353,13 @@ fn dispatch_startup_args(app_bus: &AppBus, startup: cli::StartupArgs, source: &s
         startup.summary()
     );
     if startup.test_dialog {
-        // 3FUI `-test` 弹「哔哔」；这里转成 UI 通知事件（UI 未接线时写日志）。
-        eprintln!("[ffmpegfreeui-rs][启动参数] -test：哔哔");
-        app_bus.notice(NoticeLevel::Info, "哔哔（-test 测试弹窗）");
-    }
-    if startup.fullscreen {
-        eprintln!("[ffmpegfreeui-rs][调试] fullscreen 启动参数待窗口全屏接线后生效");
+        // 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox("哔哔", MsgBoxStyle.Information)` 是
+        // 阻塞式信息框；这里投递信息模态事件（UI 启动后显示，单「确定」）。
+        eprintln!("[ffmpegfreeui-rs][启动参数] -test：哔哔（信息模态）");
+        app_bus.send_event(bus::AppEvent::ShowInfoDialog {
+            title: ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned(),
+            message: "哔哔".to_owned(),
+        });
     }
     if app_bus.submit_startup_args(startup) {
         eprintln!(
@@ -429,6 +440,9 @@ fn log_app_event(event: &bus::AppEvent) {
             }
             _ => {}
         },
+        bus::AppEvent::ShowInfoDialog { title, message } => {
+            eprintln!("[ffmpegfreeui-rs][信息模态] {title}：{message}");
+        }
         bus::AppEvent::ShutdownRequested => {
             eprintln!("[ffmpegfreeui-rs][调试] 收到退出请求事件");
         }
@@ -581,12 +595,16 @@ mod tests {
             app_bus.try_recv_command(),
             Some(bus::AppCommand::HandleStartupArgs(_))
         ));
-        // -test 会额外产生一条通知事件，随后是启动参数事件。
-        let mut saw_notice = false;
+        // -test 会额外产生一条信息模态事件（3FUI MsgBox Information），随后是启动参数事件。
+        let mut saw_info_dialog = false;
         let mut saw_startup = false;
         while let Some(event) = app_bus.try_recv_event() {
             match event {
-                AppEvent::Notice { .. } => saw_notice = true,
+                AppEvent::ShowInfoDialog { title, message } => {
+                    assert_eq!(title, ffmpegfreeui_rs_core::PRODUCT_NAME);
+                    assert_eq!(message, "哔哔");
+                    saw_info_dialog = true;
+                }
                 AppEvent::StartupArgsReceived(args) => {
                     assert_eq!(args, startup);
                     saw_startup = true;
@@ -594,7 +612,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_notice && saw_startup);
+        assert!(
+            saw_info_dialog && saw_startup,
+            "-test 应产生阻塞式信息模态事件而不是通知"
+        );
     }
 
     #[test]
@@ -648,12 +669,12 @@ mod tests {
         );
     }
 
-    /// W3-4 / 3FUI `其他初始化.vb:163`：退出时停止外部播放器；无播放器时返回 0 且幂等、不 panic。
+    /// W3-4 / 3FUI `其他初始化.vb:163`：退出时停止调试播放器；无播放器时返回 0 且幂等、不 panic。
     #[test]
-    fn stop_external_players_returns_zero_without_player_and_is_idempotent() {
-        assert_eq!(stop_external_players(), 0, "无外部播放器时应返回 0");
+    fn stop_debug_player_returns_zero_without_player_and_is_idempotent() {
+        assert_eq!(stop_debug_player(), 0, "无调试播放器时应返回 0");
         assert_eq!(
-            stop_external_players(),
+            stop_debug_player(),
             0,
             "重复调用必须幂等（未持有播放器进程时不 panic）"
         );

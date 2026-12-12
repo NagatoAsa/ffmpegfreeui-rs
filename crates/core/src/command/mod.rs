@@ -201,6 +201,9 @@ pub fn generate_plan_with_options(
 }
 
 /// FFprobe 获取时长命令（3FUI 固定形式）。
+///
+/// `needs_duration = false`：本阶段本身就是“获取时长”的实现，不再要求外层先取得时长
+/// （审计 A-13；该字段此前误置 true，仅透传到 `needs_media_duration` 且无消费方）。
 pub fn probe_duration_command(input: &Path) -> GeneratedStage {
     let input_text = input.to_string_lossy().into_owned();
     let display = format!(
@@ -211,7 +214,7 @@ pub fn probe_duration_command(input: &Path) -> GeneratedStage {
         CommandStage::ProbeDuration,
         ProcessProgram::Ffprobe,
         display,
-        true,
+        false,
         "获取媒体总时长",
     )
 }
@@ -801,7 +804,11 @@ mod tests {
         assert!(plan.stages[0]
             .display
             .starts_with("-v error -show_entries format=duration"));
-        assert!(plan.stages[0].needs_duration);
+        // A-13：probe 阶段本身即“获取时长”，不应再要求外层提供时长。
+        assert!(
+            !plan.stages[0].needs_duration,
+            "FFprobe 获取时长阶段 needs_duration 必须为 false"
+        );
         let normal = &plan.stages[1].display;
         assert!(normal.contains("-ss 00:00:10"), "{normal}");
         assert!(normal.contains("-t 10"), "{normal}");

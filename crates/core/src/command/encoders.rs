@@ -11,8 +11,7 @@
 //! 纯函数：全部返回 `Vec<String>` 命令片段（每个片段是用空格分隔的完整参数，例如
 //! `-c:v:0 libx264`、`-crf:v:0 23`），由 Task 15 总装按九桶顺序拼接。
 //!
-//! TODO(naming)：`quote_windows`/占位符等工具在 Task 8 的 `command::naming`（core-model-dev
-//! 负责）；本模块暂用局部 `quote_3fui` 复刻 3FUI `Q()`，待 naming 就绪后替换。
+//! 引号规则复用 `command::args::quote_windows`（3FUI `Q()` 语义）。
 
 use std::path::Path;
 
@@ -90,9 +89,8 @@ pub fn decode_args(preset: &PresetV6) -> Vec<String> {
         "-hwaccel_output_format",
         &preset.decode_data_format,
     );
-    if !preset.decode_hw_param_name.trim().is_empty()
-        && !preset.decode_hw_param_value.trim().is_empty()
-    {
+    // A-14：3FUI `生成解码参数` 的硬件参数对用 `<> ""` 判空（不 trim）；保持同样的边缘语义。
+    if !preset.decode_hw_param_name.is_empty() && !preset.decode_hw_param_value.is_empty() {
         parts.push(format!(
             "{} {}",
             normalize_ffmpeg_param(&preset.decode_hw_param_name),
@@ -600,9 +598,12 @@ fn push_simple_selector_param(
     ));
 }
 
-/// 写简单参数（无流选择器）；值为空则跳过。
+/// 写无选择器的参数（VB `生成解码参数` 片段）：参数名/值为**空串**才跳过。
+///
+/// A-14：3FUI 该处用 `<> ""` 判空（不 trim），纯空格值会原样写出；与
+/// [`push_encoder_param`]（VB `添加编码器参数` 用 `String.IsNullOrWhiteSpace`）不同。
 fn push_simple_param(parts: &mut Vec<String>, param_name: &str, value: &str) {
-    if param_name.trim().is_empty() || value.trim().is_empty() {
+    if param_name.is_empty() || value.is_empty() {
         return;
     }
     parts.push(format!("{} {}", normalize_ffmpeg_param(param_name), value));
@@ -621,13 +622,8 @@ fn push_encoder_param(parts: &mut Vec<String>, param_name: &str, value: &str, ta
 }
 
 /// 复刻 3FUI `Q()`：`<...>` 占位符原样；其余加双引号且只转义 `"`。
-///
-/// TODO(naming)：Task 8 的 `command::naming::quote_windows` 就绪后替换。
 fn quote_3fui(value: &str) -> String {
-    if value.starts_with('<') && value.ends_with('>') {
-        return value.to_owned();
-    }
-    format!("\"{}\"", value.replace('"', "\\\""))
+    crate::command::args::quote_windows(value)
 }
 
 /// 规范命令行换行（VB `规范命令行换行`）：去首尾空白、CR/LF 折叠为空格。
@@ -1233,6 +1229,25 @@ mod tests {
         assert_eq!(
             decode_args(&preset),
             vec!["-threads 4", "-hwaccel_output_format cuda"]
+        );
+
+        // A-14：3FUI `生成解码参数` 用 `<> ""` 判空（不 trim），纯空格值原样写出；
+        // 纯空格解码器不会静默变成“自动”。此处锁定与 3FUI 一致的边缘语义。
+        let mut whitespace = PresetV6::default();
+        whitespace.decode_decoder = " ".to_owned();
+        whitespace.decode_cpu_threads = "  ".to_owned();
+        whitespace.decode_data_format = "\t".to_owned();
+        whitespace.decode_hw_param_name = " hwaccel_device".to_owned();
+        whitespace.decode_hw_param_value = " ".to_owned();
+        assert_eq!(
+            decode_args(&whitespace),
+            vec![
+                "-hwaccel  ",
+                "-threads   ",
+                "-hwaccel_output_format \t",
+                "-hwaccel_device  ",
+            ],
+            "纯空格值应与 3FUI 一样原样写出，而不是被 trim 掉"
         );
     }
 

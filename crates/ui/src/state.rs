@@ -17,7 +17,8 @@ use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
 use crate::benchmark::BenchmarkState;
 use crate::events::{
-    ConfirmAction, ConfirmDialog, ErrorDialog, ErrorGuide, Notification, NotificationLevel,
+    ConfirmAction, ConfirmDialog, ErrorDialog, ErrorGuide, MessageDialog, Notification,
+    NotificationLevel,
 };
 use crate::pages::preset_panel::stream_selector::StreamSelectorState;
 use crate::pages::queue::{
@@ -47,7 +48,7 @@ pub enum Page {
     ParameterPanel,
     /// ffprobe 媒体信息。
     Probe,
-    /// ffplay 调试播放器。
+    /// 调试播放器（内嵌画面 + ffplay 后台音频）。
     Player,
     /// 性能监控。
     Monitor,
@@ -103,7 +104,7 @@ impl Page {
             Page::Prepare => "准备文件",
             Page::ParameterPanel => "参数面板",
             Page::Probe => "ffprobe 媒体信息",
-            Page::Player => "ffplay 调试播放器",
+            Page::Player => "调试播放器",
             Page::Monitor => "性能监控",
             Page::Tools => "集成工具",
             Page::Settings => "软件设置",
@@ -779,6 +780,8 @@ pub struct AppState {
     pub confirm: Option<ConfirmDialog>,
     /// Critical 错误模态（阻塞式，单「确定」；空 = 不显示）。
     pub error_dialog: Option<ErrorDialog>,
+    /// 信息模态（阻塞式，单「确定」；`-test` 的「哔哔」；空 = 不显示）。
+    pub message_dialog: Option<MessageDialog>,
     /// 报错新手引导模态（单条；3 个免打扰档 + 关闭；空 = 不显示）。
     ///
     /// 同类提示去重：已有引导未关闭时不再压入新的（并发任务失败不刷屏）。
@@ -856,6 +859,7 @@ impl AppState {
             notifications: VecDeque::new(),
             confirm: None,
             error_dialog: None,
+            message_dialog: None,
             notice_guide: None,
             settings_save_anchor: None,
             demo: WidgetsDemoState::default(),
@@ -1127,6 +1131,16 @@ impl AppState {
     /// 关闭错误模态（点击「确定」/Esc/点击遮罩后调用）。
     pub fn dismiss_error_dialog(&mut self) {
         self.error_dialog = None;
+    }
+
+    /// 展示阻塞式信息模态（`-test` 的「哔哔」；标题/正文由调用方逐字传入）。
+    pub fn show_message_dialog(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.message_dialog = Some(MessageDialog::new(title, message));
+    }
+
+    /// 关闭信息模态。
+    pub fn dismiss_message_dialog(&mut self) {
+        self.message_dialog = None;
     }
 
     /// 展示报错新手引导（已永久/定时免打扰，或已有一条引导未关闭时忽略）；返回是否展示。
@@ -1449,6 +1463,20 @@ mod tests {
         assert_eq!(dialog.confirm_text, "确定");
         state.dismiss_error_dialog();
         assert!(state.error_dialog.is_none());
+    }
+
+    #[test]
+    fn message_dialog_show_and_dismiss() {
+        // D-31：`-test` 的「哔哔」用阻塞式信息模态（3FUI MsgBox Information）。
+        let mut state = state();
+        assert!(state.message_dialog.is_none());
+        state.show_message_dialog("ffmpegfreeui-rs", "哔哔");
+        let dialog = state.message_dialog.clone().expect("应显示信息模态");
+        assert_eq!(dialog.title, "ffmpegfreeui-rs");
+        assert_eq!(dialog.message, "哔哔");
+        assert_eq!(dialog.confirm_text, "确定");
+        state.dismiss_message_dialog();
+        assert!(state.message_dialog.is_none());
     }
 
     #[test]

@@ -49,6 +49,10 @@ impl AppUiEventSink {
             AppEvent::StartupArgsReceived(startup) => self.push(AppUiEvent::StartupArgsReceived {
                 summary: startup.summary(),
             }),
+            AppEvent::ShowInfoDialog { title, message } => self.push(AppUiEvent::ShowInfoDialog {
+                title: title.clone(),
+                message: message.clone(),
+            }),
             AppEvent::ShutdownRequested => self.push(AppUiEvent::ShutdownRequested {
                 reason: String::new(),
             }),
@@ -127,6 +131,10 @@ mod tests {
         });
         let startup = parse_startup_args(&["-i".to_owned(), "a.mkv".to_owned()]);
         sink.push_app_event(&AppEvent::StartupArgsReceived(startup));
+        sink.push_app_event(&AppEvent::ShowInfoDialog {
+            title: "ffmpegfreeui-rs".to_owned(),
+            message: "哔哔".to_owned(),
+        });
         sink.push_app_event(&AppEvent::ShutdownRequested);
         // Queue 事件不属于 UI sink 子集（由队列页桥/AppBus 消费）。
         sink.push_app_event(&AppEvent::Queue(
@@ -143,6 +151,13 @@ mod tests {
             sink.try_recv(),
             Some(AppUiEvent::StartupArgsReceived { .. })
         ));
+        match sink.try_recv() {
+            Some(AppUiEvent::ShowInfoDialog { title, message }) => {
+                assert_eq!(title, "ffmpegfreeui-rs");
+                assert_eq!(message, "哔哔");
+            }
+            other => panic!("应转发信息模态事件：{other:?}"),
+        }
         assert!(matches!(
             sink.try_recv(),
             Some(AppUiEvent::ShutdownRequested { .. })

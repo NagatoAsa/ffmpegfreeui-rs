@@ -493,7 +493,9 @@ pub static DARK: Palette = Palette {
     tab_strip_bg: c(48, 48, 48),
     tab_strip_bg_secondary: c(36, 36, 36),
     tab_content_bg: c(36, 36, 36),
-    tab_item_selected_bg: c(80, 80, 80),
+    // 3FUI Designer 覆盖 `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`
+    // （#50C8C8C8，深浅色主题一致；审计 D-27）。
+    tab_item_selected_bg: ca(200, 200, 200, 80),
     tab_item_hover_bg: c(64, 64, 64),
     tab_text: c(192, 192, 192),
     tab_text_selected: c(255, 255, 255),
@@ -686,7 +688,9 @@ pub static LIGHT: Palette = Palette {
     tab_strip_bg: c(220, 234, 247),
     tab_strip_bg_secondary: c(236, 243, 250),
     tab_content_bg: c(255, 255, 255),
-    tab_item_selected_bg: c(214, 222, 230),
+    // 3FUI Designer 覆盖 `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`
+    // （#50C8C8C8，深浅色主题一致；审计 D-27）。
+    tab_item_selected_bg: ca(200, 200, 200, 80),
     tab_item_hover_bg: c(223, 237, 247),
     tab_text: c(55, 55, 55),
     tab_text_selected: c(55, 55, 55),
@@ -1935,6 +1939,19 @@ mod tests {
         );
         assert_eq!(theme.log_error, egui::Color32::from_rgb(0xA3, 0x26, 0x1E));
         assert_eq!(theme.chart_line_width, 2.0);
+    }
+
+    #[test]
+    fn nav_selected_fill_matches_3fui_tab_item_selected_back_color() {
+        // D-27：3FUI FormMain/参数面板/设置/集成工具 Designer 均覆盖
+        // `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`（#50C8C8C8，非 LakeUI 默认
+        // #FF505050），深浅色主题一致；导航项选中填充使用该 token。
+        let expected = egui::Color32::from_rgba_unmultiplied(200, 200, 200, 80);
+        assert_eq!(DARK.tab_item_selected_bg, expected);
+        assert_eq!(LIGHT.tab_item_selected_bg, expected);
+        assert_eq!(Theme::dark().tab_item_selected_bg, expected);
+        assert_eq!(Theme::light().tab_item_selected_bg, expected);
+        assert_eq!(DARK.tab_item_selected_bg.a(), 80, "alpha 80（#50C8C8C8）");
     }
 
     #[test]

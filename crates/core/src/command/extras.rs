@@ -9,8 +9,7 @@
 //! 由 Task 15 总装在九桶「额外输入 / 输出前」位置使用；序号重排由总装按是否补默认
 //! 主视频/字幕决定。
 //!
-//! TODO(naming)：`Q()`/占位符/路径工具在 Task 8 的 `command::naming`（core-model-dev
-//! 负责）；本模块暂用局部 helper 复刻，待 naming 就绪后替换。
+//! 引号规则复用 `command::args::quote_windows`；元数据/占位符 helper 留在本模块。
 
 use std::path::Path;
 
@@ -395,13 +394,8 @@ fn optional_input_stream_map(stream: &str) -> String {
 }
 
 /// 复刻 3FUI `Q()`：`<...>` 占位符原样；其余加双引号且只转义 `"`。
-///
-/// TODO(naming)：Task 8 的 `command::naming::quote_windows` 就绪后替换。
 fn quote_3fui(value: &str) -> String {
-    if value.starts_with('<') && value.ends_with('>') {
-        return value.to_owned();
-    }
-    format!("\"{}\"", value.replace('"', "\\\""))
+    crate::command::args::quote_windows(value)
 }
 
 /// 复刻 3FUI `QMetadata()`：空 → `""`；含空白/引号/反斜杠 → `Q()`；否则原样。
@@ -420,8 +414,7 @@ fn quote_metadata(value: &str) -> String {
 
 /// 复刻 3FUI `应用自定义参数通配字符串`（10 个占位符按固定顺序替换）。
 ///
-/// TODO(naming)：占位符实现归 Task 8 `command::naming::Placeholders`；本模块暂用局部实现，
-/// 转译模式（Settings 级）由调用方在传入路径前处理。
+/// 本模块局部实现；转译模式（Settings 级）由调用方在传入路径前处理。
 fn apply_placeholders(value: &str, input: &str, output: &str) -> String {
     let input_is_placeholder = is_input_placeholder(input);
     let input_without_extension = if input_is_placeholder {

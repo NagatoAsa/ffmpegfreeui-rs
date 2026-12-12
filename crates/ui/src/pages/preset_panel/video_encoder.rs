@@ -81,8 +81,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui,
                 RowLabel::new("媒体类型").tooltip("视频：常规编码；图片：单帧图片编码器"),
                 |ui| {
+                    // B-27 / 6.6.8 C14：媒体类型首项为空（3FUI 下拉不显示「未选择」）。
                     let options = [
-                        (VideoEncoderType::NotSelected, "未选择"),
+                        (VideoEncoderType::NotSelected, ""),
                         (VideoEncoderType::Video, "视频"),
                         (VideoEncoderType::Image, "图片"),
                     ];
@@ -266,24 +267,47 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 图片质量（仅图片编码器，先于通用设置）+ 通用设置（C14） ----
         widgets::param_flat_card(ui, |ui| {
-            if let Some(data) = encoder_data {
-                if let Some(picture_quality) = &data.picture_quality {
-                    widgets::param_group_title(ui, "图片质量");
-                    widgets::labeled_row(
-                        ui,
-                        RowLabel::new("图片编码器质量值")
-                            .param(&picture_quality.arg)
-                            .tooltip(&picture_quality.range_help),
-                        |ui| {
-                            widgets::text_field(
+            // C17：编码器类型 = 图片且数据库图片质量参数名非空时才显示本面板。
+            if state.preset.video_encoder_type == VideoEncoderType::Image {
+                if let Some(data) = encoder_data {
+                    if let Some(picture_quality) = &data.picture_quality {
+                        if !picture_quality.arg.trim().is_empty() {
+                            widgets::param_group_title(ui, "图片质量");
+                            widgets::labeled_row(
                                 ui,
-                                "picture-quality",
-                                &mut state.preset.video_encoder_image_quality,
-                                &picture_quality.default,
-                                220.0,
+                                RowLabel::new("图片编码器质量值")
+                                    .param(&picture_quality.arg)
+                                    .tooltip(&picture_quality.range_help),
+                                |ui| {
+                                    // 水印 = 数据库默认值（空则参数名，3FUI `更新图片质量输入`）。
+                                    let water = if picture_quality.default.is_empty() {
+                                        picture_quality.arg.trim()
+                                    } else {
+                                        picture_quality.default.as_str()
+                                    };
+                                    widgets::text_field(
+                                        ui,
+                                        "picture-quality",
+                                        &mut state.preset.video_encoder_image_quality,
+                                        water,
+                                        220.0,
+                                    );
+                                    // B-28 / C17：输入框右侧常驻说明「参数名：值范围说明」。
+                                    ui.add_space(8.0);
+                                    widgets::wrapped_label(
+                                        ui,
+                                        format!(
+                                            "{}：{}",
+                                            picture_quality.arg.trim(),
+                                            picture_quality.range_help
+                                        ),
+                                        theme.text_secondary,
+                                        theme.font_small,
+                                    );
+                                },
                             );
-                        },
-                    );
+                        }
+                    }
                 }
             }
             widgets::param_group_title(ui, "通用设置");
@@ -292,6 +316,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 render_param_combo(
                     ui,
                     "编码预设",
+                    "-preset",
                     &data.preset,
                     &mut state.preset.video_encoder_preset,
                     &mut modified,
@@ -299,6 +324,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 render_param_combo(
                     ui,
                     "配置文件",
+                    "-profile",
                     &data.profile,
                     &mut state.preset.video_encoder_profile,
                     &mut modified,
@@ -306,6 +332,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 render_param_combo(
                     ui,
                     "场景优化",
+                    "-tune",
                     &data.tune,
                     &mut state.preset.video_encoder_tune,
                     &mut modified,
@@ -751,23 +778,29 @@ fn copy_line_hint(ui: &mut egui::Ui, state: &AppState) {
 }
 
 /// 渲染 `-preset` / `-profile` / `-tune` 一类下拉（含「空」选项）。
+///
+/// B-29：3FUI 的「通用设置」三行常驻（`清空编码器参数` 把 `PrefixText` 固定为
+/// `-preset/-profile/-tune`）；编码器没有对应候选时保留空下拉，不隐藏整行。
+/// `fallback_param` 是数据库参数名为空时行标签显示的前缀。
 fn render_param_combo(
     ui: &mut egui::Ui,
     label: &str,
+    fallback_param: &str,
     params: &ffmpegfreeui_rs_core::encoder::ParamList,
     value: &mut String,
     modified: &mut bool,
 ) {
-    if params.arg.is_empty() || params.values.is_empty() {
-        // 该编码器没有此类参数：不渲染空行，减少噪音。
-        return;
-    }
+    let param = if params.arg.trim().is_empty() {
+        fallback_param
+    } else {
+        params.arg.as_str()
+    };
     let mut items: Vec<&str> = vec![""];
     items.extend(params.values.iter().map(String::as_str));
     widgets::labeled_row(
         ui,
         RowLabel::new(label)
-            .param(&params.arg)
+            .param(param)
             .tooltip(&params.range_help),
         |ui| {
             let mut selected = value.clone();
@@ -936,6 +969,86 @@ mod tests {
         assert_eq!((RESOLUTIONS[0].width, RESOLUTIONS[0].height), (1280, 720));
         assert_eq!((RESOLUTIONS[3].width, RESOLUTIONS[3].height), (2560, 1440));
         assert_eq!((RESOLUTIONS[5].width, RESOLUTIONS[5].height), (7680, 4320));
+    }
+
+    fn render_image_encoder_texts() -> Vec<String> {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-image-encoder-render-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let mut state = AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(&root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        );
+        state.preset.video_encoder_type = VideoEncoderType::Image;
+        state.preset.video_encoder_category = "PNG".to_owned();
+        state.preset.video_encoder_codec = "png".to_owned();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| render(&mut state, ui, &cmd_tx));
+            texts = rendered_texts(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    #[test]
+    fn image_quality_panel_shows_param_and_range_label() {
+        // B-28 / C17：图片质量输入框右侧常驻「参数名：值范围说明」；水印为数据库默认值。
+        let texts = render_image_encoder_texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "-compression_level：压缩强度：0=最快，9=体积最小"),
+            "图片质量行应显示参数名：值范围说明：{texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "图片质量"),
+            "应显示图片质量分组：{texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "6"),
+            "水印/值应为数据库默认值 6：{texts:#?}"
+        );
+    }
+
+    #[test]
+    fn empty_encoder_param_lists_keep_empty_dropdowns() {
+        // B-29：PNG 没有预设/配置文件/场景优化候选时，3FUI 仍保留三行空下拉，
+        // 行标签前缀固定 -preset/-profile/-tune；不再整行隐藏。
+        let texts = render_image_encoder_texts();
+        for label in ["编码预设", "配置文件", "场景优化"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "通用设置应保留「{label}」行：{texts:#?}"
+            );
+        }
+        for param in ["-preset", "-profile", "-tune"] {
+            assert!(
+                texts.iter().any(|text| text == param),
+                "行标签应显示前缀「{param}」：{texts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_type_first_option_is_blank() {
+        // B-27 / C14：媒体类型首项为空，不再显示「未选择」。
+        let texts = render_image_encoder_texts();
+        assert!(
+            !texts.iter().any(|text| text == "未选择"),
+            "媒体类型下拉不应再有「未选择」占位：{texts:#?}"
+        );
     }
 
     #[test]

@@ -5,8 +5,9 @@
 //!   主题/缩放/动画立即重新应用（System 读取 egui 系统主题信号）；标题栏状态每帧读取设置。
 //! - **自动保存与运行时重载**：任一控件变化后 1.2 秒静默期结束自动发送
 //!   [`UiCommand::SaveSettings`]（应用层原子写入 Settings.json），页脚也提供「立即保存」；
-//!   保存前执行 [`ffmpegfreeui_rs_core::settings::Settings::validate_and_fix`] 修正非法路径/并发/
-//!   刷新间隔/日志保留档位；保存成功后 `ui::app` 调用
+//!   保存前执行 [`ffmpegfreeui_rs_core::settings::Settings::validate_and_fix`] 归一化并发/
+//!   刷新间隔/日志保留档位，并对当前不可用的 ffmpeg 路径给出提示（**不静默清空**，审计 D-19）；
+//!   保存成功后 `ui::app` 调用
 //!   [`reload_queue_settings`]，经全局队列桥把设置下发给 `QueueWiring::reload_settings`
 //!   （队列引擎/日志无需重启即时生效，审计 D-16）。
 //! - **ffmpeg 能力**：展示 `AppState` 中由后台线程探测出的 `FfmpegCapabilities`，
@@ -341,9 +342,6 @@ struct SaveOutcome {
 
 fn save_footer(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) -> SaveOutcome {
     let theme = state.theme;
-    let dirty = ui
-        .ctx()
-        .data(|data| data.get_temp::<f64>(egui::Id::unique(DIRTY_KEY)).is_some());
     ui.add_space(8.0);
     let mut outcome = SaveOutcome {
         changed: false,
@@ -362,12 +360,6 @@ fn save_footer(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiComman
             if reprobe.clicked() {
                 state.info_at(reprobe.rect, "正在重新探测 ffmpeg 能力…");
                 let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
-            }
-            ui.add_space(8.0);
-            if dirty {
-                widgets::chip(ui, "有未保存改动 · 1.2 秒后自动保存", theme.warning);
-            } else {
-                widgets::chip(ui, "已保存", theme.success);
             }
         });
         ui.add_space(4.0);
@@ -410,14 +402,26 @@ fn sanitize_custom_encoders(state: &mut AppState) {
     });
 }
 
+/// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay 并返回是否有变化；工作目录保持不变。
+///
+/// 审计 D-17：3FUI 把进程路径与工作目录作为两个独立设置，合并按钮不应连带清空工作目录。
+fn restore_auto_detect_paths(paths: &mut ffmpegfreeui_rs_core::settings::PathSettings) -> bool {
+    if paths.program_paths_are_empty() {
+        return false;
+    }
+    paths.reset_program_paths();
+    true
+}
+
 /// 校验 + 清理 + 应用主题 + 请求应用层保存。
 fn request_save(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand>) {
     sanitize_custom_encoders(state);
-    let fixes = state.settings.validate_and_fix();
-    if !fixes.is_empty() {
+    let notes = state.settings.validate_and_fix();
+    if !notes.is_empty() {
+        // D-19：路径不可用时只提示、不清空，因此这里用中性「设置提示」而非「已自动修正」。
         state.notify(
             NotificationLevel::Warning,
-            format!("设置已自动修正：{}", fixes.join("；")),
+            format!("设置提示：{}", notes.join("；")),
         );
     }
     apply_live_theme(state, ctx);
@@ -598,7 +602,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
             &mut state.settings.ui.titlebar_status,
         );
 
-        // 窗口边框：Wayland 默认交给系统（KWin 服务端装饰），X11 保持自绘。
+        // 窗口边框：Auto/Custom 都使用自绘标题栏（v0.4.x 起默认自绘）；System 用桌面环境装饰。
         // 启动时读取，运行中不切换，所以这里只保存设置并提示重启。
         let mut window_chrome = state.settings.ui.window_chrome;
         let mut window_chrome_changed = false;
@@ -613,10 +617,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                     "settings-window-chrome",
                     &mut window_chrome,
                     &[
-                        (
-                            WindowChromeMode::Auto,
-                            "自动（推荐：Wayland 系统 / X11 自绘）",
-                        ),
+                        (WindowChromeMode::Auto, "自动（推荐：统一自绘标题栏）"),
                         (WindowChromeMode::Custom, "自绘标题栏"),
                         (WindowChromeMode::System, "系统标题栏"),
                     ],
@@ -755,9 +756,11 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
                 let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
             }
             if widgets::secondary_button(ui, "恢复自动探测").clicked() {
-                state.settings.paths = Default::default();
-                let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
-                changed = true;
+                // D-17：只清 ffmpeg/ffprobe/ffplay，保留工作目录（3FUI 是独立设置项）。
+                if restore_auto_detect_paths(&mut state.settings.paths) {
+                    let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
+                    changed = true;
+                }
             }
             if state.capabilities_probing {
                 ui.add(egui::Spinner::new().size(14.0));
@@ -776,9 +779,10 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
             ui,
             "工作目录",
             "paths.work_dir",
-            "留空使用输入文件目录",
+            "填写后作为 ffmpeg/ffprobe/ffplay 子进程的工作目录；留空 = 不指定（子进程继承程序当前目录），\
+             不是输入文件所在目录",
             &mut state.settings.paths.work_dir,
-            "留空 = 输入文件所在目录",
+            "留空 = 不指定工作目录",
             widgets::PathPickMode::Folder,
         );
     });
@@ -1935,6 +1939,66 @@ mod tests {
         assert!(relative_time(now) == "刚刚");
         assert!(relative_time(now - 120).contains("分钟前"));
         assert!(relative_time(now - 7200).contains("小时前"));
+    }
+
+    #[test]
+    fn restore_auto_detect_paths_keeps_work_dir() {
+        // D-17：「恢复自动探测」只清三个进程路径，不得连带清空工作目录。
+        let mut paths = ffmpegfreeui_rs_core::settings::PathSettings {
+            ffmpeg: "/opt/ffmpeg/ffmpeg".to_owned(),
+            ffprobe: "/opt/ffmpeg/ffprobe".to_owned(),
+            ffplay: "/opt/ffmpeg/ffplay".to_owned(),
+            work_dir: "/data/work".to_owned(),
+        };
+        assert!(restore_auto_detect_paths(&mut paths));
+        assert!(paths.ffmpeg.is_empty() && paths.ffprobe.is_empty() && paths.ffplay.is_empty());
+        assert_eq!(paths.work_dir, "/data/work", "工作目录应保留");
+        // 已是自动探测状态时不产生“变更”，避免无意义的重探测/自动保存。
+        assert!(!restore_auto_detect_paths(&mut paths));
+    }
+
+    #[test]
+    fn settings_footer_has_no_selfmade_autosave_status_chip() {
+        // D-18：自动保存保留，但不再显示自造的“有未保存改动/已保存”状态 chip。
+        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
+        for unwanted in ["有未保存改动", "1.2 秒后自动保存"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(unwanted)),
+                "设置页不应出现自造自动保存状态「{unwanted}」：{texts:#?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text == "已保存"),
+            "设置页不应出现自造「已保存」chip：{texts:#?}"
+        );
+        assert_has_text(&texts, "立即保存");
+    }
+
+    #[test]
+    fn work_dir_copy_matches_3fui_inherit_cwd_semantics() {
+        // D-38：3FUI 工作目录是子进程 WorkingDirectory；留空 = 不指定（继承程序当前目录），
+        // 不是“输入文件所在目录”。
+        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
+        assert_has_text(&texts, "留空 = 不指定工作目录");
+        for wrong in ["留空使用输入文件目录", "留空 = 输入文件所在目录"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(wrong)),
+                "工作目录文案不应再写「{wrong}」：{texts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_chrome_auto_label_matches_custom_titlebar_implementation() {
+        // D-05：Auto 实现恒为自绘标题栏，选项文案不应再写“Wayland 系统 / X11 自绘”。
+        let (_, texts) = render_settings_texts(SettingsPage::Interface, |_| {});
+        assert_has_text(&texts, "自动（推荐：统一自绘标题栏）");
+        let wrong = "Wayland 系统 / X11 自绘";
+        assert!(
+            !texts.iter().any(|text| text.contains(wrong)),
+            "窗口边框选项不应再写「{wrong}」：{texts:#?}"
+        );
+        assert_has_text(&texts, "统一使用自绘标题栏");
     }
 
     #[test]

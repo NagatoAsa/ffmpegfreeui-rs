@@ -170,8 +170,32 @@ pub struct PathSettings {
     pub ffprobe: String,
     /// ffplay 可执行文件（留空则自动探测）。
     pub ffplay: String,
-    /// 工作目录（留空则使用输入文件目录）。
+    /// 工作目录（空 = 不指定；提交任务的子进程继承程序当前目录）。
+    ///
+    /// 3FUI `功能/设置_v6.vb:71-74 获取有效工作目录()` 把该值作为 ffmpeg/ffprobe/ffplay
+    /// 子进程的 `WorkingDirectory`；目录不存在或留空时返回空串（不指定，由系统继承），
+    /// **不是“输入文件所在目录”**（审计 D-38）。
     pub work_dir: String,
+}
+
+impl PathSettings {
+    /// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay，保留工作目录（审计 D-17）。
+    ///
+    /// 3FUI 没有合并的“恢复自动探测”按钮，但它把进程路径与工作目录作为两个独立设置；
+    /// 清路径不应连带清空工作目录。
+    pub fn reset_program_paths(&mut self) {
+        self.ffmpeg.clear();
+        self.ffprobe.clear();
+        self.ffplay.clear();
+    }
+
+    /// 三个可执行文件路径是否都已留空（自动探测）。
+    #[must_use]
+    pub fn program_paths_are_empty(&self) -> bool {
+        self.ffmpeg.trim().is_empty()
+            && self.ffprobe.trim().is_empty()
+            && self.ffplay.trim().is_empty()
+    }
 }
 
 /// 3FUI `编码队列刷新速度` 的 5 档候选（毫秒），默认索引 2 = 1000ms。
@@ -1028,12 +1052,14 @@ impl Settings {
         Ok(SettingsImport { settings, warnings })
     }
 
-    /// 校验并修正设置（原地修改），返回修正说明列表。
+    /// 校验并修正设置（原地修改），返回说明列表。
     ///
     /// 规则：
-    /// - 队列并发 clamp 到 `1..=10`；
-    /// - 路径存在性：绝对路径的 ffmpeg/ffprobe/ffplay 必须指向存在的文件、工作目录必须存在，
-    ///   否则清空以回退到自动探测（相对路径/PATH 名称保持原样，交由平台层解析）。
+    /// - 队列并发 clamp 到 `1..=10`；刷新间隔/日志保留归一化到 3FUI 候选档；
+    /// - ffmpeg/ffprobe/ffplay：绝对路径不存在时**保留用户值**，只返回提示（任务启动时会报错）。
+    ///   移动盘暂时未挂载等临时不可用不应永久清空用户配置（3FUI 也只在任务启动时报错，审计 D-19）；
+    /// - 工作目录：绝对路径不存在时清空以回退“不指定”（对应 3FUI `设置_v6.加载…` 在目录不存在时
+    ///   把文本框置空、`获取有效工作目录()` 回退空；审计 D-19/D-38）。
     pub fn validate_and_fix(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
 
@@ -1075,20 +1101,23 @@ impl Settings {
             self.queue.progress_log_keep = QUEUE_PROGRESS_LOG_KEEP_OPTIONS[0];
         }
 
-        let fix_file = |label: &str, value: &mut String, warnings: &mut Vec<String>| {
+        // D-19：不静默清空用户配置的进程路径，只在保存时提示（任务启动时由引擎报错）。
+        let check_file = |label: &str, value: &String, warnings: &mut Vec<String>| {
             if value.trim().is_empty() {
                 return;
             }
             let path = Path::new(value.as_str());
             if path.is_absolute() && !path.is_file() {
-                warnings.push(format!("{label}路径不存在：{}，已清空改为自动探测", value));
-                value.clear();
+                warnings.push(format!(
+                    "{label}路径不存在：{value}（已保留，任务启动时将报错）"
+                ));
             }
         };
-        fix_file("ffmpeg", &mut self.paths.ffmpeg, &mut warnings);
-        fix_file("ffprobe", &mut self.paths.ffprobe, &mut warnings);
-        fix_file("ffplay", &mut self.paths.ffplay, &mut warnings);
+        check_file("ffmpeg", &self.paths.ffmpeg, &mut warnings);
+        check_file("ffprobe", &self.paths.ffprobe, &mut warnings);
+        check_file("ffplay", &self.paths.ffplay, &mut warnings);
 
+        // 工作目录：3FUI 语义为“目录不存在 → 视为未指定”，保存时清空（见方法文档）。
         if !self.paths.work_dir.trim().is_empty() {
             let work_dir = Path::new(self.paths.work_dir.as_str());
             if work_dir.is_absolute() && !work_dir.is_dir() {
@@ -1865,20 +1894,20 @@ mod tests {
     }
 
     #[test]
-    fn settings_validation_clamps_queue_concurrency() {
+    fn settings_validation_keeps_missing_program_paths_and_clears_work_dir() {
         let dir = unique_temp_dir("settings-validate");
         let ffmpeg_file = dir.join("ffmpeg");
         std::fs::write(&ffmpeg_file, b"#!/bin/sh\n").expect("写临时 ffmpeg");
         let ffmpeg_file_text = ffmpeg_file.to_string_lossy().into_owned();
-
-        let mut settings = Settings::default();
-        settings.queue.concurrency = 0;
-        // 不存在的「绝对路径」：Windows 需要盘符，Unix 用 `/` 前缀（平台差异，测试用条件路径）。
-        settings.paths.ffmpeg = if cfg!(windows) {
+        let missing_ffmpeg = if cfg!(windows) {
             r"C:\不存在的路径\ffmpeg".to_owned()
         } else {
             "/不存在的路径/ffmpeg".to_owned()
         };
+
+        let mut settings = Settings::default();
+        settings.queue.concurrency = 0;
+        settings.paths.ffmpeg = missing_ffmpeg.clone();
         settings.paths.ffprobe = ffmpeg_file_text.clone();
         settings.paths.ffplay = "ffplay".to_owned(); // 相对名称/ PATH 名称保留
         settings.paths.work_dir = if cfg!(windows) {
@@ -1888,11 +1917,22 @@ mod tests {
         };
         let warnings = settings.validate_and_fix();
         assert_eq!(settings.queue.concurrency, 1);
-        assert!(settings.paths.ffmpeg.is_empty(), "不存在的绝对路径应清空");
+        // D-19：缺失的进程路径只提示、不清空（移动盘暂时未挂载不应丢配置）。
+        assert_eq!(
+            settings.paths.ffmpeg, missing_ffmpeg,
+            "不存在的绝对路径应保留并提示，而不是静默清空"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("ffmpeg路径不存在") && warning.contains("已保留")),
+            "缺失的 ffmpeg 路径应给出保留提示：{warnings:?}"
+        );
         assert_eq!(settings.paths.ffprobe, ffmpeg_file_text, "存在的文件保留");
         assert_eq!(settings.paths.ffplay, "ffplay");
+        // 工作目录沿用 3FUI 语义：目录不存在 → 视为未指定（清空）。
         assert!(settings.paths.work_dir.is_empty());
-        assert!(warnings.len() >= 3, "每个修正都应给出说明：{warnings:?}");
+        assert!(warnings.len() >= 3, "每个问题都应给出说明：{warnings:?}");
 
         settings.queue.concurrency = 42;
         settings.validate_and_fix();
@@ -1900,10 +1940,34 @@ mod tests {
 
         // 合法值保持不动
         settings.queue.concurrency = 4;
+        settings.paths.ffmpeg.clear();
+        settings.paths.ffprobe.clear();
         assert!(settings.validate_and_fix().is_empty());
         assert_eq!(settings.queue.concurrency, 4);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reset_program_paths_keeps_work_dir() {
+        // D-17：「恢复自动探测」只清 ffmpeg/ffprobe/ffplay，不得连带清空工作目录。
+        let mut paths = PathSettings {
+            ffmpeg: "/opt/ffmpeg/bin/ffmpeg".to_owned(),
+            ffprobe: "/opt/ffmpeg/bin/ffprobe".to_owned(),
+            ffplay: "/opt/ffmpeg/bin/ffplay".to_owned(),
+            work_dir: "/data/work".to_owned(),
+        };
+        paths.reset_program_paths();
+        assert!(paths.ffmpeg.is_empty());
+        assert!(paths.ffprobe.is_empty());
+        assert!(paths.ffplay.is_empty());
+        assert_eq!(paths.work_dir, "/data/work", "工作目录不应被恢复按钮清空");
+        assert!(paths.program_paths_are_empty());
+
+        // 空路径下再次点击「恢复自动探测」不产生变化（UI 侧据此避免无意义重探测）。
+        assert!(paths.program_paths_are_empty());
+        paths.reset_program_paths();
+        assert_eq!(paths.work_dir, "/data/work");
     }
 
     #[test]
@@ -1962,16 +2026,20 @@ mod tests {
         let text = "\u{feff}{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"D:/Tools/ffmpeg/bin/ffmpeg.exe\",\"工作目录\":\"\",\"图形DX抗锯齿\":1,\"窗口样式\":2,\"自定义视频编码器列表\":[\"libx264\"]}";
         let imported = Settings::from_3fui_settings_json(text).expect("导入 3FUI 设置");
         assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
-        // 导入会做路径校验：Windows 上不存在的盘符路径（D:）会被清空；Unix 保留。
+        // D-19：导入时不再按存在性清空进程路径（3FUI 只在任务启动时报错）。
+        // `D:/...` 在 Unix 是相对路径、在 Windows 是缺失的绝对路径；两种平台都应保留。
+        assert_eq!(
+            imported.settings.paths.ffmpeg, "D:/Tools/ffmpeg/bin/ffmpeg.exe",
+            "不存在的绝对路径应保留（仅保存时提示）"
+        );
         #[cfg(windows)]
         assert!(
-            imported.settings.paths.ffmpeg.is_empty(),
-            "Windows 上不存在的 D: 路径应在校验时清空"
-        );
-        #[cfg(not(windows))]
-        assert_eq!(
-            imported.settings.paths.ffmpeg,
-            "D:/Tools/ffmpeg/bin/ffmpeg.exe"
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ffmpeg路径不存在")),
+            "Windows 上应提示 ffmpeg 路径当前不可用：{:?}",
+            imported.warnings
         );
         assert!(imported.settings.paths.work_dir.is_empty());
         // 其余设置保持 ffmpegfreeui-rs 默认

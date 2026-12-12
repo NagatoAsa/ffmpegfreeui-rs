@@ -5,10 +5,8 @@
 //!   发送 [`UiEvent`]，UI 每帧 `try_recv` 后写入 [`crate::state::AppState`]；
 //! - UI 页面不直接做耗时操作，只向 [`UiCommand`] 通道发命令，由 `app::FfmpegFreeuiRsApp` 消费。
 //!
-//! 注意：Task 31 会把队列命令替换/桥接为 `core::queue::QueueCommand`；Task 32/33
-//! 会扩展探测、播放器与设置相关命令。
+//! 队列、播放器与设置命令由应用层按副作用分别桥接。
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -374,6 +372,32 @@ impl ConfirmDialog {
     }
 }
 
+/// 信息模态框（单「确定」按钮；`-test` 的「哔哔」等非错误提示）。
+///
+/// 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox("哔哔", MsgBoxStyle.Information)` 是阻塞式
+/// 信息框，不是浮动通知（审计 D-31）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageDialog {
+    /// 标题（如产品名）。
+    pub title: String,
+    /// 正文（如「哔哔」）。
+    pub message: String,
+    /// 唯一「确定」按钮文字。
+    pub confirm_text: String,
+}
+
+impl MessageDialog {
+    /// 新建信息模态（标题 + 正文，按钮默认「确定」）。
+    #[must_use]
+    pub fn new(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            confirm_text: "确定".to_owned(),
+        }
+    }
+}
+
 /// 错误模态框（Critical，单「确定」按钮；文案由调用方逐字传入）。
 ///
 /// 用于 3FUI 等价 Critical 弹窗场景（如启动恢复队列失败：`界面 v6 主页面/FormMain_v6.vb:57-61`）。
@@ -507,6 +531,13 @@ pub enum AppUiEvent {
         /// 正文（如「恢复编码队列失败：{err}」）。
         message: String,
     },
+    /// 展示阻塞式信息模态（单「确定」；如 `-test` 的「哔哔」）。
+    ShowInfoDialog {
+        /// 标题（3FUI MsgBox 缺省标题为应用名）。
+        title: String,
+        /// 正文（如「哔哔」）。
+        message: String,
+    },
 }
 
 /// UI 事件 sink：app 侧实现，UI 每帧 `try_recv` 轮询（非阻塞）。
@@ -595,10 +626,6 @@ pub fn drain_ui_events() -> Vec<AppUiEvent> {
 /// UI 页面发往应用层的命令。
 ///
 /// 页面只发语义化命令，不直接起进程/线程；`app::FfmpegFreeuiRsApp` 每帧统一消费。
-///
-/// TODO(Task 31)：队列命令桥接为 `core::queue::QueueCommand`；
-/// TODO(Task 32)：`ProbeMedia` / `PlayMedia` 接 ffprobe/外部播放器线程；
-/// TODO(Task 33)：`SaveSettings`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     /// 重新探测 ffmpeg（能力/版本/编码器/过滤器）。
@@ -610,11 +637,7 @@ pub enum UiCommand {
         /// 文本。
         text: String,
     },
-    /// 用 ffprobe 探测媒体信息（Task 32）。
-    ProbeMedia(PathBuf),
-    /// 用外部播放器播放（Task 32）。
-    PlayMedia(PathBuf),
-    /// 保存设置（Task 33 接线持久化）。
+    /// 保存设置（应用层原子写入 Settings.json）。
     SaveSettings,
 }
 

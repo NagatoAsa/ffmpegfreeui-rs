@@ -636,7 +636,8 @@ mod tests {
         let stage = provider.probe_duration(Path::new("/videos/输入.mkv"));
         assert_eq!(stage.stage, CommandStage::ProbeDuration);
         assert_eq!(stage.program, PathBuf::from("/opt/ffmpeg/bin/ffprobe"));
-        assert!(stage.needs_duration);
+        // A-13：probe 阶段本身即“获取时长”，needs_duration 必须为 false。
+        assert!(!stage.needs_duration);
         assert!(stage.display.contains("format=duration"));
         assert!(!stage.argv.is_empty());
     }

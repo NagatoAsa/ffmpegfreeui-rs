@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ffmpegfreeui_rs_core::queue::{ProcessControl, ProcessSignal};
+
 /// 单行最大字节数（超出部分丢弃并在事件里标记）；64 KiB 足够放 ffmpeg 元数据行。
 pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 
@@ -467,10 +469,17 @@ impl ChildHandle {
             return;
         }
         self.detached = true;
-        // Windows：Job 带 KILL_ON_JOB_CLOSE；detach 时故意泄漏句柄，子进程继续运行。
+        // Windows：Job 带 KILL_ON_JOB_CLOSE。仅泄漏句柄不够——宿主进程退出时 OS 关闭全部
+        // 句柄，Job 随之销毁并**连带终止整个子树**，与 Unix Detach（进程组保持）语义不符。
+        // 因此先清除该限制再关闭句柄，让子进程树在宿主退出后继续运行（断开态恢复的前提）；
+        // 取消失败时保留泄漏句柄（退化为原行为：退出时子树被终止）。
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
-            std::mem::forget(job);
+            if !win::detach_job(job) {
+                eprintln!(
+                    "[ffmpegfreeui-rs][警告] 解除 Job 的 KILL_ON_JOB_CLOSE 失败，宿主退出时子进程可能被终止"
+                );
+            }
         }
         self.reader_stop.store(true, Ordering::SeqCst);
         for thread in [self.stdout_thread.take(), self.stderr_thread.take()]
@@ -1005,27 +1014,73 @@ mod win {
         }
         Ok(())
     }
+
+    /// 挂起整棵进程树：先挂起父进程（阻止继续派生子进程），再尽力挂起后代。
+    ///
+    /// 后代可能在上一次快照后退出：单个后代失败忽略；根进程失败（已退出/无权限）才报错。
+    pub(super) fn suspend_tree(pid: u32) -> Result<(), super::ProcessError> {
+        let tree = super::process_tree_pids(pid);
+        suspend(pid)?;
+        for target in tree {
+            if target != pid {
+                let _ = suspend(target);
+            }
+        }
+        Ok(())
+    }
+
+    /// 恢复整棵进程树：先尽力恢复后代，最后恢复父进程。
+    pub(super) fn resume_tree(pid: u32) -> Result<(), super::ProcessError> {
+        let tree = super::process_tree_pids(pid);
+        for target in &tree {
+            if *target != pid {
+                let _ = resume(*target);
+            }
+        }
+        resume(pid)
+    }
+
+    /// Detach 时解除 `KILL_ON_JOB_CLOSE` 并关闭句柄：子进程树在宿主退出后继续运行。
+    ///
+    /// 返回 `false` 表示取消失败；调用方应保留（泄漏）句柄，避免立即关闭导致子树被终止。
+    /// 只用于队列引擎 `ShutdownMode::Detach`（退出不杀运行中任务）。
+    pub(super) fn detach_job(job: usize) -> bool {
+        // SAFETY: job 为本进程持有的有效 Job 句柄；结构体仅用于清零 LimitFlags。
+        unsafe {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = 0;
+            let ok = SetInformationJobObject(
+                job as HANDLE,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return false;
+            }
+            let _ = CloseHandle(job as HANDLE);
+            true
+        }
+    }
 }
 
-/// Windows：原生终止进程及其后代（替代 `taskkill /T /F`，不启动控制台窗口）。
+/// Windows：枚举 `root` 及其全部后代 PID（Toolhelp 快照父子索引；父在子前）。
 ///
-/// 先对进程快照做父子索引，收集全部后代后从叶子向根 `TerminateProcess`；
-/// 只用于本进程自己启动的短生命周期工具进程（ffprobe/ffmpeg 工具宿主）。
+/// 断开任务挂起/恢复/终止共用；快照与操作之间存在极小竞态（子进程可能刚创建），
+/// 因此各操作对单个后代失败采取尽力而为（后代失败忽略，根进程失败才报错）。
 #[cfg(windows)]
-pub fn terminate_process_tree(pid: u32) {
+fn process_tree_pids(root: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    };
 
     // SAFETY: 标准 Toolhelp 快照调用；失败时返回 INVALID_HANDLE_VALUE。
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        // 快照失败时至少控制根进程。
+        return vec![root];
     }
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -1047,8 +1102,8 @@ pub fn terminate_process_tree(pid: u32) {
         let _ = CloseHandle(snapshot);
     }
 
-    // 收集 pid 的全部后代（快照里的父子关系）。
-    let mut targets = vec![pid];
+    // 收集 root 的全部后代（快照里的父子关系，父在子前）。
+    let mut targets = vec![root];
     let mut index = 0;
     while index < targets.len() {
         let parent = targets[index];
@@ -1059,26 +1114,273 @@ pub fn terminate_process_tree(pid: u32) {
             }
         }
     }
+    targets
+}
 
+/// Windows：终止单个进程（失败忽略：进程可能已退出/无权限）。
+#[cfg(windows)]
+fn terminate_single_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: 标准 Win32 调用；失败（进程已退出/无权限）时忽略。
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: handle 有效且本函数独占；终止后关闭。
+    unsafe {
+        let _ = TerminateProcess(handle, 1);
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Windows：原生终止进程及其后代（替代 `taskkill /T /F`，不启动控制台窗口）。
+///
+/// 先对进程快照做父子索引，收集全部后代后从叶子向根 `TerminateProcess`；
+/// 用于本进程自己启动的短生命周期工具进程（ffprobe/ffmpeg 工具宿主）与断开任务停止。
+/// 与 POSIX `SIGTERM`/`SIGKILL` 不同，Windows 只有立即终止（宽限期由调用方轮询实现）。
+#[cfg(windows)]
+pub fn terminate_process_tree(pid: u32) {
     // 从叶子向根终止，避免父进程先退出导致子进程成为孤儿。
-    for target in targets.iter().rev() {
-        // SAFETY: 标准 Win32 调用；失败（进程已退出/无权限）时忽略。
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                *target,
-            )
-        };
-        if handle.is_null() {
-            continue;
+    for target in process_tree_pids(pid).iter().rev() {
+        terminate_single_process(*target);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 断开任务进程控制端口：Windows 实现（PID + 进程创建时间 + 系统启动标识）
+// ---------------------------------------------------------------------------
+
+/// `FILETIME` 低/高 32 位 → 64 位 100ns ticks（1601-01-01 UTC 起）。
+///
+/// 拆成纯函数便于在任意平台单测（Windows API 调用集中在 `#[cfg(windows)]` 代码里）。
+pub fn filetime_ticks(low: u32, high: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// `FILETIME` ticks（1601 起 100ns）→ Unix 秒（1970 起；1601–1969 为负数）。
+pub fn filetime_to_unix_seconds(ticks: u64) -> i64 {
+    /// 1601-01-01 → 1970-01-01 的秒数（Windows 纪元偏移）。
+    const WINDOWS_EPOCH_TO_UNIX_SECONDS: i64 = 11_644_473_600;
+    (ticks / 10_000_000) as i64 - WINDOWS_EPOCH_TO_UNIX_SECONDS
+}
+
+/// Windows 断开任务的进程操作（Windows 无 POSIX 信号；映射关系单独定义便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsProcessAction {
+    /// 挂起整棵进程树（对应 `SIGSTOP`）。
+    SuspendTree,
+    /// 恢复整棵进程树（对应 `SIGCONT`）。
+    ResumeTree,
+    /// 立即终止整棵进程树（`SIGTERM`/`SIGKILL` 都映射为立即终止）。
+    TerminateTree,
+}
+
+/// [`ProcessSignal`] → Windows 行为映射。
+///
+/// Windows 没有 POSIX 信号：暂停/恢复用 ntdll `NtSuspendProcess`/`NtResumeProcess`，
+/// 终止用 `TerminateProcess`（叶子→根）；`Terminate`（SIGTERM）与 `Kill`（SIGKILL）
+/// 语义相同，引擎侧宽限期由「轮询进程身份是否消失」实现（core `signal_tree_with_grace`）。
+pub fn windows_process_action(signal: ProcessSignal) -> WindowsProcessAction {
+    match signal {
+        ProcessSignal::Stop => WindowsProcessAction::SuspendTree,
+        ProcessSignal::Continue => WindowsProcessAction::ResumeTree,
+        ProcessSignal::Terminate | ProcessSignal::Kill => WindowsProcessAction::TerminateTree,
+    }
+}
+
+/// 平台进程控制端口：Windows 使用 Windows 实现；其余平台沿用 core 默认实现
+/// （Linux `/proc` + `kill`；macOS 等不支持平台 `supported() == false`，恢复时按已停止处理）。
+///
+/// app 在 `EngineConfig` 中注入本函数返回值。Windows 实现**未实机验证**（仅交叉编译检查）。
+pub fn platform_process_control() -> Arc<dyn ProcessControl> {
+    #[cfg(windows)]
+    {
+        Arc::new(WindowsProcessControl::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(ffmpegfreeui_rs_core::queue::SystemProcessControl::new())
+    }
+}
+
+/// Windows 断开任务进程控制：PID + 进程创建时间（FILETIME）+ 系统启动标识。
+///
+/// 身份校验用「进程创建时间 + 系统启动标识」代替 Linux 的
+/// `/proc/<pid>/stat starttime + /proc/sys/kernel/random/boot_id`，恢复队列时据此
+/// 区分「同一进程」与「PID 复用」；身份读取失败返回 `None`，引擎按已停止处理，
+/// **绝不向身份未知的进程发信号**。
+///
+/// **未实机验证**：本实现仅通过 Linux 上的 Windows 目标交叉编译检查，运行时行为待验证。
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsProcessControl;
+
+#[cfg(windows)]
+impl WindowsProcessControl {
+    /// 新建。
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl ProcessControl for WindowsProcessControl {
+    fn identity(&self, pid: u32) -> Option<ffmpegfreeui_rs_core::queue::ProcessIdentity> {
+        windows_process_identity(pid)
+    }
+
+    fn signal_group(
+        &self,
+        pgid: u32,
+        signal: ProcessSignal,
+    ) -> Result<(), ffmpegfreeui_rs_core::queue::ProcessError> {
+        if pgid == 0 {
+            return Err(ffmpegfreeui_rs_core::queue::ProcessError::Operation(
+                "进程组 id 为 0".to_owned(),
+            ));
         }
-        // SAFETY: handle 有效且本函数独占；终止后关闭。
-        unsafe {
-            let _ = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
+        match windows_process_action(signal) {
+            WindowsProcessAction::SuspendTree => win::suspend_tree(pgid).map_err(|error| {
+                ffmpegfreeui_rs_core::queue::ProcessError::Operation(error.to_string())
+            }),
+            WindowsProcessAction::ResumeTree => win::resume_tree(pgid).map_err(|error| {
+                ffmpegfreeui_rs_core::queue::ProcessError::Operation(error.to_string())
+            }),
+            WindowsProcessAction::TerminateTree => {
+                terminate_process_tree(pgid);
+                Ok(())
+            }
         }
     }
+
+    fn supported(&self) -> bool {
+        true
+    }
+}
+
+/// 读取 Windows 进程身份（创建时间 + 系统启动标识）；进程不存在/无权限返回 `None`。
+#[cfg(windows)]
+fn windows_process_identity(pid: u32) -> Option<ffmpegfreeui_rs_core::queue::ProcessIdentity> {
+    if pid == 0 {
+        return None;
+    }
+    Some(ffmpegfreeui_rs_core::queue::ProcessIdentity {
+        pid,
+        start_ticks: windows_process_start_ticks(pid)?,
+        boot_id: windows_boot_id()?,
+    })
+}
+
+/// 进程创建时间（`FILETIME` ticks；100ns/1601 起的绝对值，足以区分 PID 复用）。
+#[cfg(windows)]
+fn windows_process_start_ticks(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: 标准 Win32 调用；句柄在本函数内关闭。
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle 由 OpenProcess 返回且有效；四个 FILETIME 均为可写局部变量。
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    // SAFETY: 关闭本函数持有的句柄。
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let ticks = filetime_ticks(creation.dwLowDateTime, creation.dwHighDateTime);
+    (ticks > 0).then_some(ticks)
+}
+
+/// Windows 系统启动标识：`windows-boot-<Unix 秒>`。
+///
+/// 优先用 ntdll `NtQuerySystemInformation(SystemTimeOfDayInformation)` 的 `BootTime`
+/// （内核维护的精确启动时刻，跨进程/跨调用稳定）；失败时回退到
+/// `GetSystemTimeAsFileTime - GetTickCount64` 估算并量化到秒。
+#[cfg(windows)]
+fn windows_boot_id() -> Option<String> {
+    let boot_ticks = windows_boot_time_ticks()?;
+    Some(format!(
+        "windows-boot-{}",
+        filetime_to_unix_seconds(boot_ticks as u64)
+    ))
+}
+
+#[cfg(windows)]
+fn windows_boot_time_ticks() -> Option<i64> {
+    system_time_of_day_boot_ticks().or_else(fallback_boot_time_ticks)
+}
+
+/// ntdll 系统时间信息（`SYSTEM_TIME_OF_DAY_INFORMATION.BootTime`）。
+#[cfg(windows)]
+fn system_time_of_day_boot_ticks() -> Option<i64> {
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut core::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    /// `SYSTEM_INFORMATION_CLASS::SystemTimeOfDayInformation`。
+    const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
+    // 结构体首字段是 LARGE_INTEGER BootTime；64 字节缓冲区覆盖完整信息类
+    // （x64 上 SYSTEM_TIMEOFDAY_INFORMATION 为 56 字节），i64 数组保证 8 字节对齐。
+    let mut information = [0i64; 8];
+    let mut returned = 0u32;
+    // SAFETY: 缓冲区足够大且对齐；NtQuerySystemInformation 是只读查询。
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            information.as_mut_ptr().cast(),
+            std::mem::size_of_val(&information) as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 || information[0] <= 0 {
+        return None;
+    }
+    Some(information[0])
+}
+
+/// 估算启动时刻（NtQuery 不可用时的兜底）：当前系统时间 - 开机时长，量化到秒。
+#[cfg(windows)]
+fn fallback_boot_time_ticks() -> Option<i64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
+
+    let mut now = FILETIME::default();
+    // SAFETY: 标准 Win32 调用；写入本地 FILETIME。
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let now_ticks = filetime_ticks(now.dwLowDateTime, now.dwHighDateTime) as i64;
+    // SAFETY: 无参数、无副作用的系统调用。
+    let uptime_ticks = (unsafe { GetTickCount64() } as i64).saturating_mul(10_000);
+    let boot_ticks = now_ticks.saturating_sub(uptime_ticks);
+    if boot_ticks <= 0 {
+        return None;
+    }
+    // 量化到秒：wall clock 与 uptime 两次读取的微小抖动不应改变启动标识。
+    Some(boot_ticks / 10_000_000 * 10_000_000)
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,5 +1445,116 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SystemProcessRunner>();
         assert_send_sync::<SpawnSpec>();
+    }
+
+    #[test]
+    fn filetime_ticks_combines_low_and_high_words() {
+        assert_eq!(
+            filetime_ticks(0x1234_5678, 0x9abc_def0),
+            0x9abc_def0_1234_5678
+        );
+        assert_eq!(filetime_ticks(0, 0), 0);
+    }
+
+    #[test]
+    fn filetime_to_unix_seconds_handles_epoch_boundaries() {
+        // 1970-01-01T00:00:00Z 的 FILETIME = 116444736000000000 ticks。
+        assert_eq!(filetime_to_unix_seconds(116_444_736_000_000_000), 0);
+        // 1601-01-01T00:00:00Z（FILETIME 原点）。
+        assert_eq!(filetime_to_unix_seconds(0), -11_644_473_600);
+        // 1 秒的 ticks = 10_000_000。
+        assert_eq!(
+            filetime_to_unix_seconds(116_444_736_000_000_000 + 10_000_000),
+            1
+        );
+    }
+
+    #[test]
+    fn windows_process_action_maps_engine_signals() {
+        assert_eq!(
+            windows_process_action(ProcessSignal::Stop),
+            WindowsProcessAction::SuspendTree
+        );
+        assert_eq!(
+            windows_process_action(ProcessSignal::Continue),
+            WindowsProcessAction::ResumeTree
+        );
+        assert_eq!(
+            windows_process_action(ProcessSignal::Terminate),
+            WindowsProcessAction::TerminateTree
+        );
+        assert_eq!(
+            windows_process_action(ProcessSignal::Kill),
+            WindowsProcessAction::TerminateTree
+        );
+    }
+
+    #[test]
+    fn platform_process_control_preserves_platform_support() {
+        let control = platform_process_control();
+        // Windows / Linux 支持断开态控制；macOS 等其它平台维持「按已停止处理」的默认行为。
+        assert_eq!(
+            control.supported(),
+            cfg!(any(windows, target_os = "linux")),
+            "平台进程控制能力应与平台实现一致"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn platform_process_control_reads_self_identity_on_linux() {
+        let control = platform_process_control();
+        let identity = control
+            .identity(std::process::id())
+            .expect("Linux 下自身进程身份必须可读");
+        assert_eq!(identity.pid, std::process::id());
+        assert!(identity.start_ticks > 0, "starttime 必须为正");
+        assert!(!identity.boot_id.is_empty(), "boot_id 必须非空");
+        assert_eq!(
+            control.identity(u32::MAX - 1),
+            None,
+            "不存在的 PID 必须返回 None"
+        );
+    }
+}
+
+/// Windows 专用单测：只能在 Windows 目标上运行（Linux 上仅交叉编译检查，未实机验证）。
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn self_process_identity_is_complete() {
+        let control = WindowsProcessControl::new();
+        assert!(control.supported());
+        let identity = control
+            .identity(std::process::id())
+            .expect("Windows 下自身进程身份必须可读");
+        assert_eq!(identity.pid, std::process::id());
+        assert!(identity.start_ticks > 0, "进程创建时间必须为正");
+        assert!(
+            identity.boot_id.starts_with("windows-boot-"),
+            "启动标识格式不符：{}",
+            identity.boot_id
+        );
+        assert_eq!(
+            control.identity(u32::MAX - 1),
+            None,
+            "不存在的 PID 必须返回 None"
+        );
+    }
+
+    #[test]
+    fn boot_id_is_stable_across_calls() {
+        let first = windows_boot_id().expect("启动标识必须可读");
+        let second = windows_boot_id().expect("启动标识必须可读");
+        assert_eq!(first, second, "同一台机器两次读取的启动标识必须一致");
+    }
+
+    #[test]
+    fn process_creation_time_distinguishes_pid_reuse() {
+        let own = windows_process_start_ticks(std::process::id()).expect("自身创建时间必须可读");
+        assert!(own > 0);
+        assert_eq!(windows_process_start_ticks(u32::MAX - 1), None);
     }
 }

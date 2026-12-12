@@ -10,8 +10,7 @@
 //! - [`format_timestamp_3fui`]：`_yyyy.MM.dd-HH.mm.ss` 本地时间戳；
 //! - [`random_suffix`]：无第三方依赖的随机后缀。
 //!
-//! TODO(naming)：`quote_windows`/占位符在 Task 8 的 `command::naming` 中提供；本模块
-//! 自包含路径工具（不跨模块依赖，避免与 core-model-dev 的文件冲突）。
+//! 本模块自包含路径工具；命令行引号/占位符由 `command::args` 统一提供。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -54,9 +54,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 widgets::param_group_title(ui, "参数总览");
                 ui.horizontal(|ui| {
                     copy_line(ui, state, "参数总览", &overview_text);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        widgets::chip(ui, "实时刷新", theme.accent);
-                    });
                 });
                 ui.add_space(4.0);
                 let pane_height = ui.available_height().max(120.0);
@@ -82,12 +79,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui.horizontal(|ui| {
                     copy_line(ui, state, "命令行模板", &command);
                 });
-                widgets::wrapped_label(
-                    ui,
-                    "占位符：<输入文件> / <输出文件> / <媒体总时长>",
-                    theme.text_secondary,
-                    theme.font_small,
-                );
+                // B-01：3FUI 参数总览没有「实时刷新」chip，也没有自造占位符说明行。
                 let wrap_width = (ui.available_width() - 8.0).max(240.0);
                 let pane_height = ui.available_height().max(120.0);
                 egui::ScrollArea::vertical()
@@ -276,5 +268,49 @@ mod tests {
         // 切换到别的预设再回来（内容完全变化）仍稳定。
         state.preset = ffmpegfreeui_rs_core::preset::PresetV6::default();
         render_headless(&mut state);
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn overview_page_has_no_selfmade_chip_or_placeholder_note() {
+        // B-01：3FUI 参数总览没有自造「实时刷新」chip，也没有占位符说明行。
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-overview-selftest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let (_ctx, output) = render_frame(&mut state, Vec::new());
+        let texts = collect_texts(&output);
+        for unwanted in ["实时刷新", "占位符：<输入文件>"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(unwanted)),
+                "参数总览不应出现自造文案「{unwanted}」：{texts:#?}"
+            );
+        }
+        for expected in ["参数总览", "命令行模板"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "参数总览应保留分组标题「{expected}」：{texts:#?}"
+            );
+        }
     }
 }

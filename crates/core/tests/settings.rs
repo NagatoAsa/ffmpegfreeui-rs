@@ -60,27 +60,34 @@ fn custom_encoders_accept_legacy_string_array() {
 }
 
 #[test]
-fn settings_validation_clamps_queue_concurrency() {
+fn settings_validation_keeps_missing_program_paths_and_clamps_concurrency() {
     let dir = unique_temp_dir("validate");
     let ffmpeg_file = dir.join("ffmpeg");
     std::fs::write(&ffmpeg_file, b"#!/bin/sh\n").expect("写临时 ffmpeg");
 
-    let mut settings = Settings::default();
-    settings.queue.concurrency = 0;
-    settings.paths.ffmpeg = ffmpeg_file.to_string_lossy().into_owned();
-    // 不存在的「绝对路径」：Windows 需要盘符，Unix 用 `/` 前缀。
-    settings.paths.ffprobe = if cfg!(windows) {
+    let missing_ffprobe = if cfg!(windows) {
         r"C:\不存在\ffprobe".to_owned()
     } else {
         "/不存在/ffprobe".to_owned()
     };
+    let mut settings = Settings::default();
+    settings.queue.concurrency = 0;
+    settings.paths.ffmpeg = ffmpeg_file.to_string_lossy().into_owned();
+    settings.paths.ffprobe = missing_ffprobe.clone();
     settings.paths.work_dir = dir.to_string_lossy().into_owned();
     let warnings = settings.validate_and_fix();
     assert_eq!(settings.queue.concurrency, 1, "并发下限 clamp 到 1");
     assert_eq!(settings.paths.ffmpeg, ffmpeg_file.to_string_lossy());
-    assert!(settings.paths.ffprobe.is_empty(), "不存在的绝对路径应清空");
+    // D-19：缺失的进程路径只提示、保留，避免移动盘暂时不可用时丢用户配置。
+    assert_eq!(
+        settings.paths.ffprobe, missing_ffprobe,
+        "不存在的绝对路径应保留并在保存时提示"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning.contains("已保留")),
+        "应给出保留提示：{warnings:?}"
+    );
     assert_eq!(settings.paths.work_dir, dir.to_string_lossy());
-    assert!(!warnings.is_empty());
 
     settings.queue.concurrency = 11;
     settings.validate_and_fix();

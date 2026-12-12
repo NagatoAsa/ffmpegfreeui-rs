@@ -779,7 +779,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "ffmpegfreeui-rs-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "ffmpegfreeui-rs-core",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpegfreeui-rs-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpegfreeui-rs-platform"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "ffmpegfreeui-rs-core",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpegfreeui-rs-ui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "egui",

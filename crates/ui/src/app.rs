@@ -16,9 +16,12 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use eframe::egui;
-use ffmpegfreeui_rs_core::settings::{DataPaths, LinuxBackend, NoticeSnoozeSpan, WindowChromeMode};
+use ffmpegfreeui_rs_core::settings::{
+    DataPaths, LinuxBackend, NoticeSnoozeSpan, SystemStateWhileRunning, WindowChromeMode,
+};
 use ffmpegfreeui_rs_platform::ffmpeg;
 use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
+use ffmpegfreeui_rs_platform::power::{self, PowerMode};
 
 use crate::background::Background;
 use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
@@ -47,7 +50,7 @@ const CAPTION_GLYPH_STROKE: f32 = 2.0;
 
 /// 启动 UI：创建主窗口；`screenshot` 非空时渲染若干帧后自动截图、保存 PNG 并退出。
 pub fn run_app(data_dir: PathBuf, screenshot: Option<PathBuf>) -> eframe::Result<()> {
-    run_app_with_page(data_dir, screenshot, None)
+    run_app_with_options(data_dir, screenshot, None, false)
 }
 
 /// 启动 UI（可指定初始页面 id，例如 `start` / `queue` / `preset-panel/output`，供 `--page` 使用）。
@@ -55,6 +58,19 @@ pub fn run_app_with_page(
     data_dir: PathBuf,
     screenshot: Option<PathBuf>,
     page: Option<String>,
+) -> eframe::Result<()> {
+    run_app_with_options(data_dir, screenshot, page, false)
+}
+
+/// 启动 UI（带 3FUI `fullscreen` 启动参数）。
+///
+/// `fullscreen` = 3FUI `ApplicationEvents.vb:52-55` 的 `FormBorderStyle.None` +
+/// `WindowState.Maximized`（无边框最大化，不是独占全屏）；截图模式优先（保持窗口尺寸可控）。
+pub fn run_app_with_options(
+    data_dir: PathBuf,
+    screenshot: Option<PathBuf>,
+    page: Option<String>,
+    fullscreen: bool,
 ) -> eframe::Result<()> {
     // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按 3FUI 客户区 1184×661。
     let screenshot_mode = screenshot.is_some();
@@ -142,19 +158,21 @@ pub fn run_app_with_page(
             crate::PRODUCT_SUBTITLE
         )
     };
+    let launch = window_launch_mode(system_chrome, screenshot_mode, fullscreen);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // 自绘标题栏 42px 在客户区内；最小内尺寸按 3FUI 外框 1200×700 的客户区语义。
             .with_inner_size(inner_size)
             .with_min_inner_size(MIN_INNER_SIZE)
             // Wayland 默认交给 KWin 等服务端装饰；X11 / 自绘模式去掉系统装饰。
-            .with_decorations(system_chrome)
+            .with_decorations(launch.decorations)
+            .with_maximized(launch.maximized)
             .with_resizable(true)
             .with_title(window_title)
             .with_app_id("ffmpegfreeui-rs"),
         // 3FUI `StartPosition=CenterScreen`：eframe 原生居中，避免首帧手算位置跳动/多显示器越界。
         // 截图模式保持窗口位置由测试脚本控制（X11 下固定尺寸即可）。
-        centered: !screenshot_mode,
+        centered: launch.centered,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -191,6 +209,49 @@ pub fn run_app_with_page(
             )))
         }),
     )
+}
+
+/// 窗口启动模式（`fullscreen` / 截图 / 普通窗口的可测试决策）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowLaunchMode {
+    /// 是否使用系统窗口装饰（3FUI fullscreen 强制无边框）。
+    decorations: bool,
+    /// 是否以最大化启动（3FUI fullscreen = `WindowState.Maximized`）。
+    maximized: bool,
+    /// 是否由 eframe 居中（3FUI `StartPosition=CenterScreen`）。
+    centered: bool,
+}
+
+/// 计算窗口启动模式。
+///
+/// - 截图模式优先：保持窗口尺寸/位置可控（自动化脚本依赖固定窗口），忽略 fullscreen；
+/// - `fullscreen`：3FUI `ApplicationEvents.vb:52-55` 的 `FormBorderStyle.None` + 最大化，
+///   即无边框最大化（不是独占全屏），也不居中（最大化铺满工作区）；
+/// - 普通窗口：按设置/环境决定系统装饰，并居中（截图模式除外）。
+fn window_launch_mode(
+    system_chrome: bool,
+    screenshot_mode: bool,
+    fullscreen: bool,
+) -> WindowLaunchMode {
+    if screenshot_mode {
+        return WindowLaunchMode {
+            decorations: system_chrome,
+            maximized: false,
+            centered: false,
+        };
+    }
+    if fullscreen {
+        return WindowLaunchMode {
+            decorations: false,
+            maximized: true,
+            centered: false,
+        };
+    }
+    WindowLaunchMode {
+        decorations: system_chrome,
+        maximized: false,
+        centered: true,
+    }
 }
 
 /// 解析窗口边框模式：返回是否使用系统装饰。
@@ -371,7 +432,60 @@ fn log_failed_task_to_stderr(name: &str, latest_log: Option<&str>) {
     }
 }
 
+/// 系统休眠抑制动作：把「设置 + 进行中任务数 + 队列桥可用性」翻译成平台调用。
+///
+/// 与平台层解耦，便于单测「无任务 → 释放」「桥缺失 → 恢复默认」等接线语义，
+/// 不依赖真实 systemd/caffeinate/Win32。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerAction {
+    /// 按设置应用平台模式（含 `Default`：显式恢复默认状态，不阻止休眠）。
+    Apply(PowerMode),
+    /// 无运行/暂停任务（或退出）：释放 inhibitor 并回到默认状态。
+    Shutdown,
+}
+
+/// 3FUI `有任务时系统保持状态选项`（0/1/2）→ 平台模式。
+fn power_mode_for(setting: SystemStateWhileRunning) -> PowerMode {
+    match setting {
+        SystemStateWhileRunning::PreventSleep => PowerMode::PreventSleep,
+        SystemStateWhileRunning::PreventDisplaySleep => PowerMode::PreventDisplaySleep,
+        SystemStateWhileRunning::Default => PowerMode::Default,
+    }
+}
+
+/// 计算当前应有的系统状态动作。
+///
+/// - 队列桥缺失（引擎未接线/启动失败）：没有可信任务数，显式恢复默认，避免残留 inhibitor；
+/// - 无运行/暂停任务：释放 inhibitor（退出流程同样走 [`power::shutdown`]）；
+/// - 有任务运行：按设置阻止系统休眠/显示器休眠；设置为「默认状态」时不阻止。
+fn power_action(
+    setting: SystemStateWhileRunning,
+    running_or_paused: usize,
+    bridge_available: bool,
+) -> PowerAction {
+    if !bridge_available {
+        return PowerAction::Apply(PowerMode::Default);
+    }
+    if running_or_paused == 0 {
+        return PowerAction::Shutdown;
+    }
+    PowerAction::Apply(power_mode_for(setting))
+}
+
+/// 执行系统状态动作（平台调用统一入口）。
+fn apply_power_action(action: PowerAction) -> Result<(), String> {
+    match action {
+        PowerAction::Apply(mode) => power::set_mode(mode),
+        PowerAction::Shutdown => {
+            power::shutdown();
+            Ok(())
+        }
+    }
+}
+
 /// 队列状态监听：每 500ms 拉一次全局队列桥快照，检测任务完成/错误并弹出通知。
+///
+/// 同一轮询还负责「有任务时系统保持状态」：按设置与运行/暂停任务数切换 inhibitor。
 ///
 /// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver()`；
 /// 队列状态通过 core-encoder 提供的全局 `QueueBridge`（`ui::pages::queue::bridge()`）获取。
@@ -380,9 +494,55 @@ fn log_failed_task_to_stderr(name: &str, latest_log: Option<&str>) {
 struct QueueWatcher {
     last_states: std::collections::HashMap<String, crate::pages::queue::QueueTaskState>,
     last_poll: Option<std::time::Instant>,
+    /// inhibitor 启动失败是否已提示（成功一次后复位；避免每 500ms 刷通知）。
+    power_failure_reported: bool,
 }
 
 impl QueueWatcher {
+    /// 同步系统休眠抑制状态（决策 → 平台调用 → 失败只提示一次并降级）。
+    fn sync_power(
+        &mut self,
+        state: &mut AppState,
+        bridge_available: bool,
+        running_or_paused: usize,
+    ) {
+        self.sync_power_with(
+            state,
+            bridge_available,
+            running_or_paused,
+            apply_power_action,
+        );
+    }
+
+    /// 可注入 `apply` 的同步实现：单测用假动作记录器验证接线，不触碰真实平台。
+    fn sync_power_with(
+        &mut self,
+        state: &mut AppState,
+        bridge_available: bool,
+        running_or_paused: usize,
+        apply: impl FnOnce(PowerAction) -> Result<(), String>,
+    ) {
+        let action = power_action(
+            state.settings.behavior.system_state_while_running,
+            running_or_paused,
+            bridge_available,
+        );
+        match apply(action) {
+            // 平台层幂等：同模式重复请求是空操作，可每轮询安全调用（也能自愈被外部
+            // 终止的 inhibitor 子进程）。
+            Ok(()) => self.power_failure_reported = false,
+            Err(error) => {
+                if !self.power_failure_reported {
+                    self.power_failure_reported = true;
+                    state.notify(
+                        crate::events::NotificationLevel::Warning,
+                        format!("系统防休眠未启用（不影响编码）：{error}"),
+                    );
+                }
+            }
+        }
+    }
+
     /// 轮询队列快照（节流 500ms），对「运行中/暂停 → 完成/错误」的转变发通知。
     fn poll(&mut self, state: &mut AppState) {
         let now = std::time::Instant::now();
@@ -391,11 +551,17 @@ impl QueueWatcher {
                 return;
             }
         }
+        self.last_poll = Some(now);
         let Some(bridge) = crate::pages::queue::bridge() else {
+            // 引擎未接线（ffmpeg 缺失/单实例转发/启动失败）：没有可信任务数，
+            // 显式恢复默认系统状态，避免上次运行残留 inhibitor。
+            self.sync_power(state, false, 0);
             return;
         };
-        self.last_poll = Some(now);
         let snapshot = bridge.snapshot();
+        // 3FUI「有任务时系统保持状态」：随运行/暂停任务数与设置实时切换（平台层幂等）。
+        let running_or_paused = crate::pages::queue::running_or_paused_count(&snapshot.tasks);
+        self.sync_power(state, true, running_or_paused);
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for task in &snapshot.tasks {
             seen.insert(task.id.clone());
@@ -614,6 +780,19 @@ fn stream_selector_demo_allowed(screenshot_mode: bool, startup_page: Option<&str
         })
 }
 
+/// 一级导航显示文本：编码队列有进行中任务（运行/暂停/断开）时显示 `编码队列 (N)`。
+///
+/// 3FUI `FormMain_v6.vb:142-145`：`编码队列` 选项卡文本按 `获取进行中任务数量()` 追加计数
+/// （`Agent 智能体` 选项卡同理；本移植没有 Agent 智能体，故不显示）。审计 D-24。
+#[must_use]
+fn nav_label(page: crate::state::Page, running_or_paused: usize) -> String {
+    if page == crate::state::Page::Queue && running_or_paused > 0 {
+        format!("编码队列 ({running_or_paused})")
+    } else {
+        page.title().to_owned()
+    }
+}
+
 impl FfmpegFreeuiRsApp {
     fn new(
         ctx: egui::Context,
@@ -732,6 +911,8 @@ impl FfmpegFreeuiRsApp {
         if self.allow_close {
             return;
         }
+        // 退出时释放系统休眠抑制（幂等；`on_exit` 与 app `main` 亦有兜底）。
+        power::shutdown();
         if let Err(error) = self.state.data.save_atomic(&self.state.settings) {
             self.state.error(format!("保存设置失败：{error}"));
         }
@@ -802,10 +983,6 @@ impl FfmpegFreeuiRsApp {
                 UiCommand::SaveSettings => {
                     save_settings(&mut self.state, crate::pages::queue::bridge());
                 }
-                UiCommand::ProbeMedia(path) | UiCommand::PlayMedia(path) => {
-                    self.state
-                        .info(format!("请打开对应页面处理该文件：{}", path.display()));
-                }
             }
         }
     }
@@ -837,6 +1014,9 @@ impl FfmpegFreeuiRsApp {
                 }
                 crate::events::AppUiEvent::ShowErrorDialog { title, message } => {
                     self.state.show_error_dialog(title, message);
+                }
+                crate::events::AppUiEvent::ShowInfoDialog { title, message } => {
+                    self.state.show_message_dialog(title, message);
                 }
                 // 其余（内部事件）已在上面消费；保留兜底避免未来新增变体漏处理。
                 _ => {}
@@ -1029,6 +1209,8 @@ impl FfmpegFreeuiRsApp {
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let theme = self.state.theme;
         let filter = self.state.nav_filter.clone();
+        // D-24：编码队列导航项按 3FUI `FormMain_v6.vb:142-145` 追加进行中任务数量。
+        let running_or_paused = self.running_or_paused_tasks();
         egui::Panel::left("ffmpegfreeui-rs-sidebar")
             .exact_size(theme.sidebar_width)
             .resizable(false)
@@ -1060,13 +1242,10 @@ impl FfmpegFreeuiRsApp {
                                 NavEntry::Section(text) => widgets::nav_section(ui, text),
                                 NavEntry::Separator => widgets::nav_separator(ui),
                                 NavEntry::Page(page) => {
+                                    let title = nav_label(page, running_or_paused);
                                     if crate::state::nav_filter_matches(&filter, page.title())
-                                        && widgets::nav_item(
-                                            ui,
-                                            page.title(),
-                                            page == self.state.page,
-                                        )
-                                        .clicked()
+                                        && widgets::nav_item(ui, &title, page == self.state.page)
+                                            .clicked()
                                     {
                                         self.state.navigate(page);
                                     }
@@ -1167,8 +1346,18 @@ impl FfmpegFreeuiRsApp {
             }
         }
 
-        // 报错新手引导（3 个免打扰档 + 关闭）：错误/确认模态优先，避免同时叠加两个模态。
-        if self.state.error_dialog.is_none() && self.state.confirm.is_none() {
+        // 信息模态（`-test` 的「哔哔」；阻塞式，单「确定」）。
+        if let Some(dialog) = self.state.message_dialog.clone() {
+            if widgets::show_message_modal(ctx, &dialog).is_some() {
+                self.state.dismiss_message_dialog();
+            }
+        }
+
+        // 报错新手引导（3 个免打扰档 + 关闭）：错误/信息/确认模态优先，避免同时叠加多个模态。
+        if self.state.error_dialog.is_none()
+            && self.state.message_dialog.is_none()
+            && self.state.confirm.is_none()
+        {
             if let Some(guide) = self.state.notice_guide.clone() {
                 if let Some(choice) = widgets::show_error_guide_modal(ctx, &guide) {
                     self.state.dismiss_error_guide();
@@ -1314,6 +1503,17 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // eframe 在最小化/遮挡时只调用 `logic`（不调用 `ui`）：关闭拦截必须两处都处理，
         // 否则窗口关闭会绕过退出确认/队列保存直接退出（shared 去重门避免同帧重复处理）。
         self.handle_close_request(ctx);
+        // 最小化/遮挡时任务仍在跑：队列轮询（通知 + 系统休眠抑制）也要继续跟随状态，
+        // 否则任务结束/暂停后 inhibitor 会一直保留；节流保证同帧只执行一次。
+        self.queue_watch.poll(&mut self.state);
+        // 隐藏时 eframe 不再调用 `ui`，由 `logic` 主动安排下一次轮询：任务结束/暂停后
+        // 及时释放 inhibitor（3FUI WinForms 消息泵在最小化时同样处理任务事件）。
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn on_exit(&mut self) {
+        // eframe 关窗兜底：释放系统休眠抑制，避免遗留 systemd-inhibit/caffeinate 子进程。
+        power::shutdown();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1982,6 +2182,30 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_launch_is_borderless_maximized_not_exclusive() {
+        // D-31：3FUI `ApplicationEvents.vb:52-55` 的 fullscreen 是无边框 + 最大化。
+        let mode = window_launch_mode(true, false, true);
+        assert!(
+            !mode.decorations,
+            "fullscreen 必须无边框（覆盖系统标题栏设置）"
+        );
+        assert!(mode.maximized, "fullscreen 必须最大化");
+        assert!(!mode.centered);
+
+        // 普通窗口：按设置决定装饰并居中。
+        let mode = window_launch_mode(false, false, false);
+        assert!(!mode.decorations && !mode.maximized && mode.centered);
+        let mode = window_launch_mode(true, false, false);
+        assert!(mode.decorations && !mode.maximized && mode.centered);
+
+        // 截图模式优先：即使带 fullscreen 也保持固定窗口，便于自动化截图。
+        let mode = window_launch_mode(false, true, true);
+        assert!(!mode.decorations && !mode.maximized && !mode.centered);
+        let mode = window_launch_mode(true, true, true);
+        assert!(mode.decorations && !mode.maximized && !mode.centered);
+    }
+
+    #[test]
     fn window_chrome_auto_uses_custom_titlebar_everywhere() {
         // 用户反馈：系统标题栏与软件视觉风格不匹配；Auto 统一走自绘标题栏。
         assert!(!resolve_window_chrome(WindowChromeMode::Auto, true, None));
@@ -1992,6 +2216,19 @@ mod tests {
     fn window_chrome_explicit_modes_ignore_platform() {
         assert!(!resolve_window_chrome(WindowChromeMode::Custom, true, None));
         assert!(resolve_window_chrome(WindowChromeMode::System, false, None));
+    }
+
+    #[test]
+    fn nav_label_appends_running_queue_count() {
+        // D-24：3FUI `FormMain_v6.vb:142-145` 给「编码队列」选项卡追加进行中任务数量；
+        // Agent 智能体在本移植不存在，因此不显示该计数。
+        assert_eq!(nav_label(Page::Queue, 0), "编码队列");
+        assert_eq!(nav_label(Page::Queue, 3), "编码队列 (3)");
+        assert_eq!(nav_label(Page::Start, 3), "起始页面");
+        // 其它页面标题不追加计数。
+        for page in [Page::Prepare, Page::ParameterPanel, Page::Settings] {
+            assert_eq!(nav_label(page, 9), page.title());
+        }
     }
 
     #[test]
@@ -2177,6 +2414,115 @@ mod tests {
         assert_eq!(quit_plan(0), QuitPlan::Direct);
         assert_eq!(quit_plan(1), QuitPlan::Confirm(1));
         assert_eq!(quit_plan(4), QuitPlan::Confirm(4));
+    }
+
+    #[test]
+    fn power_action_follows_settings_task_count_and_bridge_availability() {
+        // 3FUI「有任务时系统保持状态」：有任务才按设置阻止休眠。
+        assert_eq!(
+            power_action(SystemStateWhileRunning::PreventSleep, 1, true),
+            PowerAction::Apply(PowerMode::PreventSleep)
+        );
+        assert_eq!(
+            power_action(SystemStateWhileRunning::PreventDisplaySleep, 2, true),
+            PowerAction::Apply(PowerMode::PreventDisplaySleep)
+        );
+        // 设置为「默认状态（不推荐）」：有任务也不阻止，显式应用默认。
+        assert_eq!(
+            power_action(SystemStateWhileRunning::Default, 3, true),
+            PowerAction::Apply(PowerMode::Default)
+        );
+        // 无运行/暂停任务：释放 inhibitor（退出流程同样 shutdown）。
+        assert_eq!(
+            power_action(SystemStateWhileRunning::PreventSleep, 0, true),
+            PowerAction::Shutdown
+        );
+        assert_eq!(
+            power_action(SystemStateWhileRunning::PreventDisplaySleep, 0, true),
+            PowerAction::Shutdown
+        );
+        // 队列桥缺失：没有可信任务数，恢复默认状态。
+        assert_eq!(
+            power_action(SystemStateWhileRunning::PreventSleep, 4, false),
+            PowerAction::Apply(PowerMode::Default)
+        );
+        // 设置三态 → 平台模式映射。
+        assert_eq!(
+            power_mode_for(SystemStateWhileRunning::PreventSleep),
+            PowerMode::PreventSleep
+        );
+        assert_eq!(
+            power_mode_for(SystemStateWhileRunning::PreventDisplaySleep),
+            PowerMode::PreventDisplaySleep
+        );
+        assert_eq!(
+            power_mode_for(SystemStateWhileRunning::Default),
+            PowerMode::Default
+        );
+    }
+
+    #[test]
+    fn sync_power_dispatches_decision_and_notifies_failure_once() {
+        use crate::events::NotificationLevel;
+
+        let mut state = test_state();
+        state.settings.behavior.system_state_while_running = SystemStateWhileRunning::PreventSleep;
+        let mut watcher = QueueWatcher::default();
+        let mut applied = Vec::new();
+
+        // 有 2 个运行/暂停任务 → 应用设置对应的平台模式。
+        watcher.sync_power_with(&mut state, true, 2, |action| {
+            applied.push(action);
+            Ok(())
+        });
+        assert_eq!(applied, vec![PowerAction::Apply(PowerMode::PreventSleep)]);
+        assert!(
+            state
+                .notifications
+                .iter()
+                .all(|notification| !notification.text.contains("系统防休眠")),
+            "成功时不应提示"
+        );
+
+        // 任务清空 → 通知平台释放 inhibitor。
+        watcher.sync_power_with(&mut state, true, 0, |action| {
+            applied.push(action);
+            Ok(())
+        });
+        assert_eq!(applied.last(), Some(&PowerAction::Shutdown));
+
+        // 平台失败：逐帧轮询只提示一次（失败后降级，不刷屏、不影响编码）。
+        watcher.sync_power_with(&mut state, true, 1, |_| Err("systemd 不可用".to_owned()));
+        watcher.sync_power_with(&mut state, true, 1, |_| Err("systemd 不可用".to_owned()));
+        let warnings: Vec<_> = state
+            .notifications
+            .iter()
+            .filter(|notification| notification.text.contains("系统防休眠"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "失败只提示一次");
+        assert_eq!(warnings[0].level, NotificationLevel::Warning);
+        assert!(warnings[0].text.contains("systemd 不可用"));
+
+        // 恢复成功一次后复位「已提示」，之后再次失败可以再次提示。
+        watcher.sync_power_with(&mut state, true, 0, |_| Ok(()));
+        watcher.sync_power_with(&mut state, true, 1, |_| Err("仍不可用".to_owned()));
+        assert_eq!(
+            state
+                .notifications
+                .iter()
+                .filter(|notification| notification.text.contains("系统防休眠"))
+                .count(),
+            2,
+            "成功一次后再失败应再次提示"
+        );
+    }
+
+    #[test]
+    fn apply_power_action_default_and_shutdown_are_safe_noops() {
+        // Default/Shutdown 不启动平台 inhibitor 子进程（真实持有/释放由平台实机测试
+        // `tests/power_inhibit_linux.rs` 覆盖）；这里验证接线入口不报错。
+        assert!(apply_power_action(PowerAction::Apply(PowerMode::Default)).is_ok());
+        assert!(apply_power_action(PowerAction::Shutdown).is_ok());
     }
 
     /// 无头渲染确认弹窗两帧，返回第二帧绘制的全部文本（egui 无公开 DOM）。

@@ -11,9 +11,12 @@
 //! - 日志视图默认虚拟化（只布局可见行，固定行高、长行横向滚动），工具栏「选择文本」
 //!   切换为整块可选文本（跨行选择 + Ctrl+C，同一套着色；选择模式暂停自动滚动）；
 //! - 底部性能计数器按设置显示，文案对齐 3FUI（无进程/不可用/CPU+RAM+GPU）；
+//! - 「导出日志」把当前 Tab、当前显示模式过滤后的文本写入 UTF-8 文件，内容与
+//!   「复制当前视图」同源（`log_text`）；空日志不创建文件，失败经窗口提示展示；
 //! - 活动 Tab 无日志数据时返回加载请求（`LogWindowOutcome::load_requests`），不阻塞 UI。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 mod log_view;
@@ -279,7 +282,8 @@ pub struct LogWindowState {
     tabs: Vec<LogTab>,
     /// 当前激活 Tab 下标（`tabs` 为空时无意义）。
     active: usize,
-    /// 空状态文本（无 Tab 时显示；未选择任务 / 多选时不显示任务日志 / 任务已移除）。
+    /// 状态提示文本（无 Tab 时作为空状态显示；有 Tab 时显示在工具行下方，用于
+    /// 「导出日志」成功/失败/空日志反馈）。
     pub notice: Option<String>,
 }
 
@@ -581,7 +585,9 @@ where
     widgets::secondary_window(egui::Id::unique("ffmpegfreeui-rs-task-log-window"), title)
         .open(&mut window_open)
         // 3FUI `Form_v6_编码队列_任务日志` ClientSize 634×461（最小 650×500 为外框尺寸）。
-        .fixed_size(egui::vec2(634.0, 461.0))
+        // 新增「导出日志」后工具行单行需要约 680 逻辑点内容宽，显式加宽到 720
+        // （高度保持 461），避免 egui 因内容最小宽自动撑宽导致窗口尺寸不确定。
+        .fixed_size(egui::vec2(720.0, 461.0))
         .resizable(false)
         .show(ctx, |ui| {
             // ---- Tab 栏（横向滚动，避免多任务时换行挤压内容区） ----
@@ -691,6 +697,32 @@ where
                         ctx.copy_text(log_text(&state.tabs[index].cached_lines));
                         state.tabs[index].mark_copied();
                     }
+                    ui.add_space(8.0);
+                    if widgets::secondary_button(ui, "导出日志")
+                        .on_hover_text(
+                            "把当前显示模式过滤后的日志保存为 UTF-8 文本文件（内容与复制一致）",
+                        )
+                        .clicked()
+                    {
+                        let title = state.tabs[index].display_title().to_owned();
+                        let text = log_text(&state.tabs[index].cached_lines);
+                        if text.is_empty() {
+                            // 空日志不弹保存对话框、不创建空文件。
+                            state.notice = Some(LogExportError::Empty.notice());
+                        } else if let Some(path) = rfd::FileDialog::new()
+                            .set_title("导出任务日志")
+                            .add_filter("文本文档", &["txt"])
+                            .set_file_name(export_file_name(&title))
+                            .save_file()
+                        {
+                            let result =
+                                export_log_file(&path, &state.tabs[index].cached_lines);
+                            state.notice = Some(match result {
+                                Ok(()) => format!("已导出日志：{}", path.display()),
+                                Err(error) => error.notice(),
+                            });
+                        }
+                    }
                 });
                 if state.tabs[index].view.is_selectable()
                     && state.tabs[index].view.is_selection_frozen()
@@ -705,6 +737,11 @@ where
                         theme.text_secondary,
                         theme.font_small,
                     );
+                }
+                // 有 Tab 时的状态提示（导出成功/失败/空日志；与无 Tab 空状态共用 notice）。
+                if let Some(notice) = state.notice.as_deref() {
+                    ui.add_space(2.0);
+                    widgets::wrapped_label(ui, notice, theme.text_secondary, theme.font_small);
                 }
             } else if let Some(notice) = state.notice.as_deref() {
                 widgets::wrapped_label(ui, notice, theme.text_secondary, theme.font_body);
@@ -949,6 +986,78 @@ pub fn log_text(lines: &[LogLineView]) -> String {
         .join("\n")
 }
 
+/// 导出文件默认名后缀（3FUI 无此功能，按任务名 + 中文后缀命名）。
+const EXPORT_FILE_SUFFIX: &str = "-日志.txt";
+
+/// 默认文件名中任务名的最大字符数（避免超过常见文件系统 255 字节的文件名上限：
+/// 80 个 CJK 字符 ≈ 240 字节，加 `-日志.txt` 仍在限内）。
+const EXPORT_FILE_STEM_MAX_CHARS: usize = 80;
+
+/// 导出文件默认名：任务名（安全字符）+ `-日志.txt`。
+///
+/// 安全字符规则与仓库其它导出/预设一致：Windows 非法文件名字符
+/// （`<>:"/\|?*`）与控制字符替换为 `_`，首尾空白/句点清理；任务名为空或全部
+/// 被清理时回退 `任务日志.txt`，过长时截断（保留文件系统可用性）。
+fn export_file_name(task_title: &str) -> String {
+    let mut stem: String = task_title
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    // Windows 不接受文件名以空格/句点结尾；同时避免生成隐藏文件（首尾句点）。
+    stem = stem
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '.')
+        .to_owned();
+    if stem.is_empty() {
+        return "任务日志.txt".to_owned();
+    }
+    if stem.chars().count() > EXPORT_FILE_STEM_MAX_CHARS {
+        stem = stem.chars().take(EXPORT_FILE_STEM_MAX_CHARS).collect();
+        stem = stem
+            .trim_end_matches(|ch: char| ch.is_whitespace() || ch == '.')
+            .to_owned();
+    }
+    format!("{stem}{EXPORT_FILE_SUFFIX}")
+}
+
+/// 日志导出失败原因（映射为窗口提示文案，不 panic）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogExportError {
+    /// 当前视图没有任何日志文本（不创建空文件）。
+    Empty,
+    /// 写文件失败（保留系统错误文本）。
+    Write(String),
+}
+
+impl LogExportError {
+    /// 窗口提示文案（中文）。
+    fn notice(&self) -> String {
+        match self {
+            Self::Empty => "当前视图没有可导出的日志".to_owned(),
+            Self::Write(error) => format!("导出日志失败：{error}"),
+        }
+    }
+}
+
+/// 把当前视图日志写入 `path`（UTF-8）。
+///
+/// 内容与「复制当前视图」完全同源（[`log_text`]）：行间 `\n`、无末尾换行；空日志
+/// 返回 [`LogExportError::Empty`] 且不创建文件。
+fn export_log_file(path: &Path, lines: &[LogLineView]) -> Result<(), LogExportError> {
+    let text = log_text(lines);
+    if text.is_empty() {
+        return Err(LogExportError::Empty);
+    }
+    std::fs::write(path, text.as_bytes()).map_err(|error| LogExportError::Write(error.to_string()))
+}
+
 /// 性能计数器行文本：3FUI 原文「当前任务没有活动进程」/「任务性能计数器不可用」/
 /// `CPU x.x%   |   RAM rssM / commitM   |   GPU --`。
 pub fn performance_text(performance: &QueuePerformanceUi) -> String {
@@ -1066,6 +1175,221 @@ mod tests {
         // 时间/阶段仅随行缓存保留，显示（与复制）仍是 3FUI 的原始文本。
         assert_eq!(lines[0].time_text, "12:00:00");
         assert_eq!(lines[0].stage, "编码");
+    }
+
+    // ---- 导出日志（与复制同源的纯函数 + 文件写入） ----
+
+    /// 单行渲染缓存（导出/复制测试用）。
+    fn line_view(text: &str) -> LogLineView {
+        let entry = entry(QueueLogLevel::Output, text, "");
+        LogLineView {
+            text: entry.text.clone(),
+            time_text: entry.time_text.clone(),
+            stage: entry.stage.clone(),
+            color: log_line_color(Theme::dark(), &entry),
+            is_error: false,
+            spans: highlight_spans(&entry.text),
+        }
+    }
+
+    /// 独立临时目录（进程 id 隔离，避免并发用例互相影响）。
+    fn temp_export_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-log-export-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn export_file_name_uses_safe_task_name_and_txt_suffix() {
+        assert_eq!(export_file_name("任务 A"), "任务 A-日志.txt");
+        // Windows 非法文件名字符逐个替换为 `_`，首尾空白清理。
+        assert_eq!(
+            export_file_name(" a/b\\c:d*?\"<>| "),
+            "a_b_c_d______-日志.txt"
+        );
+        // 首尾句点/空格清理（Windows 不允许文件名以它们结尾）。
+        assert_eq!(export_file_name("任务...  "), "任务-日志.txt");
+        // 控制字符同样替换为 `_`。
+        assert_eq!(export_file_name("a\nb\t"), "a_b-日志.txt");
+        // 空名 / 全部被清理时回退固定名。
+        assert_eq!(export_file_name(""), "任务日志.txt");
+        assert_eq!(export_file_name("   "), "任务日志.txt");
+        assert_eq!(export_file_name("..."), "任务日志.txt");
+        // 过长任务名截断，避免超过文件系统文件名上限。
+        let long = "长".repeat(100);
+        let name = export_file_name(&long);
+        assert_eq!(
+            name.chars().count(),
+            EXPORT_FILE_STEM_MAX_CHARS + EXPORT_FILE_SUFFIX.chars().count()
+        );
+        assert!(name.ends_with(EXPORT_FILE_SUFFIX));
+    }
+
+    #[test]
+    fn export_log_file_writes_copy_equivalent_utf8_text() {
+        let dir = temp_export_dir("write");
+        let path = dir.join(export_file_name("任务 A"));
+        let lines = vec![
+            line_view("第一行"),
+            line_view("Stream #0:0: Video: h264"),
+            line_view(""),
+            line_view("最后一行"),
+        ];
+        export_log_file(&path, &lines).expect("导出应成功");
+        let written = std::fs::read_to_string(&path).expect("读取导出文件（UTF-8）");
+        assert_eq!(written, log_text(&lines), "导出内容必须与复制内容一致");
+        assert_eq!(written, "第一行\nStream #0:0: Video: h264\n\n最后一行");
+        assert!(!written.ends_with('\n'), "与复制一致：无末尾换行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_uses_current_display_mode_filtered_lines() {
+        let mut tab = LogTab::new("a".to_owned());
+        let log = log_ui(
+            "a",
+            "任务 A",
+            1,
+            vec![
+                entry(QueueLogLevel::Output, "out-line", ""),
+                entry(QueueLogLevel::Error, "err-line", ""),
+                entry(QueueLogLevel::Progress, "frame=2", ""),
+            ],
+        );
+        tab.mode = LogDisplayMode::ErrorsOnly;
+        tab.rebuild(Some(&log), None, Theme::dark());
+        let dir = temp_export_dir("mode");
+        let path = dir.join(export_file_name(tab.display_title()));
+        export_log_file(&path, &tab.cached_lines).expect("导出应成功");
+        let written = std::fs::read_to_string(&path).expect("读取导出文件");
+        // 与「复制当前视图」同源（同一 cached_lines），且按当前显示模式过滤。
+        assert_eq!(written, log_text(&tab.cached_lines));
+        assert_eq!(written, "err-line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_log_file_skips_empty_log_and_reports_failures() {
+        let dir = temp_export_dir("empty");
+        let path = dir.join("empty-日志.txt");
+        assert_eq!(export_log_file(&path, &[]), Err(LogExportError::Empty));
+        assert!(!path.exists(), "空日志不得创建文件");
+        // 仅空文本行时 `log_text` 仍为空（与复制一致），同样不写文件。
+        assert_eq!(
+            export_log_file(&path, &[line_view("")]),
+            Err(LogExportError::Empty)
+        );
+        assert!(!path.exists());
+        // 提示文案：空日志 / 写失败均为中文且带明确原因。
+        assert_eq!(LogExportError::Empty.notice(), "当前视图没有可导出的日志");
+        assert!(LogExportError::Write("磁盘已满".to_owned())
+            .notice()
+            .starts_with("导出日志失败："));
+        // 写入不存在的目录：返回错误而不是 panic。
+        let missing = dir.join("missing").join("x-日志.txt");
+        assert!(matches!(
+            export_log_file(&missing, &[line_view("x")]),
+            Err(LogExportError::Write(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_button_renders_next_to_copy_button() {
+        let texts = render_window_texts(false, true);
+        let copy = texts
+            .iter()
+            .position(|text| text == "复制当前视图")
+            .unwrap_or_else(|| panic!("缺少复制按钮：{texts:#?}"));
+        let export = texts
+            .iter()
+            .position(|text| text == "导出日志")
+            .unwrap_or_else(|| panic!("缺少导出日志按钮：{texts:#?}"));
+        assert!(
+            export > copy,
+            "「导出日志」应渲染在「复制当前视图」之后：{texts:#?}"
+        );
+    }
+
+    #[test]
+    fn export_notice_renders_below_tool_row_with_active_tab() {
+        let logs = HashMap::from([(
+            "a".to_owned(),
+            log_ui(
+                "a",
+                "任务 A",
+                1,
+                vec![entry(QueueLogLevel::Output, "line", "")],
+            ),
+        )]);
+        let mut state = LogWindowState::default();
+        state.open_task("a");
+        state.notice = Some("导出日志失败：磁盘已满".to_owned());
+        let (texts, _) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(
+            texts.iter().any(|text| text == "导出日志失败：磁盘已满"),
+            "有 Tab 时也应显示导出提示：{texts:#?}"
+        );
+    }
+
+    #[test]
+    fn tool_row_buttons_stay_inside_window() {
+        // 用真实捆绑中文字体度量（默认 egui 字体没有 CJK 字形，宽度不可信）。
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        Theme::dark().apply(&ctx, 1.0);
+        let mut state = LogWindowState::default();
+        state.open_task_with_title("task-1", "样例任务 01 —— 动画电影片段.mkv");
+        let logs = HashMap::from([(
+            "task-1".to_owned(),
+            log_ui(
+                "task-1",
+                "样例任务 01 —— 动画电影片段.mkv",
+                1,
+                vec![entry(QueueLogLevel::Output, "frame= 1", "")],
+            ),
+        )]);
+        let _guard = crate::layout_probe::enable();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            crate::layout_probe::reset();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                show_with_logs(
+                    ctx,
+                    Theme::dark(),
+                    &mut state,
+                    &logs,
+                    &HashMap::new(),
+                    false,
+                );
+            });
+            output.textures_delta.clear();
+            records = crate::layout_probe::take();
+        }
+        let labels: Vec<&str> = records.iter().map(|record| record.label.as_str()).collect();
+        for expected in ["选择文本", "复制当前视图", "导出日志"] {
+            assert!(
+                labels.contains(&expected),
+                "布局探针未记录控件「{expected}」：{labels:?}"
+            );
+        }
+        crate::layout_probe::assert_no_horizontal_overflow(
+            "queue-log",
+            (720.0, 461.0),
+            1.0,
+            &records,
+        );
     }
 
     #[test]

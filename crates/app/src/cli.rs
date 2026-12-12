@@ -169,9 +169,9 @@ pub struct StartupArgs {
     pub out_point: Option<String>,
     /// 存在入/出点时应强制使用的剪辑方法（3FUI `剪辑方法.粗剪`）。
     pub clip_edit_method: Option<EditMethod>,
-    /// `-test`：测试弹窗（3FUI 弹「哔哔」，本实现转为 UI 通知）。
+    /// `-test`：测试弹窗（3FUI `MsgBox("哔哔", Information)`；本实现转为阻塞式信息模态）。
     pub test_dialog: bool,
-    /// `fullscreen`：全屏无边框启动。
+    /// `fullscreen`：无边框最大化启动（3FUI `FormBorderStyle.None` + `WindowState.Maximized`）。
     pub fullscreen: bool,
 }
 

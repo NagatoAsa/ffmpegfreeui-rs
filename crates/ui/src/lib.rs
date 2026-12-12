@@ -23,4 +23,4 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 
-pub use app::{run_app, run_app_with_page};
+pub use app::{run_app, run_app_with_options, run_app_with_page};

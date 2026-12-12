@@ -8,11 +8,23 @@
 //!   拖放任意位置读取、Esc/关闭取消探测；
 //! - 纯函数式写回：按勾选生成 `0:v:0,0:v:1` 并拆成现有 `Vec<String>` 字段。
 //!
+//! 键盘（独立实现，行为依据 3FUI `UltraDetailListView1_PreviewKeyDown/KeyDown`）：
+//! - Tab 在三个分组的行与顶部/底部按钮之间移动（egui 原生焦点链）；单击行更新当前行并把
+//!   键盘焦点交给该行 checkbox；
+//! - ↑/↓、PageUp/PageDown、Home/End 跨三组连续移动当前行（跳过空组；首尾不环绕；
+//!   Home/End 为整个列表首尾，与 WinForms ListView 一致），键盘移动后自动滚到可见区域；
+//! - Space 切换当前行勾选；Enter/`=`/`+` 勾选、Delete/`-` 取消勾选（3FUI `KeyDown`：
+//!   Enter/Oemplus/Add → `Checked = True`，Delete/OemMinus/Subtract → `Checked = False`）；
+//! - 当前行用整行高亮表示，键盘焦点行额外描边（必要的焦点绘制）。
+//!
 //! 与 3FUI 的差异（白名单）：
 //! - 3FUI 是 WinForms 独立窗体；这里用 `egui::Window`，标题与控件尺寸按 Designer；
 //! - 列表底部 title 在深色主题沿用 3FUI 白色 α120；浅色主题改用现有 weak token 保持可读；
-//! - 键盘选择/勾选（方向键、Space、Enter/+/-、Tab、整行选中态）未做；双击整行切换已按 3FUI
-//!   `ItemDoubleClick` 实现（见 [`pointer_double_click_pos`]）。
+//! - 3FUI 列表支持多选，`KeyDown` 对“所有选中行”应用 Enter/`+`/`-`/Delete/Tab；这里按任务
+//!   只有单一当前行，故这些键作用于当前行（Enter/`+` = 勾选，Delete/`-` = 取消勾选）；
+//! - 3FUI Tab 在列表内切换选中行勾选并抑制焦点移动（`PreviewKeyDown` 设为输入键）；本实现按
+//!   任务要求让 Tab 走焦点遍历（三个分组的行 ↔ 按钮），未保留“列表内 Tab=切换勾选”；
+//! - 双击整行切换已按 3FUI `ItemDoubleClick` 实现（见 [`pointer_double_click_pos`]）。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -271,6 +283,154 @@ impl StreamSelection {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 键盘导航/勾选（纯函数，便于单测）
+// ---------------------------------------------------------------------------
+
+/// 列表中的一行：`kind` 组内第 `index` 条流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRow {
+    /// 流类型（视频/音频/字幕）。
+    pub kind: StreamKind,
+    /// 组内序号（0 起，与列表文本 `0:v:<index>` 一致）。
+    pub index: usize,
+}
+
+/// 列表键盘导航动作（方向键/PageUp/PageDown/Home/End）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamNavAction {
+    /// ↑：上一行；首行保持不动；无当前行时取首行（3FUI 列表控制行为）。
+    Up,
+    /// ↓：下一行；末行保持不动；无当前行时取首行。
+    Down,
+    /// PageUp：向上移动一屏（`page` 行），无当前行时取首行。
+    PageUp {
+        /// 一屏行数（至少按 1 处理）。
+        page: usize,
+    },
+    /// PageDown：向下移动一屏（`page` 行），无当前行时取首行。
+    PageDown {
+        /// 一屏行数（至少按 1 处理）。
+        page: usize,
+    },
+    /// Home：整个列表首行。
+    Home,
+    /// End：整个列表末行。
+    End,
+}
+
+/// 当前行勾选动作（Space/Enter/+/-/Delete 的纯状态转换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRowAction {
+    /// 切换勾选（Space）。
+    Toggle,
+    /// 勾选（Enter/`=`/`+`）。
+    Check,
+    /// 取消勾选（Delete/`-`）。
+    Uncheck,
+}
+
+/// 依次枚举三组中的每一行（顺序：视频 → 音频 → 字幕，空组自然跳过）。
+#[must_use]
+pub fn stream_rows(data: &StreamSelectorData) -> Vec<StreamRow> {
+    let mut rows = Vec::with_capacity(data.stream_count());
+    for kind in [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle] {
+        rows.extend((0..data.group(kind).len()).map(|index| StreamRow { kind, index }));
+    }
+    rows
+}
+
+/// 指定行在跨组连续序列中的位置；行不存在（组变短/索引越界）返回 `None`。
+#[must_use]
+pub fn row_position(data: &StreamSelectorData, row: StreamRow) -> Option<usize> {
+    if row.index >= data.group(row.kind).len() {
+        return None;
+    }
+    let mut position = 0;
+    for kind in [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle] {
+        if kind == row.kind {
+            return Some(position + row.index);
+        }
+        position += data.group(kind).len();
+    }
+    None
+}
+
+/// 按跨组连续位置取行；越界返回 `None`。
+#[must_use]
+pub fn row_at(data: &StreamSelectorData, position: usize) -> Option<StreamRow> {
+    let mut remaining = position;
+    for kind in [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle] {
+        let len = data.group(kind).len();
+        if remaining < len {
+            return Some(StreamRow {
+                kind,
+                index: remaining,
+            });
+        }
+        remaining -= len;
+    }
+    None
+}
+
+/// 数据重读后把当前行收敛到仍存在的行；失效行返回 `None`。
+#[must_use]
+pub fn clamp_row(data: &StreamSelectorData, current: Option<StreamRow>) -> Option<StreamRow> {
+    current.filter(|row| row_position(data, *row).is_some())
+}
+
+/// 纯导航：返回移动后的当前行；空列表返回 `None`。
+///
+/// 语义对齐 3FUI `UltraDetailListView.键盘导航/键盘导航至边缘`：首尾不环绕、Home/End 为整个
+/// 列表首尾、跨组连续移动；无当前行时任何导航键都落到列表首行（End 落到末行）。
+#[must_use]
+pub fn navigate(
+    data: &StreamSelectorData,
+    current: Option<StreamRow>,
+    action: StreamNavAction,
+) -> Option<StreamRow> {
+    let count = data.stream_count();
+    if count == 0 {
+        return None;
+    }
+    let last = count - 1;
+    let position = current.and_then(|row| row_position(data, row));
+    let target = match action {
+        StreamNavAction::Up => position.map_or(0, |position| position.saturating_sub(1)),
+        StreamNavAction::Down => position.map_or(0, |position| (position + 1).min(last)),
+        StreamNavAction::PageUp { page } => {
+            position.map_or(0, |position| position.saturating_sub(page.max(1)))
+        }
+        StreamNavAction::PageDown { page } => {
+            position.map_or(0, |position| (position + page.max(1)).min(last))
+        }
+        StreamNavAction::Home => 0,
+        StreamNavAction::End => last,
+    };
+    row_at(data, target)
+}
+
+/// 纯勾选：对当前行执行 [`StreamRowAction`]；无当前行或行已失效时返回 `false`（状态不变）。
+pub fn apply_row_action(
+    data: &StreamSelectorData,
+    selection: &mut StreamSelection,
+    current: Option<StreamRow>,
+    action: StreamRowAction,
+) -> bool {
+    let Some(row) = current.filter(|row| row_position(data, *row).is_some()) else {
+        return false;
+    };
+    match action {
+        StreamRowAction::Toggle => {
+            let checked = !selection.contains(row.kind, row.index);
+            selection.set(row.kind, row.index, checked);
+        }
+        StreamRowAction::Check => selection.set(row.kind, row.index, true),
+        StreamRowAction::Uncheck => selection.set(row.kind, row.index, false),
+    }
+    true
+}
+
 /// 选择器窗口状态（存放于 [`AppState`]）。
 #[derive(Debug, Default)]
 pub struct StreamSelectorState {
@@ -296,6 +456,8 @@ pub struct StreamSelectorState {
     pub subtitle_all: bool,
     /// 当前列表的勾选状态（用户点击后与初始集合分离，与 3FUI 列表项一致）。
     pub checked: StreamSelection,
+    /// 键盘当前行：`None` = 尚未通过点击/Tab 聚焦任何行（打开时无高亮，与 3FUI 列表一致）。
+    pub current_row: Option<StreamRow>,
     /// Ready 数据是否已应用到当前勾选状态（避免每帧覆盖用户勾选）。
     pub data_applied: bool,
     /// 演示数据是否已注入（`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 只注入一次）。
@@ -329,6 +491,7 @@ impl StreamSelectorState {
         (self.initial_subtitle, self.subtitle_all) =
             parse_selection(subtitle_text, &self.file_index, StreamKind::Subtitle);
         self.checked.clear();
+        self.current_row = None;
         self.data_applied = false;
     }
 
@@ -346,6 +509,7 @@ impl StreamSelectorState {
         self.audio_all = false;
         self.subtitle_all = false;
         self.checked = StreamSelection::default();
+        self.current_row = None;
         self.apply_initial_selection(&data);
         self.data_applied = true;
         self.probe = Some(StreamProbeState::from_ready(data));
@@ -357,6 +521,7 @@ impl StreamSelectorState {
         self.cancel_probe();
         self.file_path = Some(path.clone());
         self.checked.clear();
+        self.current_row = None;
         self.data_applied = false;
         let Some(host) = host() else {
             self.probe = None;
@@ -381,6 +546,7 @@ impl StreamSelectorState {
         match snapshot {
             StreamProbeSnapshot::Loading => {
                 self.checked.clear();
+                self.current_row = None;
                 self.data_applied = false;
             }
             StreamProbeSnapshot::Ready(data) => {
@@ -389,11 +555,14 @@ impl StreamSelectorState {
                     self.apply_initial_selection(&data);
                     self.data_applied = true;
                 }
+                // 重读文件后行数可能变少：把当前行收敛到仍存在的行。
+                self.current_row = clamp_row(&data, self.current_row);
             }
             StreamProbeSnapshot::EmptyOutput
             | StreamProbeSnapshot::Error(_)
             | StreamProbeSnapshot::Cancelled => {
                 self.checked.clear();
+                self.current_row = None;
                 self.data_applied = false;
             }
             StreamProbeSnapshot::Idle => {}
@@ -564,10 +733,10 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let enabled = !matches!(selector.snapshot(), StreamProbeSnapshot::Loading);
-                    if ui
-                        .add_enabled(enabled, selector_button_widget(&theme, "确认选择", 120.0))
-                        .clicked()
-                    {
+                    let response =
+                        ui.add_enabled(enabled, selector_button_widget(&theme, "确认选择", 120.0));
+                    lock_arrow_keys(ui, response.id);
+                    if response.clicked() {
                         confirm = true;
                     }
                 });
@@ -660,7 +829,8 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
         return;
     };
 
-    let mut row_rects: Vec<(StreamKind, usize, egui::Rect)> = Vec::new();
+    let mut rows: Vec<ListRowLayout> = Vec::new();
+    let previous_current = selector.current_row;
     for kind in [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle] {
         let color = match kind {
             StreamKind::Video => VIDEO_GROUP_COLOR,
@@ -679,51 +849,107 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
         });
         ui.add_space(2.0);
         for (index, info) in data.group(kind).iter().enumerate() {
+            let current = StreamRow { kind, index };
+            // 先占一个 Shape 位置，布局完成后再填整行高亮：形状位于行内容之前，绘制在文字下层。
+            let background = ui.painter().add(egui::Shape::Noop);
             let mut checked = selector.checked.contains(kind, index);
             let text = format_stream_item(&selector.file_index, index, kind, info);
-            let row = ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                if widgets::param_checkbox(ui, "", &mut checked).changed() {
-                    selector.checked.set(kind, index, checked);
-                }
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(&text)
-                            .size(theme.font_body)
-                            .color(theme.text),
-                    );
-                    if !info.title.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&info.title)
-                                .size(theme.font_small)
-                                .color(title_line_color(theme)),
-                        );
-                    }
-                });
-            });
+            let mut checkbox = None;
+            let row = ui
+                .push_id(
+                    ("ffmpegfreeui-rs-stream-selector-row", kind.code(), index),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            checkbox = Some(widgets::param_checkbox(ui, "", &mut checked));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&text)
+                                        .size(theme.font_body)
+                                        .color(theme.text),
+                                );
+                                if !info.title.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&info.title)
+                                            .size(theme.font_small)
+                                            .color(title_line_color(theme)),
+                                    );
+                                }
+                            });
+                        })
+                        .response
+                    },
+                )
+                .inner;
+            let checkbox = checkbox.expect("stream selector row always creates a checkbox");
+            if checkbox.changed() {
+                selector.checked.set(kind, index, checked);
+            }
+            // Tab 把焦点移到某行时，当前行同步到该行（鼠标/键盘/焦点状态一致）。
+            if checkbox.gained_focus() {
+                selector.current_row = Some(current);
+            }
+            // 行内 checkbox 获得焦点时，方向键由本模块处理；Tab 仍交给 egui 焦点遍历。
+            lock_arrow_keys(ui, checkbox.id);
             // 3FUI `ItemDoubleClick`：双击列表项任意位置切换勾选。整行按列表可用宽度计算，
             // 覆盖 checkbox/文本/title 之外的行尾空白（水平 Ui 的 response 只包住内容宽度）。
             let list_rect = ui.max_rect();
             let row_rect = egui::Rect::from_min_max(
-                egui::pos2(list_rect.left(), row.response.rect.top()),
-                egui::pos2(list_rect.right(), row.response.rect.bottom()),
+                egui::pos2(list_rect.left(), row.rect.top()),
+                egui::pos2(list_rect.right(), row.rect.bottom()),
             );
-            row_rects.push((kind, index, row_rect));
+            rows.push(ListRowLayout {
+                row: current,
+                checkbox_id: checkbox.id,
+                rect: row_rect,
+                background,
+            });
         }
     }
 
-    // egui 子 Ui 默认只感知 hover，`row.response.double_clicked()` 永远为 false；且行内
-    // checkbox 已感知 click，若再叠加整行 click 交互会在 hit-test 中抢占 checkbox 单击。
-    // 因此读取全局双击事件（egui 阈值 `max_double_click_delay`，默认 0.3s），按本帧行矩形判定。
-    if let Some(pos) = pointer_double_click_pos(ui) {
-        if let Some((kind, index, rect)) = row_rects.iter().find(|(_, _, rect)| rect.contains(pos))
+    // 鼠标单击行：更新当前行并把键盘焦点交给该行 checkbox（与键盘状态一致）。
+    // 使用全局指针事件按行矩形判定，避免整行 click 交互抢占行内 checkbox 的单击。
+    if let Some(pos) = pointer_click_pos(ui) {
+        if let Some(layout) = rows
+            .iter()
+            .find(|layout| layout.rect.contains(pos) && ui.rect_contains_pointer(layout.rect))
         {
+            selector.current_row = Some(layout.row);
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(layout.checkbox_id));
+        }
+    }
+
+    // 行 checkbox 获得焦点即键盘当前行；焦点切换时滚到可见区域（不干扰鼠标滚轮自由滚动）。
+    let focused = rows
+        .iter()
+        .find(|layout| {
+            ui.ctx()
+                .memory(|memory| memory.has_focus(layout.checkbox_id))
+        })
+        .copied();
+    if let Some(layout) = focused {
+        // 焦点变化（Tab/Shift+Tab/点击）后保证当前行可见；鼠标滚轮自由滚动不受影响。
+        if previous_current != Some(layout.row) {
+            ui.scroll_to_rect(layout.rect, None);
+        }
+        if selector.current_row != Some(layout.row) {
+            selector.current_row = Some(layout.row);
+        }
+        handle_row_keys(ui, &data, selector, &rows, layout);
+    }
+
+    // 双击整行切换勾选（3FUI `ItemDoubleClick`）。
+    if let Some(pos) = pointer_double_click_pos(ui) {
+        if let Some(layout) = rows.iter().find(|layout| layout.rect.contains(pos)) {
             // 仅当选择器窗口是该点最上层时才切换：避免错误弹窗/通知遮住列表时穿透双击。
-            if ui.rect_contains_pointer(*rect) {
-                selector.toggle(*kind, *index);
+            if ui.rect_contains_pointer(layout.rect) {
+                selector.toggle(layout.row.kind, layout.row.index);
             }
         }
     }
+
+    paint_current_row(ui, selector, theme, &rows);
 
     if data.is_empty() {
         ui.add_space(8.0);
@@ -736,6 +962,159 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
             );
         });
     }
+}
+
+/// 一行在布局后得到的屏幕矩形、checkbox id 与行背景占位 shape。
+#[derive(Clone, Copy)]
+struct ListRowLayout {
+    row: StreamRow,
+    checkbox_id: egui::Id,
+    rect: egui::Rect,
+    background: egui::layers::ShapeIdx,
+}
+
+/// 焦点行内的键盘处理：导航 + 勾选。
+fn handle_row_keys(
+    ui: &mut egui::Ui,
+    data: &StreamSelectorData,
+    selector: &mut StreamSelectorState,
+    rows: &[ListRowLayout],
+    focused: ListRowLayout,
+) {
+    let page = visible_page_rows(ui, rows);
+    let mut nav = None;
+    let mut action = None;
+    ui.input_mut(|input| {
+        nav = consume_nav_action(input, page);
+        if nav.is_none() {
+            action = consume_row_action(input);
+        }
+    });
+
+    if let Some(nav) = nav {
+        if let Some(target) = navigate(data, Some(focused.row), nav) {
+            if target != focused.row {
+                if let Some(layout) = rows.iter().find(|layout| layout.row == target) {
+                    selector.current_row = Some(target);
+                    ui.ctx()
+                        .memory_mut(|memory| memory.request_focus(layout.checkbox_id));
+                    ui.scroll_to_rect(layout.rect, None);
+                }
+            }
+        }
+        // 键已被列表消费：清掉 egui 的空间焦点移动，避免焦点跳到相邻控件。
+        ui.ctx()
+            .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+
+    if let Some(action) = action {
+        apply_row_action(data, &mut selector.checked, Some(focused.row), action);
+    }
+}
+
+/// 当前行整行高亮；有键盘焦点时再描边（必要的焦点绘制）。
+fn paint_current_row(
+    ui: &egui::Ui,
+    selector: &StreamSelectorState,
+    theme: &Theme,
+    rows: &[ListRowLayout],
+) {
+    let Some(current) = selector.current_row else {
+        return;
+    };
+    let Some(layout) = rows.iter().find(|layout| layout.row == current) else {
+        return;
+    };
+    let corner = egui::CornerRadius::same(theme.radius_dialog);
+    ui.painter().set(
+        layout.background,
+        egui::Shape::rect_filled(layout.rect, corner, theme.selected),
+    );
+    if ui
+        .ctx()
+        .memory(|memory| memory.has_focus(layout.checkbox_id))
+    {
+        ui.painter().rect_stroke(
+            layout.rect,
+            corner,
+            egui::Stroke::new(1.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// 读取本帧主键单击释放位置（单击行更新当前行用；双击由 [`pointer_double_click_pos`] 处理）。
+fn pointer_click_pos(ui: &egui::Ui) -> Option<egui::Pos2> {
+    ui.input(|input| {
+        input
+            .pointer
+            .button_clicked(egui::PointerButton::Primary)
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    })
+}
+
+/// 本帧列表完整可见的行数（PageUp/PageDown 的一屏步长，对齐 3FUI `估算可见行数`），至少为 1。
+fn visible_page_rows(ui: &egui::Ui, rows: &[ListRowLayout]) -> usize {
+    let clip = ui.clip_rect();
+    rows.iter()
+        .filter(|layout| clip.contains_rect(layout.rect))
+        .count()
+        .max(1)
+}
+
+/// 消费导航键（↑/↓/PageUp/PageDown/Home/End），返回对应动作。
+fn consume_nav_action(input: &mut egui::InputState, page: usize) -> Option<StreamNavAction> {
+    let none = egui::Modifiers::NONE;
+    if input.consume_key(none, egui::Key::ArrowUp) {
+        Some(StreamNavAction::Up)
+    } else if input.consume_key(none, egui::Key::ArrowDown) {
+        Some(StreamNavAction::Down)
+    } else if input.consume_key(none, egui::Key::PageUp) {
+        Some(StreamNavAction::PageUp { page })
+    } else if input.consume_key(none, egui::Key::PageDown) {
+        Some(StreamNavAction::PageDown { page })
+    } else if input.consume_key(none, egui::Key::Home) {
+        Some(StreamNavAction::Home)
+    } else if input.consume_key(none, egui::Key::End) {
+        Some(StreamNavAction::End)
+    } else {
+        None
+    }
+}
+
+/// 消费勾选键：Enter/Oemplus/Add → 勾选；Delete/OemMinus/Subtract → 取消勾选（3FUI KeyDown）。
+///
+/// Space 不在此处理：行 checkbox 是 egui 原生可聚焦点击控件，焦点行的 Space 由 egui 的
+/// fake click 直接切换勾选。
+fn consume_row_action(input: &mut egui::InputState) -> Option<StreamRowAction> {
+    let none = egui::Modifiers::NONE;
+    if input.consume_key(none, egui::Key::Enter)
+        || input.consume_key(none, egui::Key::Plus)
+        || input.consume_key(none, egui::Key::Equals)
+    {
+        Some(StreamRowAction::Check)
+    } else if input.consume_key(none, egui::Key::Minus)
+        || input.consume_key(none, egui::Key::Delete)
+    {
+        Some(StreamRowAction::Uncheck)
+    } else {
+        None
+    }
+}
+
+/// 让聚焦控件独占方向键（egui 默认会用方向键做空间焦点移动）。
+fn lock_arrow_keys(ui: &egui::Ui, id: egui::Id) {
+    ui.ctx().memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..egui::EventFilter::default()
+            },
+        );
+    });
 }
 
 /// 本帧是否发生主键双击；返回双击释放位置（3FUI `ItemDoubleClick` 判定用）。
@@ -762,7 +1141,10 @@ fn title_line_color(theme: &Theme) -> egui::Color32 {
 
 fn selector_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
-    ui.add(selector_button_widget(&theme, text, width))
+    let response = ui.add(selector_button_widget(&theme, text, width));
+    // 上游只有列表处理方向键；按钮获得焦点时方向键不应触发 egui 空间焦点移动。
+    lock_arrow_keys(ui, response.id);
+    response
 }
 
 fn selector_button_widget(theme: &Theme, text: &str, width: f32) -> egui::Button<'static> {
@@ -1239,5 +1621,511 @@ mod tests {
             .subtitle
             .iter()
             .any(|stream| stream.title == "English SDH"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 键盘导航/勾选的纯函数
+    // -----------------------------------------------------------------------
+
+    fn row(kind: StreamKind, index: usize) -> StreamRow {
+        StreamRow { kind, index }
+    }
+
+    fn data_with(video: usize, audio: usize, subtitle: usize) -> StreamSelectorData {
+        use ffmpegfreeui_rs_core::probe::streams::StreamInfo;
+
+        let streams = |count: usize| vec![StreamInfo::default(); count];
+        StreamSelectorData {
+            video: streams(video),
+            audio: streams(audio),
+            subtitle: streams(subtitle),
+        }
+    }
+
+    #[test]
+    fn stream_rows_are_contiguous_and_skip_empty_groups() {
+        let data = data_with(2, 0, 1);
+        assert_eq!(
+            stream_rows(&data),
+            vec![
+                row(StreamKind::Video, 0),
+                row(StreamKind::Video, 1),
+                row(StreamKind::Subtitle, 0)
+            ]
+        );
+        assert!(stream_rows(&StreamSelectorData::default()).is_empty());
+    }
+
+    #[test]
+    fn row_position_round_trips_and_rejects_missing_rows() {
+        let data = data_with(1, 2, 1);
+        for (position, current) in stream_rows(&data).into_iter().enumerate() {
+            assert_eq!(row_position(&data, current), Some(position));
+            assert_eq!(row_at(&data, position), Some(current));
+        }
+        assert_eq!(row_at(&data, 4), None);
+        assert_eq!(row_position(&data, row(StreamKind::Video, 1)), None);
+        assert_eq!(row_position(&data, row(StreamKind::Audio, 9)), None);
+        assert_eq!(
+            clamp_row(&data, Some(row(StreamKind::Subtitle, 0))),
+            Some(row(StreamKind::Subtitle, 0))
+        );
+        assert_eq!(clamp_row(&data, Some(row(StreamKind::Audio, 2))), None);
+        assert_eq!(clamp_row(&data, None), None);
+    }
+
+    #[test]
+    fn navigate_empty_list_has_no_current_row() {
+        let data = StreamSelectorData::default();
+        for action in [
+            StreamNavAction::Up,
+            StreamNavAction::Down,
+            StreamNavAction::PageUp { page: 3 },
+            StreamNavAction::PageDown { page: 3 },
+            StreamNavAction::Home,
+            StreamNavAction::End,
+        ] {
+            assert_eq!(navigate(&data, None, action), None, "{action:?}");
+            assert_eq!(
+                navigate(&data, Some(row(StreamKind::Video, 0)), action),
+                None,
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn navigate_moves_across_groups_and_stops_at_list_edges() {
+        let data = data_with(2, 2, 1);
+        assert_eq!(
+            navigate(&data, Some(row(StreamKind::Video, 0)), StreamNavAction::Up),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Video, 1)),
+                StreamNavAction::Down
+            ),
+            Some(row(StreamKind::Audio, 0))
+        );
+        assert_eq!(
+            navigate(&data, Some(row(StreamKind::Audio, 0)), StreamNavAction::Up),
+            Some(row(StreamKind::Video, 1))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Subtitle, 0)),
+                StreamNavAction::Down
+            ),
+            Some(row(StreamKind::Subtitle, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Audio, 0)),
+                StreamNavAction::Home
+            ),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(&data, Some(row(StreamKind::Video, 1)), StreamNavAction::End),
+            Some(row(StreamKind::Subtitle, 0))
+        );
+    }
+
+    #[test]
+    fn navigate_skips_empty_groups_and_treats_stale_row_as_none() {
+        let data = data_with(0, 2, 1);
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Audio, 1)),
+                StreamNavAction::Down
+            ),
+            Some(row(StreamKind::Subtitle, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Subtitle, 0)),
+                StreamNavAction::Up
+            ),
+            Some(row(StreamKind::Audio, 1))
+        );
+        // 数据重读后当前行可能失效：按无当前行处理（任何导航键 → 首行）。
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Video, 0)),
+                StreamNavAction::Down
+            ),
+            Some(row(StreamKind::Audio, 0))
+        );
+        assert_eq!(
+            navigate(&data, Some(row(StreamKind::Video, 0)), StreamNavAction::Up),
+            Some(row(StreamKind::Audio, 0))
+        );
+    }
+
+    #[test]
+    fn navigate_pages_from_none_and_clamps_page_steps() {
+        let data = data_with(3, 2, 2); // 7 行：v0 v1 v2 a0 a1 s0 s1
+        assert_eq!(
+            navigate(&data, None, StreamNavAction::PageDown { page: 3 }),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(&data, None, StreamNavAction::PageUp { page: 3 }),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(&data, None, StreamNavAction::Up),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Video, 0)),
+                StreamNavAction::PageDown { page: 3 }
+            ),
+            Some(row(StreamKind::Audio, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Video, 1)),
+                StreamNavAction::PageUp { page: 3 }
+            ),
+            Some(row(StreamKind::Video, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Subtitle, 1)),
+                StreamNavAction::PageUp { page: 3 }
+            ),
+            Some(row(StreamKind::Audio, 0))
+        );
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Audio, 0)),
+                StreamNavAction::PageDown { page: 99 }
+            ),
+            Some(row(StreamKind::Subtitle, 1))
+        );
+        // page=0 按 1 行处理，避免原地不动。
+        assert_eq!(
+            navigate(
+                &data,
+                Some(row(StreamKind::Video, 1)),
+                StreamNavAction::PageDown { page: 0 }
+            ),
+            Some(row(StreamKind::Video, 2))
+        );
+    }
+
+    #[test]
+    fn row_actions_follow_upstream_check_uncheck_semantics() {
+        let data = data_with(3, 2, 2);
+        let mut selection = StreamSelection::default();
+        let current = Some(row(StreamKind::Audio, 1));
+        assert!(!apply_row_action(
+            &data,
+            &mut selection,
+            None,
+            StreamRowAction::Toggle
+        ));
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            current,
+            StreamRowAction::Toggle
+        ));
+        assert!(selection.contains(StreamKind::Audio, 1));
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            current,
+            StreamRowAction::Toggle
+        ));
+        assert!(!selection.contains(StreamKind::Audio, 1));
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            current,
+            StreamRowAction::Check
+        ));
+        assert!(selection.contains(StreamKind::Audio, 1));
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            current,
+            StreamRowAction::Uncheck
+        ));
+        assert!(!selection.contains(StreamKind::Audio, 1));
+    }
+
+    #[test]
+    fn row_actions_ignore_stale_rows_and_preserve_other_checks() {
+        let data = data_with(3, 2, 2);
+        let mut selection = StreamSelection::default();
+        for current in stream_rows(&data) {
+            selection.set(current.kind, current.index, true);
+        }
+        // 全选态下 Enter/`+`（Check）保持其他勾选不变。
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            Some(row(StreamKind::Video, 1)),
+            StreamRowAction::Check
+        ));
+        assert_eq!(selection.video.len(), 3);
+        assert_eq!(selection.audio.len(), 2);
+        assert_eq!(selection.subtitle.len(), 2);
+        // Delete/`-`（Uncheck）只清当前行。
+        assert!(apply_row_action(
+            &data,
+            &mut selection,
+            Some(row(StreamKind::Audio, 0)),
+            StreamRowAction::Uncheck
+        ));
+        assert_eq!(selection.audio.len(), 1);
+        assert!(selection.contains(StreamKind::Audio, 1));
+        // 失效行（重读后组变短）不写入越界索引。
+        let shorter = data_with(1, 1, 1);
+        let mut stale_selection = StreamSelection::default();
+        assert!(!apply_row_action(
+            &shorter,
+            &mut stale_selection,
+            Some(row(StreamKind::Video, 2)),
+            StreamRowAction::Check
+        ));
+        assert!(stale_selection.video.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 键盘事件（真实 egui 帧）
+    // -----------------------------------------------------------------------
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// 打开演示数据并稳定两帧布局，返回窗口。
+    fn open_demo_window(ctx: &egui::Context, state: &mut AppState) {
+        state.stream_selector.open_demo();
+        run_show(ctx, state, Vec::new(), 1.0);
+        run_show(ctx, state, Vec::new(), 1.1);
+    }
+
+    /// 点击指定行文本（不落在 checkbox 上），返回点击位置。
+    fn click_row_text(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        prefix: &str,
+        time: f64,
+    ) -> egui::Pos2 {
+        let output = run_show(ctx, state, Vec::new(), time);
+        let (_, text_pos, _) = text_shapes(&output)
+            .into_iter()
+            .find(|(text, _, _)| text.starts_with(prefix))
+            .unwrap_or_else(|| panic!("未绘制行「{prefix}」"));
+        // 文本位于 checkbox 右侧，单击文本只更新当前行、不触发 checkbox 原生点击。
+        let click = text_pos + egui::vec2(8.0, 6.0);
+        run_show(ctx, state, click_events(click), time + 0.1);
+        click
+    }
+
+    #[test]
+    fn mouse_click_updates_current_row_and_space_toggles_it() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        open_demo_window(&ctx, &mut state);
+        click_row_text(&ctx, &mut state, "0:v:2", 2.0);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 2)),
+            "单击行应更新当前行"
+        );
+        assert!(!state.stream_selector.checked.contains(StreamKind::Video, 2));
+        // 行焦点已由单击请求；Space 走 egui 原生 fake click 切换当前行勾选。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Space)], 3.0);
+        assert!(
+            state.stream_selector.checked.contains(StreamKind::Video, 2),
+            "Space 应切换当前行勾选"
+        );
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Space)], 4.0);
+        assert!(!state.stream_selector.checked.contains(StreamKind::Video, 2));
+    }
+
+    #[test]
+    fn keyboard_keys_follow_upstream_semantics() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        open_demo_window(&ctx, &mut state);
+        click_row_text(&ctx, &mut state, "0:v:2", 2.0);
+        // Enter：上游 = 勾选当前行（egui fake click 先切换，随后状态转换再置 True）。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Enter)], 3.0);
+        assert!(state.stream_selector.checked.contains(StreamKind::Video, 2));
+        // -（主键盘，OemMinus）= 取消勾选。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Minus)], 4.0);
+        assert!(!state.stream_selector.checked.contains(StreamKind::Video, 2));
+        // =（Oemplus）= 勾选。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Equals)], 5.0);
+        assert!(state.stream_selector.checked.contains(StreamKind::Video, 2));
+        // Delete = 取消勾选。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Delete)], 6.0);
+        assert!(!state.stream_selector.checked.contains(StreamKind::Video, 2));
+        // +（数字小键盘 Add）= 勾选。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Plus)], 7.0);
+        assert!(state.stream_selector.checked.contains(StreamKind::Video, 2));
+    }
+
+    #[test]
+    fn arrow_navigation_moves_current_row_across_groups() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        open_demo_window(&ctx, &mut state);
+        click_row_text(&ctx, &mut state, "0:v:0", 2.0);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0))
+        );
+        for (step, expected) in [
+            (0.0, row(StreamKind::Video, 1)),
+            (0.1, row(StreamKind::Video, 2)),
+            (0.2, row(StreamKind::Audio, 0)), // 跨组：视频末行 → 音频首行
+            (0.3, row(StreamKind::Video, 2)), // 跨组反向
+        ] {
+            let key = if step < 0.25 {
+                egui::Key::ArrowDown
+            } else {
+                egui::Key::ArrowUp
+            };
+            run_show(&ctx, &mut state, vec![key_event(key)], 3.0 + step);
+            assert_eq!(
+                state.stream_selector.current_row,
+                Some(expected),
+                "方向键第 {step} 步"
+            );
+        }
+        // Home/End 对应整个列表首尾（ListView 语义），末尾 Down 不环绕。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Home)], 4.0);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0))
+        );
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::End)], 4.1);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Subtitle, 1))
+        );
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::ArrowDown)], 4.2);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Subtitle, 1))
+        );
+        // PageDown/PageUp 移动一屏并回到首行。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::Home)], 5.0);
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::PageDown)], 5.1);
+        assert_ne!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0)),
+            "PageDown 应向下移动"
+        );
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::PageUp)], 5.2);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0)),
+            "PageUp 应回到列表首行"
+        );
+    }
+
+    #[test]
+    fn keyboard_navigation_scrolls_current_row_into_view() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        state.stream_selector.open_with("0", "", "", "");
+        state.stream_selector.probe = Some(StreamProbeState::from_ready(data_with(30, 0, 0)));
+        run_show(&ctx, &mut state, Vec::new(), 1.0);
+        run_show(&ctx, &mut state, Vec::new(), 1.1);
+        click_row_text(&ctx, &mut state, "0:v:0", 2.0);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0))
+        );
+        // End → 第 30 条视频流；滚动动画需要多帧，跑完后末行应位于窗口内。
+        run_show(&ctx, &mut state, vec![key_event(egui::Key::End)], 3.0);
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 29))
+        );
+        for frame in 1..=20 {
+            run_show(&ctx, &mut state, Vec::new(), 3.0 + f64::from(frame) * 0.05);
+        }
+        let output = run_show(&ctx, &mut state, Vec::new(), 5.0);
+        let (_, pos, _) = text_shapes(&output)
+            .into_iter()
+            .find(|(text, _, _)| text.starts_with("0:v:29"))
+            .expect("应绘制第 30 条视频流行");
+        assert!(
+            pos.y > 0.0 && pos.y < 960.0,
+            "键盘移动后当前行应滚入可见区域（y={}）",
+            pos.y
+        );
+    }
+
+    #[test]
+    fn tab_moves_focus_from_buttons_through_all_three_groups() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        open_demo_window(&ctx, &mut state);
+        // 首个 Tab 可能先落到窗口关闭按钮；循环直到进入列表首行（最多 8 次）。
+        let mut tabs = 0;
+        while state.stream_selector.current_row.is_none() && tabs < 8 {
+            run_show(
+                &ctx,
+                &mut state,
+                vec![key_event(egui::Key::Tab)],
+                2.0 + tabs as f64 * 0.1,
+            );
+            tabs += 1;
+        }
+        assert!(
+            tabs < 8,
+            "Tab 应能进入列表（实际尝试 {tabs} 次仍未聚焦任何行）"
+        );
+        assert_eq!(
+            state.stream_selector.current_row,
+            Some(row(StreamKind::Video, 0)),
+            "Tab 进入列表应聚焦视频首行"
+        );
+        // 继续 Tab：视频 1、2 → 音频 0，三组列表共享同一原生焦点链。
+        for (step, expected) in [
+            (0, row(StreamKind::Video, 1)),
+            (1, row(StreamKind::Video, 2)),
+            (2, row(StreamKind::Audio, 0)),
+        ] {
+            run_show(
+                &ctx,
+                &mut state,
+                vec![key_event(egui::Key::Tab)],
+                3.0 + step as f64 * 0.1,
+            );
+            assert_eq!(
+                state.stream_selector.current_row,
+                Some(expected),
+                "第 {step} 次继续 Tab"
+            );
+        }
     }
 }

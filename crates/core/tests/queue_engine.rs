@@ -295,7 +295,8 @@ fn command_plan_types_convert_losslessly() {
     ));
     let mapped_probe = ffmpegfreeui_rs_core::queue::GeneratedStage::from_command_stage(&probe);
     assert_eq!(mapped_probe.stage, CommandStage::ProbeDuration);
-    assert!(mapped_probe.needs_duration);
+    // A-13：probe 阶段本身就是“获取时长”，needs_duration 必须为 false。
+    assert!(!mapped_probe.needs_duration);
     assert!(mapped_probe
         .argv
         .iter()

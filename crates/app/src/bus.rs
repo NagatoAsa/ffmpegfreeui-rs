@@ -50,11 +50,18 @@ pub enum AppCommand {
 pub enum AppEvent {
     /// 收到一次启动参数调用（UI 可用于提示/打开队列页；参数面板与队列操作见命令侧）。
     StartupArgsReceived(StartupArgs),
-    /// 需要展示给用户的通知（`-test` 的「哔哔」、远程调用失败、单实例不可用等）。
+    /// 需要展示给用户的通知（远程调用失败、单实例不可用、ffmpeg 路径解析失败等）。
     Notice {
         /// 通知等级。
         level: NoticeLevel,
         /// 通知文本（简体中文）。
+        message: String,
+    },
+    /// 展示阻塞式信息模态（如 `-test` 的「哔哔」；标题/正文由调用方逐字传入）。
+    ShowInfoDialog {
+        /// 标题（3FUI MsgBox 缺省标题为应用名）。
+        title: String,
+        /// 正文（如「哔哔」）。
         message: String,
     },
     /// 后端请求退出（UI 收到后关闭窗口）。

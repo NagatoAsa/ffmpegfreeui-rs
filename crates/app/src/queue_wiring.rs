@@ -30,6 +30,7 @@ use ffmpegfreeui_rs_core::queue::{
 use ffmpegfreeui_rs_core::settings::{DataPaths, Settings, QUEUE_REFRESH_INTERVAL_OPTIONS_MS};
 use ffmpegfreeui_rs_platform::engine_adapter::{platform_planner, platform_runner};
 use ffmpegfreeui_rs_platform::ffmpeg::{resolve as resolve_ffmpeg, FfmpegPaths};
+use ffmpegfreeui_rs_platform::process::platform_process_control;
 
 use crate::bus::{AppBus, AppEvent, NoticeLevel};
 use crate::cli::{StartupArgs, StartupRequest};
@@ -717,6 +718,10 @@ fn build_engine_config(
     ffmpeg: &FfmpegPaths,
 ) -> EngineConfig {
     let mut config = EngineConfig::new(platform_runner(), platform_planner(ffmpeg), paths.clone());
+    // 断开任务身份校验端口：Windows 用 PID + 进程创建时间 + 系统启动标识；
+    // 其它平台沿用 core 默认实现（Linux `/proc` + `kill`；macOS 等不支持平台恢复时按
+    // 「已停止」处理）——注入不改变既有行为。
+    config = config.with_process_control(platform_process_control());
     config.ffmpeg = ffmpeg.ffmpeg.clone();
     config.ffprobe = ffmpeg.ffprobe.clone();
     // 3FUI 并发是「索引式」：引擎上限 = clamp(设置 + 1, 1, 10)；
@@ -967,6 +972,36 @@ mod tests {
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .unwrap_or_default();
         resolve_ffmpeg(&Settings::default().paths, &exe_dir).is_ok()
+    }
+
+    /// 引擎配置必须注入平台进程控制端口：Windows 用 PID+创建时间+启动标识；其它平台保持默认。
+    #[test]
+    fn build_engine_config_injects_platform_process_control() {
+        let root = temp_root("process-control");
+        let paths = DataPaths::from_root(&root);
+        let settings = test_settings();
+        let ffmpeg = FfmpegPaths {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            ffplay: None,
+        };
+        let config = build_engine_config(&settings, &paths, &ffmpeg);
+        assert_eq!(
+            config.process_control.supported(),
+            cfg!(any(windows, target_os = "linux")),
+            "平台进程控制能力应与平台实现一致"
+        );
+        // Linux：注入的实现仍能读取自身进程身份（既有行为未被破坏）。
+        #[cfg(target_os = "linux")]
+        {
+            let identity = config
+                .process_control
+                .identity(std::process::id())
+                .expect("Linux 下自身进程身份必须可读");
+            assert!(identity.start_ticks > 0, "starttime 必须为正");
+            assert!(!identity.boot_id.is_empty(), "boot_id 必须非空");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
