@@ -1,11 +1,11 @@
-//! 队列页 UI 桥实现（Task 31a / 24）。
+//! 队列页 UI 桥实现（24）。
 //!
 //! 实现 `ffmpegfreeui_rs_ui::pages::queue::QueueBridge`：
 //! - `snapshot()`：由 [`QueueWiring`] 的引擎快照 + 本适配层维护的日志/命令行缓存生成
 //!   `QueueUiSnapshot`（每帧调用，全部走内存缓存，无阻塞 IO）；
 //! - `send()`：`QueueUiCommand` → 引擎 `QueueCommand`（通过 [`QueueWiring`] 语义化方法）；
 //! - 引擎 `QueueEvent::TaskLog` 由事件转发线程推入本桥的按任务日志缓冲，供
-//!   `RequestLog(id)` 打开日志窗口时读取全量有界日志；R9 起支持同时请求多个任务
+//!   `RequestLog(id)` 打开日志窗口时读取全量有界日志 起支持同时请求多个任务
 //!   （`requested_logs`），快照按 task_id 提供 `logs` 映射供单窗口多 Tab 展示；
 //! - 3FUI 6.5.2 对齐：视图参数总览（`preset::overview::render_overview`）、实际命令行
 //!   （步骤快照/设置进程名）、大小超输入标记、暂停冻结耗时、完成 `(xx%)`、
@@ -51,7 +51,7 @@ struct BridgeState {
     progress: HashMap<String, Progress>,
     /// 运行中任务的本地耗时（暂停时冻结）。
     timers: HashMap<String, ElapsedTracker>,
-    /// 已请求日志的任务 id（R9 多 Tab：可同时查看多个任务；`RequestLog` 幂等插入）。
+    /// 已请求日志的任务 id（多 Tab：可同时查看多个任务；`RequestLog` 幂等插入）。
     requested_logs: BTreeSet<String>,
     /// 任务级展示缓存（命令行/参数总览/预设 JSON；按修订号失效）。
     task_cache: HashMap<String, TaskUiCache>,
@@ -391,7 +391,7 @@ impl QueueBridge for UiQueueBridge {
             );
             tasks.push(task);
         }
-        // R9：清理已不在队列中的请求（任务移除后不再保留过期请求与性能缓存）。
+        // 清理已不在队列中的请求（任务移除后不再保留过期请求与性能缓存）。
         let present: HashSet<String> = summaries
             .iter()
             .map(|summary| summary.id.as_str().to_owned())
@@ -483,12 +483,12 @@ impl QueueBridge for UiQueueBridge {
     }
 
     fn reload_settings(&self, settings: &Settings) {
-        // 设置页保存后即时生效（审计 D-16）：更新桥共享开关 + 下发引擎 ReloadSettings。
+        // 设置页保存后即时生效：更新桥共享开关 + 下发引擎 ReloadSettings。
         self.queue.reload_settings(settings);
     }
 
     fn save_queue_before_quit(&self) -> Result<(), String> {
-        // W3-4 / 3FUI `FormClosing → 立即保存队列()`：同步等引擎 `SaveQueueNow` 应答；
+        //  / 3FUI `FormClosing → 立即保存队列()`：同步等引擎 `SaveQueueNow` 应答
         // 失败文本由引擎错误决定，UI 按 3FUI :152-158 弹「保存编码队列失败：{err}」并可取消退出。
         self.queue.save_now()
     }
@@ -624,7 +624,7 @@ fn task_ui(
     let state = task_state_ui(summary.state);
     let percent = progress.percent.clamp(0.0, 1.0) as f32;
     let executing = summary.executing;
-    // C-07：输入大小缺失时读输入文件元数据（3FUI 运行前已缓存，这里兜底）。
+    // 输入大小缺失时读输入文件元数据（3FUI 运行前已缓存，这里兜底）。
     let input_size = if summary.input_size > 0 {
         summary.input_size
     } else {
@@ -759,7 +759,7 @@ fn task_state_ui(state: TaskState) -> QueueTaskState {
     }
 }
 
-/// 合并一次 `TaskLog` 事件（C-06：结构版本变化时清空重建；上限跟随 `log_keep`）。
+/// 合并一次 `TaskLog` 事件（：结构版本变化时清空重建；上限跟随 `log_keep`）。
 fn apply_log_event(
     cache: &mut TaskLogCache,
     entries: &[LogEntry],
@@ -824,7 +824,7 @@ fn task_log_ui_from(state: &BridgeState, task_id: &str, task_name: &str) -> Queu
     }
 }
 
-/// 组装按任务 id 的日志快照（R9 多 Tab）：仅包含「已请求且仍在队列中」的任务。
+/// 组装按任务 id 的日志快照（多 Tab）：仅包含「已请求且仍在队列中」的任务。
 fn assemble_logs(
     requested: &BTreeSet<String>,
     summaries: &[TaskSummary],
@@ -937,7 +937,7 @@ mod tests {
         }
     }
 
-    /// C-06：结构版本变化（清空/裁剪）时桥清空缓存并用全量条目重建；上限跟随 log_keep。
+    /// 结构版本变化（清空/裁剪）时桥清空缓存并用全量条目重建；上限跟随 log_keep。
     #[test]
     fn bridge_log_cache_resets_on_structure_change_and_respects_cap() {
         let mut cache = TaskLogCache::default();
@@ -988,7 +988,7 @@ mod tests {
         );
     }
 
-    /// R9：多任务日志请求幂等、可单独关闭；`CloseLog` 清空全部。
+    /// 多任务日志请求幂等、可单独关闭；`CloseLog` 清空全部。
     #[test]
     fn requested_logs_support_multiple_tasks_and_individual_close() {
         let mut state = BridgeState::default();
@@ -1009,7 +1009,7 @@ mod tests {
         assert!(state.requested_logs.is_empty());
     }
 
-    /// R9：`snapshot.logs` 同时提供多个已请求任务的日志；未请求任务不进入快照。
+    /// `snapshot.logs` 同时提供多个已请求任务的日志；未请求任务不进入快照。
     #[test]
     fn multiple_requested_logs_are_assembled_per_task() {
         let mut state = BridgeState::default();
@@ -1059,7 +1059,7 @@ mod tests {
         );
     }
 
-    /// R9：已请求但尚无日志数据的任务返回空日志（UI 显示「暂无日志」而非一直加载）。
+    /// 已请求但尚无日志数据的任务返回空日志（UI 显示「暂无日志」而非一直加载）。
     #[test]
     fn requested_log_without_cache_is_empty_not_missing() {
         let state = BridgeState::default();
@@ -1071,7 +1071,7 @@ mod tests {
         assert!(log.entries.is_empty());
     }
 
-    /// C-17：对话框/拖放目录递归展开（3FUI Directory.GetFiles AllDirectories）。
+    /// 对话框/拖放目录递归展开（3FUI Directory.GetFiles AllDirectories）。
     #[test]
     fn input_paths_expand_directories_recursively() {
         let root = temp_root("expand");
@@ -1096,7 +1096,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// C-04/C-24：预设任务实时生成实际命令行与参数总览；预设变化后 revision 失效重建。
+    /// 预设任务实时生成实际命令行与参数总览；预设变化后 revision 失效重建。
     #[test]
     fn command_text_overview_and_revision_cache() {
         let mut preset = PresetV6::default();
@@ -1124,7 +1124,7 @@ mod tests {
         );
     }
 
-    /// C-07/C-15：完成任务大小 `(xx%)`、能力矩阵与预估超输入判定。
+    /// 完成任务大小 `(xx%)`、能力矩阵与预估超输入判定。
     #[test]
     fn task_ui_completed_size_capabilities_and_estimate_warning() {
         let root = temp_root("completed-size");
@@ -1217,7 +1217,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// C-01/C-11/C-13/C-14：底部日志仅运行/暂停/错误；进度文本与旧版耗时格式。
+    /// 底部日志仅运行/暂停/错误；进度文本与旧版耗时格式。
     #[test]
     fn bottom_log_progress_text_and_elapsed_formats() {
         let mut cache = TaskLogCache::default();
@@ -1254,7 +1254,7 @@ mod tests {
         assert_eq!(format_old_elapsed(Duration::from_secs(5)), "5 秒");
     }
 
-    /// C-13：暂停冻结本地耗时（3FUI `任务耗时计时器` 暂停时 Stop）。
+    /// 暂停冻结本地耗时（3FUI `任务耗时计时器` 暂停时 Stop）。
     #[test]
     fn elapsed_tracker_freezes_on_pause() {
         let mut tracker = ElapsedTracker::running(Duration::from_secs(5));
@@ -1470,7 +1470,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W3-4 / 3FUI `编码队列展示策略_v6.vb:25-32`：断开任务
+    ///  / 3FUI `编码队列展示策略_v6.vb:25-32`：断开任务
     /// - 大小列用「恢复输出大小」（进度已由引擎回填）；
     /// - 时间列用「已保存耗时 + 计时器」冻结总耗时（不再本地累加）；
     /// - 进度/效率/质量/比特率由 UI helper 清空。
@@ -1565,7 +1565,7 @@ mod tests {
         );
     }
 
-    /// W3-4：UI 退出确认框「立即保存队列」走 `QueueBridge::save_queue_before_quit`
+    /// UI 退出确认框「立即保存队列」走 `QueueBridge::save_queue_before_quit`
     /// → `QueueWiring::save_now` → 引擎 `SaveQueueNow`（失败文本可让 UI 取消退出）。
     #[test]
     fn save_queue_before_quit_uses_engine_save_now() {
@@ -1611,7 +1611,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W3-4：旧 `QueuePendingTasks_v6.json` 由引擎启动时静默迁移（无「已恢复 N 个」提示），
+    /// 旧 `QueuePendingTasks_v6.json` 由引擎启动时静默迁移（无「已恢复 N 个」提示）
     /// 迁移后立即写新 `QueueTasks.json` 并删除旧缓存（3FUI `:204/:209-213`）。
     #[test]
     fn startup_migrates_legacy_pending_cache_silently() {

@@ -4,7 +4,7 @@
 //! 三栏只包含本项目的通用内容：
 //! - 左：FFmpeg 官方文档、FFmpeg 滤镜文档、egui 项目主页（第三方通用链接）；
 //! - 中：版本、ffmpeg 状态与路径、数据目录；
-//! - 右：本项目 v0.1–v0.9 变更日志。
+//! - 右：本项目 v0.1–v0.10 变更日志。
 
 use std::sync::mpsc::Sender;
 
@@ -21,6 +21,17 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
+    (
+        "v0.10.0",
+        "媒体流选择器支持多选：单击/Ctrl/Shift 范围、拖动框选与 Ctrl+A 全选，列表内 Tab 切换选中行勾选\
+         （与原版列表语义一致）、Shift+Tab 离开列表；全应用键盘无障碍：焦点环、列表/表格方向键与\
+         Home/End/PageUp/PageDown、Enter/Space 主操作、Shift+F10 菜单、拖拽排序可用 Alt+↑/↓ 替代；\
+         参数面板 15 页、13 个滤镜弹窗与设置/工具页完成逐控件顺序/宽度对齐；画面区域支持真实视频/\
+         图片预览、鼠标框选与预览时间戳/裁剪比例/居中；质量值输入框支持鼠标滚轮 ±1 微调；\
+         --ffmpeg/--ffprobe/--ffplay 仅对本次运行生效并优先于设置；帧服务器生成的 avs/vpy 脚本随\
+         任务结束/失败/停止清理（退出并保留运行中任务时保留）；Windows 单实例默认端口按用户身份派生、\
+         同机多用户互不干扰（Windows/macOS 运行时未实机验证）。",
+    ),
     (
         "v0.9.1",
         "修复调试播放器页面横向未填满、右侧留白的问题：工具行与视频区改为随窗口宽度自适应。",
@@ -160,7 +171,7 @@ fn open_link(ui: &egui::Ui, url: &str) {
     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
 }
 
-/// 通用链接按钮：主文案 + 可选副文案（SubText），左对齐，悬停高亮。
+/// 通用链接按钮：主文案 + 可选副文案(SubText)，左对齐，悬停高亮。
 fn link_button(
     ui: &mut egui::Ui,
     text: &str,
@@ -634,7 +645,7 @@ mod tests {
             "ffmpeg 状态",
             "数据目录",
             "变更日志",
-            "v0.9.1",
+            "v0.10.0",
             "重新探测 ffmpeg",
             "清理内存",
         ] {

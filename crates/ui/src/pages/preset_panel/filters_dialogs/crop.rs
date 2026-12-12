@@ -1,17 +1,81 @@
 //! 画面区域选择 / 画面裁剪交互弹窗。
 //!
-//! 3FUI 6.5.2 的 `Form_v6_参数面板_画面区域选择窗口` 需要视频截帧预览 + 鼠标框选 +
-//! 缩放/拖动；本移植暂不包含预览与框选，只提供同一裁剪参数（`宽:高:左上X:左上Y`）
-//! 的编辑与示意预览（`Form_v6_参数面板_画面区域选择窗口.vb:342-357` 的解析规则）。
-//! 差异已记录在交付报告：B-38 以「小窗口 + 参数编辑/示意」形态落地，拖拽框选待排期。
+//! 对齐 3FUI `Form_v6_参数面板_画面区域选择窗口`（Designer 操作栏顺序 + `.vb` 行为）：
+//! - 操作栏：打开 70×32 → 完成 70×32 → 裁剪参数 168×32 → 预览时间戳 150×32 →
+//!   裁剪比例 100×32 → 居中复选；
+//! - 「打开」选择视频/图片（系统原生选择器），也支持拖放文件；图片直接解码显示，
+//!   视频用**会话级** ffmpeg 路径（`AppState` 会话解析结果 / `runtime_ffmpeg_executable`，
+//!   兼容兜底 `FFMPEGFREEUI_RS_FFMPEG`）抽取指定时间戳的一帧（后台线程 + 20 秒超时；临时 PNG 用后删除）；
+//! - 预览区按等比适配显示真实画面，鼠标拖拽创建/移动/右下角缩放选区；
+//!   选区与 `宽:高:左上X:左上Y` 文本双向同步，越界按 3FUI 规则约束到图像；
+//! - 预览时间戳（默认第 10 秒/第一帧/1/2/3/5/10 分钟/自定义）、裁剪比例
+//!   （自由、21:9、16:9、3:2、2:1、4:3、1:1，也可输入 `16:9`、`16/9`、`1.777`）、
+//!   居中裁剪框按 3FUI 语义生效；
+//! - 预览框可 Tab 聚焦：方向键移动选区（Shift 步进 10px），Ctrl+方向键缩放。
+//!
+//! 有意差异：预览按窗口等比适配，未实现 `PixelPictureBox` 的缩放/滚动浏览。
+
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::theme;
 use crate::widgets;
-use crate::widgets::RowLabel;
 
-use super::hint;
+use super::{dialog_button, hint, record_layout, record_marker};
+
+/// 预览纹理最长边（超出时等比缩小纹理，选区仍使用原始图像坐标）。
+const MAX_PREVIEW_SIDE: u32 = 2048;
+/// 3FUI `PPB_画面区域预览` 设计尺寸（732×462）作为预览区上限。
+const PREVIEW_MAX_WIDTH: f32 = 732.0;
+/// 预览区最大高度(Designer 462)。
+const PREVIEW_MAX_HEIGHT: f32 = 462.0;
+/// 操作栏控件间距（Designer `JustEmptyControl` 间隔 11）。
+const OPERATION_GAP: f32 = 11.0;
+/// ffmpeg 截帧超时。
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
+/// 预览临时文件前缀（用后删除；测试按前缀统计残留）。
+const TEMP_PREFIX: &str = "ffmpegfreeui-rs-crop-preview-";
+/// 预览时间戳选项（3FUI `MCB_预览时间戳.Items`，首项为空 = 默认第 10 秒）。
+const TIMESTAMP_OPTIONS: [&str; 7] = [
+    "",
+    "第一帧",
+    "1 分钟",
+    "2 分钟",
+    "3 分钟",
+    "5 分钟",
+    "10 分钟",
+];
+/// 裁剪比例选项（3FUI `MCB_裁剪比例.Items`，可编辑）。
+const RATIO_OPTIONS: [&str; 7] = ["自由", "21:9", "16:9", "3:2", "2:1", "4:3", "1:1"];
+/// 可交给 ffmpeg 解码的图片扩展名（这些文件不带时间戳参数）。
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "apng", "avif", "bmp", "dib", "exr", "gif", "hdr", "heic", "heif", "ico", "jfif", "jpe",
+    "jpeg", "jpg", "jxl", "pam", "pbm", "pcx", "pfm", "pgm", "png", "pnm", "ppm", "psd", "qoi",
+    "sgi", "tga", "tif", "tiff", "webp", "xbm", "xpm",
+];
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+fn state_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-crop-dialog-state")
+}
+
+fn jobs_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-crop-dialog-jobs")
+}
+
+// ---------------------------------------------------------------------------
+// 裁剪参数（Rectangle：宽、高、左上 X、左上 Y）
+// ---------------------------------------------------------------------------
 
 /// 3FUI 裁剪参数（`Rectangle`：宽、高、左上 X、左上 Y）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +86,7 @@ pub(crate) struct CropRect {
     pub y: i32,
 }
 
-/// 逐字复刻 3FUI `尝试解析裁剪参数`（`.vb:342-357`）：冒号分隔 4 段整数，
+/// 逐字复刻 3FUI `尝试解析裁剪参数`(`.vb:342-357`)：冒号分隔 4 段整数，
 /// 宽/高必须 > 0，X/Y 必须 >= 0。
 pub(crate) fn parse_crop_params(text: &str) -> Option<CropRect> {
     let parts: Vec<&str> = text.trim().split(':').collect();
@@ -44,135 +108,1438 @@ pub(crate) fn parse_crop_params(text: &str) -> Option<CropRect> {
     })
 }
 
-/// 3FUI `同步框选到裁剪参数`: `$"{宽度}:{高度}:{X}:{Y}"`（`.vb:324`）。
-///
-/// 当前预览不做框选写回，保留给后续移植鼠标框选时复用。
-#[allow(dead_code)]
+/// 3FUI `同步框选到裁剪参数`: `"{宽度}:{高度}:{X}:{Y}"`(`.vb:324`)。
 pub(crate) fn format_crop_params(rect: CropRect) -> String {
     format!("{}:{}:{}:{}", rect.width, rect.height, rect.x, rect.y)
 }
 
-fn source_size_memory_id() -> egui::Id {
-    egui::Id::unique("ffmpegfreeui-rs-crop-dialog-source-size")
+/// 3FUI `约束裁剪区域到图像`(`.vb:383-395`)：位置夹到图像内，宽高至少 1。
+fn clamp_crop_rect(rect: CropRect, image_width: u32, image_height: u32) -> CropRect {
+    let image_width = image_width.max(1) as i32;
+    let image_height = image_height.max(1) as i32;
+    let x = rect.x.clamp(0, image_width - 1);
+    let y = rect.y.clamp(0, image_height - 1);
+    let width = rect.width.clamp(1, image_width - x);
+    let height = rect.height.clamp(1, image_height - y);
+    CropRect {
+        width,
+        height,
+        x,
+        y,
+    }
 }
 
-/// 示意预览的源分辨率（对话框本地状态，不写入预设）。
-fn source_size(ui: &egui::Ui) -> (String, String) {
-    ui.data(|data| data.get_temp::<(String, String)>(source_size_memory_id()))
-        .unwrap_or_else(|| ("1920".to_owned(), "1080".to_owned()))
+/// 约束到图像，并在给定比例时尽量保持宽高比。
+fn clamp_crop_rect_with_ratio(
+    rect: CropRect,
+    image_width: u32,
+    image_height: u32,
+    ratio: Option<f32>,
+) -> CropRect {
+    let image_width = image_width.max(1) as i32;
+    let image_height = image_height.max(1) as i32;
+    let mut width = rect.width.clamp(1, image_width);
+    let mut height = rect.height.clamp(1, image_height);
+    if let Some(ratio) = ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0) {
+        // 以宽度为基准保持比例；高度越界时再以高度为基准收窄宽度。
+        let target_height = (width as f32 / ratio).round().max(1.0) as i32;
+        if target_height <= image_height {
+            height = target_height;
+        } else {
+            height = image_height;
+            width = ((height as f32 * ratio).round() as i32).clamp(1, image_width);
+        }
+    }
+    let x = rect.x.clamp(0, image_width - width);
+    let y = rect.y.clamp(0, image_height - height);
+    CropRect {
+        width,
+        height,
+        x,
+        y,
+    }
 }
 
-fn parse_source_size(width: &str, height: &str) -> Option<(i32, i32)> {
-    let width = width.trim().parse::<i32>().ok()?;
-    let height = height.trim().parse::<i32>().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
+/// 3FUI `裁剪区域 = 新 Rectangle（横坐标, 纵坐标, 宽度, 高度）`：按拖拽方向生成选区。
+fn selection_from_drag(
+    start: (f32, f32),
+    current: (f32, f32),
+    image_width: u32,
+    image_height: u32,
+    ratio: Option<f32>,
+) -> CropRect {
+    let delta_x = current.0 - start.0;
+    let delta_y = current.1 - start.1;
+    let mut width = delta_x.abs().max(1.0);
+    let mut height = delta_y.abs().max(1.0);
+    if let Some(ratio) = ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0) {
+        if width / height > ratio {
+            height = width / ratio;
+        } else {
+            width = height * ratio;
+        }
+    }
+    let x = if delta_x >= 0.0 {
+        start.0
+    } else {
+        start.0 - width
+    };
+    let y = if delta_y >= 0.0 {
+        start.1
+    } else {
+        start.1 - height
+    };
+    let rect = CropRect {
+        width: width.round().max(1.0) as i32,
+        height: height.round().max(1.0) as i32,
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    clamp_crop_rect_with_ratio(rect, image_width, image_height, ratio)
 }
 
-/// 示意预览：按源分辨率缩放到的矩形里画出裁剪区域。
-fn preview(ui: &mut egui::Ui, theme: theme::Theme, source: (i32, i32), crop: Option<CropRect>) {
-    let width = ui.available_width().clamp(160.0, 520.0);
-    let aspect = source.1 as f32 / source.0 as f32;
-    let size = egui::vec2(width, (width * aspect).clamp(80.0, 320.0));
-    let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-    let rect = response.rect;
-    painter.rect_filled(rect, 4.0, theme.input_bg);
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
-    );
+/// 移动选区（保持尺寸，位置夹到图像内）。
+fn move_crop_rect(
+    rect: CropRect,
+    delta_x: f32,
+    delta_y: f32,
+    image_width: u32,
+    image_height: u32,
+) -> CropRect {
+    let image_width = image_width.max(1) as i32;
+    let image_height = image_height.max(1) as i32;
+    let width = rect.width.clamp(1, image_width);
+    let height = rect.height.clamp(1, image_height);
+    let x = (rect.x + delta_x.round() as i32).clamp(0, image_width - width);
+    let y = (rect.y + delta_y.round() as i32).clamp(0, image_height - height);
+    CropRect {
+        width,
+        height,
+        x,
+        y,
+    }
+}
 
-    if let Some(crop) = crop {
-        let scale_x = rect.width() / source.0 as f32;
-        let scale_y = rect.height() / source.1 as f32;
-        let x = (crop.x as f32 * scale_x).clamp(0.0, rect.width());
-        let y = (crop.y as f32 * scale_y).clamp(0.0, rect.height());
-        let w = (crop.width as f32 * scale_x).clamp(1.0, rect.width() - x);
-        let h = (crop.height as f32 * scale_y).clamp(1.0, rect.height() - y);
-        let crop_rect = egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(w, h));
-        painter.rect_filled(crop_rect, 2.0, theme.accent.gamma_multiply(0.25));
-        painter.rect_stroke(
-            crop_rect,
-            2.0,
-            egui::Stroke::new(1.5, theme.accent),
-            egui::StrokeKind::Inside,
+/// 缩放选区（右下角拖动；有比例时保持比例并夹到图像内）。
+fn resize_crop_rect(
+    rect: CropRect,
+    delta_x: f32,
+    delta_y: f32,
+    image_width: u32,
+    image_height: u32,
+    ratio: Option<f32>,
+) -> CropRect {
+    let adjusted = CropRect {
+        width: (rect.width + delta_x.round() as i32).max(1),
+        height: (rect.height + delta_y.round() as i32).max(1),
+        x: rect.x,
+        y: rect.y,
+    };
+    clamp_crop_rect_with_ratio(adjusted, image_width, image_height, ratio)
+}
+
+/// 比例变化时按宽度重算高度，并夹到图像内。
+fn apply_ratio_to_selection(
+    rect: CropRect,
+    ratio: Option<f32>,
+    image_width: u32,
+    image_height: u32,
+) -> CropRect {
+    let adjusted = if let Some(ratio) = ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0) {
+        CropRect {
+            height: ((rect.width as f32 / ratio).round() as i32).max(1),
+            ..rect
+        }
+    } else {
+        rect
+    };
+    clamp_crop_rect_with_ratio(adjusted, image_width, image_height, ratio)
+}
+
+/// 3FUI `SelectionForceCenter`：选区在图像内居中（尺寸夹到图像）。
+fn center_crop_rect(rect: CropRect, image_width: u32, image_height: u32) -> CropRect {
+    let image_width = image_width.max(1) as i32;
+    let image_height = image_height.max(1) as i32;
+    let width = rect.width.clamp(1, image_width);
+    let height = rect.height.clamp(1, image_height);
+    CropRect {
+        width,
+        height,
+        x: (image_width - width) / 2,
+        y: (image_height - height) / 2,
+    }
+}
+
+/// 没有选区时按图像 80% 生成一个居中选区（键盘方向键入口）。
+fn default_crop_rect(image_width: u32, image_height: u32) -> CropRect {
+    let width = (image_width.max(1) as f32 * 0.8).round().max(1.0) as i32;
+    let height = (image_height.max(1) as f32 * 0.8).round().max(1.0) as i32;
+    center_crop_rect(
+        CropRect {
+            width,
+            height,
+            x: 0,
+            y: 0,
+        },
+        image_width,
+        image_height,
+    )
+}
+
+/// 屏幕坐标 → 图像像素坐标（越界夹到图像内）。
+fn screen_to_image(
+    image_rect: egui::Rect,
+    image_width: u32,
+    image_height: u32,
+    pos: egui::Pos2,
+) -> (f32, f32) {
+    if image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let fx = ((pos.x - image_rect.min.x) / image_rect.width()).clamp(0.0, 1.0);
+    let fy = ((pos.y - image_rect.min.y) / image_rect.height()).clamp(0.0, 1.0);
+    (
+        fx * image_width.max(1) as f32,
+        fy * image_height.max(1) as f32,
+    )
+}
+
+/// 图像像素坐标 → 屏幕矩形（用于绘制选区与命中测试）。
+fn image_rect_to_screen(
+    image_rect: egui::Rect,
+    image_width: u32,
+    image_height: u32,
+    rect: CropRect,
+) -> egui::Rect {
+    let scale_x = image_rect.width() / image_width.max(1) as f32;
+    let scale_y = image_rect.height() / image_height.max(1) as f32;
+    let min = image_rect.min
+        + egui::vec2(
+            rect.x.max(0) as f32 * scale_x,
+            rect.y.max(0) as f32 * scale_y,
         );
+    let size = egui::vec2(
+        rect.width.max(1) as f32 * scale_x,
+        rect.height.max(1) as f32 * scale_y,
+    );
+    egui::Rect::from_min_size(min, size)
+}
+
+/// 屏幕矩形 → 图像像素矩形（测试用；结果至少 1×1）。
+#[cfg(test)]
+fn screen_rect_to_crop(
+    image_rect: egui::Rect,
+    image_width: u32,
+    image_height: u32,
+    rect: egui::Rect,
+) -> CropRect {
+    let (x, y) = screen_to_image(image_rect, image_width, image_height, rect.min);
+    let (x2, y2) = screen_to_image(image_rect, image_width, image_height, rect.max);
+    CropRect {
+        width: ((x2 - x).round() as i32).max(1),
+        height: ((y2 - y).round() as i32).max(1),
+        x: x.round().max(0.0) as i32,
+        y: y.round().max(0.0) as i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 时间戳 / 比例解析(3FUI `.vb:105-121,396-457`)
+// ---------------------------------------------------------------------------
+
+/// 3FUI `解析预览时间戳`：空/「（默认第 10 秒）」→ 10；固定选项映射到秒；其他原样传给 ffmpeg。
+fn timestamp_seconds(text: &str) -> String {
+    match text.trim() {
+        "" | "（默认第 10 秒）" => "10".to_owned(),
+        "第一帧" => "0".to_owned(),
+        "1 分钟" => "60".to_owned(),
+        "2 分钟" => "120".to_owned(),
+        "3 分钟" => "180".to_owned(),
+        "5 分钟" => "300".to_owned(),
+        "10 分钟" => "600".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// 3FUI `尝试解析比例文本`：空/「自由」→ 无比例；`16:9`/`16/9`/`16x9`/`1.777` 均可。
+fn parse_ratio(text: &str) -> Result<Option<f32>, ()> {
+    let value = text.trim();
+    if value.is_empty() || value == "自由" {
+        return Ok(None);
+    }
+    let normalized = value.replace(['：', '/', 'x', 'X'], ":");
+    let parts: Vec<&str> = normalized
+        .split(':')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let ratio = match parts.len() {
+        2 => parse_positive_number(parts[0])? / parse_positive_number(parts[1])?,
+        1 => parse_positive_number(parts[0])?,
+        _ => return Err(()),
+    };
+    if ratio.is_finite() && ratio > 0.0 && ratio <= f32::MAX as f64 {
+        Ok(Some(ratio as f32))
+    } else {
+        Err(())
+    }
+}
+
+/// 解析正数（兼容小数点逗号），拒绝 0/负数/NaN/∞。
+fn parse_positive_number(text: &str) -> Result<f64, ()> {
+    let value = text.trim();
+    let parsed = value
+        .parse::<f64>()
+        .or_else(|_| value.replace(',', ".").parse::<f64>())
+        .map_err(|_| ())?;
+    if parsed.is_finite() && parsed > 0.0 {
+        Ok(parsed)
+    } else {
+        Err(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 预览资源加载（图片直接解码 / 视频 ffmpeg 截帧）
+// ---------------------------------------------------------------------------
+
+/// 已解码的预览图像：原图尺寸 + 缩放后的 RGBA 纹理像素。
+#[derive(Debug)]
+struct PreviewImage {
+    generation: u64,
+    width: u32,
+    height: u32,
+    pixels_width: u32,
+    pixels_height: u32,
+    rgba: Vec<u8>,
+    via_ffmpeg: bool,
+}
+
+/// 预览加载结果（后台线程 → UI）。
+struct PreviewResult {
+    source: PathBuf,
+    outcome: Result<PreviewImage, String>,
+}
+
+/// 临时预览文件守卫：离开作用域即删除。
+struct PreviewTempFile {
+    path: PathBuf,
+}
+
+impl PreviewTempFile {
+    fn new() -> Self {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        Self {
+            path: std::env::temp_dir()
+                .join(format!("{TEMP_PREFIX}{}-{id}.png", std::process::id())),
+        }
     }
 
-    painter.text(
-        rect.left_bottom() + egui::vec2(6.0, -6.0),
-        egui::Align2::LEFT_BOTTOM,
-        format!("源 {}×{}", source.0, source.1),
-        egui::FontId::proportional(theme.font_small),
-        theme.text_weak,
-    );
+    fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
-/// 渲染画面裁剪弹窗内容（直接编辑当前预设）。
-pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
-    let theme = theme::current(ui.ctx());
-    hint(
-        ui,
-        "画面预览与鼠标框选尚未移植；此处可直接编辑裁剪参数（宽:高:左上X:左上Y），并按源分辨率显示示意。",
-    );
-    ui.add_space(4.0);
+impl Drop for PreviewTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
-    let (mut source_width, mut source_height) = source_size(ui);
-    ui.horizontal(|ui| {
-        let width_changed =
-            widgets::text_field(ui, "crop-source-width", &mut source_width, "宽", 90.0).changed();
-        ui.label("×");
-        let height_changed =
-            widgets::text_field(ui, "crop-source-height", &mut source_height, "高", 90.0).changed();
-        hint(ui, "示意用源分辨率（不写入预设）");
-        if width_changed || height_changed {
-            ui.data_mut(|data| {
-                data.insert_temp(
-                    source_size_memory_id(),
-                    (source_width.clone(), source_height.clone()),
-                );
+/// 图片文件走直接解码，视频/其他媒体走 ffmpeg 单帧截取。
+fn load_preview(
+    source: &Path,
+    timestamp: Option<&str>,
+    ffmpeg: &Path,
+) -> Result<PreviewImage, String> {
+    if !source.is_file() {
+        return Err(format!("文件不存在：{}", source.display()));
+    }
+    if let Ok(dynamic) = image::open(source) {
+        return Ok(build_preview(dynamic, false));
+    }
+    let temp = PreviewTempFile::new();
+    extract_frame(ffmpeg, source, timestamp, temp.path())?;
+    let dynamic = image::open(temp.path()).map_err(|error| format!("无法加载预览图像：{error}"))?;
+    Ok(build_preview(dynamic, true))
+}
+
+/// 构造缩放后的预览图（纹理最长边 `MAX_PREVIEW_SIDE`，选区仍用原图坐标）。
+fn build_preview(dynamic: image::DynamicImage, via_ffmpeg: bool) -> PreviewImage {
+    let width = dynamic.width().max(1);
+    let height = dynamic.height().max(1);
+    let rgba = dynamic.to_rgba8();
+    let (pixels_width, pixels_height) = fit_pixel_size(width, height, MAX_PREVIEW_SIDE);
+    let pixels = if pixels_width == width && pixels_height == height {
+        rgba.into_raw()
+    } else {
+        image::imageops::resize(
+            &rgba,
+            pixels_width,
+            pixels_height,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw()
+    };
+    PreviewImage {
+        generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        width,
+        height,
+        pixels_width,
+        pixels_height,
+        rgba: pixels,
+        via_ffmpeg,
+    }
+}
+
+/// 等比缩放到最长边不超过 `max_side`。
+fn fit_pixel_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let width = width.max(1);
+    let height = height.max(1);
+    if width <= max_side && height <= max_side {
+        return (width, height);
+    }
+    let scale = max_side as f32 / width.max(height) as f32;
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
+/// 3FUI `提取媒体画面` 的参数顺序：`[-ss 时间戳] -i 文件 -frames:v 1 -q:v 1 输出 -y`。
+fn frame_extract_command(
+    ffmpeg: &Path,
+    source: &Path,
+    timestamp: Option<&str>,
+    output: &Path,
+) -> std::process::Command {
+    let mut command = ffmpegfreeui_rs_platform::command::new(ffmpeg);
+    command
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error");
+    if let Some(timestamp) = timestamp.map(str::trim).filter(|value| !value.is_empty()) {
+        command.arg("-ss").arg(timestamp);
+    }
+    command
+        .arg("-i")
+        .arg(source)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-q:v")
+        .arg("1")
+        .arg(output)
+        .arg("-y");
+    command
+}
+
+/// 运行 ffmpeg 截帧：独立线程内阻塞等待；超时强制终止；临时文件由守卫删除。
+fn extract_frame(
+    ffmpeg: &Path,
+    source: &Path,
+    timestamp: Option<&str>,
+    output: &Path,
+) -> Result<(), String> {
+    let mut command = frame_extract_command(ffmpeg, source, timestamp, output);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "无法启动 ffmpeg（{}）：{error}；请在「设置 → 功能设定」确认 ffmpeg 路径",
+            ffmpeg.display()
+        )
+    })?;
+    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "无法读取媒体画面：ffmpeg 超时（{} 秒）",
+                        FFMPEG_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("无法读取媒体画面：等待 ffmpeg 失败（{error}）")),
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    if !status.success() {
+        let detail = stderr
+            .lines()
+            .next_back()
+            .map(str::trim)
+            .unwrap_or_default();
+        let code = status
+            .code()
+            .map_or_else(|| "未知".to_owned(), |code| code.to_string());
+        return Err(if detail.is_empty() {
+            format!("无法读取媒体画面（ffmpeg 退出码 {code}）")
+        } else {
+            format!("无法读取媒体画面（ffmpeg 退出码 {code}）：{detail}")
+        });
+    }
+    if !output.is_file() {
+        return Err("无法读取媒体画面：ffmpeg 未生成预览图".to_owned());
+    }
+    Ok(())
+}
+
+/// 预览用 ffmpeg：会话路径优先（`--ffmpeg`/`--data-dir`/设置解析结果），
+/// 仅在无会话结果时兼容 `FFMPEGFREEUI_RS_FFMPEG`，最后回退 PATH 命令名 `ffmpeg`。
+fn resolve_preview_ffmpeg(session: Option<&Path>, env_override: Option<&OsStr>) -> PathBuf {
+    if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
+    if let Some(path) = env_override.filter(|value| !value.is_empty()) {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("ffmpeg")
+}
+
+/// 解析预览 ffmpeg（UI 线程调用；结果移入后台线程）：
+/// 会话路径（`AppState` 传入）→ 本次运行已发布的会话解析结果
+/// (`state::runtime_ffmpeg_executable`)→ 兼容环境变量 → PATH 命令名。
+fn preview_ffmpeg(session: Option<&Path>) -> PathBuf {
+    if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
+    if let Some(path) = crate::state::runtime_ffmpeg_executable() {
+        return path;
+    }
+    let env_override = std::env::var_os("FFMPEGFREEUI_RS_FFMPEG");
+    resolve_preview_ffmpeg(None, env_override.as_deref())
+}
+
+/// 图片扩展名判定（时间戳参数只对视频生效）。
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// 列出临时目录中的预览临时文件（测试断言“不残留”）。
+#[cfg(test)]
+fn temp_preview_files() -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(TEMP_PREFIX))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 弹窗本地状态（egui Context 临时数据；每次打开/关闭保持上次预览）
+// ---------------------------------------------------------------------------
+
+/// 一次拖拽操作。
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    mode: DragMode,
+    start: (f32, f32),
+    original: Option<CropRect>,
+}
+
+/// 拖拽模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Create,
+    Move,
+    Resize,
+}
+
+/// 可克隆的 UI 状态快照（每帧取出渲染、结束时写回）。
+#[derive(Clone)]
+struct CropState {
+    image: Option<Arc<PreviewImage>>,
+    texture: Option<(u64, egui::TextureHandle)>,
+    selection: Option<CropRect>,
+    drag: Option<DragState>,
+    timestamp: String,
+    ratio_text: String,
+    ratio: Option<f32>,
+    ratio_error: bool,
+    center: bool,
+    status: Option<String>,
+    error: Option<String>,
+    source: Option<String>,
+    source_path: Option<PathBuf>,
+    preview_rect: egui::Rect,
+    preview_id: Option<egui::Id>,
+    apply_text_pending: bool,
+}
+
+impl Default for CropState {
+    fn default() -> Self {
+        Self {
+            image: None,
+            texture: None,
+            selection: None,
+            drag: None,
+            timestamp: String::new(),
+            ratio_text: RATIO_OPTIONS[0].to_owned(),
+            ratio: None,
+            ratio_error: false,
+            center: false,
+            status: None,
+            error: None,
+            source: None,
+            source_path: None,
+            preview_rect: egui::Rect::NOTHING,
+            preview_id: None,
+            apply_text_pending: false,
+        }
+    }
+}
+
+/// 后台任务（系统选择器 / 预览加载线程）；`Arc<Mutex<_>>` 便于存入 egui 临时数据。
+#[derive(Clone, Default)]
+struct CropJobs {
+    picker: Option<Arc<Mutex<crate::native_picker::NativePicker>>>,
+    job: Option<Arc<Mutex<Receiver<PreviewResult>>>>,
+}
+
+fn load_state(ctx: &egui::Context) -> CropState {
+    ctx.data(|data| data.get_temp::<CropState>(state_id()))
+        .unwrap_or_default()
+}
+
+fn save_state(ctx: &egui::Context, state: CropState) {
+    ctx.data_mut(|data| data.insert_temp(state_id(), state));
+}
+
+fn set_error(ctx: &egui::Context, error: String) {
+    let mut state = load_state(ctx);
+    state.status = None;
+    state.error = Some(error);
+    save_state(ctx, state);
+}
+
+/// 轮询后台预览线程（非阻塞）。
+fn poll_preview_job(ctx: &egui::Context) {
+    let result = ctx.data_mut(|data| {
+        let jobs = data.get_temp_mut_or_default::<CropJobs>(jobs_id());
+        let mut result = None;
+        if let Some(job) = jobs.job.as_ref() {
+            if let Ok(receiver) = job.lock() {
+                match receiver.try_recv() {
+                    Ok(outcome) => result = Some(outcome),
+                    Err(TryRecvError::Disconnected) => {
+                        result = Some(PreviewResult {
+                            source: PathBuf::new(),
+                            outcome: Err("预览线程意外退出".to_owned()),
+                        });
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
+        if result.is_some() {
+            jobs.job = None;
+        }
+        result
+    });
+    let Some(result) = result else {
+        return;
+    };
+    let mut state = load_state(ctx);
+    state.status = None;
+    match result.outcome {
+        Ok(image) => {
+            let kind = if image.via_ffmpeg {
+                "视频截帧"
+            } else {
+                "图片"
+            };
+            let source = if result.source.as_os_str().is_empty() {
+                state.source.clone()
+            } else {
+                Some(format!("{}（{kind}）", result.source.display()))
+            };
+            state.image = Some(Arc::new(image));
+            state.texture = None;
+            state.selection = None;
+            state.apply_text_pending = true;
+            state.error = None;
+            state.source = source;
+            if !result.source.as_os_str().is_empty() {
+                state.source_path = Some(result.source);
+            }
+        }
+        Err(error) => state.error = Some(error),
+    }
+    save_state(ctx, state);
+}
+
+/// 轮询系统原生选择器（非阻塞）。
+fn poll_picker(ctx: &egui::Context) -> Option<crate::native_picker::NativePickOutcome> {
+    ctx.data_mut(|data| {
+        let jobs = data.get_temp_mut_or_default::<CropJobs>(jobs_id());
+        let outcome = jobs
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.lock().ok().and_then(|picker| picker.poll()));
+        if outcome.is_some() {
+            jobs.picker = None;
+        }
+        outcome
+    })
+}
+
+/// 打开系统文件选择器（后台线程，UI 不阻塞）。
+fn open_picker(ctx: &egui::Context) {
+    let picker_open = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<CropJobs>(jobs_id())
+            .picker
+            .is_some()
+    });
+    if picker_open {
+        return;
+    }
+    let start_dir = load_state(ctx)
+        .source_path
+        .as_ref()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok());
+    match crate::native_picker::NativePicker::open(
+        crate::native_picker::NativePickMode::Files,
+        start_dir,
+    ) {
+        Ok(picker) => {
+            ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<CropJobs>(jobs_id()).picker =
+                    Some(Arc::new(Mutex::new(picker)));
             });
         }
-    });
-    ui.add_space(4.0);
+        Err(error) => set_error(
+            ctx,
+            format!(
+                "无法打开文件选择器：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
+            ),
+        ),
+    }
+}
 
-    widgets::labeled_row(ui, RowLabel::new("裁剪参数"), |ui| {
-        widgets::text_field(
+/// 处理系统选择器结果。
+fn handle_picker_outcome(
+    ctx: &egui::Context,
+    outcome: crate::native_picker::NativePickOutcome,
+    session_ffmpeg: Option<&Path>,
+) {
+    match outcome {
+        crate::native_picker::NativePickOutcome::Picked(paths) => {
+            if let Some(path) = paths.into_iter().next() {
+                let timestamp = load_state(ctx).timestamp;
+                start_preview(ctx, path, &timestamp, session_ffmpeg);
+            }
+        }
+        crate::native_picker::NativePickOutcome::Cancelled => {}
+        crate::native_picker::NativePickOutcome::Failed(error) => {
+            set_error(ctx, format!("系统文件选择器失败：{error}"));
+        }
+    }
+}
+
+/// 拖入文件（3FUI 窗体绑定文件拖放：取第一个存在的文件）。
+fn handle_dropped_files(ctx: &egui::Context, session_ffmpeg: Option<&Path>) {
+    let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+    if let Some(file) = dropped.first() {
+        let path = file.path().to_path_buf();
+        let timestamp = load_state(ctx).timestamp;
+        start_preview(ctx, path, &timestamp, session_ffmpeg);
+    }
+}
+
+/// 启动后台预览加载：图片解码或 ffmpeg 截帧（ffmpeg 用会话级路径）。
+fn start_preview(
+    ctx: &egui::Context,
+    source: PathBuf,
+    timestamp_text: &str,
+    session_ffmpeg: Option<&Path>,
+) {
+    if !source.is_file() {
+        set_error(ctx, format!("文件不存在：{}", source.display()));
+        return;
+    }
+    let timestamp = (!is_image_path(&source)).then(|| timestamp_seconds(timestamp_text));
+    let display = source.file_name().map_or_else(
+        || source.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    {
+        let mut state = load_state(ctx);
+        state.status = Some(format!("正在提取预览：{display}"));
+        state.error = None;
+        save_state(ctx, state);
+    }
+    let thread_source = source.clone();
+    let thread_ctx = ctx.clone();
+    let ffmpeg = preview_ffmpeg(session_ffmpeg);
+    let (sender, receiver) = mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("ffmpegfreeui-rs-crop-preview".to_owned())
+        .spawn(move || {
+            let outcome = load_preview(&thread_source, timestamp.as_deref(), &ffmpeg);
+            let _ = sender.send(PreviewResult {
+                source: thread_source,
+                outcome,
+            });
+            thread_ctx.request_repaint();
+        });
+    match spawn {
+        Ok(_) => {
+            ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<CropJobs>(jobs_id()).job =
+                    Some(Arc::new(Mutex::new(receiver)));
+            });
+        }
+        Err(error) => {
+            set_error(ctx, format!("无法启动预览线程：{error}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 选区 ↔ 文本同步
+// ---------------------------------------------------------------------------
+
+/// 把裁剪参数文本应用到选区（图片加载后 / 回车 / 失焦）。
+///
+/// 返回规范化后的文本；解析失败或没有预览图时返回 `None`（不改动选区）。
+fn apply_text_to_selection(state: &mut CropState, text: &str) -> Option<String> {
+    let image = state.image.as_ref()?;
+    let rect = parse_crop_params(text)?;
+    let clamped = clamp_crop_rect(rect, image.width, image.height);
+    state.selection = Some(clamped);
+    state.drag = None;
+    Some(format_crop_params(clamped))
+}
+
+/// 更新选区并同步写回裁剪参数文本。
+fn set_selection(state: &mut CropState, preset: &mut PresetV6, selection: CropRect) {
+    state.selection = Some(selection);
+    state.error = None;
+    preset.video_resolution_crop_params = format_crop_params(selection);
+}
+
+/// 处理裁剪参数文本框的提交（Enter/失焦）。
+fn submit_crop_text(state: &mut CropState, preset: &mut PresetV6) {
+    if state.image.is_none() {
+        return;
+    }
+    let text = preset.video_resolution_crop_params.clone();
+    match apply_text_to_selection(state, &text) {
+        Some(normalized) => {
+            preset.video_resolution_crop_params = normalized;
+            state.error = None;
+        }
+        None if !text.trim().is_empty() => {
+            state.error = Some("格式应为 宽:高:左上X:左上Y".to_owned());
+        }
+        None => {}
+    }
+}
+
+/// 比例文本变化：更新比例，并按比例调整当前选区。
+fn apply_ratio_text(state: &mut CropState, preset: &mut PresetV6) {
+    match parse_ratio(&state.ratio_text) {
+        Ok(ratio) => {
+            state.ratio_error = false;
+            state.ratio = ratio;
+            if let Some(image) = state.image.clone() {
+                if let Some(selection) = state.selection {
+                    let mut adjusted =
+                        apply_ratio_to_selection(selection, ratio, image.width, image.height);
+                    if state.center {
+                        adjusted = center_crop_rect(adjusted, image.width, image.height);
+                    }
+                    set_selection(state, preset, adjusted);
+                }
+            }
+        }
+        Err(()) => state.ratio_error = true,
+    }
+}
+
+/// 居中开关：勾选后把当前选区移到图像中心。
+fn apply_center(state: &mut CropState, preset: &mut PresetV6) {
+    if !state.center {
+        return;
+    }
+    if let (Some(image), Some(selection)) = (state.image.clone(), state.selection) {
+        let centered = center_crop_rect(selection, image.width, image.height);
+        set_selection(state, preset, centered);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
+/// 渲染画面裁剪弹窗内容（直接编辑当前预设；`close` 由调用方关闭弹窗）。
+///
+/// `session_ffmpeg`：`AppState` 的会话级 ffmpeg 路径（已含 `--ffmpeg`/`--data-dir`/设置解析；
+/// 无会话结果时由 [`preview_ffmpeg`] 回退环境变量/PATH）。
+pub fn show(
+    ui: &mut egui::Ui,
+    preset: &mut PresetV6,
+    close: &mut bool,
+    session_ffmpeg: Option<&Path>,
+) {
+    let ctx = ui.ctx().clone();
+    poll_preview_job(&ctx);
+    if let Some(outcome) = poll_picker(&ctx) {
+        handle_picker_outcome(&ctx, outcome, session_ffmpeg);
+    }
+    handle_dropped_files(&ctx, session_ffmpeg);
+
+    let theme = theme::current(&ctx);
+    let mut state = load_state(&ctx);
+    if state.apply_text_pending {
+        if let Some(normalized) =
+            apply_text_to_selection(&mut state, &preset.video_resolution_crop_params)
+        {
+            preset.video_resolution_crop_params = normalized;
+        }
+        state.apply_text_pending = false;
+    }
+
+    hint(
+        ui,
+        "点击「打开」选择视频或图片，也可直接拖入文件；视频默认取第 10 秒画面，可在「预览时间戳」中选择或输入自定义时间戳。",
+    );
+    operation_bar(ui, &ctx, &mut state, preset, close);
+    status_line(ui, &state, &theme);
+    preview_area(ui, &mut state, preset, &theme);
+    save_state(&ctx, state);
+}
+
+/// 3FUI `面板_操作栏`：打开 → 完成 → 裁剪参数 → 预览时间戳 → 裁剪比例 → 居中。
+fn operation_bar(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    state: &mut CropState,
+    preset: &mut PresetV6,
+    close: &mut bool,
+) {
+    // 窄窗自适应间距：3FUI 操作栏 11px 间隔在最小窗口下会挤出右边界，
+    // 这里保持控件宽度不变，仅压缩间隔(4..=11)。
+    let available = ui.available_width();
+    let fixed_widths = 618.0;
+    let gap = ((available - fixed_widths - 2.0) / 5.0).clamp(4.0, OPERATION_GAP);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if dialog_button(ui, "打开", 70.0).clicked() {
+            open_picker(ctx);
+        }
+        ui.add_space(gap);
+        if dialog_button(ui, "完成", 70.0).clicked() {
+            *close = true;
+        }
+        ui.add_space(gap);
+
+        let response = widgets::text_field(
             ui,
             "crop-dialog-params",
             &mut preset.video_resolution_crop_params,
             "宽:高:左上X:左上Y",
-            300.0,
+            168.0, // Designer `MTB_裁剪参数` 168×32。
         );
-    });
-    hint(ui, "格式应为 宽:高:左上X:左上Y；留空 = 不裁剪");
+        record_layout("text", "裁剪参数", Some(168.0), &response);
+        let submitted = response.lost_focus()
+            || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+        if submitted {
+            submit_crop_text(state, preset);
+        }
+        ui.add_space(gap);
 
-    let text = preset.video_resolution_crop_params.trim().to_owned();
-    let parsed = parse_crop_params(&text);
-    let source = parse_source_size(&source_width, &source_height);
-    if !text.is_empty() && parsed.is_none() {
-        hint(ui, "格式应为 宽:高:左上X:左上Y");
+        let timestamp_options: Vec<String> = TIMESTAMP_OPTIONS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect();
+        let timestamp = widgets::editable_combo(
+            ui,
+            "crop-preview-timestamp",
+            &mut state.timestamp,
+            &timestamp_options,
+            150.0, // Designer `MCB_预览时间戳` 150×32。
+            "指定时间戳",
+        );
+        record_layout("combo", "预览时间戳", Some(150.0), &timestamp.response);
+        ui.add_space(gap);
+
+        let ratio_options: Vec<String> = RATIO_OPTIONS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect();
+        let ratio = widgets::editable_combo(
+            ui,
+            "crop-ratio",
+            &mut state.ratio_text,
+            &ratio_options,
+            100.0, // Designer `MCB_裁剪比例` 100×32。
+            "比例",
+        );
+        record_layout("combo", "裁剪比例", Some(100.0), &ratio.response);
+        if ratio.changed() {
+            apply_ratio_text(state, preset);
+        }
+        ui.add_space(gap);
+
+        let center = widgets::param_checkbox(ui, "居中", &mut state.center);
+        record_layout("check", "居中", None, &center);
+        if center.changed() {
+            apply_center(state, preset);
+        }
+    });
+}
+
+/// 状态/错误/比例格式提示（不占用操作栏宽度）。
+fn status_line(ui: &mut egui::Ui, state: &CropState, theme: &theme::Theme) {
+    if let Some(status) = &state.status {
+        ui.horizontal(|ui| {
+            widgets::spinner(ui);
+            hint(ui, status.clone());
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    if let Some(error) = &state.error {
+        ui.colored_label(theme.error, error.clone());
+    }
+    if state.ratio_error {
+        ui.colored_label(theme.warning, "比例格式可写 16:9、16/9 或 1.777");
+    }
+    if let Some(source) = &state.source {
+        hint(ui, format!("预览源：{source}"));
+    }
+}
+
+/// 预览区：等比适配显示真实画面 + 选区绘制/鼠标/键盘交互。
+fn preview_area(
+    ui: &mut egui::Ui,
+    state: &mut CropState,
+    preset: &mut PresetV6,
+    theme: &theme::Theme,
+) {
+    let Some(image) = state.image.clone() else {
+        let height = 240.0_f32.min(ui.available_height().max(120.0));
+        let (rect, _response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(rect, theme.corner_md(), theme.input_bg);
+        painter.rect_stroke(
+            rect,
+            theme.corner_md(),
+            egui::Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "点击「打开」选择视频或图片，或拖入文件",
+            egui::FontId::proportional(theme.font_body),
+            theme.text_weak,
+        );
+        record_marker("preview", "画面区域预览");
+        state.preview_rect = egui::Rect::NOTHING;
+        state.preview_id = None;
+        return;
+    };
+
+    let texture = ensure_texture(ui.ctx(), state, &image);
+    let available = ui.available_size();
+    let max_width = available.x.clamp(160.0, PREVIEW_MAX_WIDTH);
+    let max_height = available.y.clamp(120.0, PREVIEW_MAX_HEIGHT);
+    let aspect = image.width as f32 / image.height.max(1) as f32;
+    let mut width = max_width;
+    let mut height = width / aspect;
+    if height > max_height {
+        height = max_height;
+        width = height * aspect;
+    }
+    let (outer, response) = ui.allocate_exact_size(
+        egui::vec2(available.x.max(width), height),
+        egui::Sense::click_and_drag(),
+    );
+    let image_rect = egui::Rect::from_center_size(outer.center(), egui::vec2(width, height));
+    state.preview_rect = image_rect;
+    state.preview_id = Some(response.id);
+    record_marker("preview", "画面区域预览");
+
+    interact_preview(ui, state, preset, &response, image_rect, &image);
+    paint_preview(ui, state, theme, &texture, image_rect, &image, &response);
+}
+
+/// 创建/复用预览纹理（按 generation 失效）。
+fn ensure_texture(
+    ctx: &egui::Context,
+    state: &mut CropState,
+    image: &PreviewImage,
+) -> egui::TextureHandle {
+    if let Some((generation, texture)) = &state.texture {
+        if *generation == image.generation {
+            return texture.clone();
+        }
+    }
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+        [image.pixels_width as usize, image.pixels_height as usize],
+        &image.rgba,
+    );
+    let texture = ctx.load_texture(
+        format!("ffmpegfreeui-rs-crop-preview-{}", image.generation),
+        pixels,
+        egui::TextureOptions::LINEAR,
+    );
+    state.texture = Some((image.generation, texture.clone()));
+    texture
+}
+
+/// 鼠标/键盘交互：创建、移动、右下角缩放选区。
+fn interact_preview(
+    ui: &mut egui::Ui,
+    state: &mut CropState,
+    preset: &mut PresetV6,
+    response: &egui::Response,
+    image_rect: egui::Rect,
+    image: &PreviewImage,
+) {
+    let image_size = (image.width, image.height);
+    let pointer = response.interact_pointer_pos();
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        let start = ui.input(|input| input.pointer.press_origin()).or(pointer);
+        if let Some(start) = start.filter(|pos| image_rect.contains(*pos)) {
+            let mode = drag_mode(state.selection, image_rect, image_size, start);
+            let (start_x, start_y) = screen_to_image(image_rect, image.width, image.height, start);
+            state.drag = Some(DragState {
+                mode,
+                start: (start_x, start_y),
+                original: state.selection,
+            });
+        }
+    }
+    if response.dragged_by(egui::PointerButton::Primary) {
+        if let (Some(drag), Some(pos)) = (state.drag, pointer) {
+            let (current_x, current_y) =
+                screen_to_image(image_rect, image.width, image.height, pos);
+            let selection = match (drag.mode, drag.original) {
+                (DragMode::Create, _) => selection_from_drag(
+                    drag.start,
+                    (current_x, current_y),
+                    image.width,
+                    image.height,
+                    state.ratio,
+                ),
+                (DragMode::Move, Some(original)) => move_crop_rect(
+                    original,
+                    current_x - drag.start.0,
+                    current_y - drag.start.1,
+                    image.width,
+                    image.height,
+                ),
+                (DragMode::Resize, Some(original)) => resize_crop_rect(
+                    original,
+                    current_x - drag.start.0,
+                    current_y - drag.start.1,
+                    image.width,
+                    image.height,
+                    state.ratio,
+                ),
+                (DragMode::Move | DragMode::Resize, None) => selection_from_drag(
+                    drag.start,
+                    (current_x, current_y),
+                    image.width,
+                    image.height,
+                    state.ratio,
+                ),
+            };
+            let selection = if state.center {
+                center_crop_rect(selection, image.width, image.height)
+            } else {
+                selection
+            };
+            set_selection(state, preset, selection);
+        }
+    }
+    if response.drag_stopped_by(egui::PointerButton::Primary) {
+        state.drag = None;
     }
 
-    match (source, parsed) {
-        (Some(source), parsed) => {
-            if let Some(crop) = parsed {
-                if crop.x + crop.width > source.0 || crop.y + crop.height > source.1 {
-                    hint(ui, "裁剪区域超出源分辨率范围，示意将被裁到边界。");
-                }
+    if response.hovered() {
+        let cursor = if let Some(selection) = state.selection {
+            let selection_rect =
+                image_rect_to_screen(image_rect, image.width, image.height, selection);
+            if pointer.is_some_and(|pos| pos.distance(selection_rect.right_bottom()) <= 12.0) {
+                egui::CursorIcon::ResizeNwSe
+            } else if pointer.is_some_and(|pos| selection_rect.contains(pos)) {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Crosshair
             }
-            preview(ui, theme, source, parsed);
+        } else {
+            egui::CursorIcon::Crosshair
+        };
+        ui.ctx().set_cursor_icon(cursor);
+    }
+
+    if response.has_focus() {
+        keyboard_nudge(ui, state, preset, image_size);
+    }
+}
+
+/// 键盘方向键：移动选区；Ctrl+方向键缩放；Shift 步进 10px。
+fn keyboard_nudge(
+    ui: &mut egui::Ui,
+    state: &mut CropState,
+    preset: &mut PresetV6,
+    image_size: (u32, u32),
+) {
+    let (mut delta_x, mut delta_y) = (0.0_f32, 0.0_f32);
+    let modifiers = ui.input(|input| input.modifiers);
+    let step = if modifiers.shift { 10.0 } else { 1.0 };
+    let resize = modifiers.ctrl || modifiers.command;
+    let (left, right, up, down) = ui.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowLeft),
+            input.key_pressed(egui::Key::ArrowRight),
+            input.key_pressed(egui::Key::ArrowUp),
+            input.key_pressed(egui::Key::ArrowDown),
+        )
+    });
+    if !(left || right || up || down) {
+        return;
+    }
+    if left {
+        delta_x -= step;
+    }
+    if right {
+        delta_x += step;
+    }
+    if up {
+        delta_y -= step;
+    }
+    if down {
+        delta_y += step;
+    }
+    let base = state
+        .selection
+        .unwrap_or_else(|| default_crop_rect(image_size.0, image_size.1));
+    let selection = if resize {
+        resize_crop_rect(
+            base,
+            delta_x,
+            delta_y,
+            image_size.0,
+            image_size.1,
+            state.ratio,
+        )
+    } else {
+        move_crop_rect(base, delta_x, delta_y, image_size.0, image_size.1)
+    };
+    let selection = if state.center {
+        center_crop_rect(selection, image_size.0, image_size.1)
+    } else {
+        selection
+    };
+    set_selection(state, preset, selection);
+}
+
+/// 根据指针位置判断拖拽模式（右下角缩放 / 选区内移动 / 新建选区）。
+fn drag_mode(
+    selection: Option<CropRect>,
+    image_rect: egui::Rect,
+    image_size: (u32, u32),
+    pointer: egui::Pos2,
+) -> DragMode {
+    if let Some(selection) = selection {
+        let selection_rect =
+            image_rect_to_screen(image_rect, image_size.0, image_size.1, selection);
+        if pointer.distance(selection_rect.right_bottom()) <= 12.0 {
+            return DragMode::Resize;
         }
-        (None, _) => {
-            hint(ui, "示意源分辨率必须是正整数；当前仅显示参数，不绘制示意。");
+        if selection_rect.contains(pointer) {
+            return DragMode::Move;
         }
+    }
+    DragMode::Create
+}
+
+/// 绘制预览图与选区（选区外压暗、边框 + 右下角把手、键盘焦点环）。
+fn paint_preview(
+    ui: &mut egui::Ui,
+    state: &CropState,
+    theme: &theme::Theme,
+    texture: &egui::TextureHandle,
+    image_rect: egui::Rect,
+    image: &PreviewImage,
+    response: &egui::Response,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(image_rect.expand(1.0), 2.0, theme.input_bg);
+    painter.image(
+        texture.id(),
+        image_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+
+    if let Some(selection) = state.selection {
+        let selection_rect = image_rect_to_screen(image_rect, image.width, image.height, selection)
+            .intersect(image_rect);
+        let dim = egui::Color32::from_black_alpha(110);
+        let corners = [
+            egui::Rect::from_min_max(
+                image_rect.min,
+                egui::pos2(image_rect.max.x, selection_rect.min.y),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(image_rect.min.x, selection_rect.max.y),
+                image_rect.max,
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(image_rect.min.x, selection_rect.min.y),
+                egui::pos2(selection_rect.min.x, selection_rect.max.y),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(selection_rect.max.x, selection_rect.min.y),
+                egui::pos2(image_rect.max.x, selection_rect.max.y),
+            ),
+        ];
+        for corner in corners {
+            if corner.width() > 0.0 && corner.height() > 0.0 {
+                painter.rect_filled(corner, 0.0, dim);
+            }
+        }
+        painter.rect_stroke(
+            selection_rect,
+            2.0,
+            egui::Stroke::new(1.5, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(selection_rect.right_bottom(), egui::vec2(10.0, 10.0)),
+            2.0,
+            theme.accent,
+        );
+    } else {
+        painter.rect_filled(image_rect, 0.0, egui::Color32::from_black_alpha(60));
+    }
+
+    if response.has_focus() {
+        painter.rect_stroke(
+            image_rect,
+            2.0,
+            egui::Stroke::new(2.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)] // 逐字段构造测试状态，可读性更好。
+
     use super::*;
+    use ffmpegfreeui_rs_core::preset::PresetV6;
+
+    /// 临时文件相关测试串行执行，避免“临时文件计数”断言互相干扰（并行 cargo test）。
+    static TEMP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_temp_tests() -> std::sync::MutexGuard<'static, ()> {
+        TEMP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        ctx
+    }
+
+    fn raw_input(width: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        }
+    }
+
+    /// 渲染一帧弹窗内容（与 `mod.rs` 的滚动容器一致）。
+    fn render_frame(ctx: &egui::Context, preset: &mut PresetV6, input: egui::RawInput) {
+        render_frame_with_ffmpeg(ctx, preset, input, None);
+    }
+
+    fn render_frame_with_ffmpeg(
+        ctx: &egui::Context,
+        preset: &mut PresetV6,
+        input: egui::RawInput,
+        session_ffmpeg: Option<&Path>,
+    ) {
+        let mut close = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                show(ui, preset, &mut close, session_ffmpeg);
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    /// 注入一张测试预览图（绕过 ffmpeg，验证 UI 显示/框选/写回）。
+    fn inject_preview(ctx: &egui::Context, width: u32, height: u32) {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 128, 255]);
+            }
+        }
+        let mut state = load_state(ctx);
+        state.image = Some(Arc::new(PreviewImage {
+            generation: 1,
+            width,
+            height,
+            pixels_width: width,
+            pixels_height: height,
+            rgba,
+            via_ffmpeg: false,
+        }));
+        state.texture = None;
+        state.selection = None;
+        state.apply_text_pending = false;
+        state.error = None;
+        state.status = None;
+        save_state(ctx, state);
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
 
     #[test]
     fn crop_params_parse_matches_3fui_rules() {
@@ -218,10 +1585,586 @@ mod tests {
     }
 
     #[test]
-    fn source_size_requires_positive_integers() {
-        assert_eq!(parse_source_size("1920", "1080"), Some((1920, 1080)));
-        assert_eq!(parse_source_size(" 0 ", "1080"), None);
-        assert_eq!(parse_source_size("1920", "-1"), None);
-        assert_eq!(parse_source_size("abc", "1080"), None);
+    fn timestamp_mapping_matches_3fui_semantics() {
+        assert_eq!(timestamp_seconds(""), "10");
+        assert_eq!(timestamp_seconds("（默认第 10 秒）"), "10");
+        assert_eq!(timestamp_seconds("第一帧"), "0");
+        assert_eq!(timestamp_seconds("1 分钟"), "60");
+        assert_eq!(timestamp_seconds("10 分钟"), "600");
+        assert_eq!(timestamp_seconds(" 00:00:07.5 "), "00:00:07.5");
+    }
+
+    #[test]
+    fn ratio_parse_accepts_3fui_forms() {
+        assert_eq!(parse_ratio("自由"), Ok(None));
+        assert_eq!(parse_ratio(""), Ok(None));
+        assert_eq!(parse_ratio("16:9"), Ok(Some(16.0 / 9.0)));
+        assert_eq!(parse_ratio("16/9"), Ok(Some(16.0 / 9.0)));
+        assert_eq!(parse_ratio("16：9"), Ok(Some(16.0 / 9.0)));
+        assert_eq!(parse_ratio("16x9"), Ok(Some(16.0 / 9.0)));
+        let direct = parse_ratio("1.777").expect("比例").expect("有比例");
+        assert!((direct - 1.777).abs() < 0.0001);
+        assert!(parse_ratio("0").is_err());
+        assert!(parse_ratio("-2").is_err());
+        assert!(parse_ratio("abc").is_err());
+        // 3FUI `Split(":", RemoveEmptyEntries)`：`16:` 视作单个数字比例 16。
+        assert_eq!(parse_ratio("16:"), Ok(Some(16.0)));
+        assert!(parse_ratio("16:9:3").is_err());
+    }
+
+    #[test]
+    fn clamp_keeps_rect_inside_image() {
+        // 3FUI `约束裁剪区域到图像`：x/y 夹到 w-1/h-1，宽高至少 1 且不超过剩余空间。
+        assert_eq!(
+            clamp_crop_rect(
+                CropRect {
+                    width: 1000,
+                    height: 500,
+                    x: 10,
+                    y: 20
+                },
+                400,
+                300
+            ),
+            CropRect {
+                width: 390,
+                height: 280,
+                x: 10,
+                y: 20
+            }
+        );
+        // 3FUI 先夹 X/Y 到 W-1/H-1，再按剩余空间夹宽高 → 越界起点只剩 1×1。
+        assert_eq!(
+            clamp_crop_rect(
+                CropRect {
+                    width: 100,
+                    height: 100,
+                    x: 999,
+                    y: 999
+                },
+                400,
+                300
+            ),
+            CropRect {
+                width: 1,
+                height: 1,
+                x: 399,
+                y: 299
+            }
+        );
+    }
+
+    #[test]
+    fn selection_from_drag_normalizes_direction_and_ratio() {
+        let rect = selection_from_drag((300.0, 200.0), (100.0, 50.0), 400, 300, None);
+        assert_eq!(
+            rect,
+            CropRect {
+                width: 200,
+                height: 150,
+                x: 100,
+                y: 50
+            }
+        );
+        let ratio = selection_from_drag((10.0, 10.0), (210.0, 60.0), 400, 300, Some(16.0 / 9.0));
+        assert!((ratio.width as f32 / ratio.height as f32 - 16.0 / 9.0).abs() < 0.02);
+        assert_eq!(ratio.x, 10);
+        assert_eq!(ratio.y, 10);
+    }
+
+    #[test]
+    fn center_and_ratio_adjust_selection() {
+        let rect = CropRect {
+            width: 200,
+            height: 100,
+            x: 0,
+            y: 0,
+        };
+        assert_eq!(
+            center_crop_rect(rect, 400, 300),
+            CropRect {
+                width: 200,
+                height: 100,
+                x: 100,
+                y: 100
+            }
+        );
+        let ratio = apply_ratio_to_selection(rect, Some(16.0 / 9.0), 400, 300);
+        assert_eq!(ratio.width, 200);
+        assert!((ratio.height as f32 - 112.5).abs() <= 1.0);
+    }
+
+    #[test]
+    fn screen_image_mapping_roundtrips() {
+        let image_rect =
+            egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(400.0, 300.0));
+        let (x, y) = screen_to_image(image_rect, 800, 600, egui::pos2(220.0, 180.0));
+        assert!((x - 400.0).abs() < 0.01 && (y - 300.0).abs() < 0.01);
+        let rect = screen_rect_to_crop(
+            image_rect,
+            800,
+            600,
+            egui::Rect::from_min_size(egui::pos2(120.0, 130.0), egui::vec2(200.0, 150.0)),
+        );
+        assert_eq!(
+            rect,
+            CropRect {
+                width: 400,
+                height: 300,
+                x: 200,
+                y: 200
+            }
+        );
+        // 屏幕坐标越界夹到图像内。
+        let (x, y) = screen_to_image(image_rect, 800, 600, egui::pos2(-100.0, 999.0));
+        assert!((x - 0.0).abs() < 0.01 && (y - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn apply_text_to_selection_clamps_and_normalizes() {
+        let ctx = test_context();
+        inject_preview(&ctx, 400, 300);
+        let mut state = load_state(&ctx);
+        assert_eq!(
+            apply_text_to_selection(&mut state, "1000:500:10:20").as_deref(),
+            Some("390:280:10:20")
+        );
+        assert_eq!(
+            state.selection,
+            Some(CropRect {
+                width: 390,
+                height: 280,
+                x: 10,
+                y: 20
+            })
+        );
+        assert_eq!(apply_text_to_selection(&mut state, "bad"), None);
+        assert_eq!(
+            state.selection,
+            Some(CropRect {
+                width: 390,
+                height: 280,
+                x: 10,
+                y: 20
+            })
+        );
+    }
+
+    #[test]
+    fn submit_crop_text_normalizes_or_reports_format_error() {
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        inject_preview(&ctx, 400, 300);
+        let mut state = load_state(&ctx);
+        preset.video_resolution_crop_params = "1000:500:10:20".to_owned();
+        submit_crop_text(&mut state, &mut preset);
+        assert_eq!(preset.video_resolution_crop_params, "390:280:10:20");
+        assert_eq!(
+            state.selection,
+            Some(CropRect {
+                width: 390,
+                height: 280,
+                x: 10,
+                y: 20
+            })
+        );
+        assert!(state.error.is_none());
+
+        preset.video_resolution_crop_params = "bad".to_owned();
+        submit_crop_text(&mut state, &mut preset);
+        assert_eq!(preset.video_resolution_crop_params, "bad");
+        assert_eq!(state.error.as_deref(), Some("格式应为 宽:高:左上X:左上Y"));
+    }
+
+    #[test]
+    fn ratio_and_center_controls_update_selection() {
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        inject_preview(&ctx, 400, 300);
+        let mut state = load_state(&ctx);
+        preset.video_resolution_crop_params = "200:100:0:0".to_owned();
+        assert_eq!(
+            apply_text_to_selection(&mut state, &preset.video_resolution_crop_params).as_deref(),
+            Some("200:100:0:0")
+        );
+
+        state.ratio_text = "16:9".to_owned();
+        apply_ratio_text(&mut state, &mut preset);
+        let selected = parse_crop_params(&preset.video_resolution_crop_params).expect("应写回文本");
+        assert_eq!(selected.width, 200);
+        assert!((selected.width as f32 / selected.height as f32 - 16.0 / 9.0).abs() < 0.02);
+
+        state.center = true;
+        apply_center(&mut state, &mut preset);
+        let centered = parse_crop_params(&preset.video_resolution_crop_params).expect("应写回文本");
+        assert_eq!(centered.x, (400 - centered.width) / 2);
+        assert_eq!(centered.y, (300 - centered.height) / 2);
+
+        state.ratio_text = "abc".to_owned();
+        apply_ratio_text(&mut state, &mut preset);
+        assert!(state.ratio_error);
+        assert_eq!(state.ratio, Some(16.0 / 9.0));
+    }
+
+    #[test]
+    fn preview_ffmpeg_prefers_session_then_env_then_path() {
+        let session = Path::new("/session/ffmpeg");
+        let env = OsStr::new("/env/ffmpeg");
+        // 会话路径（--ffmpeg/--data-dir/设置解析）优先。
+        assert_eq!(
+            resolve_preview_ffmpeg(Some(session), Some(env)),
+            PathBuf::from("/session/ffmpeg")
+        );
+        // 无会话结果时才使用兼容环境变量。
+        assert_eq!(
+            resolve_preview_ffmpeg(None, Some(env)),
+            PathBuf::from("/env/ffmpeg")
+        );
+        // 两者都没有 → PATH 命令名。
+        assert_eq!(resolve_preview_ffmpeg(None, None), PathBuf::from("ffmpeg"));
+        // 空环境变量/空会话路径都按“无值”处理。
+        assert_eq!(
+            resolve_preview_ffmpeg(None, Some(OsStr::new(""))),
+            PathBuf::from("ffmpeg")
+        );
+        assert_eq!(
+            resolve_preview_ffmpeg(Some(Path::new("")), Some(env)),
+            PathBuf::from("/env/ffmpeg")
+        );
+    }
+
+    #[test]
+    fn layout_matches_3fui_operation_bar_order_and_widths() {
+        // Designer 面板_操作栏(Dock=Left)：MB_打开 70 → MB_完成 70 → MTB_裁剪参数 168 →
+        // MCB_预览时间戳 150 → MCB_裁剪比例 100 → MCK_居中裁剪框；下方为预览区。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_resolution_crop_params = "1280:720:0:0".to_owned();
+        let trace = tests_support::trace(FilterDialogKind::Crop, &mut preset, 772.0);
+        let summary = tests_support::summary(&trace);
+        assert_eq!(
+            summary,
+            vec![
+                ("button", "打开".to_owned(), Some(70)),
+                ("button", "完成".to_owned(), Some(70)),
+                ("text", "裁剪参数".to_owned(), Some(168)),
+                ("combo", "预览时间戳".to_owned(), Some(150)),
+                ("combo", "裁剪比例".to_owned(), Some(100)),
+                ("check", "居中".to_owned(), None),
+                ("preview", "画面区域预览".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn mouse_drag_creates_selection_and_writes_crop_text() {
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        inject_preview(&ctx, 400, 300);
+        render_frame(&ctx, &mut preset, raw_input(772.0));
+        let image_rect = load_state(&ctx).preview_rect;
+        assert!(image_rect.width() > 100.0, "预览图应已布局：{image_rect:?}");
+
+        let start =
+            image_rect.min + egui::vec2(image_rect.width() * 0.25, image_rect.height() * 0.25);
+        let end =
+            image_rect.min + egui::vec2(image_rect.width() * 0.75, image_rect.height() * 0.75);
+        let mut input = raw_input(772.0);
+        input.time = Some(1.0);
+        input.events = vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(start, true),
+        ];
+        render_frame(&ctx, &mut preset, input);
+        let mut input = raw_input(772.0);
+        input.time = Some(1.1);
+        input.events = vec![egui::Event::PointerMoved(end)];
+        render_frame(&ctx, &mut preset, input);
+        let mut input = raw_input(772.0);
+        input.time = Some(1.2);
+        input.events = vec![pointer_button(end, false)];
+        render_frame(&ctx, &mut preset, input);
+
+        let expected =
+            screen_rect_to_crop(image_rect, 400, 300, egui::Rect::from_two_pos(start, end));
+        assert_eq!(
+            parse_crop_params(&preset.video_resolution_crop_params),
+            Some(expected),
+            "preset={}",
+            preset.video_resolution_crop_params
+        );
+        assert_eq!(load_state(&ctx).selection, Some(expected));
+    }
+
+    #[test]
+    fn keyboard_arrows_nudge_selection() {
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        preset.video_resolution_crop_params = "100:50:20:30".to_owned();
+        inject_preview(&ctx, 400, 300);
+        let mut state = load_state(&ctx);
+        state.apply_text_pending = true;
+        save_state(&ctx, state);
+        render_frame(&ctx, &mut preset, raw_input(772.0));
+        let preview_id = load_state(&ctx).preview_id.expect("预览控件 id");
+        ctx.memory_mut(|memory| memory.request_focus(preview_id));
+
+        let event = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: Some(egui::Key::ArrowRight),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = raw_input(772.0);
+        input.time = Some(2.0);
+        input.events = vec![event];
+        render_frame(&ctx, &mut preset, input);
+        assert_eq!(
+            parse_crop_params(&preset.video_resolution_crop_params),
+            Some(CropRect {
+                width: 100,
+                height: 50,
+                x: 21,
+                y: 30
+            })
+        );
+    }
+
+    #[test]
+    fn dropped_png_loads_preview_in_background() {
+        use std::sync::Arc as StdArc;
+
+        #[derive(Debug)]
+        struct DroppedPath(PathBuf);
+
+        impl egui::DroppedFile for DroppedPath {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-crop-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let image_path = dir.join("预览.png");
+        image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 20, 30, 255]))
+            .save(&image_path)
+            .expect("写入测试图片失败");
+
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        let mut input = raw_input(772.0);
+        input
+            .dropped_files
+            .push(StdArc::new(DroppedPath(image_path.clone())));
+        render_frame(&ctx, &mut preset, input);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = load_state(&ctx);
+            if state.image.is_some() || state.error.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "拖放图片预览超时");
+            std::thread::sleep(Duration::from_millis(10));
+            render_frame(&ctx, &mut preset, raw_input(772.0));
+        }
+        let state = load_state(&ctx);
+        assert!(state.error.is_none(), "拖放加载失败：{:?}", state.error);
+        let image = state.image.as_ref().expect("应加载预览图");
+        assert_eq!((image.width, image.height), (64, 48));
+        assert!(!image.via_ffmpeg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_ffmpeg_frame_extract_when_enabled() {
+        let Ok(ffmpeg) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_FFMPEG") else {
+            return;
+        };
+        let _guard = lock_temp_tests();
+        let ffmpeg = PathBuf::from(ffmpeg);
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-crop-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let video = dir.join("source.mp4");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=10",
+                "-t",
+                "0.3",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&video)
+            .status()
+            .expect("启动 ffmpeg 失败");
+        assert!(status.success(), "应生成测试视频");
+
+        let before = temp_preview_files();
+        let preview = load_preview(&video, Some("0"), &ffmpeg).expect("应截取一帧");
+        assert_eq!((preview.width, preview.height), (320, 240));
+        assert!(preview.via_ffmpeg);
+        assert_eq!(temp_preview_files(), before, "预览临时文件应在使用后删除");
+
+        let still = dir.join("still.png");
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([1, 2, 3, 255]))
+            .save(&still)
+            .expect("写入图片失败");
+        let direct = load_preview(&still, Some("10"), &ffmpeg).expect("应直接加载图片");
+        assert_eq!((direct.width, direct.height), (16, 12));
+        assert!(!direct.via_ffmpeg);
+        assert_eq!(temp_preview_files(), before, "图片预览不应产生临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_extract_arguments_match_3fui_order() {
+        let command = frame_extract_command(
+            Path::new("/usr/bin/ffmpeg"),
+            Path::new("/videos/in.mp4"),
+            Some("60"),
+            Path::new("/tmp/preview.png"),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                "60",
+                "-i",
+                "/videos/in.mp4",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "1",
+                "/tmp/preview.png",
+                "-y",
+            ]
+        );
+        // 图片不带时间戳参数。
+        let command = frame_extract_command(
+            Path::new("ffmpeg"),
+            Path::new("poster.png"),
+            None,
+            Path::new("out.png"),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-ss"), "{args:?}");
+    }
+
+    #[test]
+    fn preview_temp_file_is_removed_on_drop() {
+        let _guard = lock_temp_tests();
+        let temp = PreviewTempFile::new();
+        let path = temp.path().to_path_buf();
+        std::fs::write(&path, b"temp").expect("写入临时文件失败");
+        assert!(path.is_file());
+        drop(temp);
+        assert!(!path.exists(), "临时预览文件应在守卫释放后删除");
+    }
+
+    #[test]
+    fn image_extension_detection_and_timestamp_policy() {
+        assert!(is_image_path(Path::new("A.PNG")));
+        assert!(is_image_path(Path::new("photo.jpeg")));
+        assert!(!is_image_path(Path::new("clip.mp4")));
+        assert!(!is_image_path(Path::new("noext")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_uses_session_ffmpeg_for_video_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Debug)]
+        struct DroppedPath(PathBuf);
+
+        impl egui::DroppedFile for DroppedPath {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-crop-session-ffmpeg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let source_png = dir.join("fake-frame.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([9, 8, 7, 255]))
+            .save(&source_png)
+            .expect("写入测试帧失败");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        // 模拟 ffmpeg：把预生成的 PNG 复制到“倒数第二个参数”（输出路径，随后是 -y）。
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nset -e\nprev=\"\"\nlast=\"\"\nfor arg in \"$@\"; do\n  prev=\"$last\"\n  last=\"$arg\"\ndone\ncp '{}' \"$prev\"\n",
+                source_png.display()
+            ),
+        )
+        .expect("写入 fake ffmpeg 失败");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("脚本元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置可执行位失败");
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"not-a-real-video").expect("写入测试视频失败");
+
+        let ctx = test_context();
+        let mut preset = PresetV6::default();
+        let mut input = raw_input(772.0);
+        input
+            .dropped_files
+            .push(std::sync::Arc::new(DroppedPath(video.clone())));
+        render_frame_with_ffmpeg(&ctx, &mut preset, input, Some(&fake_ffmpeg));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = load_state(&ctx);
+            if state.image.is_some() || state.error.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "会话 ffmpeg 预览超时");
+            std::thread::sleep(Duration::from_millis(10));
+            render_frame_with_ffmpeg(&ctx, &mut preset, raw_input(772.0), Some(&fake_ffmpeg));
+        }
+        let state = load_state(&ctx);
+        assert!(state.error.is_none(), "预览失败：{:?}", state.error);
+        let image = state.image.as_ref().expect("应加载预览图");
+        assert_eq!((image.width, image.height), (40, 30));
+        assert!(image.via_ffmpeg, "应走会话 ffmpeg 截帧路径");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

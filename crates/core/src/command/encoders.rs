@@ -1,4 +1,4 @@
-//! 编码参数生成（Task 10）：视频/音频/解码/质量控制/二次编码。
+//! 编码参数生成：视频/音频/解码/质量控制/二次编码。
 //!
 //! 逐段复刻 3FUI v6.2.42：
 //! - `预设区段_输出解码编码_v6.vb`：`生成解码参数`、`生成编码参数`、`添加按流视频编码参数`、
@@ -9,7 +9,7 @@
 //! - `预设命令行核心_v6.vb`：`生成二次编码日志路径`（SHA-256 短哈希 passlog）。
 //!
 //! 纯函数：全部返回 `Vec<String>` 命令片段（每个片段是用空格分隔的完整参数，例如
-//! `-c:v:0 libx264`、`-crf:v:0 23`），由 Task 15 总装按九桶顺序拼接。
+//! `-c:v:0 libx264`、`-crf:v:0 23`），由命令总装按九桶顺序拼接。
 //!
 //! 引号规则复用 `command::args::quote_windows`（3FUI `Q()` 语义）。
 
@@ -89,7 +89,7 @@ pub fn decode_args(preset: &PresetV6) -> Vec<String> {
         "-hwaccel_output_format",
         &preset.decode_data_format,
     );
-    // A-14：3FUI `生成解码参数` 的硬件参数对用 `<> ""` 判空（不 trim）；保持同样的边缘语义。
+    // 3FUI `生成解码参数` 的硬件参数对用 `<> ""` 判空（不 trim）；保持同样的边缘语义。
     if !preset.decode_hw_param_name.is_empty() && !preset.decode_hw_param_value.is_empty() {
         parts.push(format!(
             "{} {}",
@@ -106,7 +106,7 @@ pub fn decode_args(preset: &PresetV6) -> Vec<String> {
 /// `want_video` = 请求视频输出（决定是否写编码器附加参数）；`from_filter` = 视频来自滤镜
 /// （复制流时跳过 `-c:v`）。
 ///
-/// 说明：质量控制参数与阶段相关，单独由 [`quality_args`] 生成（Task 15 按阶段调用）。
+/// 说明：质量控制参数与阶段相关，单独由 [`quality_args`] 生成（按阶段调用）。
 pub fn video_codec_args(
     preset: &PresetV6,
     selectors: &[String],
@@ -196,7 +196,7 @@ pub fn video_codec_args(
 
 /// 音频编码参数（VB `生成编码参数` 的音频部分 + `添加按流音频附加参数`）。
 ///
-/// `want_audio` 决定是否写比特率/质量/采样格式/采样率；二次编码第一遍由 Task 15 跳过
+/// `want_audio` 决定是否写比特率/质量/采样格式/采样率；二次编码第一遍跳过
 /// 音频编码并统一追加 `-an`（与 3FUI 一致）。
 pub fn audio_codec_args(
     preset: &PresetV6,
@@ -356,7 +356,7 @@ fn push_quality_args_for_target(
 
 /// 二次编码参数（VB `生成编码参数` 的 pass 部分）：`-pass 1|2` + `-passlogfile Q(path)`。
 ///
-/// `preset` 仅为接口对称保留（二压判定由 Task 15 完成）。
+/// `preset` 仅为接口对称保留（二压判定由调用方完成）。
 pub fn second_pass_args(
     _preset: &PresetV6,
     input: &Path,
@@ -600,7 +600,7 @@ fn push_simple_selector_param(
 
 /// 写无选择器的参数（VB `生成解码参数` 片段）：参数名/值为**空串**才跳过。
 ///
-/// A-14：3FUI 该处用 `<> ""` 判空（不 trim），纯空格值会原样写出；与
+/// 3FUI 该处用 `<> ""` 判空（不 trim），纯空格值会原样写出；与
 /// [`push_encoder_param`]（VB `添加编码器参数` 用 `String.IsNullOrWhiteSpace`）不同。
 fn push_simple_param(parts: &mut Vec<String>, param_name: &str, value: &str) {
     if param_name.is_empty() || value.is_empty() {
@@ -765,7 +765,7 @@ mod tests {
             vec!["-crf:v:0 23"]
         );
 
-        // A-03：未请求视频输出 / 复制流 / 禁用 → 不写质量控制参数。
+        // 未请求视频输出 / 复制流 / 禁用 → 不写质量控制参数。
         assert!(quality_args(
             &preset,
             x264(),
@@ -877,7 +877,7 @@ mod tests {
         )
         .contains(&"-rc:v:0 cbr".to_owned()));
 
-        // TPE + 基础码率：二压阶段不写质量参数，但 min/max/bufsize 仍按 3FUI 全写（A-04）。
+        // TPE + 基础码率：二压阶段不写质量参数，但 min/max/bufsize 仍按 3FUI 全写。
         preset.video_quality_control_mode = crate::preset::QualityControlMode::Tpe;
         preset.video_quality_param_name = "-crf".to_owned();
         preset.video_quality_value = "20".to_owned();
@@ -999,7 +999,7 @@ mod tests {
             vec!["-an"]
         );
 
-        // A-09：未知私有 ID：不生成 -c:a，但仍写音频附加参数（3FUI 390-402）。
+        // 未知私有 ID：不生成 -c:a，但仍写音频附加参数（3FUI 390-402）。
         preset.audio_encoder_id = "audio.unknown".to_owned();
         assert_eq!(
             audio_codec_args(&preset, &target(&["a:0"]), true, false),
@@ -1150,7 +1150,7 @@ mod tests {
             vec!["-vn"]
         );
 
-        // A-06：未知名称 → 自定义编码器命令行名为空，不写 -c:v（3FUI 行为）。
+        // 未知名称 → 自定义编码器命令行名为空，不写 -c:v（3FUI 行为）。
         let mut custom = PresetV6::default();
         custom.video_encoder_codec = "h264_vaapi".to_owned();
         assert_eq!(
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn per_target_quality_order_matches_3fui() {
-        // A-14：质量参数在每目标循环内（t0 附加 → t0 质量 → t1 附加 → t1 质量）。
+        // 质量参数在每目标循环内（t0 附加 → t0 质量 → t1 附加 → t1 质量）。
         let mut preset = PresetV6::default();
         preset.video_encoder_codec = "libx264".to_owned();
         preset.video_encoder_preset = "slow".to_owned();
@@ -1231,7 +1231,7 @@ mod tests {
             vec!["-threads 4", "-hwaccel_output_format cuda"]
         );
 
-        // A-14：3FUI `生成解码参数` 用 `<> ""` 判空（不 trim），纯空格值原样写出；
+        // 3FUI `生成解码参数` 用 `<> ""` 判空（不 trim），纯空格值原样写出
         // 纯空格解码器不会静默变成“自动”。此处锁定与 3FUI 一致的边缘语义。
         let mut whitespace = PresetV6::default();
         whitespace.decode_decoder = " ".to_owned();

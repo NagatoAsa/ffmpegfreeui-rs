@@ -1,4 +1,4 @@
-//! ffmpegfreeui-rs 无窗口端到端自检（Task 37）。
+//! ffmpegfreeui-rs 无窗口端到端自检。
 //!
 //! 薄入口：真正的自检逻辑在 `ffmpegfreeui_rs_platform::self_test`（app `--self-test` 共用）。
 //!

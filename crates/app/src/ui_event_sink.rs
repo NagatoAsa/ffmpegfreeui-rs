@@ -1,4 +1,4 @@
-//! AppEvent → UI 事件桥（Task 31/32）。
+//! AppEvent → UI 事件桥（32）。
 //!
 //! `ui` crate 定义 [`ffmpegfreeui_rs_ui::events::UiEventSink`]（UI 每帧 `try_recv` 轮询），
 //! app 侧实现该 trait 并在启动 UI 前通过

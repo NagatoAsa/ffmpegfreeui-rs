@@ -1,4 +1,4 @@
-//! 集成工具页宿主实现（Task 31：`ToolsHost` 的 app 侧接线）。
+//! 集成工具页宿主实现（`ToolsHost` 的 app 侧接线）。
 //!
 //! UI 工具页只通过 `ffmpegfreeui_rs_ui::pages::tools::ToolsHost` 与后端交互：
 //! - `probe_media` 同步调用本机 ffprobe（页面按下/双击时发生，耗时短）；
@@ -2358,7 +2358,7 @@ exit 0
     }
 
     // ------------------------------------------------------------------
-    // C5：媒体流选择器探测（假 ffprobe）
+    // 媒体流选择器探测（假 ffprobe）
     // ------------------------------------------------------------------
 
     use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::StreamProbeSnapshot;

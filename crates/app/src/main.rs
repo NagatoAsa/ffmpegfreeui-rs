@@ -1,15 +1,15 @@
 //! ffmpegfreeui-rs 可执行入口：解析命令行 → 解析启动参数 → 单实例 → 数据目录/设置 →
 //! 事件总线 → 启动 UI。
 //!
-//! 启动参数（Task 33a，与 3FUI 语义一致）：
+//! 启动参数（与 3FUI 语义一致）：
 //! - `-i <文件>` + `--preset-file <预设>`：加入编码队列的预设任务；
 //! - `-ffmpeg <参数...>`：独立命令行任务（去掉开头 ffmpeg 可执行名）；
 //! - `--in-point` / `--out-point`：写参数面板并强制粗剪；
 //! - `-test`：阻塞式信息模态「哔哔」（3FUI `MsgBox(..., Information)`）；
-//! - `fullscreen`：无边框最大化启动（3FUI `FormBorderStyle.None` + `WindowState.Maximized`）。
+//! - `fullscreen`：无边框最大化启动(3FUI `FormBorderStyle.None` + `WindowState.Maximized`)。
 //!
-//! 队列引擎（Task 23/31a）：启动时由 [`queue_wiring::QueueRuntime`] 接入 `AppBus`；
-//! 启动恢复由引擎静默完成（W3-4：`QueueTasks.json` → 断开判定/旧缓存迁移，无用户提示）；
+//! 队列引擎：启动时由 [`queue_wiring::QueueRuntime`] 接入 `AppBus`；
+//! 启动恢复由引擎静默完成（：`QueueTasks.json` → 断开判定/旧缓存迁移，无用户提示）
 //! 启动参数/单实例请求转换为队列命令，`QueueEvent` 转发为 `AppEvent`；
 //! 退出时按 3FUI `FormClosing` 语义（`其他初始化.vb:135-179`）：UI 先确认并立即保存队列
 //! （失败可取消退出），然后引擎 **Detach**（默认不杀运行中任务，重启后恢复为断开）。
@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
 
-use bus::{AppBus, NoticeLevel};
+use bus::AppBus;
 use single_instance::{AcquireOutcome, SingleInstanceListener};
 
 fn main() -> ExitCode {
@@ -72,6 +72,15 @@ fn main() -> ExitCode {
         }
     }
 
+    // --ffmpeg/--ffprobe/--ffplay：会话级路径覆盖（不写回设置；显式覆盖必须可用，否则启动即失败）。
+    let path_overrides = match cli.ffmpeg_path_overrides() {
+        Ok(overrides) => overrides,
+        Err(message) => {
+            eprintln!("[ffmpegfreeui-rs][错误] {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // 数据目录优先级：--data-dir > FFMPEGFREEUI_RS_DATA_DIR > 可执行文件目录/data。
     let paths = DataPaths::resolve(cli.data_dir.as_deref());
     if let Err(err) = paths.ensure_dirs() {
@@ -90,10 +99,20 @@ fn main() -> ExitCode {
         }
     }
 
+    // 会话级设置副本：CLI 路径覆盖优先，未覆盖项保持设置原值；原设置对象不被修改，
+    // 因此在 UI 保存设置/退出兜底保存时不会把会话覆盖持久化到 Settings.json。
+    let session_settings = settings_with_path_overrides(&settings, &path_overrides);
+    if !path_overrides.is_empty() {
+        eprintln!(
+            "[ffmpegfreeui-rs] CLI 路径覆盖仅本次运行（不写入设置）：{}",
+            path_overrides.summary()
+        );
+    }
+
     // 应用级事件总线：启动参数、单实例转发与后台错误都汇总到这里。
     let app_bus = AppBus::new();
 
-    // W3-4 复审：单实例判定必须在**队列引擎启动之前**完成。
+    //  复审：单实例判定必须在**队列引擎启动之前**完成。
     // 否则第二实例在等待转发应答（最长 2s）期间，引擎 startup 的 500ms 去抖保存会与
     // 主实例并发写/删 `QueueTasks.json`；Forwarded 分支转发参数后立即退出、不启动引擎。
     let screenshot_mode = cli.screenshot.is_some();
@@ -106,7 +125,7 @@ fn main() -> ExitCode {
     }
 
     // UI 事件桥（Notice/PanelPatch/启动参数/退出请求/错误模态）：必须在队列引擎启动前安装，
-    // 否则启动恢复失败（`QueueLoadFailed`）的「恢复失败」Critical 模态事件会丢失。
+    // 否则启动恢复失败(`QueueLoadFailed`)的「恢复失败」Critical 模态事件会丢失。
     let ui_sink = std::sync::Arc::new(ui_event_sink::AppUiEventSink::new());
     if ui_event_sink::install_ui_event_sink(std::sync::Arc::clone(&ui_sink)).is_err() {
         eprintln!("[ffmpegfreeui-rs][警告] UI 事件 sink 已安装，跳过重复安装");
@@ -118,7 +137,7 @@ fn main() -> ExitCode {
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .unwrap_or_default();
-        resolve_ffmpeg(&settings.paths, &exe_dir).ok()
+        resolve_ffmpeg(&session_settings.paths, &exe_dir).ok()
     };
     // 启动日志记录实际解析结果：从桌面启动时可在 journalctl 中确认用的是哪个 ffmpeg
     // （自动探测可能命中发行版裁剪版，如 Fedora 的 ffmpeg-free）。
@@ -127,7 +146,7 @@ fn main() -> ExitCode {
             "[ffmpegfreeui-rs] ffmpeg：{}；ffprobe：{}{}",
             paths.ffmpeg.display(),
             paths.ffprobe.display(),
-            if settings.paths.ffmpeg.trim().is_empty() {
+            if session_settings.paths.ffmpeg.trim().is_empty() {
                 "（ffmpeg 路径留空，自动探测）"
             } else {
                 ""
@@ -136,11 +155,15 @@ fn main() -> ExitCode {
         None => eprintln!("[ffmpegfreeui-rs][警告] 未找到可用的 ffmpeg / ffprobe"),
     }
 
-    // 队列引擎接线（Task 31a）：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
-    // W3-4：启动恢复由引擎 `startup()` 静默完成（3FUI `FormMain_v6_Shown → 恢复持久化队列()`，
+    // 队列引擎接线：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
+    // 启动恢复由引擎 `startup` 静默完成（3FUI `FormMain_v6_Shown → 恢复持久化队列`
     // 无询问/无提示；坏文件由 `QueueLoadFailed` → UI 错误模态「恢复编码队列失败：…」）。
-    let mut queue_runtime =
-        start_queue_engine_if_allowed(!single_instance.exit_now, &settings, &paths, &app_bus);
+    let mut queue_runtime = start_queue_engine_if_allowed(
+        !single_instance.exit_now,
+        &session_settings,
+        &paths,
+        &app_bus,
+    );
     if let Some(runtime) = &queue_runtime {
         eprintln!("[ffmpegfreeui-rs] 队列引擎已启动");
         // 队列页桥必须在 UI 启动前全局安装一次（ui::pages::queue 每帧读取）。
@@ -161,26 +184,25 @@ fn main() -> ExitCode {
         }
     }
 
-    // --ffmpeg/--ffprobe/--ffplay 覆盖：当前只解析并记录（UI 接线在后续任务）。
-    log_ffmpeg_overrides(&cli, &settings, &app_bus);
-
     // 启动参数投递进总线；单实例线程继续向同一总线上报。
     dispatch_startup_args(&app_bus, startup, "命令行");
 
     // 后台分发线程（持有监听器/服务，进程退出时随之结束）。
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    // 后台日志线程：记录 UI 尚未消费的 AppEvent（命令已由队列接线消费；引擎缺失时兜底记录命令）。
+    // 后台事件转发线程：把 AppBus 事件推送给 UI 事件 sink 并记录精简日志；
+    // 队列引擎未启动时兜底记录应用命令（便于排查启动参数）。
     workers.push(spawn_event_logger(app_bus.clone(), queue_runtime.is_none()));
     if let Some(listener) = single_instance.listener {
         workers.push(spawn_single_instance_dispatch(listener, app_bus.clone()));
     }
     // 启动 UI（既有 CLI/截图行为保持不变；新增 fullscreen 启动参数）。
     let data_root = paths.root.clone();
-    let result = ffmpegfreeui_rs_ui::run_app_with_options(
+    let result = ffmpegfreeui_rs_ui::run_app_with_session_options(
         data_root,
         cli.screenshot,
         cli.page.clone(),
         fullscreen,
+        path_overrides,
     );
 
     // 系统休眠抑制兜底释放：UI 正常退出已在 `finish_quit` / `on_exit` 调用 shutdown；
@@ -211,14 +233,14 @@ fn main() -> ExitCode {
             summary.completed, summary.errors, summary.timed_out
         );
     }
-    // 3FUI `其他初始化.vb:161 设置_v6.退出时保存设置()`：UI 退出流程已保存设置；
+    // 3FUI `其他初始化.vb:161 设置_v6.退出时保存设置`：UI 退出流程已保存设置；
     // main 只在设置文件缺失时兜底写回本次启动读到的设置，避免用旧内存副本覆盖 UI 的新设置。
     if !paths.settings_file.is_file() {
         if let Err(err) = paths.save_atomic(&settings) {
             eprintln!("[ffmpegfreeui-rs][警告] 退出时保存设置失败：{err}");
         }
     }
-    // 3FUI `其他初始化.vb:163`：`If Form_v6_调试播放器.ffplayHandle <> IntPtr.Zero Then 停止()`
+    // 3FUI `其他初始化.vb:163`：`If Form_v6_调试播放器.ffplayHandle <> IntPtr.Zero Then 停止`
     // （源码顺序在保存设置之后）：停止调试播放器进程组，避免退出后残留窗口。
     let stopped_players = stop_debug_player();
     if stopped_players > 0 {
@@ -233,7 +255,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 单实例启动结果（W3-4 复审：`Forwarded` 必须在启动队列引擎前退出）。
+/// 单实例启动结果（复审：`Forwarded` 必须在启动队列引擎前退出）。
 struct SingleInstanceStartup {
     /// 首实例的监听器（第二实例转发路径为 `None`）。
     listener: Option<SingleInstanceListener>,
@@ -243,7 +265,7 @@ struct SingleInstanceStartup {
 
 /// 单实例判定：`Forwarded`（参数已转发给已运行实例）→ 本进程必须立即退出，不得启动队列引擎。
 ///
-/// W3-4 复审问题：若先启动引擎，第二实例等待转发应答（最长 2s）期间引擎 startup 的
+///  复审问题：若先启动引擎，第二实例等待转发应答（最长 2s）期间引擎 startup 的
 /// 500ms 去抖保存会与主实列并发写/删 `QueueTasks.json`；因此 acquire 必须在引擎之前。
 fn single_instance_exit_now(outcome: &AcquireOutcome) -> bool {
     matches!(outcome, AcquireOutcome::Forwarded)
@@ -294,6 +316,18 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
     }
 }
 
+/// 会话级设置副本：应用 CLI 路径覆盖（不修改原设置 → 不会被保存设置持久化）。
+///
+/// 覆盖优先于设置路径；未覆盖项保持原值（含工作目录）。
+fn settings_with_path_overrides(
+    settings: &Settings,
+    overrides: &ffmpegfreeui_rs_ui::FfmpegPathOverrides,
+) -> Settings {
+    let mut session = settings.clone();
+    session.paths = overrides.merged(&settings.paths);
+    session
+}
+
 /// 按单实例判定启动队列引擎；`allowed=false`（第二实例转发路径）时**不启动引擎**。
 fn start_queue_engine_if_allowed(
     allowed: bool,
@@ -311,7 +345,7 @@ fn start_queue_engine_if_allowed(
 /// 3FUI `其他初始化.vb:163`：退出时停止调试播放器（幂等）。
 ///
 /// 播放器进程句柄由 `ffmpegfreeui_rs_ui::pages::player` 静态持有（UI 侧
-/// `shutdown_player_process()`：停止读管道、`terminate_tree(1s)` 终止进程组）；
+/// `shutdown_player_process`：停止读管道、`terminate_tree(1s)` 终止进程组）；
 /// 返回实际停止的播放器数量（没有调试播放器时为 0）。
 fn stop_debug_player() -> usize {
     ffmpegfreeui_rs_ui::pages::player::shutdown_player_process()
@@ -343,7 +377,7 @@ fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }
 
-/// 把启动参数投递到应用总线，并记录中文日志（队列/UI 接线前的占位消费）。
+/// 把启动参数投递到应用总线（由队列接线的命令消费线程处理），并记录中文日志。
 fn dispatch_startup_args(app_bus: &AppBus, startup: cli::StartupArgs, source: &str) {
     if startup.is_empty() {
         return;
@@ -353,7 +387,7 @@ fn dispatch_startup_args(app_bus: &AppBus, startup: cli::StartupArgs, source: &s
         startup.summary()
     );
     if startup.test_dialog {
-        // 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox("哔哔", MsgBoxStyle.Information)` 是
+        // 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox（"哔哔", MsgBoxStyle.Information）` 是
         // 阻塞式信息框；这里投递信息模态事件（UI 启动后显示，单「确定」）。
         eprintln!("[ffmpegfreeui-rs][启动参数] -test：哔哔（信息模态）");
         app_bus.send_event(bus::AppEvent::ShowInfoDialog {
@@ -362,9 +396,7 @@ fn dispatch_startup_args(app_bus: &AppBus, startup: cli::StartupArgs, source: &s
         });
     }
     if app_bus.submit_startup_args(startup) {
-        eprintln!(
-            "[ffmpegfreeui-rs][调试] 启动参数已进入 app 总线（队列引擎/UI 接线后消费；Task 23/31）"
-        );
+        eprintln!("[ffmpegfreeui-rs][调试] 启动参数已进入 app 总线（由队列引擎消费）");
     }
 }
 
@@ -374,7 +406,7 @@ fn startup_from_argv(argv: Vec<String>) -> cli::StartupArgs {
     cli::parse_startup_args(&received.startup_args)
 }
 
-/// 后台日志线程：记录 UI 尚未消费的事件（不阻塞通道，避免长时间运行内存增长）。
+/// 后台事件转发线程：把总线事件推送给 UI 事件 sink 并记录日志（不阻塞通道，避免长时间运行内存增长）。
 ///
 /// `log_commands=true`（队列引擎未启动时）同时记录命令，便于排查启动参数。
 fn spawn_event_logger(app_bus: AppBus, log_commands: bool) -> std::thread::JoinHandle<()> {
@@ -463,44 +495,6 @@ fn spawn_single_instance_dispatch(
             }
         })
         .expect("创建单实例分发线程失败")
-}
-
-/// `--ffmpeg` / `--ffprobe` / `--ffplay` 覆盖：解析并记录（UI 接线在后续任务）。
-fn log_ffmpeg_overrides(cli: &cli::Cli, settings: &Settings, app_bus: &AppBus) {
-    if cli.ffmpeg.is_none() && cli.ffprobe.is_none() && cli.ffplay.is_none() {
-        return;
-    }
-    let mut path_settings = settings.paths.clone();
-    if let Some(path) = &cli.ffmpeg {
-        path_settings.ffmpeg = path.to_string_lossy().into_owned();
-    }
-    if let Some(path) = &cli.ffprobe {
-        path_settings.ffprobe = path.to_string_lossy().into_owned();
-    }
-    if let Some(path) = &cli.ffplay {
-        path_settings.ffplay = path.to_string_lossy().into_owned();
-    }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_default();
-    match resolve_ffmpeg(&path_settings, &exe_dir) {
-        Ok(paths) => eprintln!(
-            "[ffmpegfreeui-rs][ffmpeg] 解析结果：ffmpeg={} ffprobe={} ffplay={}",
-            paths.ffmpeg.display(),
-            paths.ffprobe.display(),
-            paths
-                .ffplay
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "（未找到，可选）".to_string())
-        ),
-        Err(err) => {
-            let message = format!("ffmpeg 路径解析失败：{err}");
-            eprintln!("[ffmpegfreeui-rs][警告] {message}");
-            app_bus.notice(NoticeLevel::Error, message);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -595,7 +589,7 @@ mod tests {
             app_bus.try_recv_command(),
             Some(bus::AppCommand::HandleStartupArgs(_))
         ));
-        // -test 会额外产生一条信息模态事件（3FUI MsgBox Information），随后是启动参数事件。
+        // -test 会额外产生一条信息模态事件(3FUI MsgBox Information)，随后是启动参数事件。
         let mut saw_info_dialog = false;
         let mut saw_startup = false;
         while let Some(event) = app_bus.try_recv_event() {
@@ -626,7 +620,7 @@ mod tests {
         assert!(app_bus.try_recv_event().is_none());
     }
 
-    /// W3-4 复审（Important 1）：第二实例 `Forwarded` 路径转发参数后立即退出，
+    ///  复审(Important 1)：第二实例 `Forwarded` 路径转发参数后立即退出
     /// **不启动队列引擎、不写/不删 `QueueTasks.json`**（否则与主实例并发覆盖）。
     #[test]
     fn forwarded_second_instance_does_not_start_engine_or_write_queue() {
@@ -647,7 +641,7 @@ mod tests {
         );
     }
 
-    /// W3-4 复审（Important 3）：app 退出路径不得再有 `Shutdown{stop_running:true}` 杀任务映射。
+    ///  复审(Important 3)：app 退出路径不得再有 `Shutdown{stop_running:true}` 杀任务映射。
     #[test]
     fn no_kill_tasks_shutdown_path_left_in_app() {
         // 动态拼接 needle，避免本断言源码自身命中。
@@ -669,7 +663,7 @@ mod tests {
         );
     }
 
-    /// W3-4 / 3FUI `其他初始化.vb:163`：退出时停止调试播放器；无播放器时返回 0 且幂等、不 panic。
+    ///  / 3FUI `其他初始化.vb:163`：退出时停止调试播放器；无播放器时返回 0 且幂等、不 panic。
     #[test]
     fn stop_debug_player_returns_zero_without_player_and_is_idempotent() {
         assert_eq!(stop_debug_player(), 0, "无调试播放器时应返回 0");
@@ -677,6 +671,41 @@ mod tests {
             stop_debug_player(),
             0,
             "重复调用必须幂等（未持有播放器进程时不 panic）"
+        );
+    }
+
+    /// t16：CLI 路径覆盖只作用于会话设置副本，不修改原设置（保存设置不会持久化覆盖）。
+    #[test]
+    fn session_settings_apply_cli_overrides_without_mutating_settings() {
+        let mut settings = Settings::default();
+        settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
+        settings.paths.ffprobe = "/settings/ffprobe".to_owned();
+        settings.paths.work_dir = "/work".to_owned();
+        let overrides = ffmpegfreeui_rs_ui::FfmpegPathOverrides::new(
+            Some(std::path::PathBuf::from("/cli/ffmpeg")),
+            None,
+            Some(std::path::PathBuf::from("/cli/ffplay")),
+        );
+
+        let session = settings_with_path_overrides(&settings, &overrides);
+        assert_eq!(session.paths.ffmpeg, "/cli/ffmpeg", "覆盖优先于设置路径");
+        assert_eq!(
+            session.paths.ffprobe, "/settings/ffprobe",
+            "未覆盖项保持设置原值"
+        );
+        assert_eq!(session.paths.ffplay, "/cli/ffplay");
+        assert_eq!(session.paths.work_dir, "/work", "工作目录不受覆盖影响");
+
+        // 原设置对象完全不变（会话级；保存设置不会持久化覆盖）。
+        assert_eq!(settings.paths.ffmpeg, "/settings/ffmpeg");
+        assert_eq!(settings.paths.ffprobe, "/settings/ffprobe");
+        assert!(settings.paths.ffplay.is_empty());
+
+        // 空覆盖等价于原设置。
+        let empty = ffmpegfreeui_rs_ui::FfmpegPathOverrides::default();
+        assert_eq!(
+            settings_with_path_overrides(&settings, &empty).paths,
+            settings.paths
         );
     }
 }

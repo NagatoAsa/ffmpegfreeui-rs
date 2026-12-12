@@ -3,7 +3,7 @@
 //! - 全局质量控制方式：空 / CRF（CPU 首选）/ VBR（GPU 首选）/ CQP / CBR / TPE；
 //! - 质量参数名：可编辑下拉框，候选为 `["", "-crf", "-cq", "-global_quality", "-qp"]`
 //!   （预设中视频侧保存不带前导 `-`）；也可直接输入自定义值；
-//! - 本页按 6.6.8 规格实现 C11/C13/C15：常驻短标签（质量控制方式 / 质量参数名 /
+//! - 本页按 6.6.8 规格实现 //：常驻短标签（质量控制方式 / 质量参数名
 //!   质量值）+ ⓘ 信息图标承载中性 tooltip；质量值固定在质量参数名右侧；
 //! - 比特率区与进阶质量控制区的结构不变；旧版调侃式 tooltip 已改写为中性说明。
 
@@ -33,20 +33,37 @@ const QUALITY_MODE_LABELS: [&str; 6] = [
 /// 视频质量参数名候选（界面显示保留前导 `-`）。
 const VIDEO_QUALITY_PARAM_OPTIONS: [&str; 5] = ["", "-crf", "-cq", "-global_quality", "-qp"];
 
-/// 常驻短标签（C13）：控件含义常驻显示，不依赖水印/占位符。
+/// 常驻短标签：控件含义常驻显示，不依赖水印/占位符。
 const LABEL_QUALITY_MODE: &str = "质量控制方式";
 const LABEL_QUALITY_PARAM: &str = "质量参数名";
 const LABEL_QUALITY_VALUE: &str = "质量值";
 
-/// 控件水印：仅作输入提示，字段含义由常驻标签表达（决策 9：不复刻上游水印）。
+/// 控件水印：仅作输入提示，字段含义由常驻标签表达（：不复刻上游水印）。
 const QUALITY_MODE_WATER: &str = "未选择";
 const QUALITY_PARAM_WATER: &str = "选择或输入参数名";
 const QUALITY_VALUE_WATER: &str = "输入数值";
 
-/// 质量值 ⓘ 说明（C11 新语义）：编码器质量刻度差异、QP 语义与试值方法。
-const TOOLTIP_QUALITY_VALUE: &str = "不同编码器（CRF / CQ / global_quality 一类）的质量刻度各不相同，没有通用最佳值；建议按内容类型从常用区间小步试值。部分 CPU 编码器不支持 CRF，只能用 QP；QP 在未做特殊优化的编码器之间大致可比。";
+/// 质量值 ⓘ 说明（新语义）：编码器质量刻度差异、QP 语义与试值方法。
+const TOOLTIP_QUALITY_VALUE: &str = "不同编码器（CRF / CQ / global_quality 一类）的质量刻度各不相同，没有通用最佳值；建议按内容类型从常用区间小步试值。部分 CPU 编码器不支持 CRF，只能用 QP；QP 在未做特殊优化的编码器之间大致可比。也可以把鼠标放到质量值输入框上滚动滚轮，按 ±1 快捷微调（仅整数值生效）。";
 
-/// 控制方式 ⓘ 说明（C11 新语义）：编码器 rc 支持与二次编码限制。
+/// 3FUI 6.6.8 `Panel4` / `Panel1`：比特率标签与输入两行四列（列宽 130/130/130/120，
+/// 输入框宽 120，列距 10）；标签在上、输入在下对齐。
+const BITRATE_COLUMNS: [(&str, &str, f32); 4] = [
+    ("基础比特率", "-b:v", 130.0),
+    ("最低比特率", "-minrate", 130.0),
+    ("最高比特率", "-maxrate", 130.0),
+    ("缓冲区", "-bufsize", 120.0),
+];
+/// 比特率输入框宽度（3FUI `MTB_*` 宽 120）。
+const BITRATE_INPUT_WIDTH: f32 = 120.0;
+/// 质量值滚轮一格的滚动点数（egui 平滑滚动总量守恒，一格约 50 点）。
+const QUALITY_WHEEL_STEP_POINTS: f32 = 50.0;
+/// 平滑滚动在逐帧拆分时的截断误差容差（单位：步长；约 0.1 点）。
+const QUALITY_WHEEL_STEP_EPSILON: f32 = 0.002;
+/// 质量值微调上限（质量参数为非负整数刻度）。
+const QUALITY_WHEEL_MAX: i64 = 10_000_000;
+
+/// 控制方式 ⓘ 说明（新语义）：编码器 rc 支持与二次编码限制。
 const TOOLTIP_QUALITY_MODE: &str = "只有编码器支持对应的码率控制方式时，命令里才会出现相应质量参数。二次编码（TPE）仅支持 x264 / x265 / aom-av1，其他编码器请使用恒定质量类方式。";
 
 /// 质量区说明标签的悬停说明（中性化改写：CPU→CRF、GPU→VBR 的对应关系）。
@@ -281,6 +298,62 @@ fn quality_mode_combo(ui: &mut egui::Ui, current: usize, width: f32) -> Option<u
     changed.then_some(selected_mode)
 }
 
+/// 按滚轮步数微调整数值文本；空值/非整数返回 `None`（不处理，保留页面滚动）。
+fn stepped_quality_value(text: &str, steps: i64) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value = trimmed.parse::<i64>().ok()?;
+    let next = value.saturating_add(steps).clamp(0, QUALITY_WHEEL_MAX);
+    Some(next.to_string())
+}
+
+/// 把累计滚动量换算为微调步数（正负对称，带平滑滚动的截断误差容差）。
+fn quality_wheel_steps(pending: f32) -> f32 {
+    let raw = pending / QUALITY_WHEEL_STEP_POINTS;
+    if raw >= 0.0 {
+        (raw + QUALITY_WHEEL_STEP_EPSILON).trunc()
+    } else {
+        (raw - QUALITY_WHEEL_STEP_EPSILON).trunc()
+    }
+}
+
+/// 质量值输入框滚轮微调（3FUI 6.6.8 质量值 tooltip 声明的交互）：
+/// 指针悬停在输入框上时，每 50 点滚动微调 ±1；只对整数文本生效，其余情况保留页面滚动。
+fn quality_value_wheel(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    value: &mut String,
+    id_salt: &str,
+) -> bool {
+    if !response.hovered() {
+        return false;
+    }
+    let delta = ui.input(|input| input.smooth_scroll_delta.y);
+    // 平滑滚动会把一格拆成多帧（尾部可能远小于 1 点），必须逐点累计，不能丢尾。
+    if delta == 0.0 || stepped_quality_value(value, 0).is_none() {
+        return false;
+    }
+    let key = egui::Id::unique(("quality-wheel", id_salt));
+    // 数字文本：吞掉本帧滚动，避免页面同时滚动；再累计到下一个整格。
+    ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+    let mut pending = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(0.0);
+    pending += delta;
+    let steps = quality_wheel_steps(pending);
+    if steps.abs() < 1.0 {
+        ui.data_mut(|data| data.insert_temp(key, pending));
+        return false;
+    }
+    let Some(next) = stepped_quality_value(value, steps as i64) else {
+        return false;
+    };
+    *value = next;
+    pending -= steps * QUALITY_WHEEL_STEP_POINTS;
+    ui.data_mut(|data| data.insert_temp(key, pending));
+    true
+}
+
 /// 质量页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
@@ -312,7 +385,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 );
             });
             ui.add_space(4.0);
-            // 质量说明（C11：CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
+            // 质量说明（CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
             let quality_note_top = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(label_small("CPU 编码首选 ", theme.text_secondary));
@@ -342,7 +415,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             quality_note_bottom.on_hover_text(TOOLTIP_QUALITY_NOTE);
             ui.add_space(6.0);
 
-            // C13/C15：常驻短标签 + 控件；控制方式占一行，参数名→质量值→ⓘ 占一行。
+            // 常驻短标签 + 控件；控制方式占一行，参数名→质量值→ⓘ 占一行。
             let current_mode = mode_index(state.preset.video_quality_control_mode);
             widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_MODE), |ui| {
                 if let Some(selected_mode) = quality_mode_combo(ui, current_mode, 350.0) {
@@ -359,8 +432,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             });
 
             widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_PARAM), |ui| {
-                // 质量参数名（≤240）→ 质量值（100）→ ⓘ 同一行；窄窗口按可用宽度
-                // 收缩参数名/质量值，避免卡片内容溢出（C15）。
+                // 质量参数名（≤240）→ 质量值(100)→ ⓘ 同一行；窄窗口按可用宽度
+                // 收缩参数名/质量值，避免卡片内容溢出。
                 let available = ui.available_width();
                 let value_label_width = 44.0;
                 let icon_width = 22.0;
@@ -395,13 +468,21 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         .size(theme.font_small)
                         .color(theme.text_secondary),
                 );
-                widgets::text_field(
+                let value_response = widgets::text_field(
                     ui,
                     "video-quality-value",
                     &mut state.preset.video_quality_value,
                     QUALITY_VALUE_WATER,
                     value_width,
                 );
+                if quality_value_wheel(
+                    ui,
+                    &value_response,
+                    &mut state.preset.video_quality_value,
+                    "video-quality-value",
+                ) {
+                    state.preset_modified = true;
+                }
                 widgets::info_icon(ui, TOOLTIP_QUALITY_VALUE);
             });
         });
@@ -428,40 +509,51 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 theme.font_small,
             );
             ui.add_space(4.0);
-            for (label, param, field, water) in [
-                (
-                    "基础比特率",
-                    "-b:v",
-                    &mut state.preset.video_bitrate_base,
-                    "-b:v",
-                ),
-                (
-                    "最低比特率",
-                    "-minrate",
-                    &mut state.preset.video_bitrate_min,
-                    "-minrate",
-                ),
-                (
-                    "最高比特率",
-                    "-maxrate",
-                    &mut state.preset.video_bitrate_max,
-                    "-maxrate",
-                ),
-                (
-                    "缓冲区",
-                    "-bufsize",
-                    &mut state.preset.video_bitrate_buffer,
-                    "-bufsize",
-                ),
-            ] {
-                let mut row_label = RowLabel::new(label).param(param);
-                if label == "基础比特率" {
-                    row_label = row_label.tooltip(TOOLTIP_BASE_BITRATE);
+            // 3FUI `Panel4`（标签行，列宽 130/130/130/120）与 `Panel1`（输入行，输入框 120，
+            // 列位 0/130/260/390）两行四列对齐；不用四个「标签左、输入右」的整行。
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(30.0);
+                for (label, _param, width) in BITRATE_COLUMNS {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(width);
+                            let response = ui.add(egui::Label::new(label).truncate());
+                            if label == "基础比特率" {
+                                response.on_hover_text(TOOLTIP_BASE_BITRATE);
+                            }
+                        },
+                    );
                 }
-                widgets::labeled_row(ui, row_label, |ui| {
-                    widgets::text_field(ui, ("bitrate-field", label), field, water, 240.0);
-                });
-            }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(theme.row_height);
+                for (label, param, width) in BITRATE_COLUMNS {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, theme.row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(width);
+                            let field = match label {
+                                "基础比特率" => &mut state.preset.video_bitrate_base,
+                                "最低比特率" => &mut state.preset.video_bitrate_min,
+                                "最高比特率" => &mut state.preset.video_bitrate_max,
+                                _ => &mut state.preset.video_bitrate_buffer,
+                            };
+                            widgets::text_field(
+                                ui,
+                                ("bitrate-field", label),
+                                field,
+                                param,
+                                BITRATE_INPUT_WIDTH,
+                            );
+                        },
+                    );
+                }
+            });
         });
         ui.add_space(10.0);
 
@@ -523,7 +615,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             let output = egui::TextEdit::multiline(&mut text)
                 .id(editor_id)
                 .hint_text("如果要写滤镜，请用滤镜排序功能，现在强制使用滤镜图，单独写必报错")
-                .desired_rows(9)
+                // 3FUI `MTB_进阶质量控制参数` 高 260：按正文行高约 16 取 15 行 + 内边距。
+                .desired_rows(15)
                 .desired_width(f32::INFINITY)
                 .margin(egui::Margin::symmetric(10, 8))
                 .show(ui);
@@ -619,6 +712,7 @@ fn apply_pending_advanced_cursor(ctx: &egui::Context, editor_id: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     #[test]
     fn mode_index_matches_3fui_order() {
@@ -673,7 +767,7 @@ mod tests {
                 "二次编码 TPE - 使用基础码率",
             ]
         );
-        // B-41：3FUI 首项为空字符串，下拉中不显示「（未选择）」。
+        // 3FUI 首项为空字符串，下拉中不显示「（未选择）」。
         assert!(QUALITY_MODE_LABELS[0].is_empty());
         assert_eq!(
             VIDEO_QUALITY_PARAM_OPTIONS,
@@ -683,11 +777,11 @@ mod tests {
 
     #[test]
     fn permanent_labels_cover_quality_controls() {
-        // C13：常驻短标签补齐上游只有水印的三个字段。
+        // 常驻短标签补齐上游只有水印的三个字段。
         assert_eq!(LABEL_QUALITY_MODE, "质量控制方式");
         assert_eq!(LABEL_QUALITY_PARAM, "质量参数名");
         assert_eq!(LABEL_QUALITY_VALUE, "质量值");
-        // 决策 9：水印只提示输入方式，不再复刻上游水印。
+        // 水印只提示输入方式，不再复刻上游水印。
         assert_eq!(QUALITY_MODE_WATER, "未选择");
         assert_eq!(QUALITY_PARAM_WATER, "选择或输入参数名");
         assert_eq!(QUALITY_VALUE_WATER, "输入数值");
@@ -695,7 +789,7 @@ mod tests {
 
     #[test]
     fn tooltips_are_neutral_and_cover_encoder_and_two_pass_rules() {
-        // C11：质量值 tooltip 覆盖编码器差异 + QP 语义；控制方式 tooltip 覆盖 rc 与二压限制。
+        // 质量值 tooltip 覆盖编码器差异 + QP 语义；控制方式 tooltip 覆盖 rc 与二压限制。
         assert!(TOOLTIP_QUALITY_VALUE.contains("编码器"));
         assert!(TOOLTIP_QUALITY_VALUE.contains("QP"));
         assert!(TOOLTIP_QUALITY_VALUE.contains("CRF"));
@@ -705,7 +799,7 @@ mod tests {
         assert!(TOOLTIP_QUALITY_MODE.contains("aom-av1"));
         assert!(TOOLTIP_QUALITY_NOTE.contains("-cq"));
         assert!(TOOLTIP_QUALITY_NOTE.contains("-global_quality"));
-        // 中性化：不再使用上游的嘲讽/调侃措辞（决策 9）。
+        // 中性化：不再使用上游的嘲讽/调侃措辞。
         for text in [
             TOOLTIP_QUALITY_VALUE,
             TOOLTIP_QUALITY_MODE,
@@ -720,8 +814,196 @@ mod tests {
                 );
             }
         }
-        // 注意：我方输入框未实现鼠标滚轮微调，因此 tooltip 不宣称该能力。
-        assert!(!TOOLTIP_QUALITY_VALUE.contains("滚轮"));
+        // 3FUI 6.6.8 质量值 tooltip 声明「可以在文本框里使用鼠标滚轮来快捷微调」：
+        // 我方已实现等价的滚轮 ±1 微调，因此 tooltip 与测试同步宣称该能力。
+        assert!(TOOLTIP_QUALITY_VALUE.contains("滚轮"));
+        assert!(TOOLTIP_QUALITY_VALUE.contains("微调"));
+    }
+
+    #[test]
+    fn quality_wheel_steps_tolerates_smoothing_rounding() {
+        assert_eq!(quality_wheel_steps(50.0), 1.0);
+        assert_eq!(quality_wheel_steps(49.999), 1.0);
+        assert_eq!(quality_wheel_steps(30.0), 0.0);
+        assert_eq!(quality_wheel_steps(-49.999), -1.0);
+        assert_eq!(quality_wheel_steps(120.0), 2.0);
+        assert_eq!(quality_wheel_steps(-120.0), -2.0);
+    }
+
+    #[test]
+    fn stepped_quality_value_only_handles_integers() {
+        assert_eq!(stepped_quality_value("23", 1).as_deref(), Some("24"));
+        assert_eq!(stepped_quality_value("23", -1).as_deref(), Some("22"));
+        assert_eq!(stepped_quality_value(" 28 ", 1).as_deref(), Some("29"));
+        assert_eq!(stepped_quality_value("0", -1).as_deref(), Some("0"));
+        assert_eq!(stepped_quality_value("", 1), None);
+        assert_eq!(stepped_quality_value("abc", 1), None);
+        assert_eq!(stepped_quality_value("23.5", 1), None);
+        assert_eq!(
+            stepped_quality_value("9999999", 10).as_deref(),
+            Some("10000000")
+        );
+    }
+
+    #[test]
+    fn bitrate_fields_align_in_four_column_rows() {
+        // 3FUI 6.6.8：标签行 + 输入行两行四列，输入框 120、列距 130。
+        let _probe = crate::layout_probe::enable();
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-grid-test")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                render(&mut state, ui, &cmd_tx);
+            });
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let field = |needle: &str| -> egui::Rect {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "未记录比特率输入框「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
+        let base = field("-b:v");
+        let min = field("-minrate");
+        let max = field("-maxrate");
+        let buffer = field("-bufsize");
+        for (label, rect) in [
+            ("-b:v", base),
+            ("-minrate", min),
+            ("-maxrate", max),
+            ("-bufsize", buffer),
+        ] {
+            assert!(
+                (rect.width() - BITRATE_INPUT_WIDTH).abs() < 1.0,
+                "{label} 输入框宽度应为 120，实际 {}",
+                rect.width()
+            );
+            assert!(
+                (rect.top() - base.top()).abs() < 1.0,
+                "{label} 应与其它比特率输入同处一行（top {} vs {}）",
+                rect.top(),
+                base.top()
+            );
+        }
+        for (label, previous, current) in [
+            ("-b:v→-minrate", base, min),
+            ("-minrate→-maxrate", min, max),
+            ("-maxrate→-bufsize", max, buffer),
+        ] {
+            let pitch = current.left() - previous.left();
+            assert!(
+                (pitch - 130.0).abs() < 1.0,
+                "{label} 列距应为 130，实际 {pitch}（left {} → {}）",
+                previous.left(),
+                current.left()
+            );
+        }
+    }
+
+    #[test]
+    fn quality_value_wheel_fine_tunes_with_hover() {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-wheel-test")),
+            Settings::default(),
+        );
+        state.preset.video_quality_value = "23".to_owned();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        // 第一帧：记录质量值输入框矩形。
+        let _probe = crate::layout_probe::enable();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1200.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| render(&mut state, ui, &cmd_tx),
+        );
+        output.textures_delta.clear();
+        let rect = crate::layout_probe::take()
+            .into_iter()
+            .find(|record| {
+                record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                    && record.label.contains("video-quality-value")
+            })
+            .map(|record| record.rect)
+            .expect("应记录质量值输入框");
+        // 指针移到输入框上并滚轮向上（+50 点 ≈ 一格）：值应 +1。
+        // 注意：无头输入每帧都要送 PointerMoved，否则指针位置丢失、hover 不成立。
+        let pointer = || vec![egui::Event::PointerMoved(rect.center())];
+        let wheel = |delta: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            events: {
+                let mut events = pointer();
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::default(),
+                });
+                events
+            },
+            ..egui::RawInput::default()
+        };
+        let idle = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            events: pointer(),
+            ..egui::RawInput::default()
+        };
+        let mut raw = wheel(50.0);
+        for _ in 0..20 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            output.textures_delta.clear();
+            raw = idle();
+            if state.preset.video_quality_value != "23" {
+                break;
+            }
+        }
+        assert_eq!(
+            state.preset.video_quality_value, "24",
+            "悬停质量值输入框滚轮向上应 +1 微调"
+        );
+        assert!(state.preset_modified);
+        // 非整数内容不参与微调（保留页面滚动，输入值不变）。
+        state.preset.video_quality_value = "auto".to_owned();
+        let mut raw = wheel(-50.0);
+        for _ in 0..12 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            output.textures_delta.clear();
+            raw = idle();
+        }
+        assert_eq!(state.preset.video_quality_value, "auto");
     }
 
     /// 收集一帧中所有文本形状的文本（结构断言用）。
@@ -744,7 +1026,7 @@ mod tests {
         texts
     }
 
-    /// 收集信息图标圆环数量（F2：图标改为图元绘制，不再产生 `ⓘ` 文本字形）。
+    /// 收集信息图标圆环数量（图标改为图元绘制，不再产生 `ⓘ` 文本字形）。
     fn count_info_icon_rings(output: &egui::FullOutput) -> usize {
         fn walk(shape: &egui::Shape, count: &mut usize) {
             match shape {
@@ -770,7 +1052,6 @@ mod tests {
 
     #[test]
     fn renders_quality_labels_and_info_icons() {
-        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let mut state = AppState::new(
             DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-labels-test")),
             Settings::default(),
@@ -794,7 +1075,7 @@ mod tests {
             info_icons = count_info_icon_rings(&output);
             output.textures_delta.clear();
         }
-        // C13/C15：质量页三个控件都有常驻短标签（不再只靠水印）。
+        // 质量页三个控件都有常驻短标签（不再只靠水印）。
         for expected in [
             "全局质量控制",
             "质量控制方式",
@@ -808,8 +1089,8 @@ mod tests {
                 "质量页缺少常驻文本「{expected}」：{texts:#?}"
             );
         }
-        // C11/F2：说明/控制方式/质量值各有信息图标入口；图标为图元绘制（圆环），
-        // 不再依赖 `ⓘ`（U+24D8）字形。
+        // 说明/控制方式/质量值各有信息图标入口；图标为图元绘制（圆环），
+        // 不再依赖 `ⓘ`(U+24D8)字形。
         assert!(
             info_icons >= 3,
             "质量页应渲染 3 个图元信息图标，实际 {info_icons} 个圆形图元"
@@ -822,7 +1103,6 @@ mod tests {
 
     #[test]
     fn renders_quality_page_without_panic() {
-        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let mut state = AppState::new(
             DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-page-ui-test")),
             Settings::default(),

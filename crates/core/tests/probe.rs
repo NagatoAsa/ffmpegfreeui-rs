@@ -1,4 +1,4 @@
-//! Task 17：ffprobe 模型与解析的跨模块测试（fixtures 来自真实 ffprobe 输出）。
+//! ffprobe 模型与解析的跨模块测试（fixtures 来自真实 ffprobe 输出）。
 //!
 //! fixture 文件均由本机 `ffprobe 8.1.3` 对真实媒体运行后精简/原样静态提交：
 //! - `probe_media_info.json`：`-show_format -show_streams -show_chapters -of json`（AV1+AAC 的 mkv）

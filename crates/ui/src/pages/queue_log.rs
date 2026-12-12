@@ -1,7 +1,7 @@
-//! 任务日志窗口（Task 31 / R9）：单窗口多任务 Tab / 显示模式 / 复制当前视图 /
+//! 任务日志窗口：单窗口多任务 Tab / 显示模式 / 复制当前视图
 //! 自动滚动到底部 / 语法高亮 / 性能计数器行。
 //!
-//! 复刻 3FUI `Form_v6_编码队列_任务日志` 与 6.6.0 的每任务日志窗口组（R9 第一步：单窗多 Tab）：
+//! 复刻 3FUI `Form_v6_编码队列_任务日志` 与 6.6.0 的每任务日志窗口组（第一步：单窗多 Tab）：
 //! - 每个任务一个 Tab（标题 + 关闭按钮）；重复打开同一任务只激活已有 Tab；
 //! - 关闭当前 Tab 激活相邻 Tab（右邻优先），关闭最后一个 Tab 关闭窗口；
 //! - 每个 Tab 独立保存显示模式 / 自动滚动 / 渲染缓存 / 滚动位置（`ScrollArea` id 按任务区分）；
@@ -12,8 +12,8 @@
 //!   切换为整块可选文本（跨行选择 + Ctrl+C，同一套着色；选择模式暂停自动滚动）；
 //! - 底部性能计数器按设置显示，文案对齐 3FUI（无进程/不可用/CPU+RAM+GPU）；
 //! - 「导出日志」把当前 Tab、当前显示模式过滤后的文本写入 UTF-8 文件，内容与
-//!   「复制当前视图」同源（`log_text`）；空日志不创建文件，失败经窗口提示展示；
-//! - 活动 Tab 无日志数据时返回加载请求（`LogWindowOutcome::load_requests`），不阻塞 UI。
+//!   「复制当前视图」同源(`log_text`)；空日志不创建文件，失败经窗口提示展示；
+//! - 活动 Tab 无日志数据时返回加载请求(`LogWindowOutcome::load_requests`)，不阻塞 UI。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -272,8 +272,8 @@ impl LogTab {
 
 /// 日志窗口页面局部状态（仅本窗口使用）。
 ///
-/// R9：由单任务扩展为「单窗口 + 多任务 Tab」；`open` / `open_task` / `show_notice` /
-/// `close` 保持既有语义，`task_id()` 返回当前激活任务（旧单任务 API 迁移点）。
+/// 由单任务扩展为「单窗口 + 多任务 Tab」；`open` / `open_task` / `show_notice` /
+/// `close` 保持既有语义，`task_id` 返回当前激活任务（旧单任务 API 迁移点）。
 #[derive(Debug, Clone, Default)]
 pub struct LogWindowState {
     /// 窗口是否打开。
@@ -801,6 +801,10 @@ where
             );
         });
 
+    // Esc 关闭日志窗口（标准对话框行为；3FUI 任务日志窗体同样可按 Esc 关闭）。
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        window_open = false;
+    }
     if !window_open {
         // 右上角 X：关闭整个窗口（行为与旧单任务窗口一致）。
         state.close();
@@ -818,7 +822,7 @@ where
     outcome
 }
 
-/// 单个 Tab：标题（点击激活）+ `×` 关闭按钮；返回 `(是否点击标题, 是否点击关闭)`。
+/// 单个 Tab：标题（点击激活）+ `×` 关闭按钮；返回 `（是否点击标题, 是否点击关闭）`。
 fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bool, bool) {
     let title = widgets::ellipsize(
         ui,
@@ -996,7 +1000,7 @@ const EXPORT_FILE_STEM_MAX_CHARS: usize = 80;
 /// 导出文件默认名：任务名（安全字符）+ `-日志.txt`。
 ///
 /// 安全字符规则与仓库其它导出/预设一致：Windows 非法文件名字符
-/// （`<>:"/\|?*`）与控制字符替换为 `_`，首尾空白/句点清理；任务名为空或全部
+/// (`<>:"/\|?*`)与控制字符替换为 `_`，首尾空白/句点清理；任务名为空或全部
 /// 被清理时回退 `任务日志.txt`，过长时截断（保留文件系统可用性）。
 fn export_file_name(task_title: &str) -> String {
     let mut stem: String = task_title
@@ -1046,9 +1050,9 @@ impl LogExportError {
     }
 }
 
-/// 把当前视图日志写入 `path`（UTF-8）。
+/// 把当前视图日志写入 `path`(UTF-8)。
 ///
-/// 内容与「复制当前视图」完全同源（[`log_text`]）：行间 `\n`、无末尾换行；空日志
+/// 内容与「复制当前视图」完全同源([`log_text`])：行间 `\n`、无末尾换行；空日志
 /// 返回 [`LogExportError::Empty`] 且不创建文件。
 fn export_log_file(path: &Path, lines: &[LogLineView]) -> Result<(), LogExportError> {
     let text = log_text(lines);
@@ -1529,7 +1533,7 @@ mod tests {
 
     #[test]
     fn performance_counter_row_follows_show_performance_setting() {
-        // 设置「任务日志性能计数器」（`queue.log_performance`）→ 日志窗底部计数器行显隐
+        // 设置「任务日志性能计数器」(`queue.log_performance`)→ 日志窗底部计数器行显隐
         // （3FUI `Form_v6_编码队列_任务日志.vb:423-425` 即时读取设置）。
         let shown = render_window_texts(true, true);
         assert!(
@@ -1564,7 +1568,7 @@ mod tests {
         assert_eq!(state.task_id(), Some("task-1"));
     }
 
-    // ---- R9：单窗口多任务 Tab 状态机 ----
+    // ---- ：单窗口多任务 Tab 状态机 ----
 
     #[test]
     fn tabs_open_activate_and_dedupe_same_task() {
@@ -1600,11 +1604,11 @@ mod tests {
         state.open_task("b");
         state.open_task("c");
         assert!(state.activate("b"));
-        // 关闭当前（b）→ 右邻 c 激活。
+        // 关闭当前(b)→ 右邻 c 激活。
         assert_eq!(state.close_active_tab().as_deref(), Some("b"));
         assert_eq!(state.tab_count(), 2);
         assert_eq!(state.active_task_id(), Some("c"));
-        // 关闭最后的右邻（c）→ 回退左邻 a。
+        // 关闭最后的右邻(c)→ 回退左邻 a。
         assert_eq!(state.close_active_tab().as_deref(), Some("c"));
         assert_eq!(state.active_task_id(), Some("a"));
         // 关闭最后一个 Tab → 整个窗口关闭并清空。

@@ -1,4 +1,4 @@
-//! 软件设置（Task 33b）：二级导航 + 各子页真实控件 + ffmpeg 能力探测状态 + 自定义编码器。
+//! 软件设置：二级导航 + 各子页真实控件 + ffmpeg 能力探测状态 + 自定义编码器。
 //!
 //! 设计要点：
 //! - **改动即时生效**：主题模式/缩放/动画/标题栏状态直接写 [`AppState::settings`]，
@@ -6,16 +6,16 @@
 //! - **自动保存与运行时重载**：任一控件变化后 1.2 秒静默期结束自动发送
 //!   [`UiCommand::SaveSettings`]（应用层原子写入 Settings.json），页脚也提供「立即保存」；
 //!   保存前执行 [`ffmpegfreeui_rs_core::settings::Settings::validate_and_fix`] 归一化并发/
-//!   刷新间隔/日志保留档位，并对当前不可用的 ffmpeg 路径给出提示（**不静默清空**，审计 D-19）；
+//!   刷新间隔/日志保留档位，并对当前不可用的 ffmpeg 路径给出提示（**不静默清空**）；
 //!   保存成功后 `ui::app` 调用
 //!   [`reload_queue_settings`]，经全局队列桥把设置下发给 `QueueWiring::reload_settings`
-//!   （队列引擎/日志无需重启即时生效，审计 D-16）。
+//!   （队列引擎/日志无需重启即时生效）。
 //! - **ffmpeg 能力**：展示 `AppState` 中由后台线程探测出的 `FfmpegCapabilities`，
 //!   重新探测通过 [`UiCommand::RecheckFfmpeg`] 交给应用层后台执行（不阻塞 UI）。
 //! - 自定义视频编码器列表编辑（显示名/命令行名/附加参数），写入
 //!   `settings.custom_video_encoders`，保存前清理空条目。
 //! - **字体**：`全局字体` 修改后立即重新安装字体（[`crate::theme::install_fonts`]，
-//!   对齐 3FUI `字体控制.vb`；审计 D-04）。
+//!   对齐 3FUI `字体控制.vb`）。
 //!
 //! 说明：主题模式三档（跟随系统/浅色/深色）。
 
@@ -41,6 +41,26 @@ use crate::widgets::{self, ListAction, RowLabel};
 const AUTOSAVE_DELAY: f64 = 1.2;
 /// 脏标记在 egui 临时数据中的键。
 const DIRTY_KEY: &str = "ffmpegfreeui-rs-settings-dirty-since";
+
+/// 3FUI 设置页行高（`ModernPanel` 行 42；每行含 10px 上下 padding）。
+const SETTINGS_ROW_HEIGHT: f32 = 42.0;
+/// 3FUI 设置下拉宽：`MCB_*` 普遍 200（性能调度/功能设定）。
+const SETTINGS_COMBO_WIDTH: f32 = 200.0;
+/// 3FUI 界面显示页下拉宽：`MCB_全局字体`/`MCB_界面主题` 300。
+const SETTINGS_WIDE_COMBO_WIDTH: f32 = 300.0;
+/// FreeFUI 附加下拉宽（窗口边框/后端；3FUI 无对应项）。
+const SETTINGS_WINDOW_COMBO_WIDTH: f32 = 340.0;
+/// 3FUI `MCB_全局字体` 宽 300（`Form_v6_设置_界面显示.Designer.vb:112`）。
+const SETTINGS_FONT_WIDTH: f32 = 300.0;
+/// FreeFUI 附加单行文本宽（自定义编码器字段）。
+const SETTINGS_TEXT_WIDTH: f32 = 420.0;
+/// 高级页自定义编码器列表最大高度（3FUI 无高级页；本实现固定基线，避免随窗口漂移）。
+const CUSTOM_ENCODER_LIST_MAX_HEIGHT: f32 = 360.0;
+/// 高级页编码器附加参数列表最大高度（自有页基线）。
+const CUSTOM_ENCODER_PARAMS_MAX_HEIGHT: f32 = 150.0;
+/// 测试探针类型：设置页下拉（`combo_enum_field` 本身不接入 layout_probe）。
+#[cfg(test)]
+const KIND_SETTINGS_COMBO: &str = "settings_combo";
 
 /// 主题模式三档（无括号说明）。
 const THEME_MODE_OPTIONS: [(ThemeMode, &str); 3] = [
@@ -81,6 +101,10 @@ const PROGRESS_LOG_KEEP_OPTIONS: [(usize, &str); 4] = [
 
 /// 3FUI 二态「显示/隐藏」候选（索引 0 = 显示；最新日志行/任务日志性能计数器共用）。
 const SHOW_HIDE_OPTIONS: [(bool, &str); 2] = [(true, "显示"), (false, "隐藏")];
+
+/// 3FUI `是否自动开始任务` 二态（`Form_v6_设置_功能设定.Designer.vb:582-583`），
+/// 索引 0 = 自动开始任务（默认）。FreeFUI 的设置模型是 `queue.auto_start: bool`。
+const AUTO_START_OPTIONS: [(bool, &str); 2] = [(true, "自动开始任务"), (false, "手动开始任务")];
 
 /// 3FUI `任务失败自动删除输出文件` 三态（`Form_v6_设置_功能设定.Designer.vb:175-177`）：
 /// 0=删除到回收站（默认）/1=彻底删除/2=什么都不做。
@@ -172,14 +196,69 @@ fn normalize_queue_candidates(settings: &mut Settings) -> bool {
     changed
 }
 
-/// 二态/多态下拉行（3FUI 的「显示/隐藏」「启用/禁用」「保留行数」都是下拉框）。
-fn row_combo<T: Copy + PartialEq>(
+/// 42 高单控件行（3FUI 设置页的控件在行首，行说明在同一行右侧）。
+fn settings_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), SETTINGS_ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // 3FUI 行的控件间间隔由 JustEmptyControl 精确给出，这里统一显式 add_space。
+            ui.spacing_mut().item_spacing.x = 0.0;
+            add_contents(ui);
+        },
+    )
+    .response
+}
+
+/// 设置下拉（固定枚举值）：`combo_enum_field` 不接入 layout_probe，这里补一个测试记录点，
+/// 用于断言 3FUI Designer 的 200/300 宽与行序。
+fn settings_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    value: &mut T,
+    options: &[(T, &'static str)],
+    width: f32,
+) -> bool {
+    let response =
+        widgets::combo_enum_field(ui, ("settings-combo", label), value, options, width, None);
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        KIND_SETTINGS_COMBO,
+        || label.to_owned(),
+        &response.response,
+        ui,
+    );
+    response.changed
+}
+
+/// 3FUI 设置行：左侧固定宽下拉(Designer x=0)+ 同一行右侧的行说明(`HtmlColorLabel`)。
+fn row_combo_inline<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    tooltip: &'static str,
+    value: &mut T,
+    options: &[(T, &'static str)],
+    width: f32,
+) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let mut changed = false;
+    let response = settings_row(ui, |ui| {
+        changed = settings_combo(ui, label, value, options, width);
+        ui.add_space(10.0);
+        widgets::wrapped_label(ui, label.to_owned(), theme.text, theme.font_body);
+    });
+    response.on_hover_text(tooltip);
+    changed
+}
+
+/// 单行文本设置（`width` 按 Designer 固定；标签列沿用 `labeled_row` 的 200）。
+fn row_text(
     ui: &mut egui::Ui,
     label: &str,
     param: &str,
     tooltip: &str,
-    value: &mut T,
-    options: &[(T, &'static str)],
+    value: &mut String,
+    placeholder: &str,
     width: f32,
 ) -> bool {
     let mut changed = false;
@@ -187,15 +266,36 @@ fn row_combo<T: Copy + PartialEq>(
         ui,
         RowLabel::new(label).param(param).tooltip(tooltip),
         |ui| {
-            // 窄窗（1184 客户区）内容列较窄：下拉宽度跟随可用宽度，避免覆盖相邻控件。
-            let width = width.min(ui.available_width()).max(80.0);
-            changed = widgets::combo_enum_field(
+            changed = widgets::text_field(ui, ("settings-text", label), value, placeholder, width)
+                .changed();
+        },
+    );
+    changed
+}
+
+/// 单行路径设置（带系统文件/文件夹选择器）。
+fn row_path(
+    ui: &mut egui::Ui,
+    label: &str,
+    param: &str,
+    tooltip: &str,
+    value: &mut String,
+    placeholder: &str,
+    mode: widgets::PathPickMode,
+) -> bool {
+    let mut changed = false;
+    widgets::labeled_row(
+        ui,
+        RowLabel::new(label).param(param).tooltip(tooltip),
+        |ui| {
+            changed = widgets::path_field(
                 ui,
-                ("settings-combo", label),
+                ("settings-path", label),
                 value,
-                options,
-                width,
-                None,
+                placeholder,
+                460.0,
+                mode,
+                label,
             )
             .changed();
         },
@@ -203,54 +303,69 @@ fn row_combo<T: Copy + PartialEq>(
     changed
 }
 
-/// 3FUI Designer 原文较长的行标签（标签列内换行显示完整文案，不用自造缩写/截断）。
-fn row_combo_with_3fui_label<T: Copy + PartialEq>(
+/// 3FUI `MTB_工作目录` 行（`Form_v6_设置_功能设定.Designer.vb:80-120`）：
+/// 工作目录输入框 Fill + 右侧「浏览」按钮，**没有左侧标签列**（标题由 HCL 在行上方给出）。
+fn row_path_fill(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &mut String,
+    placeholder: &str,
+    mode: widgets::PathPickMode,
+) -> bool {
+    let mut changed = false;
+    let response = settings_row(ui, |ui| {
+        let width = ui.available_width().max(200.0);
+        changed = widgets::path_field(
+            ui,
+            ("settings-path-fill", title),
+            value,
+            placeholder,
+            width,
+            mode,
+            title,
+        )
+        .changed();
+    });
+    response.on_hover_text(placeholder);
+    changed
+}
+
+/// 单行开关设置（FreeFUI 附加项）。
+fn row_switch(
     ui: &mut egui::Ui,
     label: &str,
+    param: &str,
     tooltip: &str,
-    value: &mut T,
-    options: &[(T, &'static str)],
-    width: f32,
+    value: &mut bool,
 ) -> bool {
-    let theme = crate::theme::current(ui.ctx());
     let mut changed = false;
-    let row_height = theme.row_height;
-    let response = ui
-        .horizontal(|ui| {
-            let available = ui.available_width();
-            let label_width = widgets::LABEL_WIDTH.min((available - 140.0).max(80.0));
-            ui.allocate_ui_with_layout(
-                egui::vec2(label_width, row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    widgets::wrapped_label(
-                        ui,
-                        label.to_owned(),
-                        ui.visuals().text_color(),
-                        theme.font_body,
-                    );
-                },
-            );
-            let content_width = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(content_width, row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let width = width.min(ui.available_width()).max(80.0);
-                    changed = widgets::combo_enum_field(
-                        ui,
-                        ("settings-combo", label),
-                        value,
-                        options,
-                        width,
-                        None,
-                    )
-                    .changed();
-                },
-            );
-        })
-        .response;
-    response.on_hover_text(tooltip);
+    widgets::labeled_row(
+        ui,
+        RowLabel::new(label).param(param).tooltip(tooltip),
+        |ui| {
+            changed = widgets::switch_field(ui, ("settings-switch", label), value, "").changed();
+        },
+    );
+    changed
+}
+
+/// 百分比滑块（75% ~ 200% UI 缩放）。
+fn row_scale_slider(ui: &mut egui::Ui, value: &mut f32) -> bool {
+    let mut percent = f64::from(*value) * 100.0;
+    let mut changed = false;
+    widgets::labeled_row(
+        ui,
+        RowLabel::new("UI 缩放")
+            .param("ui.scale")
+            .tooltip("0.75 ~ 2.0；修改立即生效并自动保存"),
+        |ui| {
+            changed = widgets::slider_field(ui, "settings-scale", &mut percent, 75.0..=200.0, "%")
+                .changed();
+        },
+    );
+    if changed {
+        *value = (percent / 100.0) as f32;
+    }
     changed
 }
 
@@ -320,17 +435,14 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>)
     if let Some(since) = ctx.data(|data| data.get_temp::<f64>(dirty_id)) {
         let now: f64 = ctx.input(|input| input.time);
         if now - since >= AUTOSAVE_DELAY {
-            request_save(state, &ctx, cmd_tx);
+            let anchor = state.settings_save_anchor;
+            request_save(state, &ctx, cmd_tx, anchor);
             ctx.data_mut(|data| data.remove_temp::<f64>(dirty_id));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 保存页脚 / 自动保存
-// ---------------------------------------------------------------------------
 
 /// 保存页脚的操作结果。
 struct SaveOutcome {
@@ -350,10 +462,11 @@ fn save_footer(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiComman
     flat_group(ui, |ui| {
         ui.horizontal(|ui| {
             let save = widgets::primary_button(ui, "立即保存");
+            // ExFloatingTip：保存结果与「设置提示」都锚定到「立即保存」按钮；自动保存也复用
+            // 最近一帧的按钮矩形（设置页每帧渲染页脚，矩形有效）。
+            state.settings_save_anchor = Some(save.rect);
             if save.clicked() {
-                // ExFloatingTip：保存结果通知锚定到「立即保存」按钮。
-                state.settings_save_anchor = Some(save.rect);
-                request_save(state, ui.ctx(), cmd_tx);
+                request_save(state, ui.ctx(), cmd_tx, Some(save.rect));
                 outcome.saved = true;
             }
             let reprobe = widgets::secondary_button(ui, "重新探测 ffmpeg");
@@ -404,7 +517,7 @@ fn sanitize_custom_encoders(state: &mut AppState) {
 
 /// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay 并返回是否有变化；工作目录保持不变。
 ///
-/// 审计 D-17：3FUI 把进程路径与工作目录作为两个独立设置，合并按钮不应连带清空工作目录。
+/// 3FUI 把进程路径与工作目录作为两个独立设置，合并按钮不应连带清空工作目录。
 fn restore_auto_detect_paths(paths: &mut ffmpegfreeui_rs_core::settings::PathSettings) -> bool {
     if paths.program_paths_are_empty() {
         return false;
@@ -414,15 +527,25 @@ fn restore_auto_detect_paths(paths: &mut ffmpegfreeui_rs_core::settings::PathSet
 }
 
 /// 校验 + 清理 + 应用主题 + 请求应用层保存。
-fn request_save(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand>) {
+///
+/// `anchor`：校验警告的锚点（「立即保存」按钮矩形；自动保存复用最近一帧矩形）。有锚点时用
+/// `notify_at`（ExFloatingTip 锚定触发控件），无锚点（例如页面未渲染页脚）退回无锚点通知。
+fn request_save(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    cmd_tx: &Sender<UiCommand>,
+    anchor: Option<egui::Rect>,
+) {
     sanitize_custom_encoders(state);
     let notes = state.settings.validate_and_fix();
     if !notes.is_empty() {
-        // D-19：路径不可用时只提示、不清空，因此这里用中性「设置提示」而非「已自动修正」。
-        state.notify(
-            NotificationLevel::Warning,
-            format!("设置提示：{}", notes.join("；")),
-        );
+        // 路径不可用时只提示、不清空，因此这里用中性「设置提示」而非「已自动修正」。
+        let text = format!("设置提示：{}", notes.join("；"));
+        if let Some(anchor) = anchor {
+            state.notify_at(NotificationLevel::Warning, anchor, text);
+        } else {
+            state.notify(NotificationLevel::Warning, text);
+        }
     }
     apply_live_theme(state, ctx);
     let _ = cmd_tx.send(UiCommand::SaveSettings);
@@ -438,7 +561,7 @@ fn apply_live_theme(state: &mut AppState, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// 保存设置后重载队列运行时设置（3FUI「改动立即生效」，审计 D-16）。
+/// 保存设置后重载队列运行时设置（3FUI「改动立即生效」）。
 ///
 /// UI crate 不直接依赖 app 的 `QueueWiring`：通过启动时安装的全局队列桥转发
 /// （[`QueueBridge::reload_settings`] 默认空实现，测试/截图等未接线环境安全降级）。
@@ -453,100 +576,6 @@ pub(crate) fn reload_queue_settings(
 }
 
 // ---------------------------------------------------------------------------
-// 通用行控件（返回是否变化）
-// ---------------------------------------------------------------------------
-
-/// 单行文本设置。
-fn row_text(
-    ui: &mut egui::Ui,
-    label: &str,
-    param: &str,
-    tooltip: &str,
-    value: &mut String,
-    placeholder: &str,
-) -> bool {
-    let mut changed = false;
-    widgets::labeled_row(
-        ui,
-        RowLabel::new(label).param(param).tooltip(tooltip),
-        |ui| {
-            changed = widgets::text_field(ui, ("settings-text", label), value, placeholder, 420.0)
-                .changed();
-        },
-    );
-    changed
-}
-
-/// 单行路径设置（带系统文件/文件夹选择器）。
-fn row_path(
-    ui: &mut egui::Ui,
-    label: &str,
-    param: &str,
-    tooltip: &str,
-    value: &mut String,
-    placeholder: &str,
-    mode: widgets::PathPickMode,
-) -> bool {
-    let mut changed = false;
-    widgets::labeled_row(
-        ui,
-        RowLabel::new(label).param(param).tooltip(tooltip),
-        |ui| {
-            changed = widgets::path_field(
-                ui,
-                ("settings-path", label),
-                value,
-                placeholder,
-                460.0,
-                mode,
-                label,
-            )
-            .changed();
-        },
-    );
-    changed
-}
-
-/// 单行开关设置。
-fn row_switch(
-    ui: &mut egui::Ui,
-    label: &str,
-    param: &str,
-    tooltip: &str,
-    value: &mut bool,
-) -> bool {
-    let mut changed = false;
-    widgets::labeled_row(
-        ui,
-        RowLabel::new(label).param(param).tooltip(tooltip),
-        |ui| {
-            changed = widgets::switch_field(ui, ("settings-switch", label), value, "").changed();
-        },
-    );
-    changed
-}
-
-/// 百分比滑块（75% ~ 200% UI 缩放）。
-fn row_scale_slider(ui: &mut egui::Ui, value: &mut f32) -> bool {
-    let mut percent = f64::from(*value) * 100.0;
-    let mut changed = false;
-    widgets::labeled_row(
-        ui,
-        RowLabel::new("UI 缩放")
-            .param("ui.scale")
-            .tooltip("0.75 ~ 2.0；修改立即生效并自动保存"),
-        |ui| {
-            changed = widgets::slider_field(ui, "settings-scale", &mut percent, 75.0..=200.0, "%")
-                .changed();
-        },
-    );
-    if changed {
-        *value = (percent / 100.0) as f32;
-    }
-    changed
-}
-
-// ---------------------------------------------------------------------------
 // 界面显示
 // ---------------------------------------------------------------------------
 
@@ -554,32 +583,82 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
     let mut live_changed = false;
 
+    // 3FUI `Form_v6_设置_界面显示`（Designer y 序）：
+    // 全局字体（y20 标题 + Panel2 combo 300）→ 界面主题(y85 + Panel3 combo 300)
+    // → 窗口圆角（y170 + Panel4 combo 200；FreeFUI 设置模型无该字段，见D-）。
     flat_group(ui, |ui| {
-        widgets::section_title(ui, "主题与缩放");
-        let mut mode = state.settings.ui.theme;
-        let mut mode_changed = false;
-        widgets::labeled_row(
+        widgets::section_title(ui, "全局字体");
+        setting_note(
             ui,
-            RowLabel::new("主题模式")
-                .param("ui.theme")
-                .tooltip("跟随系统：随桌面主题自动切换；浅色模式 / 深色模式：固定使用对应外观"),
-            |ui| {
-                mode_changed = widgets::combo_enum_field(
+            "在 150% 以及更低 DPI 下使用可以尝试 LakeUI 视觉中的矢量几何绘制",
+        );
+        let font_changed = {
+            let mut changed_row = false;
+            let response = settings_row(ui, |ui| {
+                changed_row = widgets::text_field(
                     ui,
-                    "settings-theme-mode",
-                    &mut mode,
-                    &THEME_MODE_OPTIONS,
-                    220.0,
-                    None,
+                    ("settings-text", "全局字体"),
+                    &mut state.settings.ui.font,
+                    "留空 = 捆绑字体",
+                    SETTINGS_FONT_WIDTH,
                 )
                 .changed();
+            });
+            response.on_hover_text(
+                "留空使用捆绑的 HarmonyOS Sans SC；输入系统已安装的字体族名（fontconfig，如 Noto Sans CJK SC）后立即应用，找不到时回退捆绑字体",
+            );
+            changed_row
+        };
+        changed |= font_changed;
+        if font_changed {
+            crate::theme::install_fonts(ui.ctx(), &state.settings.ui.font);
+        }
+        // 界面语言：FreeFUI 固定 zh-CN（3FUI 界面语言由安装包决定，无该设置项）。
+        widgets::labeled_row(
+            ui,
+            RowLabel::new("界面语言")
+                .param("ui.language")
+                .tooltip("v1 固定简体中文"),
+            |ui| {
+                widgets::chip(ui, "zh-CN（v1 固定）", state.theme.accent);
             },
         );
+    });
+
+    flat_group(ui, |ui| {
+        // 3FUI `HCL_界面主题` y85：标题 + 说明；Panel3 y128：300 宽下拉在行首。
+        // 行尾补一个「主题模式」短标签（FreeFUI 的字段名，保持设置页字段可读）。
+        widgets::section_title(ui, "界面主题");
+        setting_note(ui, "选择应用使用的浅色模式或深色模式配色，也可跟随系统设置");
+        let mut mode = state.settings.ui.theme;
+        let mut mode_changed = false;
+        settings_row(ui, |ui| {
+            mode_changed = settings_combo(
+                ui,
+                "界面主题",
+                &mut mode,
+                &THEME_MODE_OPTIONS,
+                SETTINGS_WIDE_COMBO_WIDTH,
+            );
+            ui.add_space(10.0);
+            widgets::wrapped_label(
+                ui,
+                "主题模式".to_owned(),
+                state.theme.text,
+                state.theme.font_body,
+            );
+        });
         if mode_changed {
             state.settings.ui.theme = mode;
             changed = true;
             live_changed = true;
         }
+    });
+
+    // FreeFUI 附加：缩放 / 动画 / 标题栏 / 窗口边框与后端（3FUI 界面显示页没有这些项；
+    // 其中「窗口圆角」因核心设置模型没有字段而无法在本任务实现，见 D-）。
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "窗口与缩放");
         let scale_changed = row_scale_slider(ui, &mut state.settings.ui.scale);
         changed |= scale_changed;
         live_changed |= scale_changed;
@@ -612,19 +691,17 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                 .param("ui.window_chrome")
                 .tooltip("自动（推荐）：统一使用自绘标题栏；系统标题栏为可选，修改需重启后生效"),
             |ui| {
-                window_chrome_changed = widgets::combo_enum_field(
+                window_chrome_changed = settings_combo(
                     ui,
-                    "settings-window-chrome",
+                    "窗口边框",
                     &mut window_chrome,
                     &[
                         (WindowChromeMode::Auto, "自动（推荐：统一自绘标题栏）"),
                         (WindowChromeMode::Custom, "自绘标题栏"),
                         (WindowChromeMode::System, "系统标题栏"),
                     ],
-                    340.0,
-                    None,
-                )
-                .changed();
+                    SETTINGS_WINDOW_COMBO_WIDTH,
+                );
             },
         );
         if window_chrome_changed {
@@ -650,19 +727,17 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                 "自动：有 Wayland 用原生；X11（XWayland）支持从文件管理器拖拽文件；修改需重启生效",
             ),
             |ui| {
-                backend_changed = widgets::combo_enum_field(
+                backend_changed = settings_combo(
                     ui,
-                    "settings-linux-backend",
+                    "窗口后端",
                     &mut linux_backend,
                     &[
                         (LinuxBackend::Auto, "自动（推荐：Wayland 原生 / 否则 X11）"),
                         (LinuxBackend::X11, "X11 / XWayland（支持拖拽文件）"),
                         (LinuxBackend::Wayland, "Wayland 原生"),
                     ],
-                    340.0,
-                    None,
-                )
-                .changed();
+                    SETTINGS_WINDOW_COMBO_WIDTH,
+                );
             },
         );
         if backend_changed {
@@ -679,33 +754,6 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         );
     });
 
-    flat_group(ui, |ui| {
-        widgets::section_title(ui, "字体与语言");
-        // D-04：3FUI `全局字体` 即时应用（`Form_v6_设置_界面显示.Designer.vb:225`、
-        // `Form_v6_设置_界面显示.vb:29-31` → `字体控制.更新所有控件字体属性()`）。
-        let font_changed = row_text(
-            ui,
-            "全局字体",
-            "ui.font",
-            "留空使用捆绑的 HarmonyOS Sans SC；输入系统已安装的字体族名（fontconfig，如 Noto Sans CJK SC）后立即应用，找不到时回退捆绑字体",
-            &mut state.settings.ui.font,
-            "留空 = 捆绑字体",
-        );
-        changed |= font_changed;
-        if font_changed {
-            crate::theme::install_fonts(ui.ctx(), &state.settings.ui.font);
-        }
-        widgets::labeled_row(
-            ui,
-            RowLabel::new("界面语言")
-                .param("ui.language")
-                .tooltip("v1 固定简体中文"),
-            |ui| {
-                widgets::chip(ui, "zh-CN（v1 固定）", state.theme.accent);
-            },
-        );
-    });
-
     if live_changed {
         apply_live_theme(state, ui.ctx());
     }
@@ -719,6 +767,133 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
 fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) -> bool {
     let mut changed = false;
 
+    // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：
+    // 设置工作目录（HCL y20 + Panel2 y41：输入 Fill + 浏览）→ 11 个行为下拉
+    // （y93/135/177/219/261/303/345/387/429/471/513，combo x=0 + HCL 说明 x=200）。
+    // FreeFUI 的 ffmpeg 路径/能力探测/关闭行为为附加分组，放在 3FUI 行之后(D-)。
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "设置工作目录");
+        changed |= row_path_fill(
+            ui,
+            "工作目录",
+            &mut state.settings.paths.work_dir,
+            "工作目录，将文件或文件夹拖至此来直接获取位置",
+            widgets::PathPickMode::Folder,
+        );
+        // 留空表示子进程不指定 WorkingDirectory（继承程序当前目录），
+        // 不是输入文件所在目录；3FUI 的水印只提示可拖放，这里补一行常驻语义说明。
+        setting_note(
+            ui,
+            "留空 = 不指定工作目录（子进程继承程序当前目录），不是输入文件所在目录。",
+        );
+    });
+
+    flat_group(ui, |ui| {
+        // 3FUI 的 11 行是相邻的 42 高 ModernPanel（y 间隔 42），不额外留行间距。
+        ui.spacing_mut().item_spacing.y = 0.0;
+        changed |= row_combo_inline(
+            ui,
+            "有任务时系统要保持什么状态",
+            "有任务时系统保持状态：阻止系统休眠（默认）/ 阻止显示器超时关闭 / 默认状态（不推荐）",
+            &mut state.settings.behavior.system_state_while_running,
+            &SYSTEM_STATE_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "是否启用提示音",
+            "全部任务完成后播放提示音：有任务出错时播放错误音，否则播放完成音（默认启用）",
+            &mut state.settings.behavior.play_finished_sound,
+            &SOUND_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        let mut auto_start = state.settings.queue.auto_start;
+        if row_combo_inline(
+            ui,
+            "是否自动开始任务",
+            "队列中有任务时自动开始处理（受自动开始数量约束）",
+            &mut auto_start,
+            &AUTO_START_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        ) {
+            state.settings.queue.auto_start = auto_start;
+            changed = true;
+        }
+        changed |= row_combo_inline(
+            ui,
+            "从主选项卡切回参数面板是否需要重置到第一个页面",
+            "切回参数面板的页面：不要自动重置页面（默认）/ 自动切到参数总览",
+            &mut state.settings.behavior.reset_panel_on_return,
+            &PANEL_RESET_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "你这任务正经吗？",
+            "任务名称混淆方式：默认 / 我请来了喵喵星神（整名替换为「喵」）/ 华强买瓜宇宙（随机台词）；入队时套用",
+            &mut state.settings.behavior.task_name_obfuscation,
+            &TASK_NAME_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "打开独立参数面板时要自动切到预设管理吗？",
+            "打开独立参数面板时：默认第一个页面 / 自动切到预设管理",
+            &mut state
+                .settings
+                .behavior
+                .open_standalone_panel_in_preset_manager,
+            &STANDALONE_PANEL_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "任务失败或手动停止时是否删除报废 MP4",
+            "0=删除到回收站（默认）/1=彻底删除/2=什么都不做；仅处理本任务本次创建的 .mp4 输出",
+            &mut state.settings.behavior.failed_output_delete,
+            &FAILED_OUTPUT_DELETE_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "编码队列项底部显示最新日志",
+            "队列页任务名称下方显示最新一行原始日志（默认「显示」）",
+            &mut state.settings.queue.show_latest_log,
+            &SHOW_HIDE_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "编码队列任务日志保留行数",
+            "任务日志窗口保留的总行数软上限（默认「保留 500 行」）；超限时只裁进度行，非进度日志永不裁剪",
+            &mut state.settings.queue.log_keep,
+            &LOG_KEEP_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        // FreeFUI 6.6.2 追加项：每个任务的进度日志保留条数（默认关闭）。
+        changed |= row_combo_inline(
+            ui,
+            "每个编码任务的进度日志保留条数",
+            "每个任务单独保留的进度日志条数（默认「关闭」）；非进度日志永不裁剪",
+            &mut state.settings.queue.progress_log_keep,
+            &PROGRESS_LOG_KEEP_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        changed |= row_combo_inline(
+            ui,
+            "编码队列任务日志窗口底部显示当前任务性能计数器",
+            "任务日志窗口底部显示当前任务性能计数器（默认「显示」）",
+            &mut state.settings.queue.log_performance,
+            &SHOW_HIDE_OPTIONS,
+            SETTINGS_COMBO_WIDTH,
+        );
+        setting_note(
+            ui,
+            "任务名称混淆在任务加入队列时套用；处理器核心在「性能调度」页设置。",
+        );
+    });
+
+    // FreeFUI 附加：ffmpeg 可执行文件路径（3FUI 设置在安装/环境层面，功能设定页无此分组）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "ffmpeg 可执行文件");
         changed |= row_path(
@@ -756,7 +931,7 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
                 let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
             }
             if widgets::secondary_button(ui, "恢复自动探测").clicked() {
-                // D-17：只清 ffmpeg/ffprobe/ffplay，保留工作目录（3FUI 是独立设置项）。
+                // 只清 ffmpeg/ffprobe/ffplay，保留工作目录（3FUI 是独立设置项）。
                 if restore_auto_detect_paths(&mut state.settings.paths) {
                     let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
                     changed = true;
@@ -773,112 +948,14 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         });
     });
 
+    // 诊断信息放最后（FreeFUI 附加；3FUI 功能设定页没有能力探测区）。
     flat_group(ui, |ui| {
-        widgets::section_title(ui, "工作目录与日志");
-        changed |= row_path(
-            ui,
-            "工作目录",
-            "paths.work_dir",
-            "填写后作为 ffmpeg/ffprobe/ffplay 子进程的工作目录；留空 = 不指定（子进程继承程序当前目录），\
-             不是输入文件所在目录",
-            &mut state.settings.paths.work_dir,
-            "留空 = 不指定工作目录",
-            widgets::PathPickMode::Folder,
-        );
+        widgets::section_title(ui, "ffmpeg 能力探测");
+        render_capabilities(state, ui);
     });
 
-    // 3FUI `Form_v6_设置_功能设定` 的 4 项行为设置（U6a 补齐）。行标签逐字用
-    // HtmlColorLabel2/5/6/7 的 Text；顺序按 Designer y 坐标（Panel1 → Panel5 → Panel6 → Panel7）：
-    // 工作目录（Panel2, y=41）之后是系统状态（y=93）→ 自动重置（y=219）→ 任务名称混淆（y=261）
-    // → 独立参数面板切预设（y=303），之后才是日志三项（y=387/429/471）。
+    // FreeFUI 附加：关闭行为说明（3FUI 关闭流程在 FormMain 中，设置页没有该项）。
     flat_group(ui, |ui| {
-        widgets::section_title(ui, "任务与参数面板");
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "有任务时系统要保持什么状态",
-            "有任务时系统保持状态：阻止系统休眠（默认）/ 阻止显示器超时关闭 / 默认状态（不推荐）",
-            &mut state.settings.behavior.system_state_while_running,
-            &SYSTEM_STATE_OPTIONS,
-            200.0,
-        );
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "从主选项卡切回参数面板是否需要重置到第一个页面",
-            "切回参数面板的页面：不要自动重置页面（默认）/ 自动切到参数总览",
-            &mut state.settings.behavior.reset_panel_on_return,
-            &PANEL_RESET_OPTIONS,
-            200.0,
-        );
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "你这任务正经吗？",
-            "任务名称混淆方式：默认 / 我请来了喵喵星神（整名替换为「喵」）/ 华强买瓜宇宙（随机台词）；入队时套用",
-            &mut state.settings.behavior.task_name_obfuscation,
-            &TASK_NAME_OPTIONS,
-            200.0,
-        );
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "打开独立参数面板时要自动切到预设管理吗？",
-            "打开独立参数面板时：默认第一个页面 / 自动切到预设管理",
-            &mut state
-                .settings
-                .behavior
-                .open_standalone_panel_in_preset_manager,
-            &STANDALONE_PANEL_OPTIONS,
-            200.0,
-        );
-        setting_note(
-            ui,
-            "任务名称混淆在任务加入队列时套用；处理器核心在「性能调度」页设置。",
-        );
-    });
-
-    flat_group(ui, |ui| {
-        widgets::section_title(ui, "编码队列日志");
-        // 3FUI `编码队列项底部显示最新日志`（`Form_v6_设置_功能设定.Designer.vb:322,340-341`）。
-        changed |= row_combo(
-            ui,
-            "编码队列项底部显示最新日志",
-            "queue.show_latest_log",
-            "队列页任务名称下方显示最新一行原始日志（默认「显示」）",
-            &mut state.settings.queue.show_latest_log,
-            &SHOW_HIDE_OPTIONS,
-            200.0,
-        );
-        // 3FUI `编码队列任务日志保留行数`（`:212,230-233`）。
-        changed |= row_combo(
-            ui,
-            "编码队列任务日志保留行数",
-            "queue.log_keep",
-            "任务日志窗口保留的总行数软上限（默认「保留 500 行」）；超限时只裁进度行，非进度日志永不裁剪",
-            &mut state.settings.queue.log_keep,
-            &LOG_KEEP_OPTIONS,
-            200.0,
-        );
-        // 3FUI 6.6.2 `每个编码任务的进度日志保留条数`（默认关闭；非进度日志不受影响）。
-        changed |= row_combo(
-            ui,
-            "每个编码任务的进度日志保留条数",
-            "queue.progress_log_keep",
-            "每个任务单独保留的进度日志条数（默认「关闭」）；非进度日志永不裁剪",
-            &mut state.settings.queue.progress_log_keep,
-            &PROGRESS_LOG_KEEP_OPTIONS,
-            200.0,
-        );
-        // 3FUI 行标签原文（`Form_v6_设置_功能设定.Designer.vb:268,286-287`），不缩写。
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "编码队列任务日志窗口底部显示当前任务性能计数器",
-            "任务日志窗口底部显示当前任务性能计数器（默认「显示」）",
-            &mut state.settings.queue.log_performance,
-            &SHOW_HIDE_OPTIONS,
-            200.0,
-        );
-        // 3FUI 关闭窗口时只有「确认退出」这一种选择（`功能/其他初始化.vb:166-179`）：
-        // 运行中/暂停任务 > 0 时询问是否退出，确认后不停止任务；队列持久化由重启恢复。
-        // 3FUI 没有面向用户的「退出时清除所有任务」设置（FormMain_v6.vb:6 的私有 flag 在
-        // :170 被无条件置 False，因此 :159 的停止分支永不执行），ffmpegfreeui-rs 也不提供该设置。
         widgets::labeled_row(
             ui,
             RowLabel::new("关闭行为").param("（v1 固定）"),
@@ -892,12 +969,6 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
                 );
             },
         );
-    });
-
-    // 诊断信息放最后：与 3FUI 功能设定页的「行为设置在上、诊断信息不占首屏」一致。
-    flat_group(ui, |ui| {
-        widgets::section_title(ui, "ffmpeg 能力探测");
-        render_capabilities(state, ui);
     });
     changed
 }
@@ -1029,107 +1100,80 @@ fn relative_time(unix_seconds: u64) -> String {
 
 fn render_schedule(state: &mut AppState, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
+
+    // 3FUI `Form_v6_设置_性能调度`（Designer y 序）：
+    // 处理器核心（HCL y20 + Panel2 y45：MTB 200 + 10 + MTB 100 + 行尾提示）
+    // → 自动开始数量(HCL y87 + Panel1 y132 combo 200)
+    // → 编码队列刷新速度(HCL y174 + Panel3 y219 combo 200)。
     flat_group(ui, |ui| {
-        widgets::section_title(ui, "队列");
-        // 3FUI `处理器核心`（`Form_v6_设置_性能调度.Designer.vb:243-278,324`；
-        // 行标签原文「处理器核心   任务处理器里的处理器相关性，仅对新任务生效」）。
-        // 同一行右侧为 `ModernTextBox2`（100×32）+ `HtmlColorLabel6`
-        // （Designer:215-232,242-256）：「短文本框：输入 ?~? 然后 Enter 来快速填写」。
+        widgets::section_title(ui, "处理器核心");
+        setting_note(ui, "任务处理器里的处理器相关性，仅对新任务生效");
         // 3FUI 6.5.2 没有任何该文本框的 TextChanged/KeyDown handler（全仓仅 Designer 引用），
         // 因此这里同样只复刻 UI 占位，不臆造快速填写逻辑（报告「仅 UI」白名单）。
         let quick_fill_id = egui::Id::unique("settings-processor-quick-fill");
         let mut quick_fill = ui
             .data_mut(|data| data.get_temp::<String>(quick_fill_id))
             .unwrap_or_default();
-        widgets::labeled_row(
-            ui,
-            RowLabel::new("处理器核心")
-                .param("queue.processor_affinity")
-                .tooltip(
-                    "指定处理器核心：逗号分隔 CPU 序号（如 0,2,4）；留空 = 不限制；\
-                     仅对新任务生效。ffmpegfreeui-rs 用 taskset 绑定队列引擎启动的每个新 \
-                     ffmpeg/ffprobe 子进程；集成工具页的抽流/比特率/质量评测使用独立进程，\
-                     不受此项影响。",
-                ),
-            |ui| {
-                changed = widgets::text_field(
-                    ui,
-                    ("settings-text-short", "处理器核心"),
-                    &mut state.settings.queue.processor_affinity,
-                    "",
-                    200.0,
-                )
-                .changed();
-                ui.add_space(10.0);
-                let _ = widgets::text_field(ui, "processor-quick-fill", &mut quick_fill, "", 100.0);
-                ui.label(
-                    egui::RichText::new("短文本框：输入 ?~? 然后 Enter 来快速填写")
-                        .size(state.theme.font_small)
-                        .color(state.theme.text_secondary),
-                )
-                .on_hover_text("该快速填写功能为界面占位，尚未接入实际逻辑");
-            },
-        );
+        settings_row(ui, |ui| {
+            changed = widgets::text_field(
+                ui,
+                ("settings-text-short", "处理器核心"),
+                &mut state.settings.queue.processor_affinity,
+                "",
+                SETTINGS_COMBO_WIDTH,
+            )
+            .changed();
+            ui.add_space(10.0);
+            let _ = widgets::text_field(ui, "processor-quick-fill", &mut quick_fill, "", 100.0);
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("短文本框：输入 ?~? 然后 Enter 来快速填写")
+                    .size(state.theme.font_small)
+                    .color(state.theme.text_secondary),
+            )
+            .on_hover_text("该快速填写功能为界面占位，尚未接入实际逻辑");
+        });
         ui.data_mut(|data| data.insert_temp(quick_fill_id, quick_fill));
-        setting_note(ui, "任务处理器里的处理器相关性，仅对新任务生效");
-        // 3FUI `自动开始数量` 10 档（`Form_v6_设置_性能调度.Designer.vb:131,161-170,189`）；
-        // 说明原文：「视频建议 1，音频或图片可以尝试按照 CPU 核心数量」。
-        changed |= row_combo(
-            ui,
-            "自动开始数量",
-            "queue.concurrency",
-            "同时自动开始/运行的任务数（默认「同时进行 1 个任务」；\
-             手动开始可绕过该上限）",
-            &mut state.settings.queue.concurrency,
-            &AUTO_START_COUNT_OPTIONS,
-            200.0,
-        );
-        setting_note(ui, "视频建议 1，音频或图片可以尝试按照 CPU 核心数量");
-        changed |= row_switch(
-            ui,
-            "自动开始",
-            "queue.auto_start",
-            "队列中有任务时自动开始处理（受自动开始数量约束）",
-            &mut state.settings.queue.auto_start,
-        );
-        // 3FUI `编码队列刷新速度` 5 档下拉（默认索引 2 = 1s）；
-        // 说明文案原文（`Form_v6_设置_性能调度.Designer.vb:127`）：
-        // 「低性能设备可以降低来节约不必要的开支」。
-        changed |= row_combo(
-            ui,
-            "编码队列刷新速度",
-            "queue.refresh_interval_ms",
-            "编码队列界面刷新速度（默认「默认速度（1s）」）",
-            &mut state.settings.queue.refresh_interval_ms,
-            &REFRESH_INTERVAL_OPTIONS,
-            200.0,
-        );
-        setting_note(ui, "低性能设备可以降低来节约不必要的开支");
     });
 
     flat_group(ui, |ui| {
-        widgets::section_title(ui, "提示音与失败输出");
-        // 3FUI `是否启用提示音`（`Form_v6_设置_功能设定.Designer.vb:593,611-612`；
-        // `功能/编码队列_v6.vb:760-767` 全部完成/出错时播放）。
-        changed |= row_combo(
-            ui,
-            "是否启用提示音",
-            "behavior.play_finished_sound",
-            "全部任务完成后播放提示音：有任务出错时播放错误音，否则播放完成音（默认启用）",
-            &mut state.settings.behavior.play_finished_sound,
-            &SOUND_OPTIONS,
-            200.0,
-        );
-        // 3FUI 行标签原文（`Form_v6_设置_功能设定.Designer.vb:157,175-177`），不缩写；
-        // 语义 `功能/编码任务_v6.vb:860-884`（仅 .mp4、排除输入文件）。
-        changed |= row_combo_with_3fui_label(
-            ui,
-            "任务失败或手动停止时是否删除报废 MP4",
-            "0=删除到回收站（默认）/1=彻底删除/2=什么都不做；仅处理本任务本次创建的 .mp4 输出",
-            &mut state.settings.behavior.failed_output_delete,
-            &FAILED_OUTPUT_DELETE_OPTIONS,
-            200.0,
-        );
+        widgets::section_title(ui, "自动开始数量");
+        setting_note(ui, "视频建议 1，音频或图片可以尝试按照 CPU 核心数量");
+        let mut concurrency = state.settings.queue.concurrency;
+        let mut row_changed = false;
+        settings_row(ui, |ui| {
+            row_changed = settings_combo(
+                ui,
+                "自动开始数量",
+                &mut concurrency,
+                &AUTO_START_COUNT_OPTIONS,
+                SETTINGS_COMBO_WIDTH,
+            );
+        });
+        if row_changed {
+            state.settings.queue.concurrency = concurrency;
+            changed = true;
+        }
+    });
+
+    flat_group(ui, |ui| {
+        widgets::section_title(ui, "编码队列刷新速度");
+        setting_note(ui, "低性能设备可以降低来节约不必要的开支");
+        let mut refresh = state.settings.queue.refresh_interval_ms;
+        let mut row_changed = false;
+        settings_row(ui, |ui| {
+            row_changed = settings_combo(
+                ui,
+                "编码队列刷新速度",
+                &mut refresh,
+                &REFRESH_INTERVAL_OPTIONS,
+                SETTINGS_COMBO_WIDTH,
+            );
+        });
+        if row_changed {
+            state.settings.queue.refresh_interval_ms = refresh;
+            changed = true;
+        }
     });
     changed
 }
@@ -1192,25 +1236,40 @@ fn render_advanced(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
             } else {
                 widgets::chip(ui, "暂无缓存文件", state.theme.text_weak);
             }
-            if exists && widgets::danger_button(ui, "清除缓存文件").clicked() {
-                match std::fs::remove_file(&cache_path) {
-                    Ok(()) => {
-                        let _ = cmd_tx.send(UiCommand::Notify {
-                            level: NotificationLevel::Success,
-                            text: "已清除 ffmpeg 能力探测缓存".to_owned(),
-                        });
-                    }
-                    Err(error) => {
-                        let _ = cmd_tx.send(UiCommand::Notify {
-                            level: NotificationLevel::Error,
-                            text: format!("清除缓存失败：{error}"),
-                        });
-                    }
+            if exists {
+                let clear = widgets::danger_button(ui, "清除缓存文件");
+                if clear.clicked() {
+                    // ExFloatingTip：清除结果锚定触发按钮（UiCommand 携带按钮矩形）。
+                    clear_capability_cache(&cache_path, cmd_tx, clear.rect);
                 }
             }
         });
     });
     changed
+}
+
+/// 删除 ffmpeg 能力探测缓存文件，并把结果通知锚定到触发按钮。
+fn clear_capability_cache(
+    cache_path: &std::path::Path,
+    cmd_tx: &Sender<UiCommand>,
+    anchor: egui::Rect,
+) {
+    match std::fs::remove_file(cache_path) {
+        Ok(()) => {
+            let _ = cmd_tx.send(UiCommand::notify_with_anchor(
+                NotificationLevel::Success,
+                anchor,
+                "已清除 ffmpeg 能力探测缓存",
+            ));
+        }
+        Err(error) => {
+            let _ = cmd_tx.send(UiCommand::notify_with_anchor(
+                NotificationLevel::Error,
+                anchor,
+                format!("清除缓存失败：{error}"),
+            ));
+        }
+    }
 }
 
 /// 自定义视频编码器列表编辑。
@@ -1230,7 +1289,7 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         let count = state.settings.custom_video_encoders.len();
         egui::ScrollArea::vertical()
             .id_salt("custom-encoders-scroll")
-            .max_height(360.0)
+            .max_height(CUSTOM_ENCODER_LIST_MAX_HEIGHT)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for index in 0..count {
@@ -1259,6 +1318,7 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                                 "预设中保存的名称（如 libx264（自定义））",
                                 &mut encoder.display_name,
                                 "例如 libx264（自定义）",
+                                SETTINGS_TEXT_WIDTH,
                             );
                             changed |= row_text(
                                 ui,
@@ -1267,6 +1327,7 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                                 "传给 ffmpeg -c:v 的名称（如 libx264、h264_vaapi）",
                                 &mut encoder.command_name,
                                 "例如 h264_vaapi",
+                                SETTINGS_TEXT_WIDTH,
                             );
                             widgets::labeled_row(
                                 ui,
@@ -1285,7 +1346,7 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                                         ("encoder-params", index),
                                         &mut encoder.params,
                                         &mut selected,
-                                        150.0,
+                                        CUSTOM_ENCODER_PARAMS_MAX_HEIGHT,
                                     );
                                     ui.ctx().data_mut(|data| {
                                         data.insert_temp(selection_id, selected);
@@ -1519,7 +1580,7 @@ mod tests {
                 show(&mut state, ui, &cmd_tx);
             });
             let nav = text_x(&output, "界面显示").expect("设置二级导航应有「界面显示」");
-            let content = text_x(&output, "主题与缩放").expect("界面显示页应有「主题与缩放」");
+            let content = text_x(&output, "界面主题").expect("界面显示页应有「界面主题」");
             positions = (nav, content);
             output.drop_without_applying_deltas();
         }
@@ -1537,7 +1598,7 @@ mod tests {
     #[test]
     fn behavior_page_renders_3fui_u4_behavior_settings() {
         // 3FUI `Form_v6_设置_功能设定.Designer.vb:376,430,485,647`（HtmlColorLabel 文案逐字）
-        // 与 Items（:394-395,448-450,503-504,665-667）；默认均索引 0。
+        // 与 Items(:394-395,448-450,503-504,665-667)；默认均索引 0。
         let (state, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         assert_has_text(&texts, "有任务时系统要保持什么状态");
         assert_has_text(&texts, "阻止系统休眠（默认）");
@@ -1588,8 +1649,9 @@ mod tests {
     #[test]
     fn behavior_settings_follow_3fui_designer_y_order_and_close_note_is_factual() {
         // 3FUI `Form_v6_设置_功能设定.Designer.vb` 的 Panel y 坐标：
-        // 工作目录 41 → 系统状态 93 → 自动重置 219 → 名称混淆 261 → 独立参数面板 303
-        // → 最新日志 387 → 日志保留 429 → 性能计数器 471。
+        // 工作目录 41 → 系统状态 93 → 提示音 135 → 自动开始 177 → 自动重置 219
+        // → 名称混淆 261 → 独立参数面板 303 → 失败删除 345 → 最新日志 387 → 日志保留 429
+        // → 性能计数器 471。FreeFUI 的进度日志（6.6.2 追加）插在日志保留之后。
         let positions = render_settings_positions(SettingsPage::Behavior, |_| {});
         let y = |needle: &str| {
             positions
@@ -1598,29 +1660,40 @@ mod tests {
                 .map(|(_, y)| *y)
                 .unwrap_or_else(|| panic!("设置页缺少文案「{needle}」：{positions:#?}"))
         };
-        let work_dir = y("工作目录");
-        let behavior_title = y("任务与参数面板");
+        let work_dir = y("设置工作目录");
         let system_state = y("有任务时系统要保持什么状态");
+        let sound = y("是否启用提示音");
+        let auto_start = y("是否自动开始任务");
         let reset_panel = y("从主选项卡切回参数面板是否需要重置到第一个页面");
         let task_name = y("你这任务正经吗？");
         let standalone = y("打开独立参数面板时要自动切到预设管理吗？");
+        let failed_delete = y("任务失败或手动停止时是否删除报废 MP4");
         let latest_log = y("编码队列项底部显示最新日志");
+        let log_keep = y("编码队列任务日志保留行数");
+        let progress_keep = y("每个编码任务的进度日志保留条数");
+        let log_perf = y("编码队列任务日志窗口底部显示当前任务性能计数器");
         let close_note = y("关闭行为");
         assert!(
-            work_dir < behavior_title
-                && behavior_title < system_state
-                && system_state < reset_panel
+            work_dir < system_state
+                && system_state < sound
+                && sound < auto_start
+                && auto_start < reset_panel
                 && reset_panel < task_name
                 && task_name < standalone
-                && standalone < latest_log
-                && latest_log < close_note,
-            "4 项必须位于工作目录之后、日志/关闭行为之前（3FUI y 序）：\
-             work_dir={work_dir}, behavior_title={behavior_title}, system={system_state}, \
-             reset={reset_panel}, name={task_name}, standalone={standalone}, \
-             latest_log={latest_log}, close={close_note}"
+                && standalone < failed_delete
+                && failed_delete < latest_log
+                && latest_log < log_keep
+                && log_keep < progress_keep
+                && progress_keep < log_perf
+                && log_perf < close_note,
+            "行为设置必须按 3FUI Designer y 序（工作目录→系统状态→提示音→自动开始→重置→\
+             名称→独立面板→失败删除→日志→关闭说明）：work_dir={work_dir}, system={system_state}, \
+             sound={sound}, auto={auto_start}, reset={reset_panel}, name={task_name}, \
+             standalone={standalone}, failed={failed_delete}, latest={latest_log}, \
+             keep={log_keep}, progress={progress_keep}, perf={log_perf}, close={close_note}"
         );
 
-        // D-22：3FUI 只有 Yes/No 确认退出（`功能/其他初始化.vb:166-179`），
+        // 3FUI 只有 Yes/No 确认退出（`功能/其他初始化.vb:166-179`），
         // 没有「等待/停止/取消」三选一，也没有面向用户的「退出时清除所有任务」设置。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         assert_has_text(
@@ -1643,7 +1716,7 @@ mod tests {
         let (state, texts) = render_settings_texts(SettingsPage::Schedule, |_| {});
         assert_has_text(&texts, "处理器核心");
         assert_has_text(&texts, "任务处理器里的处理器相关性，仅对新任务生效");
-        // 3FUI `ModernTextBox2` 100×32 +「短文本框…」提示（Designer:215,242-256）；
+        // 3FUI `ModernTextBox2` 100×32 +「短文本框…」提示(Designer:215,242-256)；
         // 6.5.2 无 handler，ffmpegfreeui-rs 只复刻 UI（报告记录「仅 UI」）。
         assert_has_text(&texts, "短文本框：输入 ?~? 然后 Enter 来快速填写");
         assert_has_text(&texts, "自动开始数量");
@@ -1664,7 +1737,7 @@ mod tests {
         assert_has_text(&texts, "同时进行 3 个任务");
         assert_has_text(&texts, "0,2,4");
 
-        // 旧版越界值（0/11）归一化到 1/10，避免下拉「（未知）」并触发自动保存。
+        // 旧版越界值(0/11)归一化到 1/10，避免下拉「（未知）」并触发自动保存。
         let (_, texts) = render_settings_texts(SettingsPage::Schedule, |state| {
             state.settings.queue.concurrency = 11;
         });
@@ -1679,7 +1752,7 @@ mod tests {
         assert_has_text(&texts, "编码队列项底部显示最新日志");
         assert_has_text(&texts, "编码队列任务日志保留行数");
         assert_has_text(&texts, "每个编码任务的进度日志保留条数");
-        // 审查 W3-3：行标签必须逐字用 3FUI Designer 原文，不得自造缩写。
+        // 行标签必须逐字用 3FUI Designer 原文，不得自造缩写。
         assert_has_text(&texts, "编码队列任务日志窗口底部显示当前任务性能计数器");
         assert!(
             !texts
@@ -1698,7 +1771,7 @@ mod tests {
         assert_eq!(state.settings.queue.log_keep, 500);
         assert_eq!(state.settings.queue.progress_log_keep, 0);
         assert!(state.settings.queue.log_performance);
-        // D-12：3FUI 无「日志写入文件」，该行必须删除。
+        // 3FUI 无「日志写入文件」，该行必须删除。
         assert!(
             !texts.iter().any(|text| text.contains("日志写入文件")),
             "死设置「日志写入文件」不应再出现：{texts:#?}"
@@ -1706,23 +1779,34 @@ mod tests {
     }
 
     #[test]
-    fn schedule_page_renders_3fui_refresh_speed_sound_and_failed_delete() {
-        // 3FUI `Form_v6_设置_性能调度.Designer.vb:97-101,127`；
-        // `Form_v6_设置_功能设定.Designer.vb:157,175-177,593,611-612`（文案逐字）。
+    fn schedule_page_renders_refresh_speed_and_behavior_page_renders_sound_and_failed_delete() {
+        // 3FUI `Form_v6_设置_性能调度.Designer.vb:97-101,127`：性能调度只保留
+        // 处理器核心/自动开始数量/刷新速度三项。
         let (state, texts) = render_settings_texts(SettingsPage::Schedule, |_| {});
         assert_has_text(&texts, "编码队列刷新速度");
         assert_has_text(&texts, "默认速度（1s）");
         assert_has_text(&texts, "低性能设备可以降低来节约不必要的开支");
+        assert_eq!(state.settings.queue.refresh_interval_ms, 1000);
+        // 提示音/失败删除按 3FUI 属于「功能设定」页，不得留在性能调度页。
+        for moved in ["是否启用提示音", "任务失败或手动停止时是否删除报废 MP4"]
+        {
+            assert!(
+                !texts.iter().any(|text| text.contains(moved)),
+                "「{moved}」按 3FUI 应在功能设定页，不应出现在性能调度页：{texts:#?}"
+            );
+        }
+
+        // `Form_v6_设置_功能设定.Designer.vb:157,175-177,593,611-612`（文案逐字）。
+        let (state, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         assert_has_text(&texts, "是否启用提示音");
         assert_has_text(&texts, "启用提示音");
-        // 审查 W3-3：失败输出删除行标签逐字用 3FUI Designer 原文，不缩写。
+        // 失败输出删除行标签逐字用 3FUI Designer 原文，不缩写。
         assert_has_text(&texts, "任务失败或手动停止时是否删除报废 MP4");
         assert!(
             !texts.iter().any(|text| text.as_str() == "失败输出删除"),
             "不应使用自造缩写行标签「失败输出删除」：{texts:#?}"
         );
         assert_has_text(&texts, "删除到回收站");
-        assert_eq!(state.settings.queue.refresh_interval_ms, 1000);
         assert!(state.settings.behavior.play_finished_sound);
         assert_eq!(
             state.settings.behavior.failed_output_delete,
@@ -1742,7 +1826,7 @@ mod tests {
 
     #[test]
     fn opening_settings_normalizes_legacy_values_and_marks_dirty_for_autosave() {
-        // 审查 W3-3 Minor：打开设置页时的旧值归一化必须标脏，由自动保存落盘。
+        // 打开设置页时的旧值归一化必须标脏，由自动保存落盘。
         let mut state = test_state("normalize-dirty");
         state.settings_page = SettingsPage::Schedule;
         state.settings.queue.refresh_interval_ms = 250;
@@ -1766,7 +1850,7 @@ mod tests {
         assert_eq!(state.settings.queue.refresh_interval_ms, 1000);
         assert_eq!(state.settings.queue.log_keep, 500);
         assert_eq!(state.settings.queue.progress_log_keep, 0);
-        // 第二帧：静默期（1.2s）已过 → 自动保存一次。
+        // 第二帧：静默期(1.2s)已过 → 自动保存一次。
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -1788,7 +1872,7 @@ mod tests {
 
     #[test]
     fn interface_page_renders_global_font_row() {
-        // D-04：3FUI「全局字体」即时应用（`Form_v6_设置_界面显示.vb:29-31`）。
+        // 3FUI「全局字体」即时应用（`Form_v6_设置_界面显示.vb:29-31`）。
         let (_, texts) = render_settings_texts(SettingsPage::Interface, |_| {});
         assert_has_text(&texts, "全局字体");
     }
@@ -1943,7 +2027,7 @@ mod tests {
 
     #[test]
     fn restore_auto_detect_paths_keeps_work_dir() {
-        // D-17：「恢复自动探测」只清三个进程路径，不得连带清空工作目录。
+        // 「恢复自动探测」只清三个进程路径，不得连带清空工作目录。
         let mut paths = ffmpegfreeui_rs_core::settings::PathSettings {
             ffmpeg: "/opt/ffmpeg/ffmpeg".to_owned(),
             ffprobe: "/opt/ffmpeg/ffprobe".to_owned(),
@@ -1959,7 +2043,7 @@ mod tests {
 
     #[test]
     fn settings_footer_has_no_selfmade_autosave_status_chip() {
-        // D-18：自动保存保留，但不再显示自造的“有未保存改动/已保存”状态 chip。
+        // 自动保存保留，但不再显示自造的“有未保存改动/已保存”状态 chip。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         for unwanted in ["有未保存改动", "1.2 秒后自动保存"] {
             assert!(
@@ -1976,7 +2060,7 @@ mod tests {
 
     #[test]
     fn work_dir_copy_matches_3fui_inherit_cwd_semantics() {
-        // D-38：3FUI 工作目录是子进程 WorkingDirectory；留空 = 不指定（继承程序当前目录），
+        // 3FUI 工作目录是子进程 WorkingDirectory；留空 = 不指定（继承程序当前目录），
         // 不是“输入文件所在目录”。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         assert_has_text(&texts, "留空 = 不指定工作目录");
@@ -1990,7 +2074,7 @@ mod tests {
 
     #[test]
     fn window_chrome_auto_label_matches_custom_titlebar_implementation() {
-        // D-05：Auto 实现恒为自绘标题栏，选项文案不应再写“Wayland 系统 / X11 自绘”。
+        // Auto 实现恒为自绘标题栏，选项文案不应再写“Wayland 系统 / X11 自绘”。
         let (_, texts) = render_settings_texts(SettingsPage::Interface, |_| {});
         assert_has_text(&texts, "自动（推荐：统一自绘标题栏）");
         let wrong = "Wayland 系统 / X11 自绘";
@@ -2022,5 +2106,352 @@ mod tests {
             "libx264custom"
         );
         let _ = std::fs::remove_dir_all(&state.data.root);
+    }
+
+    /// 4 页关键控件宽度/行序(3FUI Designer)：
+    /// 全局字体 300、界面主题 300、性能调度文本 200/100、功能设定下拉 200、42 高行距。
+    #[test]
+    fn settings_control_widths_and_row_pitch_match_3fui_designer() {
+        use crate::layout_probe::{ProbeSession, KIND_LABELED_ROW, KIND_TEXT_FIELD};
+        use crate::state::Page;
+
+        let session = ProbeSession::new(1.0);
+        let mut state = test_state("probe-geometry");
+        state.page = Page::Settings;
+
+        // ---- 界面显示：全局字体 300 → 界面主题 300 → FreeFUI 附加行 ----
+        state.settings_page = SettingsPage::Interface;
+        let records = session.render(&mut state, 1184.0, 661.0);
+        let find = |kind: &str, needle: &str| -> &crate::layout_probe::ControlRecord {
+            records
+                .iter()
+                .find(|record| record.kind == kind && record.label.contains(needle))
+                .unwrap_or_else(|| panic!("缺少控件 {kind}/{needle}：{records:#?}"))
+        };
+        let font = find(KIND_TEXT_FIELD, "全局字体").rect;
+        let theme = find(KIND_SETTINGS_COMBO, "界面主题").rect;
+        assert!(
+            (font.width() - SETTINGS_FONT_WIDTH).abs() <= 1.5,
+            "全局字体输入框宽应为 300，实际 {}",
+            font.width()
+        );
+        assert!(
+            (theme.width() - SETTINGS_WIDE_COMBO_WIDTH).abs() <= 12.0,
+            "界面主题下拉宽应接近 300，实际 {}",
+            theme.width()
+        );
+        assert!(font.top() < theme.top(), "全局字体应在界面主题之前");
+        let scaling = find(KIND_LABELED_ROW, "UI 缩放").rect;
+        assert!(
+            theme.top() < scaling.top(),
+            "3FUI 的全局字体/界面主题行应位于 FreeFUI 附加缩放行之前"
+        );
+
+        // ---- 性能调度：处理器核心 200 + 100 同行，两个下拉 200 ----
+        state.settings_page = SettingsPage::Schedule;
+        let records = session.render(&mut state, 1184.0, 661.0);
+        let find = |kind: &str, needle: &str| -> &crate::layout_probe::ControlRecord {
+            records
+                .iter()
+                .find(|record| record.kind == kind && record.label.contains(needle))
+                .unwrap_or_else(|| panic!("缺少控件 {kind}/{needle}：{records:#?}"))
+        };
+        let affinity = find(KIND_TEXT_FIELD, "处理器核心").rect;
+        let quick_fill = find(KIND_TEXT_FIELD, "processor-quick-fill").rect;
+        assert!(
+            (affinity.width() - SETTINGS_COMBO_WIDTH).abs() <= 1.5,
+            "处理器核心输入框应为 200：{affinity:?}"
+        );
+        assert!(
+            (quick_fill.width() - 100.0).abs() <= 1.5,
+            "快速填写短文本框应为 100：{quick_fill:?}"
+        );
+        assert!(
+            affinity.top() == quick_fill.top(),
+            "处理器核心两个输入框应在同一 42 行：{affinity:?} vs {quick_fill:?}"
+        );
+        let auto_count = find(KIND_SETTINGS_COMBO, "自动开始数量").rect;
+        let refresh = find(KIND_SETTINGS_COMBO, "编码队列刷新速度").rect;
+        for (label, rect) in [("自动开始数量", auto_count), ("编码队列刷新速度", refresh)]
+        {
+            assert!(
+                (rect.width() - SETTINGS_COMBO_WIDTH).abs() <= 12.0,
+                "{label} 下拉宽应接近 200，实际 {}",
+                rect.width()
+            );
+        }
+        assert!(
+            affinity.top() < auto_count.top() && auto_count.top() < refresh.top(),
+            "性能调度行序应为 处理器核心 → 自动开始数量 → 刷新速度"
+        );
+
+        // ---- 功能设定：11 个下拉 200 宽、行距 42（3FUI y 间隔 42）----
+        state.settings_page = SettingsPage::Behavior;
+        let records = session.render(&mut state, 1184.0, 661.0);
+        let combos: Vec<&crate::layout_probe::ControlRecord> = records
+            .iter()
+            .filter(|record| record.kind == KIND_SETTINGS_COMBO)
+            .collect();
+        assert!(
+            combos.len() >= 11,
+            "功能设定应有 11 个 3FUI 行为下拉（含自动开始任务），实际 {}",
+            combos.len()
+        );
+        for combo in &combos {
+            assert!(
+                (combo.rect.width() - SETTINGS_COMBO_WIDTH).abs() <= 12.0,
+                "功能设定下拉「{}」宽应接近 200，实际 {}",
+                combo.label,
+                combo.rect.width()
+            );
+        }
+        // 前 11 个下拉属于 3FUI 行为区，相邻行距应为 42。
+        for pair in combos[..11].windows(2) {
+            let pitch = pair[1].rect.top() - pair[0].rect.top();
+            assert!(
+                (pitch - SETTINGS_ROW_HEIGHT).abs() <= 1.5,
+                "功能设定 3FUI 行为行距应为 42，实际 {pitch}（{pair:?}）"
+            );
+        }
+
+        // ---- 高级：自有页文本宽 420、列表高度常量有基线 ----
+        state.settings_page = SettingsPage::Advanced;
+        let records = session.render(&mut state, 1184.0, 661.0);
+        let display = records
+            .iter()
+            .find(|record| record.kind == KIND_TEXT_FIELD && record.label.contains("显示名称"))
+            .map(|record| record.rect);
+        if let Some(rect) = display {
+            assert!(
+                (rect.width() - SETTINGS_TEXT_WIDTH).abs() <= 1.5,
+                "高级页自定义编码器字段宽应为 420：{rect:?}"
+            );
+        }
+        assert_eq!(CUSTOM_ENCODER_LIST_MAX_HEIGHT, 360.0);
+        assert_eq!(CUSTOM_ENCODER_PARAMS_MAX_HEIGHT, 150.0);
+        assert_eq!(SETTINGS_ROW_HEIGHT, 42.0);
+    }
+
+    /// 3FUI 功能设定/性能调度的说明行：下拉在左（x≈0）、行说明在同一 42 行右侧。
+    #[test]
+    fn settings_combo_rows_put_label_to_the_right_like_designer() {
+        use crate::state::Page;
+
+        fn render_rects(page: SettingsPage) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut state = test_state(&format!("inline-{}", page.id()));
+            state.page = Page::Settings;
+            state.settings_page = page;
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            crate::theme::Theme::dark().apply(&ctx, 1.0);
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+            let mut rects = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1184.0, 1200.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    show(&mut state, ui, &cmd_tx);
+                });
+                rects = {
+                    let mut out = Vec::new();
+                    for shape in &output.shapes {
+                        walk(&shape.shape, &mut out);
+                    }
+                    out
+                };
+                output.textures_delta.clear();
+            }
+            rects
+        }
+
+        let find = |rects: &[(String, egui::Rect)], needle: &str| -> egui::Rect {
+            rects
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{rects:#?}"))
+        };
+
+        let rects = render_rects(SettingsPage::Behavior);
+        for (combo_text, label) in [
+            ("阻止系统休眠（默认）", "有任务时系统要保持什么状态"),
+            ("自动开始任务", "是否自动开始任务"),
+            ("默认第一个页面", "打开独立参数面板时要自动切到预设管理吗？"),
+            ("删除到回收站", "任务失败或手动停止时是否删除报废 MP4"),
+        ] {
+            let selected = find(&rects, combo_text);
+            let label = find(&rects, label);
+            assert!(
+                (label.center().y - selected.center().y).abs() <= 6.0,
+                "「{label:?}」应与下拉「{combo_text}」同一 42 行"
+            );
+            assert!(
+                label.left() > selected.left() + 150.0,
+                "行说明应在 200 宽下拉右侧（label={label:?} combo={selected:?}）"
+            );
+        }
+
+        // 性能调度：处理器核心标题→说明→行；自动开始数量下拉在左，说明在右。
+        let rects = render_rects(SettingsPage::Schedule);
+        let title = find(&rects, "处理器核心");
+        let note = find(&rects, "任务处理器里的处理器相关性，仅对新任务生效");
+        let row_hint = find(&rects, "短文本框：输入 ?~? 然后 Enter 来快速填写");
+        assert!(
+            title.bottom() <= note.top() + 1.0 && note.bottom() < row_hint.top(),
+            "3FUI 性能调度：标题/说明在控件行上方（title={title:?} note={note:?}）"
+        );
+    }
+
+    /// 键盘无障碍：设置 4 页控件可通过 Tab 获得焦点，Esc 不破坏焦点态。
+    #[test]
+    fn settings_pages_are_keyboard_focusable() {
+        use crate::state::Page;
+        use std::collections::HashSet;
+
+        for page in [
+            SettingsPage::Interface,
+            SettingsPage::Schedule,
+            SettingsPage::Behavior,
+            SettingsPage::Advanced,
+        ] {
+            let mut state = test_state(&format!("keyboard-{}", page.id()));
+            state.page = Page::Settings;
+            state.settings_page = page;
+            let ctx = egui::Context::default();
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+            let mut focused = HashSet::new();
+            for frame in 0..24 {
+                let mut events = Vec::new();
+                for (key, pressed) in [(egui::Key::Tab, true), (egui::Key::Tab, false)] {
+                    events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                if frame == 20 {
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1184.0, 900.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    show(&mut state, ui, &cmd_tx);
+                });
+                output.textures_delta.clear();
+                if frame > 0 {
+                    if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                        focused.insert(id);
+                    }
+                }
+            }
+            assert!(
+                focused.len() >= 5,
+                "设置页「{}」Tab 焦点应遍历至少 5 个控件，实际 {}（{focused:?}）",
+                page.title(),
+                focused.len()
+            );
+            // Esc 只关闭 egui 弹层/释放焦点，不产生自定义模态；之后按 Tab 必须能重新进入焦点链。
+            assert!(
+                ctx.memory(|memory| memory.focused()).is_some(),
+                "设置页「{}」Esc 后按 Tab 应能重新获得焦点（无焦点陷阱/自定义模态）",
+                page.title()
+            );
+        }
+    }
+
+    /// F4（t22 复核）：保存校验警告锚定到「立即保存」按钮矩形；无锚点时退回普通通知。
+    #[test]
+    fn request_save_warning_is_anchored_to_save_button() {
+        let mut state = test_state("save-anchor");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let ctx = egui::Context::default();
+        let anchor = egui::Rect::from_min_size(egui::pos2(12.0, 34.0), egui::vec2(100.0, 32.0));
+        // 触发 validate_and_fix 的警告（并发数越界）。
+        state.settings.queue.concurrency = 0;
+        request_save(&mut state, &ctx, &cmd_tx, Some(anchor));
+        let warning = state.notifications.back().expect("应产生设置提示通知");
+        assert_eq!(warning.level, NotificationLevel::Warning);
+        assert_eq!(
+            warning.anchor,
+            Some(anchor),
+            "UI 触发的保存校验警告应锚定到「立即保存」按钮"
+        );
+        assert!(warning.text.contains("设置提示"));
+        // 无锚点（页脚未渲染）时退回普通通知，不丢提示。
+        state.settings.queue.concurrency = 0;
+        request_save(&mut state, &ctx, &cmd_tx, None);
+        let warning = state.notifications.back().expect("应产生设置提示通知");
+        assert_eq!(warning.anchor, None);
+    }
+
+    /// F1(t8)：清除缓存文件的结果通知锚定触发按钮（成功/失败都带锚点）。
+    #[test]
+    fn clear_cache_notice_is_anchored_to_trigger_button() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-settings-cache-{}-anchor",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("创建临时目录");
+        let cache = root.join("ffmpeg-capabilities.json");
+        std::fs::write(&cache, b"{}").expect("写缓存文件");
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let anchor = egui::Rect::from_min_size(egui::pos2(11.0, 12.0), egui::vec2(100.0, 32.0));
+        // 成功：带锚点 + Success。
+        clear_capability_cache(&cache, &cmd_tx, anchor);
+        match cmd_rx.try_recv() {
+            Ok(crate::events::UiCommand::Notify {
+                level, anchor: got, ..
+            }) => {
+                assert_eq!(level, NotificationLevel::Success);
+                assert_eq!(got, Some(anchor));
+            }
+            other => panic!("意外命令：{other:?}"),
+        }
+        // 失败（文件已不存在）：仍带锚点 + Error。
+        clear_capability_cache(&cache, &cmd_tx, anchor);
+        match cmd_rx.try_recv() {
+            Ok(crate::events::UiCommand::Notify {
+                level, anchor: got, ..
+            }) => {
+                assert_eq!(level, NotificationLevel::Error);
+                assert_eq!(got, Some(anchor));
+            }
+            other => panic!("意外命令：{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

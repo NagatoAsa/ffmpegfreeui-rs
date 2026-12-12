@@ -21,7 +21,7 @@ use ffmpegfreeui_rs_core::preset::{AttachmentItem, AttachmentType, ChapterSource
 use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::widgets;
-use crate::widgets::{RowLabel, TableColumn};
+use crate::widgets::TableColumn;
 
 /// 调试演示数据开关（与其它参数页一致）。
 const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
@@ -31,6 +31,16 @@ const TAB_ID: &str = "extras-tab";
 const META_PATH_ID: &str = "extras-meta-json-path";
 /// 附件 JSON 路径输入 key。
 const ATTACH_PATH_ID: &str = "extras-attach-json-path";
+
+/// 3FUI `Panel1` 工具条尺寸（inventory `Form_v6_参数面板_元数据`/`_附件`）：
+/// 添加预制项/添加附件 200、删除所选/全部清空 100、导出/导入 70、间隔 10。
+const TABLE_ADD_WIDTH: f32 = 200.0;
+const TABLE_BUTTON_WIDTH: f32 = 100.0;
+const JSON_BUTTON_WIDTH: f32 = 70.0;
+const TOOLBAR_GAP: f32 = 10.0;
+/// 章节行尺寸：`MCB_章节来源` 150、`MB_教程` 70、间隔 10（inventory `Form_v6_参数面板_章节`）。
+const CHAPTER_SOURCE_WIDTH: f32 = 150.0;
+const CHAPTER_TUTORIAL_WIDTH: f32 = 70.0;
 /// 元数据表格选中行 key。
 const META_SELECTED_ID: &str = "extras-meta-selected";
 /// 附件表格选中行 key。
@@ -155,7 +165,7 @@ const CHAPTER_SOURCE_OPTIONS: [(ChapterSource, &str); 3] = [
     (ChapterSource::MediaFile, "来自其他媒体"),
 ];
 
-/// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_章节文件.Items.Add("浏览 ...")`）。
+/// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_章节文件.Items.Add（"浏览 ..."）`）。
 const CHAPTER_BROWSE: &str = "浏览 ...";
 
 /// 附加内容子页。
@@ -227,23 +237,30 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
             theme.font_small,
         );
 
-        // 工具栏：添加预制项 / 删除所选 / 全部清空。
-        ui.horizontal_wrapped(|ui| {
-            ui.menu_button("添加预制项", |ui| {
-                ui.set_min_width(200.0);
-                for (label, key) in METADATA_PRESETS {
-                    if ui.selectable_label(false, label).clicked() {
-                        state.preset.metadata_items.push(MetadataItem {
-                            field_name: key.to_owned(),
-                            value: String::new(),
-                        });
-                        state.preset_modified = true;
-                        ui.close();
+        // 3FUI Panel1 单行工具条：添加预制项(200) → 删除所选(100) → 全部清空(100)
+        // → 导出(70) → 导入(70)；JSON 目标路径是本实现补充的一行（3FUI 直接弹文件对话框）。
+        let default_path = state.data.root.join("metadata.json");
+        let mut path = load_string(ui, META_PATH_ID, || default_path.display().to_string());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
+                ui.menu_button("添加预制项", |ui| {
+                    ui.set_min_width(TABLE_ADD_WIDTH);
+                    for (label, key) in METADATA_PRESETS {
+                        if ui.selectable_label(false, label).clicked() {
+                            state.preset.metadata_items.push(MetadataItem {
+                                field_name: key.to_owned(),
+                                value: String::new(),
+                            });
+                            state.preset_modified = true;
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
-            ui.add_space(6.0);
-            if widgets::danger_button(ui, "删除所选").clicked() {
+            ui.add_space(TOOLBAR_GAP);
+            let buttons = json_buttons(ui);
+            if buttons.delete.clicked() {
                 if let Some(index) = load_selected(ui, META_SELECTED_ID) {
                     if index < state.preset.metadata_items.len() {
                         state.preset.metadata_items.remove(index);
@@ -254,25 +271,22 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
                     state.info("请先在表格中选中要删除的元数据行");
                 }
             }
-            if widgets::danger_button(ui, "全部清空").clicked()
-                && !state.preset.metadata_items.is_empty()
-            {
+            if buttons.clear.clicked() && !state.preset.metadata_items.is_empty() {
                 state.preset.metadata_items.clear();
                 store_selected(ui, META_SELECTED_ID, None);
                 state.preset_modified = true;
                 state.info("已清空全部元数据");
             }
+            if buttons.export.clicked() {
+                export_json(state, Path::new(&path), JsonPurpose::Metadata, "元数据");
+            }
+            if buttons.import.clicked() {
+                import_json(state, Path::new(&path), JsonPurpose::Metadata, "元数据");
+            }
         });
-
-        json_toolbar(
-            state,
-            ui,
-            "extras-metadata-json",
-            META_PATH_ID,
-            "metadata.json",
-            "元数据",
-            JsonPurpose::Metadata,
-        );
+        if json_path_row(ui, &mut path, "extras-metadata-json", "元数据") {
+            store_string(ui, META_PATH_ID, path);
+        }
 
         let columns = [
             TableColumn::initial("字段", 240.0).tooltip("ffmpeg 元数据键，如 title / artist"),
@@ -319,7 +333,11 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 });
             },
         );
-        if let Some(index) = outcome.clicked {
+        if let Some(index) = outcome
+            .clicked
+            .or(outcome.keyboard_move)
+            .or(outcome.activated)
+        {
             store_selected(ui, META_SELECTED_ID, Some(index));
         }
         if changed {
@@ -358,70 +376,75 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
             theme.font_small,
         );
 
-        widgets::labeled_row(
-            ui,
-            RowLabel::new("章节来源").param("-map_chapters"),
+        // 3FUI Panel1 单行：章节来源(150) + 10 + 章节文件(Fill)+ 教程按钮（70，靠右）。
+        let row_height = theme.row_height;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                compact_label(ui, "章节来源");
+                ui.add_space(6.0);
                 let mut source = state.preset.chapter_source;
                 let response = widgets::combo_enum_field(
                     ui,
                     "extras-chapter-source",
                     &mut source,
                     &CHAPTER_SOURCE_OPTIONS,
-                    240.0,
-                    None,
+                    CHAPTER_SOURCE_WIDTH,
+                    Some("章节来源（3FUI 水印「选择章节来源」）"),
                 );
                 if response.changed {
                     state.preset.chapter_source = source;
                     state.preset_modified = true;
                 }
-            },
-        );
-
-        widgets::labeled_row(ui, RowLabel::new("章节文件").param("-i"), |ui| {
-            let mut path = state.preset.chapter_file_path.clone();
-            let options = [CHAPTER_BROWSE.to_owned()];
-            let width = (ui.available_width() - 80.0).max(200.0);
-            let response = widgets::editable_combo(
-                ui,
-                "extras-chapter-file",
-                &mut path,
-                &options,
-                width,
-                "选择章节文件",
-            );
-            if response.changed {
-                if path == CHAPTER_BROWSE {
-                    let (filter_name, extensions): (&str, &[&str]) =
-                        if state.preset.chapter_source == ChapterSource::MediaFile {
-                            (
-                                "媒体文件",
-                                &[
-                                    "mp4", "mkv", "mov", "m4v", "webm", "mp3", "m4a", "flac",
-                                    "wav", "ogg",
-                                ],
-                            )
-                        } else {
-                            ("FFmetadata 或文本文档", &["txt", "ffmetadata", "metadata"])
-                        };
-                    if let Some(picked) = rfd::FileDialog::new()
-                        .set_title("选择章节文件")
-                        .add_filter(filter_name, extensions)
-                        .pick_file()
-                    {
-                        state.preset.chapter_file_path = picked.to_string_lossy().into_owned();
+                ui.add_space(TOOLBAR_GAP);
+                compact_label(ui, "章节文件");
+                ui.add_space(6.0);
+                let mut path = state.preset.chapter_file_path.clone();
+                let options = [CHAPTER_BROWSE.to_owned()];
+                let width = (ui.available_width() - CHAPTER_TUTORIAL_WIDTH - 12.0).max(200.0);
+                let response = widgets::editable_combo(
+                    ui,
+                    "extras-chapter-file",
+                    &mut path,
+                    &options,
+                    width,
+                    "选择章节文件",
+                );
+                if response.changed {
+                    if path == CHAPTER_BROWSE {
+                        let (filter_name, extensions): (&str, &[&str]) =
+                            if state.preset.chapter_source == ChapterSource::MediaFile {
+                                (
+                                    "媒体文件",
+                                    &[
+                                        "mp4", "mkv", "mov", "m4v", "webm", "mp3", "m4a", "flac",
+                                        "wav", "ogg",
+                                    ],
+                                )
+                            } else {
+                                ("FFmetadata 或文本文档", &["txt", "ffmetadata", "metadata"])
+                            };
+                        if let Some(picked) = rfd::FileDialog::new()
+                            .set_title("选择章节文件")
+                            .add_filter(filter_name, extensions)
+                            .pick_file()
+                        {
+                            state.preset.chapter_file_path = picked.to_string_lossy().into_owned();
+                            state.preset_modified = true;
+                        }
+                    } else {
+                        state.preset.chapter_file_path = path;
                         state.preset_modified = true;
                     }
-                } else {
-                    state.preset.chapter_file_path = path;
-                    state.preset_modified = true;
                 }
-            }
-            ui.add_space(6.0);
-            if widgets::secondary_button(ui, "教程").clicked() {
-                store_bool(ui, CHAPTER_TUTORIAL_ID, true);
-            }
-        });
+                ui.add_space(8.0);
+                if widgets::secondary_button(ui, "教程").clicked() {
+                    store_bool(ui, CHAPTER_TUTORIAL_ID, true);
+                }
+            },
+        );
     });
 
     let mut tutorial_open = load_bool(ui, CHAPTER_TUTORIAL_ID);
@@ -561,22 +584,28 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
             theme.font_small,
         );
 
-        ui.horizontal_wrapped(|ui| {
-            ui.menu_button("添加附件", |ui| {
-                ui.set_min_width(200.0);
-                for (attachment_type, label) in ATTACHMENT_ADD_ITEMS {
-                    if ui.selectable_label(false, label).clicked() {
-                        state.preset.attachment_items.push(AttachmentItem {
-                            attachment_type,
-                            file_path: String::new(),
-                        });
-                        state.preset_modified = true;
-                        ui.close();
+        let default_path = state.data.root.join("attachments.json");
+        let mut path = load_string(ui, ATTACH_PATH_ID, || default_path.display().to_string());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
+                ui.menu_button("添加附件", |ui| {
+                    ui.set_min_width(TABLE_ADD_WIDTH);
+                    for (attachment_type, label) in ATTACHMENT_ADD_ITEMS {
+                        if ui.selectable_label(false, label).clicked() {
+                            state.preset.attachment_items.push(AttachmentItem {
+                                attachment_type,
+                                file_path: String::new(),
+                            });
+                            state.preset_modified = true;
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
-            ui.add_space(6.0);
-            if widgets::danger_button(ui, "删除所选").clicked() {
+            ui.add_space(TOOLBAR_GAP);
+            let buttons = json_buttons(ui);
+            if buttons.delete.clicked() {
                 if let Some(index) = load_selected(ui, ATTACH_SELECTED_ID) {
                     if index < state.preset.attachment_items.len() {
                         state.preset.attachment_items.remove(index);
@@ -587,25 +616,22 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
                     state.info("请先在表格中选中要删除的附件行");
                 }
             }
-            if widgets::danger_button(ui, "全部清空").clicked()
-                && !state.preset.attachment_items.is_empty()
-            {
+            if buttons.clear.clicked() && !state.preset.attachment_items.is_empty() {
                 state.preset.attachment_items.clear();
                 store_selected(ui, ATTACH_SELECTED_ID, None);
                 state.preset_modified = true;
                 state.info("已清空全部附件");
             }
+            if buttons.export.clicked() {
+                export_json(state, Path::new(&path), JsonPurpose::Attachment, "附件");
+            }
+            if buttons.import.clicked() {
+                import_json(state, Path::new(&path), JsonPurpose::Attachment, "附件");
+            }
         });
-
-        json_toolbar(
-            state,
-            ui,
-            "extras-attachment-json",
-            ATTACH_PATH_ID,
-            "attachments.json",
-            "附件",
-            JsonPurpose::Attachment,
-        );
+        if json_path_row(ui, &mut path, "extras-attachment-json", "附件") {
+            store_string(ui, ATTACH_PATH_ID, path);
+        }
 
         let columns = [
             TableColumn::fixed("类型", 160.0).tooltip("MP4 封面只对 mp4 有效；MKV 封面用于 mkv"),
@@ -654,7 +680,11 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 });
             },
         );
-        if let Some(index) = outcome.clicked {
+        if let Some(index) = outcome
+            .clicked
+            .or(outcome.keyboard_move)
+            .or(outcome.activated)
+        {
             store_selected(ui, ATTACH_SELECTED_ID, Some(index));
         }
         if changed {
@@ -699,40 +729,89 @@ enum JsonPurpose {
     Attachment,
 }
 
-/// JSON 文件路径输入 + 导入/导出按钮。
-fn json_toolbar(
-    state: &mut AppState,
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    path_key: &str,
-    default_name: &str,
-    what: &str,
-    purpose: JsonPurpose,
-) {
-    let default_path = state.data.root.join(default_name);
-    ui.horizontal_wrapped(|ui| {
-        let mut path = load_string(ui, path_key, || default_path.display().to_string());
-        // 输入框 + 两个按钮（约 150px）不超出卡片可用宽度。
-        let field_width = (ui.available_width() - 260.0).max(200.0);
-        let response = widgets::path_field(
+/// 固定宽度行内单元（对齐 3FUI 的 200/100/70 按钮宽）。
+fn fixed_cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, theme.button_height.max(theme.row_height)),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    );
+}
+
+/// 小号常驻标签（3FUI 水印改常驻文本时使用）。
+fn compact_label(ui: &mut egui::Ui, text: &'static str) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+    );
+}
+
+/// 3FUI 工具条后半段：删除所选(100) → 全部清空(100) → 导出(70) → 导入(70)，间隔 10。
+///
+/// 3FUI 的导出/导入按钮直接弹系统文件对话框；本实现保留可编辑的 JSON 目标路径
+/// （见 [`json_path_row`]），按钮顺序与宽度按 Designer。
+struct JsonButtons {
+    /// 删除所选。
+    delete: egui::Response,
+    /// 全部清空。
+    clear: egui::Response,
+    /// 导出。
+    export: egui::Response,
+    /// 导入。
+    import: egui::Response,
+}
+
+fn json_buttons(ui: &mut egui::Ui) -> JsonButtons {
+    let delete = widgets::toolbar_button(ui, "删除所选", TABLE_BUTTON_WIDTH);
+    ui.add_space(TOOLBAR_GAP);
+    let clear = widgets::toolbar_button(ui, "全部清空", TABLE_BUTTON_WIDTH);
+    ui.add_space(TOOLBAR_GAP);
+    let export = widgets::toolbar_button(ui, "导出", JSON_BUTTON_WIDTH);
+    ui.add_space(TOOLBAR_GAP);
+    let import = widgets::toolbar_button(ui, "导入", JSON_BUTTON_WIDTH);
+    JsonButtons {
+        delete,
+        clear,
+        export,
+        import,
+    }
+}
+
+/// JSON 目标路径行（本实现补充：3FUI 用系统文件对话框直接选择，没有常驻路径控件）。
+fn json_path_row(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, what: &str) -> bool {
+    // 使用 `text_field` + 「选择…」按钮组合（等价 `path_field`）：`path_field` 不接入
+    // layout_probe，而元数据子页是 extras 的默认态，需要至少一个可记录控件。
+    const PICKER_WIDTH: f32 = 70.0;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        compact_label(ui, "JSON 路径");
+        ui.add_space(6.0);
+        let field_width = (ui.available_width() - PICKER_WIDTH - 8.0).max(200.0);
+        changed = widgets::text_field(
             ui,
-            id_salt,
-            &mut path,
+            (id_salt, "path"),
+            path,
             &format!("JSON 路径（{what}导入/导出）"),
             field_width,
-            widgets::PathPickMode::SaveFile,
-            &format!("选择{what} JSON 文件"),
-        );
-        if response.changed() {
-            store_string(ui, path_key, path.clone());
-        }
-        if widgets::secondary_button(ui, "导出").clicked() {
-            export_json(state, Path::new(&path), purpose, what);
-        }
-        if widgets::secondary_button(ui, "导入").clicked() {
-            import_json(state, Path::new(&path), purpose, what);
+        )
+        .changed();
+        ui.add_space(8.0);
+        if widgets::secondary_button(ui, "选择…").clicked() {
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_title(format!("选择{what} JSON 文件"))
+                .add_filter("JSON", &["json"])
+                .save_file()
+            {
+                *path = picked.to_string_lossy().into_owned();
+                changed = true;
+            }
         }
     });
+    changed
 }
 
 /// 导出元数据/附件 JSON 到文件。
@@ -931,6 +1010,7 @@ mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::preset::overview::render_overview;
     use ffmpegfreeui_rs_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)
@@ -1121,5 +1201,195 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(open, "无输入时教程窗口应保持打开");
+    }
+
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（布局几何断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// 在指定子页/内容宽度下渲染附加内容页，返回最后一帧文本几何。
+    fn render_extras_texts(tab: ExtrasTab, content_width: f32) -> Vec<(String, egui::Rect)> {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-extras-layout-{content_width}-{tab:?}"
+            ))),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TAB_ID), tab));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1600.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    fn find_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text == needle)
+            .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+            .1
+    }
+
+    /// 子页顺序与 3FUI `ModernTabControl1`（元数据 | 章节 | 附件）一致。
+    #[test]
+    fn extras_tab_order_matches_3fui() {
+        assert_eq!(
+            ExtrasTab::ALL.map(ExtrasTab::label),
+            ["元数据", "章节", "附件"]
+        );
+    }
+
+    /// 3FUI Panel1 单行：添加预制项(200) → 删除所选(100) → 全部清空(100) → 导出(70)
+    /// → 导入(70)；JSON 目标路径行在其下方（本实现补充）。
+    #[test]
+    fn metadata_toolbar_follows_3fui_button_order() {
+        let texts = render_extras_texts(ExtrasTab::Metadata, 734.0);
+        let labels = ["添加预制项", "删除所选", "全部清空", "导出", "导入"];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| find_rect(&texts, label))
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                "元数据工具条按钮应同行：{pair:?}"
+            );
+            assert!(
+                pair[1].left() > pair[0].right(),
+                "元数据工具条按钮顺序错误：{pair:?}"
+            );
+        }
+        let path_label = find_rect(&texts, "JSON 路径");
+        assert!(
+            path_label.top() > rects[0].bottom(),
+            "JSON 路径行应在工具条下一行"
+        );
+        assert_eq!(TABLE_ADD_WIDTH, 200.0);
+        assert_eq!(TABLE_BUTTON_WIDTH, 100.0);
+        assert_eq!(JSON_BUTTON_WIDTH, 70.0);
+    }
+
+    /// 3FUI Panel1：章节来源下拉(150) + 章节文件(Fill)+ 教程(70) 同一行。
+    #[test]
+    fn chapter_source_and_file_share_one_row() {
+        let texts = render_extras_texts(ExtrasTab::Chapter, 734.0);
+        let source = find_rect(&texts, "章节来源");
+        let file = find_rect(&texts, "章节文件");
+        let tutorial = find_rect(&texts, "教程");
+        let watermark = find_rect(&texts, "选择章节文件");
+        for (left, right) in [(source, file), (file, tutorial), (source, watermark)] {
+            assert!(
+                (right.center().y - left.center().y).abs() <= 2.0,
+                "章节行控件应同行：{left:?} vs {right:?}"
+            );
+        }
+        assert!(
+            source.left() < file.left() && file.left() < tutorial.left(),
+            "章节行顺序应为 来源 → 文件 → 教程"
+        );
+        assert!(
+            tutorial.right() <= 734.0 + 0.5,
+            "最小窗口下教程按钮被裁切：{tutorial:?}"
+        );
+        assert_eq!(CHAPTER_SOURCE_WIDTH, 150.0);
+        assert_eq!(CHAPTER_TUTORIAL_WIDTH, 70.0);
+    }
+
+    /// JSON 工具条按钮宽度/顺序（3FUI 删除 100/清空 100/导出 70/导入 70）。
+    #[test]
+    fn json_buttons_match_designer_widths_and_order() {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut buttons = None;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(800.0, 200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            buttons = Some(json_buttons(ui));
+                        });
+                    },
+                );
+            });
+            output.textures_delta.clear();
+        }
+        let buttons = buttons.expect("JSON 工具条应渲染");
+        for (label, response, width) in [
+            ("删除所选", &buttons.delete, TABLE_BUTTON_WIDTH),
+            ("全部清空", &buttons.clear, TABLE_BUTTON_WIDTH),
+            ("导出", &buttons.export, JSON_BUTTON_WIDTH),
+            ("导入", &buttons.import, JSON_BUTTON_WIDTH),
+        ] {
+            assert!(
+                (response.rect.width() - width).abs() <= 1.5,
+                "{label} 宽度应为 {width}，实际 {}",
+                response.rect.width()
+            );
+        }
+        let row = [
+            &buttons.delete,
+            &buttons.clear,
+            &buttons.export,
+            &buttons.import,
+        ];
+        for pair in row.windows(2) {
+            assert!(
+                (pair[1].rect.center().y - pair[0].rect.center().y).abs() <= 2.0,
+                "JSON 工具条按钮应同行"
+            );
+            assert!(
+                pair[1].rect.left() > pair[0].rect.right(),
+                "JSON 工具条按钮顺序错误"
+            );
+        }
     }
 }

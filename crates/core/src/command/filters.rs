@@ -1,4 +1,4 @@
-//! 3FUI 内置滤镜构造器（Task 11）。
+//! 3FUI 内置滤镜构造器。
 //!
 //! 每个构造器直接返回 ffmpeg 滤镜片段（`Option<String>`，未配置/未选择 → `None`），
 //! 公式逐项对齐 3FUI v6.2.42 的 `预设区段_画面帧_v6.vb`、`预设区段_画面效果字幕_v6.vb`、
@@ -1689,7 +1689,7 @@ mod tests {
             assert!(subtitle_color_is_set(&color), "5 条件任一命中即视为已设置");
         }
 
-        // A-13：已设置=false 但 R<>0 时仍写颜色样式。
+        // 已设置=false 但 R<>0 时仍写颜色样式。
         let mut preset = base();
         preset.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
         preset.subtitle_source = SubtitleSource::EmbeddedStream;

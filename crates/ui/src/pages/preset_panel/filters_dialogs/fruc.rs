@@ -6,7 +6,7 @@ use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 
-use super::{filter_preview, hint, master_switch, FilterDialogKind};
+use super::{group_block, hint, master_switch, record_layout};
 
 /// 3FUI `MCB_目标帧率.Items`（首项为空，可编辑）。
 const TARGET_FPS_OPTIONS: &[&str] = &["", "source_fps*2", "48", "60", "120"];
@@ -28,31 +28,23 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 可编辑下拉：文本输入保留 3FUI `ModernComboBox.Text` 的自由输入语义，
-/// 下拉候选与 3FUI `Items` 逐项一致（首项为空）。
-fn editable_option_row(
+/// 下拉候选与 3FUI `Items` 逐项一致（首项为空）；`water` 对应 Designer `WaterText`。
+fn editable_option(
     ui: &mut egui::Ui,
-    label: &'static str,
-    param: &'static str,
+    id: &'static str,
     value: &mut String,
     options: &'static [&'static str],
-) {
-    widgets::labeled_row(ui, widgets::RowLabel::new(label).param(param), |ui| {
-        widgets::text_field(ui, ("filter-dialog-fruc", label), value, "", 160.0);
-        egui::ComboBox::from_id_salt(("filter-dialog-fruc-options", label))
-            .selected_text("▾")
-            .width(20.0)
-            .show_ui(ui, |ui| {
-                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                for option in options {
-                    if ui.selectable_label(value == option, *option).clicked() {
-                        *value = (*option).to_owned();
-                    }
-                }
-            });
-    });
+    water: &'static str,
+) -> egui::Response {
+    let options: Vec<String> = options.iter().map(|option| (*option).to_owned()).collect();
+    widgets::editable_combo(ui, id, value, &options, 150.0, water).response
 }
 
 /// 渲染 NV FRUC 弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_插帧_NV_FRUC.Designer.vb`）：总开关 →
+/// 目标帧率（150×32）→ 质量和速度（150×32）→ 网格大小（150×32）；
+/// 「要使用此滤镜，必须设定 Vulkan 处理流程」为 `Dock=Bottom` 提示，位于内容末尾。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = is_enabled(preset);
     if master_switch(
@@ -63,40 +55,47 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            hint(ui, "要使用此滤镜，必须设定 Vulkan 处理流程");
-            widgets::param_group_title(ui, "目标帧率   然后就不要在其他地方设置帧率了");
-            editable_option_row(
-                ui,
-                "目标帧率",
-                "fps=",
-                &mut preset.video_nv_fruc_target_fps,
-                TARGET_FPS_OPTIONS,
-            );
-            widgets::param_group_title(ui, "质量和速度   越慢质量越好，越快质量越差");
-            editable_option_row(
-                ui,
-                "质量和速度",
-                "perf=",
-                &mut preset.video_nv_fruc_quality_speed,
-                QUALITY_SPEED_OPTIONS,
-            );
-            widgets::param_group_title(
-                ui,
-                "网格大小   单位：像素矩形边长。网格越小质量越高，同时越吃显存",
-            );
-            editable_option_row(
-                ui,
-                "网格大小",
-                "grid=",
-                &mut preset.video_nv_fruc_grid_size,
-                GRID_SIZE_OPTIONS,
-            );
-        });
+        group_block(ui, "目标帧率", "然后就不要在其他地方设置帧率了");
+        let response = editable_option(
+            ui,
+            "dialog-fruc-target-fps",
+            &mut preset.video_nv_fruc_target_fps,
+            TARGET_FPS_OPTIONS,
+            "fps=",
+        );
+        record_layout("combo", "目标帧率", Some(150.0), &response);
+
+        group_block(ui, "质量和速度", "越慢质量越好，越快质量越差");
+        let response = widgets::combo_field(
+            ui,
+            "dialog-fruc-quality-speed",
+            &mut preset.video_nv_fruc_quality_speed,
+            QUALITY_SPEED_OPTIONS,
+            150.0, // Designer `MCB_质量和速度` 150×32。
+            None,
+        )
+        .response;
+        record_layout("combo", "质量和速度", Some(150.0), &response);
+
+        group_block(
+            ui,
+            "网格大小",
+            "单位：像素矩形边长。网格越小质量越高，同时越吃显存",
+        );
+        let response = widgets::combo_field(
+            ui,
+            "dialog-fruc-grid-size",
+            &mut preset.video_nv_fruc_grid_size,
+            GRID_SIZE_OPTIONS,
+            150.0, // Designer `MCB_网格大小` 150×32。
+            None,
+        )
+        .response;
+        record_layout("combo", "网格大小", Some(150.0), &response);
+
+        hint(ui, "要使用此滤镜，必须设定 Vulkan 处理流程");
     });
-    filter_preview(ui, preset, FilterDialogKind::Fruc);
 }
 
 #[cfg(test)]
@@ -111,6 +110,32 @@ mod tests {
         assert_eq!(TARGET_FPS_OPTIONS, &["", "source_fps*2", "48", "60", "120"]);
         assert_eq!(QUALITY_SPEED_OPTIONS, &["", "slow", "medium", "fast"]);
         assert_eq!(GRID_SIZE_OPTIONS, &["", "auto", "1", "2", "4", "8"]);
+    }
+
+    #[test]
+    fn layout_matches_3fui_control_order_and_widths() {
+        // Designer：总开关 → 目标帧率 150 → 质量和速度 150 → 网格大小 150；
+        // Vulkan 流程提示为 Dock=Bottom，渲染在末尾。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_nv_fruc_target_fps = "60".to_owned();
+        let trace = tests_support::trace(FilterDialogKind::Fruc, &mut preset, 584.0);
+        assert_eq!(
+            tests_support::summary(&trace),
+            vec![
+                (
+                    "switch",
+                    "插帧总开关 / 勾选才会使用 / 至少需要 RTX30 显卡".to_owned(),
+                    None
+                ),
+                ("heading", "目标帧率".to_owned(), None),
+                ("combo", "目标帧率".to_owned(), Some(150)),
+                ("heading", "质量和速度".to_owned(), None),
+                ("combo", "质量和速度".to_owned(), Some(150)),
+                ("heading", "网格大小".to_owned(), None),
+                ("combo", "网格大小".to_owned(), Some(150)),
+            ]
+        );
     }
 
     #[test]

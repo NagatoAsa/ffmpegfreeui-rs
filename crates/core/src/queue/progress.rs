@@ -1,4 +1,4 @@
-//! ffmpeg 进度解析与展示公式（Task 21）。
+//! ffmpeg 进度解析与展示公式。
 //!
 //! 逐条复刻 3FUI `编码进度_v6`（`功能/编码进度_v6.vb`）：
 //! - 老式 stderr stats 行（`frame=... time=... size=... bitrate=... speed=...`）；
@@ -6,8 +6,8 @@
 //! - `Duration:` 兜底获取媒体总时长；
 //! - 百分比 clamp、ETA 上下限、输出大小/预估大小、效率/质量/比特率的显示公式。
 //!
-//! 正则与公式原样对应 VB（见 `项目设计说明` §4），不要随意简化。
-//! 面向 Task 23 引擎的用法：
+//! 正则与公式原样对应 VB，不要随意简化。
+//! 面向队列引擎的用法：
 //! 1. 每阶段创建新解析器并 `set_effective_total(calculate_effective_total(...))`；
 //! 2. 读到的每行文本先 `parse_line`（进度），再用 [`is_progress_line`] 判断日志类别。
 
@@ -137,7 +137,7 @@ impl<'a> ClipInfo<'a> {
         Self { method, start, end }
     }
 
-    /// 由 3FUI 兼容预设构造（Task 23 引擎 / 参数总览使用）。
+    /// 由 3FUI 兼容预设构造（引擎 / 参数总览使用）。
     pub fn from_preset(preset: &'a PresetV6) -> Self {
         let method = match preset.clip_method {
             EditMethod::UnknownMethod => ClipMethod::Unknown,

@@ -243,7 +243,7 @@ struct PdhSnapshot {
     dedicated_used: BTreeMap<u64, u64>,
     /// 共享显存占用（按 LUID）。
     ///
-    /// M1 的 [`GpuReading`] 还没有共享显存字段，这里保留采样结果供后续 UI 扩展，
+    /// [`GpuReading`] 还没有共享显存字段，这里保留采样结果供后续 UI 扩展，
     /// 因此当前没有读取方。
     #[allow(dead_code)]
     shared_used: BTreeMap<u64, u64>,
@@ -361,7 +361,7 @@ impl PdhQuery {
                 Ok(dedicated) => {
                     snapshot.dedicated_used = dedicated;
                     if let Some(shared_counter) = self.adapter_shared {
-                        // 共享显存当前只采样、不映射到 `GpuReading`（M1 无该字段）。
+                        // 共享显存当前只采样、不映射到 `GpuReading`（当前无该字段）。
                         if let Ok(shared) = collect_memory_usage(shared_counter) {
                             snapshot.shared_used = shared;
                         }
@@ -384,7 +384,7 @@ impl Drop for PdhQuery {
     }
 }
 
-/// 按进程采样 `\GPU Engine(*)\Utilization Percentage` 的常驻 PDH 查询（基准测试 C05）。
+/// 按进程采样 `\GPU Engine(*)\Utilization Percentage` 的常驻 PDH 查询（基准测试）。
 ///
 /// 与 [`GpuSampler`] 用同一个计数器路径，但**保持独立查询**：整卡采样与逐进程采样
 /// 的采集节奏互不影响（PDH 百分比依赖两次采集的间隔，混用会互相拉低口径）。
@@ -808,7 +808,7 @@ fn read_nvml(nvml: &Nvml, device_index: u32) -> NvmlMetrics {
 
 /// 按「NVIDIA 适配器出现顺序」映射 NVML 设备索引。
 ///
-/// **M1 近似**：多 N 卡时 DXGI 与 NVML 的枚举顺序一般一致（都按 PCI 拓扑），所以
+/// **近似假设**：多 N 卡时 DXGI 与 NVML 的枚举顺序一般一致（都按 PCI 拓扑），所以
 /// 这里按出现顺序对齐；后续应改用 `Nvml::pci_bus_id` 与 DXGI 的 PCI BDF 精确对齐
 /// （需要给 `GpuAdapterInfo` 增加 BDF 字段），避免特殊平台顺序不一致。超出
 /// `device_count` 的适配器不映射（相关指标标 `Unsupported`）。
@@ -943,7 +943,7 @@ impl GpuSampler {
         } else {
             None
         };
-        // NVML 设备索引 → NVIDIA 适配器出现顺序（M1 近似，见 `assign_nvml_indices`）。
+        // NVML 设备索引 → NVIDIA 适配器出现顺序（近似假设，见 `assign_nvml_indices`）。
         if let Some(nvml) = &nvml {
             assign_nvml_indices(&mut adapters, nvml.device_count());
         }

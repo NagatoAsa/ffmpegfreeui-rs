@@ -1,4 +1,4 @@
-//! UI 应用入口与主窗口外壳（Task 24）。
+//! UI 应用入口与主窗口外壳。
 //!
 //! 组成：
 //! - 窗口引导：默认自绘标题栏（Wayland / X11 一致；可在设置或
@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::settings::{
-    DataPaths, LinuxBackend, NoticeSnoozeSpan, SystemStateWhileRunning, WindowChromeMode,
+    DataPaths, LinuxBackend, NoticeSnoozeSpan, PathSettings, SystemStateWhileRunning,
+    WindowChromeMode,
 };
 use ffmpegfreeui_rs_platform::ffmpeg;
 use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
@@ -26,7 +27,7 @@ use ffmpegfreeui_rs_platform::power::{self, PowerMode};
 use crate::background::Background;
 use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
 use crate::screenshot::ScreenshotHarness;
-use crate::state::{AppState, NavEntry, PlatformBackend, PreparedFile};
+use crate::state::{AppState, FfmpegPathOverrides, NavEntry, PlatformBackend, PreparedFile};
 use crate::widgets;
 
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
@@ -71,6 +72,27 @@ pub fn run_app_with_options(
     screenshot: Option<PathBuf>,
     page: Option<String>,
     fullscreen: bool,
+) -> eframe::Result<()> {
+    run_app_with_session_options(
+        data_dir,
+        screenshot,
+        page,
+        fullscreen,
+        FfmpegPathOverrides::default(),
+    )
+}
+
+/// 启动 UI（带会话级 ffmpeg 路径覆盖）。
+///
+/// `path_overrides` 来自 CLI `--ffmpeg/--ffprobe/--ffplay`：只影响本次运行，
+/// **不写入 `Settings.json`**；未覆盖项沿用设置值。能力探测、播放器与队列热重载
+/// 都使用合并后的会话路径，因此 UI 重新加载设置也不会丢失覆盖。
+pub fn run_app_with_session_options(
+    data_dir: PathBuf,
+    screenshot: Option<PathBuf>,
+    page: Option<String>,
+    fullscreen: bool,
+    path_overrides: FfmpegPathOverrides,
 ) -> eframe::Result<()> {
     // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按 3FUI 客户区 1184×661。
     let screenshot_mode = screenshot.is_some();
@@ -182,8 +204,14 @@ pub fn run_app_with_options(
         "ffmpegfreeui-rs",
         options,
         Box::new(move |creation| {
+            // 发布本次运行的真实 ffmpeg 路径（设置 + CLI 会话覆盖，优先于 PATH 探测）。
+            // 供拿不到 AppState 的弹窗/后台使用（例如画面区域预览的截帧）。
+            publish_runtime_ffmpeg_paths(&path_overrides.merged(&startup_settings.paths));
+
             // 数据目录：main.rs 传入的是 `DataPaths::root`。
-            let mut state = AppState::new(paths, startup_settings);
+            // 会话级 CLI 路径覆盖随状态带入，能力探测/播放器不重新读磁盘设置，避免丢失覆盖。
+            let mut state =
+                AppState::new(paths, startup_settings).with_ffmpeg_path_overrides(path_overrides);
             state.platform_backend = platform_backend;
             if let Some(page_id) = page.as_deref() {
                 if !state.apply_page_id(page_id) {
@@ -192,7 +220,7 @@ pub fn run_app_with_options(
             }
             state.screenshot = screenshot.clone();
 
-            // 字体：捆绑 HarmonyOS Sans SC + 设置「全局字体」（D-04 即时应用，启动时先按设置安装）。
+            // 字体：捆绑 HarmonyOS Sans SC + 设置「全局字体」（即时应用，启动时先按设置安装）。
             crate::theme::install_fonts(&creation.egui_ctx, &state.settings.ui.font);
             // 主题：按设置解析（System 读 egui-winit 的系统主题信号，缺省回退深色）。
             let mut theme =
@@ -216,9 +244,9 @@ pub fn run_app_with_options(
 struct WindowLaunchMode {
     /// 是否使用系统窗口装饰（3FUI fullscreen 强制无边框）。
     decorations: bool,
-    /// 是否以最大化启动（3FUI fullscreen = `WindowState.Maximized`）。
+    /// 是否以最大化启动(3FUI fullscreen = `WindowState.Maximized`)。
     maximized: bool,
-    /// 是否由 eframe 居中（3FUI `StartPosition=CenterScreen`）。
+    /// 是否由 eframe 居中(3FUI `StartPosition=CenterScreen`)。
     centered: bool,
 }
 
@@ -277,7 +305,7 @@ fn resolve_window_chrome(
     }
 }
 
-/// 解析 Linux 窗口后端：环境变量（`FFMPEGFREEUI_RS_BACKEND`）优先于设置。
+/// 解析 Linux 窗口后端：环境变量(`FFMPEGFREEUI_RS_BACKEND`)优先于设置。
 ///
 /// `Auto` 保持当前会话默认（有 Wayland 用 Wayland，否则 X11）；`X11` 会让启动代码
 /// 清掉 `WAYLAND_DISPLAY` 以走 XWayland（用户反馈：Wayland 原生模式无法拖拽文件）。
@@ -316,9 +344,9 @@ fn persist_settings(state: &mut AppState) -> bool {
     }
 }
 
-/// 把用户点「不再提示」的通知 key 写入设置（P1-C）；返回设置是否有变化。
+/// 把用户点「不再提示」的通知 key 写入设置；返回设置是否有变化。
 ///
-/// 持久化由调用方负责（[`persist_settings`]），避免在展示路径里重复保存。
+/// 持久化由调用方负责([`persist_settings`])，避免在展示路径里重复保存。
 fn apply_suppressed_notices(state: &mut AppState, keys: Vec<String>) -> bool {
     let mut changed = false;
     for key in keys {
@@ -354,7 +382,7 @@ fn apply_notice_guide_choice(
     }
 }
 
-/// 保存设置并在成功后把新设置下发到队列引擎（审计 D-16，无需重启）。
+/// 保存设置并在成功后把新设置下发到队列引擎（无需重启）。
 ///
 /// 队列桥以参数注入（`ui::app` 传全局 [`crate::pages::queue::bridge`]），便于单测验证
 /// 「保存成功才重载」「未安装桥时安全降级」两条路径。
@@ -370,7 +398,8 @@ fn save_settings(
         Some(anchor) => state.info_at(anchor, "设置已保存到 Settings.json"),
         None => state.info("设置已保存到 Settings.json"),
     }
-    crate::pages::settings::reload_queue_settings(queue_bridge, &state.settings);
+    // 队列热重载同样使用会话路径（CLI 覆盖优先）；保存的仍是未覆盖的设置。
+    crate::pages::settings::reload_queue_settings(queue_bridge, &state.session_settings());
 }
 
 /// 主应用：持有 UI 状态、背景、截图流程与后台事件/命令通道。
@@ -394,16 +423,16 @@ struct FfmpegFreeuiRsApp {
     system_chrome: bool,
     /// 系统标题栏标题是否已同步（`ViewportCommand::Title` 只发一次）。
     system_title_sent: bool,
-    /// 退出拦截流程状态（W3：三处关闭入口统一走 request_quit）。
+    /// 退出拦截流程状态（三处关闭入口统一走 request_quit）。
     quit_flow: QuitFlow,
     /// 是否已批准关闭（避免 `close_requested` 拦截自己发起的 Close）。
     allow_close: bool,
     /// 截图模式是否已把光标移到角落（避免鼠标悬停 tooltip 出现在截图里）。
     screenshot_cursor_parked: bool,
-    /// C5 审查：`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效（仅截图模式或
+    /// `FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效（仅截图模式或
     /// `--page preset-panel/stream-selector` 注入）。
     stream_selector_demo_allowed: bool,
-    /// C5 审查：普通运行忽略 DEMO env 时已记录一次日志（避免每帧重复）。
+    /// 普通运行忽略 DEMO env 时已记录一次日志（避免每帧重复）。
     stream_selector_demo_env_warned: bool,
     /// `close_requested` 去重门（logic/ui 两条路径共用）。
     close_gate: CloseRequestGate,
@@ -444,7 +473,7 @@ enum PowerAction {
     Shutdown,
 }
 
-/// 3FUI `有任务时系统保持状态选项`（0/1/2）→ 平台模式。
+/// 3FUI `有任务时系统保持状态选项`(0/1/2)→ 平台模式。
 fn power_mode_for(setting: SystemStateWhileRunning) -> PowerMode {
     match setting {
         SystemStateWhileRunning::PreventSleep => PowerMode::PreventSleep,
@@ -487,8 +516,8 @@ fn apply_power_action(action: PowerAction) -> Result<(), String> {
 ///
 /// 同一轮询还负责「有任务时系统保持状态」：按设置与运行/暂停任务数切换 inhibitor。
 ///
-/// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver()`；
-/// 队列状态通过 core-encoder 提供的全局 `QueueBridge`（`ui::pages::queue::bridge()`）获取。
+/// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver`；
+/// 队列状态通过 core-encoder 提供的全局 `QueueBridge`(`ui::pages::queue::bridge`)获取。
 /// 其它 AppEvent（启动参数/PanelPatch 通知）需由 app 侧扩展桥接口后再接入（见 task-25 报告遗留）。
 #[derive(Debug, Default)]
 struct QueueWatcher {
@@ -617,7 +646,7 @@ impl QueueWatcher {
     }
 }
 
-/// 退出拦截流程状态（W3：标题栏关闭 / ShutdownRequested / 窗口 close_requested 三处统一）。
+/// 退出拦截流程状态（标题栏关闭 / ShutdownRequested / 窗口 close_requested 三处统一）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum QuitFlow {
     /// 无退出请求进行中。
@@ -677,7 +706,7 @@ fn close_request_decision(
     }
 }
 
-/// D-23 内部事件分类：这些 app 事件只改变 UI 状态/退出流程，**不产生通知**。
+///  内部事件分类：这些 app 事件只改变 UI 状态/退出流程，**不产生通知**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuietInternalEvent {
     /// 剪辑区间面板补丁。
@@ -688,7 +717,7 @@ enum QuietInternalEvent {
     Shutdown,
 }
 
-/// 处理 D-23 内部事件：返回 `Some(kind)` 表示已消费且不产生通知。
+/// 处理 内部事件：返回 `Some(kind)` 表示已消费且不产生通知。
 fn apply_quiet_app_ui_event(
     state: &mut AppState,
     event: &crate::events::AppUiEvent,
@@ -735,7 +764,7 @@ enum QuitTransition {
     Cancel,
 }
 
-/// 确认退出后先立即保存队列；失败时提示可取消退出（3FUI `:151-158`）。
+/// 确认退出后先立即保存队列；失败时提示可取消退出(3FUI `:151-158`)。
 fn quit_transition(action: ConfirmAction, save_result: Result<(), String>) -> QuitTransition {
     match action {
         ConfirmAction::Quit => match save_result {
@@ -768,7 +797,7 @@ fn save_queue_failed_dialog(error: &str) -> crate::events::ConfirmDialog {
     }
 }
 
-/// C5 审查：`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效。
+/// `FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效。
 ///
 /// 只允许截图模式（`--screenshot`，`AppState::screenshot` 非空）或启动即
 /// `--page preset-panel/stream-selector` 的演示注入；普通运行必须忽略该环境变量。
@@ -782,8 +811,8 @@ fn stream_selector_demo_allowed(screenshot_mode: bool, startup_page: Option<&str
 
 /// 一级导航显示文本：编码队列有进行中任务（运行/暂停/断开）时显示 `编码队列 (N)`。
 ///
-/// 3FUI `FormMain_v6.vb:142-145`：`编码队列` 选项卡文本按 `获取进行中任务数量()` 追加计数
-/// （`Agent 智能体` 选项卡同理；本移植没有 Agent 智能体，故不显示）。审计 D-24。
+/// 3FUI `FormMain_v6.vb:142-145`：`编码队列` 选项卡文本按 `获取进行中任务数量` 追加计数
+/// （`Agent 智能体` 选项卡同理；本移植没有 Agent 智能体，故不显示）。。
 #[must_use]
 fn nav_label(page: crate::state::Page, running_or_paused: usize) -> String {
     if page == crate::state::Page::Queue && running_or_paused > 0 {
@@ -807,18 +836,15 @@ impl FfmpegFreeuiRsApp {
         // 系统监控线程（每 1s 采样一次；/proc 读取 + 可选 GPU 数据源，放在后台避免卡 UI）。
         spawn_monitor_thread(ui_tx.clone());
         // 启动即后台探测 ffmpeg（版本/编码器/滤镜/硬件加速）。
-        spawn_capability_probe(
-            ui_tx.clone(),
-            state.settings.paths.clone(),
-            executable_dir(),
-        );
+        // 能力探测使用合并后的会话路径（CLI 覆盖优先，未覆盖项保持设置值）。
+        spawn_capability_probe(ui_tx.clone(), state.session_paths(), executable_dir());
 
         let mut background = Background::new();
         background.set_opacity(0.55);
         background.set_dim(0.12);
         background.ensure_textures(&ctx);
 
-        // C5 审查：演示 env 只允许截图模式或 `--page preset-panel/stream-selector` 注入时生效，
+        // 演示 env 只允许截图模式或 `--page preset-panel/stream-selector` 注入时生效
         // 普通运行不再因环境变量被导航/弹窗（避免误触发演示窗口）。
         let stream_selector_demo_allowed =
             stream_selector_demo_allowed(screenshot.is_some(), startup_page.as_deref());
@@ -897,7 +923,7 @@ impl FfmpegFreeuiRsApp {
             .unwrap_or(0)
     }
 
-    /// 退出前立即保存编码队列（未接线时默认成功；app 适配层 W3-4 覆盖为真实保存）。
+    /// 退出前立即保存编码队列（未接线时默认成功；app 适配层 覆盖为真实保存）。
     fn save_queue_before_quit(&self) -> Result<(), String> {
         match crate::pages::queue::bridge() {
             Some(bridge) => bridge.save_queue_before_quit(),
@@ -950,13 +976,20 @@ impl FfmpegFreeuiRsApp {
     fn drain_events(&mut self) {
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
-                UiEvent::Notification { level, text } => self.state.notify(level, text),
+                UiEvent::Notification {
+                    level,
+                    text,
+                    anchor,
+                } => match anchor {
+                    Some(rect) => self.state.notify_at(level, rect, text),
+                    None => self.state.notify(level, text),
+                },
                 UiEvent::Capabilities {
                     paths,
                     capabilities,
                     error,
                 } => {
-                    // D-23：内部事件（探测完成/失败）不再进入通知，仅更新页面状态/错误字段。
+                    // 内部事件（探测完成/失败）不再进入通知，仅更新页面状态/错误字段。
                     apply_capability_event(&mut self.state, paths, capabilities, error);
                 }
                 UiEvent::SystemSample(sample) => self.state.sample = Some(sample),
@@ -974,12 +1007,19 @@ impl FfmpegFreeuiRsApp {
                         self.state.capabilities_probing = true;
                         spawn_capability_probe(
                             self.ui_tx.clone(),
-                            self.state.settings.paths.clone(),
+                            self.state.session_paths(),
                             executable_dir(),
                         );
                     }
                 }
-                UiCommand::Notify { level, text } => self.state.notify(level, text),
+                UiCommand::Notify {
+                    level,
+                    text,
+                    anchor,
+                } => match anchor {
+                    Some(rect) => self.state.notify_at(level, rect, text),
+                    None => self.state.notify(level, text),
+                },
                 UiCommand::SaveSettings => {
                     save_settings(&mut self.state, crate::pages::queue::bridge());
                 }
@@ -987,10 +1027,10 @@ impl FfmpegFreeuiRsApp {
         }
     }
 
-    /// 消费 app 侧事件桥（`UiEventSink`）：通知 / 剪辑区间补丁 / 启动参数 / 退出请求。
+    /// 消费 app 侧事件桥(`UiEventSink`)：通知 / 剪辑区间补丁 / 启动参数 / 退出请求。
     fn drain_app_ui_events(&mut self, ctx: &egui::Context) {
         for event in crate::events::drain_ui_events() {
-            // D-23：内部事件（启动参数/PanelPatch/后端退出）不产生通知。
+            // 内部事件（启动参数/PanelPatch/后端退出）不产生通知。
             if let Some(kind) = apply_quiet_app_ui_event(&mut self.state, &event) {
                 if kind == QuietInternalEvent::Shutdown {
                     self.request_quit(ctx);
@@ -1024,7 +1064,7 @@ impl FfmpegFreeuiRsApp {
         }
     }
 
-    /// 处理拖入窗口的文件：追加到「准备文件」列表（Task 26 页面使用）。
+    /// 处理拖入窗口的文件：追加到「准备文件」列表（页面使用）。
     ///
     /// 可视化媒体流选择器打开时，拖放归选择器消费（3FUI 选择器绑定窗体/控件拖放）。
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1181,7 +1221,7 @@ impl FfmpegFreeuiRsApp {
                     actions.push(TitlebarAction::ToggleMaximize);
                 }
 
-                // C6：窗口边框 token（LakeUI ThisIsYourWindow.BorderColor / BorderInactiveColor）。
+                // 窗口边框 token(LakeUI ThisIsYourWindow.BorderColor / BorderInactiveColor)。
                 ui.painter().hline(
                     rect.x_range(),
                     rect.bottom() - 0.5,
@@ -1198,7 +1238,7 @@ impl FfmpegFreeuiRsApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 TitlebarAction::Close => {
-                    // W3：统一走 request_quit（有运行/暂停任务先确认，再保存队列/设置）。
+                    // 统一走 request_quit（有运行/暂停任务先确认，再保存队列/设置）。
                     self.request_quit(&ctx);
                 }
             }
@@ -1209,7 +1249,7 @@ impl FfmpegFreeuiRsApp {
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let theme = self.state.theme;
         let filter = self.state.nav_filter.clone();
-        // D-24：编码队列导航项按 3FUI `FormMain_v6.vb:142-145` 追加进行中任务数量。
+        // 编码队列导航项按 3FUI `FormMain_v6.vb:142-145` 追加进行中任务数量。
         let running_or_paused = self.running_or_paused_tasks();
         egui::Panel::left("ffmpegfreeui-rs-sidebar")
             .exact_size(theme.sidebar_width)
@@ -1301,7 +1341,7 @@ impl FfmpegFreeuiRsApp {
     /// 任务日志/查看参数仅在 `--page queue-log|queue-view-params` 的演示态渲染；
     /// 媒体流选择器在 `AppState::stream_selector.open` 时每帧渲染（跨页面保持）。
     /// `FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 仅截图模式或 `--page preset-panel/stream-selector`
-    /// 注入时生效（C5 审查：普通运行忽略并记录一次），自动注入多轨演示数据并打开。
+    /// 注入时生效（普通运行忽略并记录一次），自动注入多轨演示数据并打开。
     fn show_demo_windows(&mut self, ctx: &egui::Context) {
         if !self.state.stream_selector.demo_injected
             && std::env::var("FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO")
@@ -1333,7 +1373,7 @@ impl FfmpegFreeuiRsApp {
 
     /// 浮层：通知、确认模态、拖放提示。
     fn show_overlays(&mut self, ctx: &egui::Context) {
-        // P1-C：用户点「不再提示」→ 写入设置并静默持久化（失败时才提示错误）。
+        // 用户点「不再提示」→ 写入设置并静默持久化（失败时才提示错误）。
         let suppressed_notices = widgets::show_notifications(ctx, &mut self.state.notifications);
         if apply_suppressed_notices(&mut self.state, suppressed_notices) {
             persist_settings(&mut self.state);
@@ -1525,7 +1565,7 @@ impl eframe::App for FfmpegFreeuiRsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(egui::pos2(4.0, 4.0)));
         }
 
-        // W3：先处理窗口关闭请求（取消关闭 + 退出确认），再渲染本帧。
+        // 先处理窗口关闭请求（取消关闭 + 退出确认），再渲染本帧。
         self.handle_close_request(&ctx);
 
         // 缩放/动画/主题模式/系统主题变化时重新解析并应用主题。
@@ -1566,6 +1606,10 @@ impl eframe::App for FfmpegFreeuiRsApp {
         self.show_overlays(&ctx);
         self.show_demo_windows(&ctx);
 
+        // 键盘焦点可见：egui 默认不绘制键盘焦点框，这里在所有浮层之后为当前焦点控件补一个
+        // 2px 强调色焦点环（Foreground 层、不参与交互、不抢焦点）。
+        crate::widgets::paint_keyboard_focus_ring(&ctx, &self.state.theme);
+
         // 截图模式：渲染稳定后截图并退出；普通模式周期性重绘以接收监控事件。
         if self.screenshot.is_active() {
             self.screenshot.tick(&ctx);
@@ -1596,7 +1640,7 @@ enum WindowButton {
     Close,
 }
 
-/// 应用 ffmpeg 能力探测结果（D-23：内部事件不产生 Notification，仅更新状态/错误字段）。
+/// 应用 ffmpeg 能力探测结果（内部事件不产生 Notification，仅更新状态/错误字段）。
 fn apply_capability_event(
     state: &mut AppState,
     paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
@@ -1612,6 +1656,11 @@ fn apply_capability_event(
     } else {
         None
     };
+    // 发布/清除本次运行的运行时路径：拿不到 AppState 的弹窗（画面区域预览等）读取同一份结果。
+    match &paths {
+        Some(paths) => crate::state::install_runtime_ffmpeg_paths(paths.clone()),
+        None => crate::state::clear_runtime_ffmpeg_paths(),
+    }
     state.capabilities_probing = false;
     state.ffmpeg_paths = paths;
     state.capabilities = capabilities;
@@ -1624,7 +1673,7 @@ fn apply_capability_event(
 /// 标题栏图标矩形：3FUI `IconSize=24`、`IconPadding=4,0,0,0`，绝对 x = CaptionPadding 5 + 4 = 9。
 ///
 /// 注意 `rect` 是标题栏 Panel 内容区（已扣掉 frame 的 CaptionPadding），这里只加 IconPadding，
-/// 避免把 CaptionPadding 加两次（U1 审计 bug：图标实测 x=14）。
+/// 避免把 CaptionPadding 加两次（U1 bug：图标实测 x=14）。
 #[must_use]
 fn caption_icon_rect(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(
@@ -1848,6 +1897,24 @@ fn executable_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 解析并发布本次运行的 ffmpeg 路径（启动时与能力探测共用；含 CLI 会话覆盖）。
+///
+/// 发布到 [`crate::state::runtime_ffmpeg_paths`]：没有 `AppState` 的页面/弹窗
+/// （例如画面区域预览）应优先读取它，而不是重新按 `DataPaths::resolve(None)` 猜目录。
+fn publish_runtime_ffmpeg_paths(path_settings: &PathSettings) -> Option<ffmpeg::FfmpegPaths> {
+    match ffmpeg::resolve(path_settings, &executable_dir()) {
+        Ok(paths) => {
+            crate::state::install_runtime_ffmpeg_paths(paths.clone());
+            Some(paths)
+        }
+        Err(error) => {
+            eprintln!("[ffmpegfreeui-rs][警告] UI 启动解析 ffmpeg 失败：{error}");
+            crate::state::clear_runtime_ffmpeg_paths();
+            None
+        }
+    }
+}
+
 /// 后台系统监控线程（每 1s 采样一次，发送 [`UiEvent::SystemSample`]）。
 fn spawn_monitor_thread(tx: Sender<UiEvent>) {
     std::thread::spawn(move || {
@@ -1857,7 +1924,7 @@ fn spawn_monitor_thread(tx: Sender<UiEvent>) {
             if tx.send(UiEvent::SystemSample(sample)).is_err() {
                 break;
             }
-            // 3FUI 标题栏 CPU/RAM 为进程级（MainAppUsageCounter）；Linux 用 /proc 采样本进程。
+            // 3FUI 标题栏 CPU/RAM 为进程级(MainAppUsageCounter)；Linux 用 /proc 采样本进程。
             let process = monitor.sample_process(std::process::id());
             if tx.send(UiEvent::ProcessSample(process)).is_err() {
                 break;
@@ -2035,9 +2102,11 @@ mod tests {
 
     #[test]
     fn capability_events_do_not_create_notifications() {
+        // 运行时 ffmpeg 路径是进程级全局状态，本测试与相关测试需串行。
+        let _guard = crate::state::runtime_ffmpeg_test_lock();
         let mut state = test_state();
         apply_capability_event(&mut state, None, None, Some("未找到 ffmpeg".to_owned()));
-        assert!(state.notifications.is_empty(), "D-23：探测失败不得弹通知");
+        assert!(state.notifications.is_empty(), "探测失败不得弹通知");
         // 3FUI 6.6.2：探测失败给出可免打扰的新手引导（不是通知）。
         let guide = state.notice_guide.as_ref().expect("应显示 ffmpeg 缺失引导");
         assert_eq!(guide.key, crate::events::ERROR_GUIDE_FFMPEG_MISSING_KEY);
@@ -2183,7 +2252,7 @@ mod tests {
 
     #[test]
     fn fullscreen_launch_is_borderless_maximized_not_exclusive() {
-        // D-31：3FUI `ApplicationEvents.vb:52-55` 的 fullscreen 是无边框 + 最大化。
+        // 3FUI `ApplicationEvents.vb:52-55` 的 fullscreen 是无边框 + 最大化。
         let mode = window_launch_mode(true, false, true);
         assert!(
             !mode.decorations,
@@ -2220,7 +2289,7 @@ mod tests {
 
     #[test]
     fn nav_label_appends_running_queue_count() {
-        // D-24：3FUI `FormMain_v6.vb:142-145` 给「编码队列」选项卡追加进行中任务数量；
+        // 3FUI `FormMain_v6.vb:142-145` 给「编码队列」选项卡追加进行中任务数量；
         // Agent 智能体在本移植不存在，因此不显示该计数。
         assert_eq!(nav_label(Page::Queue, 0), "编码队列");
         assert_eq!(nav_label(Page::Queue, 3), "编码队列 (3)");
@@ -2274,7 +2343,7 @@ mod tests {
 
     #[test]
     fn suppressed_notice_keys_are_written_persisted_and_deduplicated() {
-        // P1-C：点「不再提示」返回的 key → 写入设置 → 静默持久化；重复 key 不重复保存。
+        // 点「不再提示」返回的 key → 写入设置 → 静默持久化；重复 key 不重复保存。
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -2320,7 +2389,7 @@ mod tests {
 
     #[test]
     fn save_settings_success_reloads_queue_bridge_and_failure_does_not() {
-        // 审查 W3-3 Minor：SaveSettings 成功 → 下发 QueueWiring::reload_settings；
+        // SaveSettings 成功 → 下发 QueueWiring::reload_settings
         // 保存失败（磁盘/目录错误）不下发。
         use crate::pages::queue::{QueueBridge, QueueUiCommand, QueueUiSnapshot};
         use ffmpegfreeui_rs_core::settings::FailedOutputDelete;
@@ -2561,7 +2630,7 @@ mod tests {
 
     #[test]
     fn close_request_decision_cancels_and_prompts_or_allows() {
-        // 无退出流程时：取消关闭并开始确认流程（W3 新增 CancelClose）。
+        // 无退出流程时：取消关闭并开始确认流程（新增 CancelClose）。
         assert_eq!(
             close_request_decision(QuitFlow::Idle, false, false),
             CloseRequestDecision::CancelAndPrompt
@@ -2694,7 +2763,7 @@ mod tests {
 
     #[test]
     fn stream_selector_demo_env_only_allowed_in_screenshot_or_injected_page() {
-        // C5 审查：普通运行（无截图、无 --page 注入）必须忽略 FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO。
+        // 普通运行（无截图、无 --page 注入）必须忽略 FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO。
         assert!(!stream_selector_demo_allowed(false, None));
         assert!(!stream_selector_demo_allowed(false, Some("start")));
         assert!(!stream_selector_demo_allowed(
@@ -2814,5 +2883,170 @@ mod tests {
             resolve_linux_backend(LinuxBackend::Wayland, Some("bogus")),
             LinuxBackend::Wayland
         );
+    }
+
+    /// CLI 路径覆盖必须真正作用于 ffmpeg 解析（优先于设置路径），且不改设置本体。
+    #[cfg(unix)]
+    #[test]
+    fn session_path_overrides_take_priority_in_ffmpeg_resolution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-override-resolution-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let override_ffmpeg = root.join("ffmpeg-override");
+        let override_ffprobe = root.join("ffprobe-override");
+        for path in [&override_ffmpeg, &override_ffprobe] {
+            std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("写覆盖可执行文件");
+            let mut permissions = std::fs::metadata(path).expect("元数据").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).expect("设置可执行权限");
+        }
+        // 设置里的路径不存在：若覆盖不生效，解析会失败。
+        let settings_ffmpeg = root.join("settings-ffmpeg");
+        let mut settings = Settings::default();
+        settings.paths.ffmpeg = settings_ffmpeg.to_string_lossy().into_owned();
+        settings.paths.ffprobe = settings_ffmpeg.to_string_lossy().into_owned();
+
+        let state = AppState::new(DataPaths::from_root(&root), settings)
+            .with_ffmpeg_path_overrides(FfmpegPathOverrides::new(
+                Some(override_ffmpeg.clone()),
+                Some(override_ffprobe.clone()),
+                None,
+            ));
+        let resolved = ffmpegfreeui_rs_platform::ffmpeg::resolve(&state.session_paths(), &root)
+            .expect("会话覆盖路径应可解析");
+        assert_eq!(
+            resolved.ffmpeg, override_ffmpeg,
+            "ffmpeg 覆盖优先于设置路径"
+        );
+        assert_eq!(
+            resolved.ffprobe, override_ffprobe,
+            "ffprobe 覆盖优先于设置路径"
+        );
+        // 设置本体未被覆盖改写（保存设置不会持久化覆盖）。
+        assert_eq!(
+            state.settings.paths.ffmpeg,
+            settings_ffmpeg.to_string_lossy()
+        );
+        assert_eq!(
+            state.settings.paths.ffprobe,
+            settings_ffmpeg.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 保存设置不得把会话级 CLI 路径覆盖写入 `Settings.json`。
+    #[test]
+    fn save_settings_does_not_persist_session_path_overrides() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-override-save-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default())
+            .with_ffmpeg_path_overrides(FfmpegPathOverrides::new(
+                Some(PathBuf::from("/cli/ffmpeg")),
+                Some(PathBuf::from("/cli/ffprobe")),
+                None,
+            ));
+        // 修改一个与路径无关的设置，确保保存确实发生。
+        state.settings.queue.concurrency = 3;
+
+        save_settings(&mut state, None);
+        assert!(
+            state.data.settings_file.is_file(),
+            "保存成功后应写入 Settings.json"
+        );
+        let saved = state.data.load_or_default();
+        assert!(
+            saved.paths.ffmpeg.is_empty(),
+            "会话覆盖不得持久化：{:?}",
+            saved.paths.ffmpeg
+        );
+        assert!(saved.paths.ffprobe.is_empty(), "会话覆盖不得持久化");
+        assert_eq!(saved.queue.concurrency, 3, "其它设置应正常保存");
+        assert_eq!(
+            state.session_paths().ffmpeg,
+            "/cli/ffmpeg",
+            "内存中的会话覆盖仍生效"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 能力探测结果发布为运行时 ffmpeg 路径；失败时清除，避免弹窗用过期路径。
+    #[test]
+    fn capability_events_publish_and_clear_runtime_ffmpeg_paths() {
+        let _guard = crate::state::runtime_ffmpeg_test_lock();
+        let mut state = test_state();
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: PathBuf::from("/opt/session-ffmpeg"),
+            ffprobe: PathBuf::from("/opt/session-ffprobe"),
+            ffplay: None,
+        };
+        apply_capability_event(&mut state, Some(paths.clone()), None, None);
+        assert_eq!(
+            crate::state::runtime_ffmpeg_executable(),
+            Some(PathBuf::from("/opt/session-ffmpeg")),
+            "探测成功应发布运行时 ffmpeg 路径"
+        );
+        assert_eq!(crate::state::runtime_ffmpeg_paths(), Some(paths));
+
+        apply_capability_event(&mut state, None, None, Some("未找到 ffmpeg".to_owned()));
+        assert!(
+            crate::state::runtime_ffmpeg_paths().is_none(),
+            "探测失败应清除运行时路径"
+        );
+    }
+
+    /// UI 启动发布运行时路径：必须来自“设置 + 会话覆盖”（供画面区域预览等弹窗使用）。
+    #[cfg(unix)]
+    #[test]
+    fn startup_publishes_runtime_ffmpeg_paths_from_session_settings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::state::runtime_ffmpeg_test_lock();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-runtime-publish-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let ffmpeg = root.join("session-ffmpeg");
+        let ffprobe = root.join("session-ffprobe");
+        for path in [&ffmpeg, &ffprobe] {
+            std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("写可执行文件");
+            let mut permissions = std::fs::metadata(path).expect("元数据").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).expect("设置可执行权限");
+        }
+        let path_settings = PathSettings {
+            ffmpeg: ffmpeg.to_string_lossy().into_owned(),
+            ffprobe: ffprobe.to_string_lossy().into_owned(),
+            ..PathSettings::default()
+        };
+        let resolved = publish_runtime_ffmpeg_paths(&path_settings).expect("应解析成功");
+        assert_eq!(resolved.ffmpeg, ffmpeg);
+        assert_eq!(
+            crate::state::runtime_ffmpeg_executable(),
+            Some(ffmpeg.clone()),
+            "启动发布后弹窗可读取同一份运行时 ffmpeg 路径"
+        );
+        crate::state::clear_runtime_ffmpeg_paths();
+        assert!(crate::state::runtime_ffmpeg_executable().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

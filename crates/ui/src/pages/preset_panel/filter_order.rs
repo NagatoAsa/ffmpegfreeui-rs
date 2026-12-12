@@ -46,6 +46,56 @@ fn is_directly_editable(item: &FilterOrderItem) -> bool {
     item.is_custom && item.allow_edit
 }
 
+/// 3FUI `Form_v6_参数面板_滤镜排序.Panel1` 的按钮宽度：
+/// `MB_添加自定义视频滤镜`/`MB_添加自定义音频滤镜` 160、`MB_删除滤镜` 100（间隔 10）。
+const ADD_FILTER_BUTTON_WIDTH: f32 = 160.0;
+const DELETE_FILTER_BUTTON_WIDTH: f32 = 100.0;
+const FILTER_TOOLBAR_GAP: f32 = 10.0;
+
+/// 滤镜排序工具栏的一帧响应（顺序与 3FUI 一致；上移/下移为键盘可达的补充入口）。
+struct FilterToolbarResponses {
+    /// 添加自定义视频滤镜。
+    add_video: egui::Response,
+    /// 添加自定义音频滤镜。
+    add_audio: egui::Response,
+    /// 删除滤镜。
+    delete: egui::Response,
+    /// 上移选中项（拖拽替代，键盘/无障碍入口）。
+    up: egui::Response,
+    /// 下移选中项（拖拽替代，键盘/无障碍入口）。
+    down: egui::Response,
+}
+
+/// 工具栏：添加视频滤镜 → 添加音频滤镜 → 删除滤镜（3FUI 顺序），随后是本实现补充的
+/// 上移/下移（3FUI 用拖拽；键盘无障碍需要按钮入口）。
+fn filter_toolbar(ui: &mut egui::Ui, has_selection: bool) -> FilterToolbarResponses {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let add_video = widgets::toolbar_button(ui, "添加自定义视频滤镜", ADD_FILTER_BUTTON_WIDTH);
+        ui.add_space(FILTER_TOOLBAR_GAP);
+        let add_audio = widgets::toolbar_button(ui, "添加自定义音频滤镜", ADD_FILTER_BUTTON_WIDTH);
+        ui.add_space(FILTER_TOOLBAR_GAP);
+        let (delete, up, down) = ui
+            .add_enabled_ui(has_selection, |ui| {
+                let delete = widgets::toolbar_button(ui, "删除滤镜", DELETE_FILTER_BUTTON_WIDTH);
+                ui.add_space(FILTER_TOOLBAR_GAP);
+                let up = widgets::secondary_button(ui, "上移");
+                ui.add_space(6.0);
+                let down = widgets::secondary_button(ui, "下移");
+                (delete, up, down)
+            })
+            .inner;
+        FilterToolbarResponses {
+            add_video,
+            add_audio,
+            delete,
+            up,
+            down,
+        }
+    })
+    .inner
+}
+
 /// 删除选中项；内置项按 3FUI `重置滤镜对应预设字段` 重置对应参数页。
 ///
 /// 返回被删除项（便于测试/调用方恢复选中）。
@@ -229,41 +279,35 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         }
 
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if widgets::primary_button(ui, "添加自定义视频滤镜").clicked() {
-                    add_custom_filter(&mut state.preset, FilterStreamType::Video);
+            let toolbar = filter_toolbar(ui, selected.is_some());
+            if toolbar.add_video.clicked() {
+                add_custom_filter(&mut state.preset, FilterStreamType::Video);
+                state.preset_modified = true;
+            }
+            if toolbar.add_audio.clicked() {
+                add_custom_filter(&mut state.preset, FilterStreamType::Audio);
+                state.preset_modified = true;
+            }
+            if toolbar.delete.clicked() && delete_selected(&mut state.preset, selected).is_some() {
+                state.preset_modified = true;
+                selected = None;
+            }
+            if toolbar.up.clicked() {
+                if let Some(index) = selected.filter(|index| *index > 0) {
+                    state.preset.filter_order.swap(index - 1, index);
+                    selected = Some(index - 1);
                     state.preset_modified = true;
                 }
-                if widgets::secondary_button(ui, "添加自定义音频滤镜").clicked() {
-                    add_custom_filter(&mut state.preset, FilterStreamType::Audio);
+            }
+            if toolbar.down.clicked() {
+                if let Some(index) =
+                    selected.filter(|index| *index + 1 < state.preset.filter_order.len())
+                {
+                    state.preset.filter_order.swap(index, index + 1);
+                    selected = Some(index + 1);
                     state.preset_modified = true;
                 }
-                let has_selection = selected.is_some();
-                ui.add_enabled_ui(has_selection, |ui| {
-                    if widgets::danger_button(ui, "删除滤镜").clicked()
-                        && delete_selected(&mut state.preset, selected).is_some()
-                    {
-                        state.preset_modified = true;
-                        selected = None;
-                    }
-                    if ui.button("上移").clicked() {
-                        if let Some(index) = selected.filter(|index| *index > 0) {
-                            state.preset.filter_order.swap(index - 1, index);
-                            selected = Some(index - 1);
-                            state.preset_modified = true;
-                        }
-                    }
-                    if ui.button("下移").clicked() {
-                        if let Some(index) =
-                            selected.filter(|index| *index + 1 < state.preset.filter_order.len())
-                        {
-                            state.preset.filter_order.swap(index, index + 1);
-                            selected = Some(index + 1);
-                            state.preset_modified = true;
-                        }
-                    }
-                });
-            });
+            }
         });
         ui.add_space(10.0);
 
@@ -374,10 +418,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         if changed {
             state.preset_modified = true;
         }
-        if let Some(index) = outcome.clicked.or(outcome.double_clicked) {
+        if let Some(index) = outcome
+            .clicked
+            .or(outcome.double_clicked)
+            .or(outcome.keyboard_move)
+        {
             selected = Some(index);
         }
-        if let Some(index) = outcome.double_clicked {
+        if let Some(index) = outcome.double_clicked.or(outcome.activated) {
             if let Some(item) = state.preset.filter_order.get(index) {
                 if is_directly_editable(item) {
                     edit.instance_id = Some(item.instance_id.clone());
@@ -548,5 +596,67 @@ mod tests {
         assert_eq!(audio.display_name, "自定义音频滤镜");
         assert_eq!(audio.filter_identifier, FilterIdentifier::CustomAudioFilter);
         assert_eq!(audio.target_stream_type, FilterStreamType::Audio);
+    }
+
+    /// 工具栏顺序/宽度：添加视频(160) → 添加音频(160) → 删除滤镜(100)，随后上移/下移；
+    /// 五者同一行、x 递增（3FUI Panel1 的按钮顺序 + 键盘替代入口）。
+    #[test]
+    fn toolbar_order_and_widths_match_3fui_designer() {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut responses = None;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(1000.0, 200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| responses = Some(filter_toolbar(ui, true)),
+                );
+            });
+            output.textures_delta.clear();
+        }
+        let toolbar = responses.expect("工具栏应渲染");
+        let assert_width = |response: &egui::Response, expected: f32, label: &str| {
+            assert!(
+                (response.rect.width() - expected).abs() <= 1.5,
+                "{label} 宽度应为 {expected}，实际 {}",
+                response.rect.width()
+            );
+        };
+        assert_width(
+            &toolbar.add_video,
+            ADD_FILTER_BUTTON_WIDTH,
+            "添加自定义视频滤镜",
+        );
+        assert_width(
+            &toolbar.add_audio,
+            ADD_FILTER_BUTTON_WIDTH,
+            "添加自定义音频滤镜",
+        );
+        assert_width(&toolbar.delete, DELETE_FILTER_BUTTON_WIDTH, "删除滤镜");
+        let row = [
+            ("添加自定义视频滤镜", &toolbar.add_video),
+            ("添加自定义音频滤镜", &toolbar.add_audio),
+            ("删除滤镜", &toolbar.delete),
+            ("上移", &toolbar.up),
+            ("下移", &toolbar.down),
+        ];
+        for pair in row.windows(2) {
+            assert!(
+                (pair[1].1.rect.center().y - pair[0].1.rect.center().y).abs() <= 2.0,
+                "工具栏按钮应同行：{pair:?}"
+            );
+            assert!(
+                pair[1].1.rect.left() > pair[0].1.rect.right(),
+                "工具栏按钮顺序错误：{pair:?}"
+            );
+        }
     }
 }

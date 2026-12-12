@@ -1,11 +1,21 @@
-//! 临时产物 RAII 清理（Task 19）。
+//! 临时产物 RAII 清理。
 //!
-//! 队列任务会生成 passlog（`ffmpeg2pass-0.log`、`.log.mbtree` 前缀族）、concat 清单、
-//! VMAF/PSNR/SSIM 统计文件、帧服务器脚本、临时图/字幕等。3FUI 基本不清理这些文件，
-//! Rust 版用 [`TempArtifacts`] 登记，任务结束（含错误/ panic 展开）时 `Drop` 自动删除。
+//! 队列任务会生成帧服务器脚本(`.avs`/`.vpy`)、二压 passlog（`ffmpeg2pass-0.log`、
+//! `.log.mbtree` 前缀族）、concat 清单、VMAF/PSNR/SSIM 统计文件、临时图/字幕等。
+//! [`TempArtifacts`] 按「显式登记」清理，任务结束（含错误/ panic 展开）时 `Drop` 自动删除。
 //!
-//! 安全约束：只删除显式登记的文件/目录/前缀匹配项；拒绝删除根目录、单级相对路径等
-//! 危险目标（记录到 [`CleanupReport::failed`]，绝不 panic）。
+//! ## 队列引擎的清理边界（含 passlog 决策）
+//!
+//! - **帧服务器脚本**：core 队列引擎在任务开始时生成并登记到自己的 `TempCleanup`，
+//!   任务结束（成功/失败/停止）时删除；退出 `Detach` 时保留（运行中进程仍可能使用），
+//!   下次启动恢复时按「内容与模板渲染一致」清理残留（见 `core::command::frameserver`）。
+//! - **二压 passlog 不清理**：3FUI 生成 `3fui-v6-passlog-*` 后**从不删除**（
+//!   `预设命令行核心_v6.vb:298-304` 只生成路径，任务结束/移除/退出均无删除逻辑）。
+//!   本项目的队列引擎因此也**不**登记 passlog，保持与上游一致，并避免误删复用输入词干
+//!   的文件族；这是有意差异（相对本模块早期「Rust 版会清理 passlog」的说法），
+//!   调用方如确需清理，可显式 [`TempArtifacts::register_prefix`] 登记前缀（本类型支持）。
+//! - 只有显式登记的文件/目录/前缀匹配项会被删除；拒绝删除根目录、单级相对路径等
+//!   危险目标（记录到 [`CleanupReport::failed`]，绝不 panic）。
 
 use std::path::{Path, PathBuf};
 
@@ -81,10 +91,11 @@ impl TempArtifacts {
         self.files.extend(paths.into_iter().map(Into::into));
     }
 
-    /// 登记"前缀族"：删除父目录下所有以该前缀开头的条目（passlog 文件族）。
+    /// 登记"前缀族"：删除父目录下所有以该前缀开头的条目（如 passlog 文件族）。
     ///
     /// 例如登记 `/tmp/ffmpeg2pass` 会删除 `/tmp/ffmpeg2pass-0.log`、
-    /// `/tmp/ffmpeg2pass-0.log.mbtree` 等。
+    /// `/tmp/ffmpeg2pass-0.log.mbtree` 等。**队列引擎当前不登记二压 passlog**
+    /// （3FUI 不清理，见模块文档），调用方需要清理时显式登记。
     pub fn register_prefix(&mut self, prefix: impl Into<PathBuf>) {
         self.prefixes.push(prefix.into());
     }
@@ -332,6 +343,27 @@ mod tests {
         assert!(first.is_file() && second.is_file() && temp_dir.is_dir());
         artifacts.cleanup();
         assert!(!first.exists() && !second.exists() && !temp_dir.exists());
+    }
+
+    /// passlog 决策证据：未显式登记的二压日志文件绝不能被清理（3FUI 不清理 passlog）。
+    #[test]
+    fn unregistered_passlog_files_are_kept() {
+        let dir = TempDir::new("cleanup-passlog");
+        let passlog = dir.path().join("ffmpegfreeui-rs-passlog-in-ab12cd.log");
+        let mbtree = dir
+            .path()
+            .join("ffmpegfreeui-rs-passlog-in-ab12cd.log.mbtree");
+        std::fs::write(&passlog, b"0").unwrap();
+        std::fs::write(&mbtree, b"m").unwrap();
+        {
+            // 只登记其它文件：未登记的 passlog 族必须保留。
+            let mut artifacts = TempArtifacts::new();
+            artifacts.register_file(dir.path().join("concat.txt"));
+        }
+        assert!(
+            passlog.exists() && mbtree.exists(),
+            "未登记的 passlog 不得被删除"
+        );
     }
 
     #[test]

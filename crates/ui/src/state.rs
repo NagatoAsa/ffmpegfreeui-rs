@@ -8,10 +8,11 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
-use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+use ffmpegfreeui_rs_core::settings::{DataPaths, PathSettings, Settings};
 use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
 use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
@@ -28,7 +29,7 @@ use crate::pages::queue_log::LogWindowState;
 use crate::pages::queue_view_params::ParamsViewState;
 use crate::theme::Theme;
 
-/// 可「不再提示」通知的存活时长（P1-C：比普通 2s 提示更长，给用户点击按钮的时间）。
+/// 可「不再提示」通知的存活时长（比普通 2s 提示更长，给用户点击按钮的时间）。
 pub const DISMISSIBLE_NOTICE_TTL: Duration = Duration::from_secs(6);
 
 // ---------------------------------------------------------------------------
@@ -226,7 +227,7 @@ impl ParamPage {
         }
     }
 
-    /// 中文标题（研究 `ui-pages.md` §3 顺序与措辞）。
+    /// 中文标题（`` §3 顺序与措辞）。
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
@@ -432,10 +433,10 @@ pub const TOOLS_NAV: &[NavEntry<ToolsPage>] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// 队列 / 准备文件（占位类型，后续任务替换为 core 类型）
+// 队列 / 准备文件（UI 侧展示类型）
 // ---------------------------------------------------------------------------
 
-/// 队列任务状态（占位：Task 31 接线真实队列引擎后改用 `core::queue::TaskState`）。
+/// 队列任务状态（UI 侧简化状态；队列页据此映射为界面展示状态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSummaryState {
     /// 未处理。
@@ -467,7 +468,7 @@ impl TaskSummaryState {
     }
 }
 
-/// 队列任务摘要（占位：Task 31 接线真实队列引擎后改用 `core::queue::TaskSummary`）。
+/// 队列任务摘要（UI 侧简化视图；队列桥未接入时用作演示/回退数据）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskSummary {
     /// 任务名称。
@@ -494,15 +495,15 @@ pub struct TaskSummary {
 
 /// 预设来源（预设管理页顶部下拉）。
 ///
-/// 默认“用户自定义”（3FUI 6.6.8 预设管理页 Designer 默认项，对齐规格 §5.1）。
+/// 默认“用户自定义”（3FUI 6.6.8 预设管理页 Designer 默认项）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresetSource {
     /// 开发者内置预设（只读）。
     Builtin,
-    /// 用户预设（`Preset_v6/User/*.json`）。
+    /// 用户预设(`Preset_v6/User/*.json`)。
     #[default]
     User,
-    /// 社区预设（`Preset_v6/Community/*.json`）。
+    /// 社区预设(`Preset_v6/Community/*.json`)。
     Community,
 }
 
@@ -571,7 +572,7 @@ impl PrepareSort {
     ];
 }
 
-/// 准备文件页的条目（Task 26 使用）。
+/// 准备文件页的条目（使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedFile {
     /// 绝对路径。
@@ -619,7 +620,7 @@ impl PreparedFile {
 }
 
 // ---------------------------------------------------------------------------
-// 控件演示页状态（Task 25 调试页）
+// 控件演示页状态（调试页）
 // ---------------------------------------------------------------------------
 
 /// 控件演示页的状态（演示控件持久化用）。
@@ -687,6 +688,129 @@ pub enum PlatformBackend {
     Wayland,
 }
 
+/// 会话级 ffmpeg 路径覆盖(CLI `--ffmpeg` / `--ffprobe` / `--ffplay`)。
+///
+/// 覆盖只在**本次运行**生效：不写入 `Settings.json`，未覆盖项保持设置原值。
+/// 队列引擎、工具宿主与 UI 能力探测/播放器都应使用 [`AppState::session_paths`]
+/// 或 `main` 侧合并后的会话设置，而不是直接读设置文件里的路径。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfmpegPathOverrides {
+    /// `--ffmpeg` 覆盖（`None` = 保持设置值）。
+    pub ffmpeg: Option<PathBuf>,
+    /// `--ffprobe` 覆盖（`None` = 保持设置值）。
+    pub ffprobe: Option<PathBuf>,
+    /// `--ffplay` 覆盖（`None` = 保持设置值）。
+    pub ffplay: Option<PathBuf>,
+}
+
+impl FfmpegPathOverrides {
+    /// 由三路可选路径构造（通常来自 CLI 解析）。
+    pub fn new(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, ffplay: Option<PathBuf>) -> Self {
+        Self {
+            ffmpeg,
+            ffprobe,
+            ffplay,
+        }
+    }
+
+    /// 是否没有任何覆盖。
+    pub fn is_empty(&self) -> bool {
+        self.ffmpeg.is_none() && self.ffprobe.is_none() && self.ffplay.is_none()
+    }
+
+    /// 覆盖优先合并到路径设置：未覆盖字段保持原值，工作目录不变。
+    ///
+    /// **只修改传入副本**；[`AppState::settings`] 保持原值，因此保存设置不会持久化覆盖。
+    pub fn apply_to(&self, paths: &mut PathSettings) {
+        if let Some(path) = &self.ffmpeg {
+            paths.ffmpeg = path.to_string_lossy().into_owned();
+        }
+        if let Some(path) = &self.ffprobe {
+            paths.ffprobe = path.to_string_lossy().into_owned();
+        }
+        if let Some(path) = &self.ffplay {
+            paths.ffplay = path.to_string_lossy().into_owned();
+        }
+    }
+
+    /// 返回应用覆盖后的路径设置副本（不修改设置本体）。
+    pub fn merged(&self, paths: &PathSettings) -> PathSettings {
+        let mut merged = paths.clone();
+        self.apply_to(&mut merged);
+        merged
+    }
+
+    /// 日志/诊断用摘要（只列覆盖项）。
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(path) = &self.ffmpeg {
+            parts.push(format!("ffmpeg={}", path.display()));
+        }
+        if let Some(path) = &self.ffprobe {
+            parts.push(format!("ffprobe={}", path.display()));
+        }
+        if let Some(path) = &self.ffplay {
+            parts.push(format!("ffplay={}", path.display()));
+        }
+        parts.join(" ")
+    }
+}
+
+/// 本次运行解析出的 ffmpeg/ffprobe/ffplay 路径（进程级只读快照）。
+///
+/// 背景：`AppState` 只在 UI 主循环可达；部分页面/弹窗在启动早期或后台线程里**独立**
+/// 解析 ffmpeg（例如画面区域预览），既读不到 `--data-dir` 加载的设置，也拿不到
+/// CLI `--ffmpeg/--ffprobe/--ffplay` 的会话级覆盖。UI 启动时（及每次能力探测成功/失败）
+/// 把“本次运行的真实解析结果”发布到这里；这类调用方应优先使用
+/// [`runtime_ffmpeg_executable`]，而不是再用 `DataPaths::resolve(None)` 猜默认目录。
+///
+/// 典型调用方：`pages::preset_panel::filters_dialogs::crop` 的画面区域预览
+/// （`resolve_ffmpeg_executable` 应先读本模块的运行时路径，再回退环境变量/设置探测）。
+static RUNTIME_FFMPEG_PATHS: OnceLock<Mutex<Option<FfmpegPaths>>> = OnceLock::new();
+
+fn runtime_ffmpeg_slot() -> &'static Mutex<Option<FfmpegPaths>> {
+    RUNTIME_FFMPEG_PATHS.get_or_init(|| Mutex::new(None))
+}
+
+/// 发布本次运行的 ffmpeg 解析结果（UI 启动与能力探测成功时调用；含 CLI 会话覆盖）。
+pub fn install_runtime_ffmpeg_paths(paths: FfmpegPaths) {
+    if let Ok(mut slot) = runtime_ffmpeg_slot().lock() {
+        *slot = Some(paths);
+    }
+}
+
+/// 清除本次运行的解析结果（能力探测失败/路径失效时，避免调用方继续用过期路径）。
+pub fn clear_runtime_ffmpeg_paths() {
+    if let Ok(mut slot) = runtime_ffmpeg_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// 读取本次运行的 ffmpeg/ffprobe/ffplay 解析结果（`None` = 尚未解析成功）。
+#[must_use]
+pub fn runtime_ffmpeg_paths() -> Option<FfmpegPaths> {
+    runtime_ffmpeg_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+/// 本次运行应使用的 ffmpeg 可执行文件（供拿不到 [`AppState`] 的弹窗/后台线程使用）。
+///
+/// 调用方应优先使用本函数；返回 `None` 时再自行回退到 `FFMPEGFREEUI_RS_FFMPEG`/
+/// 设置/PATH 探测。
+#[must_use]
+pub fn runtime_ffmpeg_executable() -> Option<PathBuf> {
+    runtime_ffmpeg_paths().map(|paths| paths.ffmpeg)
+}
+
+/// 测试用串行锁：运行时路径是进程级全局状态，相关测试必须串行，避免并行测试互相覆盖。
+#[cfg(test)]
+pub(crate) fn runtime_ffmpeg_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// UI 线程持有的全部可变状态。
 #[derive(Debug)]
 pub struct AppState {
@@ -712,11 +836,11 @@ pub struct AppState {
     pub nav_filter: String,
 
     // ---- 数据 ----
-    /// 设置（内存中的当前值；Task 33 接线持久化）。
+    /// 设置（内存中的当前值； 接线持久化）。
     pub settings: Settings,
     /// 当前 Linux 图形后端（由 `run_app` 启动时写入）。
     pub platform_backend: PlatformBackend,
-    /// 当前预设（Task 3 的 `PresetV6`，实时编辑）。
+    /// 当前预设（的 `PresetV6`，实时编辑）。
     pub preset: PresetV6,
     /// 当前预设名称（`None` = 未命名/未保存）。
     pub selected_preset_name: Option<String>,
@@ -740,6 +864,8 @@ pub struct AppState {
     pub capabilities: Option<FfmpegCapabilities>,
     /// 探测到的 ffmpeg/ffprobe/ffplay 路径。
     pub ffmpeg_paths: Option<FfmpegPaths>,
+    /// 会话级 CLI 路径覆盖（不写回设置；见 [`FfmpegPathOverrides`]）。
+    pub ffmpeg_path_overrides: FfmpegPathOverrides,
     /// 能力探测失败原因（UI 展示）。
     pub capabilities_error: Option<String>,
     /// 是否正在后台探测。
@@ -748,15 +874,15 @@ pub struct AppState {
     pub sample: Option<SystemSample>,
     /// 本进程性能快照（标题栏 CPU/RAM 用；3FUI MainAppUsageCounter 口径）。
     pub process_sample: Option<ProcessSnapshot>,
-    /// 视频编码器基准测试状态（C01/C03/C04/C06；只操作克隆预设，不改用户当前数据）。
+    /// 视频编码器基准测试状态（只操作克隆预设，不改用户当前数据）。
     pub benchmark: BenchmarkState,
 
     // ---- 队列 / 文件 ----
-    /// 队列任务摘要（占位；Task 31 接真实引擎）。
+    /// 队列任务摘要（UI 侧简化视图；队列桥未接入时的演示/回退数据）。
     pub queue: Vec<TaskSummary>,
     /// 队列当前选中行。
     pub queue_selected: Option<usize>,
-    /// 准备文件页列表（Task 26 使用）。
+    /// 准备文件页列表（使用）。
     pub prepared_files: Vec<PreparedFile>,
     /// 准备文件页当前选中行。
     pub prepared_selected: Option<usize>,
@@ -790,7 +916,7 @@ pub struct AppState {
     pub settings_save_anchor: Option<egui::Rect>,
     /// 控件演示页状态（调试页）。
     pub demo: WidgetsDemoState,
-    /// 可视化媒体流选择器窗口状态（C5；app 每帧渲染）。
+    /// 可视化媒体流选择器窗口状态（app 每帧渲染）。
     pub stream_selector: StreamSelectorState,
 
     // ---- 启动参数 ----
@@ -804,7 +930,7 @@ pub struct AppState {
     pub demo_queue_log_window: Option<LogWindowState>,
     /// 演示：任务日志窗口数据。
     pub demo_queue_log_data: Option<QueueLogUi>,
-    /// 演示：查看参数窗口状态（`--page queue-view-params`）。
+    /// 演示：查看参数窗口状态(`--page queue-view-params`)。
     pub demo_queue_params_window: Option<ParamsViewState>,
     /// 演示：查看参数窗口任务数据。
     pub demo_queue_params_task: Option<QueueTaskUi>,
@@ -841,6 +967,7 @@ impl AppState {
             preset_export_path: String::new(),
             capabilities: None,
             ffmpeg_paths: None,
+            ffmpeg_path_overrides: FfmpegPathOverrides::default(),
             capabilities_error: None,
             capabilities_probing: false,
             sample: None,
@@ -871,6 +998,24 @@ impl AppState {
             demo_queue_params_window: None,
             demo_queue_params_task: None,
         }
+    }
+
+    /// 设置会话级 CLI 路径覆盖（启动时由 `main` 传入；不写回设置）。
+    pub fn with_ffmpeg_path_overrides(mut self, overrides: FfmpegPathOverrides) -> Self {
+        self.ffmpeg_path_overrides = overrides;
+        self
+    }
+
+    /// 合并会话覆盖后的路径设置（设置本体保持不变 → 保存设置不会持久化覆盖）。
+    pub fn session_paths(&self) -> PathSettings {
+        self.ffmpeg_path_overrides.merged(&self.settings.paths)
+    }
+
+    /// 合并会话覆盖后的完整设置副本（队列运行期热重载等使用；不写回磁盘）。
+    pub fn session_settings(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        settings.paths = self.session_paths();
+        settings
     }
 
     /// 切换主页面（记录上一个页面）。
@@ -912,7 +1057,7 @@ impl AppState {
             self.navigate(Page::Queue);
             self.demo_queue_log_data = Some(demo_queue_log_data());
             let mut window = LogWindowState::default();
-            // R9：演示态也走多 Tab 窗口（单 Tab 也渲染 Tab 栏）。
+            // 演示态也走多 Tab 窗口（单 Tab 也渲染 Tab 栏）。
             window.open_task_with_title("demo-task-1", "样例任务 01 —— 动画电影片段.mkv");
             self.demo_queue_log_window = Some(window);
             return true;
@@ -1068,7 +1213,7 @@ impl AppState {
         self.notify(NotificationLevel::Info, text);
     }
 
-    /// 推入一条锚定到触发控件的通知（ExFloatingTip）。
+    /// 推入一条锚定到触发控件的通知(ExFloatingTip)。
     pub fn notify_at(
         &mut self,
         level: NotificationLevel,
@@ -1087,10 +1232,10 @@ impl AppState {
         self.notify_at(NotificationLevel::Info, anchor, text);
     }
 
-    /// 推入带「不再提示」key 的通知（P1-C）。
+    /// 推入带「不再提示」key 的通知。
     ///
     /// key 已在设置中被用户抑制时**不入队**并返回 `false`；否则入队并返回 `true`。
-    /// 存活时长比普通提示更长（[`DISMISSIBLE_NOTICE_TTL`]），以便点击「不再提示」按钮。
+    /// 存活时长比普通提示更长([`DISMISSIBLE_NOTICE_TTL`])，以便点击「不再提示」按钮。
     pub fn notify_dismissible(
         &mut self,
         key: impl Into<String>,
@@ -1201,7 +1346,7 @@ impl AppState {
 // 文本/数字格式化工具（全页面共用）
 // ---------------------------------------------------------------------------
 
-/// 人类可读字节数（B/KiB/MiB/GiB）。
+/// 人类可读字节数(B/KiB/MiB/GiB)。
 #[must_use]
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -1233,7 +1378,7 @@ pub fn format_duration_secs(seconds: f64) -> String {
     }
 }
 
-/// 侧栏搜索匹配：按空白拆词 AND、大小写不敏感（研究 `ui-pages.md` §1）。
+/// 侧栏搜索匹配：按空白拆词 AND、大小写不敏感（`` §1）。
 #[must_use]
 pub fn nav_filter_matches(filter: &str, title: &str) -> bool {
     let filter = filter.trim();
@@ -1388,7 +1533,7 @@ mod tests {
         )
     }
 
-    /// 预设管理来源默认“用户自定义”（对齐规格 §5.1；此前误为“开发者内置”）。
+    /// 预设管理来源默认“用户自定义”（此前误为“开发者内置”）。
     #[test]
     fn preset_source_defaults_to_user_like_3fui_668() {
         let state = state();
@@ -1467,7 +1612,7 @@ mod tests {
 
     #[test]
     fn message_dialog_show_and_dismiss() {
-        // D-31：`-test` 的「哔哔」用阻塞式信息模态（3FUI MsgBox Information）。
+        // `-test` 的「哔哔」用阻塞式信息模态(3FUI MsgBox Information)。
         let mut state = state();
         assert!(state.message_dialog.is_none());
         state.show_message_dialog("ffmpegfreeui-rs", "哔哔");
@@ -1560,7 +1705,7 @@ mod tests {
         assert_eq!(state.page, Page::ParameterPanel);
         assert_eq!(state.param_page, ParamPage::Quality);
 
-        // C5：不可路由的选择器窗口截图钩子（同页打开模态）。
+        // 不可路由的选择器窗口截图钩子（同页打开模态）。
         assert!(state.apply_page_id("preset-panel/stream-selector"));
         assert_eq!(state.page, Page::ParameterPanel);
         assert_eq!(state.param_page, ParamPage::StreamControl);
@@ -1682,7 +1827,7 @@ mod tests {
         assert!(!state.preset_modified);
     }
 
-    /// R9 截图/演示兼容：`--page queue-log`（及别名）注入演示日志数据 + 单 Tab 窗口状态。
+    ///  截图/演示兼容：`--page queue-log`（及别名）注入演示日志数据 + 单 Tab 窗口状态。
     #[test]
     fn queue_log_demo_page_opens_single_tab_window() {
         let mut app = self::state();
@@ -1705,10 +1850,50 @@ mod tests {
             .expect("queue-log 演示应注入日志数据");
         assert_eq!(data.task_id, "demo-task-1");
         assert!(!data.entries.is_empty());
-        // 别名（queue-log-demo / queue-log-window）同样注入。
+        // 别名(queue-log-demo / queue-log-window)同样注入。
         let mut aliased = self::state();
         assert!(aliased.apply_page_id("queue-log-window"));
         assert!(aliased.demo_queue_log_window.is_some());
         assert!(aliased.demo_queue_log_data.is_some());
+    }
+
+    #[test]
+    fn session_path_overrides_win_over_settings_and_keep_untouched_fields() {
+        let mut state = state();
+        state.settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
+        state.settings.paths.ffprobe = "/settings/ffprobe".to_owned();
+        state.settings.paths.ffplay = "/settings/ffplay".to_owned();
+        state.settings.paths.work_dir = "/work".to_owned();
+        state.ffmpeg_path_overrides = FfmpegPathOverrides::new(
+            Some(PathBuf::from("/cli/ffmpeg")),
+            None,
+            Some(PathBuf::from("/cli/ffplay")),
+        );
+
+        let paths = state.session_paths();
+        assert_eq!(paths.ffmpeg, "/cli/ffmpeg", "覆盖优先于设置");
+        assert_eq!(paths.ffprobe, "/settings/ffprobe", "未覆盖项保持设置值");
+        assert_eq!(paths.ffplay, "/cli/ffplay");
+        assert_eq!(paths.work_dir, "/work", "工作目录不受覆盖影响");
+
+        // 设置本体保持原值；会话设置副本才带覆盖（保存设置不会持久化覆盖）。
+        assert_eq!(state.settings.paths.ffmpeg, "/settings/ffmpeg");
+        assert_eq!(state.settings.paths.ffplay, "/settings/ffplay");
+        let session = state.session_settings();
+        assert_eq!(session.paths.ffmpeg, "/cli/ffmpeg");
+        assert_eq!(session.paths.ffprobe, "/settings/ffprobe");
+        assert_eq!(
+            session.paths.work_dir, state.settings.paths.work_dir,
+            "会话设置副本同样保留工作目录"
+        );
+
+        // 空覆盖 = 原样返回；摘要只列覆盖项。
+        assert_eq!(
+            state.ffmpeg_path_overrides.summary(),
+            "ffmpeg=/cli/ffmpeg ffplay=/cli/ffplay"
+        );
+        state.ffmpeg_path_overrides = FfmpegPathOverrides::default();
+        assert!(state.ffmpeg_path_overrides.is_empty());
+        assert_eq!(state.session_paths(), state.settings.paths);
     }
 }

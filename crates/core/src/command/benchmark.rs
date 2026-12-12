@@ -1,7 +1,7 @@
-//! 编码器基准测试命令生成（C02）。
+//! 编码器基准测试命令生成。
 //!
 //! 行为对齐上游 6.6.8 `视频编码器基准测试_v6.生成测试命令` 与
-//! `预设命令行核心_v6.生成命令行(基准测试视频源:=…)`：
+//! `预设命令行核心_v6.生成命令行（基准测试视频源:=…）`：
 //! - 主输入替换为 `-f lavfi -i "testsrc2=size=WxH:rate=30"`（不带时长，靠超时终止）；
 //! - 固定前置 `-nostdin -loglevel error -nostats -stats_period 0.1 -progress pipe:1`；
 //! - 强制仅视频：滤镜图不连接音频/字幕、编码参数不生成音频、输出前追加 `-an`；
@@ -11,7 +11,7 @@
 //! - 章节/元数据/附件/自动混流字幕/剪辑/帧服务器不参与；
 //! - 保留编码器选择、质量参数、预设/配置文件/场景优化、像素格式、视频滤镜/缩放等参数。
 //!
-//! 本模块只克隆预设做修改，不写回用户当前预设（宪法 §7）。
+//! 本模块只克隆预设做修改，不写回用户当前预设。
 
 use std::path::Path;
 
@@ -34,7 +34,7 @@ pub const BENCHMARK_HW_INIT_PARAM_NAMES: [&str; 2] = ["-init_hw_device", "-filte
 
 /// 生成基准测试命令阶段。
 ///
-/// `width`/`height` 为测试分辨率（`testsrc2=size=WxH`）。编码器必须存在且不是
+/// `width`/`height` 为测试分辨率(`testsrc2=size=WxH`)。编码器必须存在且不是
 /// 「复制流 / 禁用视频」；否则返回简体中文错误（不启动进程）。
 ///
 /// 返回的阶段固定为 [`CommandStage::NormalSingle`]（基准测试不做二次编码/时长探测）。
@@ -165,7 +165,7 @@ fn clear_for_benchmark(preset: &mut PresetV6) {
     preset.frameserver_avs_script.clear();
     preset.frameserver_vpy_script.clear();
 
-    // 8. 解码覆盖：只保留硬件初始化参数（-init_hw_device / -filter_hw_device）。
+    // 8. 解码覆盖：只保留硬件初始化参数(-init_hw_device / -filter_hw_device)。
     preset.decode_decoder.clear();
     preset.decode_cpu_threads.clear();
     preset.decode_data_format.clear();

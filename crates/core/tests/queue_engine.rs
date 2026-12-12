@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Task 23 集成测试：队列调度引擎（单所有者线程、调度、阶段循环、暂停/恢复/停止、
+//! 队列调度引擎集成测试：队列调度引擎（单所有者线程、调度、阶段循环、暂停/恢复/停止
 //! 临时产物清理、未处理任务缓存）。
 //!
 //! 测试策略：**假 planner + 真实 `sh -c` 子进程**（见 `tests/common/`），
@@ -260,7 +260,7 @@ fn add_task(
 
 #[test]
 fn command_plan_types_convert_losslessly() {
-    // 真实 `core::command::GeneratedStage`（Task 15）→ 引擎端口阶段。
+    // 真实 `core::command::GeneratedStage`→ 引擎端口阶段。
     let command_stage = ffmpegfreeui_rs_core::command::GeneratedStage {
         stage: CommandStage::TwoPassFirst,
         program: ffmpegfreeui_rs_core::command::ProcessProgram::Ffmpeg,
@@ -295,7 +295,7 @@ fn command_plan_types_convert_losslessly() {
     ));
     let mapped_probe = ffmpegfreeui_rs_core::queue::GeneratedStage::from_command_stage(&probe);
     assert_eq!(mapped_probe.stage, CommandStage::ProbeDuration);
-    // A-13：probe 阶段本身就是“获取时长”，needs_duration 必须为 false。
+    // probe 阶段本身就是“获取时长”，needs_duration 必须为 false。
     assert!(!mapped_probe.needs_duration);
     assert!(mapped_probe
         .argv
@@ -770,11 +770,23 @@ impl PlanProvider for OutputWritingPlanner {
     fn plan(
         &self,
         _preset: &PresetV6,
-        _input: &std::path::Path,
+        input: &std::path::Path,
         output: &std::path::Path,
         _media_duration_seconds: Option<f64>,
     ) -> CommandPlan {
-        let script = format!("printf done > '{}'", output.display());
+        // 运行期校验任务帧服务器脚本已生成且替换了 <FilePath>：任务结束后引擎会删除脚本
+        // （t12：`编码任务_v6.vb:541,922-928`），不能等 Completed 后再检查内容。
+        let input_dir = input.parent().expect("输入目录").display();
+        let expected = format!("FFVideoSource(\"{}\")", input.display());
+        let script = format!(
+            "count=0; for script in '{input_dir}'/*.avs; do \
+             [ -f \"$script\" ] || continue; \
+             grep -qF '{expected}' \"$script\" || exit 9; \
+             count=$((count+1)); done; \
+             [ \"$count\" -ge 1 ] || exit 8; \
+             printf done > '{}'",
+            output.display()
+        );
         CommandPlan::new(vec![sh_stage(CommandStage::NormalSingle, &script)])
     }
 
@@ -837,18 +849,20 @@ fn engine_creates_output_dir_generates_frameserver_script_and_applies_times() {
     });
     let summary = &summaries[0];
     assert_eq!(summary.output, output);
-    // A-16b：输出目录（含保留子文件夹结构）在任务开始前创建，阶段成功写出。
+    // 输出目录（含保留子文件夹结构）在任务开始前创建，阶段成功写出。
     assert!(output.is_file(), "输出文件应存在");
-    // A-08：任务专属帧服务器脚本已生成，内容替换 <FilePath>，文件名带任务 ID。
+    //  / t12：任务专属帧服务器脚本在运行期已生成且内容替换 <FilePath>
+    // （由上面的假 ffmpeg 命令校验，失败会让任务变成 Error 从而等不到 Completed）；
+    // 任务完成后引擎必须删除脚本，不得残留。
     let script = input_root
         .join("sub")
         .join(format!("in.{}.avs", summary.id.as_str()));
-    assert!(script.is_file(), "应生成任务脚本：{}", script.display());
-    assert_eq!(
-        std::fs::read_to_string(&script).expect("读脚本"),
-        format!("FFVideoSource(\"{}\")", input.to_string_lossy())
+    assert!(
+        !script.exists(),
+        "任务结束后应删除帧服务器脚本：{}",
+        script.display()
     );
-    // A-20：完成后把输入修改时间复制到输出。
+    // 完成后把输入修改时间复制到输出。
     let output_modified = std::fs::metadata(&output)
         .expect("输出元数据")
         .modified()
@@ -891,7 +905,7 @@ fn engine_silently_accepts_empty_output_path_for_no_attach() {
     let summary = &summaries[0];
     assert!(summary.output.as_os_str().is_empty());
     let log = collector.log_text(&summary.id);
-    // A-15：不再写自造日志「未能计算输出路径」。
+    // 不再写自造日志「未能计算输出路径」。
     assert!(!log.contains("未能计算输出路径"), "日志：{log}");
 
     command_tx
@@ -901,10 +915,10 @@ fn engine_silently_accepts_empty_output_path_for_no_attach() {
 }
 
 // ---------------------------------------------------------------------------
-// 3FUI 6.5.2 既有实现对齐（C-01..C-30 队列批次）
+// 3FUI 6.5.2 既有实现对齐（.. 队列批次）
 // ---------------------------------------------------------------------------
 
-/// C-03：引擎 `Rename` 直接写回任务名称；空名允许并回退到输入文件名展示。
+/// 引擎 `Rename` 直接写回任务名称；空名允许并回退到输入文件名展示。
 #[test]
 fn engine_rename_applies_and_allows_empty_name() {
     let dir = TempDir::new("rename");
@@ -954,7 +968,7 @@ fn engine_rename_applies_and_allows_empty_name() {
     collector.wait_finished(Duration::from_secs(5));
 }
 
-/// C-25：自动开始可重新启用；`SetAutoStart` 按 3FUI 批量应用到未处理/已停止任务。
+/// 自动开始可重新启用；`SetAutoStart` 按 3FUI 批量应用到未处理/已停止任务。
 #[test]
 fn auto_start_can_be_reenabled_and_applies_to_pending_tasks() {
     let dir = TempDir::new("auto-start");
@@ -1013,7 +1027,7 @@ fn auto_start_can_be_reenabled_and_applies_to_pending_tasks() {
     collector.wait_finished(Duration::from_secs(5));
 }
 
-/// C-16：重排必须保持运行中任务的既有位置（3FUI `重新排序`）。
+/// 重排必须保持运行中任务的既有位置（3FUI `重新排序`）。
 #[test]
 fn reorder_rejects_moving_running_task_positions() {
     let dir = TempDir::new("reorder-guard");
@@ -1082,7 +1096,7 @@ fn reorder_rejects_moving_running_task_positions() {
     collector.wait_finished(Duration::from_secs(5));
 }
 
-/// C-26：失败清理只处理 `.mp4`；三态 = 永久删除。
+/// 失败清理只处理 `.mp4`；三态 = 永久删除。
 #[test]
 fn failed_output_cleanup_only_mp4_and_honours_tristate() {
     use ffmpegfreeui_rs_core::settings::FailedOutputDelete;
@@ -1148,7 +1162,7 @@ fn failed_output_cleanup_only_mp4_and_honours_tristate() {
     collector.wait_finished(Duration::from_secs(5));
 }
 
-/// C-06：任务重跑清空日志时 `TaskLog.reset=true`（桥据此重建缓冲）。
+/// 任务重跑清空日志时 `TaskLog.reset=true`（桥据此重建缓冲）。
 #[test]
 fn log_events_flag_structure_reset_on_rerun() {
     let dir = TempDir::new("log-reset");
@@ -1195,7 +1209,7 @@ fn log_events_flag_structure_reset_on_rerun() {
     collector.wait_finished(Duration::from_secs(5));
 }
 
-/// C-18：整批任务结束后发一次 `BatchCompleted`，错误批次带 has_error。
+/// 整批任务结束后发一次 `BatchCompleted`，错误批次带 has_error。
 #[test]
 fn batch_completed_event_reports_errors() {
     let dir = TempDir::new("batch-completed");

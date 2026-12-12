@@ -1,4 +1,4 @@
-//! 动态模糊参数弹窗（tmix）。
+//! 动态模糊参数弹窗(tmix)。
 //!
 //! 对齐 3FUI 6.5.2 `Form_v6_参数面板_动态模糊.Designer.vb`：
 //! 总开关 + 4 个参数（连续混合帧数 / 每帧的权重 / 输出缩放系数 / 处理哪些颜色平面）。
@@ -8,11 +8,10 @@
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
-use crate::widgets::RowLabel;
 
-use super::{hint, master_switch, text_row};
+use super::{group_block, master_switch, record_layout};
 
-/// 3FUI `MCK_动态模糊总开关.Text`（Designer:264）。
+/// 3FUI `MCK_动态模糊总开关.Text`(Designer:264)。
 pub(crate) const MASTER_SWITCH_TEXT: &str = "动态模糊总开关 / 勾选才会启用";
 
 /// 3FUI 总开关勾选判定：`视频参数_动态模糊_连续混合帧数 <> ""`
@@ -29,6 +28,10 @@ pub(crate) fn set_tmix_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 渲染动态模糊弹窗内容（直接编辑当前预设）。
+///
+/// 3FUI（`Form_v6_参数面板_动态模糊.Designer.vb`）：总开关 →
+/// 连续混合帧数（100×32）→ 每帧的权重（300×32）→ 输出缩放系数（100×32）→
+/// 处理哪些颜色平面（100×32）；每个字段为 13 Silver 标题 + 同行说明，位于输入框上方。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = tmix_configured(preset);
     if master_switch(
@@ -39,54 +42,53 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_tmix_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
 
-    text_row(
+    group_block(ui, "连续混合帧数", "整数，1~1024，默认 3");
+    let response = widgets::text_field(
         ui,
-        "连续混合帧数",
-        "frames=",
+        "filter-dialog-motion-blur-frames",
         &mut preset.video_tmix_frames,
         "frames=",
+        100.0, // Designer `MTB_连续混合帧数` 100×32。
     );
-    hint(ui, "整数，1~1024，默认 3");
+    record_layout("text", "连续混合帧数", Some(100.0), &response);
 
-    text_row(
+    group_block(
         ui,
         "每帧的权重",
-        "weights=",
-        &mut preset.video_tmix_weights,
-        "weights=",
-    );
-    hint(
-        ui,
         "用空格分割每帧权重值\nweights 数量可以少于 frames，不够的部分会重复最后一个权重",
     );
-
-    text_row(
+    let response = widgets::text_field(
         ui,
-        "输出缩放系数",
-        "scale=",
+        "filter-dialog-motion-blur-weights",
+        &mut preset.video_tmix_weights,
+        "weights=",
+        300.0, // Designer `MTB_每帧的权重` 300×32。
+    );
+    record_layout("text", "每帧的权重", Some(300.0), &response);
+
+    group_block(ui, "输出缩放系数", "0~32767，默认 0 自动按权重归一化");
+    let response = widgets::text_field(
+        ui,
+        "filter-dialog-motion-blur-scale",
         &mut preset.video_tmix_scale,
         "scale=",
+        100.0, // Designer `MTB_输出缩放系数` 100×32。
     );
-    hint(ui, "0~32767，默认 0 自动按权重归一化");
+    record_layout("text", "输出缩放系数", Some(100.0), &response);
 
-    widgets::labeled_row(
+    group_block(ui, "处理哪些颜色平面", "0~15，默认 15 处理所有平面");
+    let response = widgets::text_field(
         ui,
-        RowLabel::new("处理哪些颜色平面").tooltip(
-            "1 = 只处理第 0 平面，常见是 Y / R；\n2 = 只处理第 1 平面，常见是 U / G\n；4 = 只处理第 2 平面，常见是 V / B\n；8 = 只处理第 3 平面，常见是 A\n；15 = 1+2+4+8，处理全部平面",
-        ),
-        |ui| {
-            widgets::text_field(
-                ui,
-                ("filter-dialog", "planes"),
-                &mut preset.video_tmix_planes,
-                "planes=",
-                220.0,
-            );
-        },
+        "filter-dialog-motion-blur-planes",
+        &mut preset.video_tmix_planes,
+        "planes=",
+        100.0, // Designer `MTB_处理哪些颜色平面` 100×32。
+    )
+    .on_hover_text(
+        "1 = 只处理第 0 平面，常见是 Y / R；\n2 = 只处理第 1 平面，常见是 U / G\n；4 = 只处理第 2 平面，常见是 V / B\n；8 = 只处理第 3 平面，常见是 A\n；15 = 1+2+4+8，处理全部平面",
     );
-    hint(ui, "0~15，默认 15 处理所有平面");
+    record_layout("text", "处理哪些颜色平面", Some(100.0), &response);
 }
 
 #[cfg(test)]
@@ -98,6 +100,30 @@ mod tests {
     #[test]
     fn master_switch_text_matches_3fui_designer() {
         assert_eq!(MASTER_SWITCH_TEXT, "动态模糊总开关 / 勾选才会启用");
+    }
+
+    #[test]
+    fn layout_matches_3fui_control_order_and_widths() {
+        // Designer：总开关 → 连续混合帧数 100 → 每帧的权重 300 → 输出缩放系数 100 →
+        // 处理哪些颜色平面 100（各字段标题/说明在输入框上方）。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_tmix_frames = "3".to_owned();
+        let trace = tests_support::trace(FilterDialogKind::MotionBlur, &mut preset, 584.0);
+        assert_eq!(
+            tests_support::summary(&trace),
+            vec![
+                ("switch", "动态模糊总开关 / 勾选才会启用".to_owned(), None),
+                ("heading", "连续混合帧数".to_owned(), None),
+                ("text", "连续混合帧数".to_owned(), Some(100)),
+                ("heading", "每帧的权重".to_owned(), None),
+                ("text", "每帧的权重".to_owned(), Some(300)),
+                ("heading", "输出缩放系数".to_owned(), None),
+                ("text", "输出缩放系数".to_owned(), Some(100)),
+                ("heading", "处理哪些颜色平面".to_owned(), None),
+                ("text", "处理哪些颜色平面".to_owned(), Some(100)),
+            ]
+        );
     }
 
     #[test]

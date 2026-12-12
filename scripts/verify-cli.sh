@@ -38,10 +38,26 @@ ok "构建 ffmpegfreeui-rs-app"
 # 1. --help / --version / 未知 --page 回退 / --screenshot
 # ---------------------------------------------------------------------------
 "$BIN" --help >"$ARTIFACTS/help.txt" 2>&1
-expect_grep "$ARTIFACTS/help.txt" '3FUI 兼容启动参数' "--help 输出 3FUI 启动参数说明"
+expect_grep "$ARTIFACTS/help.txt" '启动参数:' "--help 输出启动参数说明"
+expect_grep "$ARTIFACTS/help.txt" '\-i <文件>' "--help 列出 -i 输入参数"
+expect_grep "$ARTIFACTS/help.txt" '仅本次运行' "--help 说明 CLI 路径覆盖为会话级"
 expect_grep "$ARTIFACTS/help.txt" 'FFMPEGFREEUI_RS_SOCKET_PATH' "--help 输出单实例环境变量说明"
+if grep -qE 'NO_UDP|UDP 远程调用' "$ARTIFACTS/help.txt"; then
+  bad "--help 仍包含已移除的 UDP 选项"
+else
+  ok "--help 不再包含已移除的 NO_UDP/UDP 远程调用"
+fi
 "$BIN" --version >"$ARTIFACTS/version.txt" 2>&1
 expect_grep "$ARTIFACTS/version.txt" 'ffmpegfreeui-rs [0-9]+\.[0-9]+\.[0-9]+' "--version 输出版本号"
+
+# 非法 --ffmpeg 覆盖：显式路径不可用时启动即失败并给出中文错误（不静默回退）。
+if "$BIN" --ffmpeg "$ARTIFACTS/missing-ffmpeg" --screenshot "$ARTIFACTS/bad-override.png" \
+  --data-dir "$ARTIFACTS/data-bad-override" >"$ARTIFACTS/bad-override.log" 2>&1; then
+  bad "非法 --ffmpeg 路径应启动失败"
+else
+  ok "非法 --ffmpeg 路径启动即失败"
+fi
+expect_grep "$ARTIFACTS/bad-override.log" '不可执行' "非法 --ffmpeg 路径给出中文错误"
 
 "$BIN" --screenshot "$ARTIFACTS/smoke.png" --page unsupported-page --data-dir "$ARTIFACTS/data-smoke" \
   >"$ARTIFACTS/screenshot.log" 2>&1

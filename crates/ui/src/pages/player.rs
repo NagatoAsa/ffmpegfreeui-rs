@@ -41,7 +41,7 @@ use crate::widgets;
 /// 3FUI 工具行/视频区的结构语义；页面本身横向填满 CentralPanel 可用宽度，不再限宽 849。
 /// 工具行按钮宽 80（3FUI `MB_打开`/`MB_关闭` Size 80×32）。
 const TOOLBAR_BUTTON_WIDTH: f32 = 80.0;
-/// 工具行按钮间距 10（3FUI `JustEmptyControl` Width 10）。
+/// 工具行按钮间距 10(3FUI `JustEmptyControl` Width 10)。
 const TOOLBAR_BUTTON_GAP: f32 = 10.0;
 /// 工具行底部留白 10（3FUI `Panel2.Padding = (0,0,0,10)`；行高合计 42）。
 const TOOLBAR_BOTTOM_PAD: f32 = 10.0;
@@ -502,6 +502,62 @@ enum SeekAction {
     Commit(f64),
 }
 
+/// 进度条键盘步进（焦点在进度条上时）：←/→ 5 秒、PageUp/PageDown 30 秒、Home/End 首尾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekKey {
+    /// ←
+    Back,
+    /// →
+    Forward,
+    /// PageUp
+    BackPage,
+    /// PageDown
+    ForwardPage,
+    /// Home
+    Start,
+    /// End
+    End,
+}
+
+/// 键盘步进后的绝对秒数（夹紧到 `[0, total]`；`total` 未知时返回 `None`）。
+#[must_use]
+fn keyboard_seek_target(shown: f64, total: f64, key: SeekKey) -> Option<f64> {
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let target = match key {
+        SeekKey::Back => shown - 5.0,
+        SeekKey::Forward => shown + 5.0,
+        SeekKey::BackPage => shown - 30.0,
+        SeekKey::ForwardPage => shown + 30.0,
+        SeekKey::Start => 0.0,
+        SeekKey::End => total,
+    };
+    Some(target.clamp(0.0, total))
+}
+
+/// 读取进度条键盘动作（只在进度条持有键盘焦点时调用）。
+fn consume_seek_key(ui: &egui::Ui) -> Option<SeekKey> {
+    ui.input_mut(|input| {
+        let none = egui::Modifiers::NONE;
+        if input.consume_key(none, egui::Key::ArrowLeft) {
+            Some(SeekKey::Back)
+        } else if input.consume_key(none, egui::Key::ArrowRight) {
+            Some(SeekKey::Forward)
+        } else if input.consume_key(none, egui::Key::PageUp) {
+            Some(SeekKey::BackPage)
+        } else if input.consume_key(none, egui::Key::PageDown) {
+            Some(SeekKey::ForwardPage)
+        } else if input.consume_key(none, egui::Key::Home) {
+            Some(SeekKey::Start)
+        } else if input.consume_key(none, egui::Key::End) {
+            Some(SeekKey::End)
+        } else {
+            None
+        }
+    })
+}
+
 /// 可点击/拖动的进度条：占满工具行剩余宽度，显示「当前 / 总时长」。
 fn seek_bar(
     ui: &mut egui::Ui,
@@ -568,15 +624,28 @@ fn seek_bar(
                 action = SeekAction::Commit(target);
             }
         }
+        // 键盘：Tab 聚焦进度条后 ←/→/PageUp/PageDown/Home/End 跳转（鼠标拖动的键盘替代）。
+        if response.has_focus() {
+            if let Some(key) = consume_seek_key(ui) {
+                if let Some(target) = keyboard_seek_target(shown, total, key) {
+                    action = SeekAction::Commit(target);
+                }
+            }
+            // 键已被进度条消费：取消 egui 的空间焦点移动。
+            ui.ctx()
+                .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let _ = response.on_hover_text("点击或拖动跳转播放位置（会从目标位置重新解码）");
+        let _ = response.on_hover_text(
+            "点击或拖动跳转播放位置；键盘 ←/→ 5 秒、PageUp/PageDown 30 秒、Home/End 首尾",
+        );
     }
     action
 }
 
-/// 鼠标横坐标在进度条内的比例（0..=1）。
+/// 鼠标横坐标在进度条内的比例(0..=1)。
 fn seek_ratio(rect: egui::Rect, x: f32) -> f64 {
     if rect.width() <= 0.0 {
         return 0.0;
@@ -725,9 +794,8 @@ mod tests {
         }
     }
 
-    /// 重置页面状态后按给定输入渲染一帧，返回本帧绘制的文本。
-    fn render_with_input(state: &mut AppState, input: egui::RawInput) -> Vec<String> {
-        let _guard = lock_page_tests();
+    /// 重置页面状态后按给定输入渲染一帧，返回本帧绘制的文本（调用方需已持有页面测试锁）。
+    fn render_with_input_locked(state: &mut AppState, input: egui::RawInput) -> Vec<String> {
         let _ = shutdown_player_process();
         {
             let mut page = page_state();
@@ -741,6 +809,12 @@ mod tests {
         texts
     }
 
+    /// 串行化整段渲染（页面渲染会写进程级会话/页面状态）。
+    fn render_with_input(state: &mut AppState, input: egui::RawInput) -> Vec<String> {
+        let _guard = lock_page_tests();
+        render_with_input_locked(state, input)
+    }
+
     fn render_headless(state: &mut AppState) -> Vec<String> {
         render_with_input(state, default_input())
     }
@@ -751,7 +825,7 @@ mod tests {
         let texts = render_headless(&mut state);
         assert!(!has_session(), "空状态不应有播放会话");
 
-        // 页面只应有：打开、关闭、进度条（00:00 / --:--）与空状态提示。
+        // 页面只应有：打开、关闭、进度条(00:00 / --:--)与空状态提示。
         let actual: std::collections::BTreeSet<String> = texts
             .into_iter()
             .filter(|text| !text.trim().is_empty())
@@ -1017,6 +1091,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dropping_media_file_starts_playback_immediately() {
+        // 页面渲染会写进程级播放会话/页面状态；与其它 player 用例串行，避免并发覆盖。
+        let _guard = lock_page_tests();
         use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
         use std::os::unix::fs::PermissionsExt;
 
@@ -1059,7 +1135,7 @@ mod tests {
         input
             .dropped_files
             .push(std::sync::Arc::new(DroppedPath(media.clone())));
-        let _texts = render_with_input(&mut state, input);
+        let _texts = render_with_input_locked(&mut state, input);
 
         assert!(has_session(), "拖入媒体文件后应立即开始播放");
         {
@@ -1093,5 +1169,98 @@ mod tests {
                 "{name} 仍包含已移除的播放器支持"
             );
         }
+    }
+
+    #[test]
+    fn keyboard_seek_steps_and_clamps() {
+        // ←/→ 5 秒；PageUp/PageDown 30 秒；Home/End 首尾；全部夹紧到 [0, total]。
+        assert_eq!(
+            keyboard_seek_target(10.0, 100.0, SeekKey::Forward),
+            Some(15.0)
+        );
+        assert_eq!(keyboard_seek_target(10.0, 100.0, SeekKey::Back), Some(5.0));
+        assert_eq!(keyboard_seek_target(10.0, 100.0, SeekKey::Back), Some(5.0));
+        assert_eq!(keyboard_seek_target(2.0, 100.0, SeekKey::Back), Some(0.0));
+        assert_eq!(
+            keyboard_seek_target(99.0, 100.0, SeekKey::Forward),
+            Some(100.0)
+        );
+        assert_eq!(
+            keyboard_seek_target(39.0, 100.0, SeekKey::BackPage),
+            Some(9.0)
+        );
+        assert_eq!(
+            keyboard_seek_target(10.0, 100.0, SeekKey::ForwardPage),
+            Some(40.0)
+        );
+        assert_eq!(
+            keyboard_seek_target(10.0, 100.0, SeekKey::BackPage),
+            Some(0.0)
+        );
+        assert_eq!(
+            keyboard_seek_target(90.0, 100.0, SeekKey::ForwardPage),
+            Some(100.0)
+        );
+        assert_eq!(keyboard_seek_target(42.0, 100.0, SeekKey::Start), Some(0.0));
+        assert_eq!(keyboard_seek_target(42.0, 100.0, SeekKey::End), Some(100.0));
+        // 总时长未知（ffprobe 未就绪）时不产生键盘跳转。
+        assert_eq!(keyboard_seek_target(1.0, f64::NAN, SeekKey::Forward), None);
+        assert_eq!(keyboard_seek_target(1.0, 0.0, SeekKey::End), None);
+    }
+
+    fn seek_key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// 进度条获得 Tab 焦点后，←/→/PageUp/PageDown/Home/End 产生真实跳转动作。
+    #[test]
+    fn seek_bar_keyboard_seeks_when_focused() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let mut action = SeekAction::None;
+        let frame = |events: Vec<egui::Event>, action: &mut SeekAction| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                *action = seek_bar(ui, &theme, 300.0, 10.0, 100.0, None, true);
+            });
+            output.textures_delta.clear();
+        };
+        // 最小 Ui 里只有进度条可聚焦：Tab 后焦点应在位置条上。
+        frame(vec![seek_key_event(egui::Key::Tab)], &mut action);
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "Tab 应聚焦进度条"
+        );
+        // →：10 + 5 = 15s。
+        frame(vec![seek_key_event(egui::Key::ArrowRight)], &mut action);
+        assert_eq!(action, SeekAction::Commit(15.0));
+        // ←：10 - 5 = 5s。
+        frame(vec![seek_key_event(egui::Key::ArrowLeft)], &mut action);
+        assert_eq!(action, SeekAction::Commit(5.0));
+        // PageDown：10 + 30 = 40s。
+        frame(vec![seek_key_event(egui::Key::PageDown)], &mut action);
+        assert_eq!(action, SeekAction::Commit(40.0));
+        // PageUp：10 - 30 夹紧到 0。
+        frame(vec![seek_key_event(egui::Key::PageUp)], &mut action);
+        assert_eq!(action, SeekAction::Commit(0.0));
+        // End：末位置。
+        frame(vec![seek_key_event(egui::Key::End)], &mut action);
+        assert_eq!(action, SeekAction::Commit(100.0));
+        // Home：回到起点。
+        frame(vec![seek_key_event(egui::Key::Home)], &mut action);
+        assert_eq!(action, SeekAction::Commit(0.0));
     }
 }

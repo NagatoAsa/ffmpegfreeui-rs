@@ -1,14 +1,14 @@
-//! 传统降噪弹窗（hqdn3d / nlmeans / atadenoise / bm3d / bilateral_cuda）。
+//! 传统降噪弹窗(hqdn3d / nlmeans / atadenoise / bm3d / bilateral_cuda)。
 //!
 //! 参数控件逐项对齐 3FUI `Form_v6_参数面板_降噪.vb` 的
-//! `配置降噪参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`：
+//! `配置降噪参数（序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进）`：
 //! 每种方式显示 3~4 条滑块行，标签原文、范围/默认值/步长/小数位均来自代码后置。
 
 use ffmpegfreeui_rs_core::preset::{DenoiseMethod, PresetV6};
 
 use crate::widgets::{self, ParamSliderSpec};
 
-use super::{filter_preview, master_switch, FilterDialogKind};
+use super::{master_switch, record_layout};
 
 /// 3FUI `Form_v6_参数面板_降噪.Designer.vb:299-304` 原文（首项为空）。
 const METHOD_OPTIONS: [(DenoiseMethod, &str); 6] = [
@@ -54,7 +54,7 @@ const HQDN3D_PARAMS: [ParamField; 4] = [
     param("色度时间强度 chroma_tmp 默认 4.5", 0.0, 12.0, 4.5, 1, 0.1),
 ];
 
-/// `Form_v6_参数面板_降噪.vb` `Case 2`（nlmeans）。
+/// `Form_v6_参数面板_降噪.vb` `Case 2`(nlmeans)。
 const NLMEANS_PARAMS: [ParamField; 4] = [
     param("降噪强度 s (strength) 默认 1.0", 1.0, 10.0, 1.0, 1, 0.1),
     param(
@@ -83,7 +83,7 @@ const NLMEANS_PARAMS: [ParamField; 4] = [
     ),
 ];
 
-/// `Form_v6_参数面板_降噪.vb` `Case 3`（atadenoise）。
+/// `Form_v6_参数面板_降噪.vb` `Case 3`(atadenoise)。
 const ATADENOISE_PARAMS: [ParamField; 4] = [
     param("亮度静态帧加权 0a 默认 0.02", 0.0, 0.3, 0.02, 2, 0.01),
     param("亮度动态帧加权 0b 默认 0.04", 0.0, 0.3, 0.04, 2, 0.01),
@@ -91,7 +91,7 @@ const ATADENOISE_PARAMS: [ParamField; 4] = [
     param("色度动态加权 1b 默认 0.04", 0.0, 0.3, 0.04, 2, 0.01),
 ];
 
-/// `Form_v6_参数面板_降噪.vb` `Case 4`（bm3d）。
+/// `Form_v6_参数面板_降噪.vb` `Case 4`(bm3d)。
 const BM3D_PARAMS: [ParamField; 4] = [
     param("噪声强度 sigma 默认 1", 0.0, 30.0, 1.0, 1, 0.1),
     param("块大小 block 默认 16", 8.0, 32.0, 16.0, 0, 1.0),
@@ -173,7 +173,11 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
     }
 }
 
-/// 渲染传统降噪弹窗内容（草稿 preset）。
+/// 渲染降噪弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_降噪.Designer.vb`）：总开关 → `MCB_滤镜选择`
+/// （`Dock=Fill`，544×32）→ 参数 1..N 的 `ExcellentTrackBar` 滑块（各 544×50，
+/// 标签 27 高在上方）；没有分组标题。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ensure_defaults(preset);
     let mut enabled = is_enabled(preset);
@@ -185,40 +189,36 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "降噪方式");
-            let method_changed = widgets::combo_enum_field(
-                ui,
-                "dialog-denoise-method",
-                &mut preset.video_denoise_method,
-                &METHOD_OPTIONS,
-                260.0,
-                Some("传统降噪滤镜方式"),
-            )
-            .changed();
-            if method_changed {
-                let method = preset.video_denoise_method;
-                switch_method(preset, method);
-            }
+        let method = widgets::combo_enum_field(
+            ui,
+            "dialog-denoise-method",
+            &mut preset.video_denoise_method,
+            &METHOD_OPTIONS,
+            ui.available_width(),
+            Some("传统降噪滤镜方式"),
+        );
+        record_layout("combo", "滤镜选择", None, &method.response);
+        if method.changed() {
             let method = preset.video_denoise_method;
-            for (index, (field, param)) in param_fields(preset)
-                .into_iter()
-                .zip(params(method))
-                .enumerate()
-            {
-                widgets::param_slider_row(
-                    ui,
-                    ("dialog-denoise-param", index),
-                    field,
-                    param.spec,
-                    param.label,
-                );
-            }
-        });
+            switch_method(preset, method);
+        }
+        let method = preset.video_denoise_method;
+        for (index, (field, param)) in param_fields(preset)
+            .into_iter()
+            .zip(params(method))
+            .enumerate()
+        {
+            let response = widgets::param_slider_row(
+                ui,
+                ("dialog-denoise-param", index),
+                field,
+                param.spec,
+                param.label,
+            );
+            record_layout("slider", param.label, None, &response.response);
+        }
     });
-    filter_preview(ui, preset, FilterDialogKind::Denoise);
 }
 
 #[cfg(test)]
@@ -292,6 +292,29 @@ mod tests {
         );
 
         assert!(params(DenoiseMethod::NotSelected).is_empty());
+    }
+
+    #[test]
+    fn layout_is_switch_then_wide_method_combo_then_sliders() {
+        // Designer：总开关 → MCB_滤镜选择(Fill)→ 参数滑块（标签在上、滑块满宽）。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        switch_method(&mut preset, DenoiseMethod::Hqdn3d);
+        let summary = tests_support::summary(&tests_support::trace(
+            FilterDialogKind::Denoise,
+            &mut preset,
+            584.0,
+        ));
+        assert_eq!(
+            summary[0],
+            ("switch", "降噪总开关 / 勾选才会启用".to_owned(), None)
+        );
+        assert_eq!(summary[1], ("combo", "滤镜选择".to_owned(), None));
+        assert_eq!(summary.len(), 2 + params(DenoiseMethod::Hqdn3d).len());
+        for (entry, param) in summary[2..].iter().zip(params(DenoiseMethod::Hqdn3d)) {
+            assert_eq!(entry.0, "slider");
+            assert_eq!(entry.1, param.label);
+        }
     }
 
     #[test]

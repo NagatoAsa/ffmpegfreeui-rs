@@ -1,15 +1,12 @@
-//! 应用级事件总线：命令（前端/远程 → 后端）与事件（后端 → 前端）。
+//! 应用级事件总线：命令（前端/命令行 → 后端）与事件（后端 → 前端）。
 //!
-//! 设计依据 Spec §6.2「线程 + channel、单所有者事件循环」：
-//! - [`AppCommand`]：CLI 启动参数、单实例转发、UDP 远程调用、UI 操作产生的**命令**，
-//!   由队列引擎/应用层单所有者线程消费；
+//! 设计依据 「线程 + channel、单所有者事件循环」：
+//! - [`AppCommand`]：CLI 启动参数、单实例转发、UI 操作产生的**命令**，
+//!   由队列接线的命令消费线程(`queue_wiring`)统一消费；
 //! - [`AppEvent`]：后端 → UI 的**事件**（启动参数已收到、通知/错误、退出），
-//!   UI 每帧 `try_recv` 后写入自身状态；
-//! - [`AppBus`] 同时持有收发两端，便于当前阶段在 `main` 里创建、
-//!   待队列引擎（Task 23）与 UI 接线后把接收端交给对应线程。
-//!
-//! 目前（Task 33a）队列引擎与 UI 的消费端尚未接入，`main` 只负责把启动参数
-//! 投递进总线并记录日志；这是接口预留，不改变现有行为。
+//!   由 `main` 的事件转发线程推送给 UI 事件 sink，UI 每帧消费后写入自身状态；
+//! - [`AppBus`] 同时持有收发两端：`main` 创建后把命令接收端交给队列接线、
+//!   事件接收端交给事件转发线程。
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -28,20 +25,24 @@ pub enum NoticeLevel {
     Error,
 }
 
-/// 应用命令：前端/远程来源 → 后端（队列引擎/应用层）单所有者线程。
+/// 应用命令：前端/命令行来源 → 后端（队列引擎/应用层）单所有者线程。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
-    /// 处理一次启动参数调用（CLI 首启 / 单实例转发 / UDP 远程调用）。
+    /// 处理一次启动参数调用（CLI 首启 / 单实例转发）。
     ///
     /// 消费方应根据 [`StartupArgs::queue_request`] 加入队列、根据
     /// [`StartupArgs::panel_patch`] 写入参数面板，并处理 `-test`/`fullscreen`。
     HandleStartupArgs(StartupArgs),
-    /// 设置已变化，需要重新加载（UDP 开关/端口、路径、队列参数等）。
+    /// 设置已变化，需要重新加载（路径、队列参数等）。
     ///
-    /// 预留给设置页接线（当前由 `main` 启动时读取设置，尚未发送该命令）。
+    /// 设置页保存经 UI `QueueBridge::reload_settings` 直连引擎；本命令变体保留给
+    /// 后台/测试触发方（`queue_wiring` 已有消费分支，当前无生产发送者）。
     #[allow(dead_code)]
     ReloadSettings,
-    /// 请求退出应用（保存设置、停止任务）。
+    /// 请求退出应用。
+    ///
+    /// 生产退出路径统一走队列引擎 `Detach`（保留运行中任务）；本变体保留给后台/测试
+    /// 触发方（`queue_wiring` 将其映射为 `Detach`，不杀任务）。
     Shutdown,
 }
 
@@ -50,7 +51,7 @@ pub enum AppCommand {
 pub enum AppEvent {
     /// 收到一次启动参数调用（UI 可用于提示/打开队列页；参数面板与队列操作见命令侧）。
     StartupArgsReceived(StartupArgs),
-    /// 需要展示给用户的通知（远程调用失败、单实例不可用、ffmpeg 路径解析失败等）。
+    /// 需要展示给用户的通知（单实例不可用、ffmpeg 路径解析失败、工具执行失败等）。
     Notice {
         /// 通知等级。
         level: NoticeLevel,
@@ -66,13 +67,13 @@ pub enum AppEvent {
     },
     /// 后端请求退出（UI 收到后关闭窗口）。
     ///
-    /// 预留：后续队列引擎主动请求退出时使用。
+    /// 预留：后台/队列引擎主动请求退出时使用（当前无生产发送者，UI 侧已支持）。
     #[allow(dead_code)]
     ShutdownRequested,
     /// 队列引擎事件（快照/任务更新/日志/进度/结束）。
     ///
-    /// UI 消费方式：`AppBus::event_receiver()` 收到后按 `QueueEvent` 分支处理；
-    /// 队列全量快照也会缓存在 `QueueWiring::snapshot()`，也可主动拉取。
+    /// UI 消费方式：`AppBus::event_receiver` 收到后按 `QueueEvent` 分支处理；
+    /// 队列全量快照也会缓存在 `QueueWiring::snapshot`，也可主动拉取。
     Queue(QueueEvent),
     /// 启动参数中的剪辑区间需要写入参数面板（入/出点 + 粗剪语义）。
     PanelPatch(crate::cli::PanelPatch),
@@ -99,8 +100,8 @@ pub fn event_channel() -> (EventSender, EventReceiver) {
 
 /// 应用级总线：同时持有命令与事件的收发两端。
 ///
-/// 当前 `main` 创建它并用发送端投递启动参数；后续把
-/// [`AppBus::command_receiver`] / [`AppBus::event_receiver`] 交给队列引擎与 UI 即可接线。
+/// `main` 创建总线后：队列接线的命令消费线程持有 [`AppBus::command_receiver`]，
+/// `main` 的事件转发线程持有 [`AppBus::event_receiver`] 并把事件推送给 UI 事件 sink。
 #[derive(Debug, Clone)]
 pub struct AppBus {
     command_tx: CommandSender,
@@ -115,7 +116,7 @@ impl Default for AppBus {
     }
 }
 
-#[allow(dead_code)] // 接口预留：部分方法等待 UI/队列接线后使用（测试中也覆盖）
+#[allow(dead_code)] // 生产路径已接线；`try_recv_*` 等查询辅助方法保留给测试/诊断
 impl AppBus {
     /// 新建总线（两对无界通道）。
     pub fn new() -> Self {
@@ -129,7 +130,7 @@ impl AppBus {
         }
     }
 
-    /// 命令发送端（克隆给 UDP/单实例/UI 线程）。
+    /// 命令发送端（克隆给单实例/UI 线程）。
     pub fn command_sender(&self) -> CommandSender {
         self.command_tx.clone()
     }
@@ -139,27 +140,27 @@ impl AppBus {
         self.event_tx.clone()
     }
 
-    /// 命令接收端（后续交给队列引擎/应用层单所有者线程）。
+    /// 命令接收端（交给队列接线的命令消费线程）。
     pub fn command_receiver(&self) -> CommandReceiver {
         self.command_rx.clone()
     }
 
-    /// 事件接收端（后续交给 UI）。
+    /// 事件接收端（`main` 事件转发线程消费并推送给 UI）。
     pub fn event_receiver(&self) -> EventReceiver {
         self.event_rx.clone()
     }
 
-    /// 非阻塞取一条命令。
+    /// 非阻塞取一条命令（测试/诊断辅助；生产消费走 [`AppBus::command_receiver`]）。
     pub fn try_recv_command(&self) -> Option<AppCommand> {
         self.command_rx.try_recv().ok()
     }
 
-    /// 非阻塞取一条事件。
+    /// 非阻塞取一条事件（测试/诊断辅助；生产消费走 [`AppBus::event_receiver`]）。
     pub fn try_recv_event(&self) -> Option<AppEvent> {
         self.event_rx.try_recv().ok()
     }
 
-    /// 投递一条命令（接收端未接线时消息保留在通道里；失败仅说明总线已关闭）。
+    /// 投递一条命令（失败仅说明总线已关闭）。
     pub fn send_command(&self, command: AppCommand) {
         if let Err(error) = self.command_tx.send(command) {
             eprintln!("[ffmpegfreeui-rs][调试] 应用命令总线已关闭：{error}");
@@ -183,7 +184,7 @@ impl AppBus {
 
     /// 提交一次启动参数调用：同时投递命令（后端处理）与事件（UI 感知）。
     ///
-    /// 空参数（`StartupArgs::is_empty`）直接忽略并返回 `false`。
+    /// 空参数(`StartupArgs::is_empty`)直接忽略并返回 `false`。
     pub fn submit_startup_args(&self, args: StartupArgs) -> bool {
         if args.is_empty() {
             return false;

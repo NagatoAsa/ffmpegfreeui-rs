@@ -1,9 +1,13 @@
 //! 参数总览：core 生成的当前预设可读总览 + 分阶段命令行模板（随参数修改实时刷新）。
 //!
 //! 数据来源：
-//! - 可读总览行：`core::preset::overview::render_overview`（`dry_run = true`）；
+//! - 可读总览行：`core::preset::overview::render_overview`(`dry_run = true`)；
 //! - 命令行模板：`core::preset::overview::render_command_template`（内部 `generate_plan` +
 //!   `display_plan`，含 FFprobe/二压阶段与占位符）。
+//!
+//! 布局对齐 3FUI 6.6.8 `Form_v6_参数面板_参数总览.Designer.vb`：左栏固定 370（Dock=Left，
+//! 右侧 392 起 Dock=Fill），每栏顺序为标题(38)→ 文本区(Fill)→ 底部复制按钮(35)。
+//! egui 用固定左栏 + 右侧填满表达，不逐像素复刻坐标。
 
 use std::sync::mpsc::Sender;
 
@@ -16,20 +20,35 @@ use crate::pages::preset_panel::{
 use crate::state::AppState;
 use crate::widgets;
 
-/// C7② 回归测试用：最近一帧左侧参数总览滚动区域的 id/矩形（仅 `cfg(test)`）。
+// ② 回归测试用：最近一帧左侧参数总览滚动区域的 id/矩形（仅 `cfg(test)`）。
+// 线程局部：跨页矩阵会在其他测试线程渲染本页，进程级静态会与页面测试互相覆盖。
 #[cfg(test)]
-pub(crate) static TEST_SCROLL_TARGET: std::sync::Mutex<Option<(egui::Id, egui::Rect)>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    pub(crate) static TEST_SCROLL_TARGET: std::cell::RefCell<Option<(egui::Id, egui::Rect)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 fn record_test_scroll_output<R>(output: &egui::scroll_area::ScrollAreaOutput<R>) {
-    if let Ok(mut slot) = TEST_SCROLL_TARGET.lock() {
-        *slot = Some((output.id, output.inner_rect));
-    }
+    TEST_SCROLL_TARGET.with(|slot| {
+        *slot.borrow_mut() = Some((output.id, output.inner_rect));
+    });
+}
+
+/// 3FUI `Panel1`（参数总览）设计宽度：370（Dock=Left；右侧 `Panel2` Dock=Fill）。
+const OVERVIEW_LEFT_WIDTH: f32 = 370.0;
+/// 右侧命令行模板的最小可用宽度（窄窗时优先压缩左栏，保证模板可读）。
+const OVERVIEW_RIGHT_MIN_WIDTH: f32 = 260.0;
+/// 复制按钮行预留高度（3FUI 底部 `Panel3` 高 45，按钮 35）。
+const OVERVIEW_COPY_ROW_HEIGHT: f32 = 44.0;
+
+/// 左栏宽度：3FUI 固定 370，窗口过窄时按「右侧至少 260」压缩（响应式下限 240）。
+fn overview_left_width(available: f32) -> f32 {
+    OVERVIEW_LEFT_WIDTH.min((available - OVERVIEW_RIGHT_MIN_WIDTH).max(240.0))
 }
 
 /// 参数总览页（3FUI `Form_v6_参数面板_参数总览`）：左 370 参数总览 / 右 392 命令行模板，
-/// 平铺分组标题 + 文本区 + 复制按钮；无卡片/页头。
+/// 平铺分组标题 + 文本区 + 底部复制按钮；无卡片/页头。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     let lines = preset_overview_lines(&state.preset);
@@ -44,19 +63,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     // 否则内层 ScrollArea 只能拿到 0 高度（旧 max_height(460) 被压缩成一小块）。
     let full_height = ui.available_height().max(240.0);
     ui.horizontal_top(|ui| {
-        let width = ui.available_width();
-        let left_width = (width * 0.47).max(240.0);
+        let left_width = overview_left_width(ui.available_width());
         ui.allocate_ui_with_layout(
             egui::vec2(left_width, full_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_min_height(full_height);
                 widgets::param_group_title(ui, "参数总览");
-                ui.horizontal(|ui| {
-                    copy_line(ui, state, "参数总览", &overview_text);
-                });
-                ui.add_space(4.0);
-                let pane_height = ui.available_height().max(120.0);
+                // 3FUI 顺序：标题 → 文本区(Fill)→ 底部复制按钮(Panel3 Dock=Bottom)。
+                let pane_height = (ui.available_height() - OVERVIEW_COPY_ROW_HEIGHT).max(120.0);
                 let scroll_output = egui::ScrollArea::vertical()
                     .id_salt("overview-lines")
                     .auto_shrink([false, false])
@@ -66,6 +81,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 record_test_scroll_output(&scroll_output);
                 #[cfg(not(test))]
                 let _ = &scroll_output;
+                ui.horizontal(|ui| {
+                    copy_line(ui, state, "参数总览", &overview_text);
+                });
             },
         );
         ui.add_space(16.0);
@@ -76,12 +94,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             |ui| {
                 ui.set_min_height(full_height);
                 widgets::param_group_title(ui, "命令行模板");
-                ui.horizontal(|ui| {
-                    copy_line(ui, state, "命令行模板", &command);
-                });
-                // B-01：3FUI 参数总览没有「实时刷新」chip，也没有自造占位符说明行。
+                // 3FUI 参数总览没有「实时刷新」chip，也没有自造占位符说明行。
                 let wrap_width = (ui.available_width() - 8.0).max(240.0);
-                let pane_height = ui.available_height().max(120.0);
+                let pane_height = (ui.available_height() - OVERVIEW_COPY_ROW_HEIGHT).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("command-preview")
                     .auto_shrink([false, false])
@@ -95,6 +110,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         );
                         ui.add(egui::Label::new(job).selectable(true));
                     });
+                ui.horizontal(|ui| {
+                    copy_line(ui, state, "命令行模板", &command);
+                });
             },
         );
     });
@@ -187,14 +205,125 @@ mod tests {
     }
 
     #[test]
+    fn overview_left_width_matches_3fui_panel() {
+        // 3FUI 6.6.8：Panel1 Dock=Left 固定 370，Panel2 Dock=Fill；窄窗按响应式下限压缩。
+        assert_eq!(overview_left_width(762.0), 370.0);
+        assert_eq!(overview_left_width(1920.0), 370.0);
+        assert_eq!(overview_left_width(600.0), 340.0);
+        assert_eq!(overview_left_width(400.0), 240.0);
+    }
+
+    /// 串行化共享 `TEST_SCROLL_TARGET` 的两个用例，避免并行测试互相覆盖记录值。
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 收集一帧中所有文本及其矩形（结构/行对齐断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn overview_copy_button_sits_below_text_pane() {
+        // 3FUI 6.6.8 顺序：栏标题 → 文本区(Fill)→ 底部复制按钮(Panel3 Dock=Bottom)。
+        let _guard = serial_guard();
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-overview-copy-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.preset.video_encoder_codec = "libx264".to_owned();
+        let (_ctx, output) = render_frame(&mut state, Vec::new());
+        let rects = collect_text_rects(&output);
+        let pos = |needle: &str| -> usize {
+            rects
+                .iter()
+                .position(|(text, _)| text == needle)
+                .unwrap_or_else(|| panic!("参数总览缺少文本「{needle}」：{rects:#?}"))
+        };
+        let y = |needle: &str| -> f32 {
+            rects
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| rect.center().y)
+                .unwrap_or_else(|| panic!("参数总览缺少文本「{needle}」：{rects:#?}"))
+        };
+        let order = ["参数总览", "复制参数总览", "命令行模板", "复制命令行模板"];
+        for pair in order.windows(2) {
+            assert!(
+                pos(pair[0]) < pos(pair[1]),
+                "绘制顺序应为「{}」在「{}」之前：{rects:#?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // 复制按钮在文本区下方（不是紧贴标题）：复制文案的 y 必须大于正文首行。
+        let body = rects
+            .iter()
+            .find(|(text, _)| text.starts_with("• "))
+            .map(|(_, rect)| rect.center().y)
+            .unwrap_or_else(|| panic!("参数总览应渲染正文行：{rects:#?}"));
+        assert!(
+            y("复制参数总览") > body,
+            "复制按钮应在正文下方（正文 y={body}，复制 y={}）",
+            y("复制参数总览")
+        );
+    }
+
+    #[test]
+    fn overview_left_pane_width_follows_3fui_370() {
+        // 3FUI 6.6.8：左侧文本区宽度 365（Panel1 370 - 内边距 5）；我方左栏 370 内填满。
+        let _guard = serial_guard();
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-overview-pane-width-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let (_ctx, _output) = render_frame(&mut state, Vec::new());
+        let (_scroll_id, rect) = TEST_SCROLL_TARGET
+            .with(|slot| *slot.borrow())
+            .expect("应记录左侧滚动区域");
+        assert!(
+            (rect.width() - 370.0).abs() < 12.0,
+            "左栏宽度应约 370（3FUI Panel1），实际 {}",
+            rect.width()
+        );
+        assert!(
+            rect.left().abs() < 2.0,
+            "左栏起始 x 应为 0，实际 {}",
+            rect.left()
+        );
+    }
+
+    #[test]
     fn overview_scroll_offset_persists_across_preset_rebuild() {
+        let _guard = serial_guard();
         // 第一帧：取得滚动区域 id/矩形。
         let mut state = many_lines_state();
         let (_ctx, _output) = render_frame(&mut state, Vec::new());
         let (scroll_id, rect) = TEST_SCROLL_TARGET
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
+            .with(|slot| *slot.borrow())
             .expect("应记录左侧滚动区域");
         assert!(rect.height() > 50.0);
         // 第二帧：指针移到参数总览上并滚轮向下，offset 应 > 0。
@@ -243,7 +372,8 @@ mod tests {
 
     #[test]
     fn overview_scroll_areas_stable_across_preset_rebuilds() {
-        // C7②：参数总览/命令行两个 ScrollArea 使用固定 `id_salt`（overview-lines / command-preview），
+        let _guard = serial_guard();
+        // ②：参数总览/命令行两个 ScrollArea 使用固定 `id_salt`(overview-lines / command-preview)
         // 切页/改预设/内容重建时滚动位置保持不变（与 3FUI RichTextBox 行为一致，不重置 offset）。
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-overview-scroll-{}",
@@ -291,7 +421,8 @@ mod tests {
 
     #[test]
     fn overview_page_has_no_selfmade_chip_or_placeholder_note() {
-        // B-01：3FUI 参数总览没有自造「实时刷新」chip，也没有占位符说明行。
+        let _guard = serial_guard();
+        // 3FUI 参数总览没有自造「实时刷新」chip，也没有占位符说明行。
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-overview-selftest-{}",
             std::process::id()

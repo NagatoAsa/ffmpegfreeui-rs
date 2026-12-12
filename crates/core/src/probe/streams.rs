@@ -1,4 +1,4 @@
-//! 3FUI `Form_v6_媒体流选择器` 的 ffprobe 紧凑文本解析与写回（C5）。
+//! 3FUI `Form_v6_媒体流选择器` 的 ffprobe 紧凑文本解析与写回。
 //!
 //! 事实源：`FFmpegFreeUI/界面 v6 参数面板/Form_v6_媒体流选择器.vb:420-616`
 //! （`媒体信息解析器`）。这里逐行复刻其行为：
@@ -22,12 +22,12 @@ use regex::Regex;
 /// 选择器支持的流类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StreamKind {
-    /// 视频流（`v`）。
+    /// 视频流(`v`)。
     #[default]
     Video,
-    /// 音频流（`a`）。
+    /// 音频流(`a`)。
     Audio,
-    /// 字幕流（`s`）。
+    /// 字幕流(`s`)。
     Subtitle,
 }
 
@@ -79,7 +79,7 @@ pub struct StreamInfo {
     pub bitrate: String,
     /// 视频像素格式（3FUI 解析但选择器列表不展示）。
     pub pixel_format: String,
-    /// 音频声道布局文本（如 `stereo`、`5.1`）。
+    /// 音频声道布局文本（如 `stereo`、`5.1`、`5.1(side)`）。
     pub channels: String,
     /// 音频采样率（已带 `Hz` 后缀，如 `48000Hz`）。
     pub sample_rate: String,
@@ -289,8 +289,8 @@ pub fn format_stream_item(
 /// 3FUI `解析已选`：把当前文本解析为「已选索引集合 + 是否全选」。
 ///
 /// - 以英文逗号分隔、去空、`trim`、转小写；
-/// - `0:v` 或 `0:v?`（`file_index:kind` / `file_index:kind?`）表示全选；
-/// - 其他项只取最后一个冒号后的整数（与 3FUI `tail = s.Split(":"c).LastOrDefault()` 一致），
+/// - `0:v` 或 `0:v?`(`file_index:kind` / `file_index:kind?`)表示全选；
+/// - 其他项只取最后一个冒号后的整数（与 3FUI `tail = s.Split(":"c).LastOrDefault` 一致），
 ///   不校验文件索引前缀；无法解析为无符号整数的项忽略。
 #[must_use]
 pub fn parse_selection(value: &str, file_index: &str, kind: StreamKind) -> (HashSet<usize>, bool) {
@@ -397,10 +397,14 @@ fn sample_rate_regex() -> &'static Regex {
     REGEX.get_or_init(|| Regex::new(r"(\d+)\s*Hz").expect("3FUI 采样率正则必须可编译"))
 }
 
+/// 声道布局判定：`mono` / `stereo` / 数字布局(`5.1`)/ 带括号侧置布局（`5.1(side)`、`7.1(side)`）。
+///
+/// 整段锚定，避免把 `48000 Hz`、`fltp`、`aac (LC)` 等普通详情文本误判为声道布局；
+/// 大小写不敏感（真实 ffprobe 输出 `5.1(side)`，个别版本/自定义输出可能出现大写）。
 fn channel_layout_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"(?i)^(mono|stereo|[\d.]+|[a-z]+\(side\))$")
+        Regex::new(r"(?i)^(mono|stereo|[\d.]+|[a-z0-9.]+\(side\))$")
             .expect("3FUI 声道布局正则必须可编译")
     })
 }
@@ -435,7 +439,7 @@ fn parse_video_stream(details: &str, language: &str) -> StreamInfo {
         if let Some(captures) = fps_regex().captures(part) {
             if let Ok(value) = captures[1].parse::<f64>() {
                 if value.is_finite() {
-                    // 3FUI：CInt(Math.Round(帧率值))（.NET 默认银行家舍入）。
+                    // 3FUI：CInt(Math.Round（帧率值）)（.NET 默认银行家舍入）。
                     info.fps = format!("{}fps", value.round_ties_even() as i64);
                 }
             }
@@ -751,5 +755,75 @@ Stream #0:1: Audio: aac (LC), 44100 Hz, stereo, fltp
         );
         assert_eq!(build_selection("0", StreamKind::Audio, &[]), "");
         assert_eq!(build_selection("2", StreamKind::Subtitle, &[1]), "2:s:1");
+    }
+
+    /// t49 回归：真实 ac3 `5.1(side)` 声道布局不得为空。
+    ///
+    /// 真实 ffprobe 对 sample 的 compact 字段是 `channels=6|channel_layout=5.1(side)`；
+    /// 选择器消费的 `ffprobe -hide_banner` 文本行把同一布局写成 `5.1(side)`。
+    /// 旧正则只接受 `[a-z]+\(side\)`，数字布局 + `(side)` 会漏掉（声道显示为空）。
+    #[test]
+    fn parses_real_ac3_51_side_channel_layout() {
+        // 真实 ffprobe compact 字段(`-of compact`)：channels=6 + channel_layout=5.1(side)。
+        let compact = "channels=6|channel_layout=5.1(side)";
+        let layout = compact
+            .split('|')
+            .find_map(|field| field.strip_prefix("channel_layout="))
+            .expect("compact 行应包含 channel_layout 字段");
+        assert_eq!(layout, "5.1(side)");
+        assert!(
+            channel_layout_regex().is_match(layout),
+            "真实 compact 布局字段 {layout} 必须被识别（不得返回空声道）"
+        );
+
+        // 选择器实际解析的 ffprobe 文本行（与 compact 行是同一流）。
+        let text = "\
+Stream #0:1(jpn): Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s
+    title           : 日语 5.1(side)
+";
+        let data = parse_ffprobe_stream_output(text).expect("应解析 ac3 5.1(side) 文本");
+        assert_eq!(data.audio.len(), 1);
+        assert_eq!(
+            data.audio[0].channels, "5.1(side)",
+            "ac3 5.1(side) 声道布局不得为空"
+        );
+        assert_eq!(data.audio[0].sample_rate, "48000Hz");
+        assert_eq!(data.audio[0].codec, "ac3");
+        assert_eq!(data.audio[0].language, "jpn");
+
+        // 7.1(side) 与大小写变体同样支持。
+        let text = "Stream #0:2: Audio: eac3, 48000 Hz, 7.1(SIDE), fltp, 640 kb/s\n";
+        let data = parse_ffprobe_stream_output(text).expect("应解析 7.1(SIDE)");
+        assert_eq!(data.audio[0].channels, "7.1(SIDE)");
+    }
+
+    /// 声道布局正则只匹配整段布局文本，不得把普通详情误判为声道。
+    #[test]
+    fn channel_layout_regex_matches_layouts_but_not_plain_text() {
+        for layout in [
+            "mono",
+            "stereo",
+            "5.1",
+            "7.1",
+            "5.1(side)",
+            "7.1(side)",
+            "5.1(SIDE)",
+        ] {
+            assert!(channel_layout_regex().is_match(layout), "应匹配 {layout}");
+        }
+        for plain in [
+            "48000 Hz",
+            "fltp",
+            "384 kb/s",
+            "aac (LC)",
+            "5.1 side",
+            "side",
+            "5.1(side) extra",
+        ] {
+            assert!(
+                !channel_layout_regex().is_match(plain),
+                "不应误匹配普通文本 {plain}"
+            );
+        }
     }
 }

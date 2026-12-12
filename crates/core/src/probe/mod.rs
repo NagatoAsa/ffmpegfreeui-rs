@@ -1,11 +1,11 @@
-//! ffprobe 输出模型与解析（Task 17）。
+//! ffprobe 输出模型与解析。
 //!
 //! 本模块是纯逻辑层：只做 JSON / 紧凑文本的解析、命令参数构造与媒体信息查询，
 //! 不负责启动进程（进程由 `ffmpegfreeui_rs_platform` 提供）。
 //!
-//! 设计依据：
-//! - `项目设计说明` §抽流 / §比特率可视化 / §ffprobe 媒体信息页
-//! - `项目设计说明` §进度解析（`Duration:` 行与 ffprobe 时长 stdout）
+//! 覆盖范围：
+//! - 抽流 / 比特率可视化 / ffprobe 媒体信息页的数据模型与解析；
+//! - 进度解析（`Duration:` 行与 ffprobe 时长 stdout）。
 //!
 //! 容错约定（与 3FUI 对齐并做少量增强）：
 //! - ffprobe JSON 里 `duration`/`size`/`bit_rate`/`sample_rate` 等数值字段是**字符串**，

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Task 23 真实 ffmpeg 集成测试（默认 `#[ignore]`，由环境变量门控）。
+//! 队列引擎真实 ffmpeg 集成测试（默认 `#[ignore]`，由环境变量门控）。
 //!
 //! 运行方式（Lead 验收）：
 //! ```bash
@@ -15,7 +15,7 @@
 //! 说明：本用例用**真实 ffprobe + ffmpeg** 跑通引擎的完整阶段循环
 //! （ffprobe 获取时长 → 解析时长 → 重建步骤 → 普通单次编码），断言输出文件、
 //! 进度事件、任务完成日志与 `Finished` 统计。
-//! 计划提供者在测试内直接构造 argv；`core::command::generate_plan`（Task 15）落地后，
+//! 计划提供者在测试内直接构造 argv；`core::command::generate_plan`落地后
 //! 生产接线由 platform 的 `PlanProvider` 适配器替换（见 `queue/engine.rs` 模块文档）。
 
 mod common;

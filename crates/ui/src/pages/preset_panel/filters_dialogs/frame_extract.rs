@@ -1,12 +1,12 @@
 //! 抽帧参数弹窗（mpdecimate，`视频参数_抽帧_*` 5 字段）。
 //!
-//! 文案逐字对齐 3FUI `Form_v6_参数面板_抽帧参数.Designer.vb`（B-86）。
+//! 文案逐字对齐 3FUI `Form_v6_参数面板_抽帧参数.Designer.vb`。
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 
-use super::{filter_preview, hint, master_switch, FilterDialogKind};
+use super::{group_block, hint, master_switch, record_layout};
 
 const MAX_EXPLANATION: &str = "正数：最多允许连续丢弃的帧数\n负数：两次丢帧之间的最小间隔帧数\n0：不限制，无论之前连续丢了多少帧都可以继续丢";
 const KEEP_EXPLANATION: &str = "连续相似帧达到多少才开始丢";
@@ -38,25 +38,48 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
     }
 }
 
-fn labeled_text(
+/// 3FUI `MCB_高阈值.Items`（Designer 代码里 `Items.Add`，可编辑下拉）。
+const HI_OPTIONS: &[&str] = &["64*8", "64*10", "64*12"];
+/// 3FUI `MCB_低阈值.Items`（可编辑下拉）。
+const LO_OPTIONS: &[&str] = &["64*4", "64*6", "64*8", "64*10"];
+
+/// 3FUI 高/低阈值可编辑下拉（150×32，`WaterText` = `hi`/`lo`）。
+fn threshold_combo(
     ui: &mut egui::Ui,
-    label: &'static str,
     id: &'static str,
+    label: &str,
+    note: &str,
+    value: &mut String,
+    options: &[&str],
+    water: &str,
+) {
+    group_block(ui, label, note);
+    let options: Vec<String> = options.iter().map(|option| (*option).to_owned()).collect();
+    let response = widgets::editable_combo(ui, id, value, &options, 150.0, water).response;
+    record_layout("combo", label, Some(150.0), &response);
+}
+
+/// 3FUI 文本输入（标签/说明在上方，输入框固定 Designer 宽度）。
+fn text_input(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    label: &str,
+    note: &str,
     value: &mut String,
     placeholder: &'static str,
+    width: f32,
 ) {
-    widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
-        widgets::text_field(
-            ui,
-            ("filter-dialog-frame-extract", id),
-            value,
-            placeholder,
-            160.0,
-        );
-    });
+    group_block(ui, label, note);
+    let response = widgets::text_field(ui, id, value, placeholder, width);
+    record_layout("text", label, Some(width), &response);
 }
 
 /// 渲染抽帧参数弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_抽帧参数.Designer.vb`）为左右两列（各 472 宽）：
+/// - 左列：连续丢帧数量（100×32）→ 连续相似要求（100×32）→ 如何决定是否需要抽帧（风险说明）；
+/// - 右列：帧丢弃判定 → 高阈值（可编辑下拉 150×32）→ 低阈值（150×32）→
+///   允许超过低阈值的最大占比（100×32）。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = is_enabled(preset);
     if master_switch(
@@ -67,57 +90,64 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "如何决定是否需要抽帧   三思而后行");
-            hint(ui, RISK_EXPLANATION);
-        });
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "帧丢弃判定");
-            labeled_text(
-                ui,
-                "连续丢帧数量    默认：0",
-                "max",
-                &mut preset.video_mpdecimate_max,
-                "max",
-            );
-            hint(ui, MAX_EXPLANATION);
-            labeled_text(
-                ui,
-                "连续相似要求    默认：0",
-                "keep",
-                &mut preset.video_mpdecimate_keep,
-                "keep",
-            );
-            hint(ui, KEEP_EXPLANATION);
-            labeled_text(
-                ui,
-                "高阈值，所有 8*8=64 的像素块差异最大值",
-                "hi",
-                &mut preset.video_mpdecimate_hi,
-                "hi",
-            );
-            hint(ui, HI_EXPLANATION);
-            labeled_text(
-                ui,
-                "低阈值，所有 8*8=64 的像素块差异最小值",
-                "lo",
-                &mut preset.video_mpdecimate_lo,
-                "lo",
-            );
-            hint(ui, LO_EXPLANATION);
-            labeled_text(
-                ui,
-                "允许超过低阈值的最大占比（1=整张图）",
-                "frac",
-                &mut preset.video_mpdecimate_frac,
-                "frac",
-            );
-            hint(ui, FRAC_EXPLANATION);
+        ui.columns(2, |columns| {
+            {
+                let ui = &mut columns[0];
+                text_input(
+                    ui,
+                    "dialog-frame-extract-max",
+                    "连续丢帧数量    默认：0",
+                    MAX_EXPLANATION,
+                    &mut preset.video_mpdecimate_max,
+                    "max",
+                    100.0, // Designer `MTB_连续丢帧数量` 100×32。
+                );
+                text_input(
+                    ui,
+                    "dialog-frame-extract-keep",
+                    "连续相似要求    默认：0",
+                    KEEP_EXPLANATION,
+                    &mut preset.video_mpdecimate_keep,
+                    "keep",
+                    100.0, // Designer `MTB_连续相似要求` 100×32。
+                );
+                group_block(ui, "如何决定是否需要抽帧", "三思而后行");
+                hint(ui, RISK_EXPLANATION);
+            }
+            {
+                let ui = &mut columns[1];
+                group_block(ui, "帧丢弃判定", "");
+                threshold_combo(
+                    ui,
+                    "dialog-frame-extract-hi",
+                    "高阈值，所有 8*8=64 的像素块差异最大值",
+                    HI_EXPLANATION,
+                    &mut preset.video_mpdecimate_hi,
+                    HI_OPTIONS,
+                    "hi",
+                );
+                threshold_combo(
+                    ui,
+                    "dialog-frame-extract-lo",
+                    "低阈值，所有 8*8=64 的像素块差异最小值",
+                    LO_EXPLANATION,
+                    &mut preset.video_mpdecimate_lo,
+                    LO_OPTIONS,
+                    "lo",
+                );
+                text_input(
+                    ui,
+                    "dialog-frame-extract-frac",
+                    "允许超过低阈值的最大占比（1=整张图）",
+                    FRAC_EXPLANATION,
+                    &mut preset.video_mpdecimate_frac,
+                    "frac",
+                    100.0, // Designer `MTB_最大变化占比` 100×32。
+                );
+            }
         });
     });
-    filter_preview(ui, preset, FilterDialogKind::FrameExtract);
 }
 
 #[cfg(test)]
@@ -125,6 +155,60 @@ mod tests {
     #![allow(clippy::field_reassign_with_default)] // 逐字段构造测试预设，可读性更好。
 
     use super::*;
+
+    #[test]
+    fn layout_matches_3fui_two_columns_and_widths() {
+        // Designer：左列（连续丢帧数量/连续相似要求/风险说明）在左，右列（帧丢弃判定 3 项）在右；
+        // 输入框 100×32，高/低阈值可编辑下拉 150×32。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_mpdecimate_max = "16".to_owned();
+        let summary = tests_support::summary(&tests_support::trace(
+            FilterDialogKind::FrameExtract,
+            &mut preset,
+            984.0,
+        ));
+        let expected = vec![
+            ("switch", "抽帧总开关 / 勾选才会使用".to_owned(), None),
+            ("heading", "连续丢帧数量    默认：0".to_owned(), None),
+            ("text", "连续丢帧数量    默认：0".to_owned(), Some(100)),
+            ("heading", "连续相似要求    默认：0".to_owned(), None),
+            ("text", "连续相似要求    默认：0".to_owned(), Some(100)),
+            ("heading", "如何决定是否需要抽帧".to_owned(), None),
+            ("heading", "帧丢弃判定".to_owned(), None),
+            (
+                "heading",
+                "高阈值，所有 8*8=64 的像素块差异最大值".to_owned(),
+                None,
+            ),
+            (
+                "combo",
+                "高阈值，所有 8*8=64 的像素块差异最大值".to_owned(),
+                Some(150),
+            ),
+            (
+                "heading",
+                "低阈值，所有 8*8=64 的像素块差异最小值".to_owned(),
+                None,
+            ),
+            (
+                "combo",
+                "低阈值，所有 8*8=64 的像素块差异最小值".to_owned(),
+                Some(150),
+            ),
+            (
+                "heading",
+                "允许超过低阈值的最大占比（1=整张图）".to_owned(),
+                None,
+            ),
+            (
+                "text",
+                "允许超过低阈值的最大占比（1=整张图）".to_owned(),
+                Some(100),
+            ),
+        ];
+        assert_eq!(summary, expected);
+    }
 
     #[test]
     fn explanatory_texts_match_3fui_designer() {

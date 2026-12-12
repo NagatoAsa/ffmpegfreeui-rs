@@ -1,16 +1,16 @@
-//! 编码队列页（Task 31）：8 列表格 + 工具条 + 任务日志窗口 + 查看参数窗口。
+//! 编码队列页：8 列表格 + 工具条 + 任务日志窗口 + 查看参数窗口。
 //!
-//! 架构（UI 与引擎解耦，app 侧由 Task 24 适配）：
+//! 架构（UI 与引擎解耦，app 侧由 适配）：
 //! - [`QueueBridge`]：app 侧实现的桥（`&self` 方法，内部自己加锁）；页面通过全局
 //!   [`install_bridge`] 安装一次，之后每帧读取 [`QueueBridge::snapshot`]、发送
 //!   [`QueueUiCommand`]；
 //! - 未安装 bridge 时退化为 `AppState.queue` 占位数据渲染，并在顶部提示「队列引擎未接线」；
 //! - 页面局部状态（选择/内联编辑/拖动/日志窗口/参数窗口）保存在 egui 临时数据中
-//!   （`QueuePageState`），不修改 `AppState`。
+//!   (`QueuePageState`)，不修改 `AppState`。
 //!
 //! 与 3FUI 一致的行为：8 列（任务名称/状态/进度/效率/大小-预估/质量/比特率/剩余-已用）、
 //! 动态行高（带最新日志行的任务更高，日志行在名称单元格下方显示）、状态色、输出/预估
-//! 超输入标色、完成 100%、工具条 7 按钮 + 任务管理菜单、多选（Ctrl/Shift）、右键菜单、
+//! 超输入标色、完成 100%、工具条 7 按钮 + 任务管理菜单、多选(Ctrl/Shift)、右键菜单、
 //! Enter 开始 / Delete 移除 / Space 暂停恢复、名称内联编辑、拖动排序（运行中拒绝）、
 //! 拖文件进列表批量加任务、双击（完成→打开输出 / 未处理→查看参数 / 其它→任务日志）。
 
@@ -103,7 +103,7 @@ pub fn running_or_paused_count(tasks: &[QueueTaskUi]) -> usize {
 /// 单任务 UI 快照（适配层从 `core::queue::Task` 生成）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueueTaskUi {
-    /// 任务 id（`TaskId::as_str()`；适配层用 `TaskId::from_string` 还原）。
+    /// 任务 id（`TaskId::as_str`；适配层用 `TaskId::from_string` 还原）。
     pub id: String,
     /// 任务名称。
     pub name: String,
@@ -121,7 +121,7 @@ pub struct QueueTaskUi {
     pub estimate_size_text: String,
     /// 输出大小或预估是否超过输入大小（标红/标黄）。
     pub size_over_input: bool,
-    /// 质量文本（`q=`）。
+    /// 质量文本(`q=`)。
     pub quality_text: String,
     /// 比特率文本。
     pub bitrate_text: String,
@@ -270,7 +270,7 @@ pub struct QueueUiSnapshot {
     pub stats: QueueStats,
     /// 当前查看的任务日志（兼容单日志入口：等于 `logs` 中第一个已请求任务）。
     pub log: Option<QueueLogUi>,
-    /// 按任务 id 的日志快照（R9 多 Tab：仅包含已 `RequestLog` 的任务；
+    /// 按任务 id 的日志快照（多 Tab：仅包含已 `RequestLog` 的任务
     /// 已请求但尚无日志数据的任务提供空日志，UI 据此区分「加载中」与「暂无日志」）。
     pub logs: HashMap<String, QueueLogUi>,
     /// 各任务输入文件路径（定位输出回退到输入文件用）。
@@ -364,12 +364,12 @@ pub enum QueueUiCommand {
     CloseLog,
 }
 
-/// 队列页面 ↔ 引擎桥（app 侧 Task 24 适配层实现）。
+/// 队列页面 ↔ 引擎桥（app 侧 适配层实现）。
 ///
 /// 约定：
 /// - `snapshot` 每帧可能被调用（100ms 节流），实现应低成本（缓存 + `Mutex`）；
 /// - `send` 不阻塞、无返回值；错误由适配层写入日志/通知；
-/// - `id` 字符串均为 `core::queue::TaskId::as_str()` 的产物。
+/// - `id` 字符串均为 `core::queue::TaskId::as_str` 的产物。
 pub trait QueueBridge: Send + Sync {
     /// 当前队列快照。
     fn snapshot(&self) -> QueueUiSnapshot;
@@ -378,12 +378,12 @@ pub trait QueueBridge: Send + Sync {
     /// 设置保存后重载队列运行时设置（并发/自动开始/日志等即时生效）。
     ///
     /// 默认空实现：演示/截图等未接线环境忽略即可；app 适配层转发给
-    /// `QueueWiring::reload_settings`（审计 D-16）。
+    /// `QueueWiring::reload_settings`。
     fn reload_settings(&self, _settings: &Settings) {}
 
     /// 退出确认后立即保存编码队列（3FUI `编码队列_v6.立即保存队列`）。
     ///
-    /// 默认空实现（Ok）：演示/截图等未接线环境没有持久化队列；app 适配层（W3-4）
+    /// 默认空实现(Ok)：演示/截图等未接线环境没有持久化队列；app 适配层
     /// 覆盖为 `QueueWiring::save_now`。返回 `Err` 时 UI 弹「保存编码队列失败：…仍要退出吗？」。
     fn save_queue_before_quit(&self) -> Result<(), String> {
         Ok(())
@@ -454,6 +454,18 @@ pub struct QueuePageState {
     pub locate_in_flight: bool,
     /// 后台定位完成信号：线程结束（或发送失败）时页面轮询清除防重入标记。
     locate_done: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+    /// 键盘无障碍：上一帧持有焦点的任务行号。
+    kb_focused_row: Option<usize>,
+    /// 键盘无障碍：上一帧实际持有焦点的控件 id（表格单元格），用于判断焦点是否仍在表格内。
+    kb_focused_id: Option<egui::Id>,
+    /// 键盘无障碍：导航后等待聚焦的任务行号。
+    kb_pending_focus: Option<usize>,
+    /// 键盘无障碍：上一帧渲染出的可见任务行范围（闭区间）。
+    kb_visible: Option<(usize, usize)>,
+    /// 键盘打开的行上下文菜单（行号；None = 未打开）。
+    kb_menu_row: Option<usize>,
+    /// 键盘菜单是否仍打开（由菜单自身关闭时置 false）。
+    kb_menu_open: bool,
 }
 
 impl QueuePageState {
@@ -529,9 +541,9 @@ pub fn selected_ids(tasks: &[QueueTaskUi], selection: &HashSet<String>) -> Vec<S
         .collect()
 }
 
-// ---- P1-B / P2-E 纯逻辑：批量定位分类 / 复制命令行格式 / 右键选择 ----
+// ---- / 纯逻辑：批量定位分类 / 复制命令行格式 / 右键选择 ----
 
-/// 批量定位分类结果（上游 3FUI 6.6.0 P1-B：输出存在→定位输出；否则回退输入；都缺只计数）。
+/// 批量定位分类结果（上游 3FUI 6.6.0：输出存在→定位输出；否则回退输入；都缺只计数）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocateTargets {
     /// 可定位的输出文件（输出存在）。
@@ -604,7 +616,7 @@ pub fn classify_locate_targets(
     targets
 }
 
-/// 复制命令行文本：非空行按任务顺序以**单换行** `\n` 连接（P2-E B5）。
+/// 复制命令行文本：非空行按任务顺序以**单换行** `\n` 连接。
 #[must_use]
 pub fn copy_commands_text(lines: &[String]) -> Option<String> {
     let lines: Vec<&str> = lines
@@ -618,13 +630,13 @@ pub fn copy_commands_text(lines: &[String]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// 复制命令行提示（P2-E：带条数）。
+/// 复制命令行提示（带条数）。
 #[must_use]
 pub fn copy_commands_notice(count: usize) -> String {
     format!("已复制 {count} 个任务命令行")
 }
 
-/// 右键行先选中（P2-E B3）：右键未选中行时只选中该行；已选中则保留多选。
+/// 右键行先选中：右键未选中行时只选中该行；已选中则保留多选。
 #[must_use]
 pub fn selection_for_context_click(selected: &HashSet<String>, task_id: &str) -> HashSet<String> {
     if selected.contains(task_id) {
@@ -800,7 +812,7 @@ pub fn move_selection(
         return None;
     }
     let original: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
-    // (id, 是否可排序) —— 3FUI 逐个相邻交换，仅当邻居可排序时交换。
+    // （id, 是否可排序） —— 3FUI 逐个相邻交换，仅当邻居可排序时交换。
     let mut items: Vec<(String, bool)> = tasks
         .iter()
         .map(|task| (task.id.clone(), task.can_sort))
@@ -917,7 +929,7 @@ pub fn format_remaining_elapsed(task: &QueueTaskUi) -> String {
     }
 }
 
-/// 行高（C-01：名称单元格下方有最新日志行时增高；仅运行/暂停/错误显示）。
+/// 行高（名称单元格下方有最新日志行时增高；仅运行/暂停/错误显示）。
 pub fn row_height(theme: &Theme, task: &QueueTaskUi, show_latest_log: bool) -> f32 {
     let shows_bottom = show_latest_log
         && task.latest_log.is_some()
@@ -969,7 +981,7 @@ fn render_task_bottom_line(
 /// 断开任务固定提示：跨整行全宽横条（逐字 3FUI `编码队列展示策略_v6.vb:150-153`）。
 ///
 /// 放在表格下方而不是名称单元格内：名称列仅 260pt，25 个全角字会被截断；横条按
-/// 可用宽度自动换行，窄窗（420px）也完整显示，且不受「编码队列显示最新日志」设置影响。
+/// 可用宽度自动换行，窄窗(420px)也完整显示，且不受「编码队列显示最新日志」设置影响。
 fn render_disconnected_hint(ui: &mut egui::Ui, theme: &Theme) {
     let warning = theme.warning;
     egui::Frame::NONE
@@ -1077,6 +1089,8 @@ struct Pending {
     copy_count: Option<usize>,
     /// 待批量定位的任务 id（工具条/右键；多选）。
     locate_ids: Option<Vec<String>>,
+    /// 「定位」触发控件矩形（ExFloatingTip 锚点：工具条按钮/右键菜单项）。
+    locate_anchor: Option<egui::Rect>,
     open_log: Option<String>,
     open_params: Option<String>,
     open_path: Option<String>,
@@ -1118,7 +1132,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
     egui::Frame::NONE
         .inner_margin(egui::Margin::same(0))
         .show(ui, |ui| {
-            // 3FUI `Panel1`：高 55（Dock Top），内部按钮 35 高、上下各 10 内边距。
+            // 3FUI `Panel1`：高 55(Dock Top)，内部按钮 35 高、上下各 10 内边距。
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(10, 10))
                 .show(ui, |ui| {
@@ -1178,7 +1192,7 @@ fn obtain_snapshot(
         .unwrap_or_else(|| snapshot_from_app_state(state))
 }
 
-/// 3FUI 任务日志窗口 `同步选择`（R9 多 Tab 适配）：
+/// 3FUI 任务日志窗口 `同步选择`（多 Tab 适配）：
 /// - 队列中已被移除的任务：关闭对应 Tab（发送 `CloseLogTask`）；最后一个 Tab 移除后
 ///   保留窗口并显示「任务已移除」空态（与旧单窗口行为一致）；
 /// - 单选任务变化时新增/激活 Tab（同一任务只激活），并发送 `RequestLog`；
@@ -1361,9 +1375,11 @@ fn toolbar_buttons(
             }
         }
     }
-    if queue_toolbar_button(ui, "定位", 60.0).clicked() {
-        // P1-B：多选批量定位（输出优先、输入回退；空选择由执行阶段提示）。
+    let locate = queue_toolbar_button(ui, "定位", 60.0);
+    if locate.clicked() {
+        // 多选批量定位（输出优先、输入回退；空选择由执行阶段提示）。
         pending.locate_ids = Some(selected.clone());
+        pending.locate_anchor = Some(locate.rect);
     }
 }
 
@@ -1537,7 +1553,7 @@ fn render_task_menu(
 }
 
 /// 打开选中任务日志；3FUI `同步选择`：未选择/多选时显示对应空状态文本。
-/// R9：单选时新增/激活 Tab（已有 Tab 只激活）；同步记录当前选择，避免下一帧重复打开。
+/// 单选时新增/激活 Tab（已有 Tab 只激活）；同步记录当前选择，避免下一帧重复打开。
 fn open_log_for_selection(page: &mut QueuePageState, pending: &mut Pending, selected: &[String]) {
     match selected {
         [] => {
@@ -1570,7 +1586,7 @@ pub const QUEUE_COLUMN_MIN_WIDTHS: [f32; 8] = [140.0, 60.0, 60.0, 60.0, 110.0, 6
 /// egui_extras 表格列间距（取主题 `item_spacing.x = 8`；8 列共 7 个间隙）。
 pub const QUEUE_COLUMN_SPACING: f32 = 8.0;
 
-/// 按可用宽度自适应 8 列宽度（U6 I-01 修复）。
+/// 按可用宽度自适应 8 列宽度（U6 修复）。
 ///
 /// 原实现固定 `initial/at_least` 合计 880pt，150% 档有效宽约 1067pt、内容区仅约 860pt，
 /// 且 `TableBuilder` 无横向滚动，第 8 列被窗口右缘裁切。这里把列宽压到
@@ -1604,6 +1620,51 @@ pub fn queue_column_widths(available_width: f32) -> [f32; 8] {
 }
 
 /// 8 列任务表格（动态行高、选择、内联编辑、双击、右键、拖动排序）。
+/// 队列行上下文菜单内容（右键菜单与 Shift+F10/菜单键共用，作用于「当前选中任务」）。
+fn queue_row_context_menu(
+    ui: &mut egui::Ui,
+    snapshot: &QueueUiSnapshot,
+    selected: &HashSet<String>,
+    page: &mut QueuePageState,
+    pending: &mut Pending,
+) {
+    // 3FUI 右键菜单四项均作用于「当前选中任务」（`获取选中任务ID`）。
+    let context_selected = selected_ids(&snapshot.tasks, selected);
+    ui.set_min_width(170.0);
+    if ui.button("打开任务日志").clicked() {
+        open_log_for_selection(page, pending, &context_selected);
+        ui.close();
+    }
+    let locate = ui.button("定位输出");
+    if locate.clicked() {
+        // 右键菜单同样支持多选批量定位。
+        pending.locate_ids = Some(context_selected.clone());
+        pending.locate_anchor = Some(locate.rect);
+        ui.close();
+    }
+    let copy_command = ui.button("复制命令行");
+    if copy_command.clicked() {
+        let lines: Vec<String> = context_selected
+            .iter()
+            .filter_map(|id| task_by_id(snapshot, id))
+            .map(|task| task.command_line.clone())
+            .filter(|text| !text.is_empty())
+            .collect();
+        if let Some(text) = copy_commands_text(&lines) {
+            pending.copy_anchor = Some(copy_command.rect);
+            pending.copy_count = Some(lines.len());
+            pending.copy_text = Some(text);
+        }
+        ui.close();
+    }
+    if ui.button("查看任务参数").clicked() {
+        if let Some(id) = context_selected.first() {
+            pending.open_params = Some(id.clone());
+        }
+        ui.close();
+    }
+}
+
 fn render_table(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -1613,7 +1674,7 @@ fn render_table(
     show_latest_log: bool,
 ) {
     let ids: Vec<String> = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
-    // C-01：名称单元格下方显示最新原始日志行时，行高随之增加（3FUI BottomLines）。
+    // 名称单元格下方显示最新原始日志行时，行高随之增加(3FUI BottomLines)。
     let heights: Vec<f32> = snapshot
         .tasks
         .iter()
@@ -1626,6 +1687,124 @@ fn render_table(
     let mut name_buffer = std::mem::take(&mut page.name_buffer);
     let mut dragging = page.dragging.take();
     let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(snapshot.tasks.len());
+    // ---- 键盘无障碍（表格焦点行）----
+    // ↑/↓/Home/End/PageUp/PageDown 移动当前行并单选；Enter/Space/Delete 执行队列快捷键；
+    // Alt+↑/↓ 移动选中任务（拖拽排序的键盘替代）；Shift+F10/菜单键 打开行菜单；Esc 释放焦点。
+    let mut kb_scroll_to: Option<usize> = None;
+    let mut kb_focused_row: Option<usize> = None;
+    let mut kb_focused_id: Option<egui::Id> = None;
+    let mut kb_visible: Option<(usize, usize)> = None;
+    let ctx = ui.ctx().clone();
+    let page_rows = ((ui.available_height()
+        / heights
+            .first()
+            .copied()
+            .unwrap_or(theme.table_row_height)
+            .max(1.0))
+    .floor() as usize)
+        .max(1);
+    if name_editing.is_none() {
+        let kb_active = page
+            .kb_focused_id
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
+        if let (true, Some(row)) = (kb_active, page.kb_focused_row) {
+            if row < ids.len() {
+                if modifiers.alt {
+                    let up = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)
+                    });
+                    let down = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                    });
+                    if up || down {
+                        if let Some(order) =
+                            move_selection(&snapshot.tasks, &selected, if up { -1 } else { 1 })
+                        {
+                            pending.command(QueueUiCommand::ReorderAll(order));
+                        }
+                    }
+                } else if modifiers.command {
+                    // Ctrl+A：全选（表格持有焦点时由这里接管；全局快捷键只在无焦点时生效）。
+                    if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::A))
+                    {
+                        selected = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
+                    }
+                } else if !modifiers.any() {
+                    if let Some(action) =
+                        ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
+                    {
+                        if let Some(target) = widgets::list_nav_target(ids.len(), Some(row), action)
+                        {
+                            selected = HashSet::from([ids[target].clone()]);
+                            anchor = Some(ids[target].clone());
+                            page.kb_pending_focus = Some(target);
+                            let already_visible = page
+                                .kb_visible
+                                .is_some_and(|(first, last)| (first..=last).contains(&target));
+                            if !already_visible {
+                                kb_scroll_to = Some(target);
+                            }
+                        }
+                        ui.ctx()
+                            .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    }
+                    // Enter/Space/Delete 与无焦点时的队列快捷键同义；在创建行之前消费，避免
+                    // egui 对焦点单元格的假点击先把多选收敛成单选。
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    }) {
+                        if let Some(command) =
+                            shortcut_command(QueueShortcut::Enter, &selected, &snapshot.tasks)
+                        {
+                            pending.command(command);
+                        }
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                    }) {
+                        if let Some(command) =
+                            shortcut_command(QueueShortcut::Space, &selected, &snapshot.tasks)
+                        {
+                            pending.command(command);
+                        }
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    }) {
+                        if let Some(command) =
+                            shortcut_command(QueueShortcut::Delete, &selected, &snapshot.tasks)
+                        {
+                            pending.command(command);
+                        }
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+                    }) {
+                        page.kb_menu_row = Some(row);
+                        page.kb_menu_open = true;
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    }) {
+                        if let Some(id) = page.kb_focused_id {
+                            ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
+                        }
+                        page.kb_focused_row = None;
+                        page.kb_focused_id = None;
+                        page.kb_menu_row = None;
+                        page.kb_menu_open = false;
+                    }
+                } else if modifiers.shift
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                    })
+                {
+                    page.kb_menu_row = Some(row);
+                    page.kb_menu_open = true;
+                }
+            }
+        }
+    }
 
     // 队列表格 token：行文字/斑马底/选中/表头（只在本表格作用域内覆盖）。
     let saved_visuals = ui.visuals().clone();
@@ -1638,7 +1817,7 @@ fn render_table(
         // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
     }
-    // U6 I-01：按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先扣除其占位。
+    // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先扣除其占位。
     let table_width = (ui.available_width() - theme.scrollbar_width).max(1.0);
     let column_widths = queue_column_widths(table_width);
     let mut table = TableBuilder::new(ui)
@@ -1651,6 +1830,10 @@ fn render_table(
         .auto_shrink([false, false]);
     for width in column_widths {
         table = table.column(Column::exact(width));
+    }
+    if let Some(row) = kb_scroll_to {
+        // 键盘导航目标行不在上一帧可见区：先滚到该行，下一帧渲染后再聚焦。
+        table = table.scroll_to_row(row, None);
     }
     let table = table.header(theme.table_header_height, |mut header| {
         for title in [
@@ -1830,6 +2013,22 @@ fn render_table(
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
             let response = row.response();
             row_rects.push(response.rect);
+            // 键盘焦点：点击行后焦点落到该行；键盘导航目标行渲染后聚焦。
+            if response.clicked() || response.double_clicked() {
+                response.request_focus();
+            }
+            if page.kb_pending_focus == Some(index) {
+                response.request_focus();
+                page.kb_pending_focus = None;
+            }
+            if response.has_focus() {
+                kb_focused_row = Some(index);
+                kb_focused_id = ctx.memory(|memory| memory.focused());
+            }
+            kb_visible = Some(match kb_visible {
+                Some((first, last)) => (first.min(index), last.max(index)),
+                None => (index, index),
+            });
             if response.clicked()
                 && !response.double_clicked()
                 && name_editing.as_deref() != Some(task.id.as_str())
@@ -1868,7 +2067,7 @@ fn render_table(
                     }
                 }
             }
-            // P2-E B3：右键未选中行时先选中该行，再按「当前选中任务」弹菜单。
+            // 右键未选中行时先选中该行，再按「当前选中任务」弹菜单。
             if response.secondary_clicked() {
                 let next = selection_for_context_click(&selected, &task.id);
                 if next != selected {
@@ -1877,43 +2076,38 @@ fn render_table(
                 }
             }
             response.context_menu(|ui| {
-                // 3FUI 右键菜单四项均作用于「当前选中任务」（`获取选中任务ID()`）。
-                let context_selected = selected_ids(&snapshot.tasks, &selected);
-                ui.set_min_width(170.0);
-                if ui.button("打开任务日志").clicked() {
-                    open_log_for_selection(page, pending, &context_selected);
-                    ui.close();
-                }
-                if ui.button("定位输出").clicked() {
-                    // P1-B：右键菜单同样支持多选批量定位。
-                    pending.locate_ids = Some(context_selected.clone());
-                    ui.close();
-                }
-                let copy_command = ui.button("复制命令行");
-                if copy_command.clicked() {
-                    let lines: Vec<String> = context_selected
-                        .iter()
-                        .filter_map(|id| task_by_id(snapshot, id))
-                        .map(|task| task.command_line.clone())
-                        .filter(|text| !text.is_empty())
-                        .collect();
-                    if let Some(text) = copy_commands_text(&lines) {
-                        pending.copy_anchor = Some(copy_command.rect);
-                        pending.copy_count = Some(lines.len());
-                        pending.copy_text = Some(text);
-                    }
-                    ui.close();
-                }
-                if ui.button("查看任务参数").clicked() {
-                    if let Some(id) = context_selected.first() {
-                        pending.open_params = Some(id.clone());
-                    }
-                    ui.close();
-                }
+                queue_row_context_menu(ui, snapshot, &selected, page, pending);
             });
+            // Shift+F10 / 菜单键：在键盘焦点行上打开同一份上下文菜单；打开后每帧持续渲染，
+            // 菜单关闭（点击别处/Esc）时清除行号。
+            if page.kb_menu_row == Some(index) {
+                // 键盘触发没有鼠标指针位置，用 `menu`（锚定行矩形）+ `open_bool`（本页维护
+                // 开关）而不是 `context_menu`（锚定鼠标位置，键盘打开时拿不到位置会不显示）。
+                let mut open = page.kb_menu_open;
+                egui::Popup::menu(&response)
+                    .open_bool(&mut open)
+                    .show(|ui| {
+                        queue_row_context_menu(ui, snapshot, &selected, page, pending);
+                    });
+                page.kb_menu_open = open;
+                if !open {
+                    page.kb_menu_row = None;
+                }
+            }
         });
     });
     *ui.visuals_mut() = saved_visuals;
+
+    // 跨帧保存键盘焦点状态（下一帧在创建行之前消费按键）。
+    page.kb_focused_row = kb_focused_row;
+    page.kb_focused_id = kb_focused_id;
+    if let Some(visible) = kb_visible {
+        page.kb_visible = Some(visible);
+    }
+    if page.kb_pending_focus.is_some() && kb_scroll_to.is_none() {
+        // 目标行既不可见也没有滚动请求：放弃待聚焦行，避免之后误抢焦点。
+        page.kb_pending_focus = None;
+    }
 
     // 拖动插入指示线 + 释放时排序（前景层绘制，避免被表格裁剪）。
     if let Some(drag_id) = &dragging {
@@ -2057,7 +2251,7 @@ fn apply_pending(
     if let Some(text) = pending.copy_text {
         if !text.trim().is_empty() {
             ctx.copy_text(text);
-            // P2-E B5：提示带条数（「已复制 N 个任务命令行」），ExFloatingTip 锚定触发按钮。
+            // 提示带条数（「已复制 N 个任务命令行」），ExFloatingTip 锚定触发按钮。
             let notice = copy_commands_notice(pending.copy_count.unwrap_or(1));
             match pending.copy_anchor {
                 Some(anchor) => state.info_at(anchor, notice),
@@ -2069,7 +2263,15 @@ fn apply_pending(
         state.info(message);
     }
     if let Some(ids) = pending.locate_ids {
-        start_locate(state, ctx, page, snapshot, ids, cmd_tx);
+        start_locate(
+            state,
+            ctx,
+            page,
+            snapshot,
+            ids,
+            cmd_tx,
+            pending.locate_anchor,
+        );
     }
     if let Some(path) = pending.open_path {
         open_output_file(state, &path);
@@ -2095,12 +2297,13 @@ fn apply_pending(
     }
 }
 
-/// P1-B：启动后台批量定位（输出存在→输出；否则输入回退；都缺只计数）。
+/// 启动后台批量定位（输出存在→输出；否则输入回退；都缺只计数）。
 ///
 /// - 分类在 UI 线程完成（只做 `is_file` 判断，轻量）；
 /// - `reveal_many` 在后台线程执行（D-Bus/打开目录可能慢），结果用**现有**
 ///   `UiCommand::Notify` 回填并请求重绘；
-/// - `locate_in_flight` 防重入，完成后由 [`poll_locate_completion`] 清除。
+/// - `locate_in_flight` 防重入，完成后由 [`poll_locate_completion`] 清除；
+/// - `anchor`：触发「定位」的按钮/菜单项矩形（ExFloatingTip 锚点；`None` = 无触发控件）。
 fn start_locate(
     state: &mut AppState,
     ctx: &egui::Context,
@@ -2108,13 +2311,18 @@ fn start_locate(
     snapshot: &QueueUiSnapshot,
     ids: Vec<String>,
     cmd_tx: &Sender<UiCommand>,
+    anchor: Option<egui::Rect>,
 ) {
+    let info = |state: &mut AppState, text: String| match anchor {
+        Some(rect) => state.info_at(rect, text),
+        None => state.info(text),
+    };
     if page.locate_in_flight {
-        state.info("正在定位，请稍候");
+        info(state, "正在定位，请稍候".to_owned());
         return;
     }
     if ids.is_empty() {
-        state.info("请先选择任务");
+        info(state, "请先选择任务".to_owned());
         return;
     }
     let targets =
@@ -2125,7 +2333,7 @@ fn start_locate(
         } else {
             "没有可定位的文件".to_owned()
         };
-        state.info(message);
+        info(state, message);
         return;
     }
     let paths = targets.paths();
@@ -2140,11 +2348,27 @@ fn start_locate(
             let outcome = reveal_many(&paths);
             let text = locate_notice_text(&targets, &outcome);
             let level = locate_notice_level(&targets, &outcome);
-            let _ = cmd_tx.send(UiCommand::Notify { level, text });
+            let _ = cmd_tx.send(locate_result_command(level, anchor, text));
             // 完成信号（发送失败也不影响：线程结束时通道断开同样被视为完成）。
             let _ = done_tx.send(());
             ctx.request_repaint();
         });
+}
+
+/// 定位完成的回填命令：有触发控件（工具条「定位」/右键「定位输出」）时带锚点。
+fn locate_result_command(
+    level: NotificationLevel,
+    anchor: Option<egui::Rect>,
+    text: String,
+) -> UiCommand {
+    match anchor {
+        Some(rect) => UiCommand::notify_with_anchor(level, rect, text),
+        None => UiCommand::Notify {
+            level,
+            text,
+            anchor: None,
+        },
+    }
 }
 
 /// 每帧轮询后台定位是否结束（成功信号或线程丢失）；结束即清除防重入标记。
@@ -2170,7 +2394,7 @@ fn task_input_path(snapshot: &QueueUiSnapshot, id: &str) -> Option<String> {
     snapshot.input_paths.get(id).cloned()
 }
 
-/// 已完成任务双击：用系统默认程序打开输出文件（Linux `xdg-open`）。
+/// 已完成任务双击：用系统默认程序打开输出文件(Linux `xdg-open`)。
 fn open_output_file(state: &mut AppState, path: &str) {
     let path = std::path::Path::new(path);
     if !path.is_file() {
@@ -2455,7 +2679,7 @@ mod tests {
         assert_eq!(dragged_order(&tasks, "d", 2), None);
     }
 
-    /// 收集本帧文本段：(文字, 换行行数, 是否被 max_rows 截断)。
+    /// 收集本帧文本段：（文字, 换行行数, 是否被 max_rows 截断）。
     fn collect_text_galleys(output: &egui::FullOutput) -> Vec<(String, usize, bool)> {
         let mut out = Vec::new();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, usize, bool)>) {
@@ -2502,7 +2726,7 @@ mod tests {
     fn disconnected_hint_bar_renders_full_text_wrapped_in_narrow_window() {
         let ctx = egui::Context::default();
         let theme = Theme::default();
-        // 窄窗（420px）也必须完整显示逐字提示：跨整行、自动换行、不 truncate。
+        // 窄窗(420px)也必须完整显示逐字提示：跨整行、自动换行、不 truncate。
         fn render_width(
             ctx: &egui::Context,
             theme: &Theme,
@@ -2526,7 +2750,7 @@ mod tests {
             galleys
         }
 
-        // 窄窗（420px）：逐字提示完整绘制、无 max_rows 截断（不依赖 truncate）。
+        // 窄窗(420px)：逐字提示完整绘制、无 max_rows 截断（不依赖 truncate）。
         let galleys = render_width(&ctx, &theme, 420.0);
         let hint = galleys
             .iter()
@@ -2741,7 +2965,7 @@ mod tests {
             size_color(theme, &over_completed, row_color, false),
             theme.error
         );
-        // C-01：底部日志行只给运行/暂停/错误增高，且受设置开关控制。
+        // 底部日志行只给运行/暂停/错误增高，且受设置开关控制。
         let base = theme.table_row_height;
         let mut with_log = task("e", QueueTaskState::Running);
         with_log.latest_log = Some("frame= 1".to_owned());
@@ -3029,7 +3253,7 @@ mod tests {
         assert_send_sync::<QueueUiSnapshot>();
     }
 
-    // ---- R9：单窗口多任务日志 Tab（选择同步 / 打开 / 移除） ----
+    // ---- ：单窗口多任务日志 Tab（选择同步 / 打开 / 移除） ----
 
     #[test]
     fn open_log_for_selection_opens_one_tab_and_records_synced_selection() {
@@ -3111,7 +3335,7 @@ mod tests {
         assert_eq!(page.log_view.notice.as_deref(), Some("任务已移除"));
     }
 
-    // ---- P1-B / P2-E：批量定位分类、复制文本、右键选择、异步完成轮询 ----
+    // ---- / ：批量定位分类、复制文本、右键选择、异步完成轮询 ----
 
     fn snapshot_with(tasks: Vec<QueueTaskUi>, inputs: &[(&str, &str)]) -> QueueUiSnapshot {
         QueueUiSnapshot {
@@ -3272,5 +3496,226 @@ mod tests {
         poll_locate_completion(&mut page);
         assert!(!page.locate_in_flight, "完成后应清除防重入标记");
         assert!(page.locate_done.is_none());
+    }
+
+    fn keyboard_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// 队列表格键盘无障碍：点击行 → ↑/↓/Home/End/PageDown 移动并单选；Enter 执行队列快捷键；
+    /// Alt+↑ 移动选中任务（拖拽排序的键盘替代）；Shift+F10 打开行菜单；Esc 释放焦点。
+    #[test]
+    fn queue_table_keyboard_navigation_selection_reorder_and_menu() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let tasks = vec![
+            task("a", QueueTaskState::Pending),
+            task("b", QueueTaskState::Pending),
+            task("c", QueueTaskState::Pending),
+        ];
+        let snapshot = QueueUiSnapshot {
+            tasks,
+            ..QueueUiSnapshot::default()
+        };
+        let mut page = QueuePageState::default();
+        let mut pending = Pending::default();
+        let frame = |page: &mut QueuePageState,
+                     pending: &mut Pending,
+                     events: Vec<egui::Event>|
+         -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 700.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render_table(ui, &theme, &snapshot, page, pending, false);
+            });
+            let texts = collect_texts(&output);
+            output.textures_delta.clear();
+            texts
+        };
+        // 稳定布局（首帧是 sizing pass）。
+        let _ = frame(&mut page, &mut pending, Vec::new());
+        let _ = frame(&mut page, &mut pending, Vec::new());
+        // 点击第一行（表头 40 + 行高内），扫描少量位置保证点击落到任务 a。
+        let mut clicked = false;
+        for y in (50..240).step_by(8).map(|value| value as f32) {
+            let pos = egui::pos2(120.0, y);
+            let _ = frame(
+                &mut page,
+                &mut pending,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            if page.selected == set(&["a"]) {
+                clicked = true;
+                break;
+            }
+            page.selected.clear();
+        }
+        assert!(clicked, "点击首行应选中任务 a");
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "点击行后表格应持有键盘焦点"
+        );
+        // ↓ → b；End → c；Home → a；PageDown → c。
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(page.selected, set(&["b"]), "↓ 应单选下一行");
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::End, egui::Modifiers::NONE)],
+        );
+        assert_eq!(page.selected, set(&["c"]), "End 应到末行");
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::Home, egui::Modifiers::NONE)],
+        );
+        assert_eq!(page.selected, set(&["a"]), "Home 应到首行");
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::PageDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(page.selected, set(&["c"]), "PageDown 应向下移动一屏");
+        // Enter（Pending 任务 = 开始）作用于当前选中行，不依赖无焦点时的全局快捷键。
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(
+            pending.commands.iter().any(|command| matches!(
+                command,
+                QueueUiCommand::Start(ids) if ids == &vec!["c".to_owned()]
+            )),
+            "Enter 应开始当前选中任务，实际：{:?}",
+            pending.commands
+        );
+        // Alt+↑：拖拽排序的键盘替代（c 上移 → a,c,b）。
+        pending.commands.clear();
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                keyboard_event(egui::Key::ArrowUp, egui::Modifiers::ALT),
+            ],
+        );
+        assert!(
+            pending.commands.iter().any(|command| matches!(
+                command,
+                QueueUiCommand::ReorderAll(order)
+                    if order == &vec!["a".to_owned(), "c".to_owned(), "b".to_owned()]
+            )),
+            "Alt+↑ 应把选中任务上移一位，实际：{:?}",
+            pending.commands
+        );
+        // Shift+F10：打开行上下文菜单（复用右键菜单内容）。
+        let _texts = frame(
+            &mut page,
+            &mut pending,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                keyboard_event(egui::Key::F10, egui::Modifiers::SHIFT),
+            ],
+        );
+        assert_eq!(
+            page.kb_menu_row,
+            Some(2),
+            "Shift+F10 应在键盘焦点行打开行上下文菜单（行号 2）"
+        );
+        let mut menu_texts: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            menu_texts.extend(frame(&mut page, &mut pending, Vec::new()));
+        }
+        assert!(
+            menu_texts.iter().any(|text| text == "打开任务日志"),
+            "键盘菜单应渲染与右键一致的菜单项，实际文本：{menu_texts:?}"
+        );
+        // Esc：释放表格焦点（不形成键盘陷阱）。
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                keyboard_event(egui::Key::Escape, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            None,
+            "Esc 应释放表格焦点"
+        );
+    }
+
+    #[test]
+    fn locate_notices_are_anchored_to_trigger() {
+        let anchor = egui::Rect::from_min_size(egui::pos2(21.0, 22.0), egui::vec2(60.0, 35.0));
+        // 完成回填命令：有锚点时带矩形，无触发控件时退回普通通知。
+        match locate_result_command(NotificationLevel::Success, Some(anchor), "完成".to_owned()) {
+            UiCommand::Notify { anchor: got, .. } => assert_eq!(got, Some(anchor)),
+            other => panic!("意外命令：{other:?}"),
+        }
+        match locate_result_command(NotificationLevel::Info, None, "完成".to_owned()) {
+            UiCommand::Notify { anchor, .. } => assert_eq!(anchor, None),
+            other => panic!("意外命令：{other:?}"),
+        }
+        // 触发前的即时提示（正在定位/未选择/无可定位）也锚定到「定位」按钮/菜单项。
+        let ctx = egui::Context::default();
+        let mut state = app_state();
+        let mut page = QueuePageState::default();
+        let snapshot = QueueUiSnapshot::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        start_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &snapshot,
+            Vec::new(),
+            &cmd_tx,
+            Some(anchor),
+        );
+        let notice = state.notifications.back().expect("未选择任务时应提示");
+        assert_eq!(notice.anchor, Some(anchor));
+        // 无锚点路径（例如内部调用）保持普通通知。
+        start_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &snapshot,
+            Vec::new(),
+            &cmd_tx,
+            None,
+        );
+        assert_eq!(state.notifications.back().unwrap().anchor, None);
     }
 }

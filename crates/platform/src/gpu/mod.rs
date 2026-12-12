@@ -222,7 +222,7 @@ pub use linux::{enumerate_adapters, GpuSampler};
 #[cfg(windows)]
 pub use windows::{enumerate_adapters, GpuSampler, ProcessGpuSampler};
 
-/// 按 pid 聚合一次 `\GPU Engine(*)` 采样（基准测试 C05 口径）。
+/// 按 pid 聚合一次 `\GPU Engine(*)` 采样（基准测试口径）。
 ///
 /// `samples` 是已经通过 PDH 状态校验的 `(pid, 占用百分比)` 实例。对齐上游行为：
 /// - 同一进程的多个引擎实例取**最大值**（不相加），并 clamp 到 `0.0..=100.0`；
@@ -241,7 +241,7 @@ pub fn process_engine_utilization(samples: &[(u32, f64)], pid: u32) -> f32 {
         .map_or(0.0, |percent| (percent as f32).clamp(0.0, 100.0))
 }
 
-/// 单进程 GPU 占用采样器（基准测试 C05）：
+/// 单进程 GPU 占用采样器（基准测试）：
 /// `\GPU Engine(*)\Utilization Percentage` 按实例名前缀 `pid_<pid>_` 过滤本进程，
 /// 同一进程多个引擎取最大值。查询在构造时建立一次、随采样器释放；首次采样只建立
 /// 速率计数器基线。

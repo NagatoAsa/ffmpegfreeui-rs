@@ -1,8 +1,7 @@
 //! 页面实现：主页面、设置子页、参数面板子页与集成工具子页。
 //!
-//! Task 24 提供：主页面路由 [`render_page`]、占位页面 [`placeholder`]、
-//! 二级导航 [`sub_nav`]、控件演示页 [`render_widgets_demo`]；后续任务逐页填充
-//! （各文件 TODO 标注 Task 号）。
+//! 本模块提供页面路由 [`render_page`]、二级导航 [`sub_nav`] 与调试用控件演示页
+//! [`render_widgets_demo`]；各页面内容由对应子模块实现。
 
 pub mod about;
 pub mod monitor;
@@ -25,7 +24,7 @@ use crate::events::{ConfirmDialog, UiCommand};
 use crate::state::{AppState, NavEntry, Page};
 use crate::widgets;
 
-/// 页面内容区 padding（研究 `ui-pages.md` §6：起始 15、队列 0、性能监控 10、其余 20）。
+/// 页面内容区 padding（`` §6：起始 15、队列 0、性能监控 10、其余 20）。
 #[must_use]
 pub fn content_padding(page: Page) -> f32 {
     match page {
@@ -58,87 +57,6 @@ pub fn render_page(
     }
 }
 
-/// 占位页面：标题 + 说明 + 计划内容（Task 24 外壳阶段使用，后续任务替换为正式页面）。
-pub fn placeholder(
-    state: &AppState,
-    ui: &mut egui::Ui,
-    title: &str,
-    description: &str,
-    planned_items: &[&str],
-    owner_task: &str,
-) {
-    let theme = state.theme;
-    widgets::page_scroll(ui, ("placeholder", title), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .size(22.0)
-                    .strong()
-                    .color(theme.text_strong),
-            );
-            ui.add_space(8.0);
-            widgets::chip(ui, "外壳已就绪 · 内容待实现", theme.warning);
-        });
-        ui.add_space(4.0);
-        widgets::wrapped_label(ui, description, theme.text_secondary, theme.font_body);
-        ui.add_space(14.0);
-
-        widgets::card(ui, |ui| {
-            widgets::section_title(ui, "本页计划内容");
-            for item in planned_items {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("•")
-                            .size(theme.font_body)
-                            .color(theme.accent),
-                    );
-                    widgets::wrapped_label(ui, *item, theme.text, theme.font_body);
-                });
-                ui.add_space(2.0);
-            }
-        });
-        ui.add_space(10.0);
-
-        widgets::card(ui, |ui| {
-            widgets::section_title(ui, "实现进度");
-            ui.horizontal(|ui| {
-                widgets::chip(ui, "窗口外壳", theme.success);
-                widgets::chip(ui, "通用控件", theme.success);
-                widgets::chip(ui, "计划中", theme.accent);
-            });
-            ui.add_space(6.0);
-            widgets::wrapped_label(
-                ui,
-                format!(
-                    "本页内容尚未完成（{owner_task}）：窗口壳、主题、导航、通知与通用控件已就绪，\
-                     完整功能将在后续版本提供。"
-                ),
-                theme.text_secondary,
-                theme.font_small,
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("当前预设：")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                ui.label(
-                    egui::RichText::new(state.preset_display_name())
-                        .size(theme.font_small)
-                        .color(theme.text),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new(format!("数据目录：{}", state.data_root().display()))
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-            });
-        });
-    });
-}
-
 /// 二级导航（参数面板 210 / 设置 200 / 集成工具 210 共用）。
 ///
 /// 返回被点击的子页；分组说明与分隔线始终显示，页面项按搜索过滤。
@@ -155,7 +73,7 @@ pub fn sub_nav<T: Copy + PartialEq>(
         .id_salt(id_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // U3：3FUI ModernTabListControl 项间距 0（覆盖全局 item_spacing.y=6），
+            // 3FUI ModernTabListControl 项间距 0（覆盖全局 item_spacing.y=6），
             // 参数/设置/工具二级导航节距回到 32。
             ui.spacing_mut().item_spacing.y = 0.0;
             for entry in entries {
@@ -200,7 +118,7 @@ pub fn sub_nav_panel(
 }
 
 // ---------------------------------------------------------------------------
-// 控件演示页（Task 25 调试/验收页）
+// 控件演示页（调试/验收页）
 // ---------------------------------------------------------------------------
 
 /// 演示表格数据：任务名称 / 状态 / 进度 / 效率。
@@ -217,7 +135,7 @@ const DEMO_ROWS: &[(&str, &str, &str, &str)] = &[
     ("记录 05 —— 会议录制.mkv", "已暂停", "67.2%", "1.1x"),
 ];
 
-/// 控件演示页：Task 25 验收（表单控件、表格、通知、模态、列表、中文换行/截断）。
+/// 控件演示页：表单控件、表格、通知、模态、列表与中文换行/截断的调试/验收示例。
 pub fn render_widgets_demo(state: &mut AppState, ui: &mut egui::Ui) {
     let theme = state.theme;
     let mut pending_notice: Option<(crate::events::NotificationLevel, String)> = None;
@@ -347,11 +265,15 @@ pub fn render_widgets_demo(state: &mut AppState, ui: &mut egui::Ui) {
                     });
                 },
             );
-            if let Some(index) = outcome.clicked.or(outcome.double_clicked) {
+            if let Some(index) = outcome
+                .clicked
+                .or(outcome.double_clicked)
+                .or(outcome.keyboard_move)
+            {
                 selected = Some(index);
             }
             state.demo.table_selected = selected;
-            if let Some(index) = outcome.double_clicked {
+            if let Some(index) = outcome.double_clicked.or(outcome.activated) {
                 pending_notice = Some((
                     crate::events::NotificationLevel::Info,
                     format!("双击了表格行：{}", DEMO_ROWS[index].0),
@@ -545,7 +467,7 @@ mod light_render_tests {
             "ffmpegfreeui-rs-u5-light-{}-{tag}",
             std::process::id()
         ));
-        // 审查修复 H：使用真实的 Light Settings（而非默认 Dark Settings + state.theme 混合）；
+        // 修复 H：使用真实的 Light Settings（而非默认 Dark Settings + state.theme 混合）
         // 页面读取的 `state.settings.ui.theme` 与渲染主题必须一致。
         let mut settings = Settings::default();
         settings.ui.theme = ffmpegfreeui_rs_core::settings::ThemeMode::Light;

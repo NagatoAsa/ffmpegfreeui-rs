@@ -4,7 +4,7 @@ use ffmpegfreeui_rs_core::preset::{PresetV6, ScanMethod};
 
 use crate::widgets;
 
-use super::{filter_preview, hint, master_switch, FilterDialogKind};
+use super::{master_switch, record_layout};
 
 /// 3FUI `Form_v6_参数面板_扫描方式.Designer.vb:70-84` 原文（首项为空）。
 const METHOD_OPTIONS: [(ScanMethod, &str); 15] = [
@@ -78,6 +78,9 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 渲染扫描方式弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_扫描方式.Designer.vb`）：总开关 → `MCB_扫描方式`
+/// （`Dock=Fill`，544×32），没有分组标题或说明段落；滤镜链说明放在 tooltip。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = is_enabled(preset);
     if master_switch(
@@ -88,32 +91,24 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    hint(
-        ui,
-        "每种方式对应一条固定滤镜链；CUDA 方式需 N 卡与对应滤镜。\
-         「双倍帧率」输出帧率为输入两倍，注意与帧率/插帧设置配合。",
-    );
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "扫描方式");
-            egui::ComboBox::from_id_salt("dialog-interlace-method")
-                .selected_text(method_label(preset.video_scan_method))
-                .width(320.0)
-                .show_ui(ui, |ui| {
-                    widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                    for (method, label) in METHOD_OPTIONS {
-                        ui.selectable_value(&mut preset.video_scan_method, method, label);
-                    }
-                });
-            hint(
-                ui,
-                "IVTC 方式会输出 `fieldmatch,yadif=deint=interlaced,decimate` 组合；\
-                 NTSC 自动 pulldown 方式附加 `fps=25`。",
+        let width = ui.available_width();
+        let response = egui::ComboBox::from_id_salt("dialog-interlace-method")
+            .selected_text(method_label(preset.video_scan_method))
+            .width(width)
+            .show_ui(ui, |ui| {
+                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+                for (method, label) in METHOD_OPTIONS {
+                    ui.selectable_value(&mut preset.video_scan_method, method, label);
+                }
+            })
+            .response
+            .on_hover_text(
+                "每种方式对应一条固定滤镜链；CUDA 方式需 N 卡与对应滤镜。\
+                 「双倍帧率」输出帧率为输入两倍，注意与帧率/插帧设置配合。",
             );
-        });
+        record_layout("combo", "扫描方式", None, &response);
     });
-    filter_preview(ui, preset, FilterDialogKind::Interlace);
 }
 
 #[cfg(test)]
@@ -141,6 +136,22 @@ mod tests {
             }
             assert_eq!(method_label(method), label);
         }
+    }
+
+    #[test]
+    fn layout_is_switch_then_full_width_combo() {
+        // Designer：MCK_扫描方式总开关 → MCB_扫描方式（Fill 544×32），无分组标题/说明行。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_scan_method = ScanMethod::YadifFrameAutoSpatial;
+        let trace = tests_support::trace(FilterDialogKind::Interlace, &mut preset, 584.0);
+        assert_eq!(
+            tests_support::summary(&trace),
+            vec![
+                ("switch", "扫描方式总开关 / 勾选才会启用".to_owned(), None),
+                ("combo", "扫描方式".to_owned(), None),
+            ]
+        );
     }
 
     #[test]

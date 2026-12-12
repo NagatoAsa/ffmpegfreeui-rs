@@ -1,4 +1,4 @@
-//! Task 23：命令生成真实 ffmpeg 执行集成测试。
+//! 命令生成真实 ffmpeg 执行集成测试。
 //!
 //! 用 lavfi 现场生成 2 秒短视频，把 [`generate_plan`] 生成的 argv 交给真实 ffmpeg/ffprobe 执行，
 //! 断言退出码、输出存在性与 ffprobe 可见的关键参数（时长/分辨率/流数/章节/附件）。
@@ -571,8 +571,8 @@ fn exec_special_paths_with_spaces_and_chinese() {
 
 #[test]
 fn exec_two_pass_tpe_with_rate_range_keeps_3fui_rate_params() {
-    // A-04 回归：3FUI 在二压两遍都写 minrate/maxrate/bufsize（码率参数独立于质量控制方式）。
-    // 旧实现的自创 V-01 会在二压阶段静默丢弃它们，这里锁定 3FUI 行为。
+    //  回归：3FUI 在二压两遍都写 minrate/maxrate/bufsize（码率参数独立于质量控制方式）。
+    // 旧实现的自创 会在二压阶段静默丢弃它们，这里锁定 3FUI 行为。
     // 注意：部分编码器（如 libsvtav1）可能在运行时拒绝 `-maxrate` + `-b:v`，这属于
     // 用户配置/编码器限制，3FUI 不会静默改命令（必要时由 UI 警告）。
     let mut preset = base_preset();

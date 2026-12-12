@@ -1,6 +1,6 @@
-//! ffmpeg / ffprobe / ffplay 定位、版本与能力探测（Task 18）。
+//! ffmpeg / ffprobe / ffplay 定位、版本与能力探测。
 //!
-//! 定位优先级（Spec §4.2 / §7.3）：
+//! 定位优先级：
 //! 1. 设置里的显式路径；
 //! 2. 程序目录手动放置：`exe_dir/ffmpeg/ffmpeg[.exe]`、`exe_dir/ffmpeg[.exe]`；
 //! 3. `PATH`；
@@ -98,7 +98,7 @@ pub enum FfmpegError {
         /// stderr 的最后一行（便于定位原因）。
         stderr: String,
     },
-    /// `-version` 输出里没有可解析的版本号（例如 git 构建 `N-101234-g...`）。
+    /// `-version` 输出里没有可解析的版本号（例如 git 构建 `-g...`）。
     #[error("无法解析 ffmpeg 版本号；`-version` 首行：{first_line}。请使用官方发行版 8.x/9.x")]
     VersionUnparsable {
         /// `-version` 输出的首行。
@@ -268,7 +268,7 @@ fn is_executable_file(path: &Path) -> bool {
 // 版本
 // ---------------------------------------------------------------------------
 
-/// ffmpeg 版本号（major.minor.patch），也兼容 git/nightly 构建（如 `N-128212-g17a4a474f4`）。
+/// ffmpeg 版本号（major.minor.patch），也兼容 git/nightly 构建（如 `-g17a4a474f4`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfmpegVersion {
     /// 大版本（如 8；git 构建为 0）。
@@ -277,7 +277,7 @@ pub struct FfmpegVersion {
     pub minor: u32,
     /// 补丁号（如 3）。
     pub patch: u32,
-    /// git/nightly 构建的原始版本标记（如 `N-128212-g17a4a474f4-20261030`）；正式版为 `None`。
+    /// git/nightly 构建的原始版本标记（如 `-g17a4a474f4-20261030`）；正式版为 `None`。
     #[serde(default)]
     pub git: Option<String>,
 }
@@ -312,13 +312,13 @@ impl FfmpegVersion {
     /// 从 `ffmpeg -version` 输出（或其中一行）解析版本号。
     ///
     /// 兼容 `ffmpeg version 8.1.3 Copyright ...`、`ffmpeg version n7.1 ...`、
-    /// `ffmpeg version 6.0.1-1.fc38 ...`；git 构建 `N-101234-g...` 无版本号返回 `None`。
+    /// `ffmpeg version 6.0.1-1.fc38 ...`；git 构建 `-g...` 无版本号返回 `None`。
     pub fn parse(output: &str) -> Option<Self> {
         let marker = "ffmpeg version";
         let line = output.lines().find(|line| line.contains(marker))?;
         let start = line.find(marker)? + marker.len();
         let token = line[start..].split_whitespace().next()?;
-        // git/nightly 构建：`N-128212-g17a4a474f4-20261030` / `git-...` / `n-...`。
+        // git/nightly 构建：`-g17a4a474f4-20261030` / `git-...` / `n-...`。
         let looks_like_git = token.starts_with("N-")
             || token.starts_with("n-")
             || token.starts_with("git-")
@@ -1339,7 +1339,7 @@ mod tests {
             FfmpegVersion::parse("  ffmpeg version 9.0.1-static Copyright"),
             Some(FfmpegVersion::new(9, 0, 1))
         );
-        // 每日构建（nightly/git）也必须有版本信息：用户反馈 N-128212-... 被误报“无法解析版本号”。
+        // 每日构建（nightly/git）也必须有版本信息：用户反馈 -... 被误报“无法解析版本号”。
         let nightly =
             FfmpegVersion::parse("ffmpeg version N-128212-g17a4a474f4-20261030 Copyright (c) 2000-2026 the FFmpeg developers")
                 .expect("nightly 构建应能解析");

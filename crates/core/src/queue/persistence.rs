@@ -44,11 +44,11 @@
 //!   （`TaskState`/`StepState` 写 3FUI 数值并兼容成员名/中文名；`CommandStage` 写成员名）、
 //!   `restored` 子对象（含 Linux 进程身份 `start_ticks`/`boot_id`）、RFC 3339 毫秒
 //!   `saved_at_utc`、不持久化日志/错误列表/实时输出等约定均保留；
-//! - **W3 已知差异**：`AviSynthCachePath`/`VapourSynthCachePath` 暂写空串——当前 `Task`
+//! - ** 已知差异**：`AviSynthCachePath`/`VapourSynthCachePath` 暂写空串——当前 `Task`
 //!   没有这两个字段（帧服务器脚本路径由引擎按任务 ID 派生，不随任务存）。
 //!
 //! 本模块只提供 DTO/读写/迁移，不含引擎语义（PID 存活校验、断开→已停止归一、
-//! `allow_auto_start` 恢复策略等由队列引擎层决定，见 W3-2/W3-4）。
+//! `allow_auto_start` 恢复策略等由队列引擎层决定，见 -4）。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -500,7 +500,7 @@ impl ProgressSnapshot {
 
 /// 恢复进程信息（3FUI `恢复进程ID` / `进程启动时间Utc` / `恢复输出大小KB` 的等价物）。
 ///
-/// 唯一类型定义在 [`crate::queue::engine::RestoredProcess`]（W3-2 引擎持有，
+/// 唯一类型定义在 [`crate::queue::engine::RestoredProcess`]（引擎持有
 /// 恢复时用它做 PID 复用校验）；本模块只复用持久化 DTO 并 re-export，避免两套身份类型。
 /// 字段：`pid`、`start_ticks`（`/proc/<pid>/stat` 第 22 字段 `starttime`）、
 /// `boot_id`（`/proc/sys/kernel/random/boot_id`）、`saved_output_kb`。
@@ -1344,7 +1344,7 @@ pub fn load_queue(data: &DataPaths) -> Result<Option<QueueFile>, PersistError> {
 /// 3FUI `恢复持久化队列`：无 `QueueTasks.json` 时调 `迁移旧未处理任务缓存()` →
 /// `加载未处理任务缓存()`。本函数只负责读取+版本校验（不存在 → `Ok(None)`），
 /// 迁移语义由 [`migrate_from_pending_cache`] 提供；调用方负责保存新格式并删除旧文件
-/// （见引擎 `startup()` 的 W3-6 集成）。坏 JSON/版本不符返回错误（调用方保留旧文件、不阻塞启动）。
+/// （见引擎 `startup()` 的 集成）。坏 JSON/版本不符返回错误（调用方保留旧文件、不阻塞启动）。
 pub fn load_legacy_pending_cache(
     data: &DataPaths,
 ) -> Result<Option<PendingTaskCache>, PersistError> {
@@ -1394,7 +1394,7 @@ pub fn process_identity(pid: u32) -> Option<(u64, String)> {
 ///
 /// 按 3FUI `加载未处理任务缓存` 语义：只接受「有预设或有命令行」的项；
 /// 重新生成任务 ID；`allow_auto_start = false`（不会被自动调度重启）；其余字段搬运。
-/// 迁移后的文件由调用方保存并删除旧缓存（见 W3-4）。
+/// 迁移后的文件由调用方保存并删除旧缓存。
 pub fn migrate_from_pending_cache(cache: &PendingTaskCache) -> QueueFile {
     let tasks = cache
         .tasks
@@ -1982,7 +1982,7 @@ mod tests {
         assert!(load(&dir.file()).expect("加载缺失文件应成功").is_none());
     }
 
-    // ---- P1-A：坏文件归档 / 主备回退 / NUL 边界清理 / 重复 TaskId ----
+    // ---- 坏文件归档 / 主备回退 / NUL 边界清理 / 重复 TaskId ----
 
     /// 目录内 `.corrupt-*` 归档路径（排序，断言用）。
     fn corrupt_archives(dir: &TempDir) -> Vec<PathBuf> {
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(archived_bytes.contains(&bad_backup.to_vec()));
         assert!(!path.exists() && !backup.exists());
 
-        // P1-A：归档后**不影响后续保存**（下次保存重建主文件 + 备份）。
+        // 归档后**不影响后续保存**（下次保存重建主文件 + 备份）。
         let file = QueueFile::from_tasks(&[sample_preset_task()]);
         save(&path, &file).expect("归档后应可重建保存");
         assert_eq!(load(&path).expect("读取"), Some(file));

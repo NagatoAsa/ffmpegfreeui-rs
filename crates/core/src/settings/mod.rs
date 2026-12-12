@@ -1,4 +1,4 @@
-//! 设置模型与便携数据目录约定（Task 2）。
+//! 设置模型与便携数据目录约定。
 //!
 //! 数据目录采用便携模式，默认位于可执行文件同目录下的 `data/`：
 //! `Settings.json`、`Preset_v6/`、`Cache/`、`Logs/`。
@@ -6,8 +6,7 @@
 //! > 可执行文件目录/`data`。
 //!
 //! 所有持久化均为 UTF-8 无 BOM JSON，写入使用「临时文件 + rename」原子替换。
-//! Task 6 将在此基础上补充设置校验（`validate_and_fix`）、自定义编码器兼容解析与
-//! 3FUI Settings 导入。
+//! 支持设置校验（`validate_and_fix`）、自定义编码器兼容解析与 3FUI Settings 导入。
 
 use std::collections::BTreeMap;
 use std::io;
@@ -30,7 +29,7 @@ pub const CACHE_DIR_NAME: &str = "Cache";
 pub const LOG_DIR_NAME: &str = "Logs";
 /// 数据目录环境变量（优先于默认的可执行文件目录/data）。
 pub const DATA_DIR_ENV: &str = "FFMPEGFREEUI_RS_DATA_DIR";
-/// 设计文档 Spec §7.9 中使用过的旧环境变量名（仅为兼容保留，优先级更低）。
+/// 设计文档 中使用过的旧环境变量名（仅为兼容保留，优先级更低）。
 pub const DATA_DIR_ENV_LEGACY: &str = "FFMPEG_GUI_DATA_DIR";
 
 /// 设置读写错误。
@@ -174,12 +173,12 @@ pub struct PathSettings {
     ///
     /// 3FUI `功能/设置_v6.vb:71-74 获取有效工作目录()` 把该值作为 ffmpeg/ffprobe/ffplay
     /// 子进程的 `WorkingDirectory`；目录不存在或留空时返回空串（不指定，由系统继承），
-    /// **不是“输入文件所在目录”**（审计 D-38）。
+    /// **不是“输入文件所在目录”**。
     pub work_dir: String,
 }
 
 impl PathSettings {
-    /// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay，保留工作目录（审计 D-17）。
+    /// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay，保留工作目录。
     ///
     /// 3FUI 没有合并的“恢复自动探测”按钮，但它把进程路径与工作目录作为两个独立设置；
     /// 清路径不应连带清空工作目录。
@@ -575,9 +574,9 @@ impl<'de> Deserialize<'de> for BehaviorSettings {
     {
         let raw = BehaviorSettingsDe::deserialize(deserializer)?;
         // v0.3.8 的 Settings.json 会**同时**写出旧 bool `delete_failed_output` 与新三态
-        // `failed_output_delete`（三态默认 recycle_bin）。迁移规则（审查 W3-3 结论，
-        // 三态数值语义对齐 3FUI `功能/设置_v6.vb:47,466` + `功能/编码任务_v6.vb:873-880`：
-        // 0=回收站 / 1=彻底删除 / 其它=什么都不做）：
+        // `failed_output_delete`（三态默认 recycle_bin）。迁移规则（三态数值语义对齐 3FUI
+        // `功能/设置_v6.vb:47,466` + `功能/编码任务_v6.vb:873-880`：0=回收站 / 1=彻底删除 /
+        // 其它=什么都不做）：
         // - 旧 bool=true（旧版显式开启永久删除）→ 三态 1（永久）；
         // - 旧 bool=false 且三态为默认 0 → 保持 0（回收站）；
         // - 旧 bool=false 且三态显式非 0 → 以三态为准；
@@ -603,8 +602,8 @@ impl<'de> Deserialize<'de> for BehaviorSettings {
 
 /// 自定义视频编码器配置。
 ///
-/// Task 6 会增加对 3FUI 旧格式（纯字符串数组）的兼容反序列化；
-/// 这里先定义扩展后的结构：文本显示名 + 实际命令行名 + 可选附加参数。
+/// 兼容 3FUI 旧格式（纯字符串数组）的反序列化；
+/// 结构为扩展后的文本显示名 + 实际命令行名 + 可选附加参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomVideoEncoder {
@@ -879,7 +878,7 @@ const F3UI_SETTINGS_IMPORTED_KEYS: &[&str] = &[
 ];
 
 impl Settings {
-    /// 从 3FUI 的 `Settings.json` 文本导入设置（Task 6）。
+    /// 从 3FUI 的 `Settings.json` 文本导入设置。
     ///
     /// 3FUI 与本程序的设置模型差异很大：这里只迁移有对应语义的字段——
     /// - `字体` → [`UiSettings::font`]；
@@ -1057,9 +1056,9 @@ impl Settings {
     /// 规则：
     /// - 队列并发 clamp 到 `1..=10`；刷新间隔/日志保留归一化到 3FUI 候选档；
     /// - ffmpeg/ffprobe/ffplay：绝对路径不存在时**保留用户值**，只返回提示（任务启动时会报错）。
-    ///   移动盘暂时未挂载等临时不可用不应永久清空用户配置（3FUI 也只在任务启动时报错，审计 D-19）；
+    ///   移动盘暂时未挂载等临时不可用不应永久清空用户配置（3FUI 也只在任务启动时报错）
     /// - 工作目录：绝对路径不存在时清空以回退“不指定”（对应 3FUI `设置_v6.加载…` 在目录不存在时
-    ///   把文本框置空、`获取有效工作目录()` 回退空；审计 D-19/D-38）。
+    ///   把文本框置空、`获取有效工作目录` 回退空）。
     pub fn validate_and_fix(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
 
@@ -1101,7 +1100,7 @@ impl Settings {
             self.queue.progress_log_keep = QUEUE_PROGRESS_LOG_KEEP_OPTIONS[0];
         }
 
-        // D-19：不静默清空用户配置的进程路径，只在保存时提示（任务启动时由引擎报错）。
+        // 不静默清空用户配置的进程路径，只在保存时提示（任务启动时由引擎报错）。
         let check_file = |label: &str, value: &String, warnings: &mut Vec<String>| {
             if value.trim().is_empty() {
                 return;
@@ -1414,7 +1413,7 @@ mod tests {
             FailedOutputDelete::DoNothing
         );
 
-        // v0.3.8 双字段规则（审查 W3-3）：旧 bool=true 优先迁移为永久，哪怕三态仍是默认 0。
+        // v0.3.8 双字段规则：旧 bool=true 优先迁移为永久，哪怕三态仍是默认 0。
         let both_true =
             r#"{"behavior":{"delete_failed_output":true,"failed_output_delete":"recycle_bin"}}"#;
         assert_eq!(
@@ -1538,7 +1537,7 @@ mod tests {
 
     #[test]
     fn legacy_fields_are_not_serialized_but_old_json_still_parses() {
-        // D-12：3FUI 无「日志写入文件」设置；旧 JSON 里的 log_to_file/delete_failed_output
+        // 3FUI 无「日志写入文件」设置；旧 JSON 里的 log_to_file/delete_failed_output
         // 不得再写回（新 schema 只写三态字段），但旧文件仍可解析。
         let mut settings = Settings::default();
         settings.behavior.failed_output_delete = FailedOutputDelete::Permanently;
@@ -1917,7 +1916,7 @@ mod tests {
         };
         let warnings = settings.validate_and_fix();
         assert_eq!(settings.queue.concurrency, 1);
-        // D-19：缺失的进程路径只提示、不清空（移动盘暂时未挂载不应丢配置）。
+        // 缺失的进程路径只提示、不清空（移动盘暂时未挂载不应丢配置）。
         assert_eq!(
             settings.paths.ffmpeg, missing_ffmpeg,
             "不存在的绝对路径应保留并提示，而不是静默清空"
@@ -1950,7 +1949,7 @@ mod tests {
 
     #[test]
     fn reset_program_paths_keeps_work_dir() {
-        // D-17：「恢复自动探测」只清 ffmpeg/ffprobe/ffplay，不得连带清空工作目录。
+        // 「恢复自动探测」只清 ffmpeg/ffprobe/ffplay，不得连带清空工作目录。
         let mut paths = PathSettings {
             ffmpeg: "/opt/ffmpeg/bin/ffmpeg".to_owned(),
             ffprobe: "/opt/ffmpeg/bin/ffprobe".to_owned(),
@@ -1972,7 +1971,7 @@ mod tests {
 
     #[test]
     fn theme_mode_serde_accepts_light_and_legacy_values() {
-        // U5：新增 Light 不破坏旧 Settings.json（"dark"/"system" 原样解析）。
+        // 新增 Light 不破坏旧 Settings.json（"dark"/"system" 原样解析）。
         assert_eq!(
             serde_json::from_str::<ThemeMode>("\"dark\"").expect("旧 dark"),
             ThemeMode::Dark
@@ -2026,7 +2025,7 @@ mod tests {
         let text = "\u{feff}{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"D:/Tools/ffmpeg/bin/ffmpeg.exe\",\"工作目录\":\"\",\"图形DX抗锯齿\":1,\"窗口样式\":2,\"自定义视频编码器列表\":[\"libx264\"]}";
         let imported = Settings::from_3fui_settings_json(text).expect("导入 3FUI 设置");
         assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
-        // D-19：导入时不再按存在性清空进程路径（3FUI 只在任务启动时报错）。
+        // 导入时不再按存在性清空进程路径（3FUI 只在任务启动时报错）。
         // `D:/...` 在 Unix 是相对路径、在 Windows 是缺失的绝对路径；两种平台都应保留。
         assert_eq!(
             imported.settings.paths.ffmpeg, "D:/Tools/ffmpeg/bin/ffmpeg.exe",

@@ -488,7 +488,7 @@ mod platform {
     /// 候选 DLL 绝对路径（顺序即优先级）：
     ///
     /// 1. `%SystemRoot%\System32\nvml.dll` —— DCH 驱动随显示驱动把 NVML 装进 System32；
-    /// 2. `%ProgramW6432%\NVIDIA Corporation\NVSMI\nvml.dll` —— 旧式/标准安装的回退位置。
+    /// 2. `%Program432%\NVIDIA Corporation\NVSMI\nvml.dll` —— 旧式/标准安装的回退位置。
     fn candidate_paths() -> Vec<PathBuf> {
         let mut paths = Vec::with_capacity(2);
         if let Some(root) = absolute_env_path("SystemRoot") {

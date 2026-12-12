@@ -248,7 +248,7 @@ mod tests {
                 "关于页应渲染「{needle}」，实际：{texts:#?}"
             );
         }
-        // D-20：不得展示全仓未实现的快捷键（旧「F5 重新探测 ffmpeg 能力」已删除）。
+        // 不得展示全仓未实现的快捷键（旧「F5 重新探测 ffmpeg 能力」已删除）。
         assert!(
             !texts.iter().any(|text| text.contains("F5")),
             "关于页不应列出未实现的 F5 快捷键：{texts:#?}"

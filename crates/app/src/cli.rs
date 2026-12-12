@@ -12,7 +12,7 @@
 //! - 去掉开头的 `ffmpeg` / `ffmpeg.exe`（队列会自己启动 ffmpeg，可执行名只用于兼容格式）；
 //! - 记录 `-i` 后的文件名作为任务名（3FUI `独立命令行任务名`）。
 //!
-//! 入出点（`--in-point` / `--out-point`）写入参数面板
+//! 入出点(`--in-point` / `--out-point`)写入参数面板
 //! 并**强制粗剪**（3FUI `剪辑方法.粗剪`）。
 
 use std::ffi::OsString;
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use ffmpegfreeui_rs_core::preset::EditMethod;
 use ffmpegfreeui_rs_core::{PRODUCT_NAME, VERSION};
+use ffmpegfreeui_rs_ui::FfmpegPathOverrides;
 
 /// 解析后的命令行参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// 解析参数（不含程序名，例如 `std::env::args_os().skip(1)`）。
+    /// 解析参数（不含程序名，例如 `std::env::args_os.skip(1)`）。
     pub fn parse<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -130,6 +131,58 @@ impl Cli {
         }
         Ok(Some(directory))
     }
+
+    /// 解析会话级 ffmpeg 路径覆盖(`--ffmpeg` / `--ffprobe` / `--ffplay`)。
+    ///
+    /// 语义：
+    /// - 覆盖只作用于**本次运行**（不写回 `Settings.json`），覆盖优先于设置路径；
+    /// - 未提供的参数保持设置原值（返回 `None`）；
+    /// - 显式覆盖必须指向存在且可执行的文件：非法路径返回中文错误，调用方应启动即失败。
+    ///   这样显式 `--ffmpeg` 不会被静默忽略而实际运行另一份 ffmpeg。
+    pub fn ffmpeg_path_overrides(&self) -> Result<FfmpegPathOverrides, String> {
+        Ok(FfmpegPathOverrides::new(
+            validate_override_path("--ffmpeg", self.ffmpeg.as_deref())?,
+            validate_override_path("--ffprobe", self.ffprobe.as_deref())?,
+            validate_override_path("--ffplay", self.ffplay.as_deref())?,
+        ))
+    }
+}
+
+/// 校验一条 CLI 路径覆盖：未提供返回 `Ok(None)`；要求文件存在且可执行。
+///
+/// 判定语义与 `platform::ffmpeg` 的显式路径解析一致（Unix 要求可执行位；其它平台要求是文件）。
+fn validate_override_path(flag: &str, path: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if is_executable_file(path) {
+        Ok(Some(path.to_path_buf()))
+    } else {
+        Err(format!(
+            "{flag} 指定的路径不存在或不可执行：{}（会话级覆盖需要可执行文件；\
+             不传该参数时按设置/PATH 自动探测）",
+            path.display()
+        ))
+    }
+}
+
+/// 是否为可执行文件（与 `platform::ffmpeg` 的显式路径判定保持一致；该函数未对外公开）。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// 取选项值：优先内联 `--opt=value`，否则消费下一个参数。
@@ -169,23 +222,23 @@ pub struct StartupArgs {
     pub out_point: Option<String>,
     /// 存在入/出点时应强制使用的剪辑方法（3FUI `剪辑方法.粗剪`）。
     pub clip_edit_method: Option<EditMethod>,
-    /// `-test`：测试弹窗（3FUI `MsgBox("哔哔", Information)`；本实现转为阻塞式信息模态）。
+    /// `-test`：测试弹窗（3FUI `MsgBox（"哔哔", Information）`；本实现转为阻塞式信息模态）。
     pub test_dialog: bool,
-    /// `fullscreen`：无边框最大化启动（3FUI `FormBorderStyle.None` + `WindowState.Maximized`）。
+    /// `fullscreen`：无边框最大化启动(3FUI `FormBorderStyle.None` + `WindowState.Maximized`)。
     pub fullscreen: bool,
 }
 
 /// 启动参数要求执行的操作（队列/参数面板后续接线消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupRequest {
-    /// 独立命令行任务（`-ffmpeg`）。
+    /// 独立命令行任务(`-ffmpeg`)。
     CommandLine {
         /// 已切分好的 ffmpeg 参数（不含可执行文件）。
         argv: Vec<String>,
         /// 任务名（None 时由队列生成默认名）。
         task_name: Option<String>,
     },
-    /// 输入文件 + 预设任务（`-i` + `--preset-file`）。
+    /// 输入文件 + 预设任务(`-i` + `--preset-file`)。
     PresetTask {
         /// 输入文件。
         input: PathBuf,
@@ -543,11 +596,13 @@ fn help_text() -> String {
     out.push('\n');
     out.push_str("  --page <页面id>      启动时打开的页面，例如 start / queue / prepare");
     out.push('\n');
-    out.push_str("  --ffmpeg <路径>      显式指定 ffmpeg 可执行文件");
+    out.push_str("  --ffmpeg <路径>      显式指定 ffmpeg（仅本次运行，优先于设置路径）");
     out.push('\n');
-    out.push_str("  --ffprobe <路径>     显式指定 ffprobe 可执行文件");
+    out.push_str("  --ffprobe <路径>     显式指定 ffprobe（仅本次运行，优先于设置路径）");
     out.push('\n');
-    out.push_str("  --ffplay <路径>      显式指定 ffplay 可执行文件");
+    out.push_str("  --ffplay <路径>      显式指定 ffplay（仅本次运行，优先于设置路径）");
+    out.push('\n');
+    out.push_str("                       三个路径覆盖都只作用于本次运行，不写入设置文件");
     out.push('\n');
     out.push_str("  -h, --help           显示本帮助并退出");
     out.push('\n');
@@ -583,9 +638,6 @@ fn help_text() -> String {
     out.push('\n');
     out.push_str("  FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE  设为任意值禁用单实例（允许多开）");
     out.push('\n');
-    out.push_str("  FFMPEGFREEUI_RS_NO_UDP              设为任意值禁用 UDP 远程调用");
-    out.push('\n');
-
     out
 }
 
@@ -1028,5 +1080,104 @@ mod tests {
         assert!(summary.contains("预设任务"));
         assert!(summary.contains("粗剪"));
         assert!(summary.contains("出点=10"));
+    }
+
+    /// t16/N2：帮助不再包含已移除的 UDP 开关，并说明路径覆盖是会话级。
+    #[test]
+    fn help_text_drops_udp_and_describes_session_path_overrides() {
+        let help = help_text();
+        assert!(help.contains("启动参数:"), "帮助应保留启动参数段：\n{help}");
+        assert!(help.contains("-i <文件>"), "帮助应列出 -i：\n{help}");
+        assert!(
+            help.contains("fullscreen"),
+            "帮助应列出 fullscreen：\n{help}"
+        );
+        for flag in ["--ffmpeg", "--ffprobe", "--ffplay"] {
+            assert!(help.contains(flag), "帮助应列出 {flag}：\n{help}");
+        }
+        assert!(
+            help.contains("仅本次运行"),
+            "帮助应说明路径覆盖是会话级：\n{help}"
+        );
+        for removed in ["NO_UDP", "UDP", "3FUI 兼容启动参数"] {
+            assert!(
+                !help.contains(removed),
+                "帮助不应再包含已移除的「{removed}」：\n{help}"
+            );
+        }
+    }
+
+    /// t16：CLI 路径覆盖要求存在且可执行；未提供保持 None；非法路径给出中文错误。
+    #[test]
+    fn ffmpeg_path_overrides_validate_executable_paths() {
+        // 未提供任何覆盖 → 全部 None（保持设置原值）。
+        assert!(parse(&[])
+            .ffmpeg_path_overrides()
+            .expect("无覆盖")
+            .is_empty());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-cli-override-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let executable = root.join("ffmpeg");
+        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("写可执行文件");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&executable)
+                .expect("元数据")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&executable, permissions).expect("设置可执行权限");
+        }
+
+        let cli = parse(&[
+            "--ffmpeg",
+            executable.to_str().expect("路径"),
+            "--ffprobe",
+            executable.to_str().expect("路径"),
+        ]);
+        let overrides = cli.ffmpeg_path_overrides().expect("合法覆盖");
+        assert_eq!(overrides.ffmpeg.as_deref(), Some(executable.as_path()));
+        assert_eq!(overrides.ffprobe.as_deref(), Some(executable.as_path()));
+        assert_eq!(overrides.ffplay, None, "未覆盖项保持 None");
+        assert!(!overrides.is_empty());
+
+        // 缺失路径：启动即失败并给出中文错误（不静默回退）。
+        let missing = root.join("missing-ffmpeg");
+        let error = parse(&["--ffmpeg", missing.to_str().expect("路径")])
+            .ffmpeg_path_overrides()
+            .expect_err("缺失路径应报错");
+        assert!(error.contains("--ffmpeg"), "错误应指明参数：{error}");
+        assert!(error.contains("不可执行"), "错误应说明原因：{error}");
+        assert!(
+            error.contains(missing.to_str().expect("路径")),
+            "错误应包含路径：{error}"
+        );
+
+        // 目录不是可执行文件。
+        let error = parse(&["--ffplay", root.to_str().expect("路径")])
+            .ffmpeg_path_overrides()
+            .expect_err("目录应报错");
+        assert!(error.contains("--ffplay"), "错误应指明参数：{error}");
+
+        // 不可执行位(Unix)：普通文件被拒绝。
+        #[cfg(unix)]
+        {
+            let plain = root.join("plain-file");
+            std::fs::write(&plain, b"x").expect("写普通文件");
+            let error = parse(&["--ffprobe", plain.to_str().expect("路径")])
+                .ffmpeg_path_overrides()
+                .expect_err("不可执行文件应报错");
+            assert!(error.contains("不可执行"), "错误应说明原因：{error}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

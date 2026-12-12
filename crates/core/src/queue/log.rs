@@ -1,9 +1,9 @@
-//! 有界任务日志缓冲（Task 22）。
+//! 有界任务日志缓冲。
 //!
 //! 复刻 3FUI `编码任务_v6` 的日志子系统（`功能/编码任务_v6.vb`：追加日志 / 清空日志 /
 //! 裁剪日志缓存 / 筛选日志条目）与 `FFmpeg输出语法高亮器_v6.vb` 的着色 token 规则。
 //!
-//! 关键语义（research `queue-engine.md` §5）：
+//! 关键语义（§5）：
 //! - 进度日志 1000ms 节流，错误日志不节流；
 //! - 错误关键字命中即归为「错误」类别；
 //! - `version` 每次追加 +1，`structure_version` 在清空/裁剪时 +1（UI 据此增量刷新）；
@@ -834,7 +834,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// C-21：3FUI `编码任务_v6.vb:324` 用 `DateTime.Now`（本地时间），不能按 UTC 显示。
+    /// 3FUI `编码任务_v6.vb:324` 用 `DateTime.Now`（本地时间），不能按 UTC 显示。
     #[test]
     fn wall_time_uses_local_offset() {
         // 2026-01-02 03:04:05 UTC。

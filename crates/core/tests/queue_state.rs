@@ -1,7 +1,6 @@
-//! Task 20 集成测试：任务/步骤状态机、能力矩阵、执行令牌与重置语义。
+//! 任务/步骤状态机集成测试：任务/步骤状态机、能力矩阵、执行令牌与重置语义。
 //!
-//! 语义逐条对照 3FUI `编码任务_v6`（`功能/编码任务_v6.vb`），见
-//! `项目设计说明` §1。
+//! 语义逐条对照 3FUI `编码任务_v6`（`功能/编码任务_v6.vb`）。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -86,8 +85,8 @@ fn capability_matrix_matches_3fui() {
             [true, true, false, true, false, false],
         ),
         // 3FUI 原公式：停止清理结束后「已实际开始」标记被清零，
-        // 因此已停止任务重新满足「可自动开始」。Spec §13「停止不自动重启」由
-        // Task 23 引擎在停止时关闭 allow_auto_start 实现；此处仍按 3FUI 公式断言。
+        // 因此已停止任务重新满足「可自动开始」。「停止不自动重启」由
+        // 队列引擎在停止时关闭 allow_auto_start 实现；此处仍按 3FUI 公式断言。
         (
             &stopped,
             TaskState::Stopped,

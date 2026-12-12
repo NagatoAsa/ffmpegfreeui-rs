@@ -1,4 +1,4 @@
-//! 命令参数写入器、Windows 风格 argv 切分与 3FUI 占位符（Task 8）。
+//! 命令参数写入器、Windows 风格 argv 切分与 3FUI 占位符。
 //!
 //! 3FUI 的命令是**单个字符串**（交给 Windows 进程参数解析）。Rust 版同时保留：
 //! - `display`：与 3FUI 逐字符兼容的显示文本（复制/日志/对拍用）；

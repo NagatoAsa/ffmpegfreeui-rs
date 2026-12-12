@@ -1,14 +1,14 @@
-//! 视频帧服务器（AviSynth / VapourSynth）：互斥开关 + 脚本可编辑下拉/拖放。
+//! 视频帧服务器(AviSynth / VapourSynth)：互斥开关 + 脚本可编辑下拉/拖放。
 //!
 //! 对应 3FUI `Form_v6_参数面板_视频帧服务器(.Designer).vb`：
 //! - 两类帧服务器**互斥**（开启一个自动关闭另一个）；
-//! - 开关是无文字 `BooleanSwitch`（Designer:121-134），脚本非空时自动置位（`.vb:10-24,
+//! - 开关是无文字 `BooleanSwitch`(Designer:121-134)，脚本非空时自动置位（`.vb:10-24,
 //!   93-105`）；
 //! - 脚本是一个可编辑下拉，首项「浏览 ...」触发表演文件选择（Designer:100,191；
 //!   `.vb:27,90-99`），其余候选扫描 `<程序目录>/AviSynth/*.avs`、
 //!   `<程序目录>/VapourSynth/*.vpy;*.py`，显示为相对程序目录路径；
 //! - 标题说明「这是高阶内容，如果你是新手，不要考虑这些」与两段说明原文
-//!   （Designer:148,239,281 + resx）。
+//!   (Designer:148,239,281 + resx)。
 //!
 //! 命令生成时实际使用的脚本路径由输入文件名派生（`词干.input.avs` / `词干.input.vpy`，
 //! core `command/frameserver.rs`），本页保存的是 3FUI 中记录的脚本模板路径。
@@ -30,7 +30,7 @@ use crate::widgets;
 const AVS_DIR: &str = "AviSynth";
 /// VapourSynth 脚本目录（相对程序目录）。
 const VPY_DIR: &str = "VapourSynth";
-/// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_*脚本文件.Items.Add("浏览 ...")`）。
+/// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_*脚本文件.Items.Add（"浏览 ..."）`）。
 const BROWSE_ITEM: &str = "浏览 ...";
 /// 调试演示数据开关（截图/人工演示用，不影响正常用户路径）。
 const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
@@ -47,9 +47,9 @@ const FRAMESERVER_INTRO: [&str; 5] = [
 /// 帧服务器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptKind {
-    /// AviSynth（`.avs`）。
+    /// AviSynth(`.avs`)。
     AviSynth,
-    /// VapourSynth（`.vpy` / `.py`）。
+    /// VapourSynth(`.vpy` / `.py`)。
     VapourSynth,
 }
 
@@ -81,7 +81,7 @@ impl ScriptKind {
         }
     }
 
-    /// 两行说明原文（Designer:148/239）。
+    /// 两行说明原文(Designer:148/239)。
     fn description_lines(self) -> [&'static str; 2] {
         match self {
             Self::AviSynth => [
@@ -95,7 +95,7 @@ impl ScriptKind {
         }
     }
 
-    /// 文件选择器过滤器（`.vb:82,90`）。
+    /// 文件选择器过滤器(`.vb:82,90`)。
     fn dialog_filter(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::AviSynth => ("AviSynth 脚本", &["avs"]),
@@ -140,7 +140,7 @@ impl ScriptKind {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     let app_dir = app_directory();
-    // 拖放：一帧内有效，直接在本页消费（.avs/.vpy/.py）；3FUI 同样支持拖入脚本。
+    // 拖放：一帧内有效，直接在本页消费(.avs/.vpy/.py)；3FUI 同样支持拖入脚本。
     let dropped: Vec<(ScriptKind, String)> = dropped_files(ui)
         .into_iter()
         .filter_map(|path| {
@@ -201,14 +201,16 @@ fn render_script_card(state: &mut AppState, ui: &mut egui::Ui, kind: ScriptKind,
             apply_enabled_to_preset(&mut state.preset, kind, enabled);
             state.preset_modified = true;
         }
-        ui.add_space(8.0);
+        // 3FUI `Panel7` / `Panel1`：开关 55 + 间距 10 + 脚本下拉 Fill。
+        ui.add_space(10.0);
 
         let scripts = list_scripts(app_dir, kind);
         let mut options: Vec<String> = Vec::with_capacity(scripts.len() + 1);
         options.push(BROWSE_ITEM.to_owned());
         options.extend(scripts.into_iter().map(|script| script.display));
         let mut script = kind.script(&state.preset).to_owned();
-        let width = (ui.available_width() - 4.0).max(200.0);
+        // 脚本下拉 Fill：按滚动视口裁剪的剩余可见宽度，避免撑宽滚动内容。
+        let width = (ui.clip_rect().right() - ui.cursor().left() - 2.0).max(200.0);
         let response = widgets::editable_combo(
             ui,
             ("frameserver-script", kind.label()),
@@ -329,7 +331,7 @@ fn apply_enabled_to_preset(preset: &mut PresetV6, kind: ScriptKind, enabled: boo
     }
 }
 
-/// 选择脚本：写入路径并按「脚本非空」自动置位开关（3FUI `.vb:83,91,107`）。
+/// 选择脚本：写入路径并按「脚本非空」自动置位开关(3FUI `.vb:83,91,107`)。
 fn apply_script_to_preset(preset: &mut PresetV6, kind: ScriptKind, script: &str) {
     kind.set_script(preset, script);
     apply_enabled_to_preset(preset, kind, !script.trim().is_empty());
@@ -402,6 +404,7 @@ fn write_demo_script(
 mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::preset::overview::render_overview;
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)
@@ -504,10 +507,124 @@ mod tests {
         assert!(text.contains("没有指定 AviSynth 模板"), "{text}");
     }
 
+    /// 收集一帧中文本及其矩形（结构断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn frameserver_rows_match_3fui_668() {
+        // 3FUI 6.6.8 `Panel7`/`Panel1`：开关(55)+ 间距 10 + 脚本下拉(Fill)。
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-frameserver-layout")),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _probe = crate::layout_probe::enable();
+        let mut records = Vec::new();
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            records = crate::layout_probe::take();
+            rects = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        let combo = |needle: &str| -> egui::Rect {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_EDITABLE_COMBO
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少脚本下拉「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
+        let avs = combo("AviSynth");
+        let vpy = combo("VapourSynth");
+        assert!(
+            avs.width() > 400.0,
+            "脚本下拉应填满剩余宽度（3FUI Fill），实际 {}",
+            avs.width()
+        );
+        assert!(
+            (avs.width() - vpy.width()).abs() < 4.0,
+            "两个脚本下拉应等宽：avs={avs:?} vpy={vpy:?}"
+        );
+        assert!((avs.left() - vpy.left()).abs() < 1.0, "两个脚本下拉应对齐");
+        assert!(vpy.top() > avs.top(), "两个帧服务器应各占一行");
+
+        let texts: Vec<&str> = rects.iter().map(|(text, _)| text.as_str()).collect();
+        let pos = |needle: &str| -> usize {
+            texts
+                .iter()
+                .position(|text| *text == needle)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
+        for (left, right) in [("视频帧服务器", "AviSynth"), ("AviSynth", "VapourSynth")] {
+            assert!(
+                pos(left) < pos(right),
+                "顺序应为「{left}」在「{right}」之前"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_server_page_fits_min_window() {
+        // 跨页布局探针矩阵在「extras」页中断（t4 写作用域），帧服务器在其后未被覆盖；
+        // 这里单独按最小窗口 + 1.25 缩放跑本页的越界断言。
+        for scale in [1.0_f32, 1.25] {
+            let session = crate::layout_probe::ProbeSession::new(scale);
+            let mut state = AppState::new(
+                DataPaths::from_root(
+                    std::env::temp_dir().join(format!("ffmpegfreeui-rs-frameserver-probe-{scale}")),
+                ),
+                Settings::default(),
+            );
+            state.page = crate::state::Page::ParameterPanel;
+            state.param_page = crate::state::ParamPage::FrameServer;
+            let records = session.render(&mut state, 1184.0, 661.0);
+            crate::layout_probe::assert_no_horizontal_overflow(
+                "frame-server",
+                (1184.0, 661.0),
+                scale,
+                &records,
+            );
+        }
+    }
+
     #[test]
     fn renders_frame_server_page_without_panic() {
-        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
-
         let mut state = AppState::new(
             DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-frameserver-ui-test")),
             Settings::default(),

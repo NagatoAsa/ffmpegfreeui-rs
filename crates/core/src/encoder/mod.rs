@@ -2,7 +2,7 @@
 //!
 //! 数据来源：FFmpegFreeUI v6.2.42 的编码器数据库（行为参考，MIT），
 //! 全量数据见 [`video::video_encoders`]（74 项）、[`audio::audio_encoders`]（39 项）与
-//! [`container::capabilities`]；设计说明见 `项目设计说明`。
+//! [`container::capabilities`]。
 //!
 //! 本模块**不依赖** `preset` 模块（避免循环依赖）：编码器大类使用本模块的
 //! [`EncoderKind`]；跨 crate 公开接口以项目内部接口约定

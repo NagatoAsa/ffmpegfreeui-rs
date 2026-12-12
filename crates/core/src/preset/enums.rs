@@ -1,4 +1,4 @@
-//! 3FUI v6 预设的 26 个枚举（Task 3）。
+//! 3FUI v6 预设的 26 个枚举。
 //!
 //! 3FUI 使用 `System.Text.Json` 的 `JsonStringEnumConverter`：写出成员名字符串，
 //! 读取时同时兼容「成员名字符串」与数字；枚举数值不连续（例如质量控制方式缺少 3）。

@@ -1,13 +1,13 @@
-//! 传统锐化弹窗（cas / unsharp）。
+//! 传统锐化弹窗(cas / unsharp)。
 //!
 //! 参数控件逐项对齐 3FUI `Form_v6_参数面板_锐化.vb` 的
-//! `配置锐化参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`。
+//! `配置锐化参数（序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进）`。
 
 use ffmpegfreeui_rs_core::preset::{PresetV6, SharpenMethod};
 
 use crate::widgets::{self, ParamSliderSpec};
 
-use super::{filter_preview, master_switch, FilterDialogKind};
+use super::{master_switch, record_layout};
 
 /// 3FUI `Form_v6_参数面板_锐化.Designer.vb:243-245` 原文（首项为空）。
 const METHOD_OPTIONS: [(SharpenMethod, &str); 3] = [
@@ -36,7 +36,7 @@ const fn param(
     }
 }
 
-/// `Form_v6_参数面板_锐化.vb` `Case 1`（cas）。
+/// `Form_v6_参数面板_锐化.vb` `Case 1`(cas)。
 const CAS_PARAMS: [ParamField; 2] = [
     param(
         "锐化强度 strength 默认 0，建议 0.20~0.35",
@@ -56,7 +56,7 @@ const CAS_PARAMS: [ParamField; 2] = [
     ),
 ];
 
-/// `Form_v6_参数面板_锐化.vb` `Case 2`（unsharp）。
+/// `Form_v6_参数面板_锐化.vb` `Case 2`(unsharp)。
 const UNSHARP_PARAMS: [ParamField; 3] = [
     param(
         "横向矩阵尺寸 luma_msize_x 默认 5，范围 3~23",
@@ -147,7 +147,11 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
     }
 }
 
-/// 渲染传统锐化弹窗内容（草稿 preset）。
+/// 渲染锐化弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_锐化.Designer.vb`）：总开关 → `MCB_滤镜选择`
+/// （`Dock=Fill`，544×32）→ 参数 1..N 的 `ExcellentTrackBar` 滑块（各 544×50，
+/// 标签 27 高在上方）；没有分组标题。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ensure_defaults(preset);
     let mut enabled = is_enabled(preset);
@@ -159,40 +163,36 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "锐化方式");
-            let method_changed = widgets::combo_enum_field(
-                ui,
-                "dialog-sharpen-method",
-                &mut preset.video_sharpen_method,
-                &METHOD_OPTIONS,
-                260.0,
-                Some("锐化滤镜方式"),
-            )
-            .changed();
-            if method_changed {
-                let method = preset.video_sharpen_method;
-                switch_method(preset, method);
-            }
+        let method = widgets::combo_enum_field(
+            ui,
+            "dialog-sharpen-method",
+            &mut preset.video_sharpen_method,
+            &METHOD_OPTIONS,
+            ui.available_width(),
+            Some("锐化滤镜方式"),
+        );
+        record_layout("combo", "滤镜选择", None, &method.response);
+        if method.changed() {
             let method = preset.video_sharpen_method;
-            for (index, (field, param)) in param_fields(preset)
-                .into_iter()
-                .zip(params(method))
-                .enumerate()
-            {
-                widgets::param_slider_row(
-                    ui,
-                    ("dialog-sharpen-param", index),
-                    field,
-                    param.spec,
-                    param.label,
-                );
-            }
-        });
+            switch_method(preset, method);
+        }
+        let method = preset.video_sharpen_method;
+        for (index, (field, param)) in param_fields(preset)
+            .into_iter()
+            .zip(params(method))
+            .enumerate()
+        {
+            let response = widgets::param_slider_row(
+                ui,
+                ("dialog-sharpen-param", index),
+                field,
+                param.spec,
+                param.label,
+            );
+            record_layout("slider", param.label, None, &response.response);
+        }
     });
-    filter_preview(ui, preset, FilterDialogKind::Sharpen);
 }
 
 #[cfg(test)]
@@ -247,6 +247,29 @@ mod tests {
     }
 
     #[test]
+    fn layout_is_switch_then_wide_method_combo_then_sliders() {
+        // Designer：总开关 → MCB_滤镜选择(Fill)→ 参数滑块（标签在上、滑块满宽）。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        switch_method(&mut preset, SharpenMethod::Cas);
+        let summary = tests_support::summary(&tests_support::trace(
+            FilterDialogKind::Sharpen,
+            &mut preset,
+            584.0,
+        ));
+        assert_eq!(
+            summary[0],
+            ("switch", "锐化总开关 / 勾选才会启用".to_owned(), None)
+        );
+        assert_eq!(summary[1], ("combo", "滤镜选择".to_owned(), None));
+        assert_eq!(summary.len(), 2 + params(SharpenMethod::Cas).len());
+        for (entry, param) in summary[2..].iter().zip(params(SharpenMethod::Cas)) {
+            assert_eq!(entry.0, "slider");
+            assert_eq!(entry.1, param.label);
+        }
+    }
+
+    #[test]
     fn enable_roundtrip_resets_method_and_params() {
         let mut preset = PresetV6::default();
         assert!(!is_enabled(&preset));
@@ -285,7 +308,7 @@ mod tests {
                 "方式 {method:?} 切换后字段"
             );
         }
-        // 审查 Critical 回归：CAS 空字段不再让命令取 ffmpeg 默认 strength=0。
+        // 回归：CAS 空字段不再让命令取 ffmpeg 默认 strength=0。
         switch_method(&mut preset, SharpenMethod::Cas);
         let command = ffmpegfreeui_rs_core::command::filters::sharpen_filter(&preset)
             .expect("CAS 方式应生成滤镜");

@@ -3,9 +3,9 @@
 //! 目标：把「窄窗/高缩放时参数控件被挤出水平视口」从人眼审查截图变成 headless 断言。
 //!
 //! 组成：
-//! 1. 线程局部记录器：测试线程内 `enable()` 后，[`crate::widgets`] 的关键参数控件
-//!    （`text_field` / `editable_combo` / `secondary_button` / `labeled_row`）在渲染时
-//!    记录自身矩形与当时的水平视口（`Ui::clip_rect()`）；`take()` 取走本帧记录。
+//! 1. 线程局部记录器：测试线程内 `enable` 后，[`crate::widgets`] 的关键参数控件
+//!    (`text_field` / `editable_combo` / `secondary_button` / `labeled_row`)在渲染时
+//!    记录自身矩形与当时的水平视口(`Ui::clip_rect`)；`take` 取走本帧记录。
 //!    未启用时所有钩子只做一次布尔检查，不影响正常渲染。
 //! 2. 逐页 harness [`ProbeSession`]：用 `AppState` + 临时 `DataPaths`，按真实 app 外壳
 //!    几何（标题栏 42 + 左侧导航 200）渲染整页；窗口/缩放矩阵见测试。
@@ -16,6 +16,7 @@
 //! 记录行内控件会产生误报（见 `pause_recording` 的使用点）。
 
 use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, MutexGuard};
 
 use eframe::egui;
 
@@ -49,15 +50,23 @@ pub(crate) struct ControlRecord {
     pub(crate) viewport: egui::Rect,
 }
 
+/// 串行化所有使用探针的测试（含跨页矩阵与各页面布局测试）。
+///
+/// 探针静态槽位是**进程级**可变状态：页面布局测试在渲染后读取页面静态槽位，而
+/// `ProbeSession` 跨页矩阵会在另一个测试线程渲染同一页面并写入同一槽位。
+/// 因此全局锁必须覆盖**所有写者**；`enable` 返回的守卫同时持有该锁。
+static PAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static PAUSED: Cell<u32> = const { Cell::new(0) };
     static RECORDS: RefCell<Vec<ControlRecord>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 探针启用守卫：`Drop` 时自动关闭，测试 panic 也不会把记录器泄漏给后续用例。
+/// 探针启用守卫：`Drop` 时自动关闭并释放全局测试锁，测试 panic 也不会把记录器/锁
+/// 泄漏给后续用例。
 pub(crate) struct ProbeGuard {
-    _private: (),
+    _lock: MutexGuard<'static, ()>,
 }
 
 impl Drop for ProbeGuard {
@@ -67,12 +76,21 @@ impl Drop for ProbeGuard {
     }
 }
 
-/// 启用本线程的记录器并清空旧记录。
+/// 获取「探针测试全局锁」（所有写者/读者共用；供不使用 `enable` 但读写页面静态槽位的
+/// 测试显式串行化，例如未启用探针却会写 `TEST_SCROLL_TARGET` 的总览页测试）。
+pub(crate) fn lock_page_tests() -> MutexGuard<'static, ()> {
+    PAGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 启用本线程的记录器并清空旧记录；同时持有全局测试锁直到守卫释放。
 pub(crate) fn enable() -> ProbeGuard {
+    let lock = lock_page_tests();
     ENABLED.with(|enabled| enabled.set(true));
     PAUSED.with(|paused| paused.set(0));
     reset();
-    ProbeGuard { _private: () }
+    ProbeGuard { _lock: lock }
 }
 
 /// 当前线程是否处于「记录中且未被暂停」状态。
@@ -236,7 +254,7 @@ impl ProbeSession {
                 ..egui::RawInput::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                // 复刻 app 外壳几何（`app.rs::ui`）：标题栏 42 + 一级导航 200 +
+                // 复刻 app 外壳几何(`app.rs::ui`)：标题栏 42 + 一级导航 200 +
                 // 内容区（参数面板自带 210 二级导航 + 20 内边距）。
                 egui::Panel::top("layout-probe-titlebar")
                     .exact_size(titlebar_height)
@@ -283,7 +301,7 @@ mod tests {
     const SCALES: &[f32] = &[1.0, 1.25];
     /// 默认状态下没有探针控件类型的子页（仍完整渲染，只是没有可断言控件）：
     /// `CustomArgs` 默认「自定义参数说明」子页只有说明文本（`wrapped_label` / 可选中
-    /// `Label`），其余 3 个子页的切换状态是页面私有 egui 临时数据（`CustomTab`），
+    /// `Label`），其余 3 个子页的切换状态是页面私有 egui 临时数据(`CustomTab`)，
     /// harness 在写作用域内无法注入；该页覆盖缺口见项目内部测试记录。
     const PAGES_WITHOUT_PROBED_CONTROLS: &[ParamPage] = &[ParamPage::CustomArgs];
 
@@ -366,7 +384,21 @@ mod tests {
         }
     }
 
-    /// 回归（t6 F1）：预设管理行 B（覆盖保存当前 / 名称框 / 变更名称）在最小窗口下不越界。
+    /// extras 页（默认元数据子页）必须记录到关键控件：JSON 路径输入框 + 「选择…」按钮。
+    /// 防止表格行内控件被 pause 后整页“零记录”导致矩阵空断言通过。
+    #[test]
+    fn extras_records_key_controls_at_min_window() {
+        for &scale in SCALES {
+            let session = ProbeSession::new(scale);
+            let mut state = param_page_state("extras-probe", ParamPage::Extras);
+            let records = session.render(&mut state, MIN_WINDOW.0, MIN_WINDOW.1);
+            assert_recorded(&records, KIND_TEXT_FIELD, "JSON 路径（元数据");
+            assert_recorded(&records, KIND_SECONDARY_BUTTON, "选择…");
+            assert_no_horizontal_overflow("extras（元数据关键控件）", MIN_WINDOW, scale, &records);
+        }
+    }
+
+    /// 回归(t6 F1)：预设管理行 B（覆盖保存当前 / 名称框 / 变更名称）在最小窗口下不越界。
     #[test]
     fn preset_manager_row_b_controls_stay_inside_min_window() {
         for &scale in SCALES {
@@ -386,7 +418,7 @@ mod tests {
         }
     }
 
-    /// 回归（t6 F3）：音频质量两行（参数名 + 常驻值标签 + 质量值输入）在窄窗下不越界。
+    /// 回归(t6 F3)：音频质量两行（参数名 + 常驻值标签 + 质量值输入）在窄窗下不越界。
     #[test]
     fn audio_quality_rows_stay_inside_at_narrow_windows() {
         const NARROW_WINDOWS: &[(f32, f32)] = &[(1184.0, 661.0), (1280.0, 960.0)];
@@ -409,7 +441,7 @@ mod tests {
         }
     }
 
-    /// 回归（C15）：视频质量参数行（质量参数名 → 质量值 → ⓘ）在最小窗口下不越界。
+    /// 回归：视频质量参数行（质量参数名 → 质量值 → ⓘ）在最小窗口下不越界。
     #[test]
     fn quality_param_row_stays_inside_at_min_window() {
         for &scale in SCALES {

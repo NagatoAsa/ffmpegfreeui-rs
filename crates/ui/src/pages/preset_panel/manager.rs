@@ -10,7 +10,7 @@
 //! - 用户来源可拖拽排序（顺序写入 `.preset-order.txt`）；内置/社区来源顺序固定；
 //! - 用户/社区预设选中后按 Delete 删除；Linux 无回收站，本实现永久删除且删除前确认。
 //!
-//! 移植差异：三栏比例、提示条位置、Linux 永久删除语义（见对齐规格 §5.1 合理差异）。
+//! 移植差异：三栏比例、提示条位置、Linux 永久删除语义（见 合理差异）。
 //! 上游 6.6.8 已移除旧“读取”按钮，加载改为双击列表项；本实现同步移除。
 
 use std::sync::mpsc::Sender;
@@ -26,7 +26,6 @@ use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines, 
 use crate::state::{AppState, PresetListEntry, PresetSource};
 use crate::theme::Theme;
 use crate::widgets;
-use crate::widgets::RowLabel;
 
 /// 预览缓存 key（egui 临时存储，不写入 `AppState`）。
 const PREVIEW_KEY: &str = "preset-manager-preview";
@@ -36,23 +35,23 @@ const PENDING_KEY: &str = "preset-manager-pending";
 const DRAG_KEY: &str = "preset-manager-drag";
 
 /// 页面说明（语义对齐上游 Designer:437，按平台差异重写，不照抄文案）。
-const PAGE_DESC: &str = "先选择预设来源，双击列表项加载；用户预设可拖拽排序；Delete 删除选中项（Linux 为永久删除，删除前确认）";
-/// 保存按钮说明（C07：保存新预设与覆盖保存的语义差异）。
+const PAGE_DESC: &str = "先选择预设来源，双击列表项加载（Tab 聚焦行后 Enter/Space 同效）；用户预设可拖拽排序或 Alt+↑/↓ 调整顺序；Delete 删除选中项（Linux 为永久删除，删除前确认；仅在文本输入框聚焦时不响应）";
+/// 保存按钮说明（保存新预设与覆盖保存的语义差异）。
 const NOTE_SAVE: &str = "保存新预设会创建新文件（重名自动追加序号，不会覆盖）；覆盖保存当前会改写选中的用户预设文件，需确认";
-/// 名称输入框水印（C08）。
+/// 名称输入框水印。
 const WATER_NAME: &str = "这里显示选中的预设项名称，主用于显示完整名称，也可在此直接重命名";
-/// 备注输入框水印（C08）。
+/// 备注输入框水印。
 const WATER_NOTE: &str =
     "这里显示选中的预设项备注，备注会在鼠标移上时显示在侧边，如果有相同的名称则会显示一样的";
 
-/// 行 B 名称输入框的最小宽度（F1：再窄就无法辨认完整名称）。
+/// 行 B 名称输入框的最小宽度（再窄就无法辨认完整名称）。
 const NAME_ROW_MIN_WIDTH: f32 = 160.0;
-/// 行 B 相邻控件间距：item_spacing.x（8）+ 显式 `add_space(8)`。
+/// 行 B 相邻控件间距：item_spacing.x(8)+ 显式 `add_space(8)`。
 const NAME_ROW_GAP: f32 = 16.0;
 /// 宽度预算的安全余量（文字 galley 的亚像素取整）。
 const NAME_ROW_SAFETY: f32 = 4.0;
 
-/// 3FUI `MCB_预设来源` 三项文案（Designer:418-420）。
+/// 3FUI `MCB_预设来源` 三项文案(Designer:418-420)。
 #[must_use]
 pub fn source_label(source: PresetSource) -> &'static str {
     match source {
@@ -135,7 +134,7 @@ fn clear_drag(ui: &egui::Ui) {
     ui.data_mut(|data| data.remove_temp::<DragState>(drag_id()));
 }
 
-/// 给按钮/复选框加 tooltip：启用时提示用途，禁用时说明原因（宪法 §10）。
+/// 给按钮/复选框加 tooltip：启用时提示用途，禁用时说明原因。
 fn button_tooltip(
     response: egui::Response,
     enabled_text: &str,
@@ -148,7 +147,7 @@ fn button_tooltip(
     }
 }
 
-/// 行 B「预设名称」输入框的布局（F1）。
+/// 行 B「预设名称」输入框的布局。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NameRowLayout {
     /// 名称输入框宽度。
@@ -160,7 +159,7 @@ struct NameRowLayout {
 /// 计算行 B 名称输入框布局（纯函数，供几何回归测试）。
 ///
 /// - `available_width`：行 B 当前行剩余宽度（`available_rect_before_wrap`；注意
-///   `horizontal_wrapped` 的 `available_width()` 返回整行最大宽度，不能直接用，见 F1）；
+///   `horizontal_wrapped` 的 `available_width` 返回整行最大宽度，不能直接用）；
 /// - `content_width`：整行可用宽度（另起一行时使用）；
 /// - `rename_width`：「变更名称」按钮的实际测量宽度。
 fn name_row_layout(available_width: f32, content_width: f32, rename_width: f32) -> NameRowLayout {
@@ -191,7 +190,7 @@ fn button_width_for(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
     galley.size().x + padding * 2.0
 }
 
-/// 行 B 的「预设名称输入框 + 变更名称按钮」片段（F1：同一行或独立一行复用）。
+/// 行 B 的「预设名称输入框 + 变更名称按钮」片段（同一行或独立一行复用）。
 fn preset_name_and_rename(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -223,12 +222,12 @@ fn preset_name_and_rename(
     }
 }
 
-/// 覆盖保存是否可用：仅“用户自定义”来源且已选中文件（对齐规格决策 7）。
+/// 覆盖保存是否可用：仅“用户自定义”来源且已选中文件。
 fn can_overwrite(state: &AppState) -> bool {
     state.preset_source == PresetSource::User && state.selected_preset_name.is_some()
 }
 
-/// `保存新预设` 的基名：取名称输入框（3FUI `Trim()` 后作为基名）。
+/// `保存新预设` 的基名：取名称输入框（3FUI `Trim` 后作为基名）。
 ///
 /// 输入框为空时返回空串，由 `safe_file_name` 回退时间戳名 `预设-yyyyMMdd-HHmmss`
 /// （选中列表项时名称输入框会自动回填，因此常规路径仍以选中项名称为基名并自动避让）。
@@ -290,7 +289,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
                 ui.add_space(8.0);
 
-                // 保存新预设（C07：永不覆盖，重名自动避让）。
+                // 保存新预设（永不覆盖，重名自动避让）。
                 let save_new = ui
                     .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "保存新预设"))
                     .inner;
@@ -358,8 +357,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             });
 
             // 行 B：覆盖保存当前 → 预设名称 → 变更名称。
-            // F1：`horizontal_wrapped` 的 `available_width()` 返回整行最大宽度（不是当前行
-            // 剩余宽度），不能用来算名称框；改用 `available_rect_before_wrap()` + 按钮实测
+            // `horizontal_wrapped` 的 `available_width` 返回整行最大宽度（不是当前行
+            // 剩余宽度），不能用来算名称框；改用 `available_rect_before_wrap` + 按钮实测
             // 宽度，窄窗口让名称输入与「变更名称」独立成行，保证按钮始终可见。
             ui.add_space(2.0);
             let content_width = ui.available_width();
@@ -459,35 +458,40 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         });
         ui.add_space(10.0);
 
-        // ---- 底部行：预设备注（Fill）+ 变更备注 ----
+        // ---- 底部行：预设备注（Fill，单行水印）+ 变更备注(3FUI Panel4)----
         widgets::param_flat_card(ui, |ui| {
             let builtin = state.preset_source == PresetSource::Builtin;
-            widgets::labeled_row(ui, RowLabel::new("预设备注"), |ui| {
-                let width = (ui.available_width() - 130.0).clamp(160.0, 1200.0);
-                // 内置来源下备注只读（3FUI `更新操作可用状态`）。
-                ui.add_enabled_ui(!builtin, |ui| {
-                    widgets::multiline_field(
-                        ui,
-                        "preset-note",
-                        &mut state.preset.preset_note,
-                        2,
-                        width,
-                        WATER_NOTE,
+            let row_height = theme.row_height;
+            let note_width = (ui.available_width() - 108.0).clamp(160.0, 1200.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // 内置来源下备注只读（3FUI `更新操作可用状态`）；水印语义见 WATER_NOTE。
+                    ui.add_enabled_ui(!builtin, |ui| {
+                        widgets::text_field(
+                            ui,
+                            "preset-note",
+                            &mut state.preset.preset_note,
+                            WATER_NOTE,
+                            note_width,
+                        );
+                    });
+                    ui.add_space(10.0);
+                    let note = ui
+                        .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
+                        .inner;
+                    let note = button_tooltip(
+                        note,
+                        "把备注写回选中的用户/社区预设文件",
+                        "内置预设只读：切换到“用户自定义”后可修改备注",
                     );
-                });
-                ui.add_space(8.0);
-                let note = ui
-                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
-                    .inner;
-                let note = button_tooltip(
-                    note,
-                    "把备注写回选中的用户/社区预设文件",
-                    "内置预设只读：切换到“用户自定义”后可修改备注",
-                );
-                if note.clicked() {
-                    update_note(state, ui, &store);
-                }
-            });
+                    if note.clicked() {
+                        update_note(state, ui, &store);
+                    }
+                },
+            );
         });
     });
 }
@@ -553,7 +557,14 @@ fn list_column(
                             drag_released = true;
                         }
                     }
-                    if response.double_clicked() {
+                    // Enter/Space 在焦点行上 = 选中 + 加载（等价双击）。egui 按钮对 Enter/Space
+                    // 的假点击只等价单击，所以这里显式补“加载”，与双击语义一致。
+                    let keyboard_activate = response.has_focus()
+                        && ui.input(|input| {
+                            input.key_pressed(egui::Key::Enter)
+                                || input.key_pressed(egui::Key::Space)
+                        });
+                    if response.double_clicked() || keyboard_activate {
                         select_entry(ui, state, store, entry);
                         load_preset(state, ui, store);
                     } else if response.clicked() {
@@ -562,7 +573,7 @@ fn list_column(
                     ui.add_space(2.0);
                 }
 
-                // 拖拽落点指示与排序落盘（C24：仅用户来源；顺序写入 `.preset-order.txt`）。
+                // 拖拽落点指示与排序落盘（仅用户来源；顺序写入 `.preset-order.txt`）。
                 if can_drag {
                     if let Some(mut active) = drag {
                         if let Some(pointer_y) = ui
@@ -594,17 +605,7 @@ fn list_column(
                                     active.from,
                                     active.insert_at,
                                 );
-                                match store.write_order(&order_file_names(&reordered)) {
-                                    Ok(()) => {
-                                        state.preset_list = reordered;
-                                        state.info("已更新用户预设排序");
-                                    }
-                                    Err(error) => {
-                                        state.error(format!("保存预设排序失败：{error}"));
-                                        // 失败时回退为磁盘顺序（下一次刷新重新读取排序文件）。
-                                        state.preset_list_dirty = true;
-                                    }
-                                }
+                                commit_reorder(state, store, reordered);
                             }
                             drag = None;
                         } else {
@@ -622,11 +623,38 @@ fn list_column(
             }
         });
 
-        // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项；输入框聚焦或拖拽中不响应。
-        let typing = ui.ctx().memory(|memory| memory.focused().is_some());
+        // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项。
+        // 守卫收窄为「文本输入获得焦点」（名称/备注框等）：预设列表行自身持有键盘焦点时
+        // Delete/Alt+↑/↓ 仍然可用；拖拽中不响应。
+        let typing = ui.ctx().text_edit_focused();
         if !typing && drag.is_none() && ui.input(|input| input.key_pressed(egui::Key::Delete)) {
             if let Some(confirm) = request_delete(state) {
                 store_pending(ui, Some(confirm));
+            }
+        }
+        // 拖拽排序的键盘替代：用户来源下 Alt+↑/↓ 移动选中预设（写入同一排序文件）。
+        if can_drag && !typing && drag.is_none() {
+            let alt_up =
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+            let alt_down =
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+            if alt_up || alt_down {
+                ui.ctx()
+                    .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                let index = state.selected_preset_name.as_deref().and_then(|name| {
+                    state
+                        .preset_list
+                        .iter()
+                        .position(|entry| entry.name == name)
+                });
+                if let Some(from) = index {
+                    if let Some(insert_at) =
+                        keyboard_reorder_insert_at(from, state.preset_list.len(), alt_up)
+                    {
+                        let reordered = reordered_entries(&state.preset_list, from, insert_at);
+                        commit_reorder(state, store, reordered);
+                    }
+                }
             }
         }
     });
@@ -880,7 +908,7 @@ fn load_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     }
 }
 
-/// “保存新预设”点击：计算最终唯一名并请求确认（C07）。
+/// “保存新预设”点击：计算最终唯一名并请求确认。
 fn request_save_new(state: &mut AppState, store: &PresetStore) -> Option<PendingConfirm> {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
@@ -916,7 +944,7 @@ fn perform_save_new(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, na
     }
 }
 
-/// “覆盖保存当前”点击：只允许用户来源且已选中（决策 7），请求二次确认。
+/// “覆盖保存当前”点击：只允许用户来源且已选中，请求二次确认。
 fn request_overwrite(state: &mut AppState) -> Option<PendingConfirm> {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
@@ -960,7 +988,7 @@ fn perform_overwrite(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, n
     }
 }
 
-/// 删除请求：只做校验并返回待确认操作（C08：Linux 永久删除前确认）。
+/// 删除请求：只做校验并返回待确认操作（Linux 永久删除前确认）。
 fn request_delete(state: &mut AppState) -> Option<PendingConfirm> {
     let Some(name) = state.selected_preset_name.clone() else {
         state.error("请先在列表中选择要删除的预设");
@@ -1040,7 +1068,7 @@ fn update_note(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
 /// 删除指定用户/社区预设（内置只读；确认后调用）。
 ///
 /// 3FUI 删除到 Windows 回收站；Linux 没有等价回收站且本仓库未引入回收站依赖，
-/// 因此这里调用 `PresetStore::delete` 永久删除（平台限制，见审计 B-07）。
+/// 因此这里调用 `PresetStore::delete` 永久删除（平台限制）。
 fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设不能删除");
@@ -1108,7 +1136,7 @@ fn import_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
     state.info("已导入预设");
 }
 
-/// 导出选中的用户/社区预设文件（3FUI `.vb:499-512`）。
+/// 导出选中的用户/社区预设文件(3FUI `.vb:499-512`)。
 fn export_preset(state: &mut AppState, store: &PresetStore) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
@@ -1148,6 +1176,20 @@ fn drop_index(pointer_y: f32, rows: &[egui::Rect]) -> usize {
         .unwrap_or(rows.len())
 }
 
+/// 键盘排序（Alt+↑/↓）在 `reordered_entries` 里的落点；越界返回 `None`。
+///
+/// `insert_at` 是“删除前坐标”：上移落到 `from-1`，下移落到 `from+2`（等价于向后一位）。
+fn keyboard_reorder_insert_at(from: usize, len: usize, up: bool) -> Option<usize> {
+    if len == 0 || from >= len {
+        return None;
+    }
+    if up {
+        from.checked_sub(1)
+    } else {
+        (from + 2 <= len).then_some(from + 2)
+    }
+}
+
 /// 落点是否为“无变化”（落在自身之前或之后紧邻位置）。
 fn reorder_is_noop(from: usize, insert_at: usize) -> bool {
     insert_at == from || insert_at == from + 1
@@ -1173,12 +1215,27 @@ fn reordered_entries(
     result
 }
 
-/// 排序文件行格式：每行一个含扩展名的文件名（C24/上游 `.preset-order.txt`）。
+/// 排序文件行格式：每行一个含扩展名的文件名（上游 `.preset-order.txt`）。
 fn order_file_names(entries: &[PresetListEntry]) -> Vec<String> {
     entries
         .iter()
         .map(|entry| format!("{}.json", entry.name))
         .collect()
+}
+
+/// 把重排结果写回 `.preset-order.txt` 并更新内存列表（拖拽与键盘 Alt+↑/↓ 共用）。
+fn commit_reorder(state: &mut AppState, store: &PresetStore, reordered: Vec<PresetListEntry>) {
+    match store.write_order(&order_file_names(&reordered)) {
+        Ok(()) => {
+            state.preset_list = reordered;
+            state.info("已更新用户预设排序");
+        }
+        Err(error) => {
+            state.error(format!("保存预设排序失败：{error}"));
+            // 失败时回退为磁盘顺序（下一次刷新重新读取排序文件）。
+            state.preset_list_dirty = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1340,7 +1397,7 @@ mod tests {
         );
     }
 
-    /// C24：拖拽重排后的顺序写入 `.preset-order.txt`，重新读取列表时保持。
+    /// 拖拽重排后的顺序写入 `.preset-order.txt`，重新读取列表时保持。
     #[test]
     fn drag_order_is_persisted_and_reloaded() {
         let root = std::env::temp_dir().join(format!(
@@ -1695,7 +1752,7 @@ mod tests {
         texts
     }
 
-    /// F1：名称行布局预算——1184×661 最小窗口下名称框 ≥160 且名称+按钮+间距不超行宽。
+    /// 名称行布局预算——1184×661 最小窗口下名称框 ≥160 且名称+按钮+间距不超行宽。
     #[test]
     fn name_row_layout_keeps_rename_button_inside_row() {
         const CONTENT_WIDTH: f32 = 734.0; // 1184 窗口 - 侧栏 200 - 二级导航 210 - 边距 40
@@ -1723,7 +1780,7 @@ mod tests {
         assert!(layout.name_width + NAME_ROW_GAP + RENAME_WIDTH <= 300.0);
     }
 
-    /// F1 渲染回归：1184×661 最小窗口（内容宽 734）下「变更名称」按钮仍在可视区内。
+    /// 渲染回归：1184×661 最小窗口（内容宽 734）下「变更名称」按钮仍在可视区内。
     #[test]
     fn rename_button_stays_visible_at_min_window_width() {
         const CONTENT_WIDTH: f32 = 734.0;
@@ -1762,5 +1819,427 @@ mod tests {
             texts.iter().any(|(text, _)| text == WATER_NAME),
             "名称输入框水印应可见（保证名称控件已渲染）"
         );
+    }
+
+    /// 6.6.8 §5.1：行 A「来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板」
+    /// 与行 B「覆盖保存当前 → 名称 → 变更名称」各一行；底部备注行「备注(Fill)→ 变更备注」。
+    #[test]
+    fn toolbar_row_order_matches_6_6_8_spec() {
+        const CONTENT_WIDTH: f32 = 734.0;
+        let mut state = test_state("toolbar-order");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CONTENT_WIDTH, 900.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        let find = |needle: &str| -> egui::Rect {
+            texts
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
+        // 行 A：6.6.8 指定顺序（保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板）。
+        let row_a = [
+            find("保存新预设"),
+            find("额外保存输出位置"),
+            find("导入"),
+            find("导出"),
+            find("重置整个面板"),
+        ];
+        for pair in row_a.windows(2) {
+            assert!(
+                (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                "行 A 控件应同行：{pair:?}"
+            );
+            assert!(
+                pair[1].left() > pair[0].right(),
+                "行 A 顺序应为 保存新预设→额外保存输出位置→导入→导出→重置整个面板：{pair:?}"
+            );
+        }
+        // 行 B：覆盖保存当前 → 名称(Fill)→ 变更名称。
+        let overwrite = find("覆盖保存当前");
+        let name = find(WATER_NAME);
+        let rename = find("变更名称");
+        for (left, right) in [(&overwrite, &name), (&name, &rename)] {
+            assert!(
+                (right.center().y - left.center().y).abs() <= 2.0,
+                "行 B 控件应同行：{left:?} vs {right:?}"
+            );
+            assert!(
+                right.left() > left.right(),
+                "行 B 顺序错误：{left:?} vs {right:?}"
+            );
+        }
+        assert!(
+            name.width() > 200.0,
+            "名称输入框应为 Fill 宽（>200），实际 {}",
+            name.width()
+        );
+        assert!(
+            row_a[0].top() < overwrite.top()
+                && (overwrite.center().y - name.center().y).abs() <= 2.0,
+            "行 A 应在行 B 之上且行 B 内控件同行：保存新预设={:?} 覆盖保存当前={:?} 名称={:?}",
+            row_a[0],
+            overwrite,
+            name
+        );
+        // 底部备注行：备注(Fill)→ 变更备注；在行 B 之下。
+        let note = find(WATER_NOTE);
+        let note_button = {
+            let mut rect = None;
+            for (text, rect_) in &texts {
+                if text == "变更备注" {
+                    rect = Some(*rect_);
+                    break;
+                }
+            }
+            rect.expect("应渲染「变更备注」按钮")
+        };
+        assert!(
+            (note.center().y - note_button.center().y).abs() <= 2.0,
+            "备注行应同行：{note:?} vs {note_button:?}"
+        );
+        assert!(
+            note.left() < note_button.left() && note.right() < note_button.left(),
+            "备注输入应在变更备注左侧"
+        );
+        assert!(
+            note.top() > rename.bottom(),
+            "备注行应在行 B 之下：{note:?} vs {rename:?}"
+        );
+    }
+
+    /// 备注行宽度预算：1184×661 最小窗口下备注框为 Fill(>400)，「变更备注」完整可见。
+    #[test]
+    fn note_row_keeps_remark_button_visible_at_min_window() {
+        use crate::layout_probe::{ProbeSession, KIND_SECONDARY_BUTTON, KIND_TEXT_FIELD};
+        use crate::state::{Page, ParamPage};
+
+        let mut state = test_state("note-probe");
+        state.page = Page::ParameterPanel;
+        state.param_page = ParamPage::Manager;
+        let session = ProbeSession::new(1.0);
+        let records = session.render(&mut state, 1184.0, 661.0);
+        let note = records
+            .iter()
+            .find(|record| record.kind == KIND_TEXT_FIELD && record.label.contains("preset-note"))
+            .expect("备注输入框应记录到 probe");
+        let button = records
+            .iter()
+            .find(|record| {
+                record.kind == KIND_SECONDARY_BUTTON && record.label.contains("变更备注")
+            })
+            .expect("变更备注按钮应记录到 probe");
+        assert!(
+            note.rect.width() > 400.0,
+            "备注输入框应为 Fill 宽，实际 {}",
+            note.rect.width()
+        );
+        assert!(
+            (note.rect.center().y - button.rect.center().y).abs() <= 2.0,
+            "备注输入框与变更备注应同行：{:?} vs {:?}",
+            note.rect,
+            button.rect
+        );
+        assert!(
+            note.rect.right() < button.rect.left(),
+            "变更备注应在备注输入框右侧且不重叠"
+        );
+        assert!(
+            button.rect.right() <= 1184.0,
+            "变更备注被挤出窗口：{:?}",
+            button.rect
+        );
+    }
+
+    #[test]
+    fn keyboard_reorder_insert_at_moves_one_step_and_writes_same_order() {
+        // 上移 insert_at=from-1；下移 insert_at=from+2（删除前坐标）；首尾越界不移动。
+        assert_eq!(keyboard_reorder_insert_at(0, 4, true), None);
+        assert_eq!(keyboard_reorder_insert_at(3, 4, false), None);
+        assert_eq!(keyboard_reorder_insert_at(2, 4, true), Some(1));
+        assert_eq!(keyboard_reorder_insert_at(2, 4, false), Some(4));
+        assert_eq!(keyboard_reorder_insert_at(0, 0, true), None);
+        // 与拖拽共用 reordered_entries：Alt+↑/↓ 的顺序结果与落盘数据一致。
+        let entries = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+            entry("丙", PresetSource::User),
+        ];
+        fn names(entries: &[PresetListEntry]) -> Vec<&str> {
+            entries.iter().map(|entry| entry.name.as_str()).collect()
+        }
+        let insert = keyboard_reorder_insert_at(2, 3, true).expect("丙可上移");
+        let moved = reordered_entries(&entries, 2, insert);
+        assert_eq!(names(&moved), vec!["甲", "丙", "乙"]);
+        let insert = keyboard_reorder_insert_at(0, 3, false).expect("甲可下移");
+        let moved = reordered_entries(&entries, 0, insert);
+        assert_eq!(names(&moved), vec!["乙", "甲", "丙"]);
+        // 键盘排序提示写进页面说明（可发现性）。
+        assert!(PAGE_DESC.contains("Alt+↑/↓"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 键盘无障碍(t33)：预设行 Enter/Space 加载、Delete/Alt 守卫、事件级断言
+    // -----------------------------------------------------------------------
+
+    fn keyboard_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// 只渲染左侧预设列表一帧（注入键盘事件）；返回本帧读到的待确认操作。
+    ///
+    /// `focus_text_edit=true` 时在列表前放一个聚焦的文本框，用于验证「文本输入焦点」守卫。
+    fn render_list_frame(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        store: &PresetStore,
+        events: Vec<egui::Event>,
+        focus_text_edit: bool,
+    ) -> Option<PendingConfirm> {
+        let theme = state.theme;
+        let mut pending_after = None;
+        let mut text = String::new();
+        let mut output = ctx.run_ui(keyboard_input(events), |ui| {
+            if focus_text_edit {
+                let edit = ui.add(egui::TextEdit::singleline(&mut text));
+                edit.request_focus();
+            }
+            list_column(ui, state, store, theme, 420.0);
+            pending_after = load_pending(ui);
+        });
+        output.textures_delta.clear();
+        pending_after
+    }
+
+    fn builtin_entries(count: usize) -> Vec<PresetListEntry> {
+        builtin_presets()
+            .into_iter()
+            .take(count)
+            .map(|(name, _)| PresetListEntry {
+                name: name.to_owned(),
+                note: String::new(),
+                source: PresetSource::Builtin,
+            })
+            .collect()
+    }
+
+    fn builtin_preset(name: &str) -> PresetV6 {
+        builtin_presets()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, preset)| preset)
+            .expect("内置预设应存在")
+    }
+
+    #[test]
+    fn preset_row_enter_loads_preset_and_updates_preview() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("enter-load");
+        let store = PresetStore::new(state.data.preset_dir.clone());
+        let entries = builtin_entries(2);
+        let first = entries[0].name.clone();
+        state.preset_source = PresetSource::Builtin;
+        state.preset_list = entries;
+        state.preset = PresetV6::default();
+        let before = state.preset.clone();
+        // 帧 1：Tab 聚焦列表首行；帧 2：Enter = 选中 + 加载（不是只选中）。
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "Tab 应把焦点移到预设行"
+        );
+        assert_eq!(state.preset, before, "仅聚焦不应加载预设");
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(
+            state.selected_preset_name.as_deref(),
+            Some(first.as_str()),
+            "Enter 应选中焦点行"
+        );
+        assert_eq!(state.preset, builtin_preset(&first), "Enter 应真正加载预设");
+        assert_ne!(state.preset, before);
+        let preview: Option<PresetPreview> = ctx.data(|data| data.get_temp(preview_id()));
+        let preview = preview.expect("加载后应写入预览缓存");
+        assert_eq!(preview.name, first);
+        assert!(
+            !preview.lines.is_empty() || !preview.command.is_empty(),
+            "预览内容应随加载更新：{preview:?}"
+        );
+    }
+
+    #[test]
+    fn preset_row_space_loads_focused_second_row() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("space-load");
+        let store = PresetStore::new(state.data.preset_dir.clone());
+        let entries = builtin_entries(2);
+        let second = entries[1].name.clone();
+        state.preset_source = PresetSource::Builtin;
+        state.preset_list = entries;
+        state.preset = PresetV6::default();
+        // Tab 两次：焦点落到第二行；Space = 选中 + 加载。
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(state.selected_preset_name.as_deref(), Some(second.as_str()));
+        assert_eq!(state.preset, builtin_preset(&second));
+    }
+
+    #[test]
+    fn preset_row_delete_requests_confirm_when_row_focused() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("delete-focused");
+        let store = PresetStore::new(state.data.preset_dir.clone());
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+        ];
+        state.selected_preset_name = Some("甲".to_owned());
+        // 行获得焦点后 Delete 仍应可用（守卫只针对文本输入焦点）。
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        let pending = render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)],
+            false,
+        );
+        let pending = pending.expect("预设行聚焦时 Delete 应请求删除确认");
+        assert_eq!(pending.kind, PendingKind::Delete);
+        assert_eq!(pending.name, "甲");
+    }
+
+    #[test]
+    fn preset_delete_ignored_while_text_edit_focused() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("delete-guard");
+        let store = PresetStore::new(state.data.preset_dir.clone());
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![entry("甲", PresetSource::User)];
+        state.selected_preset_name = Some("甲".to_owned());
+        // 文本输入框持有焦点：Delete 交给文本框，不触发删除确认。
+        let pending = render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)],
+            true,
+        );
+        assert!(pending.is_none(), "文本输入聚焦时 Delete 不应删除预设");
+        assert_eq!(state.selected_preset_name.as_deref(), Some("甲"));
+    }
+
+    #[test]
+    fn preset_row_alt_down_writes_order_file() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("alt-order");
+        let store = PresetStore::new(state.data.preset_dir.clone());
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+        ];
+        state.selected_preset_name = Some("甲".to_owned());
+        // 焦点在预设行时 Alt+↓ 仍可用，并真正写回排序文件。
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        let pending = render_list_frame(
+            &ctx,
+            &mut state,
+            &store,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                key_event(egui::Key::ArrowDown, egui::Modifiers::ALT),
+            ],
+            false,
+        );
+        assert!(pending.is_none());
+        let names: Vec<&str> = state
+            .preset_list
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["乙", "甲"], "Alt+↓ 应把选中预设下移一位");
+        let content =
+            std::fs::read_to_string(store.order_file()).expect("应写入 .preset-order.txt");
+        assert_eq!(content.trim(), "乙.json\n甲.json");
     }
 }

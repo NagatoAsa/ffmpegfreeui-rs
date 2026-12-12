@@ -1,4 +1,4 @@
-//! Task 6 集成测试：设置持久化、自定义编码器兼容反序列化、3FUI 设置导入与校验。
+//! 设置集成测试：设置持久化、自定义编码器兼容反序列化、3FUI 设置导入与校验。
 
 #![allow(clippy::field_reassign_with_default)] // 集成测试里逐个设置字段更直观
 
@@ -78,7 +78,7 @@ fn settings_validation_keeps_missing_program_paths_and_clamps_concurrency() {
     let warnings = settings.validate_and_fix();
     assert_eq!(settings.queue.concurrency, 1, "并发下限 clamp 到 1");
     assert_eq!(settings.paths.ffmpeg, ffmpeg_file.to_string_lossy());
-    // D-19：缺失的进程路径只提示、保留，避免移动盘暂时不可用时丢用户配置。
+    // 缺失的进程路径只提示、保留，避免移动盘暂时不可用时丢用户配置。
     assert_eq!(
         settings.paths.ffprobe, missing_ffprobe,
         "不存在的绝对路径应保留并在保存时提示"

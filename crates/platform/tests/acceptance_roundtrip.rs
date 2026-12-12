@@ -1,4 +1,4 @@
-//! Task 28 独立验收：预设 3FUI 兼容 roundtrip + 命令生成 display 与真实执行对照。
+//! 独立验收：预设 3FUI 兼容 roundtrip + 命令生成 display 与真实执行对照。
 //!
 //! - 非 ignored 测试：预设域 roundtrip（导入→normalize→导出→再导入；字段/滤镜排序/
 //!   内置预设/命名枚举/编码器字段/未知字段保留/数字枚举兼容）；

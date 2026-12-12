@@ -1,12 +1,12 @@
 //! CPU 简易插帧弹窗（minterpolate，`视频参数_插帧_*` 9 字段）。
 //!
-//! 文案与选项逐字对齐 3FUI `Form_v6_参数面板_插帧_简易.Designer.vb`（B-87）。
+//! 文案与选项逐字对齐 3FUI `Form_v6_参数面板_插帧_简易.Designer.vb`。
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 
-use super::{filter_preview, master_switch, text_row, FilterDialogKind};
+use super::{fixed_row, group_block, header_cell, master_switch, record_layout};
 
 /// 3FUI `MCB_插帧模式.Items`（首项为空）。
 const MODE_OPTIONS: &[(&str, &str)] =
@@ -34,31 +34,36 @@ const ME_ALGORITHM_OPTIONS: &[(&str, &str)] = &[
 const MC_MODE_OPTIONS: &[(&str, &str)] =
     &[("", ""), ("obmc", "重叠块运动补偿"), ("aobmc", "加权 obmc")];
 
-/// 字符串下拉：首项空字符串，值即 3FUI 命令行值。
+/// 字符串下拉（首项空字符串，值即 3FUI 命令行值）。
 fn option_combo(
     ui: &mut egui::Ui,
-    label: &'static str,
-    param: &'static str,
+    id: &'static str,
     value: &mut String,
     options: &'static [(&'static str, &'static str)],
     width: f32,
-) {
+) -> egui::Response {
     let current = value.trim().to_owned();
     let selected = super::find_option_label(&current, options)
         .unwrap_or(current.as_str())
         .to_owned();
-    widgets::labeled_row(ui, widgets::RowLabel::new(label).param(param), |ui| {
-        egui::ComboBox::from_id_salt(("dialog-interp-option", label))
-            .selected_text(selected)
-            .width(width)
-            .show_ui(ui, |ui| {
-                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                for (option, display) in options {
-                    if ui.selectable_label(current == *option, *display).clicked() {
-                        *value = (*option).to_owned();
-                    }
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(width)
+        .show_ui(ui, |ui| {
+            widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+            for (option, display) in options {
+                if ui.selectable_label(current == *option, *display).clicked() {
+                    *value = (*option).to_owned();
                 }
-            });
+            }
+        })
+        .response
+}
+
+/// 三个 160 宽表头列（3FUI `Panel4`/`Panel7` Dock=Left 的等效）。
+fn header_columns(ui: &mut egui::Ui, labels: [&str; 3]) {
+    fixed_row(ui, &[160.0, 160.0, f32::INFINITY], |ui, index| {
+        header_cell(ui, labels[index]);
     });
 }
 
@@ -81,6 +86,11 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 渲染 CPU 简易插帧弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_插帧_简易.Designer.vb`）：总开关 → 目标帧率（100×32）→
+/// 「算法设置」：插帧模式/运动估计模式/运动估计算法（各 160 表头列 + 150×32 下拉）→
+/// 运动补偿模式（150×32）+ 可变块大小复选(Fill)→ 「识别设置」：
+/// 块大小/搜索范围/场景变化检测强度（各 160 表头列 + 150×32 输入框）。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = is_enabled(preset);
     if master_switch(
@@ -91,84 +101,115 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "目标帧率   然后就不要在其他地方设置帧率了");
-            text_row(
-                ui,
-                "目标帧率",
-                "fps=",
-                &mut preset.video_interp_target_fps,
-                "fps=",
-            );
-            widgets::param_group_title(ui, "算法设置   推荐的最佳质量：运动补偿插值 + 加权 obmc");
-            option_combo(
-                ui,
-                "插帧模式",
-                "mi_mode=",
-                &mut preset.video_interp_mode,
-                MODE_OPTIONS,
-                220.0,
-            );
+        group_block(ui, "目标帧率", "然后就不要在其他地方设置帧率了");
+        let response = widgets::text_field(
+            ui,
+            "dialog-interp-target-fps",
+            &mut preset.video_interp_target_fps,
+            "fps=",
+            100.0, // Designer `MTB_目标帧率` 100×32。
+        );
+        record_layout("text", "目标帧率", Some(100.0), &response);
+
+        group_block(ui, "算法设置", "推荐的最佳质量：运动补偿插值 + 加权 obmc");
+        header_columns(ui, ["插帧模式", "运动估计模式", "运动估计算法"]);
+        fixed_row(
+            ui,
+            &[160.0, 160.0, f32::INFINITY],
+            |ui, index| match index {
+                0 => {
+                    let response = option_combo(
+                        ui,
+                        "dialog-interp-mode",
+                        &mut preset.video_interp_mode,
+                        MODE_OPTIONS,
+                        150.0,
+                    );
+                    record_layout("combo", "插帧模式", Some(150.0), &response);
+                }
+                1 => {
+                    let response = option_combo(
+                        ui,
+                        "dialog-interp-me-mode",
+                        &mut preset.video_interp_me_mode,
+                        ME_MODE_OPTIONS,
+                        150.0,
+                    );
+                    record_layout("combo", "运动估计模式", Some(150.0), &response);
+                }
+                _ => {
+                    let response = option_combo(
+                        ui,
+                        "dialog-interp-me-algorithm",
+                        &mut preset.video_interp_me_algorithm,
+                        ME_ALGORITHM_OPTIONS,
+                        150.0,
+                    );
+                    record_layout("combo", "运动估计算法", Some(150.0), &response);
+                }
+            },
+        );
+
+        fixed_row(ui, &[160.0, f32::INFINITY], |ui, index| {
+            if index == 0 {
+                header_cell(ui, "运动补偿模式");
+            }
         });
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "识别设置   值越大计算需求越多越稳定");
-            option_combo(
-                ui,
-                "运动估计模式",
-                "me_mode=",
-                &mut preset.video_interp_me_mode,
-                ME_MODE_OPTIONS,
-                220.0,
-            );
-            option_combo(
-                ui,
-                "运动估计算法",
-                "me=",
-                &mut preset.video_interp_me_algorithm,
-                ME_ALGORITHM_OPTIONS,
-                240.0,
-            );
-            option_combo(
-                ui,
-                "运动补偿模式",
-                "mc_mode=",
-                &mut preset.video_interp_mc_mode,
-                MC_MODE_OPTIONS,
-                220.0,
-            );
-            ui.horizontal(|ui| {
-                widgets::param_checkbox(
+        fixed_row(ui, &[160.0, f32::INFINITY], |ui, index| {
+            if index == 0 {
+                let response = option_combo(
+                    ui,
+                    "dialog-interp-mc-mode",
+                    &mut preset.video_interp_mc_mode,
+                    MC_MODE_OPTIONS,
+                    150.0,
+                );
+                record_layout("combo", "运动补偿模式", Some(150.0), &response);
+            } else {
+                let response = widgets::param_checkbox(
                     ui,
                     "可变块大小的运动补偿 vsbmc=1",
                     &mut preset.video_interp_variable_block,
                 );
-            });
-            text_row(
-                ui,
+                record_layout("check", "可变块大小的运动补偿 vsbmc=1", None, &response);
+            }
+        });
+
+        group_block(ui, "识别设置", "值越大计算需求越多越稳定");
+        header_columns(
+            ui,
+            [
                 "块大小 (默认 16)",
-                "mb_size=",
-                &mut preset.video_interp_block_size,
-                "mb_size=",
-            );
-            text_row(
-                ui,
                 "搜索范围 (默认 32)",
-                "search_param=",
-                &mut preset.video_interp_search_range,
-                "search_param=",
-            );
-            text_row(
-                ui,
                 "场景变化检测强度 scd=fdiff 默认 10",
-                "scd_threshold=",
-                &mut preset.video_interp_scene_change_strength,
-                "scd_threshold=",
-            );
+            ],
+        );
+        fixed_row(ui, &[160.0, 160.0, f32::INFINITY], |ui, index| {
+            let (id, label, value, placeholder) = match index {
+                0 => (
+                    "dialog-interp-block-size",
+                    "块大小",
+                    &mut preset.video_interp_block_size,
+                    "mb_size=",
+                ),
+                1 => (
+                    "dialog-interp-search-range",
+                    "搜索范围",
+                    &mut preset.video_interp_search_range,
+                    "search_param=",
+                ),
+                _ => (
+                    "dialog-interp-scd-threshold",
+                    "场景变化检测强度",
+                    &mut preset.video_interp_scene_change_strength,
+                    "scd_threshold=",
+                ),
+            };
+            let response = widgets::text_field(ui, id, value, placeholder, 150.0);
+            record_layout("text", label, Some(150.0), &response);
         });
     });
-    filter_preview(ui, preset, FilterDialogKind::Interp);
 }
 
 #[cfg(test)]
@@ -220,6 +261,51 @@ mod tests {
         ] {
             assert_eq!(options[0], ("", ""));
         }
+    }
+
+    #[test]
+    fn layout_matches_3fui_group_order_columns_and_widths() {
+        // Designer：目标帧率 → 算法设置（3 列，160 表头 / 150 控件）→ 运动补偿模式 +
+        // 可变块大小 → 识别设置（3 列，160 表头 / 150 控件）。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_interp_target_fps = "60".to_owned();
+        let summary = tests_support::summary(&tests_support::trace(
+            FilterDialogKind::Interp,
+            &mut preset,
+            634.0,
+        ));
+        let expected = vec![
+            (
+                "switch",
+                "插帧总开关 / 勾选才会使用 / 建议考虑 AI 软件，如 SVP、TopazAI".to_owned(),
+                None,
+            ),
+            ("heading", "目标帧率".to_owned(), None),
+            ("text", "目标帧率".to_owned(), Some(100)),
+            ("heading", "算法设置".to_owned(), None),
+            ("header", "插帧模式".to_owned(), None),
+            ("header", "运动估计模式".to_owned(), None),
+            ("header", "运动估计算法".to_owned(), None),
+            ("combo", "插帧模式".to_owned(), Some(150)),
+            ("combo", "运动估计模式".to_owned(), Some(150)),
+            ("combo", "运动估计算法".to_owned(), Some(150)),
+            ("header", "运动补偿模式".to_owned(), None),
+            ("combo", "运动补偿模式".to_owned(), Some(150)),
+            ("check", "可变块大小的运动补偿 vsbmc=1".to_owned(), None),
+            ("heading", "识别设置".to_owned(), None),
+            ("header", "块大小 (默认 16)".to_owned(), None),
+            ("header", "搜索范围 (默认 32)".to_owned(), None),
+            (
+                "header",
+                "场景变化检测强度 scd=fdiff 默认 10".to_owned(),
+                None,
+            ),
+            ("text", "块大小".to_owned(), Some(150)),
+            ("text", "搜索范围".to_owned(), Some(150)),
+            ("text", "场景变化检测强度".to_owned(), Some(150)),
+        ];
+        assert_eq!(summary, expected);
     }
 
     #[test]

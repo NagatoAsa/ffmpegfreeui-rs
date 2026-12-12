@@ -1,4 +1,4 @@
-//! 音频编码器数据库（Task 7）。
+//! 音频编码器数据库。
 //!
 //! 数据逐条移植自 FFmpegFreeUI 6.6.6 的 `音频编码器数据库_v6.vb`（39 项，无分类）。
 //! 与视频侧不同，音频的「默认附加参数」会真正写入命令（如 `-aac_coder nmr`、
@@ -1122,7 +1122,7 @@ mod tests {
         );
     }
 
-    /// 3FUI 6.6.x R5：AAC 参数与新增音频编码器数据同步（纯 FFmpeg 数据）。
+    /// 3FUI 6.6.x：AAC 参数与新增音频编码器数据同步（纯 FFmpeg 数据）。
     #[test]
     fn r5_666_audio_encoder_data_sync() {
         let native = find_audio_encoder("aac.native").unwrap();

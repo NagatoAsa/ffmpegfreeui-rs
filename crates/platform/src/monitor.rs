@@ -1,6 +1,6 @@
-//! 系统监控（Task 19）：CPU / 内存 / 进程 / GPU / 磁盘，Linux `/proc`、`/sys` 数据源。
+//! 系统监控：CPU / 内存 / 进程 / GPU / 磁盘，Linux `/proc`、`/sys` 数据源。
 //!
-//! 依据 `项目设计说明` §性能监控：
+//! 数据源与采样口径：
 //! - CPU：`/proc/stat` 每核 `cpuN` 行差分（user+nice+system+irq+softirq+steal / total）；
 //! - 内存：`/proc/meminfo`（MemTotal/MemAvailable/Committed_AS/CommitLimit 等）；
 //! - 进程：`/proc/<pid>/stat`（utime/stime/starttime/rss/vsize）+ `/proc/<pid>/status`；
@@ -1664,7 +1664,7 @@ impl Monitor {
         })
     }
 
-    /// 采样指定 pid 的 GPU 占用（C05）。
+    /// 采样指定 pid 的 GPU 占用。
     ///
     /// Windows 用常驻的 per-pid PDH 查询（首次调用建立查询，首拍只建立速率基线）；
     /// 其它平台 [`gpu::ProcessGpuSampler::new`] 返回 `None`，即始终无样本 → N/A。
@@ -2482,7 +2482,7 @@ mod windows_tests {
             process.gpu_percent
         );
 
-        // C05：第二次采样起 GPU 是 best-effort（无计数器/无权限 → None，不 panic）。
+        // 第二次采样起 GPU 是 best-effort（无计数器/无权限 → None，不 panic）。
         std::thread::sleep(std::time::Duration::from_millis(80));
         let process = monitor.sample_process(pid).expect("第二次进程采样应成功");
         assert!(

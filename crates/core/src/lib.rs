@@ -1,6 +1,6 @@
 //! ffmpegfreeui-rs 核心域：纯逻辑，无 UI 与平台 API 依赖。
 //!
-//! 分层约定（Spec §6.1）：`core` ← `platform` ← `app` → `ui`。
+//! 分层约定：`core` ← `platform` ← `app` → `ui`。
 //! 本 crate 只允许纯 Rust 依赖（serde/serde_json/regex/thiserror/sha2），
 //! 便于脱离 GUI 做单元测试与命令黄金用例。
 

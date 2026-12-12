@@ -1,4 +1,4 @@
-//! ffprobe 命令行参数构造（Task 17）。
+//! ffprobe 命令行参数构造。
 //!
 //! 与 3FUI 对齐的三种探测命令：
 //! - [`media_info_args`]：媒体信息页/抽流预检（format + streams + chapters，JSON）；

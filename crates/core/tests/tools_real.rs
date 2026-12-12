@@ -1,4 +1,4 @@
-//! Task 34-36 core 侧的真实环境集成测试（本机 ffmpeg/ffprobe）。
+//! 集成工具 core 侧的真实环境集成测试（本机 ffmpeg/ffprobe）。
 //!
 //! 找不到 ffmpeg/ffprobe 或测试媒体时**跳过**（打印跳过原因），不失败；
 //! 找到时验证：

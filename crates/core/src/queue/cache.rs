@@ -1,6 +1,6 @@
-//! 未处理任务缓存（Task 23）。
+//! 未处理任务缓存。
 //!
-//! 复刻 3FUI `QueuePendingTasks_v6.json` 的语义（见 `项目设计说明` §6）：
+//! 复刻 3FUI `QueuePendingTasks_v6.json` 的语义：
 //! - 只持久化「未处理（Pending）」的任务；
 //! - 自有 JSON schema，带 `version` 字段（加载时版本不匹配报错并按需删除）；
 //! - 加载时重新生成 `TaskId`（新 GUID）、`allow_auto_start=false`（不会被自动调度重启）；

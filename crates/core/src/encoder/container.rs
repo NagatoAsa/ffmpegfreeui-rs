@@ -1,4 +1,4 @@
-//! 输出容器能力表、扩展名映射与附件 MIME 表（Task 7）。
+//! 输出容器能力表、扩展名映射与附件 MIME 表。
 //!
 //! 数据来源：
 //! - 附件/封面图/字幕策略/默认主视频·音频补齐：`预设区段_高级流控制_v6.vb`、
@@ -129,7 +129,7 @@ const WEBVTT_CONTAINERS: &[&str] = &["webm"];
 
 /// 纯音频容器扩展名（不承载视频流）。
 ///
-/// 仅用于 UI/能力提示（如“纯音频容器”文案），**不参与命令生成**（审计 A-10）：
+/// 仅用于 UI/能力提示（如“纯音频容器”文案），**不参与命令生成**：
 /// 是否为“纯音频”与 3FUI `附加片段默认映射主视频` 是两套独立数据，后者见下一常量。
 /// 该列表比 3FUI 的映射名单更全，便于提示；命令生成只使用 VB 原表。
 const AUDIO_CONTAINERS: &[&str] = &[
@@ -140,7 +140,7 @@ const AUDIO_CONTAINERS: &[&str] = &[
 
 /// 高级流控制「默认映射主视频」为 false 的扩展名（逐字对齐 VB `附加片段默认映射主视频` 列表）。
 ///
-/// 审计 A-10：此前的 “Rust 补齐” 扩展项会改变 apng/tif/ac3 等列表外容器的 `-map` 行为，
+/// 此前的 “Rust 补齐” 扩展项会改变 apng/tif/ac3 等列表外容器的 `-map` 行为
 /// 与 3FUI 不一致；此处回退为 VB 原列表，不再自行扩表。
 const NO_DEFAULT_MAIN_VIDEO: &[&str] = &[
     "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "mka", "srt", "ass", "ssa", "vtt",
@@ -150,7 +150,7 @@ const NO_DEFAULT_MAIN_VIDEO: &[&str] = &[
 
 /// 高级流控制「默认映射主音频」为 false 的扩展名（逐字对齐 VB `附加片段默认映射主音频` 列表）。
 ///
-/// 审计 A-10：同 [`NO_DEFAULT_MAIN_VIDEO`]，回退 VB 原列表（纯音频容器仍默认补 `-map 0:a:0?`）。
+/// 同 [`NO_DEFAULT_MAIN_VIDEO`]，回退 VB 原列表（纯音频容器仍默认补 `-map 0:a:0?`）。
 const NO_DEFAULT_MAIN_AUDIO: &[&str] = &[
     "jpg", "jpeg", "jxl", "png", "webp", "bmp", "gif", "srt", "ass", "ssa", "vtt", "sup", "raw",
     "yuv", "h264", "h265", "hevc", "av1", "ivf",
@@ -208,7 +208,7 @@ pub fn capabilities(ext_or_suffix: &str) -> ContainerCaps {
         attached_pic: ATTACHED_PIC_CONTAINERS.contains(&ext.as_str()),
         subtitle_codec,
         audio_only,
-        // A-10：默认映射只按 VB 原表判断；`audio_only` 不参与命令生成（仅供 UI 提示）。
+        // 默认映射只按 VB 原表判断；`audio_only` 不参与命令生成（仅供 UI 提示）。
         default_map_main_video: !NO_DEFAULT_MAIN_VIDEO.contains(&ext.as_str()),
         default_map_main_audio: !NO_DEFAULT_MAIN_AUDIO.contains(&ext.as_str()),
         video_blacklist: &[],
@@ -523,7 +523,7 @@ mod tests {
         assert!(webm.video_encoder_allowed("LIBVPX-VP9"));
         assert!(webm.audio_encoder_allowed("libopus "));
 
-        // 纯音频容器：`audio_only` 只用于能力提示，不再参与 `-map` 决策（审计 A-10）。
+        // 纯音频容器：`audio_only` 只用于能力提示，不再参与 `-map` 决策。
         // 主视频是否补 `-map 0:v:0?` 完全取决于 VB `附加片段默认映射主视频` 原表：
         // mp3/m4a/aac/flac/wav/ogg/opus/wma/mka 在表内 → 不补；eac3/dts/truehd/tta 不在表内 → 补。
         for ext in [
@@ -562,7 +562,7 @@ mod tests {
             assert!(!caps.default_map_main_video && !caps.default_map_main_audio);
         }
 
-        // A-10 回归：3FUI 原表未列出的扩展名不再由 Rust 自行扩表，命令行为与 3FUI 一致
+        //  回归：3FUI 原表未列出的扩展名不再由 Rust 自行扩表，命令行为与 3FUI 一致
         // （默认补主视频/主音频；`?` 为可选映射，不存在对应流时 ffmpeg 不会报错）。
         for ext in [
             "apng", "tif", "tiff", "dpx", "exr", "hdr", "jp2", "j2k", "sub", "mks", "dvb", "m1v",
@@ -571,11 +571,11 @@ mod tests {
             let caps = capabilities(ext);
             assert!(
                 caps.default_map_main_video,
-                "{ext} 不在 VB 原表，应默认补主视频（审计 A-10）"
+                "{ext} 不在 VB 原表，应默认补主视频"
             );
             assert!(
                 caps.default_map_main_audio,
-                "{ext} 不在 VB 原表，应默认补主音频（审计 A-10）"
+                "{ext} 不在 VB 原表，应默认补主音频"
             );
         }
         // `audio_only` 与映射解耦：ac3 是纯音频容器，但主视频映射仍按 VB 原表为 true。

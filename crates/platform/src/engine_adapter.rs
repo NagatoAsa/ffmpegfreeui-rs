@@ -1,4 +1,4 @@
-//! 队列引擎的生产适配器（Task 22 / 计划 Task 31 接线）。
+//! 队列引擎的生产适配器（计划 接线）。
 //!
 //! `ffmpegfreeui_rs_core::queue` 的调度引擎只定义**端口 trait**（`ProcessRunner`/`ChildHandle`/
 //! `PlanProvider`），不依赖 platform。本模块把 platform 的生产实现接上：
@@ -6,8 +6,8 @@
 //! 1. [`SystemProcessRunner`] 实现 `ffmpegfreeui_rs_core::queue::ProcessRunner`：把 core 端口的
 //!    `SpawnSpec` 映射为 `platform::process::SpawnSpec`，把 `platform::process::LineEvent`
 //!    转发/转换为 core 的 `LineEvent`，控制操作（暂停/恢复/终止/收尸）直接委托 platform；
-//! 2. [`CorePlanProvider`] 实现 `ffmpegfreeui_rs_core::queue::PlanProvider`：`plan()` 调
-//!    `core::command::generate_plan`，`probe_duration()` 调
+//! 2. [`CorePlanProvider`] 实现 `ffmpegfreeui_rs_core::queue::PlanProvider`：`plan` 调
+//!    `core::command::generate_plan`，`probe_duration` 调
 //!    `core::command::probe_duration_command`，并把 `command::GeneratedStage` 映射为
 //!    引擎端口 `queue::GeneratedStage`（补上 ffmpeg/ffprobe 绝对路径）。
 //!
@@ -161,7 +161,7 @@ impl QueueChildHandle for AdapterChildHandle {
 
     /// 放弃控制（引擎 `ShutdownMode::Detach`）：
     ///
-    /// 1. 平台句柄 `detach()`：请求 stdout/stderr 读取线程停止并 join，标记不再收尸/终止；
+    /// 1. 平台句柄 `detach`：请求 stdout/stderr 读取线程停止并 join，标记不再收尸/终止；
     /// 2. 平台读线程退出后，本适配器的转发线程会因源通道断开而退出，这里 join 等待；
     /// 3. 清空 detach 前已缓冲的行，之后不再产生新事件（通道保持有效但断开）；
     /// 4. 不 `killpg`、不 `wait`，子进程（组）继续运行；返回 `true` 表示引擎可直接释放句柄。
@@ -366,6 +366,41 @@ impl PlanProvider for CorePlanProvider {
         }
     }
 
+    fn plan_with_scripts(
+        &self,
+        preset: &PresetV6,
+        input: &Path,
+        output: &Path,
+        media_duration_seconds: Option<f64>,
+        script_suffix: &str,
+    ) -> QueueCommandPlan {
+        let plan = generate_plan(preset, input, output, media_duration_seconds, script_suffix);
+        let scripts = ffmpegfreeui_rs_core::command::frameserver::frameserver_script_paths(
+            preset,
+            input,
+            script_suffix,
+        );
+        let mut stages: Vec<QueueGeneratedStage> = plan
+            .stages
+            .iter()
+            .map(|stage| self.map_stage(stage))
+            .collect();
+        // 帧服务器脚本是任务级临时产物（3FUI `编码任务_v6.vb:541,922-928` 在任务结束时删除）：
+        // 挂到实际引用脚本的阶段，由引擎 `register_plan_temp` 登记到任务级 `TempCleanup`。
+        if !scripts.is_empty() {
+            for stage in &mut stages {
+                if stage.argv.iter().any(|argument| {
+                    scripts
+                        .iter()
+                        .any(|path| path.as_os_str() == argument.as_str())
+                }) {
+                    stage.temp_files = scripts.clone();
+                }
+            }
+        }
+        QueueCommandPlan { stages }
+    }
+
     fn probe_duration(&self, input: &Path) -> QueueGeneratedStage {
         self.map_stage(&probe_duration_command(input))
     }
@@ -385,8 +420,9 @@ impl PlanProvider for CorePlanProvider {
 /// - `program`：`ffmpeg`/`ffprobe` 相对名替换为配置的绝对路径（引擎配置也持有路径，
 ///   这里显式写入避免两处配置不一致）；
 /// - `display/argv/filter_graph/map_args/output_filter_args/needs_duration/note` 原样保留；
-/// - 临时产物由任务级清理器登记（引擎侧 `register_plan_temp`），命令生成器当前不产出，
-///   故 `temp_*` 为空。
+/// - `temp_*` 默认为空；帧服务器脚本这类**任务级**临时产物由
+///   [`PlanProvider::plan_with_scripts`]（本文件 [`CorePlanProvider`]）在映射后补充，
+///   引擎侧 `register_plan_temp` 会登记到任务级清理器。
 pub fn map_command_stage(
     stage: &CommandGeneratedStage,
     ffmpeg: &Path,
@@ -568,6 +604,43 @@ mod tests {
         }
     }
 
+    /// 生产计划端口必须把帧服务器脚本声明为任务级临时产物（`TempCleanup` 接线）：
+    /// 引擎按任务 ID 生成 `.avs/.vpy` 后由计划 `temp_files` 与启动登记共同覆盖清理。
+    #[test]
+    fn planner_with_scripts_declares_frameserver_script_temp_files() {
+        let provider = CorePlanProvider::from_programs("/usr/bin/ffmpeg", "/usr/bin/ffprobe");
+        let preset = PresetV6 {
+            frameserver_use_avisynth: true,
+            frameserver_avs_script: "/templates/a.avs".to_owned(),
+            ..PresetV6::default()
+        };
+        let input = Path::new("/videos/in.mkv");
+        let output = Path::new("/videos/out.mkv");
+        let plan = provider.plan_with_scripts(&preset, input, output, Some(3.5), "task-id");
+        let expected = PathBuf::from("/videos/in.task-id.avs");
+        assert!(
+            plan.stages
+                .iter()
+                .any(|stage| stage.temp_files.contains(&expected)),
+            "帧服务器脚本必须声明在引用它的阶段 temp_files 中"
+        );
+        // 引用脚本的阶段 argv 确实包含该路径（脚本即主输入）。
+        let input_stage = plan
+            .stages
+            .iter()
+            .find(|stage| stage.temp_files.contains(&expected))
+            .expect("存在引用脚本的阶段");
+        assert!(input_stage.argv.iter().any(|arg| arg == "-i"));
+        assert!(input_stage
+            .argv
+            .iter()
+            .any(|arg| arg == "/videos/in.task-id.avs"));
+        // 未启用帧服务器时不声明任何临时脚本。
+        let plain =
+            provider.plan_with_scripts(&PresetV6::default(), input, output, Some(3.5), "task-id");
+        assert!(plain.stages.iter().all(|stage| stage.temp_files.is_empty()));
+    }
+
     #[test]
     fn planner_hot_reloads_program_paths() {
         // 设置页运行中修改 ffmpeg/ffprobe 路径后，计划端口必须使用新路径；
@@ -636,7 +709,7 @@ mod tests {
         let stage = provider.probe_duration(Path::new("/videos/输入.mkv"));
         assert_eq!(stage.stage, CommandStage::ProbeDuration);
         assert_eq!(stage.program, PathBuf::from("/opt/ffmpeg/bin/ffprobe"));
-        // A-13：probe 阶段本身即“获取时长”，needs_duration 必须为 false。
+        // probe 阶段本身即“获取时长”，needs_duration 必须为 false。
         assert!(!stage.needs_duration);
         assert!(stage.display.contains("format=duration"));
         assert!(!stage.argv.is_empty());
@@ -686,7 +759,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn adapter_detach_stops_readers_keeps_child_alive_and_drop_is_safe() {
-        // W3-7：Detach 退出语义——停读管道/转发线程，不 killpg、不收尸、Drop 不杀子进程。
+        // Detach 退出语义——停读管道/转发线程，不 killpg、不收尸、Drop 不杀子进程。
         let runner = SystemProcessRunner;
         let mut child =
             QueueProcessRunner::spawn(&runner, QueueSpawnSpec::new("sh").args(["-c", "sleep 5"]))
@@ -703,7 +776,7 @@ mod tests {
             "adapter detach 应返回 true（已接管不再终止/收尸）"
         );
 
-        // 读/转发线程停止：安静子进程（sleep）也应在 detach 后让通道断开（无事件）。
+        // 读/转发线程停止：安静子进程(sleep)也应在 detach 后让通道断开（无事件）。
         assert!(
             matches!(
                 child

@@ -4,17 +4,20 @@
 //! - [`FilterDialogKind`]：弹窗注册表（抽帧/插帧/NV FRUC/动态模糊/超分/降噪/锐化/颗粒/
 //!   平滑断层/扫描/翻转/烧字幕/画面裁剪）；
 //! - 每个弹窗一个子模块（`frame_extract.rs` … `crop.rs`），导入 `show(ui, preset)`：
-//!   **直接在当前预设上修改**（3FUI 子窗体即时生效，无「应用/取消」，B-83）；
-//! - 页面（`frame.rs`）按钮调用 [`open`]，并在 `render` 末尾调用 [`show`]；
+//!   **直接在当前预设上修改**（3FUI 子窗体即时生效，无「应用/取消」）；
+//! - 页面(`frame.rs`)按钮调用 [`open`]，并在 `render` 末尾调用 [`show`]；
 //! - 状态存全局 `Mutex`（单窗口 UI；避免修改 `AppState`），支持 `FFMPEGFREEUI_RS_DIALOG_DEMO=<key>`
 //!   环境变量在截图/演示时自动打开指定弹窗（关闭后不重开）。
 //!
 //! 3FUI 对齐要点：
-//! - 窗口标题逐字使用子窗体 `Text`（Designer），不再追加自造的「· 滤镜参数」；
+//! - 窗口标题逐字使用子窗体 `Text`(Designer)，不再追加自造的「· 滤镜参数」；
 //! - 总开关行只显示 3FUI 原文（如「抽帧总开关 / 勾选才会使用」），不再加「已启用/未启用」chip；
-//! - 已移除自造的「滤镜预览（core 生成结果）」卡（B-84）。
+//! - 已移除自造的「滤镜预览（core 生成结果）」卡；
+//! - 控件顺序、字段标签/说明位置、输入/滑块/列表宽度与按钮尺寸按子窗体 Designer 逐项落位。
 
 use std::sync::{Mutex, OnceLock};
+
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::preset::PresetV6;
@@ -42,13 +45,13 @@ pub mod superres;
 pub enum FilterDialogKind {
     /// 抽帧参数（mpdecimate，3FUI 子窗体标题「视频抽帧」）。
     FrameExtract,
-    /// CPU 简易插帧（minterpolate）。
+    /// CPU 简易插帧(minterpolate)。
     Interp,
     /// NV FRUC。
     Fruc,
-    /// 动态模糊（tmix）。
+    /// 动态模糊(tmix)。
     MotionBlur,
-    /// 着色器超分 / 策略组（libplacebo）。
+    /// 着色器超分 / 策略组(libplacebo)。
     Superres,
     /// 传统降噪。
     Denoise,
@@ -86,7 +89,7 @@ impl FilterDialogKind {
         Self::Crop,
     ];
 
-    /// 3FUI 按钮短名（画面帧页 `MB_*.Text` 原文，B-39）。
+    /// 3FUI 按钮短名（画面帧页 `MB_*.Text` 原文）。
     pub fn label(self) -> &'static str {
         match self {
             Self::FrameExtract => "抽帧设置",
@@ -105,7 +108,7 @@ impl FilterDialogKind {
         }
     }
 
-    /// 弹窗窗口标题：逐字使用 3FUI 子窗体 `Text`（Designer）。
+    /// 弹窗窗口标题：逐字使用 3FUI 子窗体 `Text`(Designer)。
     pub fn title(self) -> &'static str {
         match self {
             Self::FrameExtract => "视频抽帧",
@@ -152,7 +155,7 @@ impl FilterDialogKind {
     }
 
     /// 弹窗底部关闭按钮文字：3FUI 画面区域选择窗口的 `MB_完成`，其余子窗体即时生效、
-    /// egui 模态需要一个显式关闭入口（B-83）。
+    /// egui 模态需要一个显式关闭入口。
     pub fn close_label(self) -> &'static str {
         match self {
             Self::Crop => "完成",
@@ -236,7 +239,7 @@ pub fn close() {
 /// 画面帧页末尾调用：渲染当前弹窗（即时生效，仅保留关闭入口）。
 ///
 /// ui-dev 接线方式（frame.rs `render` 末尾一行）：
-/// `filters_dialogs::show(ui.ctx(), state);`
+/// `filters_dialogs::show(ui.ctx, state);`
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
     demo_inject(state);
 
@@ -251,6 +254,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     };
 
     let before = state.preset.clone();
+    let session_ffmpeg = session_ffmpeg_path(state);
     let mut window_open = true;
     let mut close = false;
 
@@ -270,15 +274,30 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                show_dialog_body(kind, ui, &mut state.preset);
+                show_dialog_body(
+                    kind,
+                    ui,
+                    &mut state.preset,
+                    &mut close,
+                    session_ffmpeg.as_deref(),
+                );
             });
-        ui.separator();
-        ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, kind.close_label()).clicked() {
-                close = true;
-            }
-        });
+        // 画面区域选择窗口的「完成」在 3FUI 操作栏内（面板_操作栏 Dock=Left），
+        // 由 `crop::show` 渲染；其余子窗体即时生效，egui 模态补一个关闭入口。
+        if kind != FilterDialogKind::Crop {
+            ui.separator();
+            ui.horizontal(|ui| {
+                if widgets::secondary_button(ui, kind.close_label()).clicked() {
+                    close = true;
+                }
+            });
+        }
     });
+
+    // Esc 关闭弹窗（WinForms 对话框的取消键；3FUI 子窗体即时生效，Esc 只关闭不撤销已写回值）。
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
 
     // 3FUI 子窗体即时生效：任何字段变化都立即写回当前预设（无「应用」按钮）。
     if state.preset != before {
@@ -445,7 +464,33 @@ fn apply_demo_patch(kind: FilterDialogKind, preset: &mut PresetV6) {
     }
 }
 
-fn show_dialog_body(kind: FilterDialogKind, ui: &mut egui::Ui, preset: &mut PresetV6) {
+/// 会话级 ffmpeg 路径：优先使用已由会话解析的 `state.ffmpeg_paths`，否则取 `session_paths`
+/// 的显式设置（已合并 `--ffmpeg`/`--data-dir`）；两者都为空时返回 `None`，由 crop 兜底环境变量/PATH。
+fn session_ffmpeg_path(state: &AppState) -> Option<PathBuf> {
+    if let Some(paths) = state.ffmpeg_paths.as_ref() {
+        return Some(paths.ffmpeg.clone());
+    }
+    // 启动时 `run_app_with_session_options` 已按会话设置（含 CLI 覆盖/--data-dir）同步发布；
+    // 能力探测成功后会覆盖为同一来源的解析结果。
+    if let Some(path) = crate::state::runtime_ffmpeg_executable() {
+        return Some(path);
+    }
+    let session = state.session_paths();
+    let configured = session.ffmpeg.trim();
+    if configured.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(configured))
+    }
+}
+
+fn show_dialog_body(
+    kind: FilterDialogKind,
+    ui: &mut egui::Ui,
+    preset: &mut PresetV6,
+    close: &mut bool,
+    session_ffmpeg: Option<&Path>,
+) {
     match kind {
         FilterDialogKind::FrameExtract => frame_extract::show(ui, preset),
         FilterDialogKind::Interp => interp::show(ui, preset),
@@ -459,12 +504,12 @@ fn show_dialog_body(kind: FilterDialogKind, ui: &mut egui::Ui, preset: &mut Pres
         FilterDialogKind::Interlace => interlace::show(ui, preset),
         FilterDialogKind::Flip => flip::show(ui, preset),
         FilterDialogKind::BurnSubtitles => burn_subtitles::show(ui, preset),
-        FilterDialogKind::Crop => crop::show(ui, preset),
+        FilterDialogKind::Crop => crop::show(ui, preset, close, session_ffmpeg),
     }
 }
 
 // ---------------------------------------------------------------------------
-// 抽帧（mpdecimate）总开关语义
+// 抽帧(mpdecimate)总开关语义
 // ---------------------------------------------------------------------------
 
 /// `抽帧参数已设置`：5 个 mpdecimate 参数任一非空
@@ -508,7 +553,7 @@ pub(crate) fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
 ///
 /// `text` 必须逐字使用 3FUI 子窗体 `MCK_*.Text` 原文，例如
 /// 「抽帧总开关 / 勾选才会使用」「动态模糊总开关 / 勾选才会启用」；
-/// 不再附加 3FUI 没有的「已启用/未启用」chip（B-82）。
+/// 不再附加 3FUI 没有的「已启用/未启用」chip。
 pub(crate) fn master_switch(
     ui: &mut egui::Ui,
     id: &'static str,
@@ -525,44 +570,149 @@ pub(crate) fn master_switch(
             ui.horizontal(|ui| {
                 let response = widgets::switch_field(ui, id, enabled, text);
                 changed = response.changed();
+                record_layout("switch", text, None, &response);
             });
         });
     ui.add_space(6.0);
     changed
 }
 
-/// 文本参数行（带命令行键名注解）。
-pub(crate) fn text_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    option: &'static str,
-    value: &mut String,
-    placeholder: &str,
-) {
-    widgets::labeled_row(ui, widgets::RowLabel::new(label).param(option), |ui| {
-        widgets::text_field(ui, ("filter-dialog", label), value, placeholder, 220.0);
-    });
+// ---------------------------------------------------------------------------
+// 3FUI 子窗体逐控件布局原语
+//
+// 3FUI 的滤镜子窗体（`Form_v6_参数面板_*.Designer.vb`）不是「左标签 + 右控件」的
+// 参数页表单行，而是自上而下：
+// - `HtmlColorLabel` 分组标题(`<span style="font-size:13; color:Silver">`)+ 同行说明；
+// - 纯文本字段标签(10pt `HtmlColorLabel`)+ 说明，位于控件**上方**；
+// - `ModernPanel`（42 高 / padding-top 10）承载输入、下拉与滑块；
+// - 同排多控件用 `Dock=Left` 固定宽度（100/150/156/160/168/180/220/300/320/470…）水平排列。
+//
+// 这里提供与上述结构一一对应的最小原语；各弹窗按 Designer 顺序/宽度调用，
+// 不再统一套用参数页的 200px 标签列。
+// ---------------------------------------------------------------------------
+
+/// 3FUI 子窗体字段标签（`HtmlColorLabel` 纯文本，10pt）：位于控件上方。
+pub(crate) fn field_caption(ui: &mut egui::Ui, text: &str) {
+    let theme = theme::current(ui.ctx());
+    ui.add_space(4.0);
+    let response = ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size(theme.font_body)
+                .color(theme.text),
+        )
+        .wrap(),
+    );
+    record_layout("caption", text, None, &response);
+    ui.add_space(2.0);
 }
 
-/// 路径参数行（带系统文件/文件夹选择器）。
-pub(crate) fn path_text_row(
+/// 3FUI 子窗体分组标题(13 Silver `HtmlColorLabel`)+ 可选同行说明。
+pub(crate) fn group_block(ui: &mut egui::Ui, title: &str, note: &str) {
+    let response = widgets::param_group_title(ui, title);
+    record_layout("heading", title, None, &response);
+    if !note.is_empty() {
+        hint(ui, note);
+    }
+}
+
+/// 字段标签 + 说明 + 控件块（3FUI `HtmlColorLabel` 在上、`ModernPanel` 在下）。
+pub(crate) fn field_block<R>(
     ui: &mut egui::Ui,
-    label: &str,
-    option: &'static str,
-    value: &mut String,
-    placeholder: &str,
-    mode: widgets::PathPickMode,
+    caption: &str,
+    note: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    field_caption(ui, caption);
+    if !note.is_empty() {
+        hint(ui, note);
+    }
+    add(ui)
+}
+
+/// 3FUI 横排表头标签（`HtmlColorLabel` 10pt，10px 左内边距；用于 Dock=Left 的列标题行）。
+pub(crate) fn header_cell(ui: &mut egui::Ui, text: &str) {
+    let theme = theme::current(ui.ctx());
+    let response = ui
+        .horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(
+                egui::RichText::new(text)
+                    .size(theme.font_body)
+                    .color(theme.text),
+            ));
+        })
+        .response;
+    record_layout("header", text, None, &response);
+}
+
+/// 3FUI 横排纯标签（下拉/输入框右侧的「宽度」「高度」等，10pt）。
+pub(crate) fn inline_label(ui: &mut egui::Ui, text: &str) {
+    let theme = theme::current(ui.ctx());
+    let response = ui
+        .horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(
+                egui::RichText::new(text)
+                    .size(theme.font_body)
+                    .color(theme.text),
+            ));
+        })
+        .response;
+    record_layout("label", text, None, &response);
+}
+
+/// 语义标记（如列表/颜色行等无独立 Response 的控件），仅用于测试断言顺序。
+pub(crate) fn record_marker(role: &'static str, label: &str) {
+    #[cfg(test)]
+    probe::push(role, label.to_owned(), None, egui::Rect::NOTHING);
+    #[cfg(not(test))]
+    {
+        let _ = (role, label);
+    }
+}
+
+/// 固定宽度次按钮（3FUI `ModernButton` 70×32 / 80×32；`theme.button_height` = 32）。
+pub(crate) fn dialog_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
+    let response = widgets::toolbar_button(ui, text, width);
+    record_layout("button", text, Some(width), &response);
+    response
+}
+
+/// 3FUI 横排固定列（`Dock=Left` 的等效）：`widths` 为每列宽度，`f32::INFINITY` 占满剩余；
+/// 列间不额外加间距（3FUI 靠控件自身的 Padding/Margin 留白）。
+pub(crate) fn fixed_row(ui: &mut egui::Ui, widths: &[f32], add: impl FnMut(&mut egui::Ui, usize)) {
+    fixed_row_spaced(ui, widths, 0.0, add);
+}
+
+/// 同 [`fixed_row`]，但列间使用固定 `gap`（3FUI 面板 `Padding` 的等效，如烧录字幕四列 20px）。
+pub(crate) fn fixed_row_spaced(
+    ui: &mut egui::Ui,
+    widths: &[f32],
+    gap: f32,
+    mut add: impl FnMut(&mut egui::Ui, usize),
 ) {
-    widgets::labeled_row(ui, widgets::RowLabel::new(label).param(option), |ui| {
-        widgets::path_field(
-            ui,
-            ("filter-dialog-path", label),
-            value,
-            placeholder,
-            320.0,
-            mode,
-            label,
-        );
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let available = ui.available_width();
+        let fixed: f32 = widths.iter().filter(|width| width.is_finite()).sum();
+        let total_gap = gap * (widths.len().saturating_sub(1)) as f32;
+        for (index, width) in widths.iter().enumerate() {
+            let width = if width.is_finite() {
+                *width
+            } else {
+                (available - fixed - total_gap).max(120.0)
+            };
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    // 空单元格（如 3FUI 的 `JustEmptyControl` 间隔）也要占位。
+                    ui.set_min_width(width);
+                    add(ui, index);
+                },
+            );
+        }
     });
 }
 
@@ -577,15 +727,170 @@ fn find_option_label<'a>(
     })
 }
 
-/// 3FUI 没有「滤镜预览（core 生成结果）」卡（B-84）；保留空壳以免逐弹窗文件同时改动，
-/// 待 per-dialog 对齐完成后再删除调用点。
-pub(crate) fn filter_preview(_ui: &mut egui::Ui, _preset: &PresetV6, _kind: FilterDialogKind) {}
+// ---------------------------------------------------------------------------
+// 逐控件布局记录（仅测试）：断言 3FUI 顺序与宽度
+// ---------------------------------------------------------------------------
+
+/// 布局探针：记录弹窗渲染顺序、控件角色与请求宽度。
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::{Cell, RefCell};
+
+    /// 一次控件/标签渲染记录。
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct Entry {
+        /// 控件角色：`switch` / `heading` / `caption` / `text` / `combo` / `slider` /
+        /// `button` / `multiline` / `list` / `color`。
+        pub(crate) role: &'static str,
+        /// 控件标签（3FUI 文案或自解释名）。
+        pub(crate) label: String,
+        /// 请求宽度（Designer 等效点值；无固定宽度语义为 `None`）。
+        pub(crate) requested: Option<f32>,
+        /// 实际渲染矩形（用于断言横排列的列位置）。
+        pub(crate) rect: egui::Rect,
+    }
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// 探针启用守卫：`Drop` 时关闭，测试 panic 也不泄漏到后续用例。
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ENABLED.with(|enabled| enabled.set(false));
+        }
+    }
+
+    /// 启用记录器并清空旧记录。
+    pub(crate) fn enable() -> Guard {
+        ENABLED.with(|enabled| enabled.set(true));
+        reset();
+        Guard
+    }
+
+    /// 清空记录。
+    pub(crate) fn reset() {
+        ENTRIES.with(|entries| entries.borrow_mut().clear());
+    }
+
+    /// 取走记录（取出后清空）。
+    pub(crate) fn take() -> Vec<Entry> {
+        ENTRIES.with(|entries| std::mem::take(&mut *entries.borrow_mut()))
+    }
+
+    /// 追加一条记录。
+    pub(crate) fn push(
+        role: &'static str,
+        label: String,
+        requested: Option<f32>,
+        rect: egui::Rect,
+    ) {
+        if !ENABLED.with(Cell::get) {
+            return;
+        }
+        ENTRIES.with(|entries| {
+            entries.borrow_mut().push(Entry {
+                role,
+                label,
+                requested,
+                rect,
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+fn record_layout(
+    role: &'static str,
+    label: &str,
+    requested: Option<f32>,
+    response: &egui::Response,
+) {
+    probe::push(role, label.to_owned(), requested, response.rect);
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_layout(
+    _role: &'static str,
+    _label: &str,
+    _requested: Option<f32>,
+    _response: &egui::Response,
+) {
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    //! 弹窗逐控件测试辅助：渲染真实控件树并取回布局探针记录。
+
+    use eframe::egui;
+    use ffmpegfreeui_rs_core::preset::PresetV6;
+
+    use super::{probe, show_dialog_body, FilterDialogKind};
+
+    /// 渲染单个弹窗内容（不套窗口），返回布局探针记录。
+    ///
+    /// `width` 为弹窗内容区宽度（3FUI Designer ClientSize 扣除窗口内边距后的等效值）。
+    pub(crate) fn trace(
+        kind: FilterDialogKind,
+        preset: &mut PresetV6,
+        width: f32,
+    ) -> Vec<probe::Entry> {
+        let _guard = probe::enable();
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut close = false;
+        let mut output = ctx.run_ui(raw, |ui| {
+            ui.set_width(width);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                show_dialog_body(kind, ui, preset, &mut close, None);
+            });
+        });
+        let entries = probe::take();
+        output.textures_delta.clear();
+        entries
+    }
+
+    /// 记录摘要：角色 + 标签 + 请求宽度（取整）。
+    pub(crate) fn summary(entries: &[probe::Entry]) -> Vec<(&'static str, String, Option<i32>)> {
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.role,
+                    entry.label.clone(),
+                    entry.requested.map(|width| width.round() as i32),
+                )
+            })
+            .collect()
+    }
+}
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)] // 逐字段构造测试预设，可读性更好。
 
     use super::*;
+
+    /// 弹窗状态(`dialog_state`)是进程级全局；涉及 `open/close/is_open/show` 的测试
+    /// 必须串行，避免并行 cargo test 互相关闭/覆盖。
+    static DIALOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_dialog_tests() -> std::sync::MutexGuard<'static, ()> {
+        DIALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn dialog_kinds_have_unique_env_keys_and_labels() {
@@ -741,12 +1046,97 @@ mod tests {
             egui::pos2(0.0, 0.0),
             egui::vec2(1200.0, 900.0),
         ));
+        let mut close = false;
         let mut output = ctx.run_ui(raw, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_dialog_body(kind, ui, preset);
+                show_dialog_body(kind, ui, preset, &mut close, None);
             });
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn dialog_controls_fit_min_width_without_horizontal_overflow() {
+        // 窄窗(min_size)下所有弹窗控件仍应落在内容宽内；多列布局的末列可收缩但不越界。
+        for kind in FilterDialogKind::ALL {
+            let mut preset = PresetV6::default();
+            apply_demo_patch(kind, &mut preset);
+            // 窗口最小尺寸扣除滚动区/边框内边距（约 24pt）后的内容宽。
+            let content_width = (kind.min_size()[0] - 24.0).max(320.0);
+            for entry in tests_support::trace(kind, &mut preset, content_width) {
+                if entry.rect.width() <= 0.0 {
+                    continue; // 语义标记无实际矩形。
+                }
+                assert!(
+                    entry.rect.right() <= content_width + 1.0,
+                    "{} 弹窗控件越界：{} / {} rect={:?} 内容宽={content_width}",
+                    kind.title(),
+                    entry.role,
+                    entry.label,
+                    entry.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_ffmpeg_path_prefers_resolved_then_session_settings() {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+
+        use crate::state::FfmpegPathOverrides;
+
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-session-ffmpeg-test-{}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        // 运行时路径是进程级全局状态；测试串行并清空，避免其他用例影响。
+        let _guard = crate::state::runtime_ffmpeg_test_lock();
+        crate::state::clear_runtime_ffmpeg_paths();
+
+        // 无会话结果：由 crop 兜底环境变量/PATH。
+        assert_eq!(session_ffmpeg_path(&state), None);
+
+        // 启动时发布的本次运行解析结果（含 --data-dir/--ffmpeg）优先于原始设置。
+        crate::state::install_runtime_ffmpeg_paths(FfmpegPaths {
+            ffmpeg: PathBuf::from("/runtime/ffmpeg"),
+            ffprobe: PathBuf::from("/runtime/ffprobe"),
+            ffplay: None,
+        });
+        assert_eq!(
+            session_ffmpeg_path(&state),
+            Some(PathBuf::from("/runtime/ffmpeg"))
+        );
+        crate::state::clear_runtime_ffmpeg_paths();
+        assert_eq!(session_ffmpeg_path(&state), None);
+
+        // 会话设置（含 --data-dir 设置）作为次选。
+        state.settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
+        assert_eq!(
+            session_ffmpeg_path(&state),
+            Some(PathBuf::from("/settings/ffmpeg"))
+        );
+
+        // 会话 CLI 覆盖优先于设置（session_paths 合并）。
+        state.ffmpeg_path_overrides =
+            FfmpegPathOverrides::new(Some(PathBuf::from("/cli/ffmpeg")), None, None);
+        assert_eq!(
+            session_ffmpeg_path(&state),
+            Some(PathBuf::from("/cli/ffmpeg"))
+        );
+
+        // 已由会话解析出的 ffmpeg_paths 最优先（含 ffprobe/ffplay 解析结果）。
+        state.ffmpeg_paths = Some(FfmpegPaths {
+            ffmpeg: PathBuf::from("/resolved/ffmpeg"),
+            ffprobe: PathBuf::from("/resolved/ffprobe"),
+            ffplay: None,
+        });
+        assert_eq!(
+            session_ffmpeg_path(&state),
+            Some(PathBuf::from("/resolved/ffmpeg"))
+        );
+        crate::state::clear_runtime_ffmpeg_paths();
     }
 
     #[test]
@@ -783,6 +1173,8 @@ mod tests {
     fn dialog_window_renders_headless_with_secondary_style() {
         use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
+        let _guard = lock_dialog_tests();
+
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-filter-dialog-window-test-{}",
             std::process::id()
@@ -807,5 +1199,46 @@ mod tests {
             close();
             assert!(!is_open(), "关闭后应清空弹窗状态");
         }
+    }
+
+    /// Esc 关闭滤镜弹窗（WinForms 对话框取消键；字段即时生效，关闭不撤销已写回值）。
+    #[test]
+    fn escape_closes_filter_dialog_window() {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+        let _guard = lock_dialog_tests();
+
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-filter-dialog-escape-test-{}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        open(&state, FilterDialogKind::Crop);
+        assert!(is_open());
+        // 首帧建立窗口。
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| show(&ctx, &mut state));
+            output.textures_delta.clear();
+        };
+        frame(Vec::new());
+        assert!(is_open(), "无输入时弹窗保持打开");
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!is_open(), "Esc 应关闭滤镜弹窗");
     }
 }

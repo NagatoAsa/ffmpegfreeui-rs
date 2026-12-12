@@ -1,7 +1,7 @@
 //! 参数面板：左侧二级导航 + 全部子页（总览/预设管理/输出/解码/编码器/质量/画面帧/色彩/
 //! 音频/剪辑/滤镜排序/自定义参数/流控制/附加内容/帧服务器）。
 //!
-//! 容器与二级导航由 Task 24 提供；子页在 Task 27-30 实现（本文件只做路由与各页共用的小工具）。
+//! 容器与二级导航（本文件只做路由与各页共用的小工具）；各子页由对应模块实现。
 
 pub mod audio;
 pub mod clip;
@@ -348,5 +348,85 @@ mod tests {
         state.capabilities = None;
         assert!(video_encoder_available(&state, "libsvtav1", false));
         assert!(audio_encoder_available(&state, "libopus", false));
+    }
+
+    /// 参数面板路由/二级导航：与 3FUI `Form_v6_参数面板.ModernTabListControl1.Items`
+    /// 的 20 项（15 页 + 5 分隔符）顺序完全一致；15 个 ParamPage 全部可达且只出现一次。
+    ///
+    /// 依据：inventory-3fui.json `Form_v6_参数面板` items(6.5.2)与 6.6.8 §5.0
+    /// 「参数面板框架（标签页顺序）」一致（6.6.8 未改标签顺序）。
+    #[test]
+    fn param_nav_matches_3fui_tab_list_order() {
+        use crate::state::NavEntry;
+
+        let expected = [
+            "参数总览",
+            "预设管理",
+            "—",
+            "输出文件设置",
+            "解码设置",
+            "—",
+            "视频参数 | 编码器",
+            "视频参数 | 画面帧",
+            "视频参数 | 质量",
+            "视频参数 | 色彩管理",
+            "—",
+            "音频参数",
+            "—",
+            "剪辑区间",
+            "滤镜排序",
+            "自定义参数",
+            "流控制",
+            "—",
+            "附加内容",
+            "视频帧服务器",
+        ];
+        let actual: Vec<&str> = PARAM_NAV
+            .iter()
+            .map(|entry| match entry {
+                NavEntry::Page(page) => page.title(),
+                NavEntry::Separator => "—",
+                NavEntry::Section(_) => "##",
+            })
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "参数面板二级导航顺序必须与 3FUI 标签页一致"
+        );
+        assert_eq!(
+            PARAM_NAV
+                .iter()
+                .filter(|entry| matches!(entry, NavEntry::Separator))
+                .count(),
+            5,
+            "3FUI 用 5 个不可点击分隔符分组"
+        );
+
+        let routed: Vec<ParamPage> = PARAM_NAV
+            .iter()
+            .filter_map(|entry| match entry {
+                NavEntry::Page(page) => Some(*page),
+                _ => None,
+            })
+            .collect();
+        let mut unique = routed.clone();
+        unique.sort_by_key(|page| page.id());
+        unique.dedup();
+        assert_eq!(unique.len(), 15, "15 个参数页都应可达且不重复");
+        assert_eq!(
+            routed.first().copied(),
+            Some(ParamPage::Overview),
+            "默认/首个标签应为参数总览"
+        );
+
+        let state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-nav-default")),
+            Settings::default(),
+        );
+        assert_eq!(
+            state.param_page,
+            ParamPage::Overview,
+            "参数面板默认选中参数总览（3FUI Designer 默认页）"
+        );
     }
 }

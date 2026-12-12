@@ -1,7 +1,7 @@
-//! Task 16：10 个命令生成黄金快照（display + argv）。
+//! 10 个命令生成黄金快照（display + argv）。
 //!
 //! 快照文件位于 `tests/golden/<name>.txt`，首次运行缺失时生成 `<name>.txt.new` 并失败，
-//! 人工复核（对照 3FUI 规则/research 附录 B）后重命名为正式快照再提交。
+//! 人工复核（对照 3FUI 规则/附录 B）后重命名为正式快照再提交。
 
 #![allow(clippy::field_reassign_with_default)] // 快照用例里逐个设置字段更直观
 
@@ -113,7 +113,7 @@ fn check(name: &str, preset: &PresetV6, output: &str) {
 
 #[test]
 fn b1_minimal() {
-    // B1 最简：正常单次 + x264 medium CRF23 + aac 192k。
+    // 最简：正常单次 + x264 medium CRF23 + aac 192k。
     let mut preset = base_video();
     preset.video_encoder_preset = "medium".to_owned();
     preset.video_quality_control_mode = QualityControlMode::Crf;

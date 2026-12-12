@@ -1,10 +1,10 @@
-//! 视频/图片编码器数据库（Task 7）。
+//! 视频/图片编码器数据库。
 //!
 //! 数据逐条移植自 FFmpegFreeUI 的 `视频编码器数据库_v6.vb`（v6.2.42 基线，
 //! 已同步 6.6.x 的跨平台参数修正；14 个视频分类 57 项 + 16 个图片分类 17 项 = 74 项），
-//! 保留 3FUI 的全部文案、参数候选、默认值与文档字段；细节见 `项目设计说明`。
+//! 保留 3FUI 的全部文案、参数候选、默认值与文档字段。
 //!
-//! 与 3FUI 的差异（依据 research 建议与 Spec §7.3 修正项）：
+//! 与 3FUI 的差异（依据 建议与 修正项）：
 //! - 自定义编码器的 `command_name` 回退为显示名，真正生成 `-c:v`（3FUI 的 bug 是空
 //!   命令行名导致不生成编码器参数）；
 //! - 视频「默认附加参数」按数据意图可转成命令行片段（FFv1 `-level 3`/`-level 1`），
@@ -2034,7 +2034,7 @@ fn build_video_encoders() -> Vec<VideoEncoderData> {
     list.push(
         venc("gif", "GIF 调色板动图。", "GIF", EncoderKind::Image)
             .with_pixel_formats(pixfmt("rgb8 bgr8 rgb4_byte bgr4_byte gray pal8"))
-            // C18：GIF 图片质量参数为 `-loop`（规范化为无尾随空格的参数名），
+            // GIF 图片质量参数为 `-loop`（规范化为无尾随空格的参数名）
             // 默认 0 = 无限循环；空值表示不追加参数（使用 ffmpeg 默认）。
             .with_picture_quality(picture_quality(
                 "-loop",
@@ -2546,7 +2546,7 @@ mod tests {
             find_builtin_video_encoder(name).unwrap_or_else(|| panic!("缺少编码器 {name}"))
         };
 
-        // preset/profile/tune 参数名与默认值（research「重点默认值」）。
+        // preset/profile/tune 参数名与默认值。
         for (name, expected) in [
             ("libx264", "slower"),
             ("libx264rgb", "slower"),
@@ -2602,7 +2602,7 @@ mod tests {
         assert_eq!(picture("libjxl").default, "1");
         assert_eq!(picture("libopenjpeg").arg, "-q:v");
         assert_eq!(picture("libopenjpeg").default, "", "0.0~1.0 不预填默认值");
-        // C18：GIF `-loop` 图片质量参数（参数名无尾随空格、默认 0、范围 -1..65535）。
+        // GIF `-loop` 图片质量参数（参数名无尾随空格、默认 0、范围 -1..65535）。
         let gif_picture = picture("gif");
         assert_eq!(gif_picture.arg, "-loop");
         assert_eq!(gif_picture.default, "0");
@@ -2647,14 +2647,14 @@ mod tests {
         assert!(x264.special_param_names().contains(&"-pix_fmt"));
     }
 
-    /// 3FUI 6.6.x R5：编码器数据内容同步（纯跨平台参数，不含硬件 GPU 代际说明）。
+    /// 3FUI 6.6.x：编码器数据内容同步（纯跨平台参数，不含硬件 GPU 代际说明）。
     #[test]
     fn r5_666_video_encoder_data_sync() {
         let get = |name: &str| {
             find_builtin_video_encoder(name).unwrap_or_else(|| panic!("缺少编码器 {name}"))
         };
 
-        // C19：libaom 描述更新为“AOM 官方 AV1 标准实现，倾向单线程”（中性意译，
+        // libaom 描述更新为“AOM 官方 AV1 标准实现，倾向单线程”（中性意译
         // 不照抄上游原文）；其余参数不变。
         assert_eq!(
             get("libaom-av1").description,
@@ -3097,7 +3097,7 @@ mod tests {
             // VB 分类表叫 "JPEG LS"，但 jpegls 编码器的分类字段写成 "JPEG-LS"（3FUI 内部
             // 两处不一致）；Rust 统一为分类表名称，保证分类反查自洽。
             ("jpegls", "category", "JPEG-LS", "JPEG LS"),
-            // C19：fixture 由旧版 VB 数据库生成；6.6.8 起 libaom 描述更新
+            // fixture 由旧版 VB 数据库生成；6.6.8 起 libaom 描述更新
             // （“AOM 官方 AV1 标准实现，倾向单线程”），Rust 采用中性意译。
             (
                 "libaom-av1",
@@ -3109,7 +3109,7 @@ mod tests {
 
         /// 6.6.8 新增、fixture 尚未包含的图片质量参数：`(编码器名, 参数名, 范围说明, 默认值)`。
         ///
-        /// C18：GIF 在 6.6.8 增加 `-loop` 图片质量参数（上游参数名带尾随空格，属缺陷；
+        /// GIF 在 6.6.8 增加 `-loop` 图片质量参数（上游参数名带尾随空格，属缺陷
         /// 我方规范化为 `-loop`）。
         const FIXTURE_PICTURE_QUALITY_ADDITIONS: &[(&str, &str, &str, &str)] = &[(
             "gif",

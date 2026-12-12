@@ -1,4 +1,4 @@
-//! 查看参数窗口（Task 31）：参数总览 + 实际命令行快照 + 复制。
+//! 查看参数窗口：参数总览 + 实际命令行快照 + 复制。
 //!
 //! 数据来自 [`crate::pages::queue::QueueTaskUi`] 的 `parameter_overview` /
 //! `command_line`（适配层从 core 预设与命令生成器取得）；本窗口只负责展示与复制。
@@ -246,6 +246,10 @@ pub fn show(
             );
         });
     });
+    // Esc 关闭查看参数窗口（标准对话框行为）。
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
     if let Some(response) = window {
         outcome.window_rect = Some(response.response.rect);
     }

@@ -1,26 +1,32 @@
-//! 队列调度引擎（Task 23）：单所有者线程 + 跨 beam-channel 命令/事件。
+//! 队列调度引擎：单所有者线程 + 跨 beam-channel 命令/事件。
 //!
-//! 设计要点（Spec §6.2/§7.4，research `queue-engine.md` §2/§6/§7/§9）：
+//! 设计要点（§2/§6/§7/§9）：
 //! - 单所有者事件循环：独立线程独占 `Vec<Task>` 与运行中子进程，外部只通过
-//!   [`QueueCommand`] 发命令、通过 [`QueueEvent`] 收事件（`crossbeam-channel`），无锁竞争；
-//! - 并发上限 = `clamp(设置 + 1, 1, 10)`（3FUI 公式，见 [`concurrency_limit`]）；自动调度只处理
+//!   [`QueueCommand`] 发命令、通过 [`QueueEvent`] 收事件(`crossbeam-channel`)，无锁竞争；
+//! - 并发上限 = `clamp（设置 + 1, 1, 10）`（3FUI 公式，见 [`concurrency_limit`]）；自动调度只处理
 //!   `allow_auto_start == true` 的任务；手动 [`QueueCommand::Start`] 可绕过上限；暂停任务占槽；
 //! - 阶段循环：`ffprobe 获取时长`（需要时）→ 普通单次 / 二次编码两遍；ffprobe 成功后解析时长、
 //!   重建步骤并从第 0 步重跑（跳过 ffprobe）；二压两遍各自 0→100%（每阶段重置进度）；
 //! - 暂停/恢复/停止走 [`ChildHandle`]（SIGSTOP / SIGCONT / SIGTERM→SIGKILL 进程组）；
-//! - **修正 3FUI 怪癖**：手动停止后关闭 `allow_auto_start`，不会被自动调度重启（Spec §13）；
+//! - **修正 3FUI 怪癖**：手动停止后关闭 `allow_auto_start`，不会被自动调度重启；
 //! - 事件节流：进度事件 ≤10Hz/任务；快照只在结构/状态变化时发送；日志按增量发送；
 //! - 清理：每任务临时产物通过 [`TempCleanup`] 统一登记，任务结束（成功/失败/停止）时清理；
-//!   失败输出只在「本任务本次创建」时按配置删除（Spec §13）；
-//! - 公平调度（W3-2/C2）：自动调度带起始索引，先 `[start,N)` 后回绕 `[0,start)`，遇「允许自动启动+
+//!   帧服务器脚本(`.avs`/`.vpy`)在任务开始时生成并登记到 [`TempCleanup`]（同时由计划端口
+//!   以 `temp_files` 声明），任务结束即删除（3FUI `编码任务_v6.vb:541,878,922-928`）；
+//!   退出 [`ShutdownMode::Detach`] 时**不清理**（断开进程可能仍在使用），下次启动恢复时
+//!   按「内容与当前模板渲染结果一致」清理残留（只删本项目生成的文件，不碰用户文件）。
+//!   **二压 passlog 不登记清理**：3FUI 不清理 `3fui-v6-passlog-*`（有意差异，见
+//!   `platform::cleanup` 模块文档），避免与上游行为不一致或误删复用输入词干的文件；
+//!   失败输出只在「本任务本次创建」时按配置删除；
+//! - 公平调度：自动调度带起始索引，先 `[start,N)` 后回绕 `[0,start)`，遇「允许自动启动+
 //!   已停止+停止清理中」任务停住并记录，完成回调按 `IndexOf(task)` 续调度（3FUI 编码队列_v6.vb:591-695）；
-//! - 队列持久化（W3-6/C1）：启动静默恢复 `QueueTasks.json`（无新文件时迁移旧
-//!   `QueuePendingTasks_v6.json`）；结构/状态/进度变化 500ms 去抖写盘（[`QUEUE_SAVE_DEBOUNCE`]）、
+//! - 队列持久化：启动静默恢复 `QueueTasks.json`（无新文件时迁移旧
+//!   `QueuePendingTasks_v6.json`）；结构/状态/进度变化 500ms 去抖写盘([`QUEUE_SAVE_DEBOUNCE`])、
 //!   进程启动写 PID 后立即保存、退出/Detach 前立即保存；坏文件保留原文件并发
 //!   [`QueueEvent::QueueLoadFailed`]，不阻塞启动（3FUI 编码队列持久化_v6.vb）；
-//! - 断开任务（W3-2/W3-6）：恢复时按 `/proc/<pid>/stat` starttime + boot_id 校验身份，
+//! - 断开任务(-6)：恢复时按 `/proc/<pid>/stat` starttime + boot_id 校验身份
 //!   存活 → 保留状态 + `disconnected=true`（进程仍在跑但无法重连输入输出），内部每 2s 轮询
-//!   （[`DISCONNECT_POLL_INTERVAL`]）；暂停/恢复/停止发 SIGSTOP/SIGCONT/SIGTERM→SIGKILL 到进程组；
+//!   ([`DISCONNECT_POLL_INTERVAL`])；暂停/恢复/停止发 SIGSTOP/SIGCONT/SIGTERM→SIGKILL 到进程组；
 //! - 退出模式 [`ShutdownMode`]：StopRunning（杀任务）/ WaitRunning（等自然结束）/ Detach
 //!   （不杀子进程、进程组保持、立即保存队列，下次启动恢复为断开）。
 //!
@@ -30,8 +36,8 @@
 //! （[`ProcessRunner`] / [`ChildHandle`] / [`PlanProvider`] / [`TempCleanup`] 等），
 //! 生产接线由 `platform` 提供适配实现（platform 依赖 core，方向合法），`app` 只负责组装：
 //! - 进程：`platform::engine_adapter` 把 `platform::process::{SpawnSpec, ChildHandle}` 适配为
-//!   本文件端口（Task 31 接线）；
-//! - 计划：生产实现 [`CorePlanProvider`] 直接调用 `core::command::generate_plan`（Task 15 已落地）；
+//!   本文件端口（接线）；
+//! - 计划：生产实现 [`CorePlanProvider`] 直接调用 `core::command::generate_plan`（已落地）；
 //!   转换点：`command::GeneratedStage`（`program: ProcessProgram`、argv 不含程序名）
 //!   → 本文件 [`GeneratedStage`]（`program` 留空，由引擎按阶段映射到配置的 ffmpeg/ffprobe 路径）；
 //! - 临时文件：`TempCleanup` 与 `platform::cleanup::TempArtifacts` 语义一致，可直接转接。
@@ -189,9 +195,9 @@ pub trait ChildHandle: Send {
     fn try_wait(&mut self) -> Result<Option<ExitInfo>, ProcessError>;
     /// 阻塞等待进程结束。
     fn wait(&mut self) -> Result<ExitInfo, ProcessError>;
-    /// 暂停整个进程组（SIGSTOP）。
+    /// 暂停整个进程组(SIGSTOP)。
     fn suspend(&mut self) -> Result<(), ProcessError>;
-    /// 恢复整个进程组（SIGCONT）。
+    /// 恢复整个进程组(SIGCONT)。
     fn resume(&mut self) -> Result<(), ProcessError>;
     /// 终止整个进程组（SIGTERM → 宽限 → SIGKILL）。
     fn terminate_tree(&mut self, grace: Duration) -> Result<(), ProcessError>;
@@ -226,7 +232,7 @@ pub struct ProcessIdentity {
     pub pid: u32,
     /// 进程启动时刻（`/proc/<pid>/stat` 第 22 字段 `starttime`，单位 clock tick）。
     pub start_ticks: u64,
-    /// 启动时的机器 boot id（`/proc/sys/kernel/random/boot_id`）。
+    /// 启动时的机器 boot id(`/proc/sys/kernel/random/boot_id`)。
     pub boot_id: String,
 }
 
@@ -322,7 +328,7 @@ impl ProcessControl for SystemProcessControl {
     }
 }
 
-/// 解析 `/proc/<pid>/stat` 第 22 字段 `starttime`（comm 可能含空格/括号，从最后一个 `)` 之后切）。
+/// 解析 `/proc/<pid>/stat` 第 22 字段 `starttime`（comm 可能含空格/括号，从最后一个 `）` 之后切）。
 /// 断开任务保存的进程身份（3FUI 持久化 `恢复进程ID/进程启动时间Utc/恢复输出大小KB`
 /// 的 Linux 硬化版；`pid/start_ticks/boot_id` 由引擎在进程启动时填写）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -345,7 +351,7 @@ pub type SavedProcessIdentity = RestoredProcess;
 // 端口：命令计划（生产实现：core::command::generate_plan 适配器）
 // ---------------------------------------------------------------------------
 
-/// 引擎要执行的单个命令阶段（等价于 Task 15 `command::GeneratedStage` 的引擎侧视图）。
+/// 引擎要执行的单个命令阶段（等价于 `command::GeneratedStage` 的引擎侧视图）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GeneratedStage {
     /// 阶段（复用 3FUI `命令行阶段` 枚举）。
@@ -366,9 +372,13 @@ pub struct GeneratedStage {
     pub needs_duration: bool,
     /// 阶段说明。
     pub note: String,
-    /// 需要任务结束时清理的临时文件（如 passlog 具体文件）。
+    /// 需要任务结束时清理的临时文件。
+    ///
+    /// 生产计划端口把任务帧服务器脚本(`.avs`/`.vpy`)登记在这里（见
+    /// `platform::engine_adapter`），引擎启动任务时还会在生成脚本后立即登记一次；
+    /// [`TempCleanup`] 去重，因此两条路径不会重复删除。
     pub temp_files: Vec<PathBuf>,
-    /// 需要按前缀族清理的临时产物（如 `ffmpegfreeui-rs-passlog-xxx`）。
+    /// 需要按前缀族清理的临时产物（前缀族接口保留给调用方/后续产物；引擎不做隐式匹配）。
     pub temp_prefixes: Vec<PathBuf>,
     /// 需要递归清理的临时目录。
     pub temp_dirs: Vec<PathBuf>,
@@ -384,7 +394,7 @@ impl GeneratedStage {
         }
     }
 
-    /// 由真实 `core::command::GeneratedStage`（Task 15）转换。
+    /// 由真实 `core::command::GeneratedStage`转换。
     ///
     /// 注意：`command` 侧的 argv **不含程序名**，`program` 是 [`crate::command::ProcessProgram`]
     /// 枚举；本引擎的 `program` 留空表示「按阶段自动选择配置里的 ffmpeg/ffprobe 路径」
@@ -471,7 +481,7 @@ pub trait PlanProvider: Send + Sync {
     fn update_programs(&self, _ffmpeg: &Path, _ffprobe: &Path) {}
 }
 
-/// 生产用计划提供者：直接调用 `core::command::generate_plan`（Task 15）。
+/// 生产用计划提供者：直接调用 `core::command::generate_plan`。
 ///
 /// 这是引擎端口与真实命令生成 API 的唯一转换点；`platform` 的 adapter 只需把
 /// `command::GeneratedStage` → 本文件 [`GeneratedStage`]（或直接复用本类型）。
@@ -551,23 +561,33 @@ impl TempCleanup {
         Self::default()
     }
 
-    /// 登记文件。
+    /// 登记文件（同一路径只登记一次：计划端口与引擎启动路径可能重复登记帧服务器脚本）。
     pub fn register_file(&mut self, path: impl Into<PathBuf>) {
-        self.files.push(path.into());
+        let path = path.into();
+        if !self.files.contains(&path) {
+            self.files.push(path);
+        }
     }
 
     /// 登记前缀族（删除父目录下以该前缀开头的条目）。
     pub fn register_prefix(&mut self, prefix: impl Into<PathBuf>) {
-        self.prefixes.push(prefix.into());
+        let prefix = prefix.into();
+        if !self.prefixes.contains(&prefix) {
+            self.prefixes.push(prefix);
+        }
     }
 
     /// 登记目录（递归删除）。
     pub fn register_dir(&mut self, dir: impl Into<PathBuf>) {
-        self.dirs.push(dir.into());
+        let dir = dir.into();
+        if !self.dirs.contains(&dir) {
+            self.dirs.push(dir);
+        }
     }
 
     /// 放弃清理职责（退出 `ShutdownMode::Detach` 用）：清空登记但不删除任何产物
-    /// （断开进程可能仍在写 passlog 等临时文件），随后 `Drop` 不会清理。
+    /// （断开进程可能仍在写 passlog、使用帧服务器脚本等临时文件），随后 `Drop` 不会清理；
+    /// 脚本残留由下次启动恢复时按任务 ID 与模板内容清理。
     pub fn forget(&mut self) {
         self.files.clear();
         self.prefixes.clear();
@@ -712,7 +732,7 @@ pub enum QueueCommand {
     },
     /// 用现成命令行添加任务（显式指定是否参与完成后自动调度）。
     ///
-    /// 3FUI `添加命令行任务(..., 参与自动调度)`：混流/合并传 `false`、
+    /// 3FUI `添加命令行任务（..., 参与自动调度）`：混流/合并传 `false`、
     /// Whisper 传 `true`；`AddCommandLine` 的 `schedule_after_completion`
     /// 默认取 `allow_auto_start`（等价 3FUI 双字段语义）。
     AddCommandLineTask {
@@ -729,18 +749,18 @@ pub enum QueueCommand {
         /// 完成后是否触发自动调度（3FUI `完成后自动调度队列`）。
         schedule_after_completion: bool,
     },
-    /// 从持久化文件恢复的任务（显式恢复入口；启动静默恢复在 `startup()` 内部完成）。
+    /// 从持久化文件恢复的任务（显式恢复入口；启动静默恢复在 `startup` 内部完成）。
     ///
     /// 与「添加任务」不同：保留原 `TaskId`、不触发自动调度、不自动开始；
     /// 引擎对「正在处理/已暂停」任务按 `saved_process` 校验 PID 身份：
     /// 存活 → 保留状态并标记断开；不存在/不匹配 → 改「已停止」。
-    /// 用 `persistence::QueueFile::to_tasks()` 的产出入参。
+    /// 用 `persistence::QueueFile::to_tasks` 的产出入参。
     RestoreTasks(Vec<crate::queue::Task>),
     /// 轮询断开任务（app 2s tick 调用）：进程消失/身份不匹配 → 已停止并广播。
     PollDisconnected,
     /// 请求全量任务快照（含预设/步骤/保存的进程身份；app 持久化用）。
     RequestTasksSnapshot,
-    /// 立即保存队列（app 退出前用；W3-6 才接线持久化实现）。
+    /// 立即保存队列（app 退出前用 才接线持久化实现）。
     SaveQueueNow,
     /// 手动开始（绕过并发上限；仅未处理任务生效）。
     Start(Vec<TaskId>),
@@ -1215,7 +1235,7 @@ impl EngineConfig {
     }
 }
 
-/// 3FUI 并发上限公式：`clamp(设置 + 1, 1, 10)`。
+/// 3FUI 并发上限公式：`clamp（设置 + 1, 1, 10）`。
 pub fn concurrency_limit(setting: u32) -> usize {
     let value = i64::from(setting) + 1;
     value.clamp(1, 10) as usize
@@ -1242,7 +1262,7 @@ impl QueueEngine {
 // 引擎内部：单所有者状态
 // ---------------------------------------------------------------------------
 
-/// 引擎退出模式（3FUI 退出流程的引擎侧映射；W3-4 app 生命周期用）。
+/// 引擎退出模式（3FUI 退出流程的引擎侧映射 app 生命周期用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownMode {
     /// 立即停止运行中的任务后退出（3FUI `退出时清除所有任务`）。
@@ -1309,10 +1329,10 @@ struct EngineState {
     /// 断开任务内部轮询的下次到期时间（3FUI 恢复监视器 1000/2000ms）。
     disconnect_poll_deadline: Instant,
     /// 持久化文件加载失败（坏 JSON/版本不符）：保留原文件，禁止自动覆盖/删除，
-    /// 自动保存跳过并等待人工处理（W3-4 可用 [`QueueEvent::QueueLoadFailed`] 提示）。
+    /// 自动保存跳过并等待人工处理（可用 [`QueueEvent::QueueLoadFailed`] 提示）。
     queue_load_error: Option<String>,
     /// 旧未处理任务缓存必须保留（迁移失败/坏旧缓存/合法空新文件）：
-    /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（W3-6 复核 Important）。
+    /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（复核 Important）。
     legacy_cache_keep: bool,
 }
 
@@ -1362,12 +1382,12 @@ impl EngineState {
             }
             self.pump_tasks();
             if self.shutdown.is_none() {
-                // W3-6：内部 2s 轮询断开任务（3FUI 恢复监视器；app 无需再调 PollDisconnected）。
+                // 内部 2s 轮询断开任务（3FUI 恢复监视器；app 无需再调 PollDisconnected）。
                 self.maybe_poll_disconnected();
                 self.process_schedule_requests();
                 self.check_completion_sound();
             }
-            // W3-6：500ms 去抖保存（结构/状态/进度脏标记；恢复期抑制）。
+            // 500ms 去抖保存（结构/状态/进度脏标记；恢复期抑制）。
             self.maybe_flush_queue_save();
             self.flush_events();
             if self.shutdown.is_some() && self.running.is_empty() {
@@ -1377,11 +1397,11 @@ impl EngineState {
         self.finish();
     }
 
-    /// 启动静默恢复（3FUI `FormMain_v6_Shown → 恢复持久化队列()`）：
+    /// 启动静默恢复（3FUI `FormMain_v6_Shown → 恢复持久化队列`）：
     ///
     /// - `QueueTasks.json` 存在 → 逐项恢复（保留 TaskId，不自动开始/调度；Running/Paused
-    ///   按 PID 身份判定断开/已停止），成功后删除旧未处理任务缓存（3FUI :204）；
-    /// - 无新文件 → 迁移旧 `QueuePendingTasks_v6.json`（3FUI :120,:209-213）后删旧文件；
+    ///   按 PID 身份判定断开/已停止），成功后删除旧未处理任务缓存(3FUI :204)；
+    /// - 无新文件 → 迁移旧 `QueuePendingTasks_v6.json`(3FUI :120,:209-213)后删旧文件；
     /// - 坏 JSON/版本不符 → **保留原文件**、发 [`QueueEvent::QueueLoadFailed`]、不阻塞启动，
     ///   且本会话禁止自动写盘（避免覆盖用户数据）。
     fn startup(&mut self) {
@@ -1396,7 +1416,7 @@ impl EngineState {
                 if count > 0 {
                     let disconnected = self.apply_restored_tasks(tasks);
                     restored_event = Some((count, disconnected));
-                    // 3FUI `恢复持久化队列()` 末尾：删除旧未处理任务缓存（新文件已确认有效）。
+                    // 3FUI `恢复持久化队列` 末尾：删除旧未处理任务缓存（新文件已确认有效）。
                     if let Err(error) = cache::delete_pending(&self.config.data) {
                         eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
                     }
@@ -1412,9 +1432,9 @@ impl EngineState {
             }
             Err(error) => {
                 let path = crate::queue::persistence::queue_file_path(&self.config.data);
-                // P1-A：坏文件已归档为 `.corrupt-*`（`Archived`）时，原数据已保留、目录可重写，
+                // 坏文件已归档为 `.corrupt-*`(`Archived`)时，原数据已保留、目录可重写，
                 // 因此**不**设置 `queue_load_error`（否则本会话永远不再保存）；下次去抖/退出保存
-                // 会重建主文件 + 备份。归档失败（`Corrupt`）或 IO 错误则保留原文件且暂停保存。
+                // 会重建主文件 + 备份。归档失败(`Corrupt`)或 IO 错误则保留原文件且暂停保存。
                 let recoverable =
                     matches!(error, crate::queue::persistence::PersistError::Archived(_));
                 if recoverable {
@@ -1475,7 +1495,7 @@ impl EngineState {
     /// 迁移旧 `QueuePendingTasks_v6.json`（3FUI `迁移旧未处理任务缓存`）：
     /// 转换成新格式任务列表并加入队列，返回是否发生迁移。
     ///
-    /// **删除旧缓存不在本函数内**：调用方（`startup`）先写新 `QueueTasks.json` 成功后再删，
+    /// **删除旧缓存不在本函数内**：调用方(`startup`)先写新 `QueueTasks.json` 成功后再删，
     /// 写失败保留旧缓存并置 `legacy_cache_keep`。坏旧缓存/版本不符同样保留原文件。
     fn migrate_legacy_pending_cache(&mut self) -> bool {
         let cache_data =
@@ -1514,10 +1534,10 @@ impl EngineState {
     fn finish(&mut self) {
         // 退出语义（3FUI「保留未执行/清除全部」的引擎侧映射）：
         // - WaitRunning（等待运行中的任务完成）：保存未处理任务缓存；
-        // - StopRunning（立即停止并退出）/ Detach：删除旧缓存（W3-6 起由持久化文件接管）。
+        // - StopRunning（立即停止并退出）/ Detach：删除旧缓存（起由持久化文件接管）。
         if self.legacy_cache_keep {
             // 迁移失败/坏旧缓存/新文件损坏：旧 `QueuePendingTasks_v6.json` 必须原样保留，
-            // 既不能用空队列覆盖（Wait 模式 save_pending），也不能无条件删除（Stop/Detach）。
+            // 既不能用空队列覆盖（Wait 模式 save_pending），也不能无条件删除(Stop/Detach)。
         } else {
             match self.shutdown {
                 Some(ShutdownMode::WaitRunning) => {
@@ -1542,7 +1562,7 @@ impl EngineState {
                 }
             }
         }
-        // W3-6：退出前立即保存队列（3FUI `FormClosing → 立即保存队列()`）；
+        // 退出前立即保存队列（3FUI `FormClosing → 立即保存队列`）
         // Detach 已在 `begin_detach` 保存（此处幂等；坏文件时保留原文件不覆盖）。
         self.queue_dirty = true;
         if let Err(error) = self.flush_queue_save() {
@@ -1582,7 +1602,7 @@ impl EngineState {
                 argv,
                 allow_auto_start,
             } => {
-                // 3FUI `添加命令行任务(..., 参与自动调度)`：`参与自动调度` 同时决定
+                // 3FUI `添加命令行任务（..., 参与自动调度）`：`参与自动调度` 同时决定
                 // `允许自动启动` 与 `完成后自动调度队列`（此处旧变体按同一值兜底）。
                 let schedule_after_completion = allow_auto_start;
                 self.add_command_line(
@@ -1709,7 +1729,7 @@ impl EngineState {
 
     /// 3FUI `应用自动开始任务设置`：全局开关 + 批量改未处理/已停止任务。
     ///
-    /// 触发补满的差异（Lead 审查 C）：3FUI 设置变更本身**不触发**补满；本项目为兼容既有
+    /// 触发补满的差异：3FUI 设置变更本身**不触发**补满；本项目为兼容既有
     /// app/测试（`SetAutoStart(true)` 后立即补满，旧引擎每 tick 补满），仅在
     /// **关闭→开启的转变**时请求一次 start=0 的调度；`true→true` 的设置重载不重复补满。
     fn apply_auto_start_setting(&mut self, enabled: bool) {
@@ -1842,7 +1862,7 @@ impl EngineState {
     /// 3FUI `应用任务名称混淆`（`功能/编码队列_v6.vb:76-85`）：
     /// - 默认：原样；
     /// - 喵化：逐字符替换为「喵」（长度与原文一致；3FUI `String.Length` 按 UTF-16 code unit
-    ///   计数，因此这里用 `encode_utf16().count()`，代理对算 2）；
+    ///   计数，因此这里用 `encode_utf16.count`，代理对算 2）；
     /// - 华强买瓜宇宙：随机取一句台词。
     fn apply_task_name_obfuscation(raw: &str, mode: TaskNameObfuscation) -> String {
         match mode {
@@ -1924,6 +1944,13 @@ impl EngineState {
     }
 
     fn remove_tasks(&mut self, ids: &[TaskId]) {
+        // 3FUI `释放资源`（`编码任务_v6.vb:878`，移除任务调用）删除帧服务器脚本；
+        // 这里同样只删内容与模板渲染一致的文件（用户文件不受影响）。
+        for task in self.tasks.iter() {
+            if ids.contains(&task.id) && task.can_remove() {
+                let _ = cleanup_task_frameserver_scripts(&self.config, task);
+            }
+        }
         let mut changed = false;
         self.tasks.retain(|task| {
             let should_remove = ids.contains(&task.id) && task.can_remove();
@@ -2049,10 +2076,10 @@ impl EngineState {
         self.mark_snapshot();
     }
 
-    /// 退出「断开」模式（[`ShutdownMode::Detach`]）：停止调度、停读管道、不杀子进程。
+    /// 退出「断开」模式([`ShutdownMode::Detach`])：停止调度、停读管道、不杀子进程。
     ///
     /// 运行中的子进程句柄会调用端口 [`ChildHandle::detach`]：实现返回 `true`（平台
-    /// adapter 已接管）时正常释放；返回 `false` 时引擎**保留句柄不析构**（`Box::leak`），
+    /// adapter 已接管）时正常释放；返回 `false` 时引擎**保留句柄不析构**(`Box::leak`)，
     /// 避免 `Drop` 里的兜底 `terminate_tree` 杀死进程。进程组保持，下次启动按
     /// `saved_process` 的 starttime/boot_id 判定「断开/已停止」。
     fn begin_detach(&mut self) {
@@ -2076,7 +2103,7 @@ impl EngineState {
             }
         }
         self.shutdown = Some(ShutdownMode::Detach);
-        // 3FUI `FormClosing → 立即保存队列()`：Detach 前立即保存（保留运行中状态的 restored 身份，
+        // 3FUI `FormClosing → 立即保存队列`：Detach 前立即保存（保留运行中状态的 restored 身份，
         // 下次启动按 PID starttime+boot_id 恢复为断开）；非法文件时不覆盖原文件。
         self.queue_dirty = true;
         if let Err(error) = self.flush_queue_save() {
@@ -2085,7 +2112,7 @@ impl EngineState {
         self.mark_snapshot();
     }
 
-    // ---- 调度（3FUI 编码队列_v6.vb:590-695 公平调度 C2）----
+    // ---- 调度（3FUI 编码队列_v6.vb:590-695 公平调度）----
 
     /// 3FUI `请求自动调度`：记录起始索引，由主循环统一消费（不递归、不在命令处理中直接调度）。
     fn request_schedule(&mut self, start_index: usize) {
@@ -2114,10 +2141,10 @@ impl EngineState {
         }
     }
 
-    /// 3FUI 6.6.0 `调度待启动任务(起始索引)`：先扫 `[start, N)`，仍有空槽再回绕 `[0, start)`。
+    /// 3FUI 6.6.0 `调度待启动任务（起始索引）`：先扫 `[start, N)`，仍有空槽再回绕 `[0, start)`。
     ///
-    /// 6.6.0 语义（P3-F 回归）：只有「未处理 + 允许自动启动 + 未实际开始 + 未执行」的任务可被
-    /// 自动启动——**已停止（Stopped）任务即使 `allow_auto_start=true` 也不会被重置重启**。
+    /// 6.6.0 语义（回归）：只有「未处理 + 允许自动启动 + 未实际开始 + 未执行」的任务可被
+    /// 自动启动——**已停止(Stopped)任务即使 `allow_auto_start=true` 也不会被重置重启**。
     /// 「等待停止清理后调度起始索引」在「并发位已满且仍有待启动任务」或「本轮没有启动任何
     /// 任务」且存在「已停止但仍执行（停止清理中）」任务时记录，待其收尾后从记录位置继续。
     fn schedule_from(&mut self, start_index: usize) {
@@ -2188,7 +2215,7 @@ impl EngineState {
 
     /// 任务结束后的调度起点（3FUI 6.6.0 `异步执行任务` 收尾逻辑）：
     ///
-    /// - 停止请求（`结束执行()` 返回 true）：只继续此前因并发位不足记录的等待清理起点，
+    /// - 停止请求（`结束执行` 返回 true）：只继续此前因并发位不足记录的等待清理起点，
     ///   并清空记录；**停止本身不推进队列**，且不受 `完成后自动调度队列` 门控；
     /// - 自然结束：从完成任务位置（`IndexOf(task)`）继续；`完成后自动调度队列=false` 不触发。
     ///
@@ -2228,6 +2255,9 @@ impl EngineState {
         if !self.tasks[index].can_start() {
             return false;
         }
+        // 任务级临时产物登记器提前创建：帧服务器脚本在任务开始时写出，任何后续启动失败
+        // （生成失败/计划生成失败/执行令牌失效）都必须回滚，不能留下脚本残留。
+        let mut cleanup = TempCleanup::new();
         if let Ok(metadata) = fs::metadata(&self.tasks[index].input) {
             self.tasks[index].input_size = metadata.len();
         }
@@ -2256,14 +2286,19 @@ impl EngineState {
         if let Some(preset) = preset {
             let input = self.tasks[index].input.clone();
             let base_dir = frame_server_template_base_dir(&self.config.work_dir);
-            if let Err(error) = crate::command::frameserver::generate_frameserver_scripts(
+            match crate::command::frameserver::generate_frameserver_scripts(
                 &preset,
                 &input,
                 self.tasks[index].id.as_str(),
                 &base_dir,
             ) {
-                self.fail_to_start(index, error.to_string());
-                return false;
+                // 3FUI `编码任务_v6.vb:541,922-928`：任务结束（成功/失败/停止）删除本任务脚本。
+                // 生成成功后立即登记到任务级清理器；启动中途失败时由 `cleanup` 的 `Drop` 回滚。
+                Ok(scripts) => register_frameserver_scripts(&mut cleanup, &scripts),
+                Err(error) => {
+                    self.fail_to_start(index, error.to_string());
+                    return false;
+                }
             }
         }
         let output_preexisted =
@@ -2295,7 +2330,6 @@ impl EngineState {
             self.completion_had_error = false;
         }
         self.completion_pending = true;
-        let mut cleanup = TempCleanup::new();
         register_plan_temp(&mut cleanup, &plan_stages);
         let display_name = self.tasks[index].display_name();
         self.tasks[index]
@@ -2880,7 +2914,7 @@ impl EngineState {
     /// - 输出等于输入时不动；
     /// - 三态：0=回收站（Linux 用 `gio trash`，不可用时回退永久删除并记录）、
     ///   1=永久删除、2=什么都不做；
-    /// - 附加保护：只删除本任务本次创建的输出（Spec §13）。
+    /// - 附加保护：只删除本任务本次创建的输出。
     fn cleanup_failed_output(&mut self, index: usize, runtime: &RunningTask, outcome: TaskOutcome) {
         let action = self.config.failed_output_delete;
         if action == FailedOutputDelete::DoNothing || runtime.output_preexisted {
@@ -2938,9 +2972,9 @@ impl EngineState {
         }
     }
 
-    // ---- 恢复 / 断开（C1；3FUI `检查恢复进程` 的 Linux 硬化版）----
+    // ---- 恢复 / 断开（3FUI `检查恢复进程` 的 Linux 硬化版）----
 
-    /// 记录当前进程身份（starttime + boot_id）到 `task.saved_process`（持久化 `恢复进程ID`）。
+    /// 记录当前进程身份(starttime + boot_id)到 `task.saved_process`（持久化 `恢复进程ID`）。
     fn record_process_identity(&mut self, index: usize, pid: u32) {
         let output_kb = self.tasks[index].progress.size_kb;
         self.tasks[index].saved_process =
@@ -3013,6 +3047,17 @@ impl EngineState {
                 task.saved_process = None;
                 task.disconnected = false;
             }
+            // Detach 退出时保留的帧服务器脚本：进程已结束/不存在的任务可直接清理；
+            // 仍存活（断开）任务的脚本留给运行中进程，待其结束/停止/移除时清理。
+            if !task.disconnected {
+                let removed = cleanup_task_frameserver_scripts(&self.config, &task);
+                if removed > 0 {
+                    task.log.append_system(
+                        "",
+                        format!("[ffmpegfreeui-rs] 已清理 {removed} 个帧服务器脚本"),
+                    );
+                }
+            }
             self.tasks.push(task);
         }
         self.queue_dirty = true;
@@ -3020,7 +3065,7 @@ impl EngineState {
     }
 
     /// 恢复持久化队列（[`QueueCommand::RestoreTasks`] 命令入口）：恢复期抑制写盘，
-    /// 完成后广播 [`QueueEvent::Restored`]（startup 静默恢复走 `startup()`）。
+    /// 完成后广播 [`QueueEvent::Restored`]（startup 静默恢复走 `startup`）。
     fn restore_tasks(&mut self, tasks: Vec<Task>) {
         self.restoring = true;
         let restored_count = tasks.len();
@@ -3054,6 +3099,7 @@ impl EngineState {
                 continue;
             }
             self.tasks[index].clear_disconnected();
+            self.cleanup_disconnected_frameserver_scripts(index);
             self.notify_updated(&id);
             let _ = self
                 .event_tx
@@ -3197,6 +3243,24 @@ impl EngineState {
             self.config.stop_grace,
             |saved| !self.process_identity_matches(saved),
         );
+        // t21-e 安全语义：终止返回错误且进程身份仍匹配（进程很可能仍在运行）时，不置
+        // 「已停止」、不清理帧服务器脚本，保持断开态等待下次停止/轮询自然结束；
+        // 否则会误删运行中进程正在使用的 `.avs/.vpy`（不删除仍被使用的文件）。
+        if let Err(error) = &signal_result {
+            if self.process_identity_matches(&process) {
+                self.tasks[index].log.append(
+                    &stage_name,
+                    format!(
+                        "[ffmpegfreeui-rs] 停止失败（进程仍在运行，保留帧服务器脚本）：{error}"
+                    ),
+                    true,
+                );
+                self.notify_updated(&id);
+                self.emit_task_log_snapshot(index);
+                self.mark_snapshot();
+                return;
+            }
+        }
         // 3FUI `停止并报告是否停止执行`：先终止恢复进程，再记「正在停止任务」，手动停止置状态。
         self.tasks[index]
             .log
@@ -3209,6 +3273,7 @@ impl EngineState {
             }
         }
         self.tasks[index].clear_disconnected();
+        self.cleanup_disconnected_frameserver_scripts(index);
         self.tasks[index]
             .log
             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
@@ -3231,12 +3296,24 @@ impl EngineState {
         }
         let id = self.tasks[index].id.clone();
         self.tasks[index].clear_disconnected();
+        self.cleanup_disconnected_frameserver_scripts(index);
         self.notify_updated(&id);
         let _ = self.event_tx.send(QueueEvent::TaskDisconnected { id });
         self.mark_snapshot();
     }
 
-    /// 立即保存队列（W3-4 退出前「立即保存」；写 `QueueTasks.json` 后应答 [`QueueEvent::QueueSaved`]）。
+    /// 断开任务结束时清理残留帧服务器脚本（进程消失/停止/移除后不再需要脚本）。
+    fn cleanup_disconnected_frameserver_scripts(&mut self, index: usize) {
+        let removed = cleanup_task_frameserver_scripts(&self.config, &self.tasks[index]);
+        if removed > 0 {
+            self.tasks[index].log.append_system(
+                "",
+                format!("[ffmpegfreeui-rs] 已清理 {removed} 个帧服务器脚本"),
+            );
+        }
+    }
+
+    /// 立即保存队列（退出前「立即保存」；写 `QueueTasks.json` 后应答 [`QueueEvent::QueueSaved`]）。
     fn save_queue_now(&mut self) {
         let path = crate::queue::persistence::queue_file_path(&self.config.data);
         self.queue_dirty = true;
@@ -3244,7 +3321,7 @@ impl EngineState {
         let _ = self.event_tx.send(QueueEvent::QueueSaved { path, error });
     }
 
-    /// 立即写盘（W3-6 500ms 去抖保存/恢复后保存/退出前保存的统一落点）。
+    /// 立即写盘（500ms 去抖保存/恢复后保存/退出前保存的统一落点）。
     fn flush_queue_save(&mut self) -> Result<(), String> {
         // 坏文件/版本不符：保留原文件，禁止自动覆盖/删除（本会话暂停保存，需重启/手工修复）。
         if let Some(error) = &self.queue_load_error {
@@ -3358,7 +3435,7 @@ impl EngineState {
             .log
             .append_system(&stage_name, "[ffmpegfreeui-rs] 正在停止任务");
         let was_executing = self.tasks[index].request_stop();
-        // Spec §13：手动停止后关闭自动开始，避免被自动调度重新启动。
+        // ：手动停止后关闭自动开始，避免被自动调度重新启动。
         self.tasks[index].allow_auto_start = false;
         if let Some(step) = self.tasks[index].current_step_mut() {
             if step.state == StepState::Running {
@@ -3389,7 +3466,7 @@ impl EngineState {
 
     fn mark_snapshot(&mut self) {
         self.snapshot_dirty = true;
-        // W3-6：队列结构/状态变化标脏（500ms 去抖保存的骨架；进度/日志不标脏）。
+        // 队列结构/状态变化标脏（500ms 去抖保存的骨架；进度/日志不标脏）。
         self.queue_dirty = true;
     }
 
@@ -3406,7 +3483,7 @@ impl EngineState {
         let _ = self.event_tx.send(QueueEvent::TaskUpdated(id.clone()));
     }
 
-    /// 立即把任务当前日志作为**全量重建**事件发给 UI（`reset=true`）。
+    /// 立即把任务当前日志作为**全量重建**事件发给 UI(`reset=true`)。
     ///
     /// 断开任务没有子进程/`running` 泵（不在 `pump_task` 的增量发送链里），其暂停/恢复/停止
     /// 日志必须显式推送；全量重建与 3FUI 日志窗口「版本变化即重建」语义一致（日志量小）。
@@ -3455,7 +3532,38 @@ fn frame_server_template_base_dir(work_dir: &Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 把任务开始时生成的帧服务器脚本登记到任务级清理器
+/// （3FUI `编码任务_v6.vb:541,922-928`：任务结束/失败/停止时删除脚本）。
+fn register_frameserver_scripts(
+    cleanup: &mut TempCleanup,
+    scripts: &[crate::command::frameserver::FrameserverScript],
+) {
+    for script in scripts {
+        cleanup.register_file(script.path.clone());
+    }
+}
+
+/// 清理单个任务残留的帧服务器脚本（Detach 后下次恢复 / 断开任务结束/停止/移除时）。
+///
+/// 只删除内容与当前模板渲染结果完全一致的文件（证明是本项目为该任务生成的脚本）；
+/// 模板缺失/被修改、文件内容不同（用户文件）一律保留，返回删除数量。
+fn cleanup_task_frameserver_scripts(config: &EngineConfig, task: &Task) -> usize {
+    let Some(preset) = task.preset.as_ref() else {
+        return 0;
+    };
+    let base_dir = frame_server_template_base_dir(&config.work_dir);
+    crate::command::frameserver::cleanup_generated_scripts(
+        preset,
+        &task.input,
+        task.id.as_str(),
+        &base_dir,
+    )
+}
+
 /// 把计划里声明的临时产物登记到任务级清理器。
+///
+/// 生产计划端口(`platform::engine_adapter`)会把帧服务器脚本放进 `temp_files`；
+/// 引擎启动时已按真实生成结果登记同一路径，[`TempCleanup`] 去重后不会重复删除。
 fn register_plan_temp(cleanup: &mut TempCleanup, stages: &[GeneratedStage]) {
     for stage in stages {
         for file in &stage.temp_files {
@@ -3527,7 +3635,7 @@ fn parse_probe_duration(output_cache: &[String]) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// 单测：C2 公平调度 + 断开/恢复/Detach（W3-2；三层测试都放在本文件内以遵守写作用域）
+// 单测： 公平调度 + 断开/恢复/Detach（三层测试都放在本文件内以遵守写作用域）
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, unix))]
@@ -3768,7 +3876,7 @@ mod tests {
         (task, token)
     }
 
-    // ---------------- C2：公平调度（单元） ----------------
+    // ---------------- ：公平调度（单元） ----------------
 
     #[test]
     fn schedule_from_prefers_completion_position_then_wraps() {
@@ -3785,10 +3893,10 @@ mod tests {
         assert_eq!(state.running.len(), 3);
     }
 
-    /// P3-F（3FUI 6.6.0 D1）：**已停止（Stopped）任务不会被自动启动**。
+    /// 3FUI 6.6.0：**已停止(Stopped)任务不会被自动启动**。
     ///
     /// 6.6.0 `可自动开始` 收敛为「仅未处理」；已停止任务即使 `allow_auto_start=true`
-    /// （旧文件/外部构造）也不会被 reset 重启。本项目 Spec §13 手动停止已清 allow，
+    /// （旧文件/外部构造）也不会被 reset 重启。本项目 手动停止已清 allow
     /// 本用例覆盖更宽的回归边界。
     #[test]
     fn schedule_from_never_auto_starts_stopped_tasks() {
@@ -3805,7 +3913,7 @@ mod tests {
         assert!(!state.tasks[1].is_executing());
     }
 
-    /// P3-F（3FUI 6.6.0 `等待停止清理后调度起始索引`）：并发位满且存在停止清理中任务时
+    /// 3FUI 6.6.0 `等待停止清理后调度起始索引`：并发位满且存在停止清理中任务时
     /// 记录本次扫描起点；该任务收尾（结束执行）后从记录索引继续调度。
     #[test]
     fn waiting_cleanup_start_is_recorded_and_continues_after_stop() {
@@ -3816,7 +3924,7 @@ mod tests {
         assert!(running_token.is_valid());
         let (stopped, stopped_token) = stopped_cleaning_task(&dir, "B");
         state.tasks = vec![running, stopped, auto_task(&dir, "C")];
-        // 并发位已满 + 存在停止清理中任务 → 记录扫描起点（6.6.0）。
+        // 并发位已满 + 存在停止清理中任务 → 记录扫描起点(6.6.0)。
         state.schedule_from(1);
         assert_eq!(state.waiting_cleanup_start, Some(1));
         assert_eq!(runner.spawn_count(), 0);
@@ -3851,7 +3959,7 @@ mod tests {
         assert_eq!(state.tasks[2].state, TaskState::Pending);
     }
 
-    /// P3-F（6.6.0 `异步执行任务` 收尾调度语义）：
+    /// 6.6.0 `异步执行任务` 收尾调度语义：
     /// - 停止本身不推进队列（无记录索引 → 不调度）；
     /// - 停止继续此前记录的等待清理索引，且不受 `完成后自动调度队列` 门控；
     /// - 自然结束从完成任务下标继续；`完成后自动调度队列=false` 不触发。
@@ -3883,7 +3991,7 @@ mod tests {
         );
     }
 
-    /// P3-F（6.6.0 `重置`）：重置后「允许自动启动」受全局自动开始设置约束
+    /// 6.6.0 `重置`：重置后「允许自动启动」受全局自动开始设置约束
     /// （`允许自动启动 = 允许自动启动 AndAlso 自动开始任务选项 = 0`）。
     #[test]
     fn reset_respects_global_auto_start_setting() {
@@ -3917,7 +4025,7 @@ mod tests {
         assert!(state.tasks[0].allow_auto_start);
     }
 
-    /// P3-F：完成提示忙碌判定不再包含「已停止 + 可自动开始」（6.6.0 条件收敛）。
+    /// 完成提示忙碌判定不再包含「已停止 + 可自动开始」（6.6.0 条件收敛）。
     #[test]
     fn completion_prompt_ignores_stopped_tasks() {
         let dir = TempDir::new("completion-stopped");
@@ -4237,6 +4345,138 @@ mod tests {
         QueueEngine::start(config)
     }
 
+    /// 使用自定义计划端口启动引擎（预设任务 + `sh -c` 假 ffmpeg 用）。
+    fn start_engine_with_planner(
+        dir: &TempDir,
+        runner: Arc<dyn ProcessRunner>,
+        planner: Arc<dyn PlanProvider>,
+        concurrency_setting: u32,
+        process_control: Arc<dyn ProcessControl>,
+    ) -> (Sender<QueueCommand>, Receiver<QueueEvent>) {
+        let config = EngineConfig::new(runner, planner, data(dir))
+            .with_tick(Duration::from_millis(5))
+            .with_concurrency_setting(concurrency_setting)
+            .with_programs("sh", "sh")
+            .with_process_control(process_control);
+        QueueEngine::start(config)
+    }
+
+    /// shell 假 ffmpeg：用 `sh -c <脚本>` 模拟真实 ffmpeg 的完成/失败/长跑行为。
+    struct ShellPlanner {
+        script: String,
+    }
+
+    impl ShellPlanner {
+        fn new(script: impl Into<String>) -> Self {
+            Self {
+                script: script.into(),
+            }
+        }
+    }
+
+    impl PlanProvider for ShellPlanner {
+        fn plan(
+            &self,
+            _preset: &PresetV6,
+            _input: &Path,
+            _output: &Path,
+            _media_duration_seconds: Option<f64>,
+        ) -> CommandPlan {
+            let mut stage =
+                GeneratedStage::new(CommandStage::NormalSingle, format!("-c {}", self.script));
+            // program 留空 → 引擎使用配置的 ffmpeg 路径（测试配置为 `sh`）。
+            stage.argv = vec!["-c".to_owned(), self.script.clone()];
+            CommandPlan::new(vec![stage])
+        }
+
+        fn probe_duration(&self, _input: &Path) -> GeneratedStage {
+            let mut stage = GeneratedStage::new(CommandStage::ProbeDuration, "probe");
+            stage.program = PathBuf::from("fake-ffprobe");
+            stage.argv = vec!["probe".to_owned()];
+            stage
+        }
+    }
+
+    fn write_avs_template(dir: &TempDir) -> PathBuf {
+        let template = dir.path().join("template.avs");
+        fs::write(&template, "FFVideoSource(\"<FilePath>\")").expect("写 AVS 模板");
+        template
+    }
+
+    /// 启用 AviSynth 帧服务器的预设（绝对模板路径，任务开始写 `<输入>.<任务ID>.avs`）。
+    fn frameserver_preset(template: &Path) -> PresetV6 {
+        PresetV6 {
+            frameserver_use_avisynth: true,
+            frameserver_avs_script: template.to_string_lossy().into_owned(),
+            ..PresetV6::default()
+        }
+    }
+
+    fn add_preset_task(
+        tx: &Sender<QueueCommand>,
+        name: &str,
+        input: &Path,
+        output: &Path,
+        preset: PresetV6,
+    ) {
+        tx.send(QueueCommand::AddPreset {
+            name: name.to_owned(),
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            output_auto_named: false,
+            preset: Box::new(preset),
+            allow_auto_start: true,
+        })
+        .expect("发送 AddPreset");
+    }
+
+    /// 添加不自动启动的预设任务（仅入队，便于直接测试移除等管理命令）。
+    fn add_preset_task_no_auto(
+        tx: &Sender<QueueCommand>,
+        name: &str,
+        input: &Path,
+        output: &Path,
+        preset: PresetV6,
+    ) {
+        tx.send(QueueCommand::AddPreset {
+            name: name.to_owned(),
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            output_auto_named: false,
+            preset: Box::new(preset),
+            allow_auto_start: false,
+        })
+        .expect("发送 AddPreset(不自动启动)");
+    }
+
+    /// 输入目录里本任务生成的 `.avs` 脚本（排除模板本身）。
+    fn generated_avs_scripts(dir: &TempDir) -> Vec<PathBuf> {
+        let template = dir.path().join("template.avs");
+        fs::read_dir(dir.path())
+            .expect("读输入目录")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "avs")
+                    && path.as_path() != template.as_path()
+            })
+            .collect()
+    }
+
+    /// 等待任务生成帧服务器脚本（先证明生成确实发生，结束时再断言无残留）。
+    fn wait_generated_avs(dir: &TempDir, timeout: Duration) -> PathBuf {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(path) = generated_avs_scripts(dir).into_iter().next() {
+                return path;
+            }
+            if Instant::now() >= deadline {
+                panic!("等待任务生成的帧服务器脚本超时");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn queue_file_path(dir: &TempDir) -> PathBuf {
         crate::queue::persistence::queue_file_path(&data(dir))
     }
@@ -4248,7 +4488,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// 目录内 P1-A 坏文件归档（`<file>.corrupt-*`）路径。
+    /// 目录内坏文件归档(`<file>.corrupt-*`)路径。
     fn find_corrupt_archive(dir: &TempDir) -> Option<PathBuf> {
         let entries = fs::read_dir(dir.path()).ok()?;
         entries
@@ -4375,7 +4615,7 @@ mod tests {
             .clone()
     }
 
-    // ---------------- C2：公平调度（引擎线程行为） ----------------
+    // ---------------- ：公平调度（引擎线程行为） ----------------
 
     #[test]
     fn add_from_idle_queue_schedules_from_new_task_index() {
@@ -4392,7 +4632,7 @@ mod tests {
         wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
             tasks.len() == 1 && tasks[0].state == TaskState::Pending
         });
-        // B 允许自动开始：空闲队列添加 → 从新任务下标（1）开始调度（A 被回绕跳过）。
+        // B 允许自动开始：空闲队列添加 → 从新任务下标(1)开始调度（A 被回绕跳过）。
         add_command_task(&tx, "B", "sleep 0.05", true, true);
         let tasks = wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
             tasks.len() == 2
@@ -4484,7 +4724,7 @@ mod tests {
         });
         // 队列忙时添加 B：不触发补满，B 保持未处理。
         add_command_task(&tx, "B", "sleep 0.05", true, true);
-        // A 自然结束 → 从 A 的下标（0）继续调度 → B 启动。
+        // A 自然结束 → 从 A 的下标(0)继续调度 → B 启动。
         wait_snapshot(&rx, Duration::from_secs(8), |tasks| {
             tasks.len() == 2 && tasks.iter().all(|task| task.state == TaskState::Completed)
         });
@@ -4640,7 +4880,7 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    // ---------------- C1：恢复 / 断开 / Detach ----------------
+    // ---------------- ：恢复 / 断开 / Detach ----------------
 
     /// 启动一个测试用真实 `sleep` 进程（独立进程组，便于进程组信号测试）。
     fn spawn_sleep() -> std::process::Child {
@@ -4948,7 +5188,7 @@ mod tests {
 
     #[test]
     fn detach_default_child_handle_is_not_dropped() {
-        /// 记录 Drop 的假子进程（默认 `ChildHandle::detach()` 返回 false 的路径）。
+        /// 记录 Drop 的假子进程（默认 `ChildHandle::detach` 返回 false 的路径）。
         struct ProbeChild {
             dropped: Arc<AtomicBool>,
             stdout_rx: Receiver<LineEvent>,
@@ -5020,14 +5260,20 @@ mod tests {
         );
     }
 
-    /// 注入 fake `ProcessControl`：验证 PID 身份校验（starttime/boot_id）与信号端口可注入。
+    /// 注入 fake `ProcessControl`：验证 PID 身份校验(starttime/boot_id)与信号端口可注入。
     #[derive(Default)]
     struct FakeControl {
         identities: Mutex<HashMap<u32, ProcessIdentity>>,
         signals: Mutex<Vec<(u32, &'static str)>>,
+        /// 注入 `signal_group` 失败（用于验证「终止失败时保留脚本」的安全语义）。
+        fail_signals: AtomicBool,
     }
 
     impl FakeControl {
+        fn set_fail_signals(&self, fail: bool) {
+            self.fail_signals.store(fail, Ordering::SeqCst);
+        }
+
         fn set_identity(&self, identity: ProcessIdentity) {
             self.identities
                 .lock()
@@ -5058,6 +5304,9 @@ mod tests {
                 .lock()
                 .expect("signal 锁")
                 .push((pgid, signal.name()));
+            if self.fail_signals.load(Ordering::SeqCst) {
+                return Err(ProcessError::Operation("注入的信号失败".to_owned()));
+            }
             // 测试语义：SIGKILL 后进程消失，使停止宽限轮询立即结束。
             if signal == ProcessSignal::Kill {
                 self.identities.lock().expect("identity 锁").remove(&pgid);
@@ -5127,7 +5376,7 @@ mod tests {
         assert!(!reused_summary.disconnected);
         assert_eq!(reused_summary.pid, None);
 
-        // 暂停/恢复断开任务：只发进程组信号（SIGSTOP/SIGCONT），不重接管道。
+        // 暂停/恢复断开任务：只发进程组信号(SIGSTOP/SIGCONT)，不重接管道。
         tx.send(QueueCommand::Pause(vec![alive_summary.id.clone()]))
             .expect("发送 Pause");
         wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
@@ -5220,7 +5469,7 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].name, "待保存");
 
-        // 立即保存 → QueueTasks.json 可被 W3-1 `load_queue` 读回。
+        // 立即保存 → QueueTasks.json 可被 `load_queue` 读回。
         tx.send(QueueCommand::SaveQueueNow)
             .expect("发送 SaveQueueNow");
         let event = wait_event(&rx, Duration::from_secs(3), |event| {
@@ -5243,7 +5492,7 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    // ---------------- W3-6：持久化集成（静默恢复/去抖保存/内部轮询/Detach 保存）----------------
+    // ---------------- ：持久化集成（静默恢复/去抖保存/内部轮询/Detach 保存）----------------
 
     #[test]
     fn startup_restores_queue_file_matrix() {
@@ -5368,7 +5617,7 @@ mod tests {
             error.contains("原文件已保留在"),
             "聚合错误需包含归档路径：{error}"
         );
-        // P1-A：坏文件被归档为 `.corrupt-*`（原始字节保留），主文件位置已释放。
+        // 坏文件被归档为 `.corrupt-*`（原始字节保留），主文件位置已释放。
         assert!(!path.is_file(), "坏主文件应已归档移走");
         let archive = find_corrupt_archive(&dir).expect("应存在 .corrupt-* 归档");
         assert_eq!(fs::read(&archive).expect("读取归档"), bad);
@@ -5433,7 +5682,7 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    /// P1-A：保存 IO 异常（只读数据目录）→ `SaveQueueNow` 返回错误应答，不 panic、
+    /// 保存 IO 异常（只读数据目录）→ `SaveQueueNow` 返回错误应答，不 panic、
     /// 内存队列不变、既有持久化文件不被破坏。
     #[test]
     #[cfg(unix)]
@@ -5487,7 +5736,7 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    /// P1-A：坏文件**归档失败**（只读目录）→ `PersistError::Corrupt` → 本会话暂停保存，
+    /// 坏文件**归档失败**（只读目录）→ `PersistError::Corrupt` → 本会话暂停保存，
     /// 原文件保留原位；`QueueLoadFailed` 错误文本可展示。
     #[test]
     #[cfg(unix)]
@@ -5876,7 +6125,7 @@ mod tests {
         assert!(identity.start_ticks > 0, "必须保存 starttime 防 PID 复用");
         assert!(!identity.boot_id.is_empty(), "必须保存 boot_id");
 
-        // 重启恢复矩阵（E2E）：同一数据目录第二次启动 → 按 PID 身份恢复为「断开」。
+        // 重启恢复矩阵(E2E)：同一数据目录第二次启动 → 按 PID 身份恢复为「断开」。
         let (tx2, rx2) = start_engine(
             &dir,
             Arc::new(ShRunner::default()),
@@ -5956,7 +6205,7 @@ mod tests {
         assert_eq!(saved[0].state, TaskState::Pending);
     }
 
-    // ---------------- W3-2 审查修复（A/C/D/F）：身份硬化 / 自动开始转变 / 断开日志事件 ----------------
+    // ---------------- 身份硬化 / 自动开始转变 / 断开日志事件 ----------------
 
     #[test]
     fn zero_identity_disconnected_commands_do_not_signal() {
@@ -6101,7 +6350,7 @@ mod tests {
         assert_eq!(state.tasks[0].state, TaskState::Running);
     }
 
-    // ---------------- W3-6 复核修复（第二轮）：旧缓存保留 / 空队列文件 / 迁移写失败 ----------------
+    // ---------------- 复核修复（第二轮）：旧缓存保留 / 空队列文件 / 迁移写失败 ----------------
 
     /// 坏旧未处理缓存：迁移失败必须保留原文件，Wait/Stop 退出都不得删除或覆写。
     #[test]
@@ -6379,7 +6628,7 @@ mod tests {
         );
     }
 
-    /// 环境允许时验证 taskset 真的把新子进程绑定到当前进程允许的 CPU（审查修复 §10）。
+    /// 环境允许时验证 taskset 真的把新子进程绑定到当前进程允许的 CPU（修复 §10）。
     #[test]
     fn processor_affinity_actually_binds_child_to_allowed_cpu() {
         let self_pid = std::process::id().to_string();
@@ -6435,6 +6684,378 @@ mod tests {
             allowed,
             cpu.to_string(),
             "子进程 Cpus_allowed_list 应只剩目标 CPU {cpu}"
+        );
+    }
+
+    // ---------------- t12：帧服务器脚本清理（假 ffmpeg runner） ----------------
+
+    /// 任务正常完成/失败/手动停止后，本任务生成的 avs 脚本必须被删除
+    /// （3FUI `编码任务_v6.vb:541,922-928`）。
+    #[test]
+    fn frameserver_scripts_removed_after_completed_failed_and_stopped() {
+        for (tag, script, expected_state) in [
+            ("completed", "sleep 0.5; true", TaskState::Completed),
+            ("failed", "sleep 0.5; exit 1", TaskState::Error),
+            ("stopped", "sleep 30", TaskState::Stopped),
+        ] {
+            let dir = TempDir::new(&format!("frameserver-{tag}"));
+            let template = write_avs_template(&dir);
+            let input = dir.path().join("in.mp4");
+            fs::write(&input, b"x").expect("写输入");
+            let output = dir.path().join("out.mkv");
+            let runner = Arc::new(ShRunner::default());
+            let planner: Arc<dyn PlanProvider> = Arc::new(ShellPlanner::new(script));
+            let (tx, rx) = start_engine_with_planner(
+                &dir,
+                runner.clone(),
+                planner,
+                0,
+                Arc::new(SystemProcessControl::new()),
+            );
+            add_preset_task(
+                &tx,
+                "帧服务器清理",
+                &input,
+                &output,
+                frameserver_preset(&template),
+            );
+            let tasks = wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
+                tasks.len() == 1 && tasks[0].state == TaskState::Running
+            });
+            // 任务开始即生成脚本（生成发生在 spawn 之前）。
+            let script_path = wait_generated_avs(&dir, Duration::from_secs(2));
+            assert!(script_path.is_file(), "任务运行期间脚本应存在");
+            if expected_state == TaskState::Stopped {
+                tx.send(QueueCommand::Stop(vec![tasks[0].id.clone()]))
+                    .expect("发送 Stop");
+            }
+            wait_snapshot(&rx, Duration::from_secs(10), |tasks| {
+                tasks.len() == 1 && tasks[0].state == expected_state
+            });
+            assert!(
+                generated_avs_scripts(&dir).is_empty(),
+                "{tag}：任务结束后不得残留帧服务器脚本"
+            );
+            shutdown(&tx, &rx);
+            // Stop 已终止进程组；这里兜底清理残留 sleep。
+            for pid in runner.pids() {
+                let _ = kill_command(pid, "KILL");
+            }
+        }
+    }
+
+    /// 退出 Detach 时运行中任务的帧服务器脚本不得删除（保持 detach 语义）。
+    #[test]
+    fn detach_keeps_running_frameserver_scripts() {
+        let dir = TempDir::new("frameserver-detach");
+        let template = write_avs_template(&dir);
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let output = dir.path().join("out.mkv");
+        let runner = Arc::new(ShRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(ShellPlanner::new("sleep 30"));
+        let (tx, rx) = start_engine_with_planner(
+            &dir,
+            runner.clone(),
+            planner,
+            0,
+            Arc::new(SystemProcessControl::new()),
+        );
+        add_preset_task(
+            &tx,
+            "Detach脚本",
+            &input,
+            &output,
+            frameserver_preset(&template),
+        );
+        wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Running
+        });
+        let script_path = wait_generated_avs(&dir, Duration::from_secs(2));
+        tx.send(QueueCommand::Detach).expect("发送 Detach");
+        wait_finished(&rx);
+        assert!(
+            script_path.exists(),
+            "Detach 不得删除运行中任务正在使用的帧服务器脚本"
+        );
+        // 兜底杀掉仍运行的 sleep（ShChild 已 detach/泄漏，不影响本断言）。
+        for pid in runner.pids() {
+            let _ = kill_command(pid, "KILL");
+        }
+    }
+
+    /// Detach 后下次恢复：进程已结束的任务按模板内容清理残留脚本；用户文件不受影响。
+    #[test]
+    fn restore_cleans_leftover_frameserver_scripts_for_stopped_process() {
+        let dir = TempDir::new("frameserver-restore");
+        let template = write_avs_template(&dir);
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let output = dir.path().join("out.mkv");
+        let task_id = TaskId::from_string("restore-script-task");
+
+        // 模拟上次 Detach 留下的脚本：内容与模板渲染一致（本项目生成）。
+        let script_path = dir.path().join(format!("in.{task_id}.avs"));
+        let expected = crate::command::frameserver::render_script(
+            "FFVideoSource(\"<FilePath>\")",
+            &input.to_string_lossy(),
+        );
+        fs::write(&script_path, expected.as_bytes()).expect("写残留脚本");
+        // 同目录的用户文件必须保留。
+        let user_file = dir.path().join("user.avs");
+        fs::write(&user_file, "用户脚本").expect("写用户文件");
+
+        let mut task = Task::new_preset(input.clone(), frameserver_preset(&template));
+        task.id = task_id;
+        task.output = output;
+        task.state = TaskState::Running;
+        task.allow_auto_start = false;
+        // 保存的进程身份不存在 → 恢复时判定「已停止」并清理脚本。
+        task.saved_process = Some(RestoredProcess {
+            pid: 999_999,
+            start_ticks: 1,
+            boot_id: "boot".to_owned(),
+            saved_output_kb: 0,
+        });
+        let (tx, rx) = start_engine(
+            &dir,
+            Arc::new(ShRunner::default()),
+            0,
+            Arc::new(SystemProcessControl::new()),
+        );
+        tx.send(QueueCommand::RestoreTasks(vec![task]))
+            .expect("发送 RestoreTasks");
+        wait_event(&rx, Duration::from_secs(3), |event| {
+            matches!(event, QueueEvent::Restored { .. })
+        });
+        wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Stopped
+        });
+        assert!(
+            !script_path.exists(),
+            "恢复时应清理进程已结束任务的残留帧服务器脚本"
+        );
+        assert!(user_file.exists(), "用户文件不得删除");
+        shutdown(&tx, &rx);
+    }
+
+    /// passlog 决策：3FUI 不清理二压 passlog，本项目同样不登记清理（不静默误删）。
+    #[test]
+    fn second_pass_passlog_is_intentionally_not_cleaned() {
+        let dir = TempDir::new("frameserver-passlog");
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let output = dir.path().join("out.mkv");
+        let passlog = dir.path().join("ffmpegfreeui-rs-passlog-in-ab12cd0.log");
+        let mbtree = dir
+            .path()
+            .join("ffmpegfreeui-rs-passlog-in-ab12cd0.log.mbtree");
+        fs::write(&passlog, b"0").expect("写 passlog");
+        fs::write(&mbtree, b"m").expect("写 mbtree");
+        let planner: Arc<dyn PlanProvider> = Arc::new(ShellPlanner::new("true"));
+        let (tx, rx) = start_engine_with_planner(
+            &dir,
+            Arc::new(ShRunner::default()),
+            planner,
+            0,
+            Arc::new(SystemProcessControl::new()),
+        );
+        add_preset_task(&tx, "passlog保留", &input, &output, PresetV6::default());
+        wait_snapshot(&rx, Duration::from_secs(10), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Completed
+        });
+        assert!(
+            passlog.exists() && mbtree.exists(),
+            "3FUI 不清理二压 passlog，本项目不得静默误删"
+        );
+        shutdown(&tx, &rx);
+    }
+
+    // ---------------- t31：帧服务器清理边界加固 ----------------
+
+    /// t31-1：`TempCleanup` 对 files/prefixes/dirs 去重（计划端口与启动登记会重复登记脚本）。
+    #[test]
+    fn temp_cleanup_deduplicates_files_prefixes_and_dirs() {
+        let dir = TempDir::new("cleanup-dedupe");
+        let file = dir.path().join("a.log");
+        fs::write(&file, b"a").expect("写文件");
+        let prefix = dir.path().join("pass-");
+        fs::write(dir.path().join("pass-0.log"), b"0").expect("写前缀文件0");
+        fs::write(dir.path().join("pass-1.log"), b"1").expect("写前缀文件1");
+        let nested = dir.path().join("nested");
+        fs::create_dir_all(&nested).expect("建目录");
+        fs::write(nested.join("x"), b"x").expect("写目录内文件");
+
+        let mut cleanup = TempCleanup::new();
+        for _ in 0..3 {
+            cleanup.register_file(&file);
+            cleanup.register_prefix(&prefix);
+            cleanup.register_dir(&nested);
+        }
+        assert_eq!(cleanup.files, vec![file.clone()], "文件登记应去重");
+        assert_eq!(cleanup.prefixes, vec![prefix.clone()], "前缀登记应去重");
+        assert_eq!(cleanup.dirs, vec![nested.clone()], "目录登记应去重");
+
+        let removed = cleanup.cleanup();
+        assert_eq!(removed, 4, "应删除 1 文件 + 1 目录 + 2 前缀文件");
+        assert!(!file.exists() && !nested.exists());
+        assert!(!dir.path().join("pass-0.log").exists());
+        assert!(!dir.path().join("pass-1.log").exists());
+        assert_eq!(cleanup.cleanup(), 0, "清理应幂等");
+    }
+
+    /// t21-a：移除任务时清理其残留帧服务器脚本（3FUI `释放资源`）；
+    /// 内容不同的用户文件必须保留（只删本项目生成的内容）。
+    #[test]
+    fn remove_task_cleans_frameserver_scripts() {
+        let dir = TempDir::new("remove-scripts");
+        let template = write_avs_template(&dir);
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let output = dir.path().join("out.mkv");
+        let (tx, rx) = start_engine(
+            &dir,
+            Arc::new(ShRunner::default()),
+            0,
+            Arc::new(SystemProcessControl::new()),
+        );
+
+        // 任务1：残留脚本内容与模板渲染一致（本项目生成）→ 移除时删除。
+        add_preset_task_no_auto(
+            &tx,
+            "可清理脚本",
+            &input,
+            &output,
+            frameserver_preset(&template),
+        );
+        let tasks = wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.len() == 1);
+        let first_id = tasks[0].id.clone();
+        let first_script = dir.path().join(format!("in.{first_id}.avs"));
+        let rendered = crate::command::frameserver::render_script(
+            "FFVideoSource(\"<FilePath>\")",
+            &input.to_string_lossy(),
+        );
+        fs::write(&first_script, rendered.as_bytes()).expect("写残留脚本");
+
+        // 任务2：派生路径上放用户文件（内容不同）→ 移除时不得删除。
+        add_preset_task_no_auto(
+            &tx,
+            "用户文件任务",
+            &input,
+            &output,
+            frameserver_preset(&template),
+        );
+        let tasks = wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.len() == 2);
+        let second_id = task_id(&tasks, "用户文件任务");
+        let user_file = dir.path().join(format!("in.{second_id}.avs"));
+        fs::write(&user_file, "用户自己的脚本").expect("写用户文件");
+
+        tx.send(QueueCommand::Remove(vec![first_id, second_id]))
+            .expect("发送 Remove");
+        wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.is_empty());
+        assert!(!first_script.exists(), "移除任务应删除本项目生成的脚本");
+        assert!(user_file.exists(), "内容不同的用户文件不得删除");
+        shutdown(&tx, &rx);
+    }
+
+    /// 构造「断开任务 + 已存在的帧服务器脚本」（脚本内容按模板渲染，可被清理函数识别）。
+    fn disconnected_task_with_leftover_script(
+        dir: &TempDir,
+        template: &Path,
+        id: &TaskId,
+        pid: u32,
+        start_ticks: u64,
+    ) -> (Task, PathBuf) {
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let mut task = Task::new_preset(input.clone(), frameserver_preset(template));
+        task.id = id.clone();
+        task.name = "断开脚本".to_owned();
+        task.output = dir.path().join("out.mkv");
+        task.state = TaskState::Running;
+        task.allow_auto_start = false;
+        task.saved_process = Some(RestoredProcess {
+            pid,
+            start_ticks,
+            boot_id: "test-boot".to_owned(),
+            saved_output_kb: 0,
+        });
+        assert!(task.restore_disconnected());
+        let script = dir.path().join(format!("in.{id}.avs"));
+        let rendered = crate::command::frameserver::render_script(
+            "FFVideoSource(\"<FilePath>\")",
+            &input.to_string_lossy(),
+        );
+        fs::write(&script, rendered.as_bytes()).expect("写残留脚本");
+        (task, script)
+    }
+
+    /// t21-a：断开任务停止成功后清理脚本（进程身份校验 + 信号端口用 FakeControl，无需真实进程）。
+    #[test]
+    fn stop_disconnected_task_cleans_scripts_after_process_stops() {
+        let dir = TempDir::new("stop-disconnected-ok");
+        let template = write_avs_template(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9101,
+            start_ticks: 11,
+            boot_id: "test-boot".to_owned(),
+        });
+        let (mut state, _rx, _runner) = fake_engine_with_control(&dir, 0, control.clone());
+        state.config.stop_grace = Duration::from_millis(20);
+        let id = TaskId::from_string("stop-ok-task");
+        let (task, script) = disconnected_task_with_leftover_script(&dir, &template, &id, 9101, 11);
+        state.tasks = vec![task];
+
+        state.stop_task(&id);
+        assert!(!state.tasks[0].disconnected, "进程结束后应置已停止");
+        assert_eq!(state.tasks[0].state, TaskState::Stopped);
+        assert!(!script.exists(), "进程已结束的任务停止后应清理帧服务器脚本");
+    }
+
+    /// t21-e：终止返回错误且进程身份仍匹配（进程仍在运行）时保持断开态、
+    /// 不清理帧服务器脚本，记录日志等待下次停止/自然结束。
+    #[test]
+    fn stop_disconnected_keeps_scripts_when_termination_fails_and_process_still_matches() {
+        let dir = TempDir::new("stop-disconnected-fail");
+        let template = write_avs_template(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9102,
+            start_ticks: 22,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_fail_signals(true);
+        let (mut state, _rx, _runner) = fake_engine_with_control(&dir, 0, control.clone());
+        state.config.stop_grace = Duration::from_millis(20);
+        let id = TaskId::from_string("stop-fail-task");
+        let (task, script) = disconnected_task_with_leftover_script(&dir, &template, &id, 9102, 22);
+        state.tasks = vec![task];
+
+        state.stop_task(&id);
+        assert!(
+            state.tasks[0].disconnected,
+            "终止失败且进程仍在运行时必须保持断开态"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Running);
+        assert!(script.exists(), "不得删除运行中进程正在使用的帧服务器脚本");
+        let log_text = state.tasks[0]
+            .log
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            log_text.contains("保留帧服务器脚本"),
+            "应记录保留脚本日志：{log_text}"
+        );
+        assert!(
+            control
+                .signals()
+                .iter()
+                .any(|(_, signal)| *signal == "KILL"),
+            "必须尝试 SIGKILL 后才能判失败"
         );
     }
 }

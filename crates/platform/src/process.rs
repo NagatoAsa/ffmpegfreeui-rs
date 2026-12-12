@@ -1,6 +1,6 @@
-//! Unix 子进程运行器（Task 19）。
+//! Unix 子进程运行器。
 //!
-//! 设计要点（Spec §7.4 / research `queue-engine.md` §2/§3/§9）：
+//! 设计要点（§2/§3/§9）：
 //! - 启动时 `CommandExt::process_group(0)` 让子进程成为新进程组组长，之后
 //!   暂停/恢复/终止都作用于整个进程组（`kill(-pgid, ...)`），连带 ffmpeg 的
 //!   帧服务器等子进程一起控制；

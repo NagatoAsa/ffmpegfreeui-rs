@@ -1,4 +1,4 @@
-//! 视频编码器基准测试运行器（C01/C03/C04/C06）。
+//! 视频编码器基准测试运行器。
 //!
 //! 行为对齐上游 6.6.8 `视频编码器基准测试_v6.执行测试Async` 与
 //! `基准测试资源采样_v6.采样Async`：
@@ -300,7 +300,7 @@ pub fn summarize_frames(samples: &[(f64, u64)], duration_secs: f64) -> Option<Fr
     })
 }
 
-/// 字节格式化（与上游 C04/C06 规则一致：≥1GiB → `x.x GB`；≥1MiB → `x MB`；
+/// 字节格式化（与上游 / 规则一致：≥1GiB → `x.x GB`；≥1MiB → `x MB`
 /// ≥1KiB → `x KB`；否则 `x B`）。
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
@@ -353,7 +353,7 @@ pub fn format_frame_details(result: &BenchmarkResult) -> String {
     )
 }
 
-/// 当前配置显示（C06）：CPU 名 → 总内存 → 各 GPU 名。
+/// 当前配置显示：CPU 名 → 总内存 → 各 GPU 名。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigDisplay {
     /// CPU 型号。
@@ -1328,7 +1328,7 @@ mod tests {
         assert!(result.duration_secs > 0.0 && result.duration_secs < 2.0);
         assert!((result.average_fps - result.min_fps).abs() < 1e-9);
         assert!((result.average_fps - result.max_fps).abs() < 1e-9);
-        // C04：CPU 首拍只建立基线，之后应有样本；RAM 首拍即记录。
+        // CPU 首拍只建立基线，之后应有样本；RAM 首拍即记录。
         assert!(result.ram.samples >= 1, "应采到 RAM 样本：{:?}", result.ram);
         assert!(result.cpu.samples >= 1, "应采到 CPU 样本：{:?}", result.cpu);
         assert!(result.cpu.average <= 100.0, "全核合计口径不应超过 100%");

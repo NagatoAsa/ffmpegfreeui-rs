@@ -1,10 +1,10 @@
 //! 视频参数 | 色彩管理：像素格式、色彩滤镜、矩阵/色域/传输/范围、色调映射与简易调色。
 //!
 //! 逐字对齐 3FUI 6.5.2 `Form_v6_参数面板_色彩管理`：
-//! - 下拉候选表按 Designer（`Items.Add`）顺序/数量逐字一致；
+//! - 下拉候选表按 Designer(`Items.Add`)顺序/数量逐字一致；
 //! - 7 个下拉的逐项 tooltip 按 `Form_v6_参数面板_色彩管理.vb::初始化下拉框浮动提示` 原文；
 //! - 分组标题/说明、水印文本、调色滑条刻度按 Designer 原文；
-//! - 「最终输出」像素格式候选跟随当前视频编码器（Designer:1065）。
+//! - 「最终输出」像素格式候选跟随当前视频编码器(Designer:1065)。
 
 use std::sync::mpsc::Sender;
 
@@ -30,7 +30,7 @@ const PRECONVERT_PIXEL_FORMATS: &[&str] = &[
     "p010le",
 ];
 
-/// 色彩滤镜候选（Designer:912-914）。
+/// 色彩滤镜候选(Designer:912-914)。
 const COLOR_FILTER_OPTIONS: &[&str] = &["", "zscale", "libplacebo"];
 
 /// 色彩矩阵候选（3FUI `MCB_色彩管理_矩阵系数.Items`，Designer:842-855，共 14 项含空项）。
@@ -114,21 +114,21 @@ const TONEMAP_ALGORITHMS: &[&str] = &[
     "linear",
 ];
 
-/// 色彩空间操作方式候选（Designer:509-512）。
+/// 色彩空间操作方式候选(Designer:509-512)。
 const PROCESS_MODES: &[&str] = &["", "写入元数据并转换", "仅写入元数据", "仅转换"];
 
-/// 像素格式分组说明（Designer:1065）。
+/// 像素格式分组说明(Designer:1065)。
 const NOTE_PIXEL_FORMAT: &str = "指定像素如何存储，下拉选项跟随选择的具体编码器";
-/// 色彩空间分组说明（Designer:941）。
+/// 色彩空间分组说明(Designer:941)。
 const NOTE_COLOR_SPACE: &str = "在此处转换色彩空间，如果不转换色彩就不要设置";
-/// 简易调色分组说明（Designer:464）。
+/// 简易调色分组说明(Designer:464)。
 const NOTE_COLOR_ADJUST: &str = "高级调色去用达芬奇，勾选才会使用";
 
-/// C10 不可用原因提示（上游没有提示，本实现按宪法 §10 补充）。
+///  不可用原因提示（上游没有提示，本实现补充）。
 const TOOLTIP_COLOR_GATE: &str = "选择色彩滤镜后即可编辑对应参数；色调映射只能配合 libplacebo 使用。为避免旧预设数据丢失，禁用不会清空已保存或已加载的值。";
-/// C10 未选择滤镜时的常驻原因。
+///  未选择滤镜时的常驻原因。
 const REASON_NO_FILTER: &str = "未选择色彩滤镜：色彩参数暂不可编辑（已保存的值会保留）";
-/// C10 zscale 下色调映射不可用的常驻原因。
+///  zscale 下色调映射不可用的常驻原因。
 const REASON_ZSCALE_TONEMAP: &str =
     "色调映射仅限 libplacebo：当前 zscale 滤镜下不可编辑（已保存的值会保留）";
 
@@ -136,11 +136,24 @@ const REASON_ZSCALE_TONEMAP: &str =
 const LABEL_FINAL_OUTPUT: &str = "最终输出";
 const LABEL_PRECONVERT: &str = "预先转换";
 
-/// C13/F5：上游 `PrefixText` 语义的常驻行标签（色彩空间区）。
+/// 3FUI 色彩页控件宽度（96 DPI 逻辑像素）。
+///
+/// 依据 inventory-3fui.json `Form_v6_参数面板_色彩管理`：
+/// 像素格式/色彩空间下拉均 175 宽；简易调色四列各 150 宽、列间隔 5（`Panel10-13` +
+/// `JustEmptyControl2/3/5`）。
+const COLOR_COMBO_WIDTH: f32 = 175.0;
+/// 简易调色列宽(3FUI `Panel10-13.Size.Width`)。
+const ADJUST_COLUMN_WIDTH: f32 = 150.0;
+/// 简易调色列间隔（3FUI `JustEmptyControl*` 宽 5）。
+const ADJUST_COLUMN_GAP: f32 = 5.0;
+/// 「最终输出」标签在像素格式行中的占位宽（3FUI `HCL_最终输出.Size.Width = 150`）。
+const FINAL_OUTPUT_LABEL_WIDTH: f32 = 150.0;
+
+/// 上游 `PrefixText` 语义的常驻行标签（色彩空间区）。
 const LABEL_COLOR_FILTER: &str = "色彩滤镜";
 const LABEL_PROCESS_MODE: &str = "操作方式";
 
-/// 下拉框水印（Designer `WaterText`）。
+/// 下拉框水印(Designer `WaterText`)。
 const WATER_PIXEL_FORMAT: &str = "-pix_fmt";
 const WATER_PRECONVERT: &str = "format";
 const WATER_COLOR_FILTER: &str = "选择滤镜";
@@ -157,7 +170,7 @@ const TOOLTIP_FINAL_OUTPUT: &str = "此功能需要 CPU 参与，如果你正在
 const TOOLTIP_PRECONVERT: &str = "一般没有必要设置预先转换，除非你正在进行对滤镜效果有严格要求的编码任务，此滤镜默认会放在最前的位置";
 const TOOLTIP_COLOR_SPACE: &str = "选择滤镜、色彩配置（空的条目会自动沿用）、操作方式，必须同时配置才会生效。答应我xd，不转色彩就不要设置好吗，多浪费电啊。";
 
-/// 色彩滤镜逐项 tooltip（3FUI `.vb`:9-12）。
+/// 色彩滤镜逐项 tooltip(3FUI `.vb`:9-12)。
 const COLOR_FILTER_TOOLTIPS: &[(&str, &str)] = &[
     (
         "zscale",
@@ -169,7 +182,7 @@ const COLOR_FILTER_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 矩阵系数逐项 tooltip（3FUI `.vb`:14-28）。
+/// 矩阵系数逐项 tooltip(3FUI `.vb`:14-28)。
 const MATRIX_TOOLTIPS: &[(&str, &str)] = &[
     ("auto", "自动或沿用输入；当前生成命令时会视作不显式指定。"),
     ("bt709", "BT.709 亮度/色度矩阵，HD SDR 视频最常见。"),
@@ -216,7 +229,7 @@ const MATRIX_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 色域逐项 tooltip（3FUI `.vb`:30-44）。
+/// 色域逐项 tooltip(3FUI `.vb`:30-44)。
 const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
     (
         "auto",
@@ -266,7 +279,7 @@ const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 传输特性逐项 tooltip（3FUI `.vb`:46-65）。
+/// 传输特性逐项 tooltip(3FUI `.vb`:46-65)。
 const TRANSFER_TOOLTIPS: &[(&str, &str)] = &[
     (
         "auto",
@@ -333,7 +346,7 @@ const TRANSFER_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 色彩范围逐项 tooltip（3FUI `.vb`:67-70）。
+/// 色彩范围逐项 tooltip(3FUI `.vb`:67-70)。
 const RANGE_TOOLTIPS: &[(&str, &str)] = &[
     (
         "tv 有限 16~235",
@@ -345,7 +358,7 @@ const RANGE_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 色调映射算法逐项 tooltip（3FUI `.vb`:72-85）。
+/// 色调映射算法逐项 tooltip(3FUI `.vb`:72-85)。
 const TONEMAP_TOOLTIPS: &[(&str, &str)] = &[
     (
         "auto",
@@ -397,7 +410,7 @@ const TONEMAP_TOOLTIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 操作方式逐项 tooltip（3FUI `.vb`:87-91）。
+/// 操作方式逐项 tooltip(3FUI `.vb`:87-91)。
 const PROCESS_MODE_TOOLTIPS: &[(&str, &str)] = &[
     (
         "写入元数据并转换",
@@ -433,9 +446,9 @@ const CONTRAST_TICKS: &[&str] = &["最高", "原点", "最低"];
 const SATURATION_TICKS: &[&str] = &["最高", "原点", "最低"];
 const GAMMA_TICKS: &[&str] = &["最亮", "原点", "最暗"];
 
-/// C10：色彩参数可用性（按“选择滤镜”文本计算；只有非空滤镜才允许编辑色彩参数）。
+/// 色彩参数可用性（按“选择滤镜”文本计算；只有非空滤镜才允许编辑色彩参数）。
 ///
-/// 与上游的差异（Captain 决策 1）：上游在未选滤镜/zscale 时会**清空**受控值，
+/// 与上游的差异：上游在未选滤镜/zscale 时会**清空**受控值
 /// 本实现只禁用、不清空，保证已保存/已加载的旧预设不丢数据；禁用原因用 tooltip 补充。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorGate {
@@ -563,15 +576,30 @@ fn combo_row(
 ) -> bool {
     let theme = crate::theme::current(ui.ctx());
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        changed = item_combo(ui, id_salt, value, options, tooltips, water, 175.0);
-        ui.add_space(10.0);
-        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
-    });
+    let row_height = theme.row_height;
+    // 3FUI 每个 `MCB_* + HCL_*` 是独立 42 高 ModernPanel 行。
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), row_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            changed = item_combo(
+                ui,
+                id_salt,
+                value,
+                options,
+                tooltips,
+                water,
+                COLOR_COMBO_WIDTH,
+            );
+            ui.add_space(10.0);
+            widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
+        },
+    );
     changed
 }
 
-/// 一行「常驻行标签 + 下拉框 + 说明」（C13/F5：上游 `PrefixText` 语义）。
+/// 一行「常驻行标签 + 下拉框 + 说明」（上游 `PrefixText` 语义）。
 ///
 /// 只用于规格明确要求常驻前缀的 `选择滤镜` / `操作方式` 两行；说明文字不再重复标签名。
 #[allow(clippy::too_many_arguments)]
@@ -588,14 +616,22 @@ fn labeled_combo_row(
     let theme = crate::theme::current(ui.ctx());
     let mut changed = false;
     widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
-        changed = item_combo(ui, id_salt, value, options, tooltips, water, 175.0);
+        changed = item_combo(
+            ui,
+            id_salt,
+            value,
+            options,
+            tooltips,
+            water,
+            COLOR_COMBO_WIDTH,
+        );
         ui.add_space(10.0);
         widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
     });
     changed
 }
 
-/// C10：按可用性渲染一行色彩下拉；禁用时附“不可用原因”提示（只禁用、不清空值）。
+/// 按可用性渲染一行色彩下拉；禁用时附“不可用原因”提示（只禁用、不清空值）。
 fn gated_combo_row(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -611,7 +647,7 @@ fn gated_combo_row(
     response.inner
 }
 
-/// 最终输出像素格式候选：跟随当前视频编码器（3FUI Designer:1065）。
+/// 最终输出像素格式候选：跟随当前视频编码器(3FUI Designer:1065)。
 fn encoder_pixel_formats(encoder: &str) -> Vec<String> {
     let mut options = vec![String::new()];
     let encoder = encoder.trim();
@@ -653,38 +689,54 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect();
-            ui.horizontal_wrapped(|ui| {
-                if widgets::editable_combo(
-                    ui,
-                    "color-pixel-format",
-                    &mut state.preset.color_pixel_format,
-                    &pixel_options,
-                    175.0,
-                    WATER_PIXEL_FORMAT,
-                )
-                .changed()
-                {
-                    state.preset_modified = true;
-                }
-                ui.add_space(8.0);
-                ui.label(LABEL_FINAL_OUTPUT)
-                    .on_hover_text(TOOLTIP_FINAL_OUTPUT);
-                ui.add_space(14.0);
-                if widgets::editable_combo(
-                    ui,
-                    "color-pixel-format-preconvert",
-                    &mut state.preset.color_pixel_format_preconvert,
-                    &preconvert_options,
-                    175.0,
-                    WATER_PRECONVERT,
-                )
-                .changed()
-                {
-                    state.preset_modified = true;
-                }
-                ui.add_space(8.0);
-                ui.label(LABEL_PRECONVERT).on_hover_text(TOOLTIP_PRECONVERT);
-            });
+            // 3FUI Panel2 单行两列：`MCB_像素格式`(175) + `HCL_最终输出`(150) +
+            // `MCB_像素格式预先转换`(175) + `HCL_预先转换`(Fill)。标签按 Designer 的
+            // 150 宽占位，保证第二个下拉落在 x=325（与上游一致）。
+            let row_height = theme.row_height;
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if widgets::editable_combo(
+                        ui,
+                        "color-pixel-format",
+                        &mut state.preset.color_pixel_format,
+                        &pixel_options,
+                        COLOR_COMBO_WIDTH,
+                        WATER_PIXEL_FORMAT,
+                    )
+                    .changed()
+                    {
+                        state.preset_modified = true;
+                    }
+                    // `allocate_ui_with_layout` 只按内容收缩，这里用 `set_min_width`
+                    // 强制占位 150，保证第二个下拉落在 3FUI 的 x=325。
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(FINAL_OUTPUT_LABEL_WIDTH, row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(FINAL_OUTPUT_LABEL_WIDTH);
+                            ui.label(LABEL_FINAL_OUTPUT)
+                                .on_hover_text(TOOLTIP_FINAL_OUTPUT);
+                        },
+                    );
+                    if widgets::editable_combo(
+                        ui,
+                        "color-pixel-format-preconvert",
+                        &mut state.preset.color_pixel_format_preconvert,
+                        &preconvert_options,
+                        COLOR_COMBO_WIDTH,
+                        WATER_PRECONVERT,
+                    )
+                    .changed()
+                    {
+                        state.preset_modified = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(LABEL_PRECONVERT).on_hover_text(TOOLTIP_PRECONVERT);
+                },
+            );
         });
         ui.add_space(10.0);
 
@@ -717,7 +769,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 state.preset_modified = true;
             }
 
-            // C10：色彩参数可用性 gating（只禁用、不清空已保存值；禁用原因常驻 + tooltip）。
+            // 色彩参数可用性 gating（只禁用、不清空已保存值；禁用原因常驻 + tooltip）。
             let gate = ColorGate::from_filter(&state.preset.color_filter_choice);
             if let Some(reason) = gate.hint() {
                 ui.horizontal_wrapped(|ui| {
@@ -822,6 +874,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = ADJUST_COLUMN_GAP;
                 color_adjust_column(
                     ui,
                     theme,
@@ -832,7 +885,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     BRIGHTNESS_DEFAULT,
                     BRIGHTNESS_TICKS,
                 );
-                ui.add_space(12.0);
                 color_adjust_column(
                     ui,
                     theme,
@@ -843,7 +895,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     CONTRAST_DEFAULT,
                     CONTRAST_TICKS,
                 );
-                ui.add_space(12.0);
                 color_adjust_column(
                     ui,
                     theme,
@@ -854,7 +905,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     SATURATION_DEFAULT,
                     SATURATION_TICKS,
                 );
-                ui.add_space(12.0);
                 color_adjust_column(
                     ui,
                     theme,
@@ -870,7 +920,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     });
 }
 
-/// 一列「启用勾选 + 竖排滑条 + 刻度标签 + 数值」的调色参数。
+/// 一列「竖排滑条 + 刻度标签 + 数值 + 底部启用勾选」的调色参数。
+///
+/// 3FUI `Panel10-13`：`ExcellentTrackBar` Dock=Fill 在上、`ModernCheckBox` Dock=Bottom
+/// 在滑条下方；四列各 150 宽、列间隔 5（Panel9 内容宽 615，802 内容宽下不换行）。
 #[allow(clippy::too_many_arguments)]
 fn color_adjust_column(
     ui: &mut egui::Ui,
@@ -884,11 +937,9 @@ fn color_adjust_column(
 ) {
     const SLIDER_HEIGHT: f32 = 120.0;
     ui.allocate_ui_with_layout(
-        egui::vec2(190.0, 200.0),
+        egui::vec2(ADJUST_COLUMN_WIDTH, 200.0),
         egui::Layout::top_down(egui::Align::Center),
         |ui| {
-            widgets::param_checkbox(ui, label, enabled);
-            ui.add_space(4.0);
             let mut value = parse_f64(value_text, default).clamp(*range.start(), *range.end());
             ui.horizontal(|ui| {
                 ui.scope(|ui| {
@@ -911,6 +962,8 @@ fn color_adjust_column(
                     .size(theme.font_small)
                     .color(theme.text),
             );
+            // 3FUI：启用勾选在滑条下方(Dock=Bottom)。
+            widgets::param_checkbox(ui, label, enabled);
             if *enabled && value_text.trim().is_empty() {
                 *value_text = format_number(default, 2);
             }
@@ -1171,7 +1224,7 @@ mod tests {
         );
     }
 
-    /// C10：可用性规则与上游一致（未选滤镜全禁用；zscale 仅色调映射禁用；libplacebo 全启用）。
+    /// 可用性规则与上游一致（未选滤镜全禁用；zscale 仅色调映射禁用；libplacebo 全启用）。
     #[test]
     fn color_gate_matches_upstream_availability_rules() {
         assert_eq!(ColorGate::from_filter(""), ColorGate::NoFilter);
@@ -1192,7 +1245,7 @@ mod tests {
         assert_eq!(ColorGate::Other.disabled_reason(), None);
     }
 
-    /// C10：gating 只禁用控件，不清空已保存/已加载的值（含 zscale 下的色调映射）。
+    /// gating 只禁用控件，不清空已保存/已加载的值（含 zscale 下的色调映射）。
     #[test]
     fn renders_color_page_preserves_values_when_gated() {
         let mut state = AppState::new(
@@ -1284,7 +1337,7 @@ mod tests {
         texts
     }
 
-    /// F5：`选择滤镜` / `操作方式` 两行有常驻行标签（不靠水印），水印保持不变。
+    /// `选择滤镜` / `操作方式` 两行有常驻行标签（不靠水印），水印保持不变。
     #[test]
     fn color_filter_and_process_mode_have_persistent_labels() {
         assert_eq!(LABEL_COLOR_FILTER, "色彩滤镜");
@@ -1320,5 +1373,160 @@ mod tests {
                 "色彩页缺少常驻行标签「{label}」：{texts:#?}"
             );
         }
+    }
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（布局几何断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut rects);
+        }
+        rects
+    }
+
+    /// 在给定内容宽度下渲染色彩页，返回最后一帧的文本几何。
+    fn render_color_texts(content_width: f32) -> Vec<(String, egui::Rect)> {
+        let mut state = AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-color-layout-{content_width}")),
+            ),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    fn find_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text == needle)
+            .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+            .1
+    }
+
+    /// 3FUI Panel2 单行：像素格式下拉(175) + 最终输出标签(150) + 预先转换下拉(175)
+    /// + 预先转换标签；两列同一行、x 顺序与 Designer 一致。
+    #[test]
+    fn pixel_format_row_follows_3fui_two_column_layout() {
+        let texts = render_color_texts(734.0);
+        let pixel = find_rect(&texts, WATER_PIXEL_FORMAT);
+        let preconvert = find_rect(&texts, WATER_PRECONVERT);
+        assert!(
+            (pixel.center().y - preconvert.center().y).abs() <= 2.0,
+            "像素格式两列应在同一行：{pixel:?} vs {preconvert:?}"
+        );
+        // 第二个下拉位于 175 + 150 = 325（标签占位 150），与 3FUI 坐标一致。
+        // 像素格式下拉的响应矩形含 2px 边框，故文本起点偏移 = 175 + 150 + 2。
+        let offset = preconvert.left() - pixel.left();
+        assert!(
+            (offset - (COLOR_COMBO_WIDTH + FINAL_OUTPUT_LABEL_WIDTH + 2.0)).abs() <= 3.0,
+            "预先转换下拉应位于像素格式下拉 + 325px（实际偏移 {offset}）"
+        );
+        assert!(preconvert.right() <= 734.0 + 0.5, "预先转换下拉被裁切");
+        assert_eq!(COLOR_COMBO_WIDTH, 175.0);
+        assert_eq!(FINAL_OUTPUT_LABEL_WIDTH, 150.0);
+    }
+
+    /// 色彩空间 7 行顺序与 3FUI Designer 的 y 坐标一致（标签与下拉同行）。
+    #[test]
+    fn color_space_rows_keep_designer_top_down_order() {
+        let texts = render_color_texts(734.0);
+        let rows = [
+            WATER_COLOR_FILTER,
+            WATER_MATRIX,
+            WATER_PRIMARIES,
+            WATER_TRANSFER,
+            WATER_RANGE,
+            WATER_TONEMAP,
+            WATER_PROCESS_MODE,
+        ];
+        let rects: Vec<egui::Rect> = rows.iter().map(|water| find_rect(&texts, water)).collect();
+        for pair in rects.windows(2) {
+            assert!(
+                pair[1].center().y > pair[0].center().y + 4.0,
+                "色彩空间行顺序错误：{pair:?}"
+            );
+        }
+        // 矩阵/色域/传输/范围/色调映射 5 行共享同一列结构（下拉都在行首）；
+        // 选择滤镜 / 操作方式 两行有常驻标签列，下拉起点右移且两行一致。
+        for pair in rects[1..6].windows(2) {
+            assert!(
+                (pair[1].left() - pair[0].left()).abs() <= 1.5,
+                "色彩空间下拉列起点应一致：{pair:?}"
+            );
+        }
+        assert!(
+            (rects[6].left() - rects[0].left()).abs() <= 1.5,
+            "选择滤镜/操作方式的常驻标签列宽应一致：{:?} / {:?}",
+            rects[0],
+            rects[6]
+        );
+        assert!(
+            find_rect(&texts, LABEL_COLOR_FILTER).left() < rects[0].left(),
+            "选择滤镜常驻标签应位于下拉左侧"
+        );
+        assert!(
+            find_rect(&texts, LABEL_PROCESS_MODE).left() < rects[6].left(),
+            "操作方式常驻标签应位于下拉左侧"
+        );
+    }
+
+    /// 简易调色四列：150 宽、间隔 5，同一行且顺序 亮度→对比度→饱和度→伽马。
+    #[test]
+    fn adjust_columns_follow_3fui_four_column_row() {
+        let texts = render_color_texts(734.0);
+        let labels = ["亮度", "对比度", "饱和度", "伽马"];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| find_rect(&texts, label))
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                "四列调色应同行：{pair:?}"
+            );
+            assert!(pair[1].left() > pair[0].left(), "列顺序错误：{pair:?}");
+        }
+        assert!(
+            rects.last().expect("四列").right() <= 734.0 + 0.5,
+            "最小窗口下伽马列被裁切"
+        );
+        assert_eq!(ADJUST_COLUMN_WIDTH, 150.0);
+        assert_eq!(ADJUST_COLUMN_GAP, 5.0);
     }
 }

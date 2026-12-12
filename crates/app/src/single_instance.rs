@@ -1,17 +1,20 @@
 //! 单实例：第二次启动把参数转发给已运行实例并退出。
 //!
 //! 平台机制（语义一致：第二实例转发参数后退出，失败则允许多开、不阻塞启动）：
-//! - **Unix**：Unix domain socket，路径 `/tmp/ffmpegfreeui-rs-<uid>.sock`（Spec §7.7）；
+//! - **Unix**：Unix domain socket，路径 `/tmp/ffmpegfreeui-rs-<uid>.sock`；
 //!   转发失败视为陈旧 socket：清理后重建一次，仍失败则允许多开并记录警告。
-//! - **Windows**：TCP 回环 `127.0.0.1:47823`（`FFMPEGFREEUI_RS_SINGLE_INSTANCE_PORT`
-//!   可覆盖端口）；绑定/连接/协议任何失败都降级为**允许多开**，不阻塞启动。
-//!   Windows 没有陈旧 socket 文件可清理，因此不做重建重试。
-//!   已知限制：端口为整机共享，多用户同时运行时后启动实例会把参数转发给先启动实例；
-//!   可用环境变量为每个用户指定不同端口。Windows 运行时**未实机验证**（仅交叉编译检查）。
+//! - **Windows**：TCP 回环 `127.0.0.1:<按用户派生端口>`；绑定/连接/协议任何失败都降级为
+//!   **允许多开**，不阻塞启动。Windows 没有陈旧 socket 文件可清理，因此不做重建重试。
+//!   默认端口按 Windows 用户身份(`USERDOMAIN\USERNAME`)稳定派生：同一用户每次启动一致，
+//!   不同用户互不相同，避免同机多用户同时运行时后启动实例把参数转发给先启动实例；
+//!   `FFMPEGFREEUI_RS_SINGLE_INSTANCE_PORT` 可覆盖端口（优先于派生值）；
+//!   用户身份环境变量缺失时回退到整机共享的稳定回退键（仅极端环境）。
+//!   派生端口若恰好与同机其它程序冲突，按上述失败路径降级为允许多开，需要固定端口时
+//!   用环境变量覆盖。Windows 运行时**未实机验证**（仅交叉编译检查）。
 //!
 //! 协议（小端二进制，避免为几个参数引入序列化依赖）：
 //! ```text
-//! 请求：u32 参数个数 n，随后 n 个 (u32 字节长度, UTF-8 字节)
+//! 请求：u32 参数个数 n，随后 n 个 （u32 字节长度, UTF-8 字节）
 //! 应答：1 字节，b'1' = 已交给主实例，b'0' = 协议错误
 //! ```
 //! 单实例仅在 Unix（含 macOS）与 Windows 目标提供；其它目标不在本项目目标矩阵内。
@@ -26,13 +29,35 @@ use std::time::Duration;
 #[cfg(unix)]
 pub const SOCKET_PREFIX: &str = "ffmpegfreeui-rs-";
 
-/// Windows 单实例默认监听端口（TCP 回环；见模块文档）。
-#[cfg(any(windows, test))]
-pub const WINDOWS_DEFAULT_PORT: u16 = 47823;
-
-/// Windows 单实例端口覆盖环境变量（合法范围 1..=65535，非法值回退默认端口）。
+/// Windows 单实例端口覆盖环境变量（合法范围 1..=65535；非法值回退按用户派生端口）。
 #[cfg(any(windows, test))]
 pub const WINDOWS_PORT_ENV: &str = "FFMPEGFREEUI_RS_SINGLE_INSTANCE_PORT";
+
+/// 用户域环境变量（Windows 系统设置，形如 `DESKTOP-ABC` 或 `WORKGROUP`）。
+#[cfg(any(windows, test))]
+pub const WINDOWS_USER_DOMAIN_ENV: &str = "USERDOMAIN";
+
+/// 用户名环境变量（Windows 系统设置）。
+#[cfg(any(windows, test))]
+pub const WINDOWS_USER_NAME_ENV: &str = "USERNAME";
+
+/// 派生端口下界：IANA 动态/私有端口段(49152..=65535)起点。
+///
+/// 从 49152 起可避开 0..=1023 知名端口与 1024..=49151 注册端口上常见服务
+/// （HTTP/数据库/RDP 等）与单实例旧默认端口，降低与常用软件冲突的概率。
+#[cfg(any(windows, test))]
+pub const WINDOWS_PORT_RANGE_START: u16 = 49152;
+
+/// 派生端口上界（含）：IANA 动态/私有端口段终点。
+#[cfg(any(windows, test))]
+pub const WINDOWS_PORT_RANGE_END: u16 = 65535;
+
+/// 用户身份环境变量全部缺失时使用的稳定回退键。
+///
+/// 回退键与具体用户无关，因此该环境下同机多用户仍共享一个端口（退化为旧行为）；
+/// 需要按用户区分时请显式设置 [`WINDOWS_PORT_ENV`]。
+#[cfg(any(windows, test))]
+pub const WINDOWS_FALLBACK_USER_IDENTITY: &str = "ffmpegfreeui-rs-unknown-user";
 
 /// 单次转发最多参数个数（防御异常输入）。
 const MAX_FORWARD_ARGS: u32 = 4096;
@@ -86,11 +111,75 @@ pub fn current_uid() -> u32 {
         .unwrap_or(0)
 }
 
-/// Windows 单实例端口：合法环境变量覆盖优先，否则默认端口。
+/// Windows 单实例端口：合法环境变量覆盖优先，否则按当前 Windows 用户身份派生。
+///
+/// 首实例监听([`SingleInstanceListener::bind`])与第二实例转发([`forward_args`])都调用
+/// 本函数，因此两者始终使用同一派生端口（同一进程内环境变量不变，重复调用结果一致）；
+/// 日志展示端点([`default_socket_path`])也由同一函数生成。
 #[cfg(any(windows, test))]
 pub fn single_instance_port() -> u16 {
-    parse_port_override(std::env::var(WINDOWS_PORT_ENV).ok().as_deref())
-        .unwrap_or(WINDOWS_DEFAULT_PORT)
+    resolve_port(
+        std::env::var(WINDOWS_PORT_ENV).ok().as_deref(),
+        std::env::var(WINDOWS_USER_DOMAIN_ENV).ok().as_deref(),
+        std::env::var(WINDOWS_USER_NAME_ENV).ok().as_deref(),
+    )
+}
+
+/// 解析最终端口（纯函数，便于单测，不读环境变量）：
+/// 合法覆盖优先；覆盖缺失或非法时按用户身份派生。
+#[cfg(any(windows, test))]
+pub fn resolve_port(
+    override_value: Option<&str>,
+    user_domain: Option<&str>,
+    user_name: Option<&str>,
+) -> u16 {
+    parse_port_override(override_value)
+        .unwrap_or_else(|| derive_default_port(user_domain, user_name))
+}
+
+/// 从 Windows 用户身份派生默认端口（纯函数）：
+///
+/// - 身份键为 `DOMAIN\USERNAME`；Windows 账户名不区分大小写，统一转小写并去掉首尾空白，
+///   避免同一账户因大小写/空白差异得到不同端口；域与用户名都缺失或空白时使用
+///   [`WINDOWS_FALLBACK_USER_IDENTITY`]（稳定回退键）。
+/// - 身份键经 FNV-1a 64 位哈希后，对端口段长度（[`WINDOWS_PORT_RANGE_END`] -
+///   [`WINDOWS_PORT_RANGE_START`] + 1 = 16384）取模，映射到
+///   [`WINDOWS_PORT_RANGE_START`]..=[`WINDOWS_PORT_RANGE_END`]（IANA 动态/私有端口段）。
+/// - 同一身份跨进程/重启稳定；不同身份极大概率不同（同段碰撞概率约 1/16384，
+///   碰撞时退化为旧的整机共享行为，此时可用 [`WINDOWS_PORT_ENV`] 显式区分）。
+#[cfg(any(windows, test))]
+pub fn derive_default_port(user_domain: Option<&str>, user_name: Option<&str>) -> u16 {
+    let identity = user_identity_key(user_domain, user_name);
+    let hash = fnv1a64(identity.as_bytes());
+    let span = u64::from(WINDOWS_PORT_RANGE_END) - u64::from(WINDOWS_PORT_RANGE_START) + 1;
+    // offset < 16384，转换必然成功；用 unwrap_or 保持函数无 panic 路径。
+    let offset = u16::try_from(hash % span).unwrap_or(0);
+    // 49152 + offset ≤ 65535，不会溢出。
+    WINDOWS_PORT_RANGE_START + offset
+}
+
+/// 把用户身份归一化为哈希键：`domain\user`（小写、去首尾空白），全空时用稳定回退键。
+#[cfg(any(windows, test))]
+fn user_identity_key(user_domain: Option<&str>, user_name: Option<&str>) -> String {
+    let domain = user_domain.unwrap_or_default().trim();
+    let name = user_name.unwrap_or_default().trim();
+    if domain.is_empty() && name.is_empty() {
+        return WINDOWS_FALLBACK_USER_IDENTITY.to_string();
+    }
+    format!("{}\\{}", domain.to_lowercase(), name.to_lowercase())
+}
+
+/// FNV-1a 64 位哈希（常量固定、无额外依赖；仅用于把用户身份映射到端口段）。
+#[cfg(any(windows, test))]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 /// 解析端口覆盖文本：仅接受 1..=65535（纯函数，便于单测，不读环境变量）。
@@ -117,8 +206,9 @@ pub struct SingleInstanceListener {
 impl SingleInstanceListener {
     /// 绑定并启动监听线程；已存在首实例时应使用 [`acquire`]。
     ///
-    /// Windows 下 `path` 仅用于日志展示（形如 `tcp://127.0.0.1:47823`），
-    /// 实际端口由 `WINDOWS_PORT_ENV` / `WINDOWS_DEFAULT_PORT` 决定。
+    /// Windows 下 `path` 仅用于日志展示（形如 `tcp://127.0.0.1:60001`），
+    /// 实际端口由（平台条件编译的）`single_instance_port` 决定：环境变量覆盖优先，
+    /// 否则按用户派生；与第二实例转发 [`forward_args`] 使用同一函数，保证监听/转发端口一致。
     pub fn bind(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let (sender, receiver) = crossbeam_channel::unbounded();
@@ -158,7 +248,7 @@ impl SingleInstanceListener {
     }
 
     /// 非阻塞取一条转发的参数列表。
-    #[allow(dead_code)] // 接口预留：调用方也可直接用 `receiver()`
+    #[allow(dead_code)] // 接口预留：调用方也可直接用 `receiver`
     pub fn try_recv(&self) -> Option<Vec<String>> {
         self.receiver.try_recv().ok()
     }
@@ -678,8 +768,8 @@ mod tcp_tests {
     #[test]
     fn tcp_endpoint_text_contains_loopback_and_port() {
         assert_eq!(
-            tcp_path_for_port(47823),
-            PathBuf::from("tcp://127.0.0.1:47823")
+            tcp_path_for_port(50001),
+            PathBuf::from("tcp://127.0.0.1:50001")
         );
     }
 
@@ -687,14 +777,135 @@ mod tcp_tests {
     fn parse_port_override_accepts_valid_and_rejects_invalid() {
         assert_eq!(parse_port_override(Some("50001")), Some(50001));
         assert_eq!(parse_port_override(Some(" 41000 ")), Some(41000));
+        assert_eq!(parse_port_override(Some("1")), Some(1));
+        assert_eq!(parse_port_override(Some("65535")), Some(65535));
         assert_eq!(parse_port_override(Some("0")), None, "0 不是合法端口");
         assert_eq!(parse_port_override(Some("65536")), None);
         assert_eq!(parse_port_override(Some("abc")), None);
+        assert_eq!(parse_port_override(Some("")), None);
         assert_eq!(parse_port_override(None), None);
-        // 环境变量未设置时使用默认端口（设置时尊重用户覆盖，测试不依赖具体值）。
-        if std::env::var_os(WINDOWS_PORT_ENV).is_none() {
-            assert_eq!(single_instance_port(), WINDOWS_DEFAULT_PORT);
+    }
+
+    /// 同一 Windows 用户每次启动派生同一端口（大小写/首尾空白属于同一账户）。
+    #[test]
+    fn derived_port_is_stable_for_same_user() {
+        let first = derive_default_port(Some("DESKTOP-ABC"), Some("alice"));
+        assert_eq!(
+            first,
+            derive_default_port(Some("DESKTOP-ABC"), Some("alice"))
+        );
+        assert_eq!(
+            first,
+            derive_default_port(Some("desktop-abc"), Some("ALICE"))
+        );
+        assert_eq!(
+            first,
+            derive_default_port(Some(" DESKTOP-ABC "), Some(" alice ")),
+            "首尾空白不应改变派生端口"
+        );
+        // 回退键同样稳定（环境变量缺失的极端环境也不能端口漂移）。
+        assert_eq!(
+            derive_default_port(None, None),
+            derive_default_port(Some(""), Some(""))
+        );
+    }
+
+    /// 不同用户派生不同端口：避免同机多用户互相转交启动参数。
+    #[test]
+    fn derived_port_differs_between_users() {
+        let samples = [
+            (Some("DESKTOP-ABC"), Some("alice")),
+            (Some("DESKTOP-ABC"), Some("bob")),
+            (Some("DESKTOP-ABC"), Some("carol")),
+            (Some("WORKGROUP"), Some("alice")),
+            (None, Some("alice")),
+            (Some("DESKTOP-ABC"), None),
+        ];
+        let mut ports = Vec::new();
+        for (domain, name) in samples {
+            let port = derive_default_port(domain, name);
+            assert!(
+                !ports.contains(&port),
+                "固定样例用户不应碰撞：{domain:?}\\{name:?} -> {port}"
+            );
+            ports.push(port);
         }
+    }
+
+    /// 派生端口始终落在 IANA 动态/私有端口段(49152..=65535)，避开常用端口。
+    #[test]
+    fn derived_port_stays_in_dynamic_private_range() {
+        // 端口段上界固定 65535；下界从 49152 起（见常量注释），因此派生端口不落在
+        // 知名端口(0..=1023)与注册端口(1024..=49151)上。
+        assert_eq!(WINDOWS_PORT_RANGE_END, 65535);
+        let common_ports = [80u16, 443, 3306, 5432, 47823];
+        for index in 0..1024u32 {
+            let domain = format!("DOMAIN-{}", index % 5);
+            let name = format!("user{index}");
+            let port = derive_default_port(Some(&domain), Some(&name));
+            assert!(
+                (WINDOWS_PORT_RANGE_START..=WINDOWS_PORT_RANGE_END).contains(&port),
+                "派生端口越界：{port}（{domain}\\{name}）"
+            );
+            assert!(
+                !common_ports.contains(&port),
+                "派生端口 {port} 不应与常用端口冲突（{domain}\\{name}）"
+            );
+        }
+        let fallback = derive_default_port(None, None);
+        assert!(
+            (WINDOWS_PORT_RANGE_START..=WINDOWS_PORT_RANGE_END).contains(&fallback),
+            "回退端口越界：{fallback}"
+        );
+    }
+
+    /// 合法覆盖优先；覆盖缺失或非法（含 0/越界/非数字/空白）回退到派生端口。
+    #[test]
+    fn port_override_takes_precedence_and_invalid_values_fall_back() {
+        let derived = derive_default_port(Some("DESKTOP-ABC"), Some("alice"));
+        assert_eq!(
+            resolve_port(Some("50001"), Some("DESKTOP-ABC"), Some("alice")),
+            50001
+        );
+        assert_eq!(
+            resolve_port(Some(" 41000 "), Some("DESKTOP-ABC"), Some("alice")),
+            41000
+        );
+        assert_eq!(
+            resolve_port(None, Some("DESKTOP-ABC"), Some("alice")),
+            derived,
+            "未设置覆盖时应使用派生端口"
+        );
+        for invalid in ["0", "65536", "abc", "", "  ", "-1"] {
+            assert_eq!(
+                resolve_port(Some(invalid), Some("DESKTOP-ABC"), Some("alice")),
+                derived,
+                "非法覆盖 {invalid:?} 应回退到派生端口"
+            );
+        }
+    }
+
+    /// 监听与转发共用 [`single_instance_port`]：重复调用稳定，展示端点与端口一致。
+    #[test]
+    fn single_instance_port_is_stable_and_matches_endpoint_text() {
+        let port = single_instance_port();
+        assert_eq!(port, single_instance_port(), "重复调用应得到同一端口");
+        assert_eq!(
+            tcp_path_for_port(port),
+            PathBuf::from(format!("tcp://127.0.0.1:{port}"))
+        );
+        // 环境变量读取接线：与纯函数解析结果一致（测试进程不修改环境变量）。
+        let override_value = std::env::var(WINDOWS_PORT_ENV).ok();
+        let domain = std::env::var(WINDOWS_USER_DOMAIN_ENV).ok();
+        let name = std::env::var(WINDOWS_USER_NAME_ENV).ok();
+        assert_eq!(
+            port,
+            resolve_port(
+                override_value.as_deref(),
+                domain.as_deref(),
+                name.as_deref()
+            )
+        );
     }
 
     #[test]

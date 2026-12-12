@@ -1863,7 +1863,7 @@ mod tests {
         preset.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
         preset.subtitle_source = SubtitleSource::ExternalFile;
         let text = overview_text(&render_overview(&preset, true));
-        // 外部字幕来源即使文件名/目录为空也视为已配置（A-16），总览使用真实构造器预览。
+        // 外部字幕来源即使文件名/目录为空也视为已配置，总览使用真实构造器预览。
         assert!(text.contains("烧录字幕：滤镜：subtitles；字幕来源：外部字幕文件"));
         assert!(text.contains("subtitles=filename='<字幕文件 | 预览模式专用字符>'"));
         assert!(!text.contains("警告：烧录字幕未指定可用字幕来源"));
@@ -1882,7 +1882,7 @@ mod tests {
         preset.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
         preset.subtitle_source = SubtitleSource::EmbeddedStream;
         preset.subtitle_embedded_stream = "2".to_owned();
-        // 已设置 = false，但 R 非 0 → 仍输出颜色行（A-13）。
+        // 已设置 = false，但 R 非 0 → 仍输出颜色行。
         preset.subtitle_primary_color.r = 255;
         let text = overview_text(&render_overview(&preset, true));
         assert!(text.contains("主要颜色：&HFF0000FF"), "{text}");

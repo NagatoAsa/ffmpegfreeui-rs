@@ -26,6 +26,12 @@ const TAB_ID: &str = "custom-args-tab";
 /// 「完全自己写」文本框的稳定 id。
 const FULL_COMMAND_EDIT_ID: &str = "custom-args-full-command-edit";
 
+/// 3FUI `完全自己写模式.Panel5`：插入输入文件/输出文件按钮各 200 宽、间隔 11
+/// （`MB_插入输入文件` 200 + `JustEmptyControl1` 11 + `MB_插入输出文件` 200）。
+const INSERT_BUTTON_WIDTH: f32 = 200.0;
+/// 插入按钮间隔(3FUI `JustEmptyControl1.Size.Width = 11`)。
+const INSERT_BUTTON_GAP: f32 = 11.0;
+
 /// 通配字符串（占位符, 说明）；命令生成时按输入/输出文件替换。
 /// 说明逐字取自 `Form_v6_参数面板_自定义参数说明.vb:14-20`。
 const PLACEHOLDERS: [(&str, &str); 7] = [
@@ -327,6 +333,23 @@ fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
         let edit_id = egui::Id::unique(FULL_COMMAND_EDIT_ID);
+        // 3FUI 顺序：说明 → 插入按钮行(Panel5)→ 大文本框(Dock=Fill)。
+        // 「清空」是本实现补充的安全入口（上游没有）。
+        let buttons = insert_placeholder_buttons(ui);
+        let mut insert: Option<&'static str> = None;
+        if buttons.input.clicked() {
+            insert = Some("<InputFile>");
+        }
+        if buttons.output.clicked() {
+            insert = Some("<OutputFile>");
+        }
+        if buttons.clear.clicked() && !state.preset.custom_full_command.is_empty() {
+            state.preset.custom_full_command.clear();
+            state.preset_modified = true;
+            state.info("已清空「完全自己写」命令行");
+        }
+        ui.add_space(6.0);
+
         let width = (ui.available_width() - 2.0).max(200.0);
         let response = ui.add_sized(
             egui::vec2(width, theme.control_height * 12.0),
@@ -339,24 +362,6 @@ fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
         if response.changed() {
             state.preset_modified = true;
         }
-
-        ui.add_space(6.0);
-        let mut insert: Option<&'static str> = None;
-        ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, "插入输入文件").clicked() {
-                insert = Some("<InputFile>");
-            }
-            if widgets::secondary_button(ui, "插入输出文件").clicked() {
-                insert = Some("<OutputFile>");
-            }
-            if widgets::danger_button(ui, "清空").clicked()
-                && !state.preset.custom_full_command.is_empty()
-            {
-                state.preset.custom_full_command.clear();
-                state.preset_modified = true;
-                state.info("已清空「完全自己写」命令行");
-            }
-        });
         if let Some(text) = insert {
             insert_at_cursor(ui, edit_id, &mut state.preset.custom_full_command, text);
             state.preset_modified = true;
@@ -371,6 +376,33 @@ fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
             );
         }
     });
+}
+
+/// 「完全自己写」的插入按钮行（3FUI `Panel5`：输入 200 → 11 → 输出 200；清空为补充项）。
+struct InsertPlaceholderButtons {
+    /// 插入 `<InputFile>`。
+    input: egui::Response,
+    /// 插入 `<OutputFile>`。
+    output: egui::Response,
+    /// 清空整段命令行（本实现补充）。
+    clear: egui::Response,
+}
+
+fn insert_placeholder_buttons(ui: &mut egui::Ui) -> InsertPlaceholderButtons {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let input = widgets::toolbar_button(ui, "插入输入文件", INSERT_BUTTON_WIDTH);
+        ui.add_space(INSERT_BUTTON_GAP);
+        let output = widgets::toolbar_button(ui, "插入输出文件", INSERT_BUTTON_WIDTH);
+        ui.add_space(INSERT_BUTTON_GAP);
+        let clear = widgets::danger_button(ui, "清空");
+        InsertPlaceholderButtons {
+            input,
+            output,
+            clear,
+        }
+    })
+    .inner
 }
 
 /// 在「完全自己写」文本框的光标处插入占位符；取不到光标时追加到末尾。
@@ -613,5 +645,69 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    /// 子页顺序与 3FUI `ModernTabControl1` 一致：
+    /// 自定义参数说明 | 流自定义参数 | 在位置插入参数 | 完全自己写（分隔符不计）。
+    #[test]
+    fn sub_tab_order_matches_3fui_tab_control() {
+        assert_eq!(
+            CustomTab::ALL.map(CustomTab::label),
+            [
+                "自定义参数说明",
+                "流自定义参数",
+                "在位置插入参数",
+                "完全自己写"
+            ]
+        );
+    }
+
+    /// 插入按钮行：输入(200) → 输出(200) 同行，清空在最后（本实现补充）。
+    #[test]
+    fn insert_buttons_match_3fui_widths_and_order() {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut buttons = None;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(800.0, 200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| buttons = Some(insert_placeholder_buttons(ui)),
+                );
+            });
+            output.textures_delta.clear();
+        }
+        let buttons = buttons.expect("插入按钮行应渲染");
+        for (label, response) in [
+            ("插入输入文件", &buttons.input),
+            ("插入输出文件", &buttons.output),
+        ] {
+            assert!(
+                (response.rect.width() - INSERT_BUTTON_WIDTH).abs() <= 1.5,
+                "{label} 宽度应为 200，实际 {}",
+                response.rect.width()
+            );
+        }
+        assert!(
+            (buttons.output.rect.center().y - buttons.input.rect.center().y).abs() <= 2.0,
+            "两个插入按钮应同行"
+        );
+        assert!(
+            buttons.input.rect.left() < buttons.output.rect.left(),
+            "插入输入文件应在插入输出文件左侧（3FUI Panel5 顺序）"
+        );
+        assert!(
+            buttons.clear.rect.left() > buttons.output.rect.right(),
+            "清空应在插入按钮之后"
+        );
+        assert_eq!(INSERT_BUTTON_GAP, 11.0);
     }
 }

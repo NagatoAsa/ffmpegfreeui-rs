@@ -1,4 +1,4 @@
-//! ffmpegfreeui-rs 无窗口端到端自检（Task 37）。
+//! ffmpegfreeui-rs 无窗口端到端自检。
 //!
 //! 用法（两种入口共用本模块）：
 //! ```bash

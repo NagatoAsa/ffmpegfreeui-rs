@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Task 18 契约测试：ffmpeg 定位、版本与能力解析、磁盘缓存。
+//! ffmpeg 定位契约测试：ffmpeg 定位、版本与能力解析、磁盘缓存。
 //!
 //! 这些测试只依赖公共 API；不启动真实 ffmpeg 的部分在任何机器上都能跑，
 //! 真实 ffmpeg 部分在找不到时跳过（`#[ignore]` 的手动测试见 `probe_real_ffmpeg`）。

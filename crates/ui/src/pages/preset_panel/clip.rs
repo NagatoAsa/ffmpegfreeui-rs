@@ -123,9 +123,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             group_heading(ui, TITLE_CLIP_MODE, NOTE_CLIP_MODE);
             widgets::wrapped_label(ui, NOTE_RECODE, theme.text_secondary, theme.font_small);
             ui.add_space(6.0);
-            if clip_method_combo(ui, &mut state.preset.clip_method) {
-                state.preset_modified = true;
-            }
+            // 3FUI `Panel2`：42 高行内放 500 宽剪辑模式下拉。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme.row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if clip_method_combo(ui, &mut state.preset.clip_method) {
+                        state.preset_modified = true;
+                    }
+                },
+            );
         });
         ui.add_space(10.0);
 
@@ -160,18 +167,25 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect();
-            if widgets::editable_combo(
-                ui,
-                "clip-decode-seconds",
-                &mut state.preset.clip_decode_seconds,
-                &options,
-                100.0,
-                DECODE_SECONDS_WATER,
-            )
-            .changed()
-            {
-                state.preset_modified = true;
-            }
+            // 3FUI `Panel1`：42 高行内放 100 宽向前解码秒数下拉。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme.row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if widgets::editable_combo(
+                        ui,
+                        "clip-decode-seconds",
+                        &mut state.preset.clip_decode_seconds,
+                        &options,
+                        100.0,
+                        DECODE_SECONDS_WATER,
+                    )
+                    .changed()
+                    {
+                        state.preset_modified = true;
+                    }
+                },
+            );
         });
     });
 }
@@ -196,7 +210,7 @@ mod tests {
                 "剔除中间（保留两边并拼接，重编码才准）",
             ]
         );
-        // 枚举顺序必须与 3FUI `剪辑方法` 一致（0..6）。
+        // 枚举顺序必须与 3FUI `剪辑方法` 一致(0..6)。
         assert_eq!(options[0].0, EditMethod::UnknownMethod);
         assert_eq!(options[4].0, EditMethod::TrimFilter);
         assert_eq!(options[6].0, EditMethod::RemoveMiddle);
@@ -228,6 +242,60 @@ mod tests {
         );
         assert_eq!(TITLE_DECODE, "向前解码");
         assert_eq!(NOTE_DECODE, "仅限快速响应的精简，其他模式无效");
+    }
+
+    /// 关键控件顺序/宽度：3FUI Panel5/Panel3 的入点/出点为并排两列（各 150 宽、间隔 10），
+    /// Panel1 的向前解码秒数下拉 100 宽；时间点两列在向前解码之上。
+    #[test]
+    fn clip_control_widths_and_row_alignment_match_designer() {
+        use crate::layout_probe::{ProbeSession, KIND_EDITABLE_COMBO, KIND_TEXT_FIELD};
+        use crate::state::{Page, ParamPage};
+
+        let session = ProbeSession::new(1.0);
+        let mut state = AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir()
+                    .join(format!("ffmpegfreeui-rs-clip-probe-{}", std::process::id())),
+            ),
+            Settings::default(),
+        );
+        state.page = Page::ParameterPanel;
+        state.param_page = ParamPage::Clip;
+        for window in [(1184.0, 661.0), (1920.0, 1080.0)] {
+            let records = session.render(&mut state, window.0, window.1);
+            let find = |kind: &str, needle: &str| -> &crate::layout_probe::ControlRecord {
+                records
+                    .iter()
+                    .find(|record| record.kind == kind && record.label.contains(needle))
+                    .unwrap_or_else(|| panic!("缺少控件 {kind}/{needle}：{records:#?}"))
+            };
+            let start = find(KIND_TEXT_FIELD, "clip-start").rect;
+            let end = find(KIND_TEXT_FIELD, "clip-end").rect;
+            assert!(
+                (start.width() - 150.0).abs() <= 1.5,
+                "入点宽度应为 150：{start:?}"
+            );
+            assert!(
+                (end.width() - 150.0).abs() <= 1.5,
+                "出点宽度应为 150：{end:?}"
+            );
+            assert!(
+                (start.center().y - end.center().y).abs() <= 2.0,
+                "入点/出点应并排：{start:?} vs {end:?}"
+            );
+            assert!(start.left() < end.left(), "入点应在出点左侧");
+            let decode = find(KIND_EDITABLE_COMBO, "clip-decode-seconds").rect;
+            // 3FUI `MCB_向前解码秒数` 宽 100；`widgets::editable_combo` 有 120 的最小宽
+            // widgets.rs 的固定链路占位符宽度，故可达宽度为 120+2 边框。
+            assert!(
+                (120.0..=122.5).contains(&decode.width()),
+                "向前解码秒数下拉应为可编辑下拉的最小可达宽 120(+2)：{decode:?}"
+            );
+            assert!(
+                decode.top() > start.bottom(),
+                "向前解码应位于时间点之后：{decode:?} vs {start:?}"
+            );
+        }
     }
 
     #[test]

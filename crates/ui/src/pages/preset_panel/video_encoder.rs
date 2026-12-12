@@ -1,5 +1,5 @@
 //! 视频参数 | 编码器：媒体类型 → 编码标准 → 编码器三级联动 + 通用设置/特定选项/
-//! 基准测试三组（C14），以及编码器基准测试卡片（C01）与 GPU/线程说明（C12/C13）。
+//! 基准测试三组，以及编码器基准测试卡片与 GPU/线程说明。
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -34,6 +34,28 @@ const COLOR_AMD: egui::Color32 = egui::Color32::from_rgb(205, 92, 92);
 /// Intel 展示色（CornflowerBlue 语义）。
 const COLOR_INTEL: egui::Color32 = egui::Color32::from_rgb(100, 149, 237);
 
+/// 编码器选择行：3FUI 6.6.8 `Panel2` 三个下拉同处一行（180 / 200 / 200，间距 10）。
+const ENCODER_TYPE_WIDTH: f32 = 180.0;
+/// 编码标准（分类）下拉宽度（3FUI `MCB_视频编码器分类` 200）。
+const ENCODER_CATEGORY_WIDTH: f32 = 200.0;
+/// 具体编码器下拉宽度（3FUI `MCB_具体编码器` 200）。
+const ENCODER_CODEC_WIDTH: f32 = 200.0;
+/// 通用设置三行下拉宽度（3FUI `MCB_编码预设/配置文件/场景优化` 180）。
+const GENERAL_PARAM_WIDTH: f32 = 180.0;
+/// 图片质量输入框宽度（3FUI `MTB_图片编码器质量值` 180）。
+const PICTURE_QUALITY_WIDTH: f32 = 180.0;
+/// `-gpu` 输入框宽度（3FUI `MTB_GPU编号` 100）。
+const GPU_FIELD_WIDTH: f32 = 100.0;
+/// `-threads` 输入框宽度（3FUI `MTB_编码线程数` 120）。
+const THREADS_FIELD_WIDTH: f32 = 120.0;
+/// 基准测试分辨率下拉宽度（3FUI `MCB_选择分辨率以开始测试` 180）。
+const BENCHMARK_RESOLUTION_WIDTH: f32 = 180.0;
+
+/// 测试用：编码器选择行三个控件的矩形（行对齐断言）。
+#[cfg(test)]
+pub(crate) static TEST_ENCODER_SELECTION_RECTS: std::sync::Mutex<Vec<(&'static str, egui::Rect)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// 视频编码器类型对应的数据库大类。
 fn kind_of(encoder_type: VideoEncoderType) -> Option<EncoderKind> {
     match encoder_type {
@@ -46,6 +68,12 @@ fn kind_of(encoder_type: VideoEncoderType) -> Option<EncoderKind> {
 /// 视频编码器页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
+    #[cfg(test)]
+    if crate::layout_probe::is_enabled() {
+        if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
+            slot.clear();
+        }
+    }
 
     // 基准测试后台状态：异步配置加载（一次性）+ 每帧事件轮询 + 失败对话框。
     state.benchmark.ensure_config_loaded();
@@ -73,55 +101,81 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         );
         render_encoder_legend(ui, &theme);
 
+        // 3FUI 6.6.8 `Panel2`：媒体类型 → 编码标准 → 编码器三连下拉同处一行
+        // （180 / 200 / 200，间距 10）；不再各自占据整行，也不自造「编码器选择」分组标题。
+        let categories: Vec<String> = match kind_of(state.preset.video_encoder_type) {
+            Some(kind) => video_categories_of(kind)
+                .into_iter()
+                .map(|category| category.name.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let encoder_names: Vec<String> = if state.preset.video_encoder_category.is_empty() {
+            Vec::new()
+        } else {
+            video_encoders_in_category(&state.preset.video_encoder_category)
+                .into_iter()
+                .filter(|encoder| {
+                    kind_of(state.preset.video_encoder_type)
+                        .is_some_and(|kind| encoder.kind == kind)
+                })
+                .map(|encoder| encoder.name.clone())
+                .collect()
+        };
+        let selected_tooltip = encoder_doc_tooltip(&state.preset.video_encoder_codec);
+        let mut missing_note: Option<&'static str> = None;
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "编码器选择");
-
-            // ---- 媒体类型 ----
-            widgets::labeled_row(
-                ui,
-                RowLabel::new("媒体类型").tooltip("视频：常规编码；图片：单帧图片编码器"),
-                |ui| {
-                    // B-27 / 6.6.8 C14：媒体类型首项为空（3FUI 下拉不显示「未选择」）。
-                    let options = [
-                        (VideoEncoderType::NotSelected, ""),
-                        (VideoEncoderType::Video, "视频"),
-                        (VideoEncoderType::Image, "图片"),
-                    ];
-                    let response = widgets::combo_enum_field(
-                        ui,
-                        "encoder-type",
-                        &mut state.preset.video_encoder_type,
-                        &options,
-                        220.0,
-                        Some("视频：常规编码；图片：单帧图片编码器"),
-                    );
-                    if response.changed() {
-                        state.preset_modified = true;
-                        reset_category_and_codec(state);
+            multi_column_row(ui, |ui| {
+                // ---- 媒体类型 ----
+                inline_label(ui, "媒体类型").on_hover_text("视频：常规编码；图片：单帧图片编码器");
+                // 6.6.8：媒体类型首项为空（3FUI 下拉不显示「未选择」）。
+                let options = [
+                    (VideoEncoderType::NotSelected, ""),
+                    (VideoEncoderType::Video, "视频"),
+                    (VideoEncoderType::Image, "图片"),
+                ];
+                let response = widgets::combo_enum_field(
+                    ui,
+                    "encoder-type",
+                    &mut state.preset.video_encoder_type,
+                    &options,
+                    ENCODER_TYPE_WIDTH,
+                    Some("视频：常规编码；图片：单帧图片编码器"),
+                );
+                #[cfg(test)]
+                if crate::layout_probe::is_enabled() {
+                    if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
+                        slot.push(("媒体类型", response.response.rect));
                     }
-                },
-            );
+                }
+                if response.changed() {
+                    state.preset_modified = true;
+                    reset_category_and_codec(state);
+                }
 
-            // ---- 编码标准（编码器分类） ----
-            let categories: Vec<String> = match kind_of(state.preset.video_encoder_type) {
-                Some(kind) => video_categories_of(kind)
-                    .into_iter()
-                    .map(|category| category.name.clone())
-                    .collect(),
-                None => Vec::new(),
-            };
-            widgets::labeled_row(
-                ui,
-                RowLabel::new("编码标准").tooltip("按编码器系列分组（如 H.264 / AV1 / ProRes）"),
-                |ui| {
-                    if categories.is_empty() {
-                        ui.label(
-                            egui::RichText::new("请先选择媒体类型")
-                                .size(theme.font_body)
-                                .color(theme.text_secondary),
+                // ---- 编码标准（编码器分类） ----
+                inline_label(ui, "编码标准")
+                    .on_hover_text("按编码器系列分组（如 H.264 / AV1 / ProRes）");
+                if categories.is_empty() {
+                    missing_note = Some("请先选择媒体类型");
+                    ui.add_enabled_ui(false, |ui| {
+                        let mut empty = String::new();
+                        let _response = widgets::combo_field(
+                            ui,
+                            "encoder-category",
+                            &mut empty,
+                            &[],
+                            ENCODER_CATEGORY_WIDTH,
+                            None,
                         );
-                        return;
-                    }
+                        #[cfg(test)]
+                        if crate::layout_probe::is_enabled() {
+                            if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
+                                slot.push(("编码标准", _response.response.rect));
+                            }
+                        }
+                    });
+                } else {
                     let items: Vec<&str> = categories.iter().map(String::as_str).collect();
                     let mut selected = state.preset.video_encoder_category.clone();
                     if !categories.contains(&selected) {
@@ -133,101 +187,53 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         "encoder-category",
                         &mut selected,
                         &items,
-                        260.0,
+                        ENCODER_CATEGORY_WIDTH,
                         Some("选择编码器分类"),
                     );
+                    #[cfg(test)]
+                    if crate::layout_probe::is_enabled() {
+                        if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
+                            slot.push(("编码标准", response.response.rect));
+                        }
+                    }
                     if response.changed() {
                         state.preset.video_encoder_category = selected;
                         state.preset_modified = true;
                         reset_codec(state);
                     }
-                },
-            );
+                }
 
-            // ---- 具体编码器 ----
-            let encoder_names: Vec<String> = if state.preset.video_encoder_category.is_empty() {
-                Vec::new()
-            } else {
-                video_encoders_in_category(&state.preset.video_encoder_category)
-                    .into_iter()
-                    .filter(|encoder| {
-                        kind_of(state.preset.video_encoder_type)
-                            .is_some_and(|kind| encoder.kind == kind)
-                    })
-                    .map(|encoder| encoder.name.clone())
-                    .collect()
-            };
-            let selected_tooltip = encoder_doc_tooltip(&state.preset.video_encoder_codec);
-            widgets::labeled_row(
-                ui,
-                RowLabel::new("编码器")
-                    .param("-c:v")
-                    .tooltip(&selected_tooltip),
-                |ui| {
-                    if encoder_names.is_empty() {
-                        ui.label(
-                            egui::RichText::new("当前编码标准没有可用编码器")
-                                .size(theme.font_body)
-                                .color(theme.text_secondary),
-                        );
-                        return;
+                // ---- 具体编码器 ----
+                inline_label(ui, "编码器").on_hover_text(&selected_tooltip);
+                if encoder_names.is_empty() && missing_note.is_none() {
+                    missing_note = Some("当前编码标准没有可用编码器");
+                }
+                let mut codec_selected: Option<String> = None;
+                let mut codec_rect: Option<egui::Rect> = None;
+                ui.add_enabled_ui(!encoder_names.is_empty(), |ui| {
+                    let (selected, rect) =
+                        encoder_codec_combo(ui, state, &encoder_names, ENCODER_CODEC_WIDTH);
+                    codec_selected = selected;
+                    codec_rect = Some(rect);
+                });
+                #[cfg(test)]
+                if crate::layout_probe::is_enabled() {
+                    if let (Ok(mut slot), Some(rect)) =
+                        (TEST_ENCODER_SELECTION_RECTS.lock(), codec_rect)
+                    {
+                        slot.push(("编码器", rect));
                     }
-                    let mut selected = state.preset.video_encoder_codec.clone();
-                    if !encoder_names.contains(&selected) {
-                        selected = encoder_names[0].clone();
-                        state.preset.video_encoder_codec = selected.clone();
-                        state.preset_modified = true;
-                    }
-                    let mut changed = false;
-                    ui.push_id("encoder-codec", |ui| {
-                        ui.scope(|ui| {
-                            ui.spacing_mut().interact_size.y = theme.control_height;
-                            egui::ComboBox::from_id_salt("codec")
-                                .width(300.0)
-                                .selected_text(if selected.is_empty() {
-                                    "（空）".to_owned()
-                                } else {
-                                    selected.clone()
-                                })
-                                .show_ui(ui, |ui| {
-                                    widgets::apply_popup_item_visuals(
-                                        ui,
-                                        &crate::theme::current(ui.ctx()),
-                                    );
-                                    ui.set_min_width(300.0);
-                                    for name in &encoder_names {
-                                        let (command, sentinel) = encoder_of(name);
-                                        let available =
-                                            video_encoder_available(state, &command, sentinel);
-                                        let tooltip = encoder_item_tooltip(name);
-                                        ui.add_enabled_ui(available, |ui| {
-                                            let label = if available {
-                                                name.clone()
-                                            } else {
-                                                format!("{name}（本机 ffmpeg 不支持）")
-                                            };
-                                            if ui
-                                                .selectable_value(
-                                                    &mut selected,
-                                                    name.clone(),
-                                                    label,
-                                                )
-                                                .on_hover_text(tooltip)
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        });
-                                    }
-                                });
-                        });
-                    });
-                    if changed {
-                        state.preset.video_encoder_codec = selected;
-                        state.preset_modified = true;
-                    }
-                },
-            );
+                }
+                #[cfg(not(test))]
+                let _ = codec_rect;
+                if let Some(selected) = codec_selected {
+                    state.preset.video_encoder_codec = selected;
+                    state.preset_modified = true;
+                }
+            });
+            if let Some(note) = missing_note {
+                widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
+            }
 
             // 可用性提示
             if !state.preset.video_encoder_codec.is_empty() {
@@ -265,9 +271,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ResolvedVideoEncoder::Custom(_) => None,
             };
 
-        // ---- 图片质量（仅图片编码器，先于通用设置）+ 通用设置（C14） ----
+        // ---- 图片质量（仅图片编码器，先于通用设置）+ 通用设置 ----
         widgets::param_flat_card(ui, |ui| {
-            // C17：编码器类型 = 图片且数据库图片质量参数名非空时才显示本面板。
+            // 编码器类型 = 图片且数据库图片质量参数名非空时才显示本面板。
             if state.preset.video_encoder_type == VideoEncoderType::Image {
                 if let Some(data) = encoder_data {
                     if let Some(picture_quality) = &data.picture_quality {
@@ -290,9 +296,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                         "picture-quality",
                                         &mut state.preset.video_encoder_image_quality,
                                         water,
-                                        220.0,
+                                        PICTURE_QUALITY_WIDTH,
                                     );
-                                    // B-28 / C17：输入框右侧常驻说明「参数名：值范围说明」。
+                                    // 输入框右侧常驻说明「参数名：值范围说明」。
                                     ui.add_space(8.0);
                                     widgets::wrapped_label(
                                         ui,
@@ -353,50 +359,116 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         });
         ui.add_space(10.0);
 
-        // ---- 特定选项（C14/C12）：GPU 编号 + 编码线程数 ----
+        // ---- 特定选项：GPU 编号 + 编码线程数同处一行(3FUI `Panel5`) ----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "特定选项");
-            widgets::labeled_row(
-                ui,
-                RowLabel::new("GPU 编号（NVIDIA）").param("-gpu").tooltip(
+            multi_column_row(ui, |ui| {
+                inline_label(ui, "GPU 编号（NVIDIA）").on_hover_text(
                     "NVIDIA GPU 索引；与任务管理器/NVIDIA 工具显示的编号可能不同。\
-                         仅适用于「CPU 解码 + NVENC 编码」的组合；全 NVIDIA CUDA 链路不需要该参数，\
-                         硬件在解码页指定。",
-                ),
-                |ui| {
-                    widgets::text_field(
-                        ui,
-                        "encoder-gpu",
-                        &mut state.preset.video_encoder_gpu,
-                        "留空 = 默认 GPU",
-                        160.0,
-                    );
-                },
-            );
-            widgets::labeled_row(
-                ui,
-                RowLabel::new("编码线程数").param("-threads").tooltip(
+                     仅适用于「CPU 解码 + NVENC 编码」的组合；全 NVIDIA CUDA 链路不需要该参数，\
+                     硬件在解码页指定。",
+                );
+                widgets::text_field(
+                    ui,
+                    "encoder-gpu",
+                    &mut state.preset.video_encoder_gpu,
+                    "-gpu",
+                    GPU_FIELD_WIDTH,
+                );
+                inline_label(ui, "编码线程数").on_hover_text(
                     "CPU 编码线程数；不保证生效：编码器有自己的线程策略，\
-                         多数硬件编码器会忽略该参数。",
-                ),
-                |ui| {
-                    widgets::text_field(
-                        ui,
-                        "encoder-threads",
-                        &mut state.preset.video_encoder_threads,
-                        "留空 = ffmpeg 默认",
-                        160.0,
-                    );
-                },
-            );
+                     多数硬件编码器会忽略该参数。",
+                );
+                widgets::text_field(
+                    ui,
+                    "encoder-threads",
+                    &mut state.preset.video_encoder_threads,
+                    "-threads",
+                    THREADS_FIELD_WIDTH,
+                );
+            });
         });
         ui.add_space(10.0);
 
-        // ---- 基准测试（C01/C03/C04/C06） ----
+        // ---- 基准测试 ----
         render_benchmark_card(state, ui);
     });
 
     render_benchmark_confirm(state, ui);
+}
+
+/// 3FUI 参数行内的常驻短标签（`PrefixText` 语义，小号弱化色）。
+fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+    )
+}
+
+/// 3FUI 42px 参数行：行内并排多列（间距 10；窄窗自动换行，不撑出视口）。
+fn multi_column_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(theme.row_height);
+        add_contents(ui);
+    });
+}
+
+/// 具体编码器下拉（不可用项置灰并带逐项 tooltip）；返回新选中的编码器名。
+fn encoder_codec_combo(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    encoder_names: &[String],
+    width: f32,
+) -> (Option<String>, egui::Rect) {
+    let theme = crate::theme::current(ui.ctx());
+    let mut selected = state.preset.video_encoder_codec.clone();
+    let mut changed = false;
+    let response = ui
+        .push_id("encoder-codec", |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = theme.control_height;
+                let selected_text = if selected.is_empty() {
+                    "（空）".to_owned()
+                } else {
+                    selected.clone()
+                };
+                egui::ComboBox::from_id_salt("codec")
+                    .width(width)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+                        ui.set_min_width(width);
+                        for name in encoder_names {
+                            let (command, sentinel) = encoder_of(name);
+                            let available = video_encoder_available(state, &command, sentinel);
+                            let tooltip = encoder_item_tooltip(name);
+                            ui.add_enabled_ui(available, |ui| {
+                                let label = if available {
+                                    name.clone()
+                                } else {
+                                    format!("{name}（本机 ffmpeg 不支持）")
+                                };
+                                if ui
+                                    .selectable_value(&mut selected, name.clone(), label)
+                                    .on_hover_text(tooltip)
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        }
+                    })
+                    .response
+                    .rect
+            })
+            .inner
+        })
+        .inner;
+    (changed.then_some(selected), response)
 }
 
 /// 编码器前缀图例（lib=CPU、nvenc=NVIDIA、qsv=Intel、amf=AMD）。
@@ -478,7 +550,7 @@ fn encoder_doc_tooltip(display_name: &str) -> String {
     lines.join("\n\n")
 }
 
-/// 基准测试卡片（C01；控件顺序：当前配置 → 测试分辨率 → 开始/停止 → 运行状态 → 结果）。
+/// 基准测试卡片（控件顺序：当前配置 → 测试分辨率 → 开始/停止 → 运行状态 → 结果）。
 fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
     let theme = state.theme;
     // 先取快照，避免渲染过程中对 `state.benchmark` 的借用冲突。
@@ -519,7 +591,7 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
                     "benchmark-resolution",
                     &mut selected,
                     &labels,
-                    160.0,
+                    BENCHMARK_RESOLUTION_WIDTH,
                     None,
                 );
                 if response.changed() {
@@ -770,7 +842,7 @@ fn copy_line_hint(ui: &mut egui::Ui, state: &AppState) {
     let theme = state.theme;
     if state.preset.video_encoder_codec.is_empty() {
         ui.label(
-            egui::RichText::new("提示：先在「编码器选择」中选择媒体类型与编码标准。")
+            egui::RichText::new("提示：先选择媒体类型与编码标准。")
                 .size(theme.font_small)
                 .color(theme.text_weak),
         );
@@ -779,7 +851,7 @@ fn copy_line_hint(ui: &mut egui::Ui, state: &AppState) {
 
 /// 渲染 `-preset` / `-profile` / `-tune` 一类下拉（含「空」选项）。
 ///
-/// B-29：3FUI 的「通用设置」三行常驻（`清空编码器参数` 把 `PrefixText` 固定为
+/// 3FUI 的「通用设置」三行常驻（`清空编码器参数` 把 `PrefixText` 固定为
 /// `-preset/-profile/-tune`）；编码器没有对应候选时保留空下拉，不隐藏整行。
 /// `fallback_param` 是数据库参数名为空时行标签显示的前缀。
 fn render_param_combo(
@@ -809,7 +881,7 @@ fn render_param_combo(
                 ("encoder-param", label),
                 &mut selected,
                 &items,
-                240.0,
+                GENERAL_PARAM_WIDTH,
                 Some(&params.range_help),
             );
             if response.changed() {
@@ -939,6 +1011,152 @@ mod tests {
         assert!(!state.benchmark.is_running(), "确认前不应启动进程");
     }
 
+    /// 串行化共享静态槽位的布局用例（cargo 测试默认并行，多个 render 会互相覆盖）。
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn encoder_page_state(kind: VideoEncoderType, category: &str, codec: &str) -> AppState {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-video-encoder-layout-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let mut state = AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(&root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        );
+        state.preset.video_encoder_type = kind;
+        state.preset.video_encoder_category = category.to_owned();
+        state.preset.video_encoder_codec = codec.to_owned();
+        state
+    }
+
+    #[test]
+    fn encoder_selection_row_matches_3fui_columns() {
+        let _guard = serial_guard();
+        // 3FUI 6.6.8 `Panel2`：三个下拉同一行，宽 180 / 200 / 200。
+        assert_eq!(
+            (
+                ENCODER_TYPE_WIDTH,
+                ENCODER_CATEGORY_WIDTH,
+                ENCODER_CODEC_WIDTH
+            ),
+            (180.0, 200.0, 200.0)
+        );
+        let _probe = crate::layout_probe::enable();
+        let mut state = encoder_page_state(VideoEncoderType::Video, "H.264/AVC", "libx264");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            output.textures_delta.clear();
+        }
+        let rects = TEST_ENCODER_SELECTION_RECTS
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default();
+        let find = |needle: &str| -> egui::Rect {
+            rects
+                .iter()
+                .find(|(name, _)| *name == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少编码器选择控件「{needle}」：{rects:?}"))
+        };
+        let media = find("媒体类型");
+        let category = find("编码标准");
+        let encoder = find("编码器");
+        for (name, rect, expected) in [
+            ("媒体类型", media, ENCODER_TYPE_WIDTH),
+            ("编码标准", category, ENCODER_CATEGORY_WIDTH),
+            ("编码器", encoder, ENCODER_CODEC_WIDTH),
+        ] {
+            assert!(
+                (rect.width() - expected).abs() < 2.5,
+                "{name} 下拉宽应为 {expected}，实际 {}",
+                rect.width()
+            );
+        }
+        for (left, right) in [(media, category), (category, encoder)] {
+            assert!(
+                (left.center().y - right.center().y).abs() < 8.0,
+                "三个下拉应同处一行（y {} vs {}）",
+                left.center().y,
+                right.center().y
+            );
+            assert!(left.left() < right.left(), "列顺序应为左→右");
+        }
+    }
+
+    #[test]
+    fn encoder_field_widths_match_3fui_designer() {
+        let _guard = serial_guard();
+        // 3FUI 6.6.8：`-gpu` 100、`-threads` 120 同一行；图片质量输入框 180。
+        let _probe = crate::layout_probe::enable();
+        let mut state = encoder_page_state(VideoEncoderType::Video, "H.264/AVC", "libx264");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let field = |records: &[crate::layout_probe::ControlRecord], needle: &str| -> egui::Rect {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少输入框「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
+        let gpu = field(&records, "水印=-gpu");
+        let threads = field(&records, "水印=-threads");
+        assert!((gpu.width() - GPU_FIELD_WIDTH).abs() < 1.0);
+        assert!((threads.width() - THREADS_FIELD_WIDTH).abs() < 1.0);
+        assert!(
+            (gpu.top() - threads.top()).abs() < 1.0,
+            "GPU/线程数应同一行"
+        );
+        assert!(gpu.left() < threads.left());
+
+        // 图片质量：输入框 180。
+        let mut state = encoder_page_state(VideoEncoderType::Image, "PNG", "png");
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| render(&mut state, ui, &cmd_tx));
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let picture = field(&records, "picture-quality");
+        assert!(
+            (picture.width() - PICTURE_QUALITY_WIDTH).abs() < 1.0,
+            "图片质量输入框应为 180，实际 {}",
+            picture.width()
+        );
+    }
+
     #[test]
     fn encoder_legend_and_tooltip_texts_are_non_empty() {
         let tooltip = encoder_doc_tooltip("libx264");
@@ -1004,7 +1222,7 @@ mod tests {
 
     #[test]
     fn image_quality_panel_shows_param_and_range_label() {
-        // B-28 / C17：图片质量输入框右侧常驻「参数名：值范围说明」；水印为数据库默认值。
+        // 图片质量输入框右侧常驻「参数名：值范围说明」；水印为数据库默认值。
         let texts = render_image_encoder_texts();
         assert!(
             texts
@@ -1024,7 +1242,7 @@ mod tests {
 
     #[test]
     fn empty_encoder_param_lists_keep_empty_dropdowns() {
-        // B-29：PNG 没有预设/配置文件/场景优化候选时，3FUI 仍保留三行空下拉，
+        // PNG 没有预设/配置文件/场景优化候选时，3FUI 仍保留三行空下拉，
         // 行标签前缀固定 -preset/-profile/-tune；不再整行隐藏。
         let texts = render_image_encoder_texts();
         for label in ["编码预设", "配置文件", "场景优化"] {
@@ -1043,7 +1261,7 @@ mod tests {
 
     #[test]
     fn media_type_first_option_is_blank() {
-        // B-27 / C14：媒体类型首项为空，不再显示「未选择」。
+        // 媒体类型首项为空，不再显示「未选择」。
         let texts = render_image_encoder_texts();
         assert!(
             !texts.iter().any(|text| text == "未选择"),

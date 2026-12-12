@@ -1,11 +1,11 @@
-//! 队列引擎 app 接线（Task 31a）。
+//! 队列引擎 app 接线。
 //!
 //! 职责：
-//! - 用 `platform::engine_adapter` 的生产端口（`SystemProcessRunner` / `CorePlanProvider`）
+//! - 用 `platform::engine_adapter` 的生产端口(`SystemProcessRunner` / `CorePlanProvider`)
 //!   构造 [`EngineConfig`] 并通过 `QueueEngine::start` 启动单所有者引擎线程；
-//! - 把 `QueueEvent` 转发到 [`AppBus`]（`AppEvent::Queue`）并缓存最新快照，
+//! - 把 `QueueEvent` 转发到 [`AppBus`](`AppEvent::Queue`)并缓存最新快照，
 //!   供 UI 每帧低成本拉取；
-//! - 消费 `AppCommand`：启动参数（CLI/单实例/UDP）→ `QueueCommand`；剪辑区间 → `AppEvent::PanelPatch`；
+//! - 消费 `AppCommand`：启动参数（CLI/单实例）→ `QueueCommand`；剪辑区间 → `AppEvent::PanelPatch`；
 //! - 提供线程安全的查询/命令 API（快照、开始/暂停/恢复/停止/移除/重置/排序/复制命令行）；
 //! - 退出时按引擎语义优雅关闭（`stop_running` 语义见 [`QueueWiring::shutdown`]）。
 //!
@@ -39,7 +39,7 @@ use crate::queue_bridge::UiQueueBridge;
 /// 退出等待完成的上限（引擎在无运行任务时可立即结束）。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 退出前立即保存队列的等待上限（`SaveQueueNow` → `QueueSaved`；W3-4）。
+/// 退出前立即保存队列的等待上限（`SaveQueueNow` → `QueueSaved`）。
 ///
 /// 引擎保存是纯本地原子写（毫秒级），2s 仅用于防止引擎线程已异常退出时 UI 永久阻塞。
 pub const SAVE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -222,7 +222,7 @@ impl QueueRuntime {
             }
         };
 
-        // W3-4：启动恢复由引擎 `startup()` 静默完成（加载 QueueTasks.json / 迁移旧缓存 /
+        // 启动恢复由引擎 `startup` 静默完成（加载 QueueTasks.json / 迁移旧缓存
         // 坏文件保留并广播 QueueLoadFailed），app 不再窥视旧缓存、不再提示「已恢复 N 个」。
         let config = build_engine_config(settings, paths, &ffmpeg);
         let (command_tx, event_rx) = QueueEngine::start(config);
@@ -265,12 +265,12 @@ impl QueueRuntime {
                         QueueEvent::Finished { errors, completed } => {
                             let _ = finished_tx.send((*errors, *completed));
                         }
-                        // 退出前立即保存的应答：唤醒 UI 线程（`QueueWiring::save_now`）。
+                        // 退出前立即保存的应答：唤醒 UI 线程(`QueueWiring::save_now`)。
                         QueueEvent::QueueSaved { error, .. } => {
                             forward_save_slot.complete(error.clone().map_or(Ok(()), Err));
                         }
                         // 3FUI `FormMain_v6.vb:57-61`：恢复持久化队列失败 →
-                        // `ExOverlayMsgBox(Me, "恢复编码队列失败：" & 异常.Message, Critical, "恢复失败")`。
+                        // `ExOverlayMsgBox（Me, "恢复编码队列失败：" & 异常.Message, Critical, "恢复失败"）`。
                         // 引擎已保留原文件、不阻塞启动；app 经 UiEventSink 弹阻塞式 Critical 错误模态
                         // （标题「恢复失败」逐字，正文逐字前缀 + 引擎错误文本）。
                         QueueEvent::QueueLoadFailed { path, error } => {
@@ -337,17 +337,17 @@ impl QueueRuntime {
         Arc::clone(&self.bridge)
     }
 
-    /// 退出语义：`ShutdownMode::WaitRunning`（不再调度、等运行任务自然结束；W3-4 前行为）。
+    /// 退出语义：`ShutdownMode::WaitRunning`（不再调度、等运行任务自然结束 前行为）。
     ///
-    /// 新退出流程（W3-4）**统一用 [`Self::shutdown_detach`]**（Detach 不改任务字段）；
+    /// 新退出流程**统一用 [`Self::shutdown_detach`]**（Detach 不改任务字段）
     /// 本方法保留给测试与明确需要 Stop/Wait 语义的调用方。
-    #[allow(dead_code)] // 测试覆盖 Stop/Wait 语义；app 退出路径统一 Detach（W3-4 复审 Important 2）
+    #[allow(dead_code)] // 测试覆盖 Stop/Wait 语义；app 退出路径统一 Detach（复审 Important 2）
     pub fn shutdown(self, stop_running: bool) -> ShutdownSummary {
         let command = QueueCommand::Shutdown { stop_running };
         self.shutdown_with(command)
     }
 
-    /// 退出语义：`ShutdownMode::Detach`（3FUI 默认退出语义，D-21/C1）。
+    /// 退出语义：`ShutdownMode::Detach`（3FUI 默认退出语义）。
     ///
     /// 停止调度、停读管道、**不杀子进程**、立即保存队列（保留运行中状态与 `saved_process`），
     /// 下次启动由引擎按 PID starttime+boot_id 恢复为「断开」。
@@ -394,7 +394,7 @@ pub struct ShutdownSummary {
     pub timed_out: bool,
 }
 
-#[allow(dead_code)] // 对外 API：UI 接线（task-25）与测试使用；bin target 暂未全部调用
+#[allow(dead_code)] // 对外 API：UI/测试使用；bin target 未全部调用（保留供后续页面接线）
 impl QueueWiring {
     /// 最新任务快照（每帧调用；内部 Mutex 低成本克隆）。
     pub fn snapshot(&self) -> Vec<TaskSummary> {
@@ -434,7 +434,7 @@ impl QueueWiring {
         self.has_running_or_paused()
     }
 
-    /// 退出前立即保存队列（W3-4；`QueueBridge::save_queue_before_quit` 覆写用）。
+    /// 退出前立即保存队列（`QueueBridge::save_queue_before_quit` 覆写用）。
     pub fn save_now(&self) -> Result<(), String> {
         self.save_slot.reset();
         if self.command_tx.send(QueueCommand::SaveQueueNow).is_err() {
@@ -555,10 +555,10 @@ impl QueueWiring {
         self.send(QueueCommand::SetAutoStart(enabled));
     }
 
-    /// 运行时设置重载：更新桥共享开关并下发引擎命令（C-29）。
+    /// 运行时设置重载：更新桥共享开关并下发引擎命令。
     ///
     /// 设置页保存成功后经 `UiQueueBridge::reload_settings`（`QueueBridge` 全局桥）调用，
-    /// 即时生效、无需重启引擎（审计 D-16）。
+    /// 即时生效、无需重启引擎。
     pub fn reload_settings(&self, settings: &Settings) {
         self.switches.apply(settings);
         let path = PathBuf::from(settings.paths.ffmpeg.trim());
@@ -724,7 +724,7 @@ fn build_engine_config(
     config = config.with_process_control(platform_process_control());
     config.ffmpeg = ffmpeg.ffmpeg.clone();
     config.ffprobe = ffmpeg.ffprobe.clone();
-    // 3FUI 并发是「索引式」：引擎上限 = clamp(设置 + 1, 1, 10)；
+    // 3FUI 并发是「索引式」：引擎上限 = clamp（设置 + 1, 1, 10）；
     // ffmpegfreeui-rs settings 存的是实际并发数，这里反推为索引值。
     config.concurrency_setting = settings.queue.concurrency.saturating_sub(1);
     config.auto_start = settings.queue.auto_start;
@@ -771,7 +771,7 @@ fn handle_app_command(
             // 此分支保留给后台/测试触发方，当前无携带设置的语义。
         }
         AppCommand::Shutdown => {
-            // W3-4 复审：app 退出统一 Detach（3FUI 默认不停止运行中任务），
+            //  复审：app 退出统一 Detach（3FUI 默认不停止运行中任务）
             // 绝不走 `Shutdown{stop_running:true}` 杀任务路径；保留 Detach 作为兜底映射。
             let _ = queue_tx.send(QueueCommand::Detach);
         }
@@ -789,7 +789,7 @@ fn queue_load_failed_ui_event(error: &str) -> ffmpegfreeui_rs_ui::events::AppUiE
     }
 }
 
-/// `AppCommand::Shutdown` 是 bus.rs 的预留接口变体：W3-4 复审后 app 退出**统一 Detach**，
+/// `AppCommand::Shutdown` 是 bus.rs 的预留接口变体： 复审后 app 退出**统一 Detach**
 /// 不再发送该命令（避免误走停任务路径）。此构造仅用于保持枚举变体在二进制 crate 中可达，
 /// 不产生运行时副作用、不被调用。
 #[allow(dead_code)]
@@ -1132,7 +1132,7 @@ mod tests {
         let settings = test_settings();
         let runtime = QueueRuntime::start(&settings, &paths, &bus).expect("启动队列引擎");
         let queue = runtime.queue.clone();
-        // 集成工具任务（C-31）：入队必须携带输入/输出路径，供展示/定位/复制命令行。
+        // 集成工具任务：入队必须携带输入/输出路径，供展示/定位/复制命令行。
         queue.add_command_line_task_with_paths(
             "混流任务 120000",
             PathBuf::from("/videos/a.mkv"),
@@ -1199,7 +1199,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// C-03/C-25/C-29：重命名、单任务自动开始重开、运行时设置重载（并发/自动开始/日志/失败清理）。
+    /// 重命名、单任务自动开始重开、运行时设置重载（并发/自动开始/日志/失败清理）。
     #[test]
     fn engine_wiring_rename_auto_start_and_reload_settings() {
         if !can_start() {
@@ -1277,7 +1277,7 @@ mod tests {
     fn runtime_switches_apply_settings_saved_from_settings_page() {
         // 设置页保存后 `QueueWiring::reload_settings` 会调用 `QueueRuntimeSwitches::apply`；
         // 这里直接验证桥接开关（队列页刷新间隔、日志缓冲上限、性能计数器、提示音）
-        // 能被新设置即时更新（无需重启引擎，审计 D-16）。
+        // 能被新设置即时更新（无需重启引擎）。
         let switches = QueueRuntimeSwitches::new(&Settings::default());
         assert_eq!(
             switches.refresh_interval_ms.load(Ordering::Relaxed),
@@ -1346,7 +1346,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    // ---- W3-4：启动静默恢复 / 退出前保存 / Detach / ffplay ----
+    // ---- ：启动静默恢复 / 退出前保存 / Detach / ffplay ----
 
     /// 测试子进程清理守卫：Drop 时尽力 `kill -9` 进程组（假 ffmpeg 的 pgid = pid）。
     #[cfg(unix)]
@@ -1389,7 +1389,7 @@ mod tests {
     /// 进程是否仍存活：`/proc/<pid>/stat` 存在且状态非 `Z`（僵尸 = 已退出等待收尸）。
     ///
     /// Linux 上 detached 子进程的父进程是测试进程，被 kill 后会短暂成为僵尸直到测试进程退出；
-    /// 因此「/proc 消失或僵尸」=「进程已终止」，比只看引擎状态更严格（W3-4 复审要求）。
+    /// 因此「/proc 消失或僵尸」=「进程已终止」，比只看引擎状态更严格（复审要求）。
     #[cfg(unix)]
     fn process_alive(pid: u32) -> bool {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -1401,7 +1401,7 @@ mod tests {
         after_comm.split_whitespace().next().unwrap_or("?") != "Z"
     }
 
-    /// W3-4：退出前立即保存（`SaveQueueNow` → `QueueSaved`）把队列写到 `QueueTasks.json`。
+    /// 退出前立即保存（`SaveQueueNow` → `QueueSaved`）把队列写到 `QueueTasks.json`。
     #[test]
     fn save_now_persists_queue_file_before_quit() {
         if !can_start() {
@@ -1431,7 +1431,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// P1-A（对齐上游 6.6.0）：坏队列文件在加载时归档为 `.corrupt-*`，归档后保存可重建。
+    /// 对齐上游 6.6.0：坏队列文件在加载时归档为 `.corrupt-*`，归档后保存可重建。
     #[test]
     fn save_now_archives_corrupt_queue_file_and_rebuilds() {
         if !can_start() {
@@ -1479,7 +1479,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// P1-A：坏文件无法归档（目录只读、rename 失败）时引擎暂停保存，退出前保存失败且不覆盖原文件。
+    /// 坏文件无法归档（目录只读、rename 失败）时引擎暂停保存，退出前保存失败且不覆盖原文件。
     #[test]
     fn save_now_reports_unarchivable_corrupt_queue_and_keeps_original() {
         use std::os::unix::fs::PermissionsExt;
@@ -1517,8 +1517,8 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W3-4 复审：`QueueLoadFailed` 走 Critical 错误模态（非 toast）：
-    /// 标题逐字「恢复失败」、正文「恢复编码队列失败：{引擎错误}」（3FUI `FormMain_v6.vb:57-61`）。
+    ///  复审：`QueueLoadFailed` 走 Critical 错误模态（非 toast）：
+    /// 标题逐字「恢复失败」、正文「恢复编码队列失败：{引擎错误}」(3FUI `FormMain_v6.vb:57-61`)。
     #[test]
     fn queue_load_failed_emits_3fui_error_modal_event() {
         match queue_load_failed_ui_event("队列持久化文件格式或版本不受支持") {
@@ -1533,7 +1533,7 @@ mod tests {
         }
     }
 
-    /// W3-4 复审（Important 3）：`AppCommand::Shutdown` 不得映射为停任务（改为 Detach）。
+    ///  复审(Important 3)：`AppCommand::Shutdown` 不得映射为停任务（改为 Detach）。
     #[test]
     fn app_shutdown_command_maps_to_detach_not_kill() {
         let (queue_tx, queue_rx) = crossbeam_channel::unbounded();
@@ -1557,7 +1557,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W3-4 复审（Important 2）：退出统一 Detach（无 WaitRunning）——
+    ///  复审(Important 2)：退出统一 Detach（无 WaitRunning）——
     /// pending-only 退出后 `allow_auto_start` 不变、`QueueTasks.json` 内容正确、
     /// 不写旧 `QueuePendingTasks_v6.json`（3FUI FormClosing 只立即保存队列，不改任务字段）。
     #[test]
@@ -1607,11 +1607,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W3-4 端到端（假 ffmpeg）：运行中任务 → Detach 不杀子进程 + 保存 `saved_process` 身份
+    ///  端到端（假 ffmpeg）：运行中任务 → Detach 不杀子进程 + 保存 `saved_process` 身份
     /// → 二次启动静默恢复为「断开」→ 进程消失后轮询归一「已停止」。
     ///
     /// ⚠️ 真实 GUI 主进程 kill -9 重启无法在无头单测中复现；本测试等价模拟「主进程退出后
-    /// 子进程存活 + 再次启动恢复」路径（与 W3-6 引擎级 E2E 同源）。
+    /// 子进程存活 + 再次启动恢复」路径（与 引擎级 E2E 同源）。
     #[test]
     #[cfg(unix)]
     fn detach_keeps_running_task_and_restart_restores_disconnected() {
@@ -1701,8 +1701,8 @@ mod tests {
         let restored_id = restored.id.as_str().to_owned();
 
         // 清理/能力矩阵：断开任务可停止（3FUI 停止按钮；引擎校验 PID 身份后
-        // SIGTERM→宽限→SIGKILL 进程组）。W3-4 复审：不能只信引擎状态（signal 失败也会置
-        // Stopped），必须轮询验证进程已真正终止（/proc 消失或僵尸）后再断言。
+        // SIGTERM→宽限→SIGKILL 进程组）。 复审：不能只信引擎状态（signal 失败也会置
+        // Stopped），必须轮询验证进程已真正终止（proc 消失或僵尸）后再断言。
         runtime2.queue.stop_tasks(&[restored_id]);
         assert!(
             wait_until(|| !process_alive(pid), Duration::from_secs(5)),

@@ -1,4 +1,4 @@
-//! 预设规范化（Task 5）：复刻 3FUI v6 的 `初始化空集合`。
+//! 预设规范化：复刻 3FUI v6 的 `初始化空集合`。
 //!
 //! 3FUI 在**每次读取与保存前**都调用 `初始化空集合`，因此 round-trip 不是恒等变换。
 //! Rust 侧顺序与 VB 一致：
@@ -673,7 +673,7 @@ mod tests {
             "subtitles=filename='<字幕文件 | 预览模式专用字符>'"
         );
 
-        // 外部字幕来源即使文件名/目录为空也视为已配置（A-16：不得删除内置烧字幕项）。
+        // 外部字幕来源即使文件名/目录为空也视为已配置（不得删除内置烧字幕项）。
         let mut empty_source = PresetV6::default();
         empty_source.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
         empty_source.subtitle_source = SubtitleSource::ExternalFile;
@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn builtin_filter_cache_uses_real_constructors() {
-        // A-12：缓存内容来自真实构造器（nlmeans 含 pc 参数），不是简化的自造预览。
+        // 缓存内容来自真实构造器（nlmeans 含 pc 参数），不是简化的自造预览。
         let mut preset = PresetV6::default();
         preset.video_denoise_method = DenoiseMethod::Nlmeans;
         preset.video_denoise_param1 = "1.5".to_owned();

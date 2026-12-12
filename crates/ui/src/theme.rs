@@ -1,7 +1,7 @@
-//! 主题与视觉 token（Spec §7.5、研究 `ui-pages.md` §6、`lakeui-visual-tokens.md`）。
+//! 主题与视觉 token（`` §6、``）。
 //!
 //! 颜色全部来自两套**显式**调色板 [`DARK`]/[`LIGHT`]（169 项 3FUI/LakeUI token
-//! + 9 项审查修复槽位 `queue_status_*`/`window_border*`/`gauge_track`）。
+//! + 9 项修复槽位 `queue_status_*`/`window_border*`/`gauge_track`）。
 //!
 //! 不在运行时把深色“转浅”。[`Theme`] 只持有 `&'static Palette` + 共享几何/字体/动画，
 //! 页面与控件按语义槽位取色，不硬编码颜色。
@@ -13,7 +13,7 @@
 use eframe::egui;
 
 /// 语义调色板：深/浅两套**显式**颜色 token（Palette token 表 169 项
-/// + 9 项审查修复槽位 + 10 项交互叠层）。
+/// + 9 项修复槽位 + 10 项交互叠层）。
 ///
 /// 设计原则：不在运行时把深色“转浅”（3FUI 的 `转换为浅色()` 只用于迁移），
 /// 而是两套静态调色板；页面/控件只按语义槽位取色。`ca` 为 unmultiplied 常量构造。
@@ -143,10 +143,10 @@ pub struct Palette {
     pub slider_label: egui::Color32,
     /// `progress_track`。
     pub progress_track: egui::Color32,
-    /// `gauge_track`：监控环形表盘/内存空闲段轨道（深 #303030 / 浅 #C8D8E6）。
+    /// `gauge_track`：监控环形表盘/内存空闲段轨道（深 #303030 / 浅 #D8E6）。
     ///
-    /// U6 I-04 修复：不复用 `progress_track`（浅色 #ECF3FA 在白底上 1.12:1 不可见）；
-    /// 深色沿用 `chart_grid`，浅色取 3FUI 图表网格同族的加深值 `#C8D8E6`。
+    /// 不复用 `progress_track`（浅色 #ECF3FA 在白底上 1.12:1 不可见）
+    /// 深色沿用 `chart_grid`，浅色取 3FUI 图表网格同族的加深值 `#D8E6`。
     pub gauge_track: egui::Color32,
     /// `progress_fill`。
     pub progress_fill: egui::Color32,
@@ -494,7 +494,7 @@ pub static DARK: Palette = Palette {
     tab_strip_bg_secondary: c(36, 36, 36),
     tab_content_bg: c(36, 36, 36),
     // 3FUI Designer 覆盖 `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`
-    // （#50C8C8C8，深浅色主题一致；审计 D-27）。
+    // （#50C8C8C8，深浅色主题一致）。
     tab_item_selected_bg: ca(200, 200, 200, 80),
     tab_item_hover_bg: c(64, 64, 64),
     tab_text: c(192, 192, 192),
@@ -689,7 +689,7 @@ pub static LIGHT: Palette = Palette {
     tab_strip_bg_secondary: c(236, 243, 250),
     tab_content_bg: c(255, 255, 255),
     // 3FUI Designer 覆盖 `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`
-    // （#50C8C8C8，深浅色主题一致；审计 D-27）。
+    // （#50C8C8C8，深浅色主题一致）。
     tab_item_selected_bg: ca(200, 200, 200, 80),
     tab_item_hover_bg: c(223, 237, 247),
     tab_text: c(55, 55, 55),
@@ -894,17 +894,17 @@ pub struct Theme {
     pub tab_indicator_padding: f32,
     /// Tab 指示条圆角 2。
     pub tab_indicator_radius: u8,
-    /// Tooltip 内边距 10（C6）。
+    /// Tooltip 内边距 10。
     pub tooltip_padding: f32,
-    /// Tooltip 标准最大宽 300（C6）。
+    /// Tooltip 标准最大宽 300。
     pub tooltip_max_width: f32,
-    /// Tooltip 长文本最大宽 350（C6）。
+    /// Tooltip 长文本最大宽 350。
     pub tooltip_wide_max_width: f32,
     /// Tooltip 锚点间距 8。
     pub tooltip_anchor_gap: f32,
     /// Tooltip 边框宽 1。
     pub tooltip_border_width: f32,
-    /// Tooltip 延迟 0.25s（C6）。
+    /// Tooltip 延迟 0.25s。
     pub tooltip_delay: f32,
     /// 标题栏按钮宽 35。
     pub caption_button_width: f32,
@@ -947,7 +947,7 @@ pub struct Theme {
     /// 粗体字重 token（仅供文档/绘制参考）。
     pub font_weight_bold: u16,
 
-    // ---- 动画（秒；C6 使用 open/close 区分）----
+    // ---- 动画（秒 使用 open/close 区分）----
     /// 浮层打开动画 180ms。
     pub animation_open: f32,
     /// 浮层关闭动画 120ms。
@@ -1246,7 +1246,7 @@ impl Theme {
         let spacing = &mut style.spacing;
         spacing.item_spacing = egui::vec2(8.0, 6.0);
         spacing.window_margin = egui::Margin::same(10);
-        // C6：Tooltip padding 10；egui 弹层统一使用 menu_margin（下拉同 token 10）。
+        // Tooltip padding 10；egui 弹层统一使用 menu_margin（下拉同 token 10）。
         spacing.menu_margin = egui::Margin::same(self.tooltip_padding as i8);
         spacing.button_padding = egui::vec2(10.0, 5.0);
         spacing.interact_size = egui::vec2(64.0, self.control_height);
@@ -1270,7 +1270,7 @@ impl Theme {
         style.interaction.show_tooltips_only_when_still = true;
         style.animation_time = if self.animations {
             // egui 的控件动画时基取 hover token（3FUI `ModernComboBox.vb:1093` = 200ms）；
-            // 浮层出入场另有 animation_open(180ms)/close(120ms)，见 C6。
+            // 浮层出入场另有 animation_open(180ms)/close(120ms)，见 。
             self.animation_hover
         } else {
             0.0
@@ -1282,10 +1282,10 @@ impl Theme {
         visuals.override_text_color = Some(self.text);
         visuals.panel_fill = self.bg;
         visuals.window_fill = self.dropdown_bg;
-        // C6：窗口/弹层边框 token（LakeUI 默认 BorderColor #3C3C3C；浅色按边框规则 #707070）。
+        // 窗口/弹层边框 token（LakeUI 默认 BorderColor #3C；浅色按边框规则 #707070）。
         visuals.window_stroke = egui::Stroke::new(self.tooltip_border_width, self.window_border);
         visuals.window_corner_radius = egui::CornerRadius::same(self.radius_dialog);
-        // C6：Tooltip radius 0；egui 弹层共用 menu_corner_radius（下拉也使用 0）。
+        // Tooltip radius 0；egui 弹层共用 menu_corner_radius（下拉也使用 0）。
         visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         visuals.extreme_bg_color = self.scrollbar_track;
         visuals.text_edit_bg_color = Some(self.input_bg);
@@ -1431,7 +1431,7 @@ fn decode_ttc_index(fontconfig_index: u32) -> u32 {
 
 /// fontconfig `%{fontformat}` 是否为 epaint 可解析的 sfnt 格式。
 ///
-/// 审查 Critical：`fc-match` 可能把民族名匹配到 `.fon`（`Windows FNT`）等非 sfnt 字体，
+/// `fc-match` 可能把民族名匹配到 `.fon`（`Windows FNT`）等非 sfnt 字体
 /// 直接交给 epaint 会在 `Family::new` 里 `panic!("Error parsing ... TTF/OTF font file")`。
 fn font_format_supported(font_format: &str) -> bool {
     let format = font_format.to_ascii_lowercase();
@@ -1637,7 +1637,7 @@ fn load_system_font(_family: &str) -> Option<SystemFont> {
     None
 }
 
-/// 应用默认暗色主题（Spec §7.5），`scale` 为全局 UI 缩放。
+/// 应用默认暗色主题，`scale` 为全局 UI 缩放。
 pub fn apply(ctx: &egui::Context, scale: f32) {
     Theme::dark().apply(ctx, scale);
 }
@@ -1676,7 +1676,7 @@ mod tests {
 
     #[test]
     fn install_fonts_falls_back_to_bundled_for_unknown_family() {
-        // 找不到系统字体族时不 panic，回退捆绑字体（D-04：字体设置不能只保存不生效）。
+        // 找不到系统字体族时不 panic，回退捆绑字体（字体设置不能只保存不生效）。
         let definitions = font_definitions_after_install("__ffmpegfreeui_rs_no_such_font_family__");
         let proportional = definitions
             .families
@@ -1697,7 +1697,7 @@ mod tests {
 
     #[test]
     fn decode_ttc_index_uses_high_word() {
-        // 审查 Critical：fontconfig 索引编码 = 字体面索引 << 16（真实样本 262146 = 面 4）。
+        // fontconfig 索引编码 = 字体面索引 << 16（真实样本 262146 = 面 4）。
         assert_eq!(decode_ttc_index(0), 0);
         assert_eq!(decode_ttc_index(1), 0);
         assert_eq!(decode_ttc_index(0xFFFF), 0);
@@ -1712,7 +1712,7 @@ mod tests {
         assert!(font_is_supported(ttf, "TrueType"));
         assert!(font_is_supported(otf, "CFF"));
         assert!(font_is_supported(otf, "OpenType"));
-        // 审查 Critical：Windows FNT/Type1 等非 sfnt 格式必须拒绝，否则 epaint 解析 panic。
+        // Windows FNT/Type1 等非 sfnt 格式必须拒绝，否则 epaint 解析 panic。
         assert!(!font_is_supported(ttf, "Windows FNT"));
         assert!(!font_is_supported(ttf, "Type 1"));
         assert!(!font_is_supported(b"MZ\x90\x00....".as_slice(), "TrueType"));
@@ -1815,7 +1815,7 @@ mod tests {
             eprintln!("跳过：本机无 {REAL_FNT_FONT}");
             return;
         }
-        // 回归（审查 Critical）：'Terminal' 会被 fc-match 匹配到 .fon（Windows FNT），
+        // 回归：'Terminal' 会被 fc-match 匹配到 .fon（Windows FNT）
         // 必须识别格式/魔法后回退捆绑字体，不得把 FNT 交给 epaint 导致 panic。
         let definitions = font_definitions_after_install("Terminal");
         let proportional = definitions
@@ -1943,7 +1943,7 @@ mod tests {
 
     #[test]
     fn nav_selected_fill_matches_3fui_tab_item_selected_back_color() {
-        // D-27：3FUI FormMain/参数面板/设置/集成工具 Designer 均覆盖
+        // 3FUI FormMain/参数面板/设置/集成工具 Designer 均覆盖
         // `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`（#50C8C8C8，非 LakeUI 默认
         // #FF505050），深浅色主题一致；导航项选中填充使用该 token。
         let expected = egui::Color32::from_rgba_unmultiplied(200, 200, 200, 80);
@@ -2061,7 +2061,7 @@ mod tests {
     #[test]
     fn light_link_chip_and_selected_row_meet_wcag_aa_text_contrast() {
         let theme = Theme::light();
-        // 审查修复 C：link #3A6C96、chip 成功 #006100 / 警告 #6E562D / 错误 #9E4040。
+        // 修复 C：link #3A6C96、chip 成功 #006100 / 警告 #6E562D / 错误 #9E4040。
         assert_eq!(theme.link, egui::Color32::from_rgb(0x3A, 0x6C, 0x96));
         assert_eq!(theme.success, egui::Color32::from_rgb(0x00, 0x61, 0x00));
         assert_eq!(theme.warning, egui::Color32::from_rgb(0x6E, 0x56, 0x2D));
@@ -2081,7 +2081,7 @@ mod tests {
             );
         }
         // 选中行保留 3FUI 显式 #D6DEE6：正文 #373737 达 8.76:1；
-        // 审查建议的 #EEF4FA 会把选中底对比降到 1.13:1（与白底几乎同色），故不采用。
+        // #EEF4FA 会把选中底对比降到 1.13:1（与白底几乎同色），故不采用。
         assert_eq!(
             theme.table_row_selected,
             egui::Color32::from_rgb(0xD6, 0xDE, 0xE6)
@@ -2188,7 +2188,7 @@ mod tests {
         );
         let mut style = egui::Style::default();
         dark.apply_to_style(&mut style);
-        // C6：egui 的窗口边框与非交互控件边框统一取 window_border token。
+        // egui 的窗口边框与非交互控件边框统一取 window_border token。
         assert_eq!(style.visuals.window_stroke.color, dark.window_border);
         assert_eq!(
             style.visuals.widgets.noninteractive.bg_stroke.color,

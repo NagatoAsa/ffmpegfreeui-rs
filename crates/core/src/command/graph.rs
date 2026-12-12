@@ -1,9 +1,9 @@
-//! 滤镜排序/链收集（Task 12，`graph.rs` 前半）。
+//! 滤镜排序、滤镜链收集与滤镜图/映射参数构建。
 //!
-//! 复刻 3FUI `生成滤镜图` 的前半段（`预设命令行滤镜图_v6.vb:9-29`）：
-//! normalize 后按排序系统收集视频/音频线性滤镜链（空片段过滤）、插入 trim/select 链首、
-//! 规范化流选择器、按需补默认主流 `0:v:0`/`0:a:0`。
-//! 完整的 `-map` 四分支/滤镜图拼接（Task 13-16）在后续任务中扩展本文件。
+//! 复刻 3FUI `生成滤镜图`（`预设命令行滤镜图_v6.vb`）：
+//! - 前半：normalize 后按排序系统收集视频/音频线性滤镜链（空片段过滤）、插入
+//!   trim/select 链首、规范化流选择器、按需补默认主流 `0:v:0`/`0:a:0`；
+//! - 后半：构建 `-filter_complex`/`-map` 参数（视频/音频/字幕分支与滤镜图拼接）。
 
 use crate::command::filters::{
     build_filter_item, normalized_color_range, normalized_color_value, trim_filter,
@@ -959,7 +959,7 @@ fn keep_mapped_output_selector(stream: &str, stream_type: &str) -> String {
     stream_type.to_owned()
 }
 
-/// 3FUI `Q()`：display 层引号。
+/// 3FUI `Q`：display 层引号。
 fn quote_3fui(value: &str) -> String {
     crate::command::args::quote_windows(value)
 }

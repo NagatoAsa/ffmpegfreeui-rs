@@ -1,6 +1,6 @@
-//! UI 事件与命令：后台线程 → UI（[`UiEvent`]）、UI 页面 → 应用层（[`UiCommand`]）。
+//! UI 事件与命令：后台线程 → UI([`UiEvent`])、UI 页面 → 应用层([`UiCommand`])。
 //!
-//! 线程模型（Spec §6.2）：
+//! 线程模型：
 //! - 后台线程（ffmpeg 探测、系统监控、后续队列引擎/ffprobe）通过 `std::sync::mpsc`
 //!   发送 [`UiEvent`]，UI 每帧 `try_recv` 后写入 [`crate::state::AppState`]；
 //! - UI 页面不直接做耗时操作，只向 [`UiCommand`] 通道发命令，由 `app::FfmpegFreeuiRsApp` 消费。
@@ -24,7 +24,7 @@ use crate::theme::Theme;
 /// 通知等级（决定颜色与图标）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationLevel {
-    /// 普通信息（Silver）。
+    /// 普通信息(Silver)。
     Info,
     /// 成功（绿色）。
     Success,
@@ -76,7 +76,7 @@ pub struct Notification {
     pub fade: Duration,
     /// 锚定控件矩形（ExFloatingTip：贴控件上方/下方；`None` 走默认右上角）。
     pub anchor: Option<egui::Rect>,
-    /// 「不再提示」持久化 key（P1-C）：`Some` 时卡片显示「不再提示」按钮，
+    /// 「不再提示」持久化 key：`Some` 时卡片显示「不再提示」按钮，
     /// 点击后由 [`crate::widgets::show_notifications`] 返回该 key，由 app 写入设置。
     pub suppress_key: Option<String>,
 }
@@ -96,7 +96,7 @@ impl Notification {
         }
     }
 
-    /// 锚定到触发控件矩形（ExFloatingTip）。
+    /// 锚定到触发控件矩形(ExFloatingTip)。
     #[must_use]
     pub fn with_anchor(mut self, anchor: egui::Rect) -> Self {
         self.anchor = Some(anchor);
@@ -374,8 +374,8 @@ impl ConfirmDialog {
 
 /// 信息模态框（单「确定」按钮；`-test` 的「哔哔」等非错误提示）。
 ///
-/// 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox("哔哔", MsgBoxStyle.Information)` 是阻塞式
-/// 信息框，不是浮动通知（审计 D-31）。
+/// 3FUI `功能/启动参数响应_v6.vb:43-44`：`MsgBox（"哔哔", MsgBoxStyle.Information）` 是阻塞式
+/// 信息框，不是浮动通知。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDialog {
     /// 标题（如产品名）。
@@ -436,6 +436,8 @@ pub enum UiEvent {
         level: NotificationLevel,
         /// 文本。
         text: String,
+        /// 触发控件矩形（ExFloatingTip 锚点；`None` = 无触发控件/应用级事件）。
+        anchor: Option<egui::Rect>,
     },
     /// ffmpeg 能力探测完成（成功或失败）。
     Capabilities {
@@ -465,13 +467,13 @@ pub fn ui_event_channel() -> (Sender<UiEvent>, Receiver<UiEvent>) {
 }
 
 // ---------------------------------------------------------------------------
-// 应用层（app bin crate）→ UI 事件桥
+// 应用层(app bin crate)→ UI 事件桥
 // ---------------------------------------------------------------------------
 //
 // `ui` crate 不能依赖 `app` crate（依赖方向 app → ui），因此 app 侧实现 `UiEventSink` 并在
 // 启动 UI 前通过 [`install_ui_event_sink`] 注册；UI 每帧 [`ui_event_sink`] 轮询消费
 // Notice / PanelPatch / StartupArgsReceived / ShutdownRequested。
-// app 侧对应实现见 `crates/app/src/ui_event_sink.rs`（AppUiEventSink）。
+// app 侧对应实现见 `crates/app/src/ui_event_sink.rs`(AppUiEventSink)。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -626,7 +628,7 @@ pub fn drain_ui_events() -> Vec<AppUiEvent> {
 /// UI 页面发往应用层的命令。
 ///
 /// 页面只发语义化命令，不直接起进程/线程；`app::FfmpegFreeuiRsApp` 每帧统一消费。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     /// 重新探测 ffmpeg（能力/版本/编码器/过滤器）。
     RecheckFfmpeg,
@@ -636,6 +638,8 @@ pub enum UiCommand {
         level: NotificationLevel,
         /// 文本。
         text: String,
+        /// 触发控件矩形（ExFloatingTip 锚点；`None` = 无触发控件/应用级事件）。
+        anchor: Option<egui::Rect>,
     },
     /// 保存设置（应用层原子写入 Settings.json）。
     SaveSettings,
@@ -648,6 +652,7 @@ impl UiCommand {
         UiCommand::Notify {
             level: NotificationLevel::Info,
             text: text.into(),
+            anchor: None,
         }
     }
 
@@ -657,7 +662,31 @@ impl UiCommand {
         UiCommand::Notify {
             level: NotificationLevel::Error,
             text: text.into(),
+            anchor: None,
         }
+    }
+
+    /// 便捷构造：带触发控件锚点的通知（UI 按钮触发时传按钮矩形）。
+    #[must_use]
+    pub fn notify_with_anchor(
+        level: NotificationLevel,
+        anchor: egui::Rect,
+        text: impl Into<String>,
+    ) -> Self {
+        UiCommand::Notify {
+            level,
+            text: text.into(),
+            anchor: Some(anchor),
+        }
+    }
+
+    /// 给通知补锚点（其它变体原样返回）。
+    #[must_use]
+    pub fn with_anchor(mut self, rect: egui::Rect) -> Self {
+        if let UiCommand::Notify { anchor, .. } = &mut self {
+            *anchor = Some(rect);
+        }
+        self
     }
 }
 
@@ -703,12 +732,27 @@ mod tests {
             UiEvent::Notification {
                 level: NotificationLevel::Success,
                 text: "完成".to_owned(),
+                anchor: Some(egui::Rect::from_min_size(
+                    egui::pos2(1.0, 2.0),
+                    egui::vec2(30.0, 20.0),
+                )),
             },
         );
         match rx.try_recv() {
-            Ok(UiEvent::Notification { level, text }) => {
+            Ok(UiEvent::Notification {
+                level,
+                text,
+                anchor,
+            }) => {
                 assert_eq!(level, NotificationLevel::Success);
                 assert_eq!(text, "完成");
+                assert_eq!(
+                    anchor,
+                    Some(egui::Rect::from_min_size(
+                        egui::pos2(1.0, 2.0),
+                        egui::vec2(30.0, 20.0)
+                    ))
+                );
             }
             other => panic!("收到意外事件：{other:?}"),
         }
@@ -773,7 +817,7 @@ mod tests {
         );
         assert!(qsv.message.contains("硬件编码/解码器初始化失败"));
         assert!(qsv.message.contains("libsvtav1"));
-        // 日志里出现编码器名（av1_qsv）不等于硬件初始化失败，不能误导用户去查驱动。
+        // 日志里出现编码器名(av1_qsv)不等于硬件初始化失败，不能误导用户去查驱动。
         let encoder_name_only = ErrorGuide::queue_task_failed_with_log(
             "任务",
             Some("-c:v:0 av1_qsv -global_quality:v:0 25\nInvalid argument"),
@@ -810,15 +854,42 @@ mod tests {
             UiCommand::notify("你好"),
             UiCommand::Notify {
                 level: NotificationLevel::Info,
-                text: "你好".to_owned()
+                text: "你好".to_owned(),
+                anchor: None,
             }
         );
         assert_eq!(
             UiCommand::error("失败"),
             UiCommand::Notify {
                 level: NotificationLevel::Error,
-                text: "失败".to_owned()
+                text: "失败".to_owned(),
+                anchor: None,
             }
+        );
+    }
+
+    #[test]
+    fn notify_command_carries_optional_trigger_anchor() {
+        let rect = egui::Rect::from_min_size(egui::pos2(3.0, 4.0), egui::vec2(40.0, 30.0));
+        match UiCommand::notify("普通") {
+            UiCommand::Notify { anchor, .. } => assert_eq!(anchor, None),
+            other => panic!("意外命令：{other:?}"),
+        }
+        match UiCommand::notify_with_anchor(NotificationLevel::Warning, rect, "锚定") {
+            UiCommand::Notify { anchor, level, .. } => {
+                assert_eq!(anchor, Some(rect));
+                assert_eq!(level, NotificationLevel::Warning);
+            }
+            other => panic!("意外命令：{other:?}"),
+        }
+        // with_anchor：给已有通知补锚点，其它变体原样返回。
+        match UiCommand::error("失败").with_anchor(rect) {
+            UiCommand::Notify { anchor, .. } => assert_eq!(anchor, Some(rect)),
+            other => panic!("意外命令：{other:?}"),
+        }
+        assert_eq!(
+            UiCommand::RecheckFfmpeg.with_anchor(rect),
+            UiCommand::RecheckFfmpeg
         );
     }
 }

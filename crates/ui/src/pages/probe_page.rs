@@ -6,7 +6,7 @@
 //!   跨平台差异：不写 Windows 专属的 `.exe` 后缀，也不再声称逐字对齐上游文案；
 //! - 下方 `ModernTextBox1`（3FUI Dock Fill；默认 843×563）承载 ffprobe 的**原始输出**，
 //!   带行号；后台逐行 Append（`.vb` 的 `显示媒体信息输出事件`），支持把文件拖到输出区。
-//! - C21（6.6.8 对齐）：页面只有输出文本区一个滚动容器，输出区高度随窗口剩余空间伸缩；
+//! - （6.6.8 对齐）：页面只有输出文本区一个滚动容器，输出区高度随窗口剩余空间伸缩
 //!   不再在页面外层再套一个滚动区域（避免滚轮双滚动跳动）。
 //!
 //! 本实现保留既有调用逻辑（后台线程启动 ffprobe `-show_format -show_streams -show_chapters
@@ -45,7 +45,7 @@ const PAGE_MAX_WIDTH: f32 = 883.0;
 /// 输出区最小高度（窗口极矮时兜底；正常窗口下输出区吃满按钮下方剩余高度）。
 const OUTPUT_HEIGHT_MIN: f32 = 200.0;
 
-/// 输出区高度（C21：页面不再套外层滚动，输出区作为唯一滚动容器占满剩余高度）。
+/// 输出区高度（页面不再套外层滚动，输出区作为唯一滚动容器占满剩余高度）。
 fn output_area_height(available_height: f32) -> f32 {
     (available_height - 2.0).max(OUTPUT_HEIGHT_MIN)
 }
@@ -60,7 +60,7 @@ struct ProbeOutcome {
     elapsed: Duration,
 }
 
-/// 后台线程结果槽：`None` = 运行中，`Some` = 完成（Ok/Err）。
+/// 后台线程结果槽：`None` = 运行中，`Some` = 完成(Ok/Err)。
 type WorkerSlot = Arc<Mutex<Option<Result<ProbeOutcome, String>>>>;
 
 /// 逐行输出缓冲（后台线程写、UI 每帧读；与 3FUI `ModernTextBox1.AppendLine` 等价）。
@@ -95,6 +95,17 @@ fn page_state() -> MutexGuard<'static, ProbePageState> {
 /// 行号文本（3FUI `ShowLineNumbers = True`；从 1 起）。
 fn line_number_text(index: usize) -> String {
     format!("{:>4}", index + 1)
+}
+
+/// 探测页路径输入：会话级路径设置（合并 `--ffmpeg/--ffprobe/--data-dir` 设置）+
+/// 启动时已按会话设置解析出的缓存路径(`AppState::ffmpeg_paths`)。
+fn probe_path_inputs(
+    state: &AppState,
+) -> (
+    ffmpegfreeui_rs_core::settings::PathSettings,
+    Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
+) {
+    (state.session_paths(), state.ffmpeg_paths.clone())
 }
 
 /// 页面入口：渲染 ffprobe 媒体信息页。
@@ -181,7 +192,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let error = page.error.clone();
     let mut pick_file = false;
 
-    // C21：页面本身不再套外层滚动（原 `page_scroll` + 内层 `ScrollArea` 双滚动已移除），
+    // 页面本身不再套外层滚动（原 `page_scroll` + 内层 `ScrollArea` 双滚动已移除），
     // 只有输出文本区是滚动容器；窗口高度变化时输出区随之伸缩。
     ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
     // 3FUI `MB_打开文件`：整宽按钮，文案逐字。
@@ -202,7 +213,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
     ui.add_space(10.0);
 
-    // 输出区（3FUI `ModernTextBox1` Dock Fill）作为唯一滚动容器吃满按钮下方剩余高度。
+    // 输出区(3FUI `ModernTextBox1` Dock Fill)作为唯一滚动容器吃满按钮下方剩余高度。
     let output_height = output_area_height(ui.available_height());
     let _ = output_box(ui, &lines, output_height, running, error.as_deref(), &theme);
 
@@ -224,12 +235,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     if let Some(path) = requested_path {
-        start_analysis(
-            &mut page,
-            path,
-            state.settings.paths.clone(),
-            state.ffmpeg_paths.clone(),
-        );
+        let (path_settings, cached_paths) = probe_path_inputs(state);
+        start_analysis(&mut page, path, path_settings, cached_paths);
     }
 }
 
@@ -394,25 +401,32 @@ fn start_analysis(
     }
 }
 
-/// 后台执行 ffprobe：逐行推入 `live`，返回 (原始输出, MediaInfo, ffprobe 路径)。
+/// 选择 ffprobe：优先使用启动时按会话设置解析出的缓存路径；
+/// 缓存缺失时按会话路径设置（含 `--ffprobe` 覆盖）重新解析。
+fn select_ffprobe(
+    cached_paths: Option<&ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
+    path_settings: &ffmpegfreeui_rs_core::settings::PathSettings,
+) -> Result<PathBuf, String> {
+    if let Some(paths) = cached_paths {
+        return Ok(paths.ffprobe.clone());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    resolve_ffmpeg(path_settings, &exe_dir)
+        .map(|paths| paths.ffprobe)
+        .map_err(|error| format!("未找到 ffprobe：{error}"))
+}
+
+/// 后台执行 ffprobe：逐行推入 `live`，返回 （原始输出, MediaInfo, ffprobe 路径）。
 fn run_ffprobe(
     path: PathBuf,
     path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
     cached_paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
     live: LiveLines,
 ) -> Result<(String, MediaInfo, PathBuf), String> {
-    let ffprobe = match cached_paths {
-        Some(paths) => paths.ffprobe,
-        None => {
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("."));
-            resolve_ffmpeg(&path_settings, &exe_dir)
-                .map(|paths| paths.ffprobe)
-                .map_err(|error| format!("未找到 ffprobe：{error}"))?
-        }
-    };
+    let ffprobe = select_ffprobe(cached_paths.as_ref(), &path_settings)?;
     let runner = SystemProcessRunner;
     let spec = SpawnSpec {
         program: ffprobe.clone(),
@@ -603,7 +617,7 @@ mod tests {
 
     #[test]
     fn output_area_fills_remaining_height() {
-        // C21：页面只有输出区一个滚动容器；输出区高度吃满按钮下方剩余空间，
+        // 页面只有输出区一个滚动容器；输出区高度吃满按钮下方剩余空间，
         // 不再固定 Designer 的 563 高，也不依赖外层页面滚动。
         assert_eq!(output_area_height(120.0), OUTPUT_HEIGHT_MIN);
         assert_eq!(output_area_height(300.0), 298.0);
@@ -669,7 +683,7 @@ mod tests {
 
     #[test]
     fn output_text_supports_selection_and_copy() {
-        // 3FUI `ModernTextBox`（LakeUI ModernTextBox.vb:1540-1544）支持选择 + Ctrl+C；
+        // 3FUI `ModernTextBox`(LakeUI ModernTextBox.vb:1540-1544)支持选择 + Ctrl+C；
         // 回归：不能退回「只能右键复制全部」的不可选标签。
         let theme = theme::Theme::dark();
         let lines: Vec<String> = vec![
@@ -855,5 +869,80 @@ mod tests {
         page.result = None;
         page.live = None;
         page.error = None;
+    }
+
+    #[test]
+    fn probe_path_inputs_use_session_overrides() {
+        use crate::state::FfmpegPathOverrides;
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-probe-session-test-{}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.settings.paths.ffprobe = "/settings/ffprobe".to_owned();
+
+        // 未覆盖：保持设置值。
+        let (paths, cached) = probe_path_inputs(&state);
+        assert_eq!(paths.ffprobe, "/settings/ffprobe");
+        assert!(cached.is_none());
+
+        // `--ffprobe` 会话覆盖生效（不写回设置）。
+        state.ffmpeg_path_overrides =
+            FfmpegPathOverrides::new(None, Some(PathBuf::from("/cli/ffprobe")), None);
+        let (paths, _) = probe_path_inputs(&state);
+        assert_eq!(paths.ffprobe, "/cli/ffprobe");
+        assert_eq!(state.settings.paths.ffprobe, "/settings/ffprobe");
+
+        // 清空覆盖后回到设置值（未覆盖行为不变）。
+        state.ffmpeg_path_overrides = FfmpegPathOverrides::default();
+        assert_eq!(probe_path_inputs(&state).0.ffprobe, "/settings/ffprobe");
+    }
+
+    #[test]
+    fn select_ffprobe_prefers_cached_session_paths() {
+        use ffmpegfreeui_rs_core::settings::PathSettings;
+        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+
+        let cached = FfmpegPaths {
+            ffmpeg: PathBuf::from("/cached/ffmpeg"),
+            ffprobe: PathBuf::from("/cached/ffprobe"),
+            ffplay: None,
+        };
+        assert_eq!(
+            select_ffprobe(Some(&cached), &PathSettings::default()).expect("应选缓存路径"),
+            PathBuf::from("/cached/ffprobe")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn select_ffprobe_resolves_session_settings_when_cache_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use ffmpegfreeui_rs_core::settings::PathSettings;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-probe-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        for name in ["ffmpeg", "ffprobe"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("写入测试脚本失败");
+            let mut permissions = std::fs::metadata(&path).expect("脚本元数据").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).expect("设置可执行位失败");
+        }
+        let settings = PathSettings {
+            ffmpeg: dir.join("ffmpeg").display().to_string(),
+            ffprobe: dir.join("ffprobe").display().to_string(),
+            ..PathSettings::default()
+        };
+        let selected = select_ffprobe(None, &settings).expect("应按会话设置解析 ffprobe");
+        assert_eq!(selected, PathBuf::from(&settings.ffprobe));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

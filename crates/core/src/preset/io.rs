@@ -1,4 +1,4 @@
-//! 3FUI 兼容的预设 JSON 导入/导出与预设存储（Task 4）。
+//! 3FUI 兼容的预设 JSON 导入/导出与预设存储。
 //!
 //! 行为对齐 3FUI v6.2.42：
 //! - 读取：UTF-8（容忍 BOM）、无版本校验、缺失字段用默认值、未知字段保留（不拒绝）、
@@ -11,9 +11,9 @@
 //! - 安全文件名：空名回退 `预设-yyyyMMdd-HHmmss`，Windows 非法字符替换为 `_`；
 //! - 保存输出位置三态：保存时按 `额外保存输出位置`/调用方开关决定是否清空
 //!   `计算机名称`、`输出位置`、`输出位置_保留子文件夹结构起始点`；
-//! - 保存语义（6.6.8 对齐 C07）：[`PresetStore::save_with_output_location`] 覆盖同名文件；
+//! - 保存语义（6.6.8 对齐）：[`PresetStore::save_with_output_location`] 覆盖同名文件
 //!   [`PresetStore::save_new`] 用于“保存新预设”，重名自动追加 `-2`/`-3`… 并以排他方式落位，
-//!   **绝不覆盖**已有文件；导入同名预设同样避让（对齐规格决策 7）。
+//!   **绝不覆盖**已有文件；导入同名预设同样避让。
 
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
@@ -352,7 +352,7 @@ impl PresetStore {
 
     /// 导入预设文件到用户目录（读取时规范化并重新写出；名称取源文件名）。
     ///
-    /// 与 3FUI 的差异（见对齐规格决策 7）：同名用户预设**不覆盖**，自动追加 `-2`、`-3`…
+    /// 与 3FUI 的差异：同名用户预设**不覆盖**，自动追加 `-2`、`-3`…
     /// 返回最终安全文件名（不含 `.json`）。
     pub fn import_file(&self, source_path: &Path) -> Result<String, PresetError> {
         let preset = PresetIo::load_file(source_path)?;
@@ -1067,7 +1067,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// 导入同名预设改为避让（与上游“会覆盖同名文件”的差异，见对齐规格决策 7）。
+    /// 导入同名预设改为避让（与上游“会覆盖同名文件”的差异）。
     #[test]
     fn import_file_avoids_overwriting_existing_user_preset() {
         let root = unique_temp_dir("import-avoid");

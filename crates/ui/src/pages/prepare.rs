@@ -306,10 +306,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         });
                     },
                 );
-                if let Some(index) = outcome.clicked {
+                if let Some(index) = outcome.clicked.or(outcome.keyboard_move) {
                     new_selected = Some(index);
                 }
-                if let Some(index) = outcome.double_clicked {
+                // Enter/Space 主操作与双击同义（选中的同时提示当前文件）。
+                if let Some(index) = outcome.double_clicked.or(outcome.activated) {
                     new_selected = Some(index);
                     opened = Some(index);
                 }
@@ -901,7 +902,7 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
         state.error("演示失败：未找到演示文件（可设置 FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO_DIR）");
         return;
     }
-    // 默认预设未选择编码器时，演示改用本机可用的内置预设（SVT-AV1）并补 mkv 容器，
+    // 默认预设未选择编码器时，演示改用本机可用的内置预设(SVT-AV1)并补 mkv 容器，
     // 让端到端验证里的任务能真正开始编码而不是因「未选择编码器」立即报错。
     if state.preset.video_encoder_codec.is_empty() {
         if let Some((_, mut preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()

@@ -1,4 +1,4 @@
-//! Task 3-5 预设域跨文件集成测试：3FUI fixture 导入导出、内置预设、规范化与存储端到端。
+//! 预设域跨文件集成测试：3FUI fixture 导入导出、内置预设、规范化与存储端到端。
 
 #![allow(clippy::field_reassign_with_default)] // 集成测试里逐个设置字段更直观
 

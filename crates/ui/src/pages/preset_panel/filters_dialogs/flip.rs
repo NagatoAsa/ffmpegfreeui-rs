@@ -4,7 +4,7 @@ use ffmpegfreeui_rs_core::preset::{FlipMirror, FlipRotation, PresetV6};
 
 use crate::widgets;
 
-use super::{filter_preview, hint, master_switch, FilterDialogKind};
+use super::{group_block, master_switch, record_layout};
 
 /// 3FUI `Form_v6_参数面板_画面翻转.Designer.vb:78-80,135-141` 原文（首项为空）。
 const ROTATION_OPTIONS: [(FlipRotation, &str); 7] = [
@@ -56,6 +56,10 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 渲染画面翻转弹窗内容（草稿 preset）。
+///
+/// 3FUI 顺序（`Form_v6_参数面板_画面翻转.Designer.vb`）：总开关 →
+/// `HCL_角度翻转`(13 Silver)→ `MCB_角度翻转` 220×32 →
+/// `HCL_镜像翻转` → `MCB_镜像翻转` 180×32；没有额外说明段落。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     let mut enabled = is_enabled(preset);
     if master_switch(
@@ -66,39 +70,33 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    hint(
-        ui,
-        "旋转与镜像可同时生效：旋转先按 transpose 输出，再应用 hflip/vflip；\
-         180°/270° 会拼接多次 transpose 实现。",
-    );
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::labeled_row(ui, widgets::RowLabel::new("角度翻转"), |ui| {
-                egui::ComboBox::from_id_salt("dialog-flip-rotation")
-                    .selected_text(rotation_label(preset.video_flip_rotation))
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                        for (rotation, label) in ROTATION_OPTIONS {
-                            ui.selectable_value(&mut preset.video_flip_rotation, rotation, label);
-                        }
-                    });
-            });
-            widgets::labeled_row(ui, widgets::RowLabel::new("镜像翻转"), |ui| {
-                egui::ComboBox::from_id_salt("dialog-flip-mirror")
-                    .selected_text(mirror_label(preset.video_flip_mirror))
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                        for (mirror, label) in MIRROR_OPTIONS {
-                            ui.selectable_value(&mut preset.video_flip_mirror, mirror, label);
-                        }
-                    });
-            });
-        });
+        group_block(ui, "角度翻转", "");
+        let response = egui::ComboBox::from_id_salt("dialog-flip-rotation")
+            .selected_text(rotation_label(preset.video_flip_rotation))
+            .width(220.0) // Designer `MCB_角度翻转` 220×32。
+            .show_ui(ui, |ui| {
+                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+                for (rotation, label) in ROTATION_OPTIONS {
+                    ui.selectable_value(&mut preset.video_flip_rotation, rotation, label);
+                }
+            })
+            .response;
+        record_layout("combo", "角度翻转", Some(220.0), &response);
+
+        group_block(ui, "镜像翻转", "");
+        let response = egui::ComboBox::from_id_salt("dialog-flip-mirror")
+            .selected_text(mirror_label(preset.video_flip_mirror))
+            .width(180.0) // Designer `MCB_镜像翻转` 180×32。
+            .show_ui(ui, |ui| {
+                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
+                for (mirror, label) in MIRROR_OPTIONS {
+                    ui.selectable_value(&mut preset.video_flip_mirror, mirror, label);
+                }
+            })
+            .response;
+        record_layout("combo", "镜像翻转", Some(180.0), &response);
     });
-    filter_preview(ui, preset, FilterDialogKind::Flip);
 }
 
 #[cfg(test)]
@@ -128,6 +126,25 @@ mod tests {
                 (FlipMirror::NotSelected, ""),
                 (FlipMirror::Horizontal, "水平镜像"),
                 (FlipMirror::Vertical, "垂直镜像"),
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_matches_3fui_control_order_and_widths() {
+        // Designer：总开关 → HCL_角度翻转(220) → HCL_镜像翻转(180)，无额外说明段落。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        preset.video_flip_rotation = FlipRotation::Clockwise90;
+        let trace = tests_support::trace(FilterDialogKind::Flip, &mut preset, 384.0);
+        assert_eq!(
+            tests_support::summary(&trace),
+            vec![
+                ("switch", "画面翻转总开关 / 勾选才会启用".to_owned(), None),
+                ("heading", "角度翻转".to_owned(), None),
+                ("combo", "角度翻转".to_owned(), Some(220)),
+                ("heading", "镜像翻转".to_owned(), None),
+                ("combo", "镜像翻转".to_owned(), Some(180)),
             ]
         );
     }

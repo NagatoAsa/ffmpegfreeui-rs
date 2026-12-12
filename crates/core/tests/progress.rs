@@ -1,7 +1,7 @@
-//! Task 21 集成测试：ffmpeg 进度解析与展示公式。
+//! 进度解析集成测试：ffmpeg 进度解析与展示公式。
 //!
 //! fixture 均为真实 ffmpeg 输出片段（本机 ffmpeg 8.1.3 stderr / `-progress` 管道）。
-//! 语义对照 3FUI `编码进度_v6`，见 `项目设计说明` §4。
+//! 语义对照 3FUI `编码进度_v6`。
 
 use ffmpegfreeui_rs_core::preset::EditMethod;
 use ffmpegfreeui_rs_core::preset::PresetV6;
@@ -231,7 +231,7 @@ fn clip_total_duration_modes() {
     assert_eq!(calculate_effective_total(None, None, 25.0), 25.0);
     assert_eq!(calculate_effective_total(None, None, 0.0), 0.0);
 
-    // 由 3FUI 兼容预设构造 ClipInfo（Task 23 引擎路径）。
+    // 由 3FUI 兼容预设构造 ClipInfo（引擎路径）。
     let mut preset = PresetV6::default();
     assert_eq!(ClipInfo::from_preset(&preset).method, ClipMethod::Unknown);
     preset.clip_method = EditMethod::CutBothEnds;

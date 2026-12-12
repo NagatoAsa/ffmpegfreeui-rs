@@ -1,4 +1,4 @@
-//! ffmpegfreeui-rs 的 egui 界面层（eframe 0.37 + wgpu）。
+//! ffmpegfreeui-rs 的 egui 界面层(eframe 0.37 + wgpu)。
 //!
 //! 说明：eframe 0.37 的 `App` trait 使用 `fn ui(&mut self, ui, frame)`（没有 `update`）；
 //! 界面截图走 `egui::Context::request_screenshot`（wgpu 后端可用，
@@ -23,4 +23,8 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 
-pub use app::{run_app, run_app_with_options, run_app_with_page};
+pub use app::{run_app, run_app_with_options, run_app_with_page, run_app_with_session_options};
+pub use state::{
+    clear_runtime_ffmpeg_paths, install_runtime_ffmpeg_paths, runtime_ffmpeg_executable,
+    runtime_ffmpeg_paths, FfmpegPathOverrides,
+};

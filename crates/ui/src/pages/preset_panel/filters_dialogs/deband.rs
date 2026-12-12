@@ -1,14 +1,14 @@
-//! 平滑断层弹窗（deband / gradfun / libplacebo）。
+//! 平滑断层弹窗(deband / gradfun / libplacebo)。
 //!
 //! 参数控件逐项对齐 3FUI `Form_v6_参数面板_平滑断层.vb` 的
-//! `配置平滑断层参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`：
+//! `配置平滑断层参数（序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进）`：
 //! 每个方式是 2~4 条滑块行，标签原文、范围/默认值/步长/小数位均来自代码后置。
 
 use ffmpegfreeui_rs_core::preset::{DebandMethod, PresetV6};
 
 use crate::widgets::{self, ParamSliderSpec};
 
-use super::{filter_preview, master_switch, FilterDialogKind};
+use super::{master_switch, record_layout};
 
 /// 3FUI `Form_v6_参数面板_平滑断层.Designer.vb:294-298` 原文（首项为空）。
 const METHOD_OPTIONS: [(DebandMethod, &str); 5] = [
@@ -28,10 +28,10 @@ struct ParamField {
     spec: ParamSliderSpec,
 }
 
-/// 3FUI 方向滑块原文范围（-6.28~6.28），不是 TAU 近似值。
+/// 3FUI 方向滑块原文范围(-6.28~6.28)，不是 TAU 近似值。
 #[allow(clippy::approx_constant)]
 const DIRECTION_MIN: f64 = -6.28;
-/// 3FUI 方向滑块原文范围（-6.28~6.28），不是 TAU 近似值。
+/// 3FUI 方向滑块原文范围(-6.28~6.28)，不是 TAU 近似值。
 #[allow(clippy::approx_constant)]
 const DIRECTION_MAX: f64 = 6.28;
 
@@ -107,7 +107,7 @@ const DEBAND_STRONG_PARAMS: [ParamField; 4] = [
     param("平面耦合 coupling 默认 1，0/1", 0.0, 1.0, 1.0, 0, 1.0),
 ];
 
-/// `Form_v6_参数面板_平滑断层.vb` `Case 3`（gradfun）。
+/// `Form_v6_参数面板_平滑断层.vb` `Case 3`(gradfun)。
 const GRADFUN_PARAMS: [ParamField; 2] = [
     param(
         "平滑强度 strength 默认 1.2，范围 0.51~64",
@@ -127,7 +127,7 @@ const GRADFUN_PARAMS: [ParamField; 2] = [
     ),
 ];
 
-/// `Form_v6_参数面板_平滑断层.vb` `Case 4`（libplacebo）。
+/// `Form_v6_参数面板_平滑断层.vb` `Case 4`(libplacebo)。
 const LIBPLACEBO_PARAMS: [ParamField; 4] = [
     param(
         "迭代次数 deband_iterations 默认 1，范围 0~16",
@@ -232,6 +232,10 @@ fn set_enabled(preset: &mut PresetV6, enabled: bool) {
 }
 
 /// 渲染平滑断层弹窗内容（草稿 preset）。
+///
+/// 3FUI（`Form_v6_参数面板_平滑断层.Designer.vb`）：总开关 → `MCB_滤镜选择`
+/// （`Dock=Fill`，544×32）→ 参数 1..4 的 `ExcellentTrackBar` 滑块（各 544×50，
+/// 标签 27 高在上方）；没有分组标题。
 pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ensure_defaults(preset);
     let mut enabled = is_enabled(preset);
@@ -243,40 +247,36 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
     ) {
         set_enabled(preset, enabled);
     }
-    ui.add_space(4.0);
     ui.add_enabled_ui(enabled, |ui| {
-        widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "平滑断层方式");
-            let method_changed = widgets::combo_enum_field(
-                ui,
-                "dialog-deband-method",
-                &mut preset.video_deband_method,
-                &METHOD_OPTIONS,
-                280.0,
-                Some("去色带滤镜方式"),
-            )
-            .changed();
-            if method_changed {
-                let method = preset.video_deband_method;
-                switch_method(preset, method);
-            }
+        let method = widgets::combo_enum_field(
+            ui,
+            "dialog-deband-method",
+            &mut preset.video_deband_method,
+            &METHOD_OPTIONS,
+            ui.available_width(),
+            Some("去色带滤镜方式"),
+        );
+        record_layout("combo", "滤镜选择", None, &method.response);
+        if method.changed() {
             let method = preset.video_deband_method;
-            for (index, (field, param)) in param_fields(preset)
-                .into_iter()
-                .zip(params(method))
-                .enumerate()
-            {
-                widgets::param_slider_row(
-                    ui,
-                    ("dialog-deband-param", index),
-                    field,
-                    param.spec,
-                    param.label,
-                );
-            }
-        });
+            switch_method(preset, method);
+        }
+        let method = preset.video_deband_method;
+        for (index, (field, param)) in param_fields(preset)
+            .into_iter()
+            .zip(params(method))
+            .enumerate()
+        {
+            let response = widgets::param_slider_row(
+                ui,
+                ("dialog-deband-param", index),
+                field,
+                param.spec,
+                param.label,
+            );
+            record_layout("slider", param.label, None, &response.response);
+        }
     });
-    filter_preview(ui, preset, FilterDialogKind::Deband);
 }
 
 #[cfg(test)]
@@ -346,7 +346,7 @@ mod tests {
             libplacebo[0].label,
             "迭代次数 deband_iterations 默认 1，范围 0~16"
         );
-        // 审查修复：3FUI :46-48 省略可选参数 → 小数位=1、步进=0.1（默认参数见 :71），
+        // 3FUI :46-48 省略可选参数 → 小数位=1、步进=0.1（默认参数见 :71）
         // 旧实现 0/1.0 会把 float 参数限成整数。
         assert_eq!(
             libplacebo[1].spec,
@@ -365,6 +365,35 @@ mod tests {
             "补偿颗粒 deband_grain 默认 6，范围 0~1024"
         );
         assert!(params(DebandMethod::NotSelected).is_empty());
+    }
+
+    #[test]
+    fn layout_is_switch_then_wide_method_combo_then_four_sliders() {
+        // Designer：总开关 → MCB_滤镜选择(Fill)→ 参数1..4（标签在上、滑块满宽）。
+        use super::super::{tests_support, FilterDialogKind};
+        let mut preset = PresetV6::default();
+        switch_method(&mut preset, DebandMethod::DebandStandard);
+        let summary = tests_support::summary(&tests_support::trace(
+            FilterDialogKind::Deband,
+            &mut preset,
+            584.0,
+        ));
+        assert_eq!(
+            summary[0],
+            ("switch", "平滑断层总开关 / 勾选才会启用".to_owned(), None)
+        );
+        assert_eq!(summary[1], ("combo", "滤镜选择".to_owned(), None));
+        assert_eq!(
+            summary.len(),
+            2 + params(DebandMethod::DebandStandard).len()
+        );
+        for (entry, param) in summary[2..]
+            .iter()
+            .zip(params(DebandMethod::DebandStandard))
+        {
+            assert_eq!(entry.0, "slider");
+            assert_eq!(entry.1, param.label);
+        }
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! 文案/选项表逐项对齐 3FUI 6.5.2 `Form_v6_参数面板_流控制(.Designer).vb`：
 //! - 三个流选择框的用途说明、格式示例与「多个用英文逗号隔开」water（Designer:150-153,
 //!   320,482,600,630,690,720,779）；
-//! - 四组下拉首项为空字符串（Designer:168,206,245,543）；附件选项 UI 不暴露「清除附件」；
-//! - `HCL_保留附加内容提示`（Designer:289）与底部 `-map` 说明（resx）；
-//! - mp4 字幕提示（Designer:320）与「这些功能仅应用于首个 -i 的文件」（Designer:150）。
+//! - 四组下拉首项为空字符串(Designer:168,206,245,543)；附件选项 UI 不暴露「清除附件」；
+//! - `HCL_保留附加内容提示`(Designer:289)与底部 `-map` 说明(resx)；
+//! - mp4 字幕提示(Designer:320)与「这些功能仅应用于首个 -i 的文件」(Designer:150)。
 //!
-//! C5：`可视化流选择器` 按钮打开 3FUI `Form_v6_媒体流选择器` 的 egui 复刻
-//! （[`super::stream_selector`]）：窗口每帧由 app 渲染，本页只负责按其构造参数
+//! `可视化流选择器` 按钮打开 3FUI `Form_v6_媒体流选择器` 的 egui 复刻
+//! ([`super::stream_selector`])：窗口每帧由 app 渲染，本页只负责按其构造参数
 //! 传入三个当前文本与文件索引 `"0"`（不传初始媒体文件，遵循 3FUI）。
 
 use std::sync::mpsc::Sender;
@@ -61,13 +61,13 @@ pub const AUDIO_FORMAT_HINT: &str = "格式：文件索引:a:流索引\n例如�
 /// 字幕流格式说明（Designer:482：同一行，用逗号连接）。
 pub const SUBTITLE_FORMAT_HINT: &str =
     "格式：文件索引:s:流索引，例如：0:s 表示第一个文件的全部字幕流";
-/// 多流输入 water（Designer:585,675,765）。
+/// 多流输入 water(Designer:585,675,765)。
 pub const STREAM_SELECTION_WATER: &str = "多个用英文逗号隔开";
-/// mp4 字幕提示（Designer:320）。
+/// mp4 字幕提示(Designer:320)。
 pub const MP4_SUBTITLE_HINT: &str = "mp4 仅支持 mov_text 字幕";
-/// 首个输入文件提示（Designer:150）。
+/// 首个输入文件提示(Designer:150)。
 pub const FIRST_INPUT_HINT: &str = "这些功能仅应用于首个 -i 的文件";
-/// 保留附加内容提示（Designer:289）。
+/// 保留附加内容提示(Designer:289)。
 pub const KEEP_EXTRAS_HINT: &str = "这些功能强制使用 -map，因为无法在一般情况下处理这些需求\n\
 就像 最下方所说的 一样，注意对其他类的流使用 -map，也就是 填写上面的文本框";
 
@@ -99,240 +99,314 @@ fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 3FUI 流控制页控件尺寸（96 DPI，inventory `Form_v6_参数面板_流控制`）：
+/// 三个流选择文本框 200、保留其他视频/音频流复选框 178、字幕 168、
+/// 字幕操作下拉 178、元数据/章节/附件下拉 150、可视化流选择器按钮 200×32、行间隔 10。
+const STREAM_MAP_WIDTH: f32 = 200.0;
+const KEEP_OTHER_WIDTH: f32 = 178.0;
+const SUBTITLE_KEEP_WIDTH: f32 = 168.0;
+const SUBTITLE_OP_WIDTH: f32 = 178.0;
+const OPTION_COMBO_WIDTH: f32 = 150.0;
+const VISUAL_SELECTOR_WIDTH: f32 = 200.0;
+const VISUAL_SELECTOR_HEIGHT: f32 = 32.0;
+const ROW_GAP: f32 = 10.0;
+
+/// 小号常驻标签（3FUI 水印「如何操作」等在本实现里改为常驻短标签）。
+fn compact_label(ui: &mut egui::Ui, text: &'static str, tooltip: &'static str) -> egui::Response {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+    )
+    .on_hover_text(tooltip)
+}
+
+/// 固定宽度的行内单元（用于对齐 3FUI 复选框 178/168 的占位宽）。
+fn fixed_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    );
+}
+
+/// 一条「流选择文本框 + 保留其他流复选框 + 行尾格式说明」行。
+///
+/// 3FUI `Panel5`/`Panel1`：`MTB_*`(200) + 11/10 + `MCK_保留其他*`(178) + `HCL_*格式`（Fill，
+/// 与控件同一行）。返回是否修改预设。
+fn stream_map_row(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    list: &mut Vec<String>,
+    keep: &mut bool,
+    keep_label: &'static str,
+    keep_width: f32,
+    hint: &'static str,
+) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let row_height = theme.row_height;
+    let mut changed = false;
+    let mut text = join_list(list);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), row_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if widgets::text_field(
+                ui,
+                id_salt,
+                &mut text,
+                STREAM_SELECTION_WATER,
+                STREAM_MAP_WIDTH,
+            )
+            .changed()
+            {
+                *list = split_list(&text);
+                changed = true;
+            }
+            ui.add_space(ROW_GAP);
+            fixed_cell(ui, keep_width, row_height, |ui| {
+                if widgets::param_checkbox(ui, keep_label, keep).changed() {
+                    changed = true;
+                }
+            });
+            ui.add_space(8.0);
+            widgets::wrapped_label(ui, hint, theme.text_secondary, theme.font_small);
+        },
+    );
+    changed
+}
+
 /// 流控制页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-stream-control", |ui| {
         widgets::param_page_title(ui, "流控制", "");
 
-        // ---- 视频流 ----
+        // ---- 视频流（3FUI Panel5 + HCL_视频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "将 视频参数 应用于哪些文件和流（v）");
-            widgets::wrapped_label(
+            if stream_map_row(
                 ui,
+                "stream-video-map",
+                &mut state.preset.stream_video_map,
+                &mut state.preset.stream_keep_other_video,
+                "然后保留其他视频流",
+                KEEP_OTHER_WIDTH,
                 VIDEO_FORMAT_HINT,
-                theme.text_secondary,
-                theme.font_small,
-            );
-            ui.horizontal(|ui| {
-                let mut text = join_list(&state.preset.stream_video_map);
-                let width = (ui.available_width() - 220.0).max(160.0);
-                let response = widgets::text_field(
-                    ui,
-                    "stream-video-map",
-                    &mut text,
-                    STREAM_SELECTION_WATER,
-                    width,
-                );
-                if response.changed() {
-                    state.preset.stream_video_map = split_list(&text);
-                    state.preset_modified = true;
-                }
-                let response = widgets::param_checkbox(
-                    ui,
-                    "然后保留其他视频流",
-                    &mut state.preset.stream_keep_other_video,
-                );
-                if response.changed() {
-                    state.preset_modified = true;
-                }
-            });
+            ) {
+                state.preset_modified = true;
+            }
         });
         ui.add_space(10.0);
 
-        // ---- 音频流 ----
+        // ---- 音频流（3FUI Panel1 + HCL_音频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "将 音频参数 应用于哪些文件和流（a）");
-            widgets::wrapped_label(
+            if stream_map_row(
                 ui,
+                "stream-audio-map",
+                &mut state.preset.stream_audio_map,
+                &mut state.preset.stream_keep_other_audio,
+                "然后保留其他音频流",
+                KEEP_OTHER_WIDTH,
                 AUDIO_FORMAT_HINT,
-                theme.text_secondary,
-                theme.font_small,
-            );
-            ui.horizontal(|ui| {
-                let mut text = join_list(&state.preset.stream_audio_map);
-                let width = (ui.available_width() - 220.0).max(160.0);
-                let response = widgets::text_field(
-                    ui,
-                    "stream-audio-map",
-                    &mut text,
-                    STREAM_SELECTION_WATER,
-                    width,
-                );
-                if response.changed() {
-                    state.preset.stream_audio_map = split_list(&text);
-                    state.preset_modified = true;
-                }
-                let response = widgets::param_checkbox(
-                    ui,
-                    "然后保留其他音频流",
-                    &mut state.preset.stream_keep_other_audio,
-                );
-                if response.changed() {
-                    state.preset_modified = true;
-                }
-            });
+            ) {
+                state.preset_modified = true;
+            }
         });
         ui.add_space(10.0);
 
-        // ---- 字幕流 ----
+        // ---- 字幕流（3FUI Panel2 行 + Panel3 格式说明 + Panel4 可视化选择器）----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "使用哪些文件的哪些 字幕（s）");
+            let row_height = theme.row_height;
+            let mut text = join_list(&state.preset.stream_subtitle_map);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if widgets::text_field(
+                        ui,
+                        "stream-subtitle-map",
+                        &mut text,
+                        STREAM_SELECTION_WATER,
+                        STREAM_MAP_WIDTH,
+                    )
+                    .changed()
+                    {
+                        state.preset.stream_subtitle_map = split_list(&text);
+                        state.preset_modified = true;
+                    }
+                    ui.add_space(ROW_GAP);
+                    // 3FUI 用 `MCB_字幕流操作.WaterText = 如何操作` 表达含义；
+                    // 本实现改为常驻短标签，避免空值时丢失字段语义。
+                    compact_label(ui, "如何操作", "字幕流的处理方式（复制/转封装/转码）");
+                    ui.add_space(6.0);
+                    let response = widgets::combo_enum_field(
+                        ui,
+                        "stream-subtitle-op",
+                        &mut state.preset.stream_subtitle_operation,
+                        &SUBTITLE_OPERATION_OPTIONS,
+                        SUBTITLE_OP_WIDTH,
+                        None,
+                    );
+                    if response.changed {
+                        state.preset_modified = true;
+                    }
+                    ui.add_space(8.0);
+                    fixed_cell(ui, SUBTITLE_KEEP_WIDTH, row_height, |ui| {
+                        let response = widgets::param_checkbox(
+                            ui,
+                            "然后保留其他字幕流",
+                            &mut state.preset.stream_keep_other_subtitle,
+                        );
+                        if response.changed() {
+                            state.preset_modified = true;
+                        }
+                    });
+                },
+            );
+            // 3FUI Panel3：字幕格式说明是独立一行（紧跟在字幕行之后）。
             widgets::wrapped_label(
                 ui,
                 SUBTITLE_FORMAT_HINT,
                 theme.text_secondary,
                 theme.font_small,
             );
-            ui.horizontal(|ui| {
-                let mut text = join_list(&state.preset.stream_subtitle_map);
-                let width = (ui.available_width() - 440.0).max(140.0);
-                let response = widgets::text_field(
-                    ui,
-                    "stream-subtitle-map",
-                    &mut text,
-                    STREAM_SELECTION_WATER,
-                    width,
-                );
-                if response.changed() {
-                    state.preset.stream_subtitle_map = split_list(&text);
-                    state.preset_modified = true;
-                }
-                ui.label(
-                    egui::RichText::new("如何操作")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let response = widgets::combo_enum_field(
-                    ui,
-                    "stream-subtitle-op",
-                    &mut state.preset.stream_subtitle_operation,
-                    &SUBTITLE_OPERATION_OPTIONS,
-                    170.0,
-                    None,
-                );
-                if response.changed {
-                    state.preset_modified = true;
-                }
-                let response = widgets::param_checkbox(
-                    ui,
-                    "然后保留其他字幕流",
-                    &mut state.preset.stream_keep_other_subtitle,
-                );
-                if response.changed() {
-                    state.preset_modified = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                // Designer `MB_打开可视化流选择器` 200×32（圆角 10）。
-                let button = egui::Button::new(
-                    egui::RichText::new("可视化流选择器").size(theme.font_button),
-                )
-                .min_size(egui::vec2(200.0, 32.0))
-                .fill(theme.button_bg)
-                .corner_radius(theme.corner_lg());
-                if ui.add(button).clicked() {
-                    // 3FUI `ModernButton1_Click`：传入三个文本目标与文件索引 "0"，无初始文件。
-                    let video = join_list(&state.preset.stream_video_map);
-                    let audio = join_list(&state.preset.stream_audio_map);
-                    let subtitle = join_list(&state.preset.stream_subtitle_map);
-                    state
-                        .stream_selector
-                        .open_with("0", &video, &audio, &subtitle);
-                }
-                widgets::wrapped_label(
-                    ui,
-                    "推荐使用 可视化选择器 来快速填写上面三个文本框",
-                    theme.text_secondary,
-                    theme.font_small,
-                );
-            });
+            ui.add_space(4.0);
+            // 3FUI Panel4：可视化流选择器按钮（200×32） + 行尾说明。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let button = egui::Button::new(
+                        egui::RichText::new("可视化流选择器").size(theme.font_button),
+                    )
+                    .min_size(egui::vec2(VISUAL_SELECTOR_WIDTH, VISUAL_SELECTOR_HEIGHT))
+                    .fill(theme.button_bg)
+                    .corner_radius(theme.corner_lg());
+                    if ui.add(button).clicked() {
+                        // 3FUI `ModernButton1_Click`：传入三个文本目标与文件索引 "0"，无初始文件。
+                        let video = join_list(&state.preset.stream_video_map);
+                        let audio = join_list(&state.preset.stream_audio_map);
+                        let subtitle = join_list(&state.preset.stream_subtitle_map);
+                        state
+                            .stream_selector
+                            .open_with("0", &video, &audio, &subtitle);
+                    }
+                    ui.add_space(8.0);
+                    widgets::wrapped_label(
+                        ui,
+                        "推荐使用 可视化选择器 来快速填写上面三个文本框",
+                        theme.text_secondary,
+                        theme.font_small,
+                    );
+                },
+            );
         });
         ui.add_space(10.0);
 
-        // ---- 混流同名字幕 ----
+        // ---- 混流同名字幕（3FUI Panel6：4 个复选框同行 + 行尾 mp4 提示）----
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "混流同名字幕");
-            ui.horizontal_wrapped(|ui| {
-                for (label, field) in [
-                    ("SRT", &mut state.preset.stream_auto_mux_srt),
-                    ("ASS", &mut state.preset.stream_auto_mux_ass),
-                    ("SSA", &mut state.preset.stream_auto_mux_ssa),
-                    (
-                        "转为 mov_text",
-                        &mut state.preset.stream_auto_mux_to_movtext,
-                    ),
-                ] {
-                    let response = widgets::param_checkbox(ui, label, field);
-                    if response.changed() {
-                        state.preset_modified = true;
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme.row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (label, field) in [
+                        ("SRT", &mut state.preset.stream_auto_mux_srt),
+                        ("ASS", &mut state.preset.stream_auto_mux_ass),
+                        ("SSA", &mut state.preset.stream_auto_mux_ssa),
+                        (
+                            "转为 mov_text",
+                            &mut state.preset.stream_auto_mux_to_movtext,
+                        ),
+                    ] {
+                        let response = widgets::param_checkbox(ui, label, field);
+                        if response.changed() {
+                            state.preset_modified = true;
+                        }
                     }
-                }
-            });
-            widgets::wrapped_label(ui, MP4_SUBTITLE_HINT, theme.error, theme.font_small);
+                    ui.add_space(8.0);
+                    widgets::wrapped_label(ui, MP4_SUBTITLE_HINT, theme.error, theme.font_small);
+                },
+            );
         });
         ui.add_space(10.0);
 
-        // ---- 元数据 / 章节 / 附件 ----
+        // ---- 元数据 / 章节 / 附件（3FUI Panel7：三个 150 宽下拉同行）----
         widgets::param_flat_card(ui, |ui| {
             widgets::wrapped_label(ui, KEEP_EXTRAS_HINT, theme.warning, theme.font_small);
             widgets::param_group_title(ui, "元数据 # 章节 # 附件");
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("元数据选项")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let response = widgets::combo_enum_field(
-                    ui,
-                    "stream-metadata-option",
-                    &mut state.preset.metadata_option,
-                    &METADATA_OPTIONS,
-                    150.0,
-                    None,
-                );
-                if response.changed {
-                    state.preset_modified = true;
-                }
-                ui.label(
-                    egui::RichText::new("章节选项")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let response = widgets::combo_enum_field(
-                    ui,
-                    "stream-chapter-option",
-                    &mut state.preset.chapter_option,
-                    &CHAPTER_OPTIONS,
-                    150.0,
-                    None,
-                );
-                if response.changed {
-                    state.preset_modified = true;
-                }
-                ui.label(
-                    egui::RichText::new("附件选项")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let response = widgets::combo_enum_field(
-                    ui,
-                    "stream-attachment-option",
-                    &mut state.preset.attachment_option,
-                    &ATTACHMENT_OPTIONS,
-                    150.0,
-                    None,
-                );
-                if response.changed {
-                    state.preset_modified = true;
-                }
-                widgets::wrapped_label(
-                    ui,
-                    FIRST_INPUT_HINT,
-                    theme.text_secondary,
-                    theme.font_small,
-                );
-            });
+            let row_height = theme.row_height;
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (label, id_salt, hint) in [
+                        (
+                            "元数据选项",
+                            "stream-metadata-option",
+                            "元数据保留策略（3FUI 水印「元数据选项」）",
+                        ),
+                        (
+                            "章节选项",
+                            "stream-chapter-option",
+                            "章节保留策略（3FUI 水印「章节选项」）",
+                        ),
+                        (
+                            "附件选项",
+                            "stream-attachment-option",
+                            "附件保留策略（3FUI 水印「附件选项」）",
+                        ),
+                    ] {
+                        compact_label(ui, label, hint);
+                        ui.add_space(6.0);
+                        let response = match id_salt {
+                            "stream-metadata-option" => widgets::combo_enum_field(
+                                ui,
+                                id_salt,
+                                &mut state.preset.metadata_option,
+                                &METADATA_OPTIONS,
+                                OPTION_COMBO_WIDTH,
+                                None,
+                            ),
+                            "stream-chapter-option" => widgets::combo_enum_field(
+                                ui,
+                                id_salt,
+                                &mut state.preset.chapter_option,
+                                &CHAPTER_OPTIONS,
+                                OPTION_COMBO_WIDTH,
+                                None,
+                            ),
+                            _ => widgets::combo_enum_field(
+                                ui,
+                                id_salt,
+                                &mut state.preset.attachment_option,
+                                &ATTACHMENT_OPTIONS,
+                                OPTION_COMBO_WIDTH,
+                                None,
+                            ),
+                        };
+                        if response.changed {
+                            state.preset_modified = true;
+                        }
+                        ui.add_space(ROW_GAP);
+                    }
+                },
+            );
+            widgets::wrapped_label(ui, FIRST_INPUT_HINT, theme.text_secondary, theme.font_small);
         });
         ui.add_space(10.0);
 
@@ -422,6 +496,233 @@ mod tests {
                 render(&mut state, ui, &cmd_tx);
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（布局几何断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// 在给定内容宽度下渲染流控制页，返回最后一帧的文本几何。
+    fn render_stream_texts(content_width: f32) -> Vec<(String, egui::Rect)> {
+        let mut state = AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-stream-layout-{content_width}")),
+            ),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 2000.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    fn find_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text == needle)
+            .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+            .1
+    }
+
+    fn overlaps_vertically(left: egui::Rect, right: egui::Rect) -> bool {
+        left.top() < right.bottom() && right.top() < left.bottom()
+    }
+
+    /// 3FUI Panel5/Panel1：视频/音频的「文本框 + 保留其他流复选框 + 格式说明」同行；
+    /// 字幕行是「文本框 + 如何操作 + 操作下拉 + 复选框」，格式说明在其下一行。
+    #[test]
+    fn stream_rows_put_hints_inline_like_3fui() {
+        let texts = render_stream_texts(734.0);
+        let marks: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(text, _)| text == STREAM_SELECTION_WATER)
+            .map(|(_, rect)| *rect)
+            .collect();
+        assert_eq!(marks.len(), 3, "应有视频/音频/字幕三个流选择框");
+
+        let video_keep = find_rect(&texts, "然后保留其他视频流");
+        assert!(
+            overlaps_vertically(marks[0], video_keep),
+            "视频保留复选框应与流选择框同行：{:?} vs {:?}",
+            marks[0],
+            video_keep
+        );
+        let video_hint = find_rect(&texts, VIDEO_FORMAT_HINT);
+        assert!(
+            overlaps_vertically(marks[0], video_hint),
+            "视频格式说明应在输入框同一行右侧"
+        );
+        assert!(
+            video_hint.left() > video_keep.right(),
+            "视频格式说明应在复选框右侧"
+        );
+
+        let audio_hint = find_rect(&texts, AUDIO_FORMAT_HINT);
+        assert!(
+            marks[1].top() > marks[0].top() && overlaps_vertically(marks[1], audio_hint),
+            "音频格式说明应在音频行右侧"
+        );
+
+        let op_label = find_rect(&texts, "如何操作");
+        let subtitle_keep = find_rect(&texts, "然后保留其他字幕流");
+        assert!(
+            overlaps_vertically(marks[2], op_label) && overlaps_vertically(marks[2], subtitle_keep),
+            "字幕行应包含 如何操作 标签与保留复选框"
+        );
+        let subtitle_hint = find_rect(&texts, SUBTITLE_FORMAT_HINT);
+        assert!(
+            subtitle_hint.top() > marks[2].bottom(),
+            "字幕格式说明应在字幕行下一行：{subtitle_hint:?} vs {:?}",
+            marks[2]
+        );
+
+        let visual = find_rect(&texts, "可视化流选择器");
+        let visual_hint = find_rect(&texts, "推荐使用 可视化选择器 来快速填写上面三个文本框");
+        assert!(
+            overlaps_vertically(visual, visual_hint),
+            "可视化选择器按钮与说明应同行"
+        );
+        assert!(
+            visual.top() > subtitle_hint.bottom(),
+            "可视化选择器应在字幕格式说明之后"
+        );
+        assert_eq!(VISUAL_SELECTOR_WIDTH, 200.0);
+        assert_eq!(VISUAL_SELECTOR_HEIGHT, 32.0);
+    }
+
+    /// 3FUI Panel6：SRT/ASS/SSA/转为 mov_text 四个复选框同行，mp4 提示在同一行右侧。
+    #[test]
+    fn auto_mux_checkboxes_share_row_with_mp4_hint() {
+        let texts = render_stream_texts(734.0);
+        let labels = ["SRT", "ASS", "SSA", "转为 mov_text"];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| find_rect(&texts, label))
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                "混流复选框应同行：{pair:?}"
+            );
+        }
+        let hint = find_rect(&texts, MP4_SUBTITLE_HINT);
+        assert!(
+            overlaps_vertically(rects[3], hint) && hint.left() > rects[3].right(),
+            "mp4 提示应在混流复选框行右侧：{hint:?} vs {:?}",
+            rects[3]
+        );
+    }
+
+    /// 3FUI Panel7：元数据/章节/附件三个 150 宽下拉同行（顺序），首文件提示在其下一行。
+    #[test]
+    fn metadata_chapter_attachment_combos_share_row() {
+        let texts = render_stream_texts(734.0);
+        let labels = ["元数据选项", "章节选项", "附件选项"];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| find_rect(&texts, label))
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                "三个附加内容下拉应同行：{pair:?}"
+            );
+            assert!(pair[1].left() > pair[0].right(), "下拉顺序错误：{pair:?}");
+        }
+        let hint = find_rect(&texts, FIRST_INPUT_HINT);
+        assert!(
+            hint.top() > rects[2].bottom(),
+            "首文件提示应在三个下拉之后换行：{hint:?} vs {:?}",
+            rects[2]
+        );
+        assert_eq!(OPTION_COMBO_WIDTH, 150.0);
+        assert_eq!(KEEP_OTHER_WIDTH, 178.0);
+        assert_eq!(SUBTITLE_KEEP_WIDTH, 168.0);
+        assert_eq!(SUBTITLE_OP_WIDTH, 178.0);
+    }
+
+    /// 关键控件宽度/顺序：三个流选择文本框 200 宽，纵向顺序 视频 → 音频 → 字幕。
+    #[test]
+    fn stream_map_inputs_match_designer_widths_and_order() {
+        use crate::layout_probe::{ProbeSession, KIND_TEXT_FIELD};
+        use crate::state::{Page, ParamPage};
+
+        let session = ProbeSession::new(1.0);
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-stream-probe-{}",
+                std::process::id()
+            ))),
+            Settings::default(),
+        );
+        state.page = Page::ParameterPanel;
+        state.param_page = ParamPage::StreamControl;
+        for window in [(1184.0, 661.0), (1920.0, 1080.0)] {
+            let records = session.render(&mut state, window.0, window.1);
+            let find = |needle: &str| -> &crate::layout_probe::ControlRecord {
+                records
+                    .iter()
+                    .find(|record| record.kind == KIND_TEXT_FIELD && record.label.contains(needle))
+                    .unwrap_or_else(|| panic!("缺少输入框 {needle}：{records:#?}"))
+            };
+            let video = find("stream-video-map").rect;
+            let audio = find("stream-audio-map").rect;
+            let subtitle = find("stream-subtitle-map").rect;
+            for (label, rect) in [
+                ("stream-video-map", video),
+                ("stream-audio-map", audio),
+                ("stream-subtitle-map", subtitle),
+            ] {
+                assert!(
+                    (rect.width() - STREAM_MAP_WIDTH).abs() <= 1.5,
+                    "{label} 宽度应为 200，实际 {}",
+                    rect.width()
+                );
+            }
+            assert!(
+                video.top() < audio.top() && audio.top() < subtitle.top(),
+                "流选择框顺序应为 视频 → 音频 → 字幕"
+            );
         }
     }
 }
