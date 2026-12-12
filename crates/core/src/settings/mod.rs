@@ -2,7 +2,7 @@
 //!
 //! 数据目录采用便携模式，默认位于可执行文件同目录下的 `data/`：
 //! `Settings.json`、`Preset_v6/`、`Cache/`、`Logs/`。
-//! 优先级：`--data-dir` > 环境变量 `FREEFUI_DATA_DIR`（兼容旧名 `FFMPEG_GUI_DATA_DIR`）
+//! 优先级：`--data-dir` > 环境变量 `FFMPEGFREEUI_RS_DATA_DIR`（兼容旧名 `FFMPEG_GUI_DATA_DIR`）
 //! > 可执行文件目录/`data`。
 //!
 //! 所有持久化均为 UTF-8 无 BOM JSON，写入使用「临时文件 + rename」原子替换。
@@ -29,7 +29,7 @@ pub const CACHE_DIR_NAME: &str = "Cache";
 /// 日志子目录名。
 pub const LOG_DIR_NAME: &str = "Logs";
 /// 数据目录环境变量（优先于默认的可执行文件目录/data）。
-pub const DATA_DIR_ENV: &str = "FREEFUI_DATA_DIR";
+pub const DATA_DIR_ENV: &str = "FFMPEGFREEUI_RS_DATA_DIR";
 /// 设计文档 Spec §7.9 中使用过的旧环境变量名（仅为兼容保留，优先级更低）。
 pub const DATA_DIR_ENV_LEGACY: &str = "FFMPEG_GUI_DATA_DIR";
 
@@ -1122,7 +1122,7 @@ pub struct DataPaths {
 }
 
 impl DataPaths {
-    /// 解析数据目录：`cli_root` > `FREEFUI_DATA_DIR`（兼容 `FFMPEG_GUI_DATA_DIR`）
+    /// 解析数据目录：`cli_root` > `FFMPEGFREEUI_RS_DATA_DIR`（兼容 `FFMPEG_GUI_DATA_DIR`）
     /// > 可执行文件目录/`data`。
     pub fn resolve(cli_root: Option<&Path>) -> Self {
         if let Some(root) = cli_root {
@@ -1212,7 +1212,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "freefui-temp".to_owned());
+        .unwrap_or_else(|| "ffmpegfreeui-rs-temp".to_owned());
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
 
     let result = (|| {
@@ -1258,8 +1258,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("系统时间早于 UNIX_EPOCH")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("freefui-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
         dir
     }

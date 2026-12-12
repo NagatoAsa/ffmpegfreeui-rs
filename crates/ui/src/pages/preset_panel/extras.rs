@@ -9,14 +9,14 @@
 //!
 //! 绑定 `AppState.preset` 对应字段；元数据/附件 JSON 使用 `serde_json`，
 //! 表格与文件路径在 UI 内直接编辑（无系统文件对话框，路径也可用拖放填入）。
-//! 调试：`FREEFUI_DEMO_PRESET=1` 时填充示例数据（仅截图/演示）。
+//! 调试：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 时填充示例数据（仅截图/演示）。
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::{AttachmentItem, AttachmentType, ChapterSource, MetadataItem};
+use ffmpegfreeui_rs_core::preset::{AttachmentItem, AttachmentType, ChapterSource, MetadataItem};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -24,7 +24,7 @@ use crate::widgets;
 use crate::widgets::{RowLabel, TableColumn};
 
 /// 调试演示数据开关（与其它参数页一致）。
-const DEMO_ENV: &str = "FREEFUI_DEMO_PRESET";
+const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
 /// 标签页状态 key。
 const TAB_ID: &str = "extras-tab";
 /// 元数据 JSON 路径输入 key。
@@ -435,22 +435,25 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
 fn chapter_tutorial_window(ui: &egui::Ui, open: &mut bool) {
     let mut visible = *open;
     let mut close_clicked = false;
-    widgets::secondary_window(egui::Id::unique("freefui-chapter-tutorial-window"), "教程")
-        .open(&mut visible)
-        .resizable(true)
-        .default_size(egui::vec2(640.0, 420.0))
-        .show(ui.ctx(), |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(420.0)
-                .show(ui, |ui| {
-                    render_chapter_tutorial(ui);
-                });
-            ui.horizontal(|ui| {
-                if widgets::primary_button(ui, "关闭").clicked() {
-                    close_clicked = true;
-                }
+    widgets::secondary_window(
+        egui::Id::unique("ffmpegfreeui-rs-chapter-tutorial-window"),
+        "教程",
+    )
+    .open(&mut visible)
+    .resizable(true)
+    .default_size(egui::vec2(640.0, 420.0))
+    .show(ui.ctx(), |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(420.0)
+            .show(ui, |ui| {
+                render_chapter_tutorial(ui);
             });
+        ui.horizontal(|ui| {
+            if widgets::primary_button(ui, "关闭").clicked() {
+                close_clicked = true;
+            }
         });
+    });
     if close_clicked {
         visible = false;
     }
@@ -820,7 +823,7 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
 // 空态提示 / 调试数据
 // ---------------------------------------------------------------------------
 
-/// 调试演示数据：仅在 `FREEFUI_DEMO_PRESET=1` 且三项均为空时填充。
+/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且三项均为空时填充。
 fn seed_demo(state: &mut AppState) {
     if std::env::var_os(DEMO_ENV).is_none() {
         return;
@@ -867,9 +870,9 @@ fn load_tab(ui: &egui::Ui) -> ExtrasTab {
     if let Some(tab) = ui.data_mut(|data| data.get_temp::<ExtrasTab>(egui::Id::unique(TAB_ID))) {
         return tab;
     }
-    // 演示/截图模式可用 FREEFUI_DEMO_TAB 指定初始子页（正常用户不受影响）。
+    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
     if std::env::var_os(DEMO_ENV).is_some() {
-        if let Ok(tab) = std::env::var("FREEFUI_DEMO_TAB") {
+        if let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB") {
             return match tab.trim().to_ascii_lowercase().as_str() {
                 "chapter" => ExtrasTab::Chapter,
                 "attachment" => ExtrasTab::Attachment,
@@ -926,8 +929,8 @@ fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::preset::overview::render_overview;
-    use freefui_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::preset::overview::render_overview;
+    use ffmpegfreeui_rs_core::preset::PresetV6;
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)
@@ -1066,10 +1069,10 @@ mod tests {
 
     #[test]
     fn renders_extras_page_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-extras-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-extras-ui-test")),
             Settings::default(),
         );
         state.preset.metadata_items = vec![MetadataItem {

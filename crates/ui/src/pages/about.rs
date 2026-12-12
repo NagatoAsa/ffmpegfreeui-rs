@@ -36,7 +36,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new(freefui_core::PRODUCT_NAME)
+                        egui::RichText::new(ffmpegfreeui_rs_core::PRODUCT_NAME)
                             .size(28.0)
                             .strong()
                             .color(theme.text_strong),
@@ -48,7 +48,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        widgets::chip(ui, &format!("版本 {}", freefui_core::VERSION), theme.accent);
+                        widgets::chip(
+                            ui,
+                            &format!("版本 {}", ffmpegfreeui_rs_core::VERSION),
+                            theme.accent,
+                        );
                         widgets::chip(ui, "MIT 许可", theme.success);
                         widgets::chip(ui, "Rust + egui / eframe", theme.text_secondary);
                     });
@@ -80,8 +84,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 None => "未就绪".to_owned(),
             };
             for (label, value) in [
-                ("产品", freefui_core::PRODUCT_NAME.to_owned()),
-                ("版本", freefui_core::VERSION.to_owned()),
+                ("产品", ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned()),
+                ("版本", ffmpegfreeui_rs_core::VERSION.to_owned()),
                 ("构建", build.to_owned()),
                 ("开发者", "NagatoAsa".to_owned()),
                 (
@@ -183,7 +187,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
         fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -206,7 +210,8 @@ mod tests {
 
     #[test]
     fn about_page_states_cross_platform_reimplementation_and_licenses() {
-        let root = std::env::temp_dir().join(format!("freefui-about-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-about-test-{}", std::process::id()));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();

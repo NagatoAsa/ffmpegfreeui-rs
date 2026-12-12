@@ -119,7 +119,7 @@ pub fn show(
     }
     let mut open = state.open;
     let window = widgets::secondary_window(
-        egui::Id::unique("freefui-queue-params-window"),
+        egui::Id::unique("ffmpegfreeui-rs-queue-params-window"),
         window_title(state, task),
     )
     .open(&mut open)

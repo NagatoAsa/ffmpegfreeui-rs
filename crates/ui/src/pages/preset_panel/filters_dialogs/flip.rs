@@ -1,6 +1,6 @@
 //! 画面翻转弹窗（transpose 角度 + hflip/vflip 镜像）。
 
-use freefui_core::preset::{FlipMirror, FlipRotation, PresetV6};
+use ffmpegfreeui_rs_core::preset::{FlipMirror, FlipRotation, PresetV6};
 
 use crate::widgets;
 

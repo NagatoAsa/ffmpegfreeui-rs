@@ -74,7 +74,7 @@ macOS 若被 Gatekeeper 拦截，可对解压后的程序执行
 需要 **Rust stable** 与系统 C 工具链（Linux / macOS 通常已具备 `cc`；Windows 使用 MSVC 构建工具）。
 
 ```bash
-cargo build --release -p freefui-app
+cargo build --release -p ffmpegfreeui-rs-app
 ```
 
 产物为 `target/release/ffmpegfreeui-rs`，debug 构建的产物在 `target/debug/`。

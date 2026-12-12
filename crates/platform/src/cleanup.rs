@@ -28,7 +28,7 @@ impl CleanupReport {
 /// 临时产物登记器：登记文件 / 前缀族 / 目录，`Drop` 时清理。
 ///
 /// ```no_run
-/// # use freefui_platform::cleanup::TempArtifacts;
+/// # use ffmpegfreeui_rs_platform::cleanup::TempArtifacts;
 /// let mut artifacts = TempArtifacts::new();
 /// artifacts.register_prefix(std::path::Path::new("/tmp/ffmpeg2pass"));
 /// artifacts.register_file(std::path::Path::new("/tmp/concat.txt"));
@@ -169,7 +169,7 @@ impl TempArtifacts {
         match &self.base_dir {
             Some(dir) => Ok(dir.clone()),
             None => {
-                let dir = std::env::temp_dir().join("freefui");
+                let dir = std::env::temp_dir().join("ffmpegfreeui-rs");
                 Ok(dir)
             }
         }

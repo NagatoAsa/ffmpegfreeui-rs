@@ -368,7 +368,7 @@ pub struct GeneratedStage {
     pub note: String,
     /// 需要任务结束时清理的临时文件（如 passlog 具体文件）。
     pub temp_files: Vec<PathBuf>,
-    /// 需要按前缀族清理的临时产物（如 `freefui-passlog-xxx`）。
+    /// 需要按前缀族清理的临时产物（如 `ffmpegfreeui-rs-passlog-xxx`）。
     pub temp_prefixes: Vec<PathBuf>,
     /// 需要递归清理的临时目录。
     pub temp_dirs: Vec<PathBuf>,
@@ -1231,7 +1231,7 @@ impl QueueEngine {
         let (event_tx, event_rx) = unbounded();
         let state = EngineState::new(config, event_tx);
         thread::Builder::new()
-            .name("freefui-queue-engine".to_owned())
+            .name("ffmpegfreeui-rs-queue-engine".to_owned())
             .spawn(move || state.run(command_rx))
             .expect("启动队列引擎线程失败");
         (command_tx, event_rx)
@@ -3555,8 +3555,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("系统时间早于 UNIX_EPOCH")
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("freefui-w32-{tag}-{}-{nanos}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-w32-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path).expect("创建测试临时目录");
             Self { path }
         }

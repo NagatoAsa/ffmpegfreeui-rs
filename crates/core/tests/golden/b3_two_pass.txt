@@ -1,6 +1,6 @@
 == stage 0: 二次编码第一遍 (ffmpeg) ==
 needs_duration: false
-display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -c:v:0 libx264 -preset:v:0 slow -b:v:0 4000k -pass 1 -passlogfile "/videos/freefui-passlog-输入 测试-0aebc7cf986d" -an -f null -
+display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -c:v:0 libx264 -preset:v:0 slow -b:v:0 4000k -pass 1 -passlogfile "/videos/ffmpegfreeui-rs-passlog-输入 测试-0aebc7cf986d" -an -f null -
 argv:
   "-hide_banner"
   "-y"
@@ -17,7 +17,7 @@ argv:
   "-pass"
   "1"
   "-passlogfile"
-  "/videos/freefui-passlog-输入 测试-0aebc7cf986d"
+  "/videos/ffmpegfreeui-rs-passlog-输入 测试-0aebc7cf986d"
   "-an"
   "-f"
   "null"
@@ -28,7 +28,7 @@ output_filter_args: ""
 
 == stage 1: 二次编码第二遍 (ffmpeg) ==
 needs_duration: false
-display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -c:v:0 libx264 -preset:v:0 slow -b:v:0 4000k -pass 2 -passlogfile "/videos/freefui-passlog-输入 测试-0aebc7cf986d" "/outputs/输出 测试.mkv"
+display: -hide_banner -y -i "/videos/输入 测试.mp4" -map 0:v:0? -c:v:0 libx264 -preset:v:0 slow -b:v:0 4000k -pass 2 -passlogfile "/videos/ffmpegfreeui-rs-passlog-输入 测试-0aebc7cf986d" "/outputs/输出 测试.mkv"
 argv:
   "-hide_banner"
   "-y"
@@ -45,7 +45,7 @@ argv:
   "-pass"
   "2"
   "-passlogfile"
-  "/videos/freefui-passlog-输入 测试-0aebc7cf986d"
+  "/videos/ffmpegfreeui-rs-passlog-输入 测试-0aebc7cf986d"
   "/outputs/输出 测试.mkv"
 filter_graph: ""
 map_args: "-map 0:v:0?"

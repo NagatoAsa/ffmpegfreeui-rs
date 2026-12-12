@@ -349,7 +349,7 @@ mod tests {
         let command = build_concat_command(
             &files,
             Path::new("/outputs/合并 输出.mkv"),
-            Path::new("/tmp/freefui/concat.txt"),
+            Path::new("/tmp/ffmpegfreeui-rs/concat.txt"),
         )
         .expect("应生成合并命令");
         assert_eq!(command.program, ToolProgram::Ffmpeg);
@@ -363,7 +363,7 @@ mod tests {
                 "-safe",
                 "0",
                 "-i",
-                "/tmp/freefui/concat.txt",
+                "/tmp/ffmpegfreeui-rs/concat.txt",
                 "-c",
                 "copy",
                 "/outputs/合并 输出.mkv",
@@ -413,8 +413,10 @@ mod tests {
 
     #[test]
     fn concat_validation_matches_3fui_messages() {
-        let dir =
-            std::env::temp_dir().join(format!("freefui-concat-validate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-concat-validate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let first = dir.join("a.mkv");
         let second = dir.join("b.mkv");

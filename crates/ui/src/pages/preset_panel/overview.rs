@@ -134,7 +134,7 @@ fn render_overview_lines(ui: &mut egui::Ui, state: &AppState, lines: &[PreviewLi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn render_headless(state: &mut AppState) {
         let ctx = egui::Context::default();
@@ -175,7 +175,7 @@ mod tests {
 
     fn many_lines_state() -> AppState {
         let root = std::env::temp_dir().join(format!(
-            "freefui-overview-scroll-real-{}",
+            "ffmpegfreeui-rs-overview-scroll-real-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -184,11 +184,11 @@ mod tests {
             state
                 .preset
                 .filter_order
-                .push(freefui_core::preset::FilterOrderItem {
+                .push(ffmpegfreeui_rs_core::preset::FilterOrderItem {
                     display_name: format!("测试滤镜 {index}"),
                     is_custom: true,
                     custom_filter_content: "eq=brightness=0.1".to_owned(),
-                    ..freefui_core::preset::FilterOrderItem::default()
+                    ..ffmpegfreeui_rs_core::preset::FilterOrderItem::default()
                 });
         }
         state
@@ -253,8 +253,10 @@ mod tests {
     fn overview_scroll_areas_stable_across_preset_rebuilds() {
         // C7②：参数总览/命令行两个 ScrollArea 使用固定 `id_salt`（overview-lines / command-preview），
         // 切页/改预设/内容重建时滚动位置保持不变（与 3FUI RichTextBox 行为一致，不重置 offset）。
-        let root =
-            std::env::temp_dir().join(format!("freefui-overview-scroll-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-overview-scroll-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
         render_headless(&mut state);
@@ -264,15 +266,15 @@ mod tests {
         state
             .preset
             .filter_order
-            .push(freefui_core::preset::FilterOrderItem {
+            .push(ffmpegfreeui_rs_core::preset::FilterOrderItem {
                 display_name: "测试滤镜".to_owned(),
                 is_custom: true,
                 custom_filter_content: "eq=brightness=0.1".to_owned(),
-                ..freefui_core::preset::FilterOrderItem::default()
+                ..ffmpegfreeui_rs_core::preset::FilterOrderItem::default()
             });
         render_headless(&mut state);
         // 切换到别的预设再回来（内容完全变化）仍稳定。
-        state.preset = freefui_core::preset::PresetV6::default();
+        state.preset = ffmpegfreeui_rs_core::preset::PresetV6::default();
         render_headless(&mut state);
     }
 }

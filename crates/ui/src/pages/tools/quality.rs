@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use freefui_core::tools::quality::{
+use ffmpegfreeui_rs_core::tools::quality::{
     build_vmaf_model_items, is_hdr_transfer, metric_failure_text, parse_time_seconds,
     parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model, QualityCandidate,
     QualityCommand, QualityJob, QualityMetric, QualityResult, VmafModel, VmafModelItem, VmafPool,
@@ -635,7 +635,7 @@ pub struct QualityPageState {
     pub model_check_tip: Option<(String, std::time::Instant)>,
     /// 模型选择控件矩形（浮动提示锚点）。
     pub model_anchor: Option<egui::Rect>,
-    /// 截图演示：已注入「检查其他模型」结果（仅 `FREEFUI_QUALITY_CHECK_DEMO=1`）。
+    /// 截图演示：已注入「检查其他模型」结果（仅 `FFMPEGFREEUI_RS_QUALITY_CHECK_DEMO=1`）。
     pub demo_check_injected: bool,
 }
 
@@ -1031,7 +1031,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     // 截图/演示钩子：注入「检查其他 VMAF 模型」成功结果与锚定提示（不影响正常运行）。
     if !page.demo_check_injected {
         page.demo_check_injected = true;
-        let demo_mode = std::env::var("FREEFUI_QUALITY_CHECK_DEMO").ok();
+        let demo_mode = std::env::var("FFMPEGFREEUI_RS_QUALITY_CHECK_DEMO").ok();
         if demo_mode.as_deref() == Some("checking") {
             page.model_checking = true;
             page.status = "正在检查其他 VMAF 模型 4/12：vmaf_v1.0.16_5d0h".to_owned();
@@ -2233,7 +2233,7 @@ fn render_overwrite_prompt(
     };
     let mut action: Option<u8> = None;
     widgets::secondary_window(
-        egui::Id::unique("freefui-quality-overwrite-window"),
+        egui::Id::unique("ffmpegfreeui-rs-quality-overwrite-window"),
         "覆盖已有成绩",
     )
     .resizable(false)
@@ -2549,11 +2549,11 @@ fn export_record(page: &QualityPageState, snapshot: &QualityRunSnapshot, ctx: &e
     let text = export_text(
         page,
         snapshot,
-        &freefui_core::tools::local_datetime_text(now),
+        &ffmpegfreeui_rs_core::tools::local_datetime_text(now),
     );
     let file_name = format!(
         "quality_report_{}.txt",
-        freefui_core::tools::local_compact_datetime_text(now)
+        ffmpegfreeui_rs_core::tools::local_compact_datetime_text(now)
     );
     let path = rfd::FileDialog::new()
         .set_file_name(file_name)
@@ -2589,10 +2589,10 @@ fn export_text(
                 String::new()
             } else {
                 match &item.model.source {
-                    freefui_core::tools::quality::VmafModelSource::Builtin(version) => {
+                    ffmpegfreeui_rs_core::tools::quality::VmafModelSource::Builtin(version) => {
                         version.clone()
                     }
-                    freefui_core::tools::quality::VmafModelSource::File(path) => {
+                    ffmpegfreeui_rs_core::tools::quality::VmafModelSource::File(path) => {
                         path.to_string_lossy().into_owned()
                     }
                 }
@@ -2674,7 +2674,7 @@ fn render_chart_window(
 ) {
     let mut open = page.show_chart;
     widgets::secondary_window(
-        egui::Id::unique("freefui-quality-chart-window"),
+        egui::Id::unique("ffmpegfreeui-rs-quality-chart-window"),
         "质量评测图表",
     )
     .open(&mut open)
@@ -3224,7 +3224,7 @@ mod tests {
         assert_eq!(
             export_metric_value(
                 QualityMetric::Vmaf,
-                &failed(freefui_core::tools::quality::VMAF_NON_HDR_ERROR)
+                &failed(ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR)
             ),
             "非HDR，HDR模型但是是非HDR源"
         );
@@ -3232,7 +3232,7 @@ mod tests {
         assert_eq!(
             export_metric_value(
                 QualityMetric::Vmaf,
-                &failed(freefui_core::tools::quality::VMAF_ODD_EDGE_ERROR)
+                &failed(ffmpegfreeui_rs_core::tools::quality::VMAF_ODD_EDGE_ERROR)
             ),
             "失败，存在奇数边，且原视频宽、高不是所有对比视频对应宽、高的整数倍"
         );
@@ -3291,9 +3291,9 @@ mod tests {
 
     #[test]
     fn vmaf_model_tooltip_renders_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let state = AppState::new(
-            DataPaths::from_root("/tmp/freefui-quality-tooltip-ui-test"),
+            DataPaths::from_root("/tmp/ffmpegfreeui-rs-quality-tooltip-ui-test"),
             Settings::default(),
         );
         let mut page = QualityPageState::default();
@@ -3361,9 +3361,9 @@ mod tests {
 
     #[test]
     fn renders_candidate_rows_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let state = AppState::new(
-            DataPaths::from_root("/tmp/freefui-quality-ui-test"),
+            DataPaths::from_root("/tmp/ffmpegfreeui-rs-quality-ui-test"),
             Settings::default(),
         );
         let mut page = QualityPageState::default();

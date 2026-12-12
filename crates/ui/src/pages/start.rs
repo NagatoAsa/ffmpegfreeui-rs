@@ -239,8 +239,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {}",
-                            freefui_core::PRODUCT_NAME,
-                            freefui_core::VERSION
+                            ffmpegfreeui_rs_core::PRODUCT_NAME,
+                            ffmpegfreeui_rs_core::VERSION
                         ))
                         .size(20.0)
                         .strong()
@@ -379,8 +379,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                     let ui = &mut columns[1];
                     widgets::card(ui, |ui| {
                         column_title(ui, "版本与 ffmpeg");
-                        info_row(ui, "产品", freefui_core::PRODUCT_NAME, theme.text_strong);
-                        info_row(ui, "版本", freefui_core::VERSION, theme.text);
+                        info_row(
+                            ui,
+                            "产品",
+                            ffmpegfreeui_rs_core::PRODUCT_NAME,
+                            theme.text_strong,
+                        );
+                        info_row(ui, "版本", ffmpegfreeui_rs_core::VERSION, theme.text);
                         let (status, status_color) = if state.capabilities_probing {
                             ("正在探测…".to_owned(), theme.text_secondary)
                         } else if let Some(capabilities) = &state.capabilities {
@@ -437,7 +442,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn texts_with_pos(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
@@ -461,7 +466,10 @@ mod tests {
     }
 
     fn start_state(tag: &str) -> (egui::Context, AppState, Sender<UiCommand>) {
-        let root = std::env::temp_dir().join(format!("freefui-start-{}-{tag}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-start-{}-{tag}",
+            std::process::id()
+        ));
         let state = AppState::new(DataPaths::from_root(root), Settings::default());
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
@@ -549,7 +557,8 @@ mod tests {
     }
 
     fn render_start_texts() -> Vec<(String, f32)> {
-        let root = std::env::temp_dir().join(format!("freefui-start-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-start-test-{}", std::process::id()));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();

@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use freefui_core::settings::PathSettings;
-use freefui_platform::ffmpeg::{
+use ffmpegfreeui_rs_core::settings::PathSettings;
+use ffmpegfreeui_rs_platform::ffmpeg::{
     parse_encoders_output, parse_filters_output, parse_formats_output, parse_hwaccels_output,
     resolve, CapabilitiesCache, FfmpegCapabilities, FfmpegError, FfmpegVersion,
 };
@@ -29,7 +29,7 @@ impl TempDir {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "freefui-platform-test-{tag}-{}-{unique}",
+            "ffmpegfreeui-rs-platform-test-{tag}-{}-{unique}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -406,13 +406,13 @@ fn resolve_system_ffmpeg_if_available() {
     }
 }
 
-/// 手动运行：`scripts/cargo.sh test -p freefui-platform -- --ignored probe_real_ffmpeg`
+/// 手动运行：`scripts/cargo.sh test -p ffmpegfreeui-rs-platform -- --ignored probe_real_ffmpeg`
 #[test]
 #[ignore = "需要本机真实 ffmpeg（手动运行 --ignored 验证能力探测）"]
 fn probe_real_ffmpeg() {
     let empty = TempDir::new("real-probe");
     let paths = resolve(&PathSettings::default(), empty.path()).expect("本机应能找到 ffmpeg");
-    let caps = freefui_platform::ffmpeg::probe(&paths).expect("真实能力探测应成功");
+    let caps = ffmpegfreeui_rs_platform::ffmpeg::probe(&paths).expect("真实能力探测应成功");
     assert_eq!(caps.executable, paths.ffmpeg);
     assert!(
         caps.version.major >= 8,

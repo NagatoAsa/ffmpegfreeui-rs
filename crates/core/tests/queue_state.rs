@@ -6,9 +6,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use freefui_core::preset::{CommandStage, PresetV6};
-use freefui_core::queue::progress::Progress;
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
+use ffmpegfreeui_rs_core::queue::progress::Progress;
+use ffmpegfreeui_rs_core::queue::{
     stage_display_name, ExecToken, Step, StepState, Task, TaskId, TaskState, TaskTimer,
 };
 

@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use common::{StdRunner, TempDir};
-use freefui_core::preset::{CommandStage, PresetV6};
-use freefui_core::queue::cache;
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
+use ffmpegfreeui_rs_core::queue::cache;
+use ffmpegfreeui_rs_core::queue::{
     concurrency_limit, CommandPlan, EngineConfig, GeneratedStage, PlanProvider, QueueCommand,
     QueueEngine, QueueEvent, Task, TaskId, TaskState, TaskSummary,
 };
-use freefui_core::settings::DataPaths;
+use ffmpegfreeui_rs_core::settings::DataPaths;
 
 // ---------------------------------------------------------------------------
 // 测试工具
@@ -261,9 +261,9 @@ fn add_task(
 #[test]
 fn command_plan_types_convert_losslessly() {
     // 真实 `core::command::GeneratedStage`（Task 15）→ 引擎端口阶段。
-    let command_stage = freefui_core::command::GeneratedStage {
+    let command_stage = ffmpegfreeui_rs_core::command::GeneratedStage {
         stage: CommandStage::TwoPassFirst,
-        program: freefui_core::command::ProcessProgram::Ffmpeg,
+        program: ffmpegfreeui_rs_core::command::ProcessProgram::Ffmpeg,
         display: "-y -i input.mp4 pass1.mkv".to_owned(),
         argv: vec![
             "-y".to_owned(),
@@ -277,7 +277,7 @@ fn command_plan_types_convert_losslessly() {
         needs_duration: true,
         note: "测试".to_owned(),
     };
-    let mapped = freefui_core::queue::GeneratedStage::from_command_stage(&command_stage);
+    let mapped = ffmpegfreeui_rs_core::queue::GeneratedStage::from_command_stage(&command_stage);
     assert_eq!(mapped.stage, CommandStage::TwoPassFirst);
     assert_eq!(mapped.display, command_stage.display);
     assert_eq!(mapped.argv, command_stage.argv);
@@ -290,9 +290,10 @@ fn command_plan_types_convert_losslessly() {
     assert!(mapped.temp_files.is_empty());
 
     // ffprobe 阶段转换（argv 不含程序名，参数含 format=duration）。
-    let probe =
-        freefui_core::command::probe_duration_command(std::path::Path::new("/videos/输入.mp4"));
-    let mapped_probe = freefui_core::queue::GeneratedStage::from_command_stage(&probe);
+    let probe = ffmpegfreeui_rs_core::command::probe_duration_command(std::path::Path::new(
+        "/videos/输入.mp4",
+    ));
+    let mapped_probe = ffmpegfreeui_rs_core::queue::GeneratedStage::from_command_stage(&probe);
     assert_eq!(mapped_probe.stage, CommandStage::ProbeDuration);
     assert!(mapped_probe.needs_duration);
     assert!(mapped_probe
@@ -813,7 +814,7 @@ fn engine_creates_output_dir_generates_frameserver_script_and_applies_times() {
         output_location: out_root.to_string_lossy().into_owned(),
         output_location_structure_root: input_root.to_string_lossy().into_owned(),
         output_container: ".mkv".to_owned(),
-        auto_naming_option: freefui_core::preset::AutoNamingOption::Disabled,
+        auto_naming_option: ffmpegfreeui_rs_core::preset::AutoNamingOption::Disabled,
         ..PresetV6::default()
     };
 
@@ -869,7 +870,7 @@ fn engine_silently_accepts_empty_output_path_for_no_attach() {
     )]));
     let (command_tx, mut collector, _runner) = start_engine(planner, &data, 0);
     let preset = PresetV6 {
-        output_file_param_usage: freefui_core::preset::OutputFileParamUsage::NoAttach,
+        output_file_param_usage: ffmpegfreeui_rs_core::preset::OutputFileParamUsage::NoAttach,
         ..PresetV6::default()
     };
     command_tx
@@ -1083,7 +1084,7 @@ fn reorder_rejects_moving_running_task_positions() {
 /// C-26：失败清理只处理 `.mp4`；三态 = 永久删除。
 #[test]
 fn failed_output_cleanup_only_mp4_and_honours_tristate() {
-    use freefui_core::settings::FailedOutputDelete;
+    use ffmpegfreeui_rs_core::settings::FailedOutputDelete;
 
     struct FailingPlanner {
         script: String,

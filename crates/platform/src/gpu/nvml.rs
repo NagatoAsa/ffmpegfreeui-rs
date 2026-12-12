@@ -14,7 +14,7 @@
 //! - 平台 ABI：Windows 为 `extern "system"`，Linux 为 `extern "C"`；结构布局均镜像
 //!   `nvml.h`（公开 ABI，历代驱动不变）。
 //!
-//! Linux 测试/非标准安装可用环境变量 `FREEFUI_NVML_PATH` 指向一个**绝对路径**的库；
+//! Linux 测试/非标准安装可用环境变量 `FFMPEGFREEUI_RS_NVML_PATH` 指向一个**绝对路径**的库；
 //! 设置后只尝试该路径（相对路径直接视为无效），便于验证缺失/损坏库的降级行为。
 
 use std::ffi::c_char;
@@ -594,7 +594,7 @@ mod platform {
     fn candidate_paths() -> Vec<PathBuf> {
         // 测试/非标准安装的显式覆盖：只接受绝对路径，且设置后不再回退到默认候选，
         // 便于验证「坏路径 → load 返回 None，不 panic」。
-        if let Some(requested) = std::env::var_os("FREEFUI_NVML_PATH") {
+        if let Some(requested) = std::env::var_os("FFMPEGFREEUI_RS_NVML_PATH") {
             let requested = PathBuf::from(requested);
             return if requested.is_absolute() {
                 vec![requested]
@@ -638,7 +638,7 @@ mod tests {
 
     use super::Nvml;
 
-    /// 串行化修改 `FREEFUI_NVML_PATH` 的测试，避免与其它 `Nvml::load` 并发。
+    /// 串行化修改 `FFMPEGFREEUI_RS_NVML_PATH` 的测试，避免与其它 `Nvml::load` 并发。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// `load` 在有无 NVIDIA 驱动时都不 panic；有设备时检查指标自洽。
@@ -691,14 +691,14 @@ mod tests {
         let _ = nvml.memory_used_total(u32::MAX);
     }
 
-    /// `FREEFUI_NVML_PATH` 指向不存在/损坏的库时必须安全返回 `None`。
+    /// `FFMPEGFREEUI_RS_NVML_PATH` 指向不存在/损坏的库时必须安全返回 `None`。
     #[cfg(target_os = "linux")]
     #[test]
     fn broken_nvml_override_returns_none_without_panic() {
         use std::ffi::OsString;
         use std::path::{Path, PathBuf};
 
-        /// 测试结束后恢复 `FREEFUI_NVML_PATH`，即使断言失败也不污染其它测试。
+        /// 测试结束后恢复 `FFMPEGFREEUI_RS_NVML_PATH`，即使断言失败也不污染其它测试。
         struct EnvGuard {
             previous: Option<OsString>,
         }
@@ -706,8 +706,8 @@ mod tests {
         impl Drop for EnvGuard {
             fn drop(&mut self) {
                 match &self.previous {
-                    Some(value) => std::env::set_var("FREEFUI_NVML_PATH", value),
-                    None => std::env::remove_var("FREEFUI_NVML_PATH"),
+                    Some(value) => std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", value),
+                    None => std::env::remove_var("FFMPEGFREEUI_RS_NVML_PATH"),
                 }
             }
         }
@@ -716,7 +716,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!(
-            "freefui-nvml-{}-{}",
+            "ffmpegfreeui-rs-nvml-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -728,11 +728,11 @@ mod tests {
         std::fs::write(&broken, b"not an ELF shared object").expect("写入坏库文件");
 
         let _guard = EnvGuard {
-            previous: std::env::var_os("FREEFUI_NVML_PATH"),
+            previous: std::env::var_os("FFMPEGFREEUI_RS_NVML_PATH"),
         };
 
         // 1) 路径存在但不是有效动态库。
-        std::env::set_var("FREEFUI_NVML_PATH", &broken);
+        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", &broken);
         assert!(
             Nvml::load().is_none(),
             "损坏的 NVML 库应降级为 None，不应 panic"
@@ -740,15 +740,18 @@ mod tests {
 
         // 2) 路径不存在。
         let missing = root.join("missing.so");
-        std::env::set_var("FREEFUI_NVML_PATH", &missing);
+        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", &missing);
         assert!(Nvml::load().is_none(), "缺失的 NVML 库应降级为 None");
 
         // 3) 相对路径被拒绝（避免 LD_LIBRARY_PATH / cwd 搜索）。
-        std::env::set_var("FREEFUI_NVML_PATH", Path::new("relative/libnvidia-ml.so.1"));
+        std::env::set_var(
+            "FFMPEGFREEUI_RS_NVML_PATH",
+            Path::new("relative/libnvidia-ml.so.1"),
+        );
         assert!(Nvml::load().is_none(), "相对路径覆盖应被拒绝");
 
         // 4) 空值同样安全。
-        std::env::set_var("FREEFUI_NVML_PATH", PathBuf::new());
+        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", PathBuf::new());
         assert!(Nvml::load().is_none(), "空路径覆盖应降级为 None");
 
         let _ = std::fs::remove_dir_all(root);

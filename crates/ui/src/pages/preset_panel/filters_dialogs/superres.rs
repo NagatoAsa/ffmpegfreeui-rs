@@ -5,7 +5,7 @@
 //! - 策略组按钮「读取 / 保存 / 移除 / 克隆」、双击读取、拖拽排序（B-88）；
 //! - 不再逐条内联编辑策略，编辑流程为「读取 → 改直接面板 → 保存」。
 
-use freefui_core::preset::{PresetV6, SrPanel};
+use ffmpegfreeui_rs_core::preset::{PresetV6, SrPanel};
 
 use crate::widgets;
 

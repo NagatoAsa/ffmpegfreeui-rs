@@ -11,9 +11,9 @@ description = "ffmpegfreeui-rs —— 使用 Rust 与 egui 构建的跨平台 FF
 
 [workspace.dependencies]
 # 内部 crate
-freefui-core = { path = "crates/core" }
-freefui-platform = { path = "crates/platform" }
-freefui-ui = { path = "crates/ui" }
+ffmpegfreeui-rs-core = { path = "crates/core" }
+ffmpegfreeui-rs-platform = { path = "crates/platform" }
+ffmpegfreeui-rs-ui = { path = "crates/ui" }
 
 # GUI（eframe 0.37 + wgpu 已在本机 X11/llvmpipe 软件渲染下验证）
 eframe = { version = "0.37", default-features = false, features = [

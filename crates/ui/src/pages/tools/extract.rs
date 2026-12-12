@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use freefui_core::probe::MediaInfo;
-use freefui_core::tools::extract::{
+use ffmpegfreeui_rs_core::probe::MediaInfo;
+use ffmpegfreeui_rs_core::tools::extract::{
     build_extract_command, suggest_extension, suggest_output_name, validate_extract, ExtractKind,
     ExtractTarget,
 };
-use freefui_core::tools::ToolCommand;
+use ffmpegfreeui_rs_core::tools::ToolCommand;
 
 use crate::pages::tools::{host, path_row, path_row_with_picker, status_line, take_dropped_paths};
 use crate::state::AppState;
@@ -572,7 +572,10 @@ mod tests {
 
     #[test]
     fn unique_output_path_appends_counter_for_existing_and_used() {
-        let dir = std::env::temp_dir().join(format!("freefui-extract-name-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-extract-name-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let used_path = dir.join("sample_a0_aac.aac");
         std::fs::write(&used_path, b"x").expect("写文件");

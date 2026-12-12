@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use freefui_platform::cleanup::TempArtifacts;
-use freefui_platform::monitor::{
+use ffmpegfreeui_rs_platform::cleanup::TempArtifacts;
+use ffmpegfreeui_rs_platform::monitor::{
     compute_cpu_usage, disk_usage, parse_meminfo, parse_proc_pid_stat, parse_proc_stat,
     GpuSnapshot, Monitor,
 };
-use freefui_platform::paths::reveal_in_file_manager;
-use freefui_platform::process::{
+use ffmpegfreeui_rs_platform::paths::reveal_in_file_manager;
+use ffmpegfreeui_rs_platform::process::{
     ChildHandle, LineEvent, LineReader, ProcessRunner, SpawnSpec, SystemProcessRunner,
 };
 
@@ -34,7 +34,7 @@ impl TempDir {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "freefui-process-test-{tag}-{}-{unique}",
+            "ffmpegfreeui-rs-process-test-{tag}-{}-{unique}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);

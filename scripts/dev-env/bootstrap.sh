@@ -13,7 +13,7 @@
 #   3. 若相邻工作区 .tools/ 已有本机验证过的参考产物，直接复制复用（快路径），不重复下载/解包。
 #
 # 用法：scripts/dev-env/bootstrap.sh   （scripts/cargo.sh 在需要时会自动调用）
-# 重新生成：FREEFUI_FORCE_BOOTSTRAP=1 scripts/dev-env/bootstrap.sh
+# 重新生成：FFMPEGFREEUI_RS_FORCE_BOOTSTRAP=1 scripts/dev-env/bootstrap.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,10 +21,10 @@ BUILDENV="$ROOT/.buildenv"
 SHARED_TOOLS="$(cd "$ROOT/.." && pwd)/.tools"
 TOOLCHAIN_BIN="${HOME}/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
 
-# Fedora 44 RPM 源（可用 FREEFUI_RPM_MIRROR / FREEFUI_RPM_REL 覆盖）
-RPM_REL="${FREEFUI_RPM_REL:-releases/44/Everything/x86_64/os/Packages}"
+# Fedora 44 RPM 源（可用 FFMPEGFREEUI_RS_RPM_MIRROR / FFMPEGFREEUI_RS_RPM_REL 覆盖）
+RPM_REL="${FFMPEGFREEUI_RS_RPM_REL:-releases/44/Everything/x86_64/os/Packages}"
 RPM_MIRRORS=(
-  "${FREEFUI_RPM_MIRROR:-https://dl.fedoraproject.org/pub/fedora/linux}"
+  "${FFMPEGFREEUI_RS_RPM_MIRROR:-https://dl.fedoraproject.org/pub/fedora/linux}"
   "https://mirrors.ustc.edu.cn/fedora"
   "https://mirrors.tuna.tsinghua.edu.cn/fedora"
   "https://mirrors.aliyun.com/fedora"
@@ -49,11 +49,11 @@ if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
   exit 0
 fi
 
-[ -x "$TOOLCHAIN_BIN/cargo" ] || die "未找到 Rust 工具链：$TOOLCHAIN_BIN/cargo（可用 FREEFUI_TOOLCHAIN_BIN 覆盖）"
+[ -x "$TOOLCHAIN_BIN/cargo" ] || die "未找到 Rust 工具链：$TOOLCHAIN_BIN/cargo（可用 FFMPEGFREEUI_RS_TOOLCHAIN_BIN 覆盖）"
 
 if [ -x "$BUILDENV/bin/cc-glibc-min" ] && [ -f "$BUILDENV/glibc-root/usr/lib64/Scrt1.o" ] &&
   [ -f "$BUILDENV/cargo-home/config.toml" ]; then
-  if [ "${FREEFUI_FORCE_BOOTSTRAP:-0}" != "1" ]; then
+  if [ "${FFMPEGFREEUI_RS_FORCE_BOOTSTRAP:-0}" != "1" ]; then
     log "自建构建环境已就绪：$BUILDENV"
     exit 0
   fi
@@ -152,7 +152,7 @@ download_rpm() {
     rm -f "$out.part"
     warn "镜像不可用：$base"
   done
-  die "无法下载 $relpath；可用 FREEFUI_RPM_MIRROR 指定镜像"
+  die "无法下载 $relpath；可用 FFMPEGFREEUI_RS_RPM_MIRROR 指定镜像"
 }
 
 unpack_rpm() {
@@ -214,4 +214,4 @@ patch_libgcc_symlink
 
 log "自建链接器：$BUILDENV/bin/cc-glibc-min"
 log "Cargo 缓存：  $BUILDENV/cargo-home（rsproxy 稀疏镜像）"
-log "完成。用 scripts/cargo.sh 构建；重新生成请设置 FREEFUI_FORCE_BOOTSTRAP=1。"
+log "完成。用 scripts/cargo.sh 构建；重新生成请设置 FFMPEGFREEUI_RS_FORCE_BOOTSTRAP=1。"

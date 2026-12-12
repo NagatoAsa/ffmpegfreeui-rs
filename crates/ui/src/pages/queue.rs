@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use freefui_core::settings::Settings;
-use freefui_platform::paths::{reveal_many, RevealOutcome};
+use ffmpegfreeui_rs_core::settings::Settings;
+use ffmpegfreeui_rs_platform::paths::{reveal_many, RevealOutcome};
 
 use crate::events::{NotificationLevel, UiCommand};
 use crate::pages::{queue_log, queue_view_params};
@@ -32,7 +32,7 @@ use crate::theme::{self, Theme};
 use crate::widgets;
 
 /// 页面状态在 egui 临时数据中的键。
-const PAGE_STATE_KEY: &str = "freefui-queue-page-state";
+const PAGE_STATE_KEY: &str = "ffmpegfreeui-rs-queue-page-state";
 
 // ---------------------------------------------------------------------------
 // 数据模型（UI 侧纯数据，适配层 core::queue → 这些类型）
@@ -1093,13 +1093,14 @@ impl Pending {
 type TaskPredicate = fn(&QueueTaskUi) -> bool;
 
 /// 队列页刷新间隔（3FUI `编码队列刷新速度` 5 档，默认 1000ms）。
-fn snapshot_interval(settings: &freefui_core::settings::Settings) -> Duration {
+fn snapshot_interval(settings: &ffmpegfreeui_rs_core::settings::Settings) -> Duration {
     let value = settings.queue.refresh_interval_ms;
-    let value = if freefui_core::settings::QUEUE_REFRESH_INTERVAL_OPTIONS_MS.contains(&value) {
-        value
-    } else {
-        freefui_core::settings::QUEUE_REFRESH_INTERVAL_OPTIONS_MS[2]
-    };
+    let value =
+        if ffmpegfreeui_rs_core::settings::QUEUE_REFRESH_INTERVAL_OPTIONS_MS.contains(&value) {
+            value
+        } else {
+            ffmpegfreeui_rs_core::settings::QUEUE_REFRESH_INTERVAL_OPTIONS_MS[2]
+        };
     Duration::from_millis(value)
 }
 
@@ -1456,7 +1457,7 @@ fn render_task_menu(
             if let Some(id) = selected.first() {
                 if let Some(preset_json) = snapshot.presets.get(id) {
                     if let Ok(preset) =
-                        serde_json::from_str::<freefui_core::preset::PresetV6>(preset_json)
+                        serde_json::from_str::<ffmpegfreeui_rs_core::preset::PresetV6>(preset_json)
                     {
                         state.preset = preset;
                         state.selected_preset_name = None;
@@ -2013,7 +2014,7 @@ fn handle_dropped_files(
     ctx: &egui::Context,
     page: &mut QueuePageState,
     pending: &mut Pending,
-    preset: &freefui_core::preset::PresetV6,
+    preset: &ffmpegfreeui_rs_core::preset::PresetV6,
 ) {
     let dropped = ctx.input(|input| input.raw.dropped_files.clone());
     if dropped.is_empty() {
@@ -2134,7 +2135,7 @@ fn start_locate(
     let ctx = ctx.clone();
     let cmd_tx = cmd_tx.clone();
     let _ = std::thread::Builder::new()
-        .name("freefui-queue-locate".to_owned())
+        .name("ffmpegfreeui-rs-queue-locate".to_owned())
         .spawn(move || {
             let outcome = reveal_many(&paths);
             let text = locate_notice_text(&targets, &outcome);
@@ -2191,7 +2192,7 @@ fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
         .process_group(0)
         .spawn()?;
     let _ = std::thread::Builder::new()
-        .name("freefui-open-output-reaper".to_owned())
+        .name("ffmpegfreeui-rs-open-output-reaper".to_owned())
         .spawn(move || {
             let _ = child.wait();
         });
@@ -2200,7 +2201,7 @@ fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
-    freefui_platform::paths::open_file(path).map_err(std::io::Error::other)
+    ffmpegfreeui_rs_platform::paths::open_file(path).map_err(std::io::Error::other)
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -2271,7 +2272,7 @@ fn render_windows(
 mod tests {
     use super::*;
     use crate::state::TaskSummary;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn task(id: &str, state: QueueTaskState) -> QueueTaskUi {
         let mut task = QueueTaskUi {
@@ -2302,8 +2303,10 @@ mod tests {
     }
 
     fn app_state() -> AppState {
-        let root =
-            std::env::temp_dir().join(format!("freefui-queue-ui-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-ui-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         AppState::new(DataPaths::from_root(root), Settings::default())
     }
@@ -2984,7 +2987,7 @@ mod tests {
 
     #[test]
     fn queue_columns_fit_150_percent_and_wide_screens() {
-        // 150% 档：FREEFUI_SCREENSHOT_SIZE=1600x1000 经 zoom 1.5 = 1066.7 点宽，
+        // 150% 档：FFMPEGFREEUI_RS_SCREENSHOT_SIZE=1600x1000 经 zoom 1.5 = 1066.7 点宽，
         // 扣一级侧栏 200 与 8px 滚动条后约 858.7 点；修复前 8 列固定最小 880 点被裁切。
         let available_150 = 1600.0 / 1.5 - 200.0 - 8.0;
         let widths = queue_column_widths(available_150);
@@ -3211,7 +3214,7 @@ mod tests {
 
     #[test]
     fn locate_notice_reports_success_fallback_missing_and_failures() {
-        use freefui_platform::paths::RevealFailure;
+        use ffmpegfreeui_rs_platform::paths::RevealFailure;
 
         let targets = LocateTargets {
             outputs: vec!["/out/a.mkv".to_owned()],

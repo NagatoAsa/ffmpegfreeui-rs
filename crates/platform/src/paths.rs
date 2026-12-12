@@ -449,7 +449,7 @@ fn spawn_detached(
     let mut child = command.spawn()?;
     // 不让文件管理器成为僵尸：交给后台线程收尸（spawn 失败也无妨）。
     let _ = std::thread::Builder::new()
-        .name("freefui-reveal-reaper".to_string())
+        .name("ffmpegfreeui-rs-reveal-reaper".to_string())
         .spawn(move || {
             let _ = child.wait();
         });

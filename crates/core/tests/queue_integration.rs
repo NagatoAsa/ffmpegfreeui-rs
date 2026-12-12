@@ -4,13 +4,13 @@
 //!
 //! 运行方式（Lead 验收）：
 //! ```bash
-//! FREEFUI_TEST_FFMPEG=1 scripts/cargo.sh test -p freefui-core \
+//! FFMPEGFREEUI_RS_TEST_FFMPEG=1 scripts/cargo.sh test -p ffmpegfreeui-rs-core \
 //!     --test queue_integration -- --ignored --nocapture
 //! ```
 //! 可选环境变量：
-//! - `FREEFUI_TEST_FFMPEG_BIN`（默认 `ffmpeg`）
-//! - `FREEFUI_TEST_FFPROBE_BIN`（默认 `ffprobe`）
-//! - `FREEFUI_TEST_VIDEO_ENCODER`（默认 `libsvtav1`；本机 8.1.3 已验证可用）
+//! - `FFMPEGFREEUI_RS_TEST_FFMPEG_BIN`（默认 `ffmpeg`）
+//! - `FFMPEGFREEUI_RS_TEST_FFPROBE_BIN`（默认 `ffprobe`）
+//! - `FFMPEGFREEUI_RS_TEST_VIDEO_ENCODER`（默认 `libsvtav1`；本机 8.1.3 已验证可用）
 //!
 //! 说明：本用例用**真实 ffprobe + ffmpeg** 跑通引擎的完整阶段循环
 //! （ffprobe 获取时长 → 解析时长 → 重建步骤 → 普通单次编码），断言输出文件、
@@ -25,12 +25,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{StdRunner, TempDir};
-use freefui_core::preset::{CommandStage, PresetV6};
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
+use ffmpegfreeui_rs_core::queue::{
     CommandPlan, EngineConfig, GeneratedStage, PlanProvider, QueueCommand, QueueEngine, QueueEvent,
     TaskState, TaskSummary,
 };
-use freefui_core::settings::DataPaths;
+use ffmpegfreeui_rs_core::settings::DataPaths;
 
 /// 真实命令计划提供者：ffprobe 获取时长 + 单阶段 ffmpeg 编码。
 struct RealCommandPlanner {
@@ -99,24 +99,24 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
 }
 
-/// 环境门控：未设置 `FREEFUI_TEST_FFMPEG=1` 时跳过（便于普通 `cargo test` 安全运行）。
+/// 环境门控：未设置 `FFMPEGFREEUI_RS_TEST_FFMPEG=1` 时跳过（便于普通 `cargo test` 安全运行）。
 fn ffmpeg_gate_enabled() -> bool {
-    if std::env::var("FREEFUI_TEST_FFMPEG").ok().as_deref() == Some("1") {
+    if std::env::var("FFMPEGFREEUI_RS_TEST_FFMPEG").ok().as_deref() == Some("1") {
         return true;
     }
-    eprintln!("跳过真实 ffmpeg 集成测试：设置 FREEFUI_TEST_FFMPEG=1 后运行 --ignored");
+    eprintln!("跳过真实 ffmpeg 集成测试：设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 后运行 --ignored");
     false
 }
 
 #[test]
-#[ignore = "需要真实 ffmpeg：FREEFUI_TEST_FFMPEG=1 ... -- --ignored"]
+#[ignore = "需要真实 ffmpeg：FFMPEGFREEUI_RS_TEST_FFMPEG=1 ... -- --ignored"]
 fn real_ffmpeg_full_queue_run() {
     if !ffmpeg_gate_enabled() {
         return;
     }
-    let ffmpeg = PathBuf::from(env_or("FREEFUI_TEST_FFMPEG_BIN", "ffmpeg"));
-    let ffprobe = PathBuf::from(env_or("FREEFUI_TEST_FFPROBE_BIN", "ffprobe"));
-    let encoder = env_or("FREEFUI_TEST_VIDEO_ENCODER", "libsvtav1");
+    let ffmpeg = PathBuf::from(env_or("FFMPEGFREEUI_RS_TEST_FFMPEG_BIN", "ffmpeg"));
+    let ffprobe = PathBuf::from(env_or("FFMPEGFREEUI_RS_TEST_FFPROBE_BIN", "ffprobe"));
+    let encoder = env_or("FFMPEGFREEUI_RS_TEST_VIDEO_ENCODER", "libsvtav1");
 
     let dir = TempDir::new("real-ffmpeg");
     let data = DataPaths::from_root(dir.path());

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use freefui_core::tools::bitrate::{BitrateAnalysis, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePrecision, BitrateView};
 
 use crate::pages::tools::{enum_combo, host, nice_bounds, status_line, take_dropped_paths};
 use crate::state::AppState;
@@ -1007,7 +1007,7 @@ fn bitrate_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::tools::bitrate::{analyze_selected, BitratePoint};
+    use ffmpegfreeui_rs_core::tools::bitrate::{analyze_selected, BitratePoint};
 
     fn analysis(points: Vec<(f64, f64)>) -> BitrateAnalysis {
         let points: Vec<BitratePoint> = points
@@ -1102,9 +1102,9 @@ mod tests {
         let Some((path, media)) = crate::pages::tools::test_sample_media() else {
             return;
         };
-        let command = freefui_core::tools::bitrate::sample_packets_command(&path);
+        let command = ffmpegfreeui_rs_core::tools::bitrate::sample_packets_command(&path);
         let ffprobe =
-            std::env::var("FREEFUI_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned());
+            std::env::var("FFMPEGFREEUI_RS_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned());
         let Ok(output) = std::process::Command::new(ffprobe)
             .args(&command.argv)
             .output()
@@ -1114,7 +1114,7 @@ mod tests {
         if !output.status.success() {
             return;
         }
-        let selected = freefui_core::tools::bitrate::default_selection(&media);
+        let selected = ffmpegfreeui_rs_core::tools::bitrate::default_selection(&media);
         let analysis = analyze_selected(
             std::io::BufReader::new(std::io::Cursor::new(output.stdout)),
             &media,
@@ -1126,7 +1126,7 @@ mod tests {
         assert!(!analysis.is_empty(), "真实样本应有码率采样点");
         assert!(analysis.avg_kbps > 0.0, "平均码率应大于 0");
         assert!(analysis.duration > 0.0, "时长应大于 0");
-        let text = freefui_core::tools::bitrate::stream_selection_text(&media, &selected);
+        let text = ffmpegfreeui_rs_core::tools::bitrate::stream_selection_text(&media, &selected);
         assert!(text.starts_with('v'), "选择符文本：{text}");
     }
 }

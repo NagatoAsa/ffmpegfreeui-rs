@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use freefui_core::tools::whisper::{
+use ffmpegfreeui_rs_core::tools::whisper::{
     build_whisper_command, extension_for_format, validate_whisper_options, with_format_extension,
     WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions,
 };

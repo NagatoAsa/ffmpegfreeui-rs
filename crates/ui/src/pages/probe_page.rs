@@ -10,14 +10,14 @@
 //!   不再在页面外层再套一个滚动区域（避免滚轮双滚动跳动）。
 //!
 //! 本实现保留既有调用逻辑（后台线程启动 ffprobe `-show_format -show_streams -show_chapters
-//! -of json`，见 `freefui_core::probe::commands::media_info_args`）与原始输出内容；
+//! -of json`，见 `ffmpegfreeui_rs_core::probe::commands::media_info_args`）与原始输出内容；
 //! 按 3FUI 结构移除了路径输入框、结构化视图/原始输出 Tab、结构化树与摘要按钮。
 //! 输出区逐行流式追加（与 3FUI `AppendLine` 一致），JSON 语法高亮为本移植附加（3FUI 用
 //! FFmpeg 输出语法高亮器做同类着色）。输出文本可选择，Ctrl+C 复制选中内容，右键菜单保留
 //! 「复制全部」（对齐 3FUI `ModernTextBox` 的选择复制；`LinkDetection=True` 的自动链接
 //! 识别未实现，白名单记录）。行号按逻辑行只标首行（3FUI `ShowLineNumbers` 语义）。
 //!
-//! 路由 id：`probe`；截图模式可用环境变量 `FREEFUI_PROBE_FILE` 指定样本。
+//! 路由 id：`probe`；截图模式可用环境变量 `FFMPEGFREEUI_RS_PROBE_FILE` 指定样本。
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use freefui_core::probe::commands::media_info_args;
-use freefui_core::probe::{parse_media_info_json, MediaInfo};
-use freefui_platform::ffmpeg::resolve as resolve_ffmpeg;
-use freefui_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
+use ffmpegfreeui_rs_core::probe::commands::media_info_args;
+use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
+use ffmpegfreeui_rs_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -102,7 +102,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let theme = theme::current(ui.ctx());
     // 截图模式：用环境变量指定样本文件，首帧自动开始解析（截图前有 2.5s 稳定期）。
     let auto_path = if state.screenshot.is_some() {
-        std::env::var_os("FREEFUI_PROBE_FILE").map(PathBuf::from)
+        std::env::var_os("FFMPEGFREEUI_RS_PROBE_FILE").map(PathBuf::from)
     } else {
         None
     };
@@ -353,8 +353,8 @@ fn output_layout_job(lines: &[String], theme: &theme::Theme) -> egui::text::Layo
 fn start_analysis(
     page: &mut ProbePageState,
     path: PathBuf,
-    path_settings: freefui_core::settings::PathSettings,
-    cached_paths: Option<freefui_platform::ffmpeg::FfmpegPaths>,
+    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
+    cached_paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
 ) {
     let slot: WorkerSlot = Arc::new(Mutex::new(None));
     let live: LiveLines = Arc::new(Mutex::new(Vec::new()));
@@ -367,7 +367,7 @@ fn start_analysis(
     page.live = Some(live);
     let task_path = path.clone();
     let spawned = std::thread::Builder::new()
-        .name("freefui-ffprobe-page".to_string())
+        .name("ffmpegfreeui-rs-ffprobe-page".to_string())
         .spawn(move || {
             let started = Instant::now();
             let result = run_ffprobe(
@@ -397,8 +397,8 @@ fn start_analysis(
 /// 后台执行 ffprobe：逐行推入 `live`，返回 (原始输出, MediaInfo, ffprobe 路径)。
 fn run_ffprobe(
     path: PathBuf,
-    path_settings: freefui_core::settings::PathSettings,
-    cached_paths: Option<freefui_platform::ffmpeg::FfmpegPaths>,
+    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
+    cached_paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
     live: LiveLines,
 ) -> Result<(String, MediaInfo, PathBuf), String> {
     let ffprobe = match cached_paths {
@@ -760,10 +760,11 @@ mod tests {
             texts
         }
 
-        let root = std::env::temp_dir().join(format!("freefui-probe-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-probe-test-{}", std::process::id()));
         let mut state = AppState::new(
-            freefui_core::settings::DataPaths::from_root(root),
-            freefui_core::settings::Settings::default(),
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
         );
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();

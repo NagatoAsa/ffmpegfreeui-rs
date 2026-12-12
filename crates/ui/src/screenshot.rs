@@ -175,7 +175,8 @@ mod tests {
 
     #[test]
     fn save_color_image_writes_png() {
-        let dir = std::env::temp_dir().join(format!("freefui-shot-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-shot-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shot.png");
         let image = egui::ColorImage::new([4, 3], vec![egui::Color32::from_rgb(1, 2, 3); 12]);

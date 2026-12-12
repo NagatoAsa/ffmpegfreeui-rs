@@ -64,8 +64,8 @@ FAIL=0
 TOTAL_START=$(date +%s)
 note() { printf '[verify-shots] %s\n' "$*"; }
 
-note "构建 freefui-app"
-"$ROOT/scripts/cargo.sh" build -p freefui-app >"$OUT/build.log" 2>&1 ||
+note "构建 ffmpegfreeui-rs-app"
+"$ROOT/scripts/cargo.sh" build -p ffmpegfreeui-rs-app >"$OUT/build.log" 2>&1 ||
   { note "构建失败，见 $OUT/build.log"; exit 1; }
 
 for id in "${PAGES[@]}"; do
@@ -75,7 +75,7 @@ for id in "${PAGES[@]}"; do
   args=(--screenshot "$output" --page "$id" --data-dir "$OUT/data")
   env_prefix=()
   if [ "$id" = "probe" ] && [ -f "$SAMPLE" ]; then
-    env_prefix=(env "FREEFUI_PROBE_FILE=$SAMPLE")
+    env_prefix=(env "FFMPEGFREEUI_RS_PROBE_FILE=$SAMPLE")
   fi
   "${env_prefix[@]}" "$ROOT/target/debug/ffmpegfreeui-rs" "${args[@]}" >"$log" 2>&1
   exit_code=$?

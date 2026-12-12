@@ -25,7 +25,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::pages::{sub_nav, sub_nav_panel};
@@ -268,20 +268,20 @@ pub fn format_number(value: f64, decimals: usize) -> String {
 // ---------------------------------------------------------------------------
 
 /// 一行参数总览文本（core `OverviewLine` 的 UI 别名；`danger` = 红色警告行）。
-pub use freefui_core::preset::overview::OverviewLine as PreviewLine;
+pub use ffmpegfreeui_rs_core::preset::overview::OverviewLine as PreviewLine;
 
 /// 生成参数总览行（调用 core `render_overview`；`dry_run = true` 跳过文件存在性检查，
 /// 避免参数面板实时刷新时对「尚未选择外部文件」产生误导警告）。
 #[must_use]
 pub fn preset_overview_lines(preset: &PresetV6) -> Vec<PreviewLine> {
-    freefui_core::preset::overview::render_overview(preset, true)
+    ffmpegfreeui_rs_core::preset::overview::render_overview(preset, true)
 }
 
 /// 生成命令行模板（core `render_command_template`：`generate_plan` + `display_plan`，
 /// 占位符为 `<输入文件>` / `<输出文件>` / `<媒体总时长>`）。
 #[must_use]
 pub fn preset_command_preview(preset: &PresetV6) -> String {
-    freefui_core::preset::overview::render_command_template(
+    ffmpegfreeui_rs_core::preset::overview::render_command_template(
         preset,
         "<输入文件>",
         "<输出文件>",
@@ -293,14 +293,16 @@ pub fn preset_command_preview(preset: &PresetV6) -> String {
 mod tests {
     use super::*;
     use crate::state::AppState;
-    use freefui_core::settings::{DataPaths, Settings};
-    use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegVersion};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegVersion};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn state_with_encoders(names: &[&str]) -> AppState {
-        let root =
-            std::env::temp_dir().join(format!("freefui-encoder-avail-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-encoder-avail-test-{}",
+            std::process::id()
+        ));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
         state.capabilities = Some(FfmpegCapabilities {
             version: FfmpegVersion::new(8, 1, 0),

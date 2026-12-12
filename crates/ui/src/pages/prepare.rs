@@ -14,7 +14,7 @@ use crate::state::{
     TaskSummaryState,
 };
 use crate::widgets;
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 /// 准备文件页。
 /// U4b：3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
@@ -352,7 +352,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 }
 
 /// 「粘贴路径」等待剪贴板内容的临时标记。
-const PASTE_PENDING_KEY: &str = "freefui-prepare-paste-pending";
+const PASTE_PENDING_KEY: &str = "ffmpegfreeui-rs-prepare-paste-pending";
 
 /// 剪贴板粘贴：把多行文本解析为路径（支持引号、`file://` URI、空行去重）。
 fn clipboard_paths(text: &str) -> Vec<PathBuf> {
@@ -477,9 +477,9 @@ fn add_dir_by_path(state: &mut AppState) {
 }
 
 /// 打开文件/文件夹选择器：默认使用系统原生对话框（KDE Dolphin/GNOME/Windows 资源管理器），
-/// 仅在显式设置 `FREEFUI_INTERNAL_PICKER=1` 或原生不可用时降级到内置选择器。
+/// 仅在显式设置 `FFMPEGFREEUI_RS_INTERNAL_PICKER=1` 或原生不可用时降级到内置选择器。
 fn open_picker(state: &mut AppState, mode: FilePickerMode) {
-    if std::env::var_os("FREEFUI_INTERNAL_PICKER").is_some() {
+    if std::env::var_os("FFMPEGFREEUI_RS_INTERNAL_PICKER").is_some() {
         open_picker_at(state, mode, FilePicker::default_start_dir());
         return;
     }
@@ -497,7 +497,7 @@ fn open_picker(state: &mut AppState, mode: FilePickerMode) {
     match NativePicker::open(native_mode, start_dir) {
         Ok(picker) => state.native_picker = Some(picker),
         Err(error) => state.error(format!(
-            "无法打开系统文件选择器：{error}（可设置 FREEFUI_INTERNAL_PICKER=1 使用内置选择器）"
+            "无法打开系统文件选择器：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
         )),
     }
 }
@@ -512,7 +512,7 @@ fn poll_native_picker(state: &mut AppState) {
         Some(NativePickOutcome::Picked(paths)) => apply_native_picked(state, picker.mode(), paths),
         Some(NativePickOutcome::Cancelled) => {}
         Some(NativePickOutcome::Failed(error)) => state.error(format!(
-            "系统文件选择器失败：{error}（可设置 FREEFUI_INTERNAL_PICKER=1 使用内置选择器）"
+            "系统文件选择器失败：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
         )),
     }
 }
@@ -559,12 +559,12 @@ fn apply_native_picked(state: &mut AppState, mode: NativePickMode, paths: Vec<Pa
     }
 }
 
-/// 截图钩子：`FREEFUI_NATIVE_PICKER_DEMO=1` 时自动打开一次系统选择器（供桌面截图验收）。
+/// 截图钩子：`FFMPEGFREEUI_RS_NATIVE_PICKER_DEMO=1` 时自动打开一次系统选择器（供桌面截图验收）。
 fn maybe_open_native_picker_demo(state: &mut AppState, ctx: &egui::Context) {
-    if !std::env::var("FREEFUI_NATIVE_PICKER_DEMO").is_ok_and(|value| value.trim() == "1") {
+    if !std::env::var("FFMPEGFREEUI_RS_NATIVE_PICKER_DEMO").is_ok_and(|value| value.trim() == "1") {
         return;
     }
-    let key = egui::Id::unique("freefui-native-picker-demo-opened");
+    let key = egui::Id::unique("ffmpegfreeui-rs-native-picker-demo-opened");
     if ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(false) {
         return;
     }
@@ -590,7 +590,7 @@ fn open_picker_at(state: &mut AppState, mode: FilePickerMode, start_dir: PathBuf
 
 /// 渲染选择器并消费结果（在 prepare 页 render 末尾调用）。
 fn render_file_picker(state: &mut AppState, ctx: &egui::Context) {
-    // 截图演示钩子：FREEFUI_PICKER_DEMO=1 时自动打开一次文件选择器。
+    // 截图演示钩子：FFMPEGFREEUI_RS_PICKER_DEMO=1 时自动打开一次文件选择器。
     if state.file_picker.is_none() && picker_demo_active() && !picker_demo_consumed(ctx) {
         mark_picker_demo_consumed(ctx);
         open_picker_at(state, FilePickerMode::OpenFiles, picker_demo_start_dir());
@@ -608,13 +608,13 @@ fn render_file_picker(state: &mut AppState, ctx: &egui::Context) {
 
 /// 演示钩子是否开启。
 fn picker_demo_active() -> bool {
-    std::env::var("FREEFUI_PICKER_DEMO").is_ok_and(|value| value.trim() == "1")
+    std::env::var("FFMPEGFREEUI_RS_PICKER_DEMO").is_ok_and(|value| value.trim() == "1")
 }
 
 /// 演示钩子只自动打开一次（取消后不会每帧重新弹出）。
 fn picker_demo_consumed(ctx: &egui::Context) -> bool {
     ctx.data(|data| {
-        data.get_temp::<bool>(egui::Id::unique("freefui-file-picker-demo-opened"))
+        data.get_temp::<bool>(egui::Id::unique("ffmpegfreeui-rs-file-picker-demo-opened"))
             .unwrap_or(false)
     })
 }
@@ -622,13 +622,16 @@ fn picker_demo_consumed(ctx: &egui::Context) -> bool {
 /// 标记演示钩子已打开。
 fn mark_picker_demo_consumed(ctx: &egui::Context) {
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::unique("freefui-file-picker-demo-opened"), true);
+        data.insert_temp(
+            egui::Id::unique("ffmpegfreeui-rs-file-picker-demo-opened"),
+            true,
+        );
     });
 }
 
 /// 演示选择器的默认目录：优先截图目录，保证列表里有内容。
 fn picker_demo_start_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FREEFUI_PICKER_DEMO_DIR") {
+    if let Some(dir) = std::env::var_os("FFMPEGFREEUI_RS_PICKER_DEMO_DIR") {
         let dir = PathBuf::from(dir);
         if dir.is_dir() {
             return dir;
@@ -837,10 +840,10 @@ fn add_placeholder_tasks(state: &mut AppState) {
     }
 }
 
-/// 截图/自动化钩子：`FREEFUI_PREPARE_QUEUE_DEMO=1` 时注入演示文件并执行一次
+/// 截图/自动化钩子：`FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO=1` 时注入演示文件并执行一次
 /// 「加入编码队列」，用于端到端验证队列链路（正常运行时环境变量不存在，逻辑不触发）。
 fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
-    if std::env::var_os("FREEFUI_PREPARE_QUEUE_DEMO").is_none() {
+    if std::env::var_os("FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO").is_none() {
         return;
     }
     let flag = egui::Id::unique("prepare-queue-demo-ran");
@@ -852,7 +855,7 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
     }
     ctx.data_mut(|data| data.insert_temp(flag, true));
     if state.prepared_files.is_empty() {
-        let dir = std::env::var_os("FREEFUI_PREPARE_QUEUE_DEMO_DIR")
+        let dir = std::env::var_os("FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO_DIR")
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -895,13 +898,13 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
         }
     }
     if state.prepared_files.is_empty() {
-        state.error("演示失败：未找到演示文件（可设置 FREEFUI_PREPARE_QUEUE_DEMO_DIR）");
+        state.error("演示失败：未找到演示文件（可设置 FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO_DIR）");
         return;
     }
     // 默认预设未选择编码器时，演示改用本机可用的内置预设（SVT-AV1）并补 mkv 容器，
     // 让端到端验证里的任务能真正开始编码而不是因「未选择编码器」立即报错。
     if state.preset.video_encoder_codec.is_empty() {
-        if let Some((_, mut preset)) = freefui_core::preset::builtin::builtin_presets()
+        if let Some((_, mut preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
             .into_iter()
             .find(|(name, _)| name.contains("SVT-AV1"))
         {
@@ -920,10 +923,12 @@ mod tests {
     /// 系统原生选择器结果应用：文件去重追加、单选文件夹递归收集。
     #[test]
     fn native_picker_results_are_merged_into_prepared_list() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
-        let root =
-            std::env::temp_dir().join(format!("freefui-native-pick-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-native-pick-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("子目录")).expect("创建测试目录");
         let a = root.join("a.mp4");
@@ -972,7 +977,7 @@ mod tests {
         let text = "\n\n/a.mp4\n/a.mp4\n   \n";
         assert_eq!(clipboard_paths(text), vec![PathBuf::from("/a.mp4")]);
     }
-    use freefui_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::preset::PresetV6;
 
     fn prepared(path: &str) -> PreparedFile {
         PreparedFile::from_path(PathBuf::from(path))

@@ -115,7 +115,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p freefui-app --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p ffmpegfreeui-rs-app --target "${{ matrix.target }}"
 
       - name: Smoke test (native targets)
         if: matrix.native

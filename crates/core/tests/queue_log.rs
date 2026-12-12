@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use freefui_core::queue::log::{
+use ffmpegfreeui_rs_core::queue::log::{
     classify_line, highlight_spans, is_error_output, is_warning_output, ColorSpan, LineKind,
     LogBuffer, LogCategory, LogMode, TokenKind,
 };

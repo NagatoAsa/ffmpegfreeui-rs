@@ -87,7 +87,8 @@ fn overlay_entrance(ctx: &egui::Context, key: &'static str, signature: &str, dur
         return 1.0;
     }
     let now = ctx.input(|input| input.time);
-    let start_id = egui::Id::unique(("freefui-overlay-entrance", key, signature)).with("start");
+    let start_id =
+        egui::Id::unique(("ffmpegfreeui-rs-overlay-entrance", key, signature)).with("start");
     let start = ctx.memory_mut(|memory| {
         if let Some(start) = memory.data.get_persisted::<f64>(start_id) {
             start
@@ -2099,7 +2100,7 @@ pub fn show_notifications(
         );
         let body_color = theme.notification_text.gamma_multiply(opacity);
         let mut clicked = false;
-        egui::Area::new(egui::Id::unique(("freefui-notification", index)))
+        egui::Area::new(egui::Id::unique(("ffmpegfreeui-rs-notification", index)))
             .fixed_pos(position)
             .order(egui::Order::Foreground)
             .interactable(true)
@@ -2301,7 +2302,7 @@ pub fn show_confirm_modal(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option
         theme.animation_open,
     );
     let mut outcome: Option<bool> = None;
-    let modal = egui::Modal::new(egui::Id::unique("freefui-confirm"))
+    let modal = egui::Modal::new(egui::Id::unique("ffmpegfreeui-rs-confirm"))
         .frame(modal_frame(&theme))
         .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
@@ -2347,7 +2348,7 @@ pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<boo
         theme.animation_open,
     );
     let mut outcome: Option<bool> = None;
-    let modal = egui::Modal::new(egui::Id::unique("freefui-error-modal"))
+    let modal = egui::Modal::new(egui::Id::unique("ffmpegfreeui-rs-error-modal"))
         .frame(modal_frame(&theme))
         .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
@@ -2386,7 +2387,7 @@ pub fn show_error_guide_modal(
         theme.animation_open,
     );
     let mut outcome: Option<NoticeSnoozeChoice> = None;
-    let modal = egui::Modal::new(egui::Id::unique("freefui-error-guide-modal"))
+    let modal = egui::Modal::new(egui::Id::unique("ffmpegfreeui-rs-error-guide-modal"))
         .frame(modal_frame(&theme))
         .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
         .show(ctx, |ui| {
@@ -2429,7 +2430,7 @@ pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec
     } else {
         theme.tooltip_max_width
     };
-    egui::Area::new(egui::Id::unique(("freefui-floating-tip", text)))
+    egui::Area::new(egui::Id::unique(("ffmpegfreeui-rs-floating-tip", text)))
         .anchor(anchor, offset)
         .order(egui::Order::Tooltip)
         .interactable(false)
@@ -2511,7 +2512,7 @@ fn secondary_window_entrance(ctx: &egui::Context, id: egui::Id) -> SecondaryWind
     let layer_id = egui::LayerId::new(egui::Order::Middle, id);
     let visible_last_frame = ctx.memory(|memory| memory.areas().visible_last_frame(&layer_id));
     let now = ctx.input(|input| input.time);
-    let start_id = id.with("freefui-secondary-window-entrance");
+    let start_id = id.with("ffmpegfreeui-rs-secondary-window-entrance");
     let started_at = ctx.data_mut(|data| match data.get_temp::<f64>(start_id) {
         Some(started_at) if visible_last_frame => started_at,
         _ => {
@@ -4075,7 +4076,7 @@ mod tests {
         let mut theme = Theme::dark();
         theme.animations = true;
         theme.apply(&ctx, 1.0);
-        let id = egui::Id::unique("freefui-secondary-window-motion-test");
+        let id = egui::Id::unique("ffmpegfreeui-rs-secondary-window-motion-test");
         let layer = egui::LayerId::new(egui::Order::Middle, id);
         let mut opacities = Vec::new();
         let mut offsets = Vec::new();
@@ -4149,7 +4150,7 @@ mod tests {
         let mut theme = Theme::dark();
         theme.animations = true;
         theme.apply(&ctx, 1.0);
-        let id = egui::Id::unique("freefui-secondary-window-reopen-test");
+        let id = egui::Id::unique("ffmpegfreeui-rs-secondary-window-reopen-test");
         let layer = egui::LayerId::new(egui::Order::Middle, id);
         let show_frame = |ctx: &egui::Context, opacities: &mut Vec<f32>| {
             let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {
@@ -4191,7 +4192,7 @@ mod tests {
         let mut theme = Theme::dark();
         theme.animations = false;
         theme.apply(&ctx, 1.0);
-        let id = egui::Id::unique("freefui-secondary-window-no-animation-test");
+        let id = egui::Id::unique("ffmpegfreeui-rs-secondary-window-no-animation-test");
         let layer = egui::LayerId::new(egui::Order::Middle, id);
         let mut painted_opacity = None;
         for _ in 0..4 {

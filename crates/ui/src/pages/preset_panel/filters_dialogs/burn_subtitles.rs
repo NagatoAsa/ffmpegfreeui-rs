@@ -6,7 +6,7 @@
 //! - tooltip / water 原文（B-92）；
 //! - 不保留自造分组标题/提示（B-93）。
 
-use freefui_core::preset::{
+use ffmpegfreeui_rs_core::preset::{
     PresetV6, SubtitleAlignment, SubtitleBorderStyle, SubtitleBurnFilter, SubtitleColor,
     SubtitleFormat, SubtitleSource,
 };

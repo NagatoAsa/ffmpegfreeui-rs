@@ -1,6 +1,6 @@
 //! 集成工具页宿主实现（Task 31：`ToolsHost` 的 app 侧接线）。
 //!
-//! UI 工具页只通过 `freefui_ui::pages::tools::ToolsHost` 与后端交互：
+//! UI 工具页只通过 `ffmpegfreeui_rs_ui::pages::tools::ToolsHost` 与后端交互：
 //! - `probe_media` 同步调用本机 ffprobe（页面按下/双击时发生，耗时短）；
 //! - 混流/合并/Whisper 的 `submit_queue` 用
 //!   `QueueWiring::add_command_line_task_with_paths` 入队并携带 3FUI 的输入/输出路径与任务名；
@@ -17,18 +17,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefui_core::probe::streams::{parse_ffprobe_stream_output, StreamParseError};
-use freefui_core::probe::{parse_media_info_json, MediaInfo};
-use freefui_core::tools::bitrate::{self, BitratePrecision, BitrateView};
-use freefui_core::tools::extract::{extract_percent, parse_progress_time};
-use freefui_core::tools::quality::{self, QualityCommand, QualityJob};
-use freefui_core::tools::{ToolCommand, ToolProgram};
-use freefui_platform::ffmpeg::{probe, FfmpegCapabilities, FfmpegPaths};
-use freefui_ui::pages::preset_panel::stream_selector::StreamProbeState;
-use freefui_ui::pages::tools::bitrate::{BitrateFileStatus, BitrateRequestFile, BitrateRunState};
-use freefui_ui::pages::tools::extract::ExtractRunState;
-use freefui_ui::pages::tools::quality::{QualityRunState, VmafModelCheckState};
-use freefui_ui::pages::tools::{ExtraFile, ToolNotifyLevel, ToolRunRequest, ToolsHost};
+use ffmpegfreeui_rs_core::probe::streams::{parse_ffprobe_stream_output, StreamParseError};
+use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::tools::bitrate::{self, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::extract::{extract_percent, parse_progress_time};
+use ffmpegfreeui_rs_core::tools::quality::{self, QualityCommand, QualityJob};
+use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolProgram};
+use ffmpegfreeui_rs_platform::ffmpeg::{probe, FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::StreamProbeState;
+use ffmpegfreeui_rs_ui::pages::tools::bitrate::{
+    BitrateFileStatus, BitrateRequestFile, BitrateRunState,
+};
+use ffmpegfreeui_rs_ui::pages::tools::extract::ExtractRunState;
+use ffmpegfreeui_rs_ui::pages::tools::quality::{QualityRunState, VmafModelCheckState};
+use ffmpegfreeui_rs_ui::pages::tools::{ExtraFile, ToolNotifyLevel, ToolRunRequest, ToolsHost};
 
 use crate::bus::{AppBus, NoticeLevel};
 use crate::queue_wiring::QueueWiring;
@@ -153,9 +155,9 @@ impl ToolsHost for AppToolsHost {
     }
 
     fn vmaf_hdr_available(&self) -> bool {
-        *self
-            .vmaf_hdr_supported
-            .get_or_init(|| freefui_platform::ffmpeg::vmaf_hdr_models_supported(&self.paths.ffmpeg))
+        *self.vmaf_hdr_supported.get_or_init(|| {
+            ffmpegfreeui_rs_platform::ffmpeg::vmaf_hdr_models_supported(&self.paths.ffmpeg)
+        })
     }
 
     fn refresh_vmaf_models(&self) {
@@ -178,7 +180,7 @@ impl ToolsHost for AppToolsHost {
         let log = Arc::clone(&self.background_log);
         let thread_state = Arc::clone(&state);
         let spawn_result = std::thread::Builder::new()
-            .name("freefui-vmaf-model-check".to_owned())
+            .name("ffmpegfreeui-rs-vmaf-model-check".to_owned())
             .spawn(move || {
                 // 3FUI `获取FFmpegVmaf模型列表Async`：先确认 ffmpeg 与 libvmaf 滤镜可用。
                 if let Some(error) = vmaf_filters_query_error(&ffmpeg) {
@@ -186,7 +188,7 @@ impl ToolsHost for AppToolsHost {
                     return;
                 }
                 // 3FUI `刷新Vmaf模型列表Async(True)`：先重新扫描运行库，再逐个验证候选。
-                let names = freefui_platform::ffmpeg::vmaf_model_names(&ffmpeg);
+                let names = ffmpegfreeui_rs_platform::ffmpeg::vmaf_model_names(&ffmpeg);
                 if let Ok(mut cache) = cache.lock() {
                     *cache = Some(names.clone());
                 }
@@ -194,9 +196,10 @@ impl ToolsHost for AppToolsHost {
                     thread_state.finish(None);
                     return;
                 }
-                let items = freefui_core::tools::quality::build_vmaf_model_items(&names, cuda);
+                let items =
+                    ffmpegfreeui_rs_core::tools::quality::build_vmaf_model_items(&names, cuda);
                 let candidates =
-                    freefui_core::tools::quality::vmaf_other_candidates(&names, &items);
+                    ffmpegfreeui_rs_core::tools::quality::vmaf_other_candidates(&names, &items);
                 thread_state.begin(candidates.len(), cuda);
                 let mut checked = 0usize;
                 for model in &candidates {
@@ -207,7 +210,7 @@ impl ToolsHost for AppToolsHost {
                     let valid = validate_vmaf_model_process_cancellable(
                         &ffmpeg,
                         model,
-                        freefui_core::tools::quality::VMAF_MODEL_VALIDATE_TIMEOUT,
+                        ffmpegfreeui_rs_core::tools::quality::VMAF_MODEL_VALIDATE_TIMEOUT,
                         &thread_state,
                     );
                     checked += 1;
@@ -251,7 +254,7 @@ impl ToolsHost for AppToolsHost {
     fn vmaf_filter_help(&self) -> Option<String> {
         self.vmaf_help
             .get_or_init(|| {
-                let output = freefui_platform::command::new(&self.paths.ffmpeg)
+                let output = ffmpegfreeui_rs_platform::command::new(&self.paths.ffmpeg)
                     .args(["-hide_banner", "-h", "filter=libvmaf"])
                     .output()
                     .ok()?;
@@ -357,7 +360,7 @@ impl ToolsHost for AppToolsHost {
         let state = Arc::clone(&self.extract_run);
         let app_bus = self.app_bus.clone();
         std::thread::Builder::new()
-            .name("freefui-extract-run".to_owned())
+            .name("ffmpegfreeui-rs-extract-run".to_owned())
             .spawn(move || {
                 run_extract_commands(&paths, &state, &source, &commands, duration, &app_bus);
             })
@@ -398,7 +401,7 @@ impl ToolsHost for AppToolsHost {
         let failure_state = Arc::clone(&self.bitrate_run);
         let app_bus = self.app_bus.clone();
         std::thread::Builder::new()
-            .name("freefui-bitrate-run".to_owned())
+            .name("ffmpegfreeui-rs-bitrate-run".to_owned())
             .spawn(move || {
                 run_bitrate_analysis(&paths, &state, &requests, precision, view, &app_bus);
             })
@@ -464,7 +467,7 @@ impl ToolsHost for AppToolsHost {
         let start_seconds = job.start;
         let pool = job.pool;
         std::thread::Builder::new()
-            .name("freefui-quality-run".to_owned())
+            .name("ffmpegfreeui-rs-quality-run".to_owned())
             .spawn(move || {
                 run_quality_commands(
                     &paths,
@@ -512,7 +515,7 @@ fn spawn_stream_probe_task(
     timeout: Duration,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("freefui-stream-probe".to_owned())
+        .name("ffmpegfreeui-rs-stream-probe".to_owned())
         .spawn(move || run_stream_probe(&ffprobe, &media, &state, timeout))
         .map(|_| ())
 }
@@ -527,7 +530,7 @@ fn run_stream_probe(
 ) {
     use std::process::Stdio;
 
-    let mut command = freefui_platform::command::new(ffprobe);
+    let mut command = ffmpegfreeui_rs_platform::command::new(ffprobe);
     command
         .args(["-hide_banner"])
         .arg(media)
@@ -622,7 +625,7 @@ where
     R: Read + Send + 'static,
 {
     std::thread::Builder::new()
-        .name("freefui-stream-probe-io".to_owned())
+        .name("ffmpegfreeui-rs-stream-probe-io".to_owned())
         .spawn(move || read_stream_probe_output(reader))
         .ok()
 }
@@ -669,8 +672,8 @@ fn limit_agent_text(text: &str, max_length: usize) -> String {
 
 /// 用指定 ffprobe 探测媒体信息。
 fn probe_media_with(paths: &FfmpegPaths, path: &Path) -> Result<MediaInfo, String> {
-    let args = freefui_core::probe::commands::media_info_args(path);
-    let output = freefui_platform::command::new(&paths.ffprobe)
+    let args = ffmpegfreeui_rs_core::probe::commands::media_info_args(path);
+    let output = ffmpegfreeui_rs_platform::command::new(&paths.ffprobe)
         .args(&args)
         .output()
         .map_err(|error| format!("执行 ffprobe 失败：{error}"))?;
@@ -716,7 +719,7 @@ fn run_extract_commands(
             ToolProgram::Ffmpeg => paths.ffmpeg.clone(),
             ToolProgram::Ffprobe => paths.ffprobe.clone(),
         };
-        let mut child = match freefui_platform::command::new(&program)
+        let mut child = match ffmpegfreeui_rs_platform::command::new(&program)
             .args(&command.argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -737,7 +740,7 @@ fn run_extract_commands(
         };
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let reader = std::thread::Builder::new()
-            .name("freefui-extract-stderr".to_owned())
+            .name("ffmpegfreeui-rs-extract-stderr".to_owned())
             .spawn(move || {
                 let mut reader = BufReader::new(stderr);
                 let mut buffer = [0u8; 8192];
@@ -851,7 +854,7 @@ fn run_bitrate_analysis(
             continue;
         }
         let command = bitrate::sample_packets_command(&request.path);
-        let mut child = match freefui_platform::command::new(&paths.ffprobe)
+        let mut child = match ffmpegfreeui_rs_platform::command::new(&paths.ffprobe)
             .args(&command.argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -873,7 +876,7 @@ fn run_bitrate_analysis(
             continue;
         };
         let reader = std::thread::Builder::new()
-            .name("freefui-bitrate-stdout".to_owned())
+            .name("ffmpegfreeui-rs-bitrate-stdout".to_owned())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut bytes = Vec::new();
@@ -933,7 +936,7 @@ fn validate_vmaf_model_process(ffmpeg: &Path, model: &str) -> bool {
     validate_vmaf_model_process_cancellable(
         ffmpeg,
         model,
-        freefui_core::tools::quality::VMAF_MODEL_VALIDATE_TIMEOUT,
+        ffmpegfreeui_rs_core::tools::quality::VMAF_MODEL_VALIDATE_TIMEOUT,
         &VmafModelCheckState::new(),
     )
 }
@@ -953,8 +956,8 @@ fn validate_vmaf_model_process_cancellable(
 ) -> bool {
     use std::process::Stdio;
 
-    let args = freefui_core::tools::quality::validate_vmaf_model_args(model);
-    let mut command = freefui_platform::command::new(ffmpeg);
+    let args = ffmpegfreeui_rs_core::tools::quality::validate_vmaf_model_args(model);
+    let mut command = ffmpegfreeui_rs_platform::command::new(ffmpeg);
     command
         .args(&args)
         .stdin(Stdio::null())
@@ -991,7 +994,7 @@ fn configure_background_command(command: &mut std::process::Command) {
         command.process_group(0);
     }
     // Windows：CREATE_NO_WINDOW（GUI 进程启动后台控制台程序时不闪窗）。
-    freefui_platform::command::configure(command);
+    ffmpegfreeui_rs_platform::command::configure(command);
 }
 
 /// 杀掉子进程及其进程组（Unix `kill -KILL -<pgid>`；Windows 原生终止进程树）。
@@ -1006,7 +1009,7 @@ fn kill_process_group_id(pid: u32) {
     #[cfg(windows)]
     {
         // 原生 Toolhelp + TerminateProcess：不启动 taskkill 控制台子进程。
-        freefui_platform::process::terminate_process_tree(pid);
+        ffmpegfreeui_rs_platform::process::terminate_process_tree(pid);
     }
     #[cfg(unix)]
     {
@@ -1024,7 +1027,7 @@ fn kill_process_group_id(pid: u32) {
 fn vmaf_filters_query_error(ffmpeg: &Path) -> Option<String> {
     use std::process::Stdio;
 
-    match freefui_platform::command::new(ffmpeg)
+    match ffmpegfreeui_rs_platform::command::new(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1074,13 +1077,13 @@ fn start_vmaf_scan(
     }
     let scanning_on_error = Arc::clone(&scanning);
     std::thread::Builder::new()
-        .name("freefui-vmaf-model-scan".to_owned())
+        .name("ffmpegfreeui-rs-vmaf-model-scan".to_owned())
         .spawn(move || {
             let error = vmaf_filters_query_error(&ffmpeg);
             if let Ok(mut slot) = scan_error.lock() {
                 *slot = error;
             }
-            let models = freefui_platform::ffmpeg::vmaf_model_names(&ffmpeg);
+            let models = ffmpegfreeui_rs_platform::ffmpeg::vmaf_model_names(&ffmpeg);
             if let Ok(mut cache) = cache.lock() {
                 *cache = Some(models);
             }
@@ -1101,8 +1104,8 @@ fn run_quality_commands(
     candidates: &[String],
     candidate_fps: &[f64],
     start_seconds: f64,
-    metrics: &[freefui_core::tools::quality::QualityMetric],
-    pool: freefui_core::tools::quality::VmafPool,
+    metrics: &[ffmpegfreeui_rs_core::tools::quality::QualityMetric],
+    pool: ffmpegfreeui_rs_core::tools::quality::VmafPool,
     note: &str,
     commands: &[QualityCommand],
     preserve_existing: bool,
@@ -1242,7 +1245,7 @@ fn run_quality_attempt(
     path: &str,
     metric: quality::QualityMetric,
 ) -> QualityAttemptOutcome {
-    let mut child = match freefui_platform::command::new(program)
+    let mut child = match ffmpegfreeui_rs_platform::command::new(program)
         .args(&command.argv)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1259,7 +1262,7 @@ fn run_quality_attempt(
     };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let reader = std::thread::Builder::new()
-        .name("freefui-quality-stderr".to_owned())
+        .name("ffmpegfreeui-rs-quality-stderr".to_owned())
         .spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut buffer = [0u8; 8192];
@@ -1387,28 +1390,28 @@ fn last_stderr_error(stderr: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use freefui_core::tools::quality::QualityCandidate;
-    use freefui_ui::pages::tools::quality::QualityCellState;
-    use freefui_ui::pages::tools::ToolsHost;
+    use ffmpegfreeui_rs_core::tools::quality::QualityCandidate;
+    use ffmpegfreeui_rs_ui::pages::tools::quality::QualityCellState;
+    use ffmpegfreeui_rs_ui::pages::tools::ToolsHost;
     use std::path::PathBuf;
 
     #[test]
     fn real_quality_e2e_when_env_configured() {
-        let Ok(ffmpeg) = std::env::var("FREEFUI_TEST_REAL_FFMPEG") else {
-            eprintln!("跳过：未设置 FREEFUI_TEST_REAL_FFMPEG");
+        let Ok(ffmpeg) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_FFMPEG") else {
+            eprintln!("跳过：未设置 FFMPEGFREEUI_RS_TEST_REAL_FFMPEG");
             return;
         };
-        let Ok(reference) = std::env::var("FREEFUI_TEST_REAL_REF") else {
-            eprintln!("跳过：未设置 FREEFUI_TEST_REAL_REF");
+        let Ok(reference) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_REF") else {
+            eprintln!("跳过：未设置 FFMPEGFREEUI_RS_TEST_REAL_REF");
             return;
         };
-        let Ok(candidate) = std::env::var("FREEFUI_TEST_REAL_CAND") else {
-            eprintln!("跳过：未设置 FREEFUI_TEST_REAL_CAND");
+        let Ok(candidate) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_CAND") else {
+            eprintln!("跳过：未设置 FFMPEGFREEUI_RS_TEST_REAL_CAND");
             return;
         };
         let ffmpeg = PathBuf::from(ffmpeg);
         let ffprobe = ffmpeg.with_file_name("ffprobe");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg,
             ffprobe,
             ffplay: None,
@@ -1429,17 +1432,18 @@ mod tests {
             names = host.vmaf_model_names();
         }
         assert!(!names.is_empty(), "应扫描到 VMAF 模型");
-        let items = freefui_core::tools::quality::build_vmaf_model_items(
+        let items = ffmpegfreeui_rs_core::tools::quality::build_vmaf_model_items(
             &names,
             host.vmaf_cuda_available(),
         );
         let video = reference_media.primary_video().expect("参考视频流");
-        let is_hdr = freefui_core::tools::quality::is_hdr_transfer(video.color_transfer.as_deref());
+        let is_hdr =
+            ffmpegfreeui_rs_core::tools::quality::is_hdr_transfer(video.color_transfer.as_deref());
         let hdr_available = host.vmaf_hdr_available();
         let (width, height) = video
             .display_size()
             .unwrap_or((video.width.unwrap_or(0), video.height.unwrap_or(0)));
-        let (model_item, note) = freefui_core::tools::quality::select_auto_vmaf_model(
+        let (model_item, note) = ffmpegfreeui_rs_core::tools::quality::select_auto_vmaf_model(
             &items,
             width,
             height,
@@ -1448,8 +1452,10 @@ mod tests {
         )
         .expect("AUTO 选型");
         eprintln!("AUTO → {}（{note}）", model_item.model.label);
-        let stats_dir =
-            std::env::temp_dir().join(format!("freefui-real-quality-{}", std::process::id()));
+        let stats_dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-real-quality-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
             reference: PathBuf::from(&reference),
@@ -1505,8 +1511,10 @@ mod tests {
     fn quality_runner_updates_shared_state_and_parses_stats() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("freefui-quality-runner-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-runner-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let script = r#"#!/bin/sh
@@ -1534,7 +1542,8 @@ exit 0
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_quality_media.json");
         let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
-        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
         let stats_dir = dir.join("stats");
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
@@ -1552,7 +1561,7 @@ exit 0
             vmaf_cuda: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -1584,8 +1593,10 @@ exit 0
     fn quality_runner_retries_software_decode_after_hwaccel_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("freefui-quality-fallback-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-fallback-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let invocations = dir.join("invocations.log");
@@ -1624,7 +1635,8 @@ exit 0
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_quality_media.json");
         let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
-        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
         let stats_dir = dir.join("stats");
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
@@ -1642,7 +1654,7 @@ exit 0
             vmaf_cuda: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -1695,7 +1707,7 @@ exit 0
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
-            "freefui-quality-cuda-fallback-{}",
+            "ffmpegfreeui-rs-quality-cuda-fallback-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -1735,7 +1747,8 @@ exit 0
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_quality_media.json");
         let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
-        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
         let stats_dir = dir.join("stats");
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
@@ -1753,7 +1766,7 @@ exit 0
             vmaf_cuda: true,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -1812,8 +1825,10 @@ exit 0
     fn temp_script(name: &str, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("freefui-vmaf-check-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-vmaf-check-{}-{name}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let path = dir.join("ffmpeg");
         std::fs::write(&path, body).expect("写假 ffmpeg");
@@ -1854,7 +1869,10 @@ exit 0
     fn cancel_kills_running_ffmpeg_process_group_within_one_second() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("freefui-vmaf-cancel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-vmaf-cancel-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let pid_file = dir.join("child.pid");
         let script_path = dir.join("ffmpeg");
@@ -1937,10 +1955,14 @@ exit 0
 
     #[test]
     fn validate_vmaf_model_process_real_libvmaf_gated() {
-        if std::env::var("FREEFUI_TEST_VMAF_FFMPEG").ok().as_deref() != Some("1") {
+        if std::env::var("FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
             return;
         }
-        let ffmpeg = std::env::var("FREEFUI_TEST_FFMPEG")
+        let ffmpeg = std::env::var("FFMPEGFREEUI_RS_TEST_FFMPEG")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("ffmpeg"));
         if std::process::Command::new(&ffmpeg)
@@ -1959,7 +1981,7 @@ exit 0
         let valid = validate_vmaf_model_process(&ffmpeg, "vmaf_v0.6.1neg");
         assert!(
             valid,
-            "FREEFUI_TEST_VMAF_FFMPEG=1 时真实 ffmpeg 应能加载 vmaf_v0.6.1neg"
+            "FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG=1 时真实 ffmpeg 应能加载 vmaf_v0.6.1neg"
         );
         assert!(
             started.elapsed() < Duration::from_secs(12),
@@ -1972,7 +1994,10 @@ exit 0
     fn quality_runner_uses_selected_vmaf_pool_like_3fui() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("freefui-quality-pool-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-pool-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let script = r#"#!/bin/sh
@@ -1999,7 +2024,8 @@ exit 0
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_quality_media.json");
         let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
-        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
         let stats_dir = dir.join("stats");
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
@@ -2017,7 +2043,7 @@ exit 0
             vmaf_cuda: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -2052,8 +2078,10 @@ exit 0
     fn quality_runner_isolates_prefailed_vmaf_and_keeps_other_metrics() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("freefui-quality-prefail-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-prefail-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let script = r#"#!/bin/sh
@@ -2081,7 +2109,8 @@ exit 0
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_quality_media.json");
         let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
-        let media = freefui_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
         let stats_dir = dir.join("stats");
         std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
         let job = QualityJob {
@@ -2109,7 +2138,7 @@ exit 0
                 .as_deref(),
             Some(quality::VMAF_NON_HDR_ERROR)
         );
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -2157,7 +2186,10 @@ exit 0
     fn bitrate_runner_probes_streams_and_sets_result() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("freefui-bitrate-run-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-bitrate-run-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/tools_bitrate_media.json");
@@ -2187,7 +2219,7 @@ fi
             .permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&fake_ffprobe, permissions).expect("设置权限");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -2227,7 +2259,10 @@ fi
     fn extract_runner_reports_progress_and_completion() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("freefui-extract-run-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-extract-run-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let fake_ffmpeg = dir.join("ffmpeg");
         let script = r#"#!/bin/sh
@@ -2249,7 +2284,7 @@ exit 0
         std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
         let fake_ffprobe = dir.join("ffprobe");
         std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: fake_ffprobe,
             ffplay: None,
@@ -2257,7 +2292,7 @@ exit 0
         let host = AppToolsHost::new(paths, AppBus::new(), None);
         let output = dir.join("out.aac");
         let command = ToolCommand::new(
-            freefui_core::tools::ToolProgram::Ffmpeg,
+            ffmpegfreeui_rs_core::tools::ToolProgram::Ffmpeg,
             vec![output.to_string_lossy().into_owned()],
             "测试抽流",
             Some(output.clone()),
@@ -2283,8 +2318,10 @@ exit 0
 
     #[test]
     fn vmaf_models_are_scanned_from_ffmpeg_binary_in_background() {
-        let dir =
-            std::env::temp_dir().join(format!("freefui-toolhost-vmaf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-toolhost-vmaf-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let ffmpeg = dir.join("ffmpeg");
         let ffprobe = dir.join("ffprobe");
@@ -2294,7 +2331,7 @@ exit 0
         )
         .expect("写假 ffmpeg");
         std::fs::write(&ffprobe, b"#!/bin/sh\n").expect("写假 ffprobe");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg,
             ffprobe,
             ffplay: None,
@@ -2324,7 +2361,7 @@ exit 0
     // C5：媒体流选择器探测（假 ffprobe）
     // ------------------------------------------------------------------
 
-    use freefui_ui::pages::preset_panel::stream_selector::StreamProbeSnapshot;
+    use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::StreamProbeSnapshot;
 
     fn write_executable_script(path: &Path, script: &str) {
         use std::os::unix::fs::PermissionsExt;
@@ -2378,7 +2415,7 @@ exit 0
 
     fn stream_probe_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "freefui-stream-probe-{name}-{}",
+            "ffmpegfreeui-rs-stream-probe-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2553,7 +2590,7 @@ sleep 60
         // 宿主 Drop（应用退出）也必须取消并杀掉进程组。
         let fake_ffmpeg = dir.join("ffmpeg");
         write_executable_script(&fake_ffmpeg, "#!/bin/sh\nexit 1\n");
-        let paths = freefui_platform::ffmpeg::FfmpegPaths {
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: fake_ffmpeg,
             ffprobe: ffprobe.clone(),
             ffplay: None,

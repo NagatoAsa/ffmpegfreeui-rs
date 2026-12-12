@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use freefui_platform::process::{ChildHandle, ProcessRunner, SpawnSpec, SystemProcessRunner};
+use ffmpegfreeui_rs_platform::process::{
+    ChildHandle, ProcessRunner, SpawnSpec, SystemProcessRunner,
+};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -748,8 +750,8 @@ mod tests {
     fn resolve_prefers_explicit_and_falls_back_to_kind() {
         let mut page = PlayerPageState::default();
         let state = AppState::new(
-            freefui_core::settings::DataPaths::resolve(None),
-            freefui_core::settings::Settings::default(),
+            ffmpegfreeui_rs_core::settings::DataPaths::resolve(None),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
         );
         page.player_path = "/opt/mpv-custom".to_string();
         assert_eq!(

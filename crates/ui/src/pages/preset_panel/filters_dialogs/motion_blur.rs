@@ -5,7 +5,7 @@
 //! 总开关只门禁「连续混合帧数」：关闭时清空该字段，其余 3 个参数照原样保存
 //! （`功能/预设系统/预设区段_画面帧_v6.vb:101-104`）。
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 use crate::widgets::RowLabel;

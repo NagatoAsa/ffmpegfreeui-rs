@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use freefui_platform::gpu::{EngineKind, EngineUsage};
-use freefui_platform::monitor::{
+use ffmpegfreeui_rs_platform::gpu::{EngineKind, EngineUsage};
+use ffmpegfreeui_rs_platform::monitor::{
     detect_cpu_groups, detect_gpus, CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot,
     SystemSample,
 };
@@ -1383,7 +1383,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_platform::monitor::{CoreUsage, CpuSnapshot, GpuBackend, MemSnapshot};
+    use ffmpegfreeui_rs_platform::monitor::{CoreUsage, CpuSnapshot, GpuBackend, MemSnapshot};
 
     fn sample(cores: usize, cpu_total: f64) -> SystemSample {
         SystemSample {
@@ -1464,10 +1464,10 @@ mod tests {
 
     #[test]
     fn monitor_page_renders_headless_with_and_without_sources() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let root = std::env::temp_dir().join(format!(
-            "freefui-monitor-u6b-{}-{:?}",
+            "ffmpegfreeui-rs-monitor-u6b-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -1616,7 +1616,7 @@ mod tests {
 
     #[test]
     fn native_gpu_uses_background_snapshot_without_sampling() {
-        use freefui_platform::gpu::GpuVendor;
+        use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
         let first = GpuSnapshot::Nvidia {
             name: "GPU A".to_owned(),
@@ -1657,7 +1657,7 @@ mod tests {
 
     #[test]
     fn native_gpu_engines_follow_selected_gpu() {
-        use freefui_platform::gpu::GpuVendor;
+        use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
         let first = vec![EngineUsage {
             kind: EngineKind::ThreeD,
@@ -1775,7 +1775,7 @@ mod tests {
 
     #[test]
     fn gpu_card_renders_gauge_row_and_status_grid_without_chips() {
-        use freefui_platform::gpu::GpuVendor;
+        use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
         let mut page = MonitorPageState {
             gpu_devices: vec![GpuDevice::native(0, "GPU A", GpuVendor::Nvidia)],

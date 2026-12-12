@@ -1,10 +1,10 @@
 //! ffmpegfreeui-rs 无窗口端到端自检（Task 37）。
 //!
-//! 薄入口：真正的自检逻辑在 `freefui_platform::self_test`（app `--self-test` 共用）。
+//! 薄入口：真正的自检逻辑在 `ffmpegfreeui_rs_platform::self_test`（app `--self-test` 共用）。
 //!
 //! 用法：
 //! ```bash
-//! scripts/cargo.sh run -p freefui-platform --bin freefui-self-test -- artifacts/self-test
+//! scripts/cargo.sh run -p ffmpegfreeui-rs-platform --bin ffmpegfreeui-rs-self-test -- artifacts/self-test
 //! ```
 
 #![forbid(unsafe_code)]
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("artifacts/self-test"));
-    let report = freefui_platform::self_test::run_self_test(&work_dir);
+    let report = ffmpegfreeui_rs_platform::self_test::run_self_test(&work_dir);
     for line in &report.summary_lines {
         println!("{line}");
     }

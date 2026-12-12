@@ -2,7 +2,7 @@
 //!
 //! 组成：
 //! - 窗口引导：默认自绘标题栏（Wayland / X11 一致；可在设置或
-//!   `FREEFUI_WINDOW_CHROME` 中显式选择系统标题栏）、中文字体、主题、后台 ffmpeg 探测/系统监控线程；
+//!   `FFMPEGFREEUI_RS_WINDOW_CHROME` 中显式选择系统标题栏）、中文字体、主题、后台 ffmpeg 探测/系统监控线程；
 //! - 主窗口外壳：程序化背景 → 自绘标题栏（图标/标题/CPU-RAM-GPU/窗口按钮/拖动/双击最大化）
 //!   系统标题栏模式（可选，无额外状态条）→ 左侧一级导航（分组/分隔线/搜索过滤/选中条）
 //!   → 内容区（页面路由）；
@@ -16,9 +16,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use eframe::egui;
-use freefui_core::settings::{DataPaths, LinuxBackend, NoticeSnoozeSpan, WindowChromeMode};
-use freefui_platform::ffmpeg;
-use freefui_platform::monitor::{GpuSnapshot, Monitor};
+use ffmpegfreeui_rs_core::settings::{DataPaths, LinuxBackend, NoticeSnoozeSpan, WindowChromeMode};
+use ffmpegfreeui_rs_platform::ffmpeg;
+use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
 
 use crate::background::Background;
 use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
@@ -27,9 +27,9 @@ use crate::state::{AppState, NavEntry, PlatformBackend, PreparedFile};
 use crate::widgets;
 
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
-const WINDOW_CHROME_ENV: &str = "FREEFUI_WINDOW_CHROME";
+const WINDOW_CHROME_ENV: &str = "FFMPEGFREEUI_RS_WINDOW_CHROME";
 /// Linux 窗口后端环境变量（`auto` / `wayland` / `x11`，优先于设置；重启生效）。
-const LINUX_BACKEND_ENV: &str = "FREEFUI_BACKEND";
+const LINUX_BACKEND_ENV: &str = "FFMPEGFREEUI_RS_BACKEND";
 /// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
 const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
 /// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661（见 U2 报告口径）。
@@ -60,7 +60,7 @@ pub fn run_app_with_page(
     let screenshot_mode = screenshot.is_some();
     let inner_size = if screenshot_mode {
         // 调试/验收：允许缩小截图窗口，检查小窗口布局是否溢出。
-        std::env::var("FREEFUI_SCREENSHOT_SIZE")
+        std::env::var("FFMPEGFREEUI_RS_SCREENSHOT_SIZE")
             .ok()
             .and_then(|value| {
                 let (width, height) = value.split_once('x')?;
@@ -125,7 +125,7 @@ pub fn run_app_with_page(
         },
         backend_override
             .as_deref()
-            .map(|value| format!("（FREEFUI_BACKEND={value}）"))
+            .map(|value| format!("（FFMPEGFREEUI_RS_BACKEND={value}）"))
             .unwrap_or_default()
     );
     if requested_backend == LinuxBackend::X11 && !use_x11 {
@@ -134,11 +134,11 @@ pub fn run_app_with_page(
 
     let window_title = if system_chrome {
         // 系统标题栏模式：标题只保留应用名，避免系统标题过长被截断。
-        freefui_core::PRODUCT_NAME.to_owned()
+        ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned()
     } else {
         format!(
             "{}  |  {}",
-            freefui_core::PRODUCT_NAME,
+            ffmpegfreeui_rs_core::PRODUCT_NAME,
             crate::PRODUCT_SUBTITLE
         )
     };
@@ -182,7 +182,7 @@ pub fn run_app_with_page(
             theme.animations = state.settings.ui.animations && state.screenshot.is_none();
             state.theme = theme;
             theme.apply(&creation.egui_ctx, state.scale);
-            Ok(Box::new(FreeFuiApp::new(
+            Ok(Box::new(FfmpegFreeuiRsApp::new(
                 creation.egui_ctx.clone(),
                 state,
                 screenshot,
@@ -196,7 +196,7 @@ pub fn run_app_with_page(
 /// 解析窗口边框模式：返回是否使用系统装饰。
 ///
 /// `wayland` 由 [`detect_wayland`] 根据当前会话计算；`env_override` 是
-/// `FREEFUI_WINDOW_CHROME` 的值（`auto` / `custom` / `system`，大小写与首尾空白容错）。
+/// `FFMPEGFREEUI_RS_WINDOW_CHROME` 的值（`auto` / `custom` / `system`，大小写与首尾空白容错）。
 /// 环境变量非法或为空时回退到设置中的 `mode`。
 fn resolve_window_chrome(
     mode: WindowChromeMode,
@@ -216,7 +216,7 @@ fn resolve_window_chrome(
     }
 }
 
-/// 解析 Linux 窗口后端：环境变量（`FREEFUI_BACKEND`）优先于设置。
+/// 解析 Linux 窗口后端：环境变量（`FFMPEGFREEUI_RS_BACKEND`）优先于设置。
 ///
 /// `Auto` 保持当前会话默认（有 Wayland 用 Wayland，否则 X11）；`X11` 会让启动代码
 /// 清掉 `WAYLAND_DISPLAY` 以走 XWayland（用户反馈：Wayland 原生模式无法拖拽文件）。
@@ -313,7 +313,7 @@ fn save_settings(
 }
 
 /// 主应用：持有 UI 状态、背景、截图流程与后台事件/命令通道。
-struct FreeFuiApp {
+struct FfmpegFreeuiRsApp {
     state: AppState,
     background: Background,
     screenshot: ScreenshotHarness,
@@ -339,7 +339,7 @@ struct FreeFuiApp {
     allow_close: bool,
     /// 截图模式是否已把光标移到角落（避免鼠标悬停 tooltip 出现在截图里）。
     screenshot_cursor_parked: bool,
-    /// C5 审查：`FREEFUI_STREAM_SELECTOR_DEMO=1` 是否允许生效（仅截图模式或
+    /// C5 审查：`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效（仅截图模式或
     /// `--page preset-panel/stream-selector` 注入）。
     stream_selector_demo_allowed: bool,
     /// C5 审查：普通运行忽略 DEMO env 时已记录一次日志（避免每帧重复）。
@@ -602,7 +602,7 @@ fn save_queue_failed_dialog(error: &str) -> crate::events::ConfirmDialog {
     }
 }
 
-/// C5 审查：`FREEFUI_STREAM_SELECTOR_DEMO=1` 是否允许生效。
+/// C5 审查：`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 是否允许生效。
 ///
 /// 只允许截图模式（`--screenshot`，`AppState::screenshot` 非空）或启动即
 /// `--page preset-panel/stream-selector` 的演示注入；普通运行必须忽略该环境变量。
@@ -614,7 +614,7 @@ fn stream_selector_demo_allowed(screenshot_mode: bool, startup_page: Option<&str
         })
 }
 
-impl FreeFuiApp {
+impl FfmpegFreeuiRsApp {
     fn new(
         ctx: egui::Context,
         state: AppState,
@@ -647,7 +647,7 @@ impl FreeFuiApp {
         let mut state = state;
         // 截图模式：若当前是空预设，载入一个内置预设，保证参数页截图有真实内容。
         if state.screenshot.is_some() && state.selected_preset_name.is_none() {
-            if let Some((name, preset)) = freefui_core::preset::builtin::builtin_presets()
+            if let Some((name, preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
                 .into_iter()
                 .find(|(name, _)| name.contains("SVT-AV1"))
             {
@@ -908,7 +908,7 @@ impl FreeFuiApp {
         let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         let mut actions: Vec<TitlebarAction> = Vec::new();
 
-        egui::Panel::top("freefui-titlebar")
+        egui::Panel::top("ffmpegfreeui-rs-titlebar")
             .exact_size(theme.titlebar_height)
             .resizable(false)
             .show_separator_line(false)
@@ -1029,7 +1029,7 @@ impl FreeFuiApp {
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let theme = self.state.theme;
         let filter = self.state.nav_filter.clone();
-        egui::Panel::left("freefui-sidebar")
+        egui::Panel::left("ffmpegfreeui-rs-sidebar")
             .exact_size(theme.sidebar_width)
             .resizable(false)
             .show_separator_line(false)
@@ -1051,7 +1051,7 @@ impl FreeFuiApp {
                 );
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
-                    .id_salt("freefui-main-nav")
+                    .id_salt("ffmpegfreeui-rs-main-nav")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1121,18 +1121,19 @@ impl FreeFuiApp {
     ///
     /// 任务日志/查看参数仅在 `--page queue-log|queue-view-params` 的演示态渲染；
     /// 媒体流选择器在 `AppState::stream_selector.open` 时每帧渲染（跨页面保持）。
-    /// `FREEFUI_STREAM_SELECTOR_DEMO=1` 仅截图模式或 `--page preset-panel/stream-selector`
+    /// `FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 仅截图模式或 `--page preset-panel/stream-selector`
     /// 注入时生效（C5 审查：普通运行忽略并记录一次），自动注入多轨演示数据并打开。
     fn show_demo_windows(&mut self, ctx: &egui::Context) {
         if !self.state.stream_selector.demo_injected
-            && std::env::var("FREEFUI_STREAM_SELECTOR_DEMO").is_ok_and(|value| value.trim() == "1")
+            && std::env::var("FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO")
+                .is_ok_and(|value| value.trim() == "1")
         {
             if self.stream_selector_demo_allowed {
                 let _ = self.state.apply_page_id("preset-panel/stream-selector");
             } else if !self.stream_selector_demo_env_warned {
                 self.stream_selector_demo_env_warned = true;
                 eprintln!(
-                    "[ffmpegfreeui-rs][忽略] FREEFUI_STREAM_SELECTOR_DEMO=1 仅在截图模式或 \
+                    "[ffmpegfreeui-rs][忽略] FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1 仅在截图模式或 \
                      --page preset-panel/stream-selector 演示注入时生效；普通运行不打开演示窗口"
                 );
             }
@@ -1221,7 +1222,7 @@ impl FreeFuiApp {
         // 拖放提示：鼠标拖文件进入窗口时显示。
         let has_hovered_files = ctx.input(|input| !input.raw.hovered_files.is_empty());
         if has_hovered_files {
-            egui::Area::new(egui::Id::unique("freefui-drop-hint"))
+            egui::Area::new(egui::Id::unique("ffmpegfreeui-rs-drop-hint"))
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .interactable(false)
@@ -1295,7 +1296,7 @@ impl FreeFuiApp {
         for (index, (direction, handle_rect, cursor)) in handles.into_iter().enumerate() {
             let response = ui.interact(
                 handle_rect,
-                egui::Id::unique(("freefui-resize-handle", index)),
+                egui::Id::unique(("ffmpegfreeui-rs-resize-handle", index)),
                 egui::Sense::drag(),
             );
             if response.hovered() {
@@ -1308,7 +1309,7 @@ impl FreeFuiApp {
     }
 }
 
-impl eframe::App for FreeFuiApp {
+impl eframe::App for FfmpegFreeuiRsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe 在最小化/遮挡时只调用 `logic`（不调用 `ui`）：关闭拦截必须两处都处理，
         // 否则窗口关闭会绕过退出确认/队列保存直接退出（shared 去重门避免同帧重复处理）。
@@ -1350,7 +1351,7 @@ impl eframe::App for FreeFuiApp {
             // 系统标题栏：标题固定为应用名（仅首次发送），窗口操作全部交给系统。
             if !self.system_title_sent {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                    freefui_core::PRODUCT_NAME.to_owned(),
+                    ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned(),
                 ));
                 self.system_title_sent = true;
             }
@@ -1398,8 +1399,8 @@ enum WindowButton {
 /// 应用 ffmpeg 能力探测结果（D-23：内部事件不产生 Notification，仅更新状态/错误字段）。
 fn apply_capability_event(
     state: &mut AppState,
-    paths: Option<freefui_platform::ffmpeg::FfmpegPaths>,
-    capabilities: Option<freefui_platform::ffmpeg::FfmpegCapabilities>,
+    paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
+    capabilities: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities>,
     error: Option<String>,
 ) {
     // 3FUI 6.6.2：ffmpeg/ffprobe 缺失或路径失效时给出「怎么装/去哪设置路径」引导。
@@ -1441,11 +1442,11 @@ fn caption_icon_rect(rect: egui::Rect) -> egui::Rect {
 #[must_use]
 fn titlebar_caption_text(state: &AppState) -> String {
     if !state.settings.ui.titlebar_status {
-        return freefui_core::PRODUCT_NAME.to_owned();
+        return ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned();
     }
     format!(
         "{}   |   {}",
-        freefui_core::PRODUCT_NAME,
+        ffmpegfreeui_rs_core::PRODUCT_NAME,
         titlebar_status_text(state)
     )
 }
@@ -1669,7 +1670,7 @@ fn spawn_monitor_thread(tx: Sender<UiEvent>) {
 /// 后台 ffmpeg 能力探测线程。
 fn spawn_capability_probe(
     tx: Sender<UiEvent>,
-    path_settings: freefui_core::settings::PathSettings,
+    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
     exe_dir: PathBuf,
 ) {
     std::thread::spawn(move || {
@@ -1699,12 +1700,12 @@ fn spawn_capability_probe(
 mod tests {
     use super::*;
     use crate::state::Page;
-    use freefui_core::settings::{Settings, WindowChromeMode};
-    use freefui_platform::monitor::{CpuSnapshot, MemSnapshot};
+    use ffmpegfreeui_rs_core::settings::{Settings, WindowChromeMode};
+    use ffmpegfreeui_rs_platform::monitor::{CpuSnapshot, MemSnapshot};
 
     fn test_state() -> AppState {
         AppState::new(
-            DataPaths::from_root("/tmp/freefui-app-test"),
+            DataPaths::from_root("/tmp/ffmpegfreeui-rs-app-test"),
             Settings::default(),
         )
     }
@@ -1714,9 +1715,9 @@ mod tests {
         used: u64,
         total: u64,
         gpu: GpuSnapshot,
-    ) -> freefui_platform::monitor::SystemSample {
+    ) -> ffmpegfreeui_rs_platform::monitor::SystemSample {
         let gpus = vec![gpu.clone()];
-        freefui_platform::monitor::SystemSample {
+        ffmpegfreeui_rs_platform::monitor::SystemSample {
             cpu: CpuSnapshot {
                 per_core: Vec::new(),
                 total: cpu,
@@ -1766,13 +1767,13 @@ mod tests {
             GpuSnapshot::Unavailable,
         );
         sample.cpu.per_core = (0..8)
-            .map(|index| freefui_platform::monitor::CoreUsage {
+            .map(|index| ffmpegfreeui_rs_platform::monitor::CoreUsage {
                 index,
                 usage_percent: 1.25,
             })
             .collect();
         state.sample = Some(sample);
-        state.process_sample = Some(freefui_platform::monitor::ProcessSnapshot {
+        state.process_sample = Some(ffmpegfreeui_rs_platform::monitor::ProcessSnapshot {
             pid: std::process::id(),
             cpu_percent: 40.0,
             rss_bytes: 200 * 1024 * 1024,
@@ -1811,7 +1812,7 @@ mod tests {
         let patch = PanelPatch {
             in_point: Some("00:00:01".to_owned()),
             out_point: None,
-            clip_edit_method: freefui_core::preset::EditMethod::Rough,
+            clip_edit_method: ffmpegfreeui_rs_core::preset::EditMethod::Rough,
         };
         assert_eq!(
             apply_quiet_app_ui_event(&mut state, &AppUiEvent::PanelPatch(patch)),
@@ -1846,7 +1847,7 @@ mod tests {
 
         // 探测成功不弹引导。
         let mut state = test_state();
-        use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+        use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
         apply_capability_event(
             &mut state,
             Some(FfmpegPaths {
@@ -1876,7 +1877,7 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "freefui-app-error-guide-{}-{nanos}",
+            "ffmpegfreeui-rs-app-error-guide-{}-{nanos}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
@@ -2042,7 +2043,7 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "freefui-app-suppressed-notices-{}-{nanos}",
+            "ffmpegfreeui-rs-app-suppressed-notices-{}-{nanos}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
@@ -2085,7 +2086,7 @@ mod tests {
         // 审查 W3-3 Minor：SaveSettings 成功 → 下发 QueueWiring::reload_settings；
         // 保存失败（磁盘/目录错误）不下发。
         use crate::pages::queue::{QueueBridge, QueueUiCommand, QueueUiSnapshot};
-        use freefui_core::settings::FailedOutputDelete;
+        use ffmpegfreeui_rs_core::settings::FailedOutputDelete;
         use std::sync::{Arc, Mutex};
 
         struct RecordingBridge {
@@ -2106,7 +2107,7 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "freefui-app-save-settings-{}-{nanos}",
+            "ffmpegfreeui-rs-app-save-settings-{}-{nanos}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
@@ -2135,7 +2136,8 @@ mod tests {
         }
 
         // 保存失败路径：数据根是普通文件 → ensure_dirs 失败 → 不得下发运行时设置。
-        let file_root = std::env::temp_dir().join(format!("freefui-app-save-blocker-{nanos}"));
+        let file_root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-app-save-blocker-{nanos}"));
         std::fs::write(&file_root, b"x").expect("写临时文件");
         let mut failing =
             AppState::new(DataPaths::from_root(file_root.clone()), Settings::default());
@@ -2320,10 +2322,14 @@ mod tests {
     fn page_content_padding_matches_u4_skeleton() {
         // 起始页 15；队列 0；带二级导航的页面 0（导航贴窗口左缘，内容区在页面内部加 20）；
         // 其余页面 20。
-        assert_eq!(FreeFuiApp::page_content_padding(Page::Start), 15.0);
-        assert_eq!(FreeFuiApp::page_content_padding(Page::Queue), 0.0);
+        assert_eq!(FfmpegFreeuiRsApp::page_content_padding(Page::Start), 15.0);
+        assert_eq!(FfmpegFreeuiRsApp::page_content_padding(Page::Queue), 0.0);
         for page in [Page::ParameterPanel, Page::Tools, Page::Settings] {
-            assert_eq!(FreeFuiApp::page_content_padding(page), 0.0, "{page:?}");
+            assert_eq!(
+                FfmpegFreeuiRsApp::page_content_padding(page),
+                0.0,
+                "{page:?}"
+            );
         }
         for page in [
             Page::Prepare,
@@ -2332,13 +2338,17 @@ mod tests {
             Page::Monitor,
             Page::About,
         ] {
-            assert_eq!(FreeFuiApp::page_content_padding(page), 20.0, "{page:?}");
+            assert_eq!(
+                FfmpegFreeuiRsApp::page_content_padding(page),
+                20.0,
+                "{page:?}"
+            );
         }
     }
 
     #[test]
     fn stream_selector_demo_env_only_allowed_in_screenshot_or_injected_page() {
-        // C5 审查：普通运行（无截图、无 --page 注入）必须忽略 FREEFUI_STREAM_SELECTOR_DEMO。
+        // C5 审查：普通运行（无截图、无 --page 注入）必须忽略 FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO。
         assert!(!stream_selector_demo_allowed(false, None));
         assert!(!stream_selector_demo_allowed(false, Some("start")));
         assert!(!stream_selector_demo_allowed(
@@ -2433,7 +2443,7 @@ mod tests {
 
     #[test]
     fn linux_backend_env_and_settings_resolve() {
-        use freefui_core::settings::LinuxBackend;
+        use ffmpegfreeui_rs_core::settings::LinuxBackend;
         assert_eq!(
             resolve_linux_backend(LinuxBackend::Auto, None),
             LinuxBackend::Auto

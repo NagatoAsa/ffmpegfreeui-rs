@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use freefui_platform::gpu::GpuVendor;
-use freefui_platform::monitor::{detect_cpu_groups, Monitor};
-use freefui_platform::process::{
+use ffmpegfreeui_rs_platform::gpu::GpuVendor;
+use ffmpegfreeui_rs_platform::monitor::{detect_cpu_groups, Monitor};
+use ffmpegfreeui_rs_platform::process::{
     ChildHandle, LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner,
 };
 
@@ -393,7 +393,7 @@ pub fn load_config_display() -> ConfigDisplay {
         .map(|group| group.name)
         .filter(|name| !name.trim().is_empty());
     let memory_bytes = Monitor::new().sample().mem.total_bytes;
-    let gpus = freefui_platform::gpu::enumerate_adapters()
+    let gpus = ffmpegfreeui_rs_platform::gpu::enumerate_adapters()
         .into_iter()
         .filter(|adapter| keep_adapter_name(&adapter.name))
         .map(|adapter| ConfigGpu {
@@ -576,7 +576,7 @@ impl BenchmarkState {
         let (sender, receiver) = mpsc::channel();
         self.config_rx = Some(receiver);
         let spawned = thread::Builder::new()
-            .name("freefui-benchmark-config".to_owned())
+            .name("ffmpegfreeui-rs-benchmark-config".to_owned())
             .spawn(move || {
                 let _ = sender.send(load_config_display());
             });
@@ -607,7 +607,7 @@ impl BenchmarkState {
         let (sender, receiver) = mpsc::channel();
         let worker_cancel = Arc::clone(&cancel);
         let spawned = thread::Builder::new()
-            .name("freefui-benchmark".to_owned())
+            .name("ffmpegfreeui-rs-benchmark".to_owned())
             .spawn(move || {
                 let outcome =
                     run_benchmark(child, &worker_cancel, &sender, BenchmarkLimits::default());
@@ -835,7 +835,7 @@ fn run_benchmark(
     let sampler = stdout.is_some().then(|| {
         let stop = Arc::clone(&sample_stop);
         thread::Builder::new()
-            .name("freefui-benchmark-sample".to_owned())
+            .name("ffmpegfreeui-rs-benchmark-sample".to_owned())
             .spawn(move || sample_resources(pid, stop, limits.sample_interval))
             .ok()
     });

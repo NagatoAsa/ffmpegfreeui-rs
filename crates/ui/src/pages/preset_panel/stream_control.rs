@@ -15,7 +15,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::{AttachmentOption, ChapterOption, MetadataOption, SubtitleOperation};
+use ffmpegfreeui_rs_core::preset::{
+    AttachmentOption, ChapterOption, MetadataOption, SubtitleOperation,
+};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -344,7 +346,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     #[test]
     fn dropdowns_start_with_empty_item_like_3fui() {
@@ -402,7 +404,7 @@ mod tests {
     #[test]
     fn renders_stream_control_page_without_panic() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-stream-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-stream-ui-test")),
             Settings::default(),
         );
         state.preset.stream_video_map = vec!["0:v:0".to_owned()];

@@ -11,8 +11,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::encoder::find_video_encoder;
-use freefui_core::preset::QualityControlMode;
+use ffmpegfreeui_rs_core::encoder::find_video_encoder;
+use ffmpegfreeui_rs_core::preset::QualityControlMode;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -183,8 +183,12 @@ fn current_encoder(state: &AppState) -> (String, String) {
         return (String::new(), String::new());
     }
     let command = match find_video_encoder(&display) {
-        freefui_core::encoder::ResolvedVideoEncoder::Builtin(data) => data.command_name.clone(),
-        freefui_core::encoder::ResolvedVideoEncoder::Custom(data) => data.command_name.clone(),
+        ffmpegfreeui_rs_core::encoder::ResolvedVideoEncoder::Builtin(data) => {
+            data.command_name.clone()
+        }
+        ffmpegfreeui_rs_core::encoder::ResolvedVideoEncoder::Custom(data) => {
+            data.command_name.clone()
+        }
     };
     (display, command)
 }
@@ -766,9 +770,9 @@ mod tests {
 
     #[test]
     fn renders_quality_labels_and_info_icons() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-quality-labels-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-labels-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
@@ -818,9 +822,9 @@ mod tests {
 
     #[test]
     fn renders_quality_page_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-quality-page-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-page-ui-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();

@@ -1,6 +1,6 @@
 //! 扫描方式弹窗（yadif/bwdif/tinterlace/fieldmatch/IVTC 等 14 种固定串）。
 
-use freefui_core::preset::{PresetV6, ScanMethod};
+use ffmpegfreeui_rs_core::preset::{PresetV6, ScanMethod};
 
 use crate::widgets;
 

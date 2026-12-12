@@ -4,7 +4,7 @@
 # 用法：
 #   scripts/verify-cli.sh [产物目录]     # 默认 artifacts/verification/cli
 #
-# 依赖：本机可构建 freefui-app、DISPLAY 可用（单实例需要真实窗口进程）、ffprobe 无要求。
+# 依赖：本机可构建 ffmpegfreeui-rs-app、DISPLAY 可用（单实例需要真实窗口进程）、ffprobe 无要求。
 # 全部断言通过时退出码 0，并打印 PASS 摘要；失败时打印 FAIL 并返回非 0。
 set -euo pipefail
 
@@ -14,8 +14,8 @@ cd "$ROOT"
 export DISPLAY="${DISPLAY:-:0}"
 
 BIN="$ROOT/target/debug/ffmpegfreeui-rs"
-SAMPLE="${FREEFUI_TEST_MEDIA:-$ROOT/test-media/sample.mkv}"
-SOCKET="/tmp/freefui-$(id -u).sock"
+SAMPLE="${FFMPEGFREEUI_RS_TEST_MEDIA:-$ROOT/test-media/sample.mkv}"
+SOCKET="/tmp/ffmpegfreeui-rs-$(id -u).sock"
 PASS=0
 FAIL=0
 
@@ -30,16 +30,16 @@ note "清理产物与 ffmpeg 构建"
 rm -rf "$ARTIFACTS"
 mkdir -p "$ARTIFACTS"
 rm -f "$SOCKET"
-"$ROOT/scripts/cargo.sh" build -p freefui-app >"$ARTIFACTS/build.log" 2>&1
+"$ROOT/scripts/cargo.sh" build -p ffmpegfreeui-rs-app >"$ARTIFACTS/build.log" 2>&1
 [ -x "$BIN" ] || { echo "未找到 ffmpegfreeui-rs 可执行文件：$BIN" >&2; exit 1; }
-ok "构建 freefui-app"
+ok "构建 ffmpegfreeui-rs-app"
 
 # ---------------------------------------------------------------------------
 # 1. --help / --version / 未知 --page 回退 / --screenshot
 # ---------------------------------------------------------------------------
 "$BIN" --help >"$ARTIFACTS/help.txt" 2>&1
 expect_grep "$ARTIFACTS/help.txt" '3FUI 兼容启动参数' "--help 输出 3FUI 启动参数说明"
-expect_grep "$ARTIFACTS/help.txt" 'FREEFUI_SOCKET_PATH' "--help 输出单实例环境变量说明"
+expect_grep "$ARTIFACTS/help.txt" 'FFMPEGFREEUI_RS_SOCKET_PATH' "--help 输出单实例环境变量说明"
 "$BIN" --version >"$ARTIFACTS/version.txt" 2>&1
 expect_grep "$ARTIFACTS/version.txt" 'ffmpegfreeui-rs [0-9]+\.[0-9]+\.[0-9]+' "--version 输出版本号"
 
@@ -100,9 +100,9 @@ rm -f "$SOCKET"
 # ---------------------------------------------------------------------------
 # 4. 环境变量禁用开关
 # ---------------------------------------------------------------------------
-FREEFUI_NO_SINGLE_INSTANCE=1 "$BIN" --screenshot "$ARTIFACTS/env-flags.png" \
+FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE=1 "$BIN" --screenshot "$ARTIFACTS/env-flags.png" \
   --data-dir "$ARTIFACTS/data-env" >"$ARTIFACTS/env-flags.log" 2>&1
-[ -s "$ARTIFACTS/env-flags.png" ] && ok "FREEFUI_NO_SINGLE_INSTANCE 开关下可启动" || bad "环境变量开关启动失败"
+[ -s "$ARTIFACTS/env-flags.png" ] && ok "FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE 开关下可启动" || bad "环境变量开关启动失败"
 
 # ---------------------------------------------------------------------------
 # 汇总

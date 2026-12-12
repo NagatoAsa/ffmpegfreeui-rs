@@ -1,7 +1,8 @@
 //! 编码队列持久化：检查点 + 增量 journal v2（兼容旧版全量 JSON）。
 //!
 //! 行为参考 3FUI 6.6.0/6.6.1 队列持久化（MIT，行为参考、Rust 独立实现），但**不读写上游
-//! 行格式**；本模块使用自有英文 schema（`FREEFUI Queue Journal v1`）：
+//! 行格式**；本模块使用自有英文 schema（`FFMPEGFREEUI-RS Queue Journal v1`），读取时兼容
+//! **以 `Queue Journal v1` 结尾**的历史首行（旧品牌前缀的旧文件仍可恢复）：
 //!
 //! 文件格式（`<数据目录>/QueueTasks.json`，UTF-8 无 BOM、`LF` 换行）：
 //! 1. 首行 ASCII 格式标识 [`JOURNAL_FORMAT_LINE`]；
@@ -27,6 +28,8 @@
 //! - 主文件缺失/损坏/序号异常时回退 `.bak`；坏文件归档为 `<文件>.corrupt-<Unix 毫秒>-<序号>`
 //!   （保留原始数据）后继续；
 //! - 旧版全量 JSON（首行不是标识）按 [`QueueFile`] 读取兼容，下次保存自动重建为 journal；
+//! - 历史 journal 首行只要以 `Queue Journal v1` 结尾即按 journal 读取（旧品牌前缀文件可恢复），
+//!   下次保存自动改写为 [`JOURNAL_FORMAT_LINE`]；
 //! - 读取前清理文件边界 NUL/空白（断电/NUL 填充场景）并兼容 BOM；校验任务 ID 非空且不重复、
 //!   增量序号连续、`order` 为当前任务集合的合法排列；
 //! - 两份都存在但都无效 → 全部归档，返回 [`PersistError::Archived`] 聚合中文错误，
@@ -72,7 +75,17 @@ pub const QUEUE_BACKUP_SUFFIX: &str = ".bak";
 pub const QUEUE_FILE_VERSION: u32 = 1;
 
 /// v2 journal 首行格式标识（本项目自有英文 schema，**不是** 3FUI 上游标识）。
-pub const JOURNAL_FORMAT_LINE: &str = "FREEFUI Queue Journal v1";
+pub const JOURNAL_FORMAT_LINE: &str = "FFMPEGFREEUI-RS Queue Journal v1";
+
+/// v1 journal 首行通用后缀：历史文件可能带不同品牌前缀，**读取兼容**只看该后缀，
+/// 写入始终使用 [`JOURNAL_FORMAT_LINE`]。
+const JOURNAL_MARKER_SUFFIX: &str = "Queue Journal v1";
+
+/// 首行是否为 v1 journal 标识（接受任意品牌前缀、以 `Queue Journal v1` 结尾；容忍行尾 `\r`）。
+fn is_journal_marker(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.ends_with(JOURNAL_MARKER_SUFFIX.as_bytes())
+}
 
 /// journal 检查点/增量体的 schema 版本（首行标识已含 v1，body 再写一次便于独立校验）。
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -617,16 +630,18 @@ fn try_read_queue_file(path: &Path) -> Result<CandidateFile, PersistError> {
     Ok(CandidateFile::Legacy(file))
 }
 
-/// 识别 v2 journal 首行标识，返回从标识开始的切片（容忍 BOM/首部 NUL/空白填充）。
+/// 识别 v2 journal 首行标识，返回从首行标识开始的切片（容忍 BOM/首部 NUL/空白填充）。
+///
+/// 首行只要求以 [`JOURNAL_MARKER_SUFFIX`] 结尾：历史文件即使带旧品牌前缀也能恢复；
+/// 写入仍使用 [`JOURNAL_FORMAT_LINE`]。
 fn journal_payload(bytes: &[u8]) -> Option<&[u8]> {
     let bytes = strip_utf8_bom_bytes(bytes);
     let bytes = trim_leading_noise(bytes);
-    let rest = bytes.strip_prefix(JOURNAL_FORMAT_LINE.as_bytes())?;
-    if rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n") {
-        Some(bytes)
-    } else {
-        None
-    }
+    let marker_end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(bytes.len());
+    is_journal_marker(&bytes[..marker_end]).then_some(bytes)
 }
 
 /// 按 `\n` 切分 journal，返回 `(去掉行尾 \r 的行, 是否有换行提交标记)`。
@@ -669,7 +684,7 @@ fn parse_journal(bytes: &[u8]) -> Result<JournalContents, String> {
     let Some((marker, _)) = lines.next() else {
         return Err("journal 为空".to_owned());
     };
-    if marker != JOURNAL_FORMAT_LINE.as_bytes() {
+    if !is_journal_marker(marker) {
         return Err(format!(
             "首行格式标识不匹配：{}",
             String::from_utf8_lossy(marker)
@@ -1172,6 +1187,8 @@ fn journal_file_matches(path: &Path, expected_len: u64, state: &JournalState) ->
     let Some(marker_end) = head.iter().position(|byte| *byte == b'\n') else {
         return false;
     };
+    // 这里严格要求**当前**标识：历史首行文件在首次保存时头不匹配 → 重建检查点，
+    // 从而自然升级为 [`JOURNAL_FORMAT_LINE`]。
     if &head[..marker_end] != JOURNAL_FORMAT_LINE.as_bytes() {
         return false;
     }
@@ -1624,7 +1641,7 @@ mod tests {
                 .expect("系统时间早于 UNIX_EPOCH")
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "freefui-queue-persist-{tag}-{}-{nanos}-{}",
+                "ffmpegfreeui-rs-queue-persist-{tag}-{}-{nanos}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1801,6 +1818,17 @@ mod tests {
             .collect()
     }
 
+    /// 用给定首行替换 journal 标识行（保留其余字节，用于构造历史/非法首行）。
+    fn journal_with_first_line(bytes: &[u8], first_line: &str) -> Vec<u8> {
+        let newline = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("journal 标识行必须有换行");
+        let mut replaced = first_line.as_bytes().to_vec();
+        replaced.extend_from_slice(&bytes[newline..]);
+        replaced
+    }
+
     /// 解析 journal 首行标识 + 检查点头（断言格式）。
     fn parsed_journal_header(path: &Path) -> JournalCheckpointHeader {
         let lines = journal_text_lines(path);
@@ -1826,15 +1854,15 @@ mod tests {
 
     #[test]
     fn queue_file_path_uses_data_root() {
-        let data = DataPaths::from_root("/tmp/freefui 数据目录");
+        let data = DataPaths::from_root("/tmp/ffmpegfreeui-rs 数据目录");
         let main = queue_file_path(&data);
         assert_eq!(
             main,
-            PathBuf::from("/tmp/freefui 数据目录").join(QUEUE_FILE_NAME)
+            PathBuf::from("/tmp/ffmpegfreeui-rs 数据目录").join(QUEUE_FILE_NAME)
         );
         assert_eq!(
             queue_backup_path(&main),
-            PathBuf::from("/tmp/freefui 数据目录")
+            PathBuf::from("/tmp/ffmpegfreeui-rs 数据目录")
                 .join(format!("{QUEUE_FILE_NAME}{QUEUE_BACKUP_SUFFIX}")),
             "备份路径 = 主文件 + .bak（3FUI 6.6.0 `持久化备份路径`）"
         );
@@ -2554,6 +2582,79 @@ mod tests {
             load(&path).expect("加载").expect("文件存在").tasks,
             file.tasks
         );
+    }
+
+    #[test]
+    fn journal_marker_is_new_brand_and_accepts_legacy_suffix() {
+        assert_eq!(
+            JOURNAL_FORMAT_LINE, "FFMPEGFREEUI-RS Queue Journal v1",
+            "写入标识必须使用当前品牌"
+        );
+        assert!(is_journal_marker(JOURNAL_FORMAT_LINE.as_bytes()));
+        // 读取兼容：任意品牌前缀 + 通用后缀（构造历史文件时使用中性 legacy 标记）。
+        assert!(is_journal_marker(b"LEGACY Queue Journal v1"));
+        assert!(is_journal_marker(b"LEGACY Queue Journal v1\r"));
+        assert!(!is_journal_marker(b"NOT-A-JOURNAL"));
+        assert!(!is_journal_marker(b"LEGACY Queue Journal v2"));
+        assert!(!is_journal_marker(b"legacy queue journal v1"));
+    }
+
+    #[test]
+    fn journal_legacy_marker_is_read_and_upgraded_on_next_save() {
+        let dir = TempDir::new("journal-legacy-marker");
+        let path = dir.file();
+        let backup = queue_backup_path(&path);
+        let file = QueueFile::from_tasks(&[sample_preset_task()]);
+        let checkpoint = encode_checkpoint(&file, 1).expect("编码检查点");
+        let legacy = journal_with_first_line(&checkpoint, "LEGACY Queue Journal v1");
+        fs::write(&path, &legacy).expect("写历史首行主文件");
+        fs::write(&backup, &legacy).expect("写历史首行备份");
+
+        let loaded = load(&path)
+            .expect("历史首行 journal 应可加载")
+            .expect("文件存在");
+        assert_eq!(loaded, file, "历史首行 journal 内容逐字段兼容");
+        assert!(
+            fs::read_to_string(&path)
+                .expect("读取")
+                .starts_with("LEGACY Queue Journal v1"),
+            "加载不得改写历史首行"
+        );
+
+        save(&path, &loaded).expect("历史首行后保存应升级标识");
+        for target in [&path, &backup] {
+            let lines = journal_text_lines(target);
+            assert_eq!(
+                lines.first().map(String::as_str),
+                Some(JOURNAL_FORMAT_LINE),
+                "保存后首行必须升级为当前标识：{}",
+                target.display()
+            );
+        }
+        assert_eq!(
+            load(&path).expect("加载").expect("文件存在").tasks,
+            file.tasks
+        );
+    }
+
+    #[test]
+    fn journal_unknown_first_line_is_rejected_and_archived() {
+        let dir = TempDir::new("journal-unknown-marker");
+        let path = dir.file();
+        let backup = queue_backup_path(&path);
+        let file = QueueFile::from_tasks(&[sample_preset_task()]);
+        let checkpoint = encode_checkpoint(&file, 1).expect("编码检查点");
+        fs::write(&path, journal_with_first_line(&checkpoint, "NOT-A-JOURNAL"))
+            .expect("写非法首行 journal");
+
+        let error = load(&path).expect_err("首行不匹配必须拒绝");
+        assert!(
+            matches!(error, PersistError::Archived(_)),
+            "错误类型必须是已归档：{error:?}"
+        );
+        assert!(!path.exists(), "非法首行文件应归档移走");
+        assert!(!backup.exists(), "无备份时不得凭空创建备份");
+        assert_eq!(corrupt_archives(&dir).len(), 1);
     }
 
     #[test]

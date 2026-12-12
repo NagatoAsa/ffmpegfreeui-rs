@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::encoder::{find_video_encoder, ResolvedVideoEncoder};
+use ffmpegfreeui_rs_core::encoder::{find_video_encoder, ResolvedVideoEncoder};
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{format_number, parse_f64};
@@ -945,7 +945,7 @@ fn tick_labels(ui: &mut egui::Ui, theme: Theme, ticks: &[&str], height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn assert_option_list(options: &[&str], expected: &[&str]) {
         assert_eq!(options, expected);
@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn encoder_pixel_formats_follow_selected_encoder() {
         assert_eq!(encoder_pixel_formats(""), vec![String::new()]);
-        let data = freefui_core::encoder::video_encoders()
+        let data = ffmpegfreeui_rs_core::encoder::video_encoders()
             .iter()
             .find(|data| !data.pixel_formats.values.is_empty())
             .expect("视频编码器数据库应至少有一个带像素格式候选的编码器");
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn renders_color_page_preserves_values_when_gated() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-color-gate-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-color-gate-test")),
             Settings::default(),
         );
         state.preset.color_filter_choice.clear();
@@ -1244,7 +1244,7 @@ mod tests {
     #[test]
     fn renders_color_page_without_panic() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-color-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-color-ui-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
@@ -1294,7 +1294,7 @@ mod tests {
         assert_eq!(WATER_PROCESS_MODE, "选择操作方式");
 
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-color-labels-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-color-labels-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();

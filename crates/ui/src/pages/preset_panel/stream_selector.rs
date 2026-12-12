@@ -21,8 +21,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use freefui_core::preset::PresetV6;
-use freefui_core::probe::streams::{
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::probe::streams::{
     format_stream_item, parse_ffprobe_stream_output, parse_selection, StreamKind,
     StreamSelectorData,
 };
@@ -298,7 +298,7 @@ pub struct StreamSelectorState {
     pub checked: StreamSelection,
     /// Ready 数据是否已应用到当前勾选状态（避免每帧覆盖用户勾选）。
     pub data_applied: bool,
-    /// 演示数据是否已注入（`FREEFUI_STREAM_SELECTOR_DEMO=1` 只注入一次）。
+    /// 演示数据是否已注入（`FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1` 只注入一次）。
     pub demo_injected: bool,
 }
 
@@ -512,7 +512,7 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
     let mut reset = false;
 
     let window_response = egui::Window::new(STREAM_SELECTOR_TITLE)
-        .id(egui::Id::unique("freefui-stream-selector"))
+        .id(egui::Id::unique("ffmpegfreeui-rs-stream-selector"))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(true)
@@ -544,7 +544,7 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
                 .show(ui, |ui| {
                     ui.set_width(STREAM_SELECTOR_LIST_SIZE[0]);
                     egui::ScrollArea::vertical()
-                        .id_salt("freefui-stream-selector-list")
+                        .id_salt("ffmpegfreeui-rs-stream-selector-list")
                         .max_height(STREAM_SELECTOR_LIST_SIZE[1])
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -823,11 +823,13 @@ Input #0, matroska,webm, from '/media/samples/演示多轨媒体.mkv':
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn test_state() -> AppState {
         AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-stream-selector-ui-test")),
+            DataPaths::from_root(
+                std::env::temp_dir().join("ffmpegfreeui-rs-stream-selector-ui-test"),
+            ),
             Settings::default(),
         )
     }

@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::{AutoNamingOption, OutputFileParamUsage};
+use ffmpegfreeui_rs_core::preset::{AutoNamingOption, OutputFileParamUsage};
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::combo_labeled_field;
@@ -422,7 +422,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     #[test]
     fn auto_naming_labels_match_3fui_designer() {
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn renders_output_page_without_panic() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-output-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-output-ui-test")),
             Settings::default(),
         );
         state.preset.output_container = ".mp4".to_owned();

@@ -4,7 +4,7 @@
 //! `配置降噪参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`：
 //! 每种方式显示 3~4 条滑块行，标签原文、范围/默认值/步长/小数位均来自代码后置。
 
-use freefui_core::preset::{DenoiseMethod, PresetV6};
+use ffmpegfreeui_rs_core::preset::{DenoiseMethod, PresetV6};
 
 use crate::widgets::{self, ParamSliderSpec};
 
@@ -340,7 +340,7 @@ mod tests {
         }
         // 命令生成使用 3FUI 默认值，而不是缺省 ffmpeg 默认（nlmeans pc 不再为空）。
         switch_method(&mut preset, DenoiseMethod::Nlmeans);
-        let command = freefui_core::command::filters::denoise_filter(&preset)
+        let command = ffmpegfreeui_rs_core::command::filters::denoise_filter(&preset)
             .expect("nlmeans 方式应生成滤镜");
         assert_eq!(command, "nlmeans=s=1.0:p=7:pc=0:r=15");
     }

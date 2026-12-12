@@ -2,15 +2,15 @@
 
 //! L1 Linux 原生 GPU provider 的产品路径契约测试。
 //!
-//! 本文件作为独立集成测试编译 `freefui-platform` 时**不会启用 `cfg(test)`**，因此
+//! 本文件作为独立集成测试编译 `ffmpegfreeui-rs-platform` 时**不会启用 `cfg(test)`**，因此
 //! 验证的是真实产品代码：Linux 监控已不再通过 PATH 查找/启动 `nvidia-smi`。
 //! 无 GPU/容器环境下同样应安全降级（`GpuSnapshot::Unavailable`），不 panic。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use freefui_platform::gpu;
-use freefui_platform::monitor::{detect_gpus, Monitor};
+use ffmpegfreeui_rs_platform::gpu;
+use ffmpegfreeui_rs_platform::monitor::{detect_gpus, Monitor};
 
 /// 带自动清理的临时目录。
 struct TempDir {
@@ -24,7 +24,7 @@ impl TempDir {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "freefui-linux-gpu-contract-{tag}-{}-{stamp}",
+            "ffmpegfreeui-rs-linux-gpu-contract-{tag}-{}-{stamp}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);

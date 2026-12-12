@@ -8,11 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use freefui_core::tools::concat::{
+use ffmpegfreeui_rs_core::tools::concat::{
     build_concat_command, build_concat_list, check_consistency, new_concat_manifest_path,
     new_manifest_id, validate_concat_request,
 };
-use freefui_core::tools::tool_task_name;
+use ffmpegfreeui_rs_core::tools::tool_task_name;
 
 use crate::pages::tools::{
     editable_paths, host, path_row_with_picker, status_line, submit_queue_with_files,

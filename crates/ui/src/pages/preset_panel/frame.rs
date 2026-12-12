@@ -409,10 +409,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn test_state() -> AppState {
-        let root = std::env::temp_dir().join(format!("freefui-frame-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-frame-test-{}", std::process::id()));
         AppState::new(DataPaths::from_root(root), Settings::default())
     }
 

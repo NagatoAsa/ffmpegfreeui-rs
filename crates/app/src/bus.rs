@@ -13,7 +13,7 @@
 
 use crossbeam_channel::{Receiver, Sender};
 
-use freefui_core::queue::QueueEvent;
+use ffmpegfreeui_rs_core::queue::QueueEvent;
 
 use crate::cli::StartupArgs;
 

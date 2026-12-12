@@ -2,7 +2,7 @@
 //!
 //! 覆盖：混流 `mux`、合并 `concat`、抽流 `extract`、质量评测 `quality`、
 //! 比特率可视化 `bitrate`、Whisper 字幕生成 `whisper`。
-//! 纯逻辑层：只构造命令参数、解析工具输出，不启动进程（进程由 `freefui_platform`
+//! 纯逻辑层：只构造命令参数、解析工具输出，不启动进程（进程由 `ffmpegfreeui_rs_platform`
 //! 提供），便于单测与 UI 复用。
 //!
 //! 命令表示：所有构造器返回 [`ToolCommand`]（可执行程序 + argv + 显示文本 + 输出路径），

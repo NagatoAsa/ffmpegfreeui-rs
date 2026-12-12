@@ -18,7 +18,7 @@ echo "[e2e] 清理旧自检产物：$ARTIFACTS"
 rm -rf "$ARTIFACTS"
 
 echo "[e2e] 运行 ffmpegfreeui-rs --self-test（无窗口，真实 ffmpeg）..."
-"$ROOT/scripts/cargo.sh" run -q -p freefui-app -- --self-test "$ARTIFACTS"
+"$ROOT/scripts/cargo.sh" run -q -p ffmpegfreeui-rs-app -- --self-test "$ARTIFACTS"
 
 REPORT="$ARTIFACTS/self-test-report.json"
 if [ ! -f "$REPORT" ]; then

@@ -5,7 +5,7 @@
 //!   主题/缩放/动画立即重新应用（System 读取 egui 系统主题信号）；标题栏状态每帧读取设置。
 //! - **自动保存与运行时重载**：任一控件变化后 1.2 秒静默期结束自动发送
 //!   [`UiCommand::SaveSettings`]（应用层原子写入 Settings.json），页脚也提供「立即保存」；
-//!   保存前执行 [`freefui_core::settings::Settings::validate_and_fix`] 修正非法路径/并发/
+//!   保存前执行 [`ffmpegfreeui_rs_core::settings::Settings::validate_and_fix`] 修正非法路径/并发/
 //!   刷新间隔/日志保留档位；保存成功后 `ui::app` 调用
 //!   [`reload_queue_settings`]，经全局队列桥把设置下发给 `QueueWiring::reload_settings`
 //!   （队列引擎/日志无需重启即时生效，审计 D-16）。
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use freefui_core::settings::{
+use ffmpegfreeui_rs_core::settings::{
     CustomVideoEncoder, FailedOutputDelete, LinuxBackend, PanelResetOnReturn, Settings,
     SystemStateWhileRunning, TaskNameObfuscation, ThemeMode, WindowChromeMode,
     QUEUE_LOG_KEEP_OPTIONS, QUEUE_PROGRESS_LOG_KEEP_OPTIONS, QUEUE_REFRESH_INTERVAL_OPTIONS_MS,
@@ -39,7 +39,7 @@ use crate::widgets::{self, ListAction, RowLabel};
 /// 改动后自动保存的静默期（秒）。
 const AUTOSAVE_DELAY: f64 = 1.2;
 /// 脏标记在 egui 临时数据中的键。
-const DIRTY_KEY: &str = "freefui-settings-dirty-since";
+const DIRTY_KEY: &str = "ffmpegfreeui-rs-settings-dirty-since";
 
 /// 主题模式三档（无括号说明）。
 const THEME_MODE_OPTIONS: [(ThemeMode, &str); 3] = [
@@ -634,7 +634,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
             ui,
             "自动（推荐）：统一使用自绘标题栏，与软件深色视觉风格一致。\
              选择「系统标题栏」时由桌面环境绘制标题栏。\
-             也可用环境变量 FREEFUI_WINDOW_CHROME=system|custom|auto 覆盖。\
+             也可用环境变量 FFMPEGFREEUI_RS_WINDOW_CHROME=system|custom|auto 覆盖。\
              窗口边框修改需重启后生效。",
             state.theme.text_weak,
             state.theme.font_small,
@@ -672,7 +672,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
             ui,
             "Wayland 原生模式不支持「从文件管理器拖拽文件到窗口」（winit 0.30 的后端限制），\
              可用准备文件页的「浏览文件…/浏览文件夹…/粘贴路径」，或选择 X11 后端后重启以启用拖拽。\
-             也可用环境变量 FREEFUI_BACKEND=x11|wayland|auto 覆盖；后端修改需重启后生效。",
+             也可用环境变量 FFMPEGFREEUI_RS_BACKEND=x11|wayland|auto 覆盖；后端修改需重启后生效。",
             state.theme.text_weak,
             state.theme.font_small,
         );
@@ -1163,7 +1163,7 @@ fn render_advanced(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         }
         widgets::wrapped_label(
             ui,
-            "数据目录由 --data-dir 或 FREEFUI_DATA_DIR 决定（默认：可执行文件目录/data）；\
+            "数据目录由 --data-dir 或 FFMPEGFREEUI_RS_DATA_DIR 决定（默认：可执行文件目录/data）；\
              更换目录需重启应用。",
             state.theme.text_weak,
             state.theme.font_small,
@@ -1342,12 +1342,14 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
     use std::path::PathBuf;
 
     fn test_state(tag: &str) -> AppState {
-        let root: PathBuf =
-            std::env::temp_dir().join(format!("freefui-settings-ui-{}-{tag}", std::process::id()));
+        let root: PathBuf = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-settings-ui-{}-{tag}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         AppState::new(DataPaths::from_root(root), Settings::default())
     }
@@ -1451,7 +1453,7 @@ mod tests {
         let (state, texts) = render_settings_texts(SettingsPage::Interface, |_| {});
         assert_eq!(
             state.settings.ui.theme,
-            freefui_core::settings::ThemeMode::Dark,
+            ffmpegfreeui_rs_core::settings::ThemeMode::Dark,
             "默认主题仍为深色"
         );
         assert_has_text(&texts, "深色模式");
@@ -1543,15 +1545,15 @@ mod tests {
         assert_has_text(&texts, "默认第一个页面");
         assert_eq!(
             state.settings.behavior.system_state_while_running,
-            freefui_core::settings::SystemStateWhileRunning::PreventSleep
+            ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::PreventSleep
         );
         assert_eq!(
             state.settings.behavior.reset_panel_on_return,
-            freefui_core::settings::PanelResetOnReturn::KeepCurrent
+            ffmpegfreeui_rs_core::settings::PanelResetOnReturn::KeepCurrent
         );
         assert_eq!(
             state.settings.behavior.task_name_obfuscation,
-            freefui_core::settings::TaskNameObfuscation::None
+            ffmpegfreeui_rs_core::settings::TaskNameObfuscation::None
         );
         assert!(
             !state
@@ -1563,11 +1565,11 @@ mod tests {
         // 非默认值应显示 3FUI 候选文案（顺序：默认 → 非默认）。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |state| {
             state.settings.behavior.system_state_while_running =
-                freefui_core::settings::SystemStateWhileRunning::PreventDisplaySleep;
+                ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::PreventDisplaySleep;
             state.settings.behavior.reset_panel_on_return =
-                freefui_core::settings::PanelResetOnReturn::Overview;
+                ffmpegfreeui_rs_core::settings::PanelResetOnReturn::Overview;
             state.settings.behavior.task_name_obfuscation =
-                freefui_core::settings::TaskNameObfuscation::Huaqiang;
+                ffmpegfreeui_rs_core::settings::TaskNameObfuscation::Huaqiang;
             state
                 .settings
                 .behavior
@@ -1720,7 +1722,7 @@ mod tests {
         assert!(state.settings.behavior.play_finished_sound);
         assert_eq!(
             state.settings.behavior.failed_output_delete,
-            freefui_core::settings::FailedOutputDelete::RecycleBin
+            ffmpegfreeui_rs_core::settings::FailedOutputDelete::RecycleBin
         );
         // 旧 bool 开关的 UI 与「日志保留条数拖动」不应再出现；新进度日志下拉可以包含该词。
         assert!(!texts.iter().any(|text| text.contains("失败时删除输出")));
@@ -1869,7 +1871,7 @@ mod tests {
         settings.queue.log_performance = false;
         settings.queue.refresh_interval_ms = 3000;
         settings.behavior.failed_output_delete =
-            freefui_core::settings::FailedOutputDelete::DoNothing;
+            ffmpegfreeui_rs_core::settings::FailedOutputDelete::DoNothing;
         settings.behavior.play_finished_sound = false;
 
         let bridge: Arc<dyn QueueBridge> = recording.clone();

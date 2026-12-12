@@ -5,24 +5,24 @@
 //! - `#[ignore]` 测试 `real_command_display_matches_execution`：真实 ffmpeg 执行
 //!   `generate_plan` 生成的命令，**把 `display_plan` 文本原样交给 `bash -c`**（模拟
 //!   "复制命令行粘贴到终端"），验证可执行、输出文件存在且可被 ffprobe 读取。
-//!   运行：`scripts/cargo.sh test -p freefui-platform --test acceptance_roundtrip -- --ignored --nocapture`
+//!   运行：`scripts/cargo.sh test -p ffmpegfreeui-rs-platform --test acceptance_roundtrip -- --ignored --nocapture`
 //!
 //! 这是独立验收测试（不改任何 owner 的源码），仅使用 core/platform 公开 API。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use freefui_core::command::{display_plan, generate_plan, ProcessProgram};
-use freefui_core::encoder::{
+use ffmpegfreeui_rs_core::command::{display_plan, generate_plan, ProcessProgram};
+use ffmpegfreeui_rs_core::encoder::{
     audio_encoders, find_audio_encoder, find_video_encoder, normalize_extension,
     resolve_audio_private_id, video_encoders,
 };
-use freefui_core::preset::io::PresetIo;
-use freefui_core::preset::normalize::normalize;
-use freefui_core::preset::{
+use ffmpegfreeui_rs_core::preset::io::PresetIo;
+use ffmpegfreeui_rs_core::preset::normalize::normalize;
+use ffmpegfreeui_rs_core::preset::{
     builtin::builtin_presets, AutoNamingOption, PresetV6, QualityControlMode, VideoEncoderType,
 };
-use freefui_platform::ffmpeg::{
+use ffmpegfreeui_rs_platform::ffmpeg::{
     resolve as resolve_ffmpeg, FfmpegCapabilities, FfmpegPaths, PathSettings,
 };
 
@@ -192,7 +192,7 @@ fn builtin_presets_are_complete_and_normalize_idempotently() {
 
 #[test]
 fn preset_store_save_edit_export_import_roundtrip() {
-    use freefui_core::preset::io::PresetStore;
+    use ffmpegfreeui_rs_core::preset::io::PresetStore;
 
     let work = TempWorkDir::new();
     let store = PresetStore::from_data_dir(work.path().join("data"));
@@ -263,7 +263,7 @@ impl TempWorkDir {
             .map(|duration| duration.subsec_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "freefui-accept-{}-{unique}/验收 目录",
+            "ffmpegfreeui-rs-accept-{}-{unique}/验收 目录",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("创建验收临时目录失败");
@@ -474,7 +474,7 @@ fn real_command_display_matches_execution() {
     let Some(paths) = resolve_programs() else {
         return;
     };
-    let caps = freefui_platform::ffmpeg::probe(&paths).expect("真实能力探测失败");
+    let caps = ffmpegfreeui_rs_platform::ffmpeg::probe(&paths).expect("真实能力探测失败");
     let work = TempWorkDir::new();
     let input = work.file("输入 素材.mkv");
     create_input(&paths.ffmpeg, &input).expect("生成测试素材失败");

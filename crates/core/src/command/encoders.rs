@@ -377,7 +377,7 @@ pub fn second_pass_args(
 }
 
 /// 二次编码日志路径（VB `生成二次编码日志路径`）：
-/// `输入目录/freefui-passlog-<输入词干>-<sha256(input|output) 前 6 字节 hex>`，
+/// `输入目录/ffmpegfreeui-rs-passlog-<输入词干>-<sha256(input|output) 前 6 字节 hex>`，
 /// 输入为空或占位符时退化为当前目录相对名（无目录/词干）。
 pub fn passlog_path(input: &Path, output: &Path) -> String {
     let source = input.to_string_lossy().into_owned();
@@ -385,7 +385,7 @@ pub fn passlog_path(input: &Path, output: &Path) -> String {
     let token = sha256_short_token(&format!("{source}|{target}"));
     let source = source.trim();
     if source.is_empty() || (source.starts_with('<') && source.ends_with('>')) {
-        return format!("freefui-passlog-{token}");
+        return format!("ffmpegfreeui-rs-passlog-{token}");
     }
     let directory = path_directory_keep_separator(source);
     let directory = if directory.is_empty() {
@@ -397,7 +397,7 @@ pub fn passlog_path(input: &Path, output: &Path) -> String {
     };
     let mut base_name = path_file_stem_keep_separator(source);
     base_name = sanitize_passlog_file_name(&base_name);
-    let file_name = format!("freefui-passlog-{base_name}-{token}");
+    let file_name = format!("ffmpegfreeui-rs-passlog-{base_name}-{token}");
     if directory.is_empty() {
         file_name
     } else {
@@ -1258,7 +1258,7 @@ mod tests {
         );
         let path = &quoted[1..quoted.len() - 1];
         assert!(
-            path.starts_with("/videos/freefui-passlog-输入 测试-"),
+            path.starts_with("/videos/ffmpegfreeui-rs-passlog-输入 测试-"),
             "passlog 路径形状不符: {path}"
         );
         let token = path.rsplit('-').next().unwrap();
@@ -1301,7 +1301,7 @@ mod tests {
             CommandStage::TwoPassFirst,
         );
         let quoted = placeholder[1].strip_prefix("-passlogfile ").unwrap();
-        assert!(quoted.starts_with("\"freefui-passlog-"));
+        assert!(quoted.starts_with("\"ffmpegfreeui-rs-passlog-"));
         assert!(quoted.ends_with('"'));
 
         // 文件名非法字符替换为下划线。
@@ -1312,7 +1312,7 @@ mod tests {
             CommandStage::TwoPassFirst,
         );
         assert!(
-            sanitized[1].contains("freefui-passlog-a_b_-"),
+            sanitized[1].contains("ffmpegfreeui-rs-passlog-a_b_-"),
             "非法字符应替换: {}",
             sanitized[1]
         );

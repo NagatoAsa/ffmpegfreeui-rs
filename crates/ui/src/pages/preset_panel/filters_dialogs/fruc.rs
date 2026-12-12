@@ -2,7 +2,7 @@
 //!
 //! 选项/文案逐字对齐 3FUI `Form_v6_参数面板_插帧_NV_FRUC.Designer.vb`。
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 

@@ -4,7 +4,7 @@
 //! 断言退出码、输出存在性与 ffprobe 可见的关键参数（时长/分辨率/流数/章节/附件）。
 //!
 //! 环境变量：
-//! - `FREEFUI_TEST_FFMPEG=1`：强制要求本机 ffmpeg 可用（缺失则测试失败）；
+//! - `FFMPEGFREEUI_RS_TEST_FFMPEG=1`：强制要求本机 ffmpeg 可用（缺失则测试失败）；
 //! - 未设置且找不到 ffmpeg / 所需编码器缺失：测试打印原因并跳过（返回成功）。
 
 #![allow(clippy::field_reassign_with_default)] // 测试预设构造时逐个设置字段更直观
@@ -14,15 +14,15 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use freefui_core::command::{generate_plan, CommandPlan, GeneratedStage, ProcessProgram};
-use freefui_core::preset::{
+use ffmpegfreeui_rs_core::command::{generate_plan, CommandPlan, GeneratedStage, ProcessProgram};
+use ffmpegfreeui_rs_core::preset::{
     AttachmentItem, AttachmentOption, AttachmentType, ChapterOption, ChapterSource, CommandStage,
     EditMethod, FilterIdentifier, FilterOrderItem, FilterStreamType, MetadataItem, MetadataOption,
     OutputFileParamUsage, PresetV6, QualityControlMode, SubtitleBurnFilter, SubtitleFormat,
     SubtitleSource, VideoEncoderType,
 };
 
-const FORCE_ENV: &str = "FREEFUI_TEST_FFMPEG";
+const FORCE_ENV: &str = "FFMPEGFREEUI_RS_TEST_FFMPEG";
 const VIDEO_ENCODER: &str = "libsvtav1";
 const AUDIO_ENCODER_ID: &str = "aac.native";
 
@@ -36,7 +36,7 @@ impl TempDir {
             .expect("系统时间早于 UNIX_EPOCH")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "freefui-exec-{tag}-{}-{nanos}-{}",
+            "ffmpegfreeui-rs-exec-{tag}-{}-{nanos}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -62,7 +62,9 @@ fn forced() -> bool {
 }
 
 fn find_in_path(tool: &str) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os(format!("FREEFUI_{}_PATH", tool.to_uppercase())) {
+    if let Some(explicit) =
+        std::env::var_os(format!("FFMPEGFREEUI_RS_{}_PATH", tool.to_uppercase()))
+    {
         let path = PathBuf::from(explicit);
         if path.is_file() {
             return Some(path);
@@ -107,7 +109,7 @@ fn ffprobe() -> Option<PathBuf> {
     match tool("ffprobe") {
         Some(path) => Some(path),
         None => {
-            let message = "跳过：未找到 ffprobe（设置 FREEFUI_TEST_FFMPEG=1 可强制要求）";
+            let message = "跳过：未找到 ffprobe（设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 可强制要求）";
             if forced() {
                 panic!("{message}");
             }

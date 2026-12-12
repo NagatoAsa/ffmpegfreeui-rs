@@ -1,12 +1,12 @@
 //! 队列引擎的生产适配器（Task 22 / 计划 Task 31 接线）。
 //!
-//! `freefui_core::queue` 的调度引擎只定义**端口 trait**（`ProcessRunner`/`ChildHandle`/
+//! `ffmpegfreeui_rs_core::queue` 的调度引擎只定义**端口 trait**（`ProcessRunner`/`ChildHandle`/
 //! `PlanProvider`），不依赖 platform。本模块把 platform 的生产实现接上：
 //!
-//! 1. [`SystemProcessRunner`] 实现 `freefui_core::queue::ProcessRunner`：把 core 端口的
+//! 1. [`SystemProcessRunner`] 实现 `ffmpegfreeui_rs_core::queue::ProcessRunner`：把 core 端口的
 //!    `SpawnSpec` 映射为 `platform::process::SpawnSpec`，把 `platform::process::LineEvent`
 //!    转发/转换为 core 的 `LineEvent`，控制操作（暂停/恢复/终止/收尸）直接委托 platform；
-//! 2. [`CorePlanProvider`] 实现 `freefui_core::queue::PlanProvider`：`plan()` 调
+//! 2. [`CorePlanProvider`] 实现 `ffmpegfreeui_rs_core::queue::PlanProvider`：`plan()` 调
 //!    `core::command::generate_plan`，`probe_duration()` 调
 //!    `core::command::probe_duration_command`，并把 `command::GeneratedStage` 映射为
 //!    引擎端口 `queue::GeneratedStage`（补上 ffmpeg/ffprobe 绝对路径）。
@@ -14,15 +14,15 @@
 //! app 组装示例：
 //! ```no_run
 //! # use std::sync::Arc;
-//! # use freefui_core::settings::DataPaths;
-//! # use freefui_core::queue::EngineConfig;
-//! # use freefui_platform::ffmpeg::FfmpegPaths;
-//! # use freefui_platform::engine_adapter::{platform_planner, platform_runner};
+//! # use ffmpegfreeui_rs_core::settings::DataPaths;
+//! # use ffmpegfreeui_rs_core::queue::EngineConfig;
+//! # use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+//! # use ffmpegfreeui_rs_platform::engine_adapter::{platform_planner, platform_runner};
 //! # let paths = FfmpegPaths { ffmpeg: "/usr/bin/ffmpeg".into(), ffprobe: "/usr/bin/ffprobe".into(), ffplay: None };
 //! # let data = DataPaths::resolve(None);
 //! let config = EngineConfig::new(platform_runner(), platform_planner(&paths), data)
 //!     .with_programs(paths.ffmpeg.clone(), paths.ffprobe.clone());
-//! // let (commands, events) = freefui_core::queue::QueueEngine::start(config);
+//! // let (commands, events) = ffmpegfreeui_rs_core::queue::QueueEngine::start(config);
 //! ```
 
 use std::path::Path;
@@ -30,11 +30,11 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use freefui_core::command::{
+use ffmpegfreeui_rs_core::command::{
     generate_plan, probe_duration_command, GeneratedStage as CommandGeneratedStage, ProcessProgram,
 };
-use freefui_core::preset::PresetV6;
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::queue::{
     ChildHandle as QueueChildHandle, CommandPlan as QueueCommandPlan, ExitInfo as QueueExitInfo,
     GeneratedStage as QueueGeneratedStage, LineEvent as QueueLineEvent, PlanProvider,
     ProcessError as QueueProcessError, ProcessRunner as QueueProcessRunner,
@@ -67,7 +67,7 @@ pub fn platform_planner(paths: &FfmpegPaths) -> Arc<dyn PlanProvider> {
 
 /// 把 core 引擎端口的 `SpawnSpec` 适配到 platform 进程运行器。
 ///
-/// 直接为 [`SystemProcessRunner`] 实现 `freefui_core::queue::ProcessRunner`，
+/// 直接为 [`SystemProcessRunner`] 实现 `ffmpegfreeui_rs_core::queue::ProcessRunner`，
 /// app 侧可用 `Arc::new(SystemProcessRunner)` 或 [`platform_runner`]。
 impl QueueProcessRunner for SystemProcessRunner {
     fn spawn(&self, spec: QueueSpawnSpec) -> Result<Box<dyn QueueChildHandle>, QueueProcessError> {
@@ -231,7 +231,7 @@ fn forward_events(
         return (receiver, None);
     };
     let spawned = std::thread::Builder::new()
-        .name(format!("freefui-adapter-{stream}"))
+        .name(format!("ffmpegfreeui-rs-adapter-{stream}"))
         .spawn(move || {
             while let Ok(event) = source.recv() {
                 let converted = match event {
@@ -418,7 +418,7 @@ pub fn map_command_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::preset::{CommandStage, EditMethod, PresetV6};
+    use ffmpegfreeui_rs_core::preset::{CommandStage, EditMethod, PresetV6};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -645,10 +645,10 @@ mod tests {
     fn engine_config_accepts_adapter_ports() {
         // 真实 EngineConfig 组装：端口对象可直接放入配置（不启动引擎线程）。
         let provider = CorePlanProvider::from_programs("/usr/bin/ffmpeg", "/usr/bin/ffprobe");
-        let config = freefui_core::queue::EngineConfig::new(
+        let config = ffmpegfreeui_rs_core::queue::EngineConfig::new(
             platform_runner(),
             Arc::new(provider),
-            freefui_core::settings::DataPaths::resolve(None),
+            ffmpegfreeui_rs_core::settings::DataPaths::resolve(None),
         );
         assert_eq!(config.ffmpeg, PathBuf::from("ffmpeg"));
         // 端口 trait 对象可放入 Arc（EngineConfig 字段类型）。

@@ -702,7 +702,7 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "freefui-linux-gpu-{label}-{}-{stamp}",
+                "ffmpegfreeui-rs-linux-gpu-{label}-{}-{stamp}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);

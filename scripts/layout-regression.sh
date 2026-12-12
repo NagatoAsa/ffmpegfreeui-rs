@@ -13,5 +13,5 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-printf '\n==> 布局越界回归（freefui-ui --lib layout_probe）\n'
-./scripts/cargo.sh test -p freefui-ui --lib layout_probe -- --nocapture "$@"
+printf '\n==> 布局越界回归（ffmpegfreeui-rs-ui --lib layout_probe）\n'
+./scripts/cargo.sh test -p ffmpegfreeui-rs-ui --lib layout_probe -- --nocapture "$@"

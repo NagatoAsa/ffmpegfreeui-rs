@@ -692,7 +692,7 @@ fn temp_path_for(path: &Path, tag: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "freefui-temp".to_owned());
+        .unwrap_or_else(|| "ffmpegfreeui-rs-temp".to_owned());
     parent.join(format!(
         ".{file_name}.{tag}-{}-{}",
         std::process::id(),
@@ -772,7 +772,7 @@ mod tests {
             .expect("系统时间早于 UNIX_EPOCH")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "freefui-preset-{tag}-{}-{nanos}-{}",
+            "ffmpegfreeui-rs-preset-{tag}-{}-{nanos}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));

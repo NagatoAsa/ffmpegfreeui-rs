@@ -593,8 +593,10 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("freefui-task14-{}-{tag}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-task14-{}-{tag}-{id}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

@@ -6,7 +6,7 @@
 //! - 每个弹窗一个子模块（`frame_extract.rs` … `crop.rs`），导入 `show(ui, preset)`：
 //!   **直接在当前预设上修改**（3FUI 子窗体即时生效，无「应用/取消」，B-83）；
 //! - 页面（`frame.rs`）按钮调用 [`open`]，并在 `render` 末尾调用 [`show`]；
-//! - 状态存全局 `Mutex`（单窗口 UI；避免修改 `AppState`），支持 `FREEFUI_DIALOG_DEMO=<key>`
+//! - 状态存全局 `Mutex`（单窗口 UI；避免修改 `AppState`），支持 `FFMPEGFREEUI_RS_DIALOG_DEMO=<key>`
 //!   环境变量在截图/演示时自动打开指定弹窗（关闭后不重开）。
 //!
 //! 3FUI 对齐要点：
@@ -17,7 +17,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use eframe::egui;
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::state::AppState;
 use crate::theme;
@@ -124,7 +124,7 @@ impl FilterDialogKind {
         }
     }
 
-    /// `FREEFUI_DIALOG_DEMO` 环境变量使用的 key。
+    /// `FFMPEGFREEUI_RS_DIALOG_DEMO` 环境变量使用的 key。
     pub fn env_key(self) -> &'static str {
         match self {
             Self::FrameExtract => "frame_extract",
@@ -254,28 +254,31 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     let mut window_open = true;
     let mut close = false;
 
-    widgets::secondary_window(egui::Id::unique("freefui-filter-dialog"), kind.title())
-        .open(&mut window_open)
-        .resizable(true)
-        .default_size(kind.default_size())
-        .min_size(egui::vec2(kind.min_size()[0], kind.min_size()[1]))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("filter-dialog-scroll", kind.env_key()))
-                .max_height(kind.default_size()[1] - 110.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    show_dialog_body(kind, ui, &mut state.preset);
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if widgets::secondary_button(ui, kind.close_label()).clicked() {
-                    close = true;
-                }
+    widgets::secondary_window(
+        egui::Id::unique("ffmpegfreeui-rs-filter-dialog"),
+        kind.title(),
+    )
+    .open(&mut window_open)
+    .resizable(true)
+    .default_size(kind.default_size())
+    .min_size(egui::vec2(kind.min_size()[0], kind.min_size()[1]))
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .show(ctx, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("filter-dialog-scroll", kind.env_key()))
+            .max_height(kind.default_size()[1] - 110.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                show_dialog_body(kind, ui, &mut state.preset);
             });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if widgets::secondary_button(ui, kind.close_label()).clicked() {
+                close = true;
+            }
         });
+    });
 
     // 3FUI 子窗体即时生效：任何字段变化都立即写回当前预设（无「应用」按钮）。
     if state.preset != before {
@@ -289,7 +292,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-/// `FREEFUI_DIALOG_DEMO=<key>`：截图/演示时自动打开一次弹窗。
+/// `FFMPEGFREEUI_RS_DIALOG_DEMO=<key>`：截图/演示时自动打开一次弹窗。
 fn demo_inject(state: &mut AppState) {
     let Ok(mut guard) = dialog_state().lock() else {
         return;
@@ -298,7 +301,7 @@ fn demo_inject(state: &mut AppState) {
         return;
     }
     guard.demo_done = true;
-    let Ok(value) = std::env::var("FREEFUI_DIALOG_DEMO") else {
+    let Ok(value) = std::env::var("FFMPEGFREEUI_RS_DIALOG_DEMO") else {
         return;
     };
     if let Some(kind) = FilterDialogKind::from_env_key(&value) {
@@ -307,9 +310,9 @@ fn demo_inject(state: &mut AppState) {
     }
 }
 
-/// 演示/截图注入：给指定弹窗填入一组有代表性的启用参数（仅 `FREEFUI_DIALOG_DEMO` 路径使用）。
+/// 演示/截图注入：给指定弹窗填入一组有代表性的启用参数（仅 `FFMPEGFREEUI_RS_DIALOG_DEMO` 路径使用）。
 fn apply_demo_patch(kind: FilterDialogKind, preset: &mut PresetV6) {
-    use freefui_core::preset::{
+    use ffmpegfreeui_rs_core::preset::{
         DebandMethod, DenoiseMethod, FilmGrainMethod, FlipMirror, FlipRotation, ScanMethod,
         SharpenMethod, SrPanel, SubtitleAlignment, SubtitleBorderStyle, SubtitleBurnFilter,
         SubtitleFormat, SubtitleSource,
@@ -401,7 +404,7 @@ fn apply_demo_patch(kind: FilterDialogKind, preset: &mut PresetV6) {
             preset.video_flip_mirror = FlipMirror::Horizontal;
         }
         FilterDialogKind::BurnSubtitles => {
-            use freefui_core::preset::SubtitleColor;
+            use ffmpegfreeui_rs_core::preset::SubtitleColor;
             preset.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
             preset.subtitle_source = SubtitleSource::ExternalFile;
             preset.subtitle_external_file_name = "movie.zh.srt".to_owned();
@@ -683,33 +686,38 @@ mod tests {
                         .push(preset.video_sr_direct_panel.clone());
                 }
                 FilterDialogKind::Denoise => {
-                    preset.video_denoise_method = freefui_core::preset::DenoiseMethod::Nlmeans;
+                    preset.video_denoise_method =
+                        ffmpegfreeui_rs_core::preset::DenoiseMethod::Nlmeans;
                     preset.video_denoise_param1 = "4".to_owned();
                 }
                 FilterDialogKind::Sharpen => {
-                    preset.video_sharpen_method = freefui_core::preset::SharpenMethod::Unsharp;
+                    preset.video_sharpen_method =
+                        ffmpegfreeui_rs_core::preset::SharpenMethod::Unsharp;
                 }
                 FilterDialogKind::Grain => {
                     preset.video_film_grain_method =
-                        freefui_core::preset::FilmGrainMethod::NoiseLumaDynamic;
+                        ffmpegfreeui_rs_core::preset::FilmGrainMethod::NoiseLumaDynamic;
                 }
                 FilterDialogKind::Deband => {
-                    preset.video_deband_method = freefui_core::preset::DebandMethod::GradfunFast;
+                    preset.video_deband_method =
+                        ffmpegfreeui_rs_core::preset::DebandMethod::GradfunFast;
                 }
                 FilterDialogKind::Interlace => {
                     preset.video_scan_method =
-                        freefui_core::preset::ScanMethod::PalHighQualityDeinterlace;
+                        ffmpegfreeui_rs_core::preset::ScanMethod::PalHighQualityDeinterlace;
                 }
                 FilterDialogKind::Flip => {
-                    preset.video_flip_rotation = freefui_core::preset::FlipRotation::Clockwise180;
-                    preset.video_flip_mirror = freefui_core::preset::FlipMirror::Horizontal;
+                    preset.video_flip_rotation =
+                        ffmpegfreeui_rs_core::preset::FlipRotation::Clockwise180;
+                    preset.video_flip_mirror = ffmpegfreeui_rs_core::preset::FlipMirror::Horizontal;
                 }
                 FilterDialogKind::BurnSubtitles => {
                     preset.subtitle_burn_filter =
-                        freefui_core::preset::SubtitleBurnFilter::Subtitles;
-                    preset.subtitle_source = freefui_core::preset::SubtitleSource::ExternalFile;
+                        ffmpegfreeui_rs_core::preset::SubtitleBurnFilter::Subtitles;
+                    preset.subtitle_source =
+                        ffmpegfreeui_rs_core::preset::SubtitleSource::ExternalFile;
                     preset.subtitle_format_priority =
-                        vec![freefui_core::preset::SubtitleFormat::Srt];
+                        vec![ffmpegfreeui_rs_core::preset::SubtitleFormat::Srt];
                 }
                 FilterDialogKind::Crop => {
                     preset.video_resolution_crop_params = "1280:720:0:0".to_owned();
@@ -773,10 +781,10 @@ mod tests {
 
     #[test]
     fn dialog_window_renders_headless_with_secondary_style() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let root = std::env::temp_dir().join(format!(
-            "freefui-filter-dialog-window-test-{}",
+            "ffmpegfreeui-rs-filter-dialog-window-test-{}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());

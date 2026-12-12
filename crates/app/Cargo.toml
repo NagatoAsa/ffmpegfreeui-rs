@@ -1,5 +1,5 @@
 [package]
-name = "freefui-app"
+name = "ffmpegfreeui-rs-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,8 @@ name = "ffmpegfreeui-rs"
 path = "src/main.rs"
 
 [dependencies]
-freefui-core = { workspace = true }
-freefui-platform = { workspace = true }
-freefui-ui = { workspace = true }
+ffmpegfreeui-rs-core = { workspace = true }
+ffmpegfreeui-rs-platform = { workspace = true }
+ffmpegfreeui-rs-ui = { workspace = true }
 crossbeam-channel = { workspace = true }
 serde_json = { workspace = true }

@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use freefui_core::command::{generate_plan, CommandPlan, CommandStage};
-use freefui_core::preset::{
+use ffmpegfreeui_rs_core::command::{generate_plan, CommandPlan, CommandStage};
+use ffmpegfreeui_rs_core::preset::{
     AttachmentItem, AttachmentOption, AttachmentType, ChapterOption, ChapterSource,
     FilterIdentifier, FilterOrderItem, FilterStreamType, MetadataItem, MetadataOption,
     OutputFileParamUsage, PresetV6, QualityControlMode, SubtitleAlignment, SubtitleBorderStyle,
@@ -56,8 +56,8 @@ fn render_plan(plan: &CommandPlan) -> String {
             CommandStage::Unknown(_) => "未知",
         };
         let program = match stage.program {
-            freefui_core::command::ProcessProgram::Ffmpeg => "ffmpeg",
-            freefui_core::command::ProcessProgram::Ffprobe => "ffprobe",
+            ffmpegfreeui_rs_core::command::ProcessProgram::Ffmpeg => "ffmpeg",
+            ffmpegfreeui_rs_core::command::ProcessProgram::Ffprobe => "ffprobe",
         };
         out.push_str(&format!("== stage {index}: {stage_name} ({program}) ==\n"));
         out.push_str(&format!("needs_duration: {}\n", stage.needs_duration));

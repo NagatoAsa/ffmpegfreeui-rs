@@ -1,15 +1,17 @@
 //! AppEvent → UI 事件桥（Task 31/32）。
 //!
-//! `ui` crate 定义 [`freefui_ui::events::UiEventSink`]（UI 每帧 `try_recv` 轮询），
+//! `ui` crate 定义 [`ffmpegfreeui_rs_ui::events::UiEventSink`]（UI 每帧 `try_recv` 轮询），
 //! app 侧实现该 trait 并在启动 UI 前通过
-//! [`freefui_ui::events::install_ui_event_sink`] 注册。本模块同时保留 app 全局句柄，
+//! [`ffmpegfreeui_rs_ui::events::install_ui_event_sink`] 注册。本模块同时保留 app 全局句柄，
 //! 供事件转发线程把 `AppEvent` 子集推入（Notice / PanelPatch / StartupArgsReceived /
 //! ShutdownRequested；`Queue` 事件由队列页桥自行消费，不重复进 UI 事件队列）。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use freefui_ui::events::{AppUiEvent, PanelPatch as UiPanelPatch, UiEventSink, UiNoticeLevel};
+use ffmpegfreeui_rs_ui::events::{
+    AppUiEvent, PanelPatch as UiPanelPatch, UiEventSink, UiNoticeLevel,
+};
 
 use crate::bus::{AppEvent, NoticeLevel};
 use crate::cli::PanelPatch;
@@ -92,7 +94,7 @@ fn panel_patch_ui(patch: &PanelPatch) -> UiPanelPatch {
 /// app 全局 sink 句柄（事件转发线程用；安装时同步注册到 ui crate）。
 static GLOBAL_SINK: OnceLock<Arc<AppUiEventSink>> = OnceLock::new();
 
-/// 启动 UI 前安装全局 sink；同时注册到 `freefui_ui::events`（只能安装一次）。
+/// 启动 UI 前安装全局 sink；同时注册到 `ffmpegfreeui_rs_ui::events`（只能安装一次）。
 ///
 /// 返回错误时包含传入的 `Arc`（与 ui crate 的安装语义一致）。
 pub fn install_ui_event_sink(sink: Arc<AppUiEventSink>) -> Result<(), Arc<AppUiEventSink>> {
@@ -100,7 +102,7 @@ pub fn install_ui_event_sink(sink: Arc<AppUiEventSink>) -> Result<(), Arc<AppUiE
         return Err(sink);
     }
     let dynamic: Arc<dyn UiEventSink> = sink;
-    match freefui_ui::events::install_ui_event_sink(dynamic) {
+    match ffmpegfreeui_rs_ui::events::install_ui_event_sink(dynamic) {
         // ui 侧已安装（例如测试环境）：app 全局仍保留，视为成功/降级。
         Ok(()) | Err(_) => Ok(()),
     }
@@ -128,7 +130,7 @@ mod tests {
         sink.push_app_event(&AppEvent::ShutdownRequested);
         // Queue 事件不属于 UI sink 子集（由队列页桥/AppBus 消费）。
         sink.push_app_event(&AppEvent::Queue(
-            freefui_core::queue::QueueEvent::QueueChanged,
+            ffmpegfreeui_rs_core::queue::QueueEvent::QueueChanged,
         ));
         assert!(matches!(
             sink.try_recv(),

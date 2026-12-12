@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use freefui_core::settings::{CustomVideoEncoder, DataPaths, QueueSettings, Settings};
+use ffmpegfreeui_rs_core::settings::{CustomVideoEncoder, DataPaths, QueueSettings, Settings};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -13,7 +13,7 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
         .expect("系统时间早于 UNIX_EPOCH")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "freefui-settings-it-{tag}-{}-{nanos}",
+        "ffmpegfreeui-rs-settings-it-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建测试临时目录");

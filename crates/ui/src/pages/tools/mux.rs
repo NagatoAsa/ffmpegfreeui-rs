@@ -8,12 +8,12 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use freefui_core::probe::MediaInfo;
-use freefui_core::tools::mux::{
+use ffmpegfreeui_rs_core::probe::MediaInfo;
+use ffmpegfreeui_rs_core::tools::mux::{
     build_mux_command, default_stream_options, media_stream_tokens, validate_mux_inputs,
     MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind,
 };
-use freefui_core::tools::tool_task_name;
+use ffmpegfreeui_rs_core::tools::tool_task_name;
 
 use crate::pages::tools::{
     host, path_row_with_picker, status_line, submit_queue, take_dropped_paths,
@@ -532,7 +532,7 @@ mod tests {
             !inputs[0].video.is_empty() || !inputs[0].audio.is_empty(),
             "真实样本应至少含一条视频/音频流"
         );
-        let output = std::path::Path::new("/tmp/freefui-mux-preview.mkv");
+        let output = std::path::Path::new("/tmp/ffmpegfreeui-rs-mux-preview.mkv");
         let command = build_mux_command(&inputs, output, None, None, &MuxDefaults::default())
             .expect("应生成混流命令");
         assert!(

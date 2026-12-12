@@ -552,8 +552,10 @@ mod tests {
 
     #[test]
     fn whisper_validation_checks_paths_and_output_dir() {
-        let dir =
-            std::env::temp_dir().join(format!("freefui-whisper-validate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-whisper-validate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let input = dir.join("in.mkv");
         let model = dir.join("ggml.bin");

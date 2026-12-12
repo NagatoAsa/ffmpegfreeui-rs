@@ -183,7 +183,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "freefui-cache".to_owned());
+        .unwrap_or_else(|| "ffmpegfreeui-rs-cache".to_owned());
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
     let result = (|| {
         let mut file = fs::File::create(&temp_path)?;

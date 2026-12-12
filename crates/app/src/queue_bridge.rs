@@ -1,6 +1,6 @@
 //! 队列页 UI 桥实现（Task 31a / 24）。
 //!
-//! 实现 `freefui_ui::pages::queue::QueueBridge`：
+//! 实现 `ffmpegfreeui_rs_ui::pages::queue::QueueBridge`：
 //! - `snapshot()`：由 [`QueueWiring`] 的引擎快照 + 本适配层维护的日志/命令行缓存生成
 //!   `QueueUiSnapshot`（每帧调用，全部走内存缓存，无阻塞 IO）；
 //! - `send()`：`QueueUiCommand` → 引擎 `QueueCommand`（通过 [`QueueWiring`] 语义化方法）；
@@ -18,14 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::Sender;
-use freefui_core::preset::overview::{overview_text, render_overview};
-use freefui_core::preset::PresetV6;
-use freefui_core::queue::log::{LogCategory, LogEntry};
-use freefui_core::queue::progress::{format_compact_time, format_size, Progress};
-use freefui_core::queue::{QueueEvent, TaskState, TaskSummary};
-use freefui_core::settings::Settings;
-use freefui_platform::monitor::Monitor;
-use freefui_ui::pages::queue::{
+use ffmpegfreeui_rs_core::preset::overview::{overview_text, render_overview};
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::queue::log::{LogCategory, LogEntry};
+use ffmpegfreeui_rs_core::queue::progress::{format_compact_time, format_size, Progress};
+use ffmpegfreeui_rs_core::queue::{QueueEvent, TaskState, TaskSummary};
+use ffmpegfreeui_rs_core::settings::Settings;
+use ffmpegfreeui_rs_platform::monitor::Monitor;
+use ffmpegfreeui_rs_ui::pages::queue::{
     QueueBridge, QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, QueueTaskState,
     QueueTaskUi, QueueUiCommand, QueueUiSnapshot, PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE,
 };
@@ -220,7 +220,8 @@ impl UiQueueBridge {
                 return;
             }
         };
-        if preset.output_file_param_usage == freefui_core::preset::OutputFileParamUsage::Normal
+        if preset.output_file_param_usage
+            == ffmpegfreeui_rs_core::preset::OutputFileParamUsage::Normal
             && preset.output_container.trim().is_empty()
         {
             // 3FUI `验证可添加任务` 原文。
@@ -422,7 +423,7 @@ impl QueueBridge for UiQueueBridge {
             .iter()
             .next()
             .and_then(|task_id| logs.get(task_id).cloned());
-        let stats = freefui_ui::pages::queue::QueueStats::from_tasks(&tasks);
+        let stats = ffmpegfreeui_rs_ui::pages::queue::QueueStats::from_tasks(&tasks);
         drop(state);
         QueueUiSnapshot {
             tasks,
@@ -802,7 +803,7 @@ fn log_level_ui(category: LogCategory) -> QueueLogLevel {
 }
 
 fn format_log_time(time: SystemTime) -> String {
-    freefui_core::queue::log::format_wall_time_hms(time)
+    ffmpegfreeui_rs_core::queue::log::format_wall_time_hms(time)
 }
 
 /// 由桥缓存生成单个任务日志快照。
@@ -854,8 +855,8 @@ mod tests {
     use crate::bus::AppBus;
     use crate::queue_wiring::CommandSettings;
     use crate::queue_wiring::QueueRuntime;
-    use freefui_core::preset::PresetV6;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -866,7 +867,7 @@ mod tests {
             .expect("系统时间")
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "freefui-bridge-{tag}-{}-{nanos}",
+            "ffmpegfreeui-rs-bridge-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).expect("创建临时目录");
@@ -893,7 +894,7 @@ mod tests {
 
     fn summary_for(state: TaskState) -> TaskSummary {
         TaskSummary {
-            id: freefui_core::queue::TaskId::from_string("task-1"),
+            id: ffmpegfreeui_rs_core::queue::TaskId::from_string("task-1"),
             name: "任务 1".to_owned(),
             input: PathBuf::from("/videos/in.mp4"),
             output: PathBuf::new(),
@@ -903,7 +904,7 @@ mod tests {
             current_step: -1,
             step_count: 0,
             step_display: String::new(),
-            step_state: freefui_core::queue::StepState::Pending,
+            step_state: ffmpegfreeui_rs_core::queue::StepState::Pending,
             allow_auto_start: false,
             manual_stop: false,
             disconnected: false,
@@ -920,7 +921,7 @@ mod tests {
 
     fn summary_for_id(id: &str, state: TaskState) -> TaskSummary {
         let mut summary = summary_for(state);
-        summary.id = freefui_core::queue::TaskId::from_string(id);
+        summary.id = ffmpegfreeui_rs_core::queue::TaskId::from_string(id);
         summary.name = format!("任务 {id}");
         summary
     }
@@ -1343,7 +1344,7 @@ mod tests {
             "任务未出现在快照中"
         );
         let task_id = runtime.queue.snapshot()[0].id.clone();
-        let progress = freefui_core::queue::progress::Progress {
+        let progress = ffmpegfreeui_rs_core::queue::progress::Progress {
             percent: 0.5,
             speed_text: "2.0x".to_owned(),
             size_text: "10 MB".to_owned(),
@@ -1351,7 +1352,7 @@ mod tests {
             quality: "28".to_owned(),
             bitrate_text: "1500 kbps".to_owned(),
             eta_text: "1m00s".to_owned(),
-            ..freefui_core::queue::progress::Progress::default()
+            ..ffmpegfreeui_rs_core::queue::progress::Progress::default()
         };
         bridge.apply_event(&QueueEvent::TaskProgress {
             id: task_id,
@@ -1512,27 +1513,27 @@ mod tests {
         assert_eq!(task.output_size_text, "2.0 MB");
         // 3FUI 展示策略：`{size} 断开` / `{mm:ss} 断开`，数值列清空。
         assert_eq!(
-            freefui_ui::pages::queue::format_size_estimate(&task),
+            ffmpegfreeui_rs_ui::pages::queue::format_size_estimate(&task),
             "2.0 MB 断开"
         );
         assert_eq!(
-            freefui_ui::pages::queue::format_remaining_elapsed(&task),
+            ffmpegfreeui_rs_ui::pages::queue::format_remaining_elapsed(&task),
             format!("{} 断开", format_compact_time(65.0))
         );
         assert!(
-            freefui_ui::pages::queue::format_progress_text(&task, "42.0%").is_empty(),
+            ffmpegfreeui_rs_ui::pages::queue::format_progress_text(&task, "42.0%").is_empty(),
             "断开任务进度必须清空"
         );
         assert!(
-            freefui_ui::pages::queue::format_speed_text(&task).is_empty(),
+            ffmpegfreeui_rs_ui::pages::queue::format_speed_text(&task).is_empty(),
             "断开任务效率必须清空"
         );
         assert!(
-            freefui_ui::pages::queue::format_quality_text(&task).is_empty(),
+            ffmpegfreeui_rs_ui::pages::queue::format_quality_text(&task).is_empty(),
             "断开任务质量必须清空"
         );
         assert!(
-            freefui_ui::pages::queue::format_bitrate_text(&task).is_empty(),
+            ffmpegfreeui_rs_ui::pages::queue::format_bitrate_text(&task).is_empty(),
             "断开任务比特率必须清空"
         );
     }
@@ -1559,7 +1560,7 @@ mod tests {
         );
         assert_eq!(task.output_size_text, format_size(1024));
         assert_eq!(
-            freefui_ui::pages::queue::format_size_estimate(&task),
+            ffmpegfreeui_rs_ui::pages::queue::format_size_estimate(&task),
             format!("{} 断开", format_size(1024))
         );
     }
@@ -1599,7 +1600,7 @@ mod tests {
             "任务未出现"
         );
         bridge.save_queue_before_quit().expect("退出前保存应成功");
-        let file = freefui_core::queue::persistence::load_queue(&paths)
+        let file = ffmpegfreeui_rs_core::queue::persistence::load_queue(&paths)
             .expect("加载队列文件")
             .expect("队列文件存在");
         assert_eq!(file.tasks.len(), 1);
@@ -1614,7 +1615,7 @@ mod tests {
     /// 迁移后立即写新 `QueueTasks.json` 并删除旧缓存（3FUI `:204/:209-213`）。
     #[test]
     fn startup_migrates_legacy_pending_cache_silently() {
-        use freefui_core::queue::cache::{self, PendingTask, PendingTaskCache};
+        use ffmpegfreeui_rs_core::queue::cache::{self, PendingTask, PendingTaskCache};
 
         let root = temp_root("legacy-migration");
         let paths = DataPaths::from_root(&root);
@@ -1674,7 +1675,7 @@ mod tests {
             }
         }
         assert!(!legacy_path.is_file(), "迁移后必须删除旧缓存");
-        let queue_file = freefui_core::queue::persistence::load_queue(&paths)
+        let queue_file = ffmpegfreeui_rs_core::queue::persistence::load_queue(&paths)
             .expect("加载新队列文件")
             .expect("迁移后应立即写新格式");
         assert_eq!(queue_file.tasks.len(), 1);

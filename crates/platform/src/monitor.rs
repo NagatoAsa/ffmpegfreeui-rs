@@ -1941,7 +1941,7 @@ SReclaimable: 100 kB
             .unwrap_or_default()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "freefui-intel-{label}-{}-{stamp}",
+            "ffmpegfreeui-rs-intel-{label}-{}-{stamp}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

@@ -666,7 +666,10 @@ mod tests {
 
     #[test]
     fn mux_validation_matches_3fui_checks_and_warns_missing_streams() {
-        let dir = std::env::temp_dir().join(format!("freefui-mux-validate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-mux-validate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let first = dir.join("a.mkv");
         let second = dir.join("b.mkv");

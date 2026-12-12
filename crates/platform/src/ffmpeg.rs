@@ -17,7 +17,7 @@ use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
-pub use freefui_core::settings::PathSettings;
+pub use ffmpegfreeui_rs_core::settings::PathSettings;
 
 /// 常见系统安装路径（优先级最低；避免误用发行版自带低版本 ffmpeg 时也在这一档）。
 pub const COMMON_FFMPEG_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/snap/bin"];
@@ -1054,7 +1054,7 @@ pub(crate) mod test_support {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let mut path = std::env::temp_dir();
             path.push(format!(
-                "freefui-platform-{tag}-{}-{unique}",
+                "ffmpegfreeui-rs-platform-{tag}-{}-{unique}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
@@ -1270,7 +1270,8 @@ mod tests {
 
     #[test]
     fn vmaf_hdr_support_detects_missing_zimg() {
-        let dir = std::env::temp_dir().join(format!("freefui-vmaf-hdr-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-vmaf-hdr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("创建目录");
         let ffmpeg = dir.join("ffmpeg");
         std::fs::write(&ffmpeg, b"\x00libvmaf was built without zimg support\x00")
@@ -1283,7 +1284,8 @@ mod tests {
 
     #[test]
     fn vmaf_model_names_reads_fake_ffmpeg_binary() {
-        let dir = std::env::temp_dir().join(format!("freefui-vmaf-scan-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-vmaf-scan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("创建目录");
         let ffmpeg = dir.join("ffmpeg");
         std::fs::write(
@@ -1301,11 +1303,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 可选真机测试：`FREEFUI_TEST_VMAF_FFMPEG=/path/to/ffmpeg` 时扫描真实构建。
+    /// 可选真机测试：`FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG=/path/to/ffmpeg` 时扫描真实构建。
     #[test]
     fn vmaf_models_from_real_ffmpeg_if_configured() {
-        let Ok(path) = std::env::var("FREEFUI_TEST_VMAF_FFMPEG") else {
-            eprintln!("跳过：未设置 FREEFUI_TEST_VMAF_FFMPEG");
+        let Ok(path) = std::env::var("FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG") else {
+            eprintln!("跳过：未设置 FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG");
             return;
         };
         let path = PathBuf::from(path);

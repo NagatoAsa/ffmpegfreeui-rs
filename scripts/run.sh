@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export DISPLAY="${DISPLAY:-:0}"
 
-"$ROOT/scripts/cargo.sh" build -p freefui-app
+"$ROOT/scripts/cargo.sh" build -p ffmpegfreeui-rs-app
 
 BIN="$ROOT/target/debug/ffmpegfreeui-rs"
 [ -x "$BIN" ] || {

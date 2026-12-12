@@ -518,7 +518,7 @@ mod light_render_tests {
     use super::*;
     use crate::state::{Page, ParamPage, SettingsPage, ToolsPage};
     use crate::theme::Theme;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     /// 收集本帧文本（验证浅色渲染确实产出了控件）。
     fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -541,17 +541,19 @@ mod light_render_tests {
     }
 
     fn render_light_page(tag: &str, setup: impl FnOnce(&mut AppState)) -> Vec<String> {
-        let root =
-            std::env::temp_dir().join(format!("freefui-u5-light-{}-{tag}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-u5-light-{}-{tag}",
+            std::process::id()
+        ));
         // 审查修复 H：使用真实的 Light Settings（而非默认 Dark Settings + state.theme 混合）；
         // 页面读取的 `state.settings.ui.theme` 与渲染主题必须一致。
         let mut settings = Settings::default();
-        settings.ui.theme = freefui_core::settings::ThemeMode::Light;
+        settings.ui.theme = ffmpegfreeui_rs_core::settings::ThemeMode::Light;
         let mut state = AppState::new(DataPaths::from_root(root), settings);
         setup(&mut state);
         let theme = Theme::for_mode(state.settings.ui.theme);
         state.theme = theme;
-        assert!(state.settings.ui.theme == freefui_core::settings::ThemeMode::Light);
+        assert!(state.settings.ui.theme == ffmpegfreeui_rs_core::settings::ThemeMode::Light);
         assert!(theme.is_light());
         let ctx = egui::Context::default();
         theme.apply(&ctx, 1.0);

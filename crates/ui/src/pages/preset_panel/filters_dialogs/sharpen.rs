@@ -3,7 +3,7 @@
 //! 参数控件逐项对齐 3FUI `Form_v6_参数面板_锐化.vb` 的
 //! `配置锐化参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`。
 
-use freefui_core::preset::{PresetV6, SharpenMethod};
+use ffmpegfreeui_rs_core::preset::{PresetV6, SharpenMethod};
 
 use crate::widgets::{self, ParamSliderSpec};
 
@@ -287,8 +287,8 @@ mod tests {
         }
         // 审查 Critical 回归：CAS 空字段不再让命令取 ffmpeg 默认 strength=0。
         switch_method(&mut preset, SharpenMethod::Cas);
-        let command =
-            freefui_core::command::filters::sharpen_filter(&preset).expect("CAS 方式应生成滤镜");
+        let command = ffmpegfreeui_rs_core::command::filters::sharpen_filter(&preset)
+            .expect("CAS 方式应生成滤镜");
         assert_eq!(command, "cas=strength=0.25:planes=7");
     }
     #[test]

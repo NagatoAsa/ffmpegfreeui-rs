@@ -10,7 +10,7 @@
 //! - 退出时按引擎语义优雅关闭（`stop_running` 语义见 [`QueueWiring::shutdown`]）。
 //!
 //! 本模块**不修改** core 队列引擎与 ui crate；UI 页面接线通过 `AppBus` 事件 +
-//! [`crate::queue_bridge::UiQueueBridge`]（实现 `freefui_ui::pages::queue::QueueBridge`，
+//! [`crate::queue_bridge::UiQueueBridge`]（实现 `ffmpegfreeui_rs_ui::pages::queue::QueueBridge`，
 //! 由 main 在启动 UI 前 `install_bridge` 全局安装）。
 
 use std::path::{Path, PathBuf};
@@ -19,17 +19,17 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use freefui_core::command::{generate_plan, CommandStage};
-use freefui_core::preset::builtin::builtin_presets;
-use freefui_core::preset::io::{PresetError, PresetStore};
-use freefui_core::preset::PresetV6;
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::command::{generate_plan, CommandStage};
+use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
+use ffmpegfreeui_rs_core::preset::io::{PresetError, PresetStore};
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::queue::{
     format_process_name, EngineConfig, QueueCommand, QueueEngine, QueueEvent, RuntimeSettings,
     TaskId, TaskState, TaskSummary,
 };
-use freefui_core::settings::{DataPaths, Settings, QUEUE_REFRESH_INTERVAL_OPTIONS_MS};
-use freefui_platform::engine_adapter::{platform_planner, platform_runner};
-use freefui_platform::ffmpeg::{resolve as resolve_ffmpeg, FfmpegPaths};
+use ffmpegfreeui_rs_core::settings::{DataPaths, Settings, QUEUE_REFRESH_INTERVAL_OPTIONS_MS};
+use ffmpegfreeui_rs_platform::engine_adapter::{platform_planner, platform_runner};
+use ffmpegfreeui_rs_platform::ffmpeg::{resolve as resolve_ffmpeg, FfmpegPaths};
 
 use crate::bus::{AppBus, AppEvent, NoticeLevel};
 use crate::cli::{StartupArgs, StartupRequest};
@@ -252,7 +252,7 @@ impl QueueRuntime {
         let forward_save_slot = Arc::clone(&save_slot);
         let sound_enabled = Arc::clone(&switches.play_finished_sound);
         let event_forwarder = std::thread::Builder::new()
-            .name("freefui-queue-events".to_owned())
+            .name("ffmpegfreeui-rs-queue-events".to_owned())
             .spawn(move || {
                 while let Ok(event) = event_rx.recv() {
                     match &event {
@@ -303,7 +303,7 @@ impl QueueRuntime {
         let consumer_preset_store = preset_store.clone();
         let consumer_switches = switches.clone();
         let command_consumer = std::thread::Builder::new()
-            .name("freefui-queue-commands".to_owned())
+            .name("ffmpegfreeui-rs-queue-commands".to_owned())
             .spawn(move || loop {
                 crossbeam_channel::select! {
                     recv(command_rx) -> message => match message {
@@ -666,7 +666,7 @@ pub fn task_command_text(summary: &TaskSummary, settings: &CommandSettings) -> S
     }
     if let Some(preset) = summary.preset.as_ref() {
         let output = if summary.output.as_os_str().is_empty() {
-            freefui_core::command::output::compute_output_path(
+            ffmpegfreeui_rs_core::command::output::compute_output_path(
                 preset,
                 &summary.input,
                 &std::collections::HashSet::new(),
@@ -684,7 +684,7 @@ pub fn task_command_text(summary: &TaskSummary, settings: &CommandSettings) -> S
         return lines.join("\n");
     }
     if let Some(argv) = summary.command_line_args.as_ref() {
-        let display = freefui_core::queue::display_argv(argv);
+        let display = ffmpegfreeui_rs_core::queue::display_argv(argv);
         return format_actual_command(settings, CommandStage::NormalSingle, &display);
     }
     String::new()
@@ -777,8 +777,8 @@ fn handle_app_command(
 /// 标题逐字「恢复失败」，正文逐字「恢复编码队列失败：{引擎错误文本}」。
 ///
 /// 引擎 `QueueLoadFailed.path` 用于日志；模态正文与 3FUI `ExOverlayMsgBox` 一致（只用异常消息）。
-fn queue_load_failed_ui_event(error: &str) -> freefui_ui::events::AppUiEvent {
-    freefui_ui::events::AppUiEvent::ShowErrorDialog {
+fn queue_load_failed_ui_event(error: &str) -> ffmpegfreeui_rs_ui::events::AppUiEvent {
+    ffmpegfreeui_rs_ui::events::AppUiEvent::ShowErrorDialog {
         title: "恢复失败".to_owned(),
         message: format!("恢复编码队列失败：{error}"),
     }
@@ -825,8 +825,8 @@ fn handle_startup_args(
                     if in_point.is_some() || out_point.is_some() {
                         preset_data.clip_start = in_point.clone().unwrap_or_default();
                         preset_data.clip_end = out_point.clone().unwrap_or_default();
-                        preset_data.clip_method =
-                            clip_edit_method.unwrap_or(freefui_core::preset::EditMethod::Rough);
+                        preset_data.clip_method = clip_edit_method
+                            .unwrap_or(ffmpegfreeui_rs_core::preset::EditMethod::Rough);
                     }
                     let name = preset.clone();
                     let _ = queue_tx.send(QueueCommand::AddPreset {
@@ -851,7 +851,7 @@ fn handle_startup_args(
 /// 播放整批任务结束提示音（Windows 系统事件音；Linux freedesktop best-effort）。
 #[cfg(windows)]
 fn play_completion_sound(has_error: bool) {
-    freefui_platform::sound::play_completion(has_error);
+    ffmpegfreeui_rs_platform::sound::play_completion(has_error);
 }
 
 /// 播放批次完成/失败提示音（Linux：freedesktop 声音主题）。
@@ -887,7 +887,7 @@ fn play_completion_sound(has_error: bool) {
             Ok(mut child) => {
                 // 后台收尸，避免提示音播放进程成为僵尸。
                 let _ = std::thread::Builder::new()
-                    .name("freefui-sound-reaper".to_owned())
+                    .name("ffmpegfreeui-rs-sound-reaper".to_owned())
                     .spawn(move || {
                         let _ = child.wait();
                     });
@@ -907,7 +907,7 @@ fn resolve_preset(spec: &str, store: &PresetStore) -> Result<PresetV6, String> {
     }
     let path = Path::new(spec);
     if path.is_file() {
-        return freefui_core::preset::io::PresetIo::load_file(path)
+        return ffmpegfreeui_rs_core::preset::io::PresetIo::load_file(path)
             .map_err(|error| format!("读取预设文件失败：{error}"));
     }
     if let Some((_, preset)) = builtin_presets()
@@ -925,17 +925,19 @@ fn resolve_preset(spec: &str, store: &PresetStore) -> Result<PresetV6, String> {
 mod tests {
     use super::*;
     use crate::cli::parse_startup_args;
-    use freefui_core::queue::cache::PendingTaskCache;
-    use freefui_core::queue::{cache, QueueEvent as CoreQueueEvent};
-    use freefui_core::settings::Settings;
+    use ffmpegfreeui_rs_core::queue::cache::PendingTaskCache;
+    use ffmpegfreeui_rs_core::queue::{cache, QueueEvent as CoreQueueEvent};
+    use ffmpegfreeui_rs_core::settings::Settings;
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("系统时间")
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("freefui-app-{tag}-{}-{nanos}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-app-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&root).expect("创建临时数据目录");
         root
     }
@@ -1202,7 +1204,7 @@ mod tests {
         settings.queue.concurrency = 4;
         settings.queue.log_keep = 100;
         settings.behavior.failed_output_delete =
-            freefui_core::settings::FailedOutputDelete::Permanently;
+            ffmpegfreeui_rs_core::settings::FailedOutputDelete::Permanently;
         queue.reload_settings(&settings);
         assert!(
             wait_until(
@@ -1385,7 +1387,7 @@ mod tests {
 
         queue.save_now().expect("退出前保存队列应成功");
 
-        let file = freefui_core::queue::persistence::load_queue(&paths)
+        let file = ffmpegfreeui_rs_core::queue::persistence::load_queue(&paths)
             .expect("加载队列文件")
             .expect("队列文件存在");
         assert_eq!(file.tasks.len(), 1);
@@ -1404,7 +1406,7 @@ mod tests {
         let root = temp_root("save-now-archive");
         let paths = DataPaths::from_root(&root);
         paths.ensure_dirs().expect("创建数据目录");
-        let queue_path = freefui_core::queue::persistence::queue_file_path(&paths);
+        let queue_path = ffmpegfreeui_rs_core::queue::persistence::queue_file_path(&paths);
         let broken = "{ 坏队列文件";
         std::fs::write(&queue_path, broken).expect("写坏队列文件");
 
@@ -1454,7 +1456,7 @@ mod tests {
         let root = temp_root("save-now-failure");
         let paths = DataPaths::from_root(&root);
         paths.ensure_dirs().expect("创建数据目录");
-        let queue_path = freefui_core::queue::persistence::queue_file_path(&paths);
+        let queue_path = ffmpegfreeui_rs_core::queue::persistence::queue_file_path(&paths);
         let broken = "{ 坏队列文件";
         std::fs::write(&queue_path, broken).expect("写坏队列文件");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))
@@ -1485,7 +1487,7 @@ mod tests {
     #[test]
     fn queue_load_failed_emits_3fui_error_modal_event() {
         match queue_load_failed_ui_event("队列持久化文件格式或版本不受支持") {
-            freefui_ui::events::AppUiEvent::ShowErrorDialog { title, message } => {
+            ffmpegfreeui_rs_ui::events::AppUiEvent::ShowErrorDialog { title, message } => {
                 assert_eq!(title, "恢复失败", "标题必须逐字");
                 assert_eq!(
                     message, "恢复编码队列失败：队列持久化文件格式或版本不受支持",
@@ -1554,7 +1556,7 @@ mod tests {
 
         let summary = runtime.shutdown_detach();
         assert!(!summary.timed_out, "Detach 退出超时");
-        let file = freefui_core::queue::persistence::load_queue(&paths)
+        let file = ffmpegfreeui_rs_core::queue::persistence::load_queue(&paths)
             .expect("加载队列文件")
             .expect("队列文件存在");
         assert_eq!(file.tasks.len(), 1);
@@ -1564,7 +1566,7 @@ mod tests {
             "Detach 退出不得改写 Pending 的 allow_auto_start（旧 WaitRunning 会清零）"
         );
         assert!(
-            !freefui_core::queue::cache::cache_file_path(&paths).is_file(),
+            !ffmpegfreeui_rs_core::queue::cache::cache_file_path(&paths).is_file(),
             "Detach 退出不得写旧 QueuePendingTasks_v6.json"
         );
         std::fs::remove_dir_all(&root).ok();
@@ -1630,7 +1632,7 @@ mod tests {
             process_alive(pid),
             "Detach 不得杀运行中的子进程（pid {pid} 必须仍存活）"
         );
-        let file = freefui_core::queue::persistence::load_queue(&paths)
+        let file = ffmpegfreeui_rs_core::queue::persistence::load_queue(&paths)
             .expect("加载队列文件")
             .expect("队列文件存在");
         assert_eq!(file.tasks.len(), 1);

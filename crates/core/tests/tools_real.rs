@@ -4,7 +4,7 @@
 //! 找到时验证：
 //! - 比特率分析对真实 `sample.mkv` 的包数据聚合；
 //! - PSNR/SSIM/XPSNR/VMAF 计划命令可被真实 ffmpeg 执行，stats/JSON 可解析；
-//! - VMAF 6.6.6 适配（`FREEFUI_TEST_REAL_FFMPEG` 门控）：参考宽度对齐+居中补黑、
+//! - VMAF 6.6.6 适配（`FFMPEGFREEUI_RS_TEST_REAL_FFMPEG` 门控）：参考宽度对齐+居中补黑、
 //!   奇数边 4:4:4、`-ss`/`trim=start_pts` 精准取段、HDR 模型配非 HDR 源预失败；
 //! - 混流/抽流/合并命令可被真实 ffmpeg 执行并产出文件；
 //! - 本机是否具备 `whisper` 滤镜与命令构造/中文错误一致。
@@ -15,16 +15,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use freefui_core::probe::{commands, parse_media_info_json, MediaInfo};
-use freefui_core::tools::bitrate::{analyze_selected, BitratePrecision, BitrateView};
-use freefui_core::tools::concat::{build_concat_command, build_concat_list};
-use freefui_core::tools::extract::{build_extract_command, ExtractTarget};
-use freefui_core::tools::mux::{build_mux_command, MuxDefaults, MuxInput};
-use freefui_core::tools::quality::{
+use ffmpegfreeui_rs_core::probe::{commands, parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::tools::bitrate::{analyze_selected, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::concat::{build_concat_command, build_concat_list};
+use ffmpegfreeui_rs_core::tools::extract::{build_extract_command, ExtractTarget};
+use ffmpegfreeui_rs_core::tools::mux::{build_mux_command, MuxDefaults, MuxInput};
+use ffmpegfreeui_rs_core::tools::quality::{
     parse_stats, plan_jobs, QualityCandidate, QualityCommand, QualityJob, QualityMetric, VmafModel,
     VmafPool, VMAF_NON_HDR_ERROR,
 };
-use freefui_core::tools::whisper::{build_whisper_command, WhisperFormat, WhisperOptions};
+use ffmpegfreeui_rs_core::tools::whisper::{build_whisper_command, WhisperFormat, WhisperOptions};
 
 // ---------------------------------------------------------------------------
 // 环境探测
@@ -38,7 +38,7 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 fn locate_sample() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FREEFUI_TEST_MEDIA") {
+    if let Ok(path) = std::env::var("FFMPEGFREEUI_RS_TEST_MEDIA") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);
@@ -58,7 +58,7 @@ impl TempDir {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "freefui-tools-real-{tag}-{}-{unique}",
+            "ffmpegfreeui-rs-tools-real-{tag}-{}-{unique}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -275,16 +275,16 @@ fn real_tools_quality_metrics_execute_and_parse() {
 
     // 模型探测：真实 `ffmpeg -h filter=libvmaf` 输出。
     let help = Command::new(&ffmpeg)
-        .args(freefui_core::tools::quality::vmaf_help_args())
+        .args(ffmpegfreeui_rs_core::tools::quality::vmaf_help_args())
         .output()
         .expect("运行 ffmpeg -h 失败");
     let help_text =
         String::from_utf8_lossy(&help.stdout).into_owned() + &String::from_utf8_lossy(&help.stderr);
-    let models = freefui_core::tools::quality::detect_vmaf_models(&help_text);
+    let models = ffmpegfreeui_rs_core::tools::quality::detect_vmaf_models(&help_text);
     assert!(!models.is_empty(), "应探测到内置 VMAF 模型");
     assert_eq!(
         models[0].label,
-        freefui_core::tools::quality::DEFAULT_VMAF_MODEL
+        ffmpegfreeui_rs_core::tools::quality::DEFAULT_VMAF_MODEL
     );
     eprintln!(
         "[真实 VMAF 模型] 共 {} 个，默认 {}",
@@ -294,19 +294,19 @@ fn real_tools_quality_metrics_execute_and_parse() {
 }
 
 // ---------------------------------------------------------------------------
-// VMAF 6.6.6 尺寸对齐/精准取段/失败隔离（真实 ffmpeg，FREEFUI_TEST_REAL_FFMPEG 门控）
+// VMAF 6.6.6 尺寸对齐/精准取段/失败隔离（真实 ffmpeg，FFMPEGFREEUI_RS_TEST_REAL_FFMPEG 门控）
 // ---------------------------------------------------------------------------
 
-/// 真实 ffmpeg/ffprobe（未设置 `FREEFUI_TEST_REAL_FFMPEG` 时跳过）。
+/// 真实 ffmpeg/ffprobe（未设置 `FFMPEGFREEUI_RS_TEST_REAL_FFMPEG` 时跳过）。
 fn real_ffmpeg_from_env() -> Option<(PathBuf, PathBuf)> {
-    let Ok(ffmpeg) = std::env::var("FREEFUI_TEST_REAL_FFMPEG") else {
-        eprintln!("[跳过] 未设置 FREEFUI_TEST_REAL_FFMPEG");
+    let Ok(ffmpeg) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_FFMPEG") else {
+        eprintln!("[跳过] 未设置 FFMPEGFREEUI_RS_TEST_REAL_FFMPEG");
         return None;
     };
     let ffmpeg = PathBuf::from(ffmpeg);
     let ffprobe = ffmpeg.with_file_name("ffprobe");
     if !ffmpeg.is_file() || !ffprobe.is_file() {
-        eprintln!("[跳过] FREEFUI_TEST_REAL_FFMPEG 指向的 ffmpeg/ffprobe 不可用");
+        eprintln!("[跳过] FFMPEGFREEUI_RS_TEST_REAL_FFMPEG 指向的 ffmpeg/ffprobe 不可用");
         return None;
     }
     Some((ffmpeg, ffprobe))
@@ -406,13 +406,13 @@ fn real_tools_quality_vmaf_alignment_seek_and_isolation_when_env_configured() {
     let Some((ffmpeg, ffprobe)) = real_ffmpeg_from_env() else {
         return;
     };
-    let source = std::env::var("FREEFUI_TEST_REAL_REF")
+    let source = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_REF")
         .ok()
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .or_else(locate_sample);
     let Some(source) = source else {
-        eprintln!("[跳过] 未找到参考素材（FREEFUI_TEST_REAL_REF 或 sample.mkv）");
+        eprintln!("[跳过] 未找到参考素材（FFMPEGFREEUI_RS_TEST_REAL_REF 或 sample.mkv）");
         return;
     };
     let work = TempDir::new("quality-vmaf-666");
@@ -534,7 +534,7 @@ fn real_tools_mux_extract_concat_commands_execute() {
     let target = ExtractTarget::from_media(&media, 0).expect("样本应有视频流");
     let extracted = work.path().join(format!(
         "stream0.{}",
-        freefui_core::tools::extract::suggest_extension(&target.stream)
+        ffmpegfreeui_rs_core::tools::extract::suggest_extension(&target.stream)
     ));
     let extract_command =
         build_extract_command(&sample, &target, &extracted).expect("构造抽流命令失败");

@@ -1073,7 +1073,7 @@ impl Theme {
 
     /// 按设置主题模式取调色板；`System` 无系统信号时回退深色。
     #[must_use]
-    pub fn for_mode(mode: freefui_core::settings::ThemeMode) -> Self {
+    pub fn for_mode(mode: ffmpegfreeui_rs_core::settings::ThemeMode) -> Self {
         Self::for_mode_with(mode, None)
     }
 
@@ -1084,10 +1084,10 @@ impl Theme {
     ///   无信号（测试/平台不支持）时回退 `Dark`（与 v0.4.2 默认一致，报告已记录）。
     #[must_use]
     pub fn for_mode_with(
-        mode: freefui_core::settings::ThemeMode,
+        mode: ffmpegfreeui_rs_core::settings::ThemeMode,
         system_theme: Option<egui::Theme>,
     ) -> Self {
-        use freefui_core::settings::ThemeMode;
+        use ffmpegfreeui_rs_core::settings::ThemeMode;
         match mode {
             ThemeMode::Dark => Self::dark(),
             ThemeMode::Light => Self::light(),
@@ -1100,7 +1100,10 @@ impl Theme {
 
     /// 按主题模式读取当前 egui 系统主题信号并取调色板。
     #[must_use]
-    pub fn for_mode_ctx(ctx: &egui::Context, mode: freefui_core::settings::ThemeMode) -> Self {
+    pub fn for_mode_ctx(
+        ctx: &egui::Context,
+        mode: ffmpegfreeui_rs_core::settings::ThemeMode,
+    ) -> Self {
         Self::for_mode_with(mode, ctx.input(|input| input.raw.system_theme))
     }
 
@@ -1353,7 +1356,7 @@ fn epaint_shadow(
 
 /// 主题在 egui Context 临时数据中的键。
 fn context_theme_id() -> egui::Id {
-    egui::Id::unique("freefui-theme")
+    egui::Id::unique("ffmpegfreeui-rs-theme")
 }
 
 /// 把主题写入 egui Context（页面/控件通过 [`current`] 读取）。
@@ -1382,7 +1385,7 @@ pub fn sanitize_scale(scale: f32) -> f32 {
 pub const BUNDLED_FONT_NAME: &str = "harmonyos-sans-sc";
 
 /// 设置中自定义字体族在 egui 字体表中的名字。
-pub const SETTINGS_FONT_NAME: &str = "freefui-settings-font";
+pub const SETTINGS_FONT_NAME: &str = "ffmpegfreeui-rs-settings-font";
 
 /// 捆绑中文字体文件（与 `app` 启动时安装的是同一份）。
 const BUNDLED_FONT_BYTES: &[u8] =
@@ -1670,7 +1673,7 @@ mod tests {
     #[test]
     fn install_fonts_falls_back_to_bundled_for_unknown_family() {
         // 找不到系统字体族时不 panic，回退捆绑字体（D-04：字体设置不能只保存不生效）。
-        let definitions = font_definitions_after_install("__freefui_no_such_font_family__");
+        let definitions = font_definitions_after_install("__ffmpegfreeui_rs_no_such_font_family__");
         let proportional = definitions
             .families
             .get(&egui::FontFamily::Proportional)
@@ -1685,7 +1688,7 @@ mod tests {
     fn load_system_font_ignores_empty_and_unknown_family() {
         assert!(load_system_font("").is_none());
         assert!(load_system_font("   ").is_none());
-        assert!(load_system_font("__freefui_no_such_font_family__").is_none());
+        assert!(load_system_font("__ffmpegfreeui_rs_no_such_font_family__").is_none());
     }
 
     #[test]
@@ -1744,7 +1747,7 @@ mod tests {
     #[test]
     fn invalid_font_file_falls_back_without_panic() {
         let dir = std::env::temp_dir().join(format!(
-            "freefui-font-load-test-{}-{}",
+            "ffmpegfreeui-rs-font-load-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1936,7 +1939,7 @@ mod tests {
 
     #[test]
     fn theme_mode_maps_three_3fui_values_and_system_signal() {
-        use freefui_core::settings::ThemeMode;
+        use ffmpegfreeui_rs_core::settings::ThemeMode;
         assert!(!Theme::for_mode(ThemeMode::Dark).is_light());
         assert!(Theme::for_mode(ThemeMode::Light).is_light());
         // System 无信号回退深色（任务书约定；3FUI 0=跟随 Windows 的缺省在报告记录）。

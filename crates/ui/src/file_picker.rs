@@ -589,7 +589,7 @@ impl FilePicker {
         let mut path_enter_pressed = false;
 
         egui::Window::new(self.mode.title())
-            .id(egui::Id::unique("freefui-file-picker"))
+            .id(egui::Id::unique("ffmpegfreeui-rs-file-picker"))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
@@ -612,7 +612,7 @@ impl FilePicker {
                     let path_response = ui.add_sized(
                         [field_width, theme.control_height],
                         egui::TextEdit::singleline(&mut self.path_input)
-                            .id_salt("freefui-file-picker-path")
+                            .id_salt("ffmpegfreeui-rs-file-picker-path")
                             .margin(egui::vec2(6.0, 4.0)),
                     );
                     path_has_focus = path_response.has_focus();
@@ -669,7 +669,7 @@ impl FilePicker {
                                 .color(theme.text_secondary),
                         );
                         let mut filter = self.filter;
-                        egui::ComboBox::from_id_salt("freefui-file-picker-filter")
+                        egui::ComboBox::from_id_salt("ffmpegfreeui-rs-file-picker-filter")
                             .width(120.0)
                             .selected_text(filter.title())
                             .show_ui(ui, |ui| {
@@ -702,7 +702,7 @@ impl FilePicker {
                     let selected = &self.selected;
                     let modifiers = ctx.input(|input| input.modifiers);
                     let table = egui_extras::TableBuilder::new(ui)
-                        .id_salt("freefui-file-picker-table")
+                        .id_salt("ffmpegfreeui-rs-file-picker-table")
                         .striped(false)
                         .resizable(false)
                         .sense(egui::Sense::click())
@@ -1104,7 +1104,7 @@ mod tests {
     impl TempTree {
         fn new(label: &str) -> Self {
             let unique = format!(
-                "freefui-picker-{label}-{}-{}-{}",
+                "ffmpegfreeui-rs-picker-{label}-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)

@@ -9,7 +9,7 @@
 //! - **完全自己写**：整体替换命令行（其余参数不生效），支持在光标处插入
 //!   `<InputFile>` / `<OutputFile>` 占位符。
 //!
-//! 调试：`FREEFUI_DEMO_PRESET=1` 时填充示例内容（仅截图/演示）。
+//! 调试：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 时填充示例内容（仅截图/演示）。
 
 use std::sync::mpsc::Sender;
 
@@ -20,7 +20,7 @@ use crate::state::AppState;
 use crate::widgets;
 
 /// 调试演示数据开关（与其它参数页一致）。
-const DEMO_ENV: &str = "FREEFUI_DEMO_PRESET";
+const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
 /// 子页状态 key。
 const TAB_ID: &str = "custom-args-tab";
 /// 「完全自己写」文本框的稳定 id。
@@ -405,7 +405,7 @@ fn insert_at_char_index(buffer: &mut String, char_index: usize, text: &str) -> u
 // 调试数据与标签页状态
 // ---------------------------------------------------------------------------
 
-/// 调试演示数据：仅在 `FREEFUI_DEMO_PRESET=1` 且四组参数均为空时填充。
+/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且四组参数均为空时填充。
 fn seed_demo(state: &mut AppState) {
     if std::env::var_os(DEMO_ENV).is_none() {
         return;
@@ -435,9 +435,9 @@ fn load_tab(ui: &egui::Ui) -> CustomTab {
     if let Some(tab) = ui.data_mut(|data| data.get_temp::<CustomTab>(egui::Id::unique(TAB_ID))) {
         return tab;
     }
-    // 演示/截图模式可用 FREEFUI_DEMO_TAB 指定初始子页（正常用户不受影响）。
+    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
     if std::env::var_os(DEMO_ENV).is_some() {
-        if let Ok(tab) = std::env::var("FREEFUI_DEMO_TAB") {
+        if let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB") {
             let tab = match tab.trim().to_ascii_lowercase().as_str() {
                 "stream" => CustomTab::Stream,
                 "positional" => CustomTab::Positional,
@@ -457,8 +457,8 @@ fn store_tab(ui: &egui::Ui, tab: CustomTab) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::preset::overview::render_overview;
-    use freefui_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::preset::overview::render_overview;
+    use ffmpegfreeui_rs_core::preset::PresetV6;
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)
@@ -591,10 +591,10 @@ mod tests {
 
     #[test]
     fn renders_custom_args_page_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-custom-args-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-custom-args-ui-test")),
             Settings::default(),
         );
         state.preset.custom_after_params = "-movflags +faststart".to_owned();

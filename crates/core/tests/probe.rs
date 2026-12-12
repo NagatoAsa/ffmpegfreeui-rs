@@ -9,10 +9,10 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use freefui_core::probe::commands::{
+use ffmpegfreeui_rs_core::probe::commands::{
     duration_args, media_info_args, packets_args, streams_for_extract_args,
 };
-use freefui_core::probe::{
+use ffmpegfreeui_rs_core::probe::{
     parse_duration_seconds_stdout, parse_ffmpeg_duration_line, parse_media_info_json,
     parse_packet_compact_line, parse_packets_compact, parse_rate,
 };
@@ -331,7 +331,7 @@ fn probe_commands_match_3fui_args() {
 // ---------------------------------------------------------------------------
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("FREEFUI_FFPROBE") {
+    if let Ok(override_path) = std::env::var("FFMPEGFREEUI_RS_FFPROBE") {
         if !override_path.trim().is_empty() {
             let p = PathBuf::from(override_path);
             if p.is_file() {
@@ -350,7 +350,7 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 fn locate_test_media() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FREEFUI_TEST_MEDIA") {
+    if let Ok(path) = std::env::var("FFMPEGFREEUI_RS_TEST_MEDIA") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);

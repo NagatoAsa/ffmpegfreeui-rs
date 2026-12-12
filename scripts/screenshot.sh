@@ -18,7 +18,7 @@ export DISPLAY="${DISPLAY:-:0}"
 # 批量截图矩阵使用的页面 id（主页面 + 参数面板/设置/工具子页 + 调试 demo 页）。
 # `--page` 支持 `preset-panel/<sub>`、`settings/<sub>`、`tools/<sub>` 形式。
 # `preset-panel/stream-selector` 是 C5 可视化媒体流选择器窗口（app 注入多轨演示数据，
-# 与 `preset-panel/stream-control` 页面同屏截图；手动截图也可设 FREEFUI_STREAM_SELECTOR_DEMO=1）。
+# 与 `preset-panel/stream-control` 页面同屏截图；手动截图也可设 FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO=1）。
 # 页面 id 与文档截图规范文件名（docs/screenshots 命名约定：page-*/param-*/settings-*/tools-*；
 # queue-log / queue-view-params 为不可路由窗口的截图钩子，由 --page 注入演示数据后截图）。
 # 两数组按下标一一对应。
@@ -109,7 +109,7 @@ PAGE_FILES=(
 )
 
 build_app() {
-  "$ROOT/scripts/cargo.sh" build -p freefui-app
+  "$ROOT/scripts/cargo.sh" build -p ffmpegfreeui-rs-app
   BIN="$ROOT/target/debug/ffmpegfreeui-rs"
   [ -x "$BIN" ] || {
     printf '[screenshot][错误] 未找到可执行文件：%s\n' "$BIN" >&2

@@ -1,6 +1,6 @@
 //! 单实例（Unix domain socket）：第二次启动把参数转发给已运行实例并退出。
 //!
-//! 依据 Spec §7.7：socket 路径 `/tmp/freefui-<uid>.sock`；转发失败（陈旧 socket、
+//! 依据 Spec §7.7：socket 路径 `/tmp/ffmpegfreeui-rs-<uid>.sock`；转发失败（陈旧 socket、
 //! 权限等）时清理后重试一次，仍失败则**允许多开**并记录警告，不阻塞启动。
 //!
 //! 协议（小端二进制，避免为几个参数引入序列化依赖）：
@@ -12,8 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// socket 文件名前缀（完整名 `freefui-<uid>.sock`）。
-pub const SOCKET_PREFIX: &str = "freefui-";
+/// socket 文件名前缀（完整名 `ffmpegfreeui-rs-<uid>.sock`）。
+pub const SOCKET_PREFIX: &str = "ffmpegfreeui-rs-";
 
 /// 单次转发最多参数个数（防御异常输入）。
 const MAX_FORWARD_ARGS: u32 = 4096;
@@ -24,9 +24,9 @@ const MAX_ARG_BYTES: u32 = 1024 * 1024;
 /// 连接/读取应答超时。
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// 默认 socket 路径：`$FREEFUI_SOCKET_PATH` 覆盖，否则 `/tmp/freefui-<uid>.sock`。
+/// 默认 socket 路径：`$FFMPEGFREEUI_RS_SOCKET_PATH` 覆盖，否则 `/tmp/ffmpegfreeui-rs-<uid>.sock`。
 pub fn default_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("FREEFUI_SOCKET_PATH") {
+    if let Some(path) = std::env::var_os("FFMPEGFREEUI_RS_SOCKET_PATH") {
         if !path.is_empty() {
             return PathBuf::from(path);
         }
@@ -81,7 +81,7 @@ impl SingleInstanceListener {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = std::sync::Arc::clone(&stop);
         let thread = std::thread::Builder::new()
-            .name("freefui-single-instance".to_string())
+            .name("ffmpegfreeui-rs-single-instance".to_string())
             .spawn(move || accept_loop(listener, sender, thread_stop))?;
         Ok(Self {
             path,
@@ -350,7 +350,7 @@ mod tests {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let mut path = std::env::temp_dir();
             path.push(format!(
-                "freefui-single-test-{tag}-{}-{unique}",
+                "ffmpegfreeui-rs-single-test-{tag}-{}-{unique}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
@@ -382,19 +382,19 @@ mod tests {
     fn socket_path_contains_uid_and_prefix() {
         let path = socket_path_for_uid(1234);
         assert!(
-            path.ends_with("freefui-1234.sock"),
+            path.ends_with("ffmpegfreeui-rs-1234.sock"),
             "路径: {}",
             path.display()
         );
         assert_eq!(path.parent(), Some(Path::new("/tmp")));
-        assert!(SOCKET_PREFIX.starts_with("freefui"));
+        assert!(SOCKET_PREFIX.starts_with("ffmpegfreeui-rs"));
     }
 
     #[cfg(unix)]
     #[test]
     fn primary_receives_forwarded_args() {
         let dir = TempDir::new("forward");
-        let socket = dir.path().join("freefui.sock");
+        let socket = dir.path().join("ffmpegfreeui-rs.sock");
 
         let outcome = acquire(&socket, &[]);
         let mut listener = match outcome {
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn stale_socket_is_reclaimed() {
         let dir = TempDir::new("stale");
-        let socket = dir.path().join("freefui.sock");
+        let socket = dir.path().join("ffmpegfreeui-rs.sock");
         // 模拟上次崩溃残留的 socket 文件：绑定后直接关闭而不删除文件。
         {
             let stale = std::os::unix::net::UnixListener::bind(&socket).expect("创建陈旧 socket");
@@ -467,7 +467,7 @@ mod tests {
             permissions.set_mode(0o555);
             std::fs::set_permissions(&readonly_dir, permissions).unwrap();
         }
-        let socket = readonly_dir.join("freefui.sock");
+        let socket = readonly_dir.join("ffmpegfreeui-rs.sock");
         let outcome = acquire(&socket, &[]);
         // root 用户可能仍可写；两种结果都接受，只要不 panic。
         match outcome {

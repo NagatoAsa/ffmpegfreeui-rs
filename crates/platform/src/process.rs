@@ -728,7 +728,7 @@ where
             "[ffmpegfreeui-rs] 警告：无法设置 {stream} 管道非阻塞：{error}；detach 可能等待读取线程超时"
         );
     }
-    let thread_name = format!("freefui-{stream}-reader");
+    let thread_name = format!("ffmpegfreeui-rs-{stream}-reader");
     let spawned = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
@@ -865,7 +865,7 @@ where
     let Some(pipe) = pipe else {
         return (receiver, None);
     };
-    let thread_name = format!("freefui-{stream}-reader");
+    let thread_name = format!("ffmpegfreeui-rs-{stream}-reader");
     let spawned = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {

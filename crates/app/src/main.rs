@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 // 发布版 Windows 使用 GUI 子系统：双击不弹命令行窗口；CLI 输出由
-// `freefui_platform::console::prepare_stdio` 在检测到父控制台时恢复（调试版保留控制台便于开发）。
+// `ffmpegfreeui_rs_platform::console::prepare_stdio` 在检测到父控制台时恢复（调试版保留控制台便于开发）。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bus;
@@ -30,8 +30,8 @@ mod ui_event_sink;
 use std::path::Path;
 use std::process::ExitCode;
 
-use freefui_core::settings::{DataPaths, Settings};
-use freefui_platform::ffmpeg::resolve as resolve_ffmpeg;
+use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
 
 use bus::{AppBus, NoticeLevel};
 use single_instance::{AcquireOutcome, SingleInstanceListener};
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     // GUI 子系统下从终端运行时，先接回父控制台，保证 `--version`/`--help`/`--self-test`
     // 等 CLI 输出可见；从资源管理器双击时无父控制台，此调用为空操作。
     #[cfg(windows)]
-    freefui_platform::console::prepare_stdio();
+    ffmpegfreeui_rs_platform::console::prepare_stdio();
 
     // 原始参数保留一份：单实例转发时原样转给已运行实例。
     let raw_args: Vec<String> = std::env::args_os()
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // 数据目录优先级：--data-dir > FREEFUI_DATA_DIR > 可执行文件目录/data。
+    // 数据目录优先级：--data-dir > FFMPEGFREEUI_RS_DATA_DIR > 可执行文件目录/data。
     let paths = DataPaths::resolve(cli.data_dir.as_deref());
     if let Err(err) = paths.ensure_dirs() {
         eprintln!(
@@ -141,7 +141,7 @@ fn main() -> ExitCode {
     if let Some(runtime) = &queue_runtime {
         eprintln!("[ffmpegfreeui-rs] 队列引擎已启动");
         // 队列页桥必须在 UI 启动前全局安装一次（ui::pages::queue 每帧读取）。
-        if freefui_ui::pages::queue::install_bridge(runtime.bridge()).is_err() {
+        if ffmpegfreeui_rs_ui::pages::queue::install_bridge(runtime.bridge()).is_err() {
             eprintln!("[ffmpegfreeui-rs][警告] 队列页桥已安装，跳过重复安装");
         }
         // 集成工具宿主（工具页执行/探测/加入队列）。
@@ -152,7 +152,7 @@ fn main() -> ExitCode {
                 app_bus.clone(),
                 Some(queue_handle),
             ));
-            if freefui_ui::pages::tools::install_host(tools_host).is_err() {
+            if ffmpegfreeui_rs_ui::pages::tools::install_host(tools_host).is_err() {
                 eprintln!("[ffmpegfreeui-rs][警告] 工具宿主已安装，跳过重复安装");
             }
         }
@@ -174,8 +174,8 @@ fn main() -> ExitCode {
     // 启动 UI（既有 CLI/截图行为保持不变）。
     let data_root = paths.root.clone();
     let result = match cli.page {
-        Some(page) => freefui_ui::run_app_with_page(data_root, cli.screenshot, Some(page)),
-        None => freefui_ui::run_app(data_root, cli.screenshot),
+        Some(page) => ffmpegfreeui_rs_ui::run_app_with_page(data_root, cli.screenshot, Some(page)),
+        None => ffmpegfreeui_rs_ui::run_app(data_root, cli.screenshot),
     };
 
     // UI 退出：按 3FUI `FormClosing`（`其他初始化.vb:135-179`）语义收尾，顺序对齐源码：
@@ -300,11 +300,11 @@ fn start_queue_engine_if_allowed(
 
 /// 3FUI `其他初始化.vb:163`：退出时停止 ffplay/mpv 外部播放器（幂等）。
 ///
-/// 播放器进程句柄由 `freefui_ui::pages::player` 静态持有（UI 侧
+/// 播放器进程句柄由 `ffmpegfreeui_rs_ui::pages::player` 静态持有（UI 侧
 /// `shutdown_player_process()`：停止读管道、`terminate_tree(1s)` 终止进程组）；
 /// 返回实际停止的播放器数量（没有外部播放器时为 0）。
 fn stop_external_players() -> usize {
-    freefui_ui::pages::player::shutdown_player_process()
+    ffmpegfreeui_rs_ui::pages::player::shutdown_player_process()
 }
 
 /// 运行无窗口端到端自检并输出中文摘要；返回进程退出码（全通过 0，否则 1）。
@@ -313,7 +313,7 @@ fn run_self_test_command(work_dir: &Path) -> ExitCode {
         "[ffmpegfreeui-rs] 无窗口端到端自检开始：{}（不读写用户数据目录）",
         work_dir.display()
     );
-    let report = freefui_platform::self_test::run_self_test(work_dir);
+    let report = ffmpegfreeui_rs_platform::self_test::run_self_test(work_dir);
     for line in &report.summary_lines {
         println!("{line}");
     }
@@ -324,9 +324,9 @@ fn run_self_test_command(work_dir: &Path) -> ExitCode {
     }
 }
 
-/// 是否启用单实例：截图模式（自动化）与 `FREEFUI_NO_SINGLE_INSTANCE` 下禁用。
+/// 是否启用单实例：截图模式（自动化）与 `FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE` 下禁用。
 fn should_use_single_instance(screenshot_mode: bool) -> bool {
-    !screenshot_mode && !env_flag("FREEFUI_NO_SINGLE_INSTANCE")
+    !screenshot_mode && !env_flag("FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE")
 }
 
 fn env_flag(name: &str) -> bool {
@@ -368,7 +368,7 @@ fn startup_from_argv(argv: Vec<String>) -> cli::StartupArgs {
 /// `log_commands=true`（队列引擎未启动时）同时记录命令，便于排查启动参数。
 fn spawn_event_logger(app_bus: AppBus, log_commands: bool) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("freefui-event-logger".to_string())
+        .name("ffmpegfreeui-rs-event-logger".to_string())
         .spawn(move || {
             let events = app_bus.event_receiver();
             if !log_commands {
@@ -418,13 +418,13 @@ fn log_app_event(event: &bus::AppEvent) {
             );
         }
         bus::AppEvent::Queue(queue_event) => match queue_event {
-            freefui_core::queue::QueueEvent::Snapshot(tasks) => {
+            ffmpegfreeui_rs_core::queue::QueueEvent::Snapshot(tasks) => {
                 eprintln!("[ffmpegfreeui-rs][队列] 快照：{} 个任务", tasks.len());
             }
-            freefui_core::queue::QueueEvent::QueueChanged => {
+            ffmpegfreeui_rs_core::queue::QueueEvent::QueueChanged => {
                 eprintln!("[ffmpegfreeui-rs][队列] 队列已变化");
             }
-            freefui_core::queue::QueueEvent::Finished { errors, completed } => {
+            ffmpegfreeui_rs_core::queue::QueueEvent::Finished { errors, completed } => {
                 eprintln!("[ffmpegfreeui-rs][队列] 引擎结束：完成 {completed}，错误 {errors}");
             }
             _ => {}
@@ -441,7 +441,7 @@ fn spawn_single_instance_dispatch(
     app_bus: AppBus,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("freefui-instance-dispatch".to_string())
+        .name("ffmpegfreeui-rs-instance-dispatch".to_string())
         .spawn(move || {
             while let Ok(argv) = listener.receiver().recv() {
                 let startup = startup_from_argv(argv);
@@ -506,8 +506,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("系统时间")
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("freefui-main-{tag}-{}-{nanos}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-main-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&path).expect("创建测试临时目录");
             Self { path }
         }
@@ -559,7 +561,7 @@ mod tests {
         // 截图模式永远不抢单实例。
         assert!(!should_use_single_instance(true));
         // 非截图模式受环境变量控制（env 未设置时启用）。
-        if std::env::var_os("FREEFUI_NO_SINGLE_INSTANCE").is_none() {
+        if std::env::var_os("FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE").is_none() {
             assert!(should_use_single_instance(false));
         }
     }
@@ -619,7 +621,7 @@ mod tests {
         let runtime = start_queue_engine_if_allowed(false, &Settings::default(), &paths, &app_bus);
         assert!(runtime.is_none(), "第二实例不得启动队列引擎");
         assert!(
-            !freefui_core::queue::persistence::queue_file_path(&paths).exists(),
+            !ffmpegfreeui_rs_core::queue::persistence::queue_file_path(&paths).exists(),
             "第二实例不得写 QueueTasks.json"
         );
     }

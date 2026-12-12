@@ -24,9 +24,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
-use freefui_core::probe::MediaInfo;
-use freefui_core::tools::ToolCommand;
-use freefui_platform::ffmpeg::FfmpegCapabilities;
+use ffmpegfreeui_rs_core::probe::MediaInfo;
+use ffmpegfreeui_rs_core::tools::ToolCommand;
+use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
 
 use crate::events::UiCommand;
 use crate::pages::{sub_nav, sub_nav_panel};
@@ -139,8 +139,8 @@ pub trait ToolsHost: Send + Sync {
     fn start_bitrate_run(
         &self,
         _requests: Vec<bitrate::BitrateRequestFile>,
-        _precision: freefui_core::tools::bitrate::BitratePrecision,
-        _view: freefui_core::tools::bitrate::BitrateView,
+        _precision: ffmpegfreeui_rs_core::tools::bitrate::BitratePrecision,
+        _view: ffmpegfreeui_rs_core::tools::bitrate::BitrateView,
     ) -> Result<(), String> {
         Err("当前工具运行器不支持比特率分析".to_owned())
     }
@@ -197,8 +197,8 @@ pub trait ToolsHost: Send + Sync {
     /// 提交一轮质量评测（宿主后台按顺序执行命令并更新共享状态）。
     fn submit_quality_run(
         &self,
-        _job: freefui_core::tools::quality::QualityJob,
-        _commands: Vec<freefui_core::tools::quality::QualityCommand>,
+        _job: ffmpegfreeui_rs_core::tools::quality::QualityJob,
+        _commands: Vec<ffmpegfreeui_rs_core::tools::quality::QualityCommand>,
         _note: String,
         _preserve_existing: bool,
     ) -> Result<(), String> {
@@ -636,15 +636,16 @@ pub fn line_chart(
     });
 }
 
-/// 测试用真实样本探测：优先 `FREEFUI_TEST_SAMPLE`，其次项目根 `test-media/sample.mkv`；
+/// 测试用真实样本探测：优先 `FFMPEGFREEUI_RS_TEST_SAMPLE`，其次项目根 `test-media/sample.mkv`；
 /// 缺失 ffprobe 或样本时返回 `None`（测试跳过），不引入硬依赖。
 #[cfg(test)]
-pub(crate) fn test_sample_media() -> Option<(std::path::PathBuf, freefui_core::probe::MediaInfo)> {
+pub(crate) fn test_sample_media(
+) -> Option<(std::path::PathBuf, ffmpegfreeui_rs_core::probe::MediaInfo)> {
     use std::process::Command;
 
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        std::env::var_os("FREEFUI_TEST_SAMPLE").map(std::path::PathBuf::from),
+        std::env::var_os("FFMPEGFREEUI_RS_TEST_SAMPLE").map(std::path::PathBuf::from),
         Some(manifest.join("../../test-media/sample.mkv")),
         Some(manifest.join("../../test-media/sample.mkv")),
     ];
@@ -652,7 +653,8 @@ pub(crate) fn test_sample_media() -> Option<(std::path::PathBuf, freefui_core::p
         .into_iter()
         .flatten()
         .find(|path| path.is_file())?;
-    let ffprobe = std::env::var("FREEFUI_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned());
+    let ffprobe =
+        std::env::var("FFMPEGFREEUI_RS_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned());
     let output = Command::new(ffprobe)
         .args([
             "-v",
@@ -669,14 +671,14 @@ pub(crate) fn test_sample_media() -> Option<(std::path::PathBuf, freefui_core::p
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let media = freefui_core::probe::parse_media_info_json(&text).ok()?;
+    let media = ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).ok()?;
     Some((sample, media))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::tools::ToolProgram;
+    use ffmpegfreeui_rs_core::tools::ToolProgram;
 
     #[test]
     fn nice_bounds_handles_empty_and_equal_values() {
@@ -687,9 +689,9 @@ mod tests {
 
     #[test]
     fn all_tool_pages_render_headless_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let state = AppState::new(
-            DataPaths::from_root("/tmp/freefui-tools-render-test"),
+            DataPaths::from_root("/tmp/ffmpegfreeui-rs-tools-render-test"),
             Settings::default(),
         );
         let ctx = egui::Context::default();
@@ -722,7 +724,7 @@ mod tests {
 
     #[test]
     fn tools_subnav_is_flush_left_and_content_keeps_20px_gap() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         fn text_x(output: &egui::FullOutput, label: &str) -> Option<f32> {
             fn walk(shape: &egui::Shape, label: &str, out: &mut Option<f32>) {
                 match shape {
@@ -744,8 +746,10 @@ mod tests {
             found
         }
 
-        let root =
-            std::env::temp_dir().join(format!("freefui-tools-layout-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-tools-layout-{}",
+            std::process::id()
+        ));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
         state.tools_page = ToolsPage::Quality;
         let ctx = egui::Context::default();
@@ -784,7 +788,8 @@ mod tests {
 
     #[test]
     fn expand_dropped_paths_expands_top_level_directory_files_sorted() {
-        let dir = std::env::temp_dir().join(format!("freefui-tools-drop-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-tools-drop-{}", std::process::id()));
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).expect("创建目录");
         std::fs::write(dir.join("b.mkv"), b"x").expect("写文件");

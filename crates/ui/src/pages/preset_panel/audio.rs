@@ -12,10 +12,10 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::encoder::{
+use ffmpegfreeui_rs_core::encoder::{
     audio_encoders, audio_quality_arg_candidates, find_audio_encoder, AudioEncoderData, AudioParam,
 };
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{
@@ -710,7 +710,7 @@ fn tick_labels(ui: &mut egui::Ui, theme: Theme, ticks: &[(&str, f64)], height: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn test_preset() -> PresetV6 {
         PresetV6::default()
@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn renders_audio_page_preserves_loaded_bitrate_and_quality() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-audio-load-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-audio-load-test")),
             Settings::default(),
         );
         // 使用普通编码器，避免“编码器为空 → 清空其他音频参数”路径干扰断言。
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn renders_audio_page_without_panic() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-audio-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-audio-ui-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
@@ -1009,7 +1009,8 @@ mod tests {
         for content_width in [734.0_f32, 830.0, 990.0] {
             let mut state = AppState::new(
                 DataPaths::from_root(
-                    std::env::temp_dir().join(format!("freefui-audio-layout-{content_width}")),
+                    std::env::temp_dir()
+                        .join(format!("ffmpegfreeui-rs-audio-layout-{content_width}")),
                 ),
                 Settings::default(),
             );

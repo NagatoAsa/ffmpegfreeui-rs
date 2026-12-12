@@ -4,8 +4,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::enums::{FilterIdentifier, FilterStreamType};
-use freefui_core::preset::{FilterOrderItem, PresetV6, SubtitleColor, SubtitleFormat};
+use ffmpegfreeui_rs_core::preset::enums::{FilterIdentifier, FilterStreamType};
+use ffmpegfreeui_rs_core::preset::{FilterOrderItem, PresetV6, SubtitleColor, SubtitleFormat};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -101,46 +101,48 @@ fn reset_filter_fields(preset: &mut PresetV6, identifier: FilterIdentifier) {
             preset.video_tmix_planes.clear();
         }
         FilterIdentifier::SuperResolution => {
-            preset.video_sr_direct_panel = freefui_core::preset::SrPanel::default();
+            preset.video_sr_direct_panel = ffmpegfreeui_rs_core::preset::SrPanel::default();
             preset.video_sr_strategy_group.clear();
         }
         FilterIdentifier::Denoise => {
-            preset.video_denoise_method = freefui_core::preset::DenoiseMethod::NotSelected;
+            preset.video_denoise_method = ffmpegfreeui_rs_core::preset::DenoiseMethod::NotSelected;
             preset.video_denoise_param1 = "0".to_owned();
             preset.video_denoise_param2 = "0".to_owned();
             preset.video_denoise_param3 = "0".to_owned();
             preset.video_denoise_param4 = "0".to_owned();
         }
         FilterIdentifier::Sharpen => {
-            preset.video_sharpen_method = freefui_core::preset::SharpenMethod::NotSelected;
+            preset.video_sharpen_method = ffmpegfreeui_rs_core::preset::SharpenMethod::NotSelected;
             preset.video_sharpen_param1 = "0".to_owned();
             preset.video_sharpen_param2 = "0".to_owned();
             preset.video_sharpen_param3 = "0".to_owned();
         }
         FilterIdentifier::FilmGrain => {
-            preset.video_film_grain_method = freefui_core::preset::FilmGrainMethod::NotSelected;
+            preset.video_film_grain_method =
+                ffmpegfreeui_rs_core::preset::FilmGrainMethod::NotSelected;
             preset.video_film_grain_param1 = "0".to_owned();
             preset.video_film_grain_param2 = "0".to_owned();
             preset.video_film_grain_param3 = "0".to_owned();
             preset.video_film_grain_param4 = "0".to_owned();
         }
         FilterIdentifier::Deband => {
-            preset.video_deband_method = freefui_core::preset::DebandMethod::NotSelected;
+            preset.video_deband_method = ffmpegfreeui_rs_core::preset::DebandMethod::NotSelected;
             preset.video_deband_param1 = "0".to_owned();
             preset.video_deband_param2 = "0".to_owned();
             preset.video_deband_param3 = "0".to_owned();
             preset.video_deband_param4 = "0".to_owned();
         }
         FilterIdentifier::Scan => {
-            preset.video_scan_method = freefui_core::preset::ScanMethod::NotSelected;
+            preset.video_scan_method = ffmpegfreeui_rs_core::preset::ScanMethod::NotSelected;
         }
         FilterIdentifier::Flip => {
-            preset.video_flip_rotation = freefui_core::preset::FlipRotation::NotSelected;
-            preset.video_flip_mirror = freefui_core::preset::FlipMirror::NotSelected;
+            preset.video_flip_rotation = ffmpegfreeui_rs_core::preset::FlipRotation::NotSelected;
+            preset.video_flip_mirror = ffmpegfreeui_rs_core::preset::FlipMirror::NotSelected;
         }
         FilterIdentifier::SubtitleBurn => {
-            preset.subtitle_burn_filter = freefui_core::preset::SubtitleBurnFilter::NotSelected;
-            preset.subtitle_source = freefui_core::preset::SubtitleSource::NotSelected;
+            preset.subtitle_burn_filter =
+                ffmpegfreeui_rs_core::preset::SubtitleBurnFilter::NotSelected;
+            preset.subtitle_source = ffmpegfreeui_rs_core::preset::SubtitleSource::NotSelected;
             preset.subtitle_format_priority = vec![SubtitleFormat::NotSelected; 3];
             preset.subtitle_external_file_name.clear();
             preset.subtitle_external_folder.clear();
@@ -151,7 +153,8 @@ fn reset_filter_fields(preset: &mut PresetV6, identifier: FilterIdentifier) {
             preset.subtitle_style_italic = false;
             preset.subtitle_style_underline = false;
             preset.subtitle_style_strikeout = false;
-            preset.subtitle_border_style = freefui_core::preset::SubtitleBorderStyle::NotSelected;
+            preset.subtitle_border_style =
+                ffmpegfreeui_rs_core::preset::SubtitleBorderStyle::NotSelected;
             preset.subtitle_outline_width.clear();
             preset.subtitle_shadow_distance.clear();
             preset.subtitle_primary_color = SubtitleColor::default();
@@ -159,7 +162,8 @@ fn reset_filter_fields(preset: &mut PresetV6, identifier: FilterIdentifier) {
             preset.subtitle_outline_color = SubtitleColor::default();
             preset.subtitle_background_color = SubtitleColor::default();
             preset.subtitle_fonts_dir.clear();
-            preset.subtitle_alignment = freefui_core::preset::SubtitleAlignment::NotSelected;
+            preset.subtitle_alignment =
+                ffmpegfreeui_rs_core::preset::SubtitleAlignment::NotSelected;
             preset.subtitle_margin_vertical.clear();
             preset.subtitle_margin_left.clear();
             preset.subtitle_margin_right.clear();
@@ -396,7 +400,7 @@ fn add_custom_filter(preset: &mut PresetV6, stream: FilterStreamType) {
         _ => ("自定义视频滤镜", FilterIdentifier::CustomVideoFilter),
     };
     preset.filter_order.push(FilterOrderItem {
-        instance_id: freefui_core::preset::new_instance_id(),
+        instance_id: ffmpegfreeui_rs_core::preset::new_instance_id(),
         display_name: label.to_owned(),
         is_custom: true,
         allow_edit: true,
@@ -411,7 +415,7 @@ mod tests {
     #![allow(clippy::field_reassign_with_default)] // 逐字段构造测试预设，可读性更好。
 
     use super::*;
-    use freefui_core::preset::{
+    use ffmpegfreeui_rs_core::preset::{
         DenoiseMethod, FilterIdentifier, FilterStreamType, FlipMirror, ScanMethod,
     };
 
@@ -485,7 +489,7 @@ mod tests {
         // 3FUI 删除内置项即重置对应参数页，之后同步不会再生成该项。
         let mut preset = PresetV6::default();
         preset.video_denoise_method = DenoiseMethod::Hqdn3d;
-        freefui_core::preset::normalize::normalize(&mut preset);
+        ffmpegfreeui_rs_core::preset::normalize::normalize(&mut preset);
         assert!(preset
             .filter_order
             .iter()
@@ -496,7 +500,7 @@ mod tests {
             .position(|item| item.filter_identifier == FilterIdentifier::Denoise)
             .expect("降噪项");
         delete_selected(&mut preset, Some(index));
-        freefui_core::preset::normalize::normalize(&mut preset);
+        ffmpegfreeui_rs_core::preset::normalize::normalize(&mut preset);
         assert!(!preset
             .filter_order
             .iter()

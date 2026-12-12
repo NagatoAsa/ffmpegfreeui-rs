@@ -1,13 +1,13 @@
 [package]
-name = "freefui-ui"
+name = "ffmpegfreeui-rs-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description.workspace = true
 
 [dependencies]
-freefui-core = { workspace = true }
-freefui-platform = { workspace = true }
+ffmpegfreeui-rs-core = { workspace = true }
+ffmpegfreeui-rs-platform = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_extras = { workspace = true }

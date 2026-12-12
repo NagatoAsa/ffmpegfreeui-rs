@@ -10,10 +10,10 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use freefui_core::preset::PresetV6;
-use freefui_core::settings::{DataPaths, Settings};
-use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
-use freefui_platform::monitor::{ProcessSnapshot, SystemSample};
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
 use crate::benchmark::BenchmarkState;
 use crate::events::{
@@ -931,22 +931,22 @@ impl AppState {
             self.param_page = ParamPage::FilterOrder;
             if self.preset.filter_order.is_empty() {
                 self.preset.filter_order = vec![
-                    freefui_core::preset::FilterOrderItem {
-                        instance_id: freefui_core::preset::new_instance_id(),
+                    ffmpegfreeui_rs_core::preset::FilterOrderItem {
+                        instance_id: ffmpegfreeui_rs_core::preset::new_instance_id(),
                         display_name: "自定义视频滤镜 1".to_owned(),
                         is_custom: true,
                         allow_edit: true,
-                        filter_identifier: freefui_core::preset::FilterIdentifier::Unset,
-                        target_stream_type: freefui_core::preset::FilterStreamType::Video,
+                        filter_identifier: ffmpegfreeui_rs_core::preset::FilterIdentifier::Unset,
+                        target_stream_type: ffmpegfreeui_rs_core::preset::FilterStreamType::Video,
                         custom_filter_content: "scale=1920:-2".to_owned(),
                     },
-                    freefui_core::preset::FilterOrderItem {
-                        instance_id: freefui_core::preset::new_instance_id(),
+                    ffmpegfreeui_rs_core::preset::FilterOrderItem {
+                        instance_id: ffmpegfreeui_rs_core::preset::new_instance_id(),
                         display_name: "自定义音频滤镜 1".to_owned(),
                         is_custom: true,
                         allow_edit: true,
-                        filter_identifier: freefui_core::preset::FilterIdentifier::Unset,
-                        target_stream_type: freefui_core::preset::FilterStreamType::Audio,
+                        filter_identifier: ffmpegfreeui_rs_core::preset::FilterIdentifier::Unset,
+                        target_stream_type: ffmpegfreeui_rs_core::preset::FilterStreamType::Audio,
                         custom_filter_content: "loudnorm=I=-16:LRA=11:TP=-1.5".to_owned(),
                     },
                 ];
@@ -982,7 +982,7 @@ impl AppState {
         if id.eq_ignore_ascii_case("widgets-demo-overlay") {
             self.navigate(Page::WidgetsDemo);
             // 调试：只看通知、不看确认模态（截图排查通知布局用）。
-            self.demo.modal_demo = !std::env::var("FREEFUI_OVERLAY_ONLY_NOTIFICATIONS")
+            self.demo.modal_demo = !std::env::var("FFMPEGFREEUI_RS_OVERLAY_ONLY_NOTIFICATIONS")
                 .is_ok_and(|value| value.trim() == "1");
             if !self.demo.overlay_notified {
                 self.demo.overlay_notified = true;
@@ -995,7 +995,7 @@ impl AppState {
                     "这是一条浮动通知：右上角标题栏下方叠放显示，2 秒后自动淡出，点击可立即关闭。",
                 );
                 // 调试页可选注入一条长通知，用于验收长文本换行/限行。
-                if std::env::var("FREEFUI_OVERLAY_LONG_NOTIFICATION")
+                if std::env::var("FFMPEGFREEUI_RS_OVERLAY_LONG_NOTIFICATION")
                     .is_ok_and(|value| value.trim() == "1")
                 {
                     self.notify(
@@ -1313,16 +1313,19 @@ pub fn demo_queue_log_data() -> QueueLogUi {
 /// 构造演示任务（查看参数窗口：参数总览 + 实际命令行快照）。
 #[must_use]
 pub fn demo_queue_params_task() -> QueueTaskUi {
-    let (preset_name, preset) = freefui_core::preset::builtin::builtin_presets()
+    let (preset_name, preset) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
         .into_iter()
         .find(|(name, _)| name.contains("SVT-AV1"))
-        .unwrap_or(("默认预设", freefui_core::preset::PresetV6::default()));
-    let overview_lines = freefui_core::preset::overview::render_overview(&preset, true);
+        .unwrap_or((
+            "默认预设",
+            ffmpegfreeui_rs_core::preset::PresetV6::default(),
+        ));
+    let overview_lines = ffmpegfreeui_rs_core::preset::overview::render_overview(&preset, true);
     let parameter_overview = format!(
         "预设：{preset_name}\n\n{}",
-        freefui_core::preset::overview::overview_text(&overview_lines)
+        ffmpegfreeui_rs_core::preset::overview::overview_text(&overview_lines)
     );
-    let command_line = freefui_core::preset::overview::render_command_template(
+    let command_line = ffmpegfreeui_rs_core::preset::overview::render_command_template(
         &preset,
         "<输入文件>",
         "<输出文件>",
@@ -1366,7 +1369,7 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(
-            DataPaths::from_root("/tmp/freefui-test"),
+            DataPaths::from_root("/tmp/ffmpegfreeui-rs-test"),
             Settings::default(),
         )
     }
@@ -1462,9 +1465,10 @@ mod tests {
 
         // 定时免打扰（今日/本月）立即抑制同一 key 的引导。
         state.dismiss_error_guide();
-        assert!(state
-            .settings
-            .snooze_notice(&guide.key, freefui_core::settings::NoticeSnoozeSpan::Today));
+        assert!(state.settings.snooze_notice(
+            &guide.key,
+            ffmpegfreeui_rs_core::settings::NoticeSnoozeSpan::Today
+        ));
         assert!(!state.show_error_guide(guide.clone()));
         state.settings.clear_notice_snooze(&guide.key);
         // 永久抑制同样抑制。
@@ -1479,9 +1483,10 @@ mod tests {
     fn notify_dismissible_skips_timed_snoozed_key() {
         let mut state = state();
         let key = "notice.demo.timer";
-        assert!(state
-            .settings
-            .snooze_notice(key, freefui_core::settings::NoticeSnoozeSpan::ThisMonth));
+        assert!(state.settings.snooze_notice(
+            key,
+            ffmpegfreeui_rs_core::settings::NoticeSnoozeSpan::ThisMonth
+        ));
         assert!(!state.notify_dismissible(key, NotificationLevel::Info, "定时免打扰"));
         assert!(state.notifications.is_empty());
         // 清掉定时免打扰后恢复。
@@ -1616,13 +1621,13 @@ mod tests {
         state.apply_panel_patch(&crate::events::PanelPatch {
             in_point: Some("00:00:10".to_owned()),
             out_point: Some("00:00:30".to_owned()),
-            clip_edit_method: freefui_core::preset::EditMethod::Rough,
+            clip_edit_method: ffmpegfreeui_rs_core::preset::EditMethod::Rough,
         });
         assert_eq!(state.preset.clip_start, "00:00:10");
         assert_eq!(state.preset.clip_end, "00:00:30");
         assert_eq!(
             state.preset.clip_method,
-            freefui_core::preset::EditMethod::Rough
+            ffmpegfreeui_rs_core::preset::EditMethod::Rough
         );
         assert!(state.preset_modified);
         assert_eq!(state.page, Page::ParameterPanel);
@@ -1636,7 +1641,7 @@ mod tests {
         state.apply_panel_patch(&crate::events::PanelPatch {
             in_point: None,
             out_point: Some("00:01:00".to_owned()),
-            clip_edit_method: freefui_core::preset::EditMethod::Rough,
+            clip_edit_method: ffmpegfreeui_rs_core::preset::EditMethod::Rough,
         });
         assert_eq!(state.preset.clip_start, "keep");
         assert_eq!(state.preset.clip_end, "00:01:00");

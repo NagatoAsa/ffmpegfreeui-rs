@@ -2,7 +2,7 @@
 //!
 //! 文案逐字对齐 3FUI `Form_v6_参数面板_抽帧参数.Designer.vb`（B-86）。
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::widgets;
 

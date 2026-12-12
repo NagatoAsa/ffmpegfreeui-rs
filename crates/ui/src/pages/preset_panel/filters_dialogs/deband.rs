@@ -4,7 +4,7 @@
 //! `配置平滑断层参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`：
 //! 每个方式是 2~4 条滑块行，标签原文、范围/默认值/步长/小数位均来自代码后置。
 
-use freefui_core::preset::{DebandMethod, PresetV6};
+use ffmpegfreeui_rs_core::preset::{DebandMethod, PresetV6};
 
 use crate::widgets::{self, ParamSliderSpec};
 
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(preset.video_deband_param3, "16.0");
         assert_eq!(preset.video_deband_param4, "6.0");
         // 命令生成不再落到 ffmpeg 默认：4 个参数都显式写出。
-        let command = freefui_core::command::filters::deband_filter(&preset)
+        let command = ffmpegfreeui_rs_core::command::filters::deband_filter(&preset)
             .expect("libplacebo 方式应生成滤镜");
         assert!(command.contains("deband_threshold=12.5"), "{command}");
         assert!(command.contains("deband_iterations=1"), "{command}");

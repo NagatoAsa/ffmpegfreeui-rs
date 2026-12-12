@@ -18,8 +18,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use freefui_core::preset::EditMethod;
-use freefui_core::{PRODUCT_NAME, VERSION};
+use ffmpegfreeui_rs_core::preset::EditMethod;
+use ffmpegfreeui_rs_core::{PRODUCT_NAME, VERSION};
 
 /// 解析后的命令行参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -524,7 +524,7 @@ fn help_text() -> String {
 
     out.push_str(&format!(
         "{PRODUCT_NAME} —— {}",
-        freefui_ui::PRODUCT_SUBTITLE
+        ffmpegfreeui_rs_ui::PRODUCT_SUBTITLE
     ));
     out.push('\n');
     out.push('\n');
@@ -535,7 +535,7 @@ fn help_text() -> String {
     out.push('\n');
     out.push_str("  --data-dir <目录>    数据目录根（默认：可执行文件同目录 data/）");
     out.push('\n');
-    out.push_str("                       优先级：--data-dir > 环境变量 FREEFUI_DATA_DIR > 可执行文件目录/data");
+    out.push_str("                       优先级：--data-dir > 环境变量 FFMPEGFREEUI_RS_DATA_DIR > 可执行文件目录/data");
     out.push('\n');
     out.push_str("  --screenshot <文件>  渲染首帧后截图保存为 PNG 并退出（自动化验收用）");
     out.push('\n');
@@ -574,16 +574,16 @@ fn help_text() -> String {
     out.push_str("环境变量:");
     out.push('\n');
     out.push_str(
-        "  FREEFUI_DATA_DIR            数据目录根（低于 --data-dir、高于可执行文件目录/data）",
+        "  FFMPEGFREEUI_RS_DATA_DIR            数据目录根（低于 --data-dir、高于可执行文件目录/data）",
     );
     out.push('\n');
     out.push_str(
-        "  FREEFUI_SOCKET_PATH         单实例 Unix socket 路径（默认 /tmp/freefui-<uid>.sock）",
+        "  FFMPEGFREEUI_RS_SOCKET_PATH         单实例 Unix socket 路径（默认 /tmp/ffmpegfreeui-rs-<uid>.sock）",
     );
     out.push('\n');
-    out.push_str("  FREEFUI_NO_SINGLE_INSTANCE  设为任意值禁用单实例（允许多开）");
+    out.push_str("  FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE  设为任意值禁用单实例（允许多开）");
     out.push('\n');
-    out.push_str("  FREEFUI_NO_UDP              设为任意值禁用 UDP 远程调用");
+    out.push_str("  FFMPEGFREEUI_RS_NO_UDP              设为任意值禁用 UDP 远程调用");
     out.push('\n');
 
     out
@@ -614,10 +614,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_freefui_options_in_both_forms() {
+    fn parses_ffmpegfreeui_rs_options_in_both_forms() {
         let cli = parse(&[
             "--data-dir",
-            "/tmp/freefui-data",
+            "/tmp/ffmpegfreeui-rs-data",
             "--screenshot=/tmp/a.png",
             "--page",
             "queue",
@@ -627,7 +627,10 @@ mod tests {
             "--ffplay",
             "/usr/bin/ffplay",
         ]);
-        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/freefui-data")));
+        assert_eq!(
+            cli.data_dir,
+            Some(PathBuf::from("/tmp/ffmpegfreeui-rs-data"))
+        );
         assert_eq!(cli.screenshot, Some(PathBuf::from("/tmp/a.png")));
         assert_eq!(cli.page.as_deref(), Some("queue"));
         assert_eq!(cli.ffmpeg, Some(PathBuf::from("/usr/bin/ffmpeg")));

@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 
 use eframe::egui;
 
-use freefui_core::settings::{DataPaths, Settings};
+use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
 use crate::events::UiCommand;
 use crate::state::{AppState, Page, ParamPage};
@@ -271,7 +271,7 @@ mod tests {
 
     /// 支持的最小窗口宽度（`MIN_INNER_SIZE` 1184×661）。
     const MIN_WINDOW: (f32, f32) = (1184.0, 661.0);
-    /// 窗口尺寸矩阵（逻辑点；与 `FREEFUI_SCREENSHOT_SIZE` 口径一致）。
+    /// 窗口尺寸矩阵（逻辑点；与 `FFMPEGFREEUI_RS_SCREENSHOT_SIZE` 口径一致）。
     const WINDOWS: &[(f32, f32)] = &[
         (1184.0, 661.0),
         (1280.0, 800.0),
@@ -308,8 +308,10 @@ mod tests {
 
     /// 临时数据目录 + 默认 AppState（不读写用户数据目录）。
     fn probe_state(tag: &str) -> AppState {
-        let root =
-            std::env::temp_dir().join(format!("freefui-layout-probe-{}-{tag}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-layout-probe-{}-{tag}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         AppState::new(DataPaths::from_root(root), Settings::default())
     }

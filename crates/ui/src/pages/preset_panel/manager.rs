@@ -17,9 +17,9 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::builtin::builtin_presets;
-use freefui_core::preset::io::PresetStore;
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
+use ffmpegfreeui_rs_core::preset::io::PresetStore;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines, PreviewLine};
@@ -1184,11 +1184,13 @@ fn order_file_names(entries: &[PresetListEntry]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn test_state(tag: &str) -> AppState {
-        let root =
-            std::env::temp_dir().join(format!("freefui-manager-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-{tag}-{}",
+            std::process::id()
+        ));
         // 保证默认“用户自定义”来源下的用户目录为空，避免历史残留影响列表断言。
         let _ = std::fs::remove_dir_all(&root);
         AppState::new(DataPaths::from_root(&root), Settings::default())
@@ -1341,8 +1343,10 @@ mod tests {
     /// C24：拖拽重排后的顺序写入 `.preset-order.txt`，重新读取列表时保持。
     #[test]
     fn drag_order_is_persisted_and_reloaded() {
-        let root =
-            std::env::temp_dir().join(format!("freefui-manager-drag-order-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-drag-order-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let store = PresetStore::new(root.join("Preset_v6"));
         for name in ["甲", "乙", "丙"] {
@@ -1396,8 +1400,10 @@ mod tests {
 
     #[test]
     fn save_new_flow_uses_unique_name_and_selects_it() {
-        let root =
-            std::env::temp_dir().join(format!("freefui-manager-save-new-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-save-new-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let store = PresetStore::new(root.join("Preset_v6"));
         store
@@ -1449,8 +1455,10 @@ mod tests {
 
     #[test]
     fn delete_waits_for_confirmation_and_removes_after() {
-        let root =
-            std::env::temp_dir().join(format!("freefui-manager-delete-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-delete-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let store = PresetStore::new(root.join("Preset_v6"));
         store.save("待删", &PresetV6::default()).expect("保存预设");
@@ -1495,7 +1503,7 @@ mod tests {
     #[test]
     fn overwrite_missing_file_refreshes_list_and_reports_error() {
         let root = std::env::temp_dir().join(format!(
-            "freefui-manager-overwrite-missing-{}",
+            "ffmpegfreeui-rs-manager-overwrite-missing-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -1530,7 +1538,7 @@ mod tests {
     #[test]
     fn broken_preset_preview_reports_read_failure() {
         let root = std::env::temp_dir().join(format!(
-            "freefui-manager-broken-preview-{}",
+            "ffmpegfreeui-rs-manager-broken-preview-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -1592,8 +1600,10 @@ mod tests {
 
     #[test]
     fn user_preset_select_preview_rename_note_and_delete() {
-        let root =
-            std::env::temp_dir().join(format!("freefui-manager-user-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-user-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let store = PresetStore::new(root.join("Preset_v6"));
         let preset = PresetV6 {

@@ -1,6 +1,6 @@
 //! 队列引擎测试共用工具：真实子进程运行器。
 //!
-//! 实现 `freefui_core::queue::ProcessRunner` 端口：
+//! 实现 `ffmpegfreeui_rs_core::queue::ProcessRunner` 端口：
 //! - 用 `std::process::Command` + `process_group(0)` 启动真实子进程；
 //! - 后台线程按 `\r` / `\n` 切行（兼容 ffmpeg 进度行），通过 crossbeam 通道投递；
 //! - 暂停/恢复/终止用 `libc::kill` 向进程组发 SIGSTOP/SIGCONT/SIGTERM→SIGKILL；
@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::queue::{
     ChildHandle, ExitInfo, LineEvent, ProcessError, ProcessRunner, SpawnSpec,
 };
 
@@ -37,7 +37,7 @@ impl TempDir {
             .expect("系统时间早于 UNIX_EPOCH")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "freefui-engine-{tag}-{}-{nanos}",
+            "ffmpegfreeui-rs-engine-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("创建测试临时目录");

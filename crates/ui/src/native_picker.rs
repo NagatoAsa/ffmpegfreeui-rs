@@ -6,8 +6,8 @@
 //! - 对话框在后台线程中阻塞等待，UI 线程通过 `poll` 非阻塞取结果，避免卡死界面。
 //!
 //! 环境变量：
-//! - `FREEFUI_INTERNAL_PICKER=1`：强制使用应用内置选择器（无 Portal 的桌面/自动化测试降级）；
-//! - `FREEFUI_NATIVE_PICKER_DEMO=1`：启动后自动打开一次系统选择器（截图/验收用）。
+//! - `FFMPEGFREEUI_RS_INTERNAL_PICKER=1`：强制使用应用内置选择器（无 Portal 的桌面/自动化测试降级）；
+//! - `FFMPEGFREEUI_RS_NATIVE_PICKER_DEMO=1`：启动后自动打开一次系统选择器（截图/验收用）。
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -44,7 +44,7 @@ impl NativePicker {
     pub fn open(mode: NativePickMode, start_dir: Option<PathBuf>) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
-            .name("freefui-native-picker".to_owned())
+            .name("ffmpegfreeui-rs-native-picker".to_owned())
             .spawn(move || {
                 let outcome = run_dialog(mode, start_dir);
                 // UI 已退出/取消等待时发送失败可忽略。
@@ -99,7 +99,7 @@ fn run_dialog(mode: NativePickMode, start_dir: Option<PathBuf>) -> NativePickOut
     match picked {
         Some(paths) if !paths.is_empty() => NativePickOutcome::Picked(paths),
         // rfd 在部分后端（如 Portal 不可用）会返回 None，与「取消」不可区分；
-        // 记录为取消，UI 侧不弹错误（可通过 FREEFUI_INTERNAL_PICKER=1 降级）。
+        // 记录为取消，UI 侧不弹错误（可通过 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 降级）。
         _ => NativePickOutcome::Cancelled,
     }
 }

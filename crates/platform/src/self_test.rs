@@ -3,7 +3,7 @@
 //! 用法（两种入口共用本模块）：
 //! ```bash
 //! ffmpegfreeui-rs --self-test artifacts/self-test   # app 子命令（推荐）
-//! scripts/cargo.sh run -p freefui-platform --bin freefui-self-test -- artifacts/self-test
+//! scripts/cargo.sh run -p ffmpegfreeui-rs-platform --bin ffmpegfreeui-rs-self-test -- artifacts/self-test
 //! ```
 //!
 //! 流程（与 `scripts/e2e.sh` 对应）：
@@ -25,17 +25,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine_adapter::{platform_planner, platform_runner};
 use crate::ffmpeg::{self, FfmpegCapabilities, FfmpegPaths};
-use freefui_core::preset::{PresetV6, QualityControlMode, VideoEncoderType};
-use freefui_core::probe::{parse_media_info_json, MediaInfo};
-use freefui_core::queue::{
+use ffmpegfreeui_rs_core::preset::{PresetV6, QualityControlMode, VideoEncoderType};
+use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::queue::{
     EngineConfig, QueueCommand, QueueEngine, QueueEvent, TaskId, TaskState, TaskSummary,
 };
-use freefui_core::settings::{DataPaths, PathSettings};
-use freefui_core::tools::bitrate::{self, BitratePrecision, BitrateView};
-use freefui_core::tools::extract::{self, ExtractTarget};
-use freefui_core::tools::mux::{self, MuxDefaults, MuxInput};
-use freefui_core::tools::quality::{self, QualityCandidate, QualityJob, QualityMetric, VmafPool};
-use freefui_core::tools::{ToolCommand, ToolProgram};
+use ffmpegfreeui_rs_core::settings::{DataPaths, PathSettings};
+use ffmpegfreeui_rs_core::tools::bitrate::{self, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::extract::{self, ExtractTarget};
+use ffmpegfreeui_rs_core::tools::mux::{self, MuxDefaults, MuxInput};
+use ffmpegfreeui_rs_core::tools::quality::{
+    self, QualityCandidate, QualityJob, QualityMetric, VmafPool,
+};
+use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolProgram};
 use serde_json::{json, Map, Value};
 
 /// 报告文件名（写入工作目录根）。
@@ -299,7 +301,7 @@ impl SelfTest {
         let ok = self.failures.is_empty();
         let report = json!({
             "version": 1,
-            "tool": "freefui-self-test",
+            "tool": "ffmpegfreeui-rs-self-test",
             "startedAtUnix": self.started_unix,
             "durationMs": duration_ms,
             "ok": ok,
@@ -1065,7 +1067,7 @@ fn run_tool(environment: &Environment, command: &ToolCommand) -> Result<Output, 
 
 /// ffprobe 媒体信息（JSON）。
 fn probe_media(environment: &Environment, path: &Path) -> Result<MediaInfo, String> {
-    let argv = freefui_core::probe::commands::media_info_args(path);
+    let argv = ffmpegfreeui_rs_core::probe::commands::media_info_args(path);
     let output = run_checked(
         &environment.paths.ffprobe,
         &argv,

@@ -3,9 +3,9 @@
 //! fixture 均为真实 ffmpeg 输出片段（本机 ffmpeg 8.1.3 stderr / `-progress` 管道）。
 //! 语义对照 3FUI `编码进度_v6`，见 `项目设计说明` §4。
 
-use freefui_core::preset::EditMethod;
-use freefui_core::preset::PresetV6;
-use freefui_core::queue::progress::{
+use ffmpegfreeui_rs_core::preset::EditMethod;
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::queue::progress::{
     calculate_effective_total, calculate_eta_text, extract_duration_seconds, format_bitrate,
     format_compact_time, format_efficiency, format_estimate_size, format_size, is_progress_line,
     parse_time_seconds, ClipInfo, ClipMethod, MediaDurationHint, ProgressParser,

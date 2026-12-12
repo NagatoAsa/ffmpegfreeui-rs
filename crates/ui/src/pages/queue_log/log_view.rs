@@ -346,7 +346,7 @@ fn text_format(mono: &egui::FontId, color: egui::Color32) -> egui::TextFormat {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use freefui_core::queue::log::{highlight_spans, TokenKind};
+    use ffmpegfreeui_rs_core::queue::log::{highlight_spans, TokenKind};
 
     use super::*;
     use crate::pages::queue_log::span_color;

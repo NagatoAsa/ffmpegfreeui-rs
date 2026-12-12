@@ -3,7 +3,7 @@
 //! 线程模型（Spec §6.2）：
 //! - 后台线程（ffmpeg 探测、系统监控、后续队列引擎/ffprobe）通过 `std::sync::mpsc`
 //!   发送 [`UiEvent`]，UI 每帧 `try_recv` 后写入 [`crate::state::AppState`]；
-//! - UI 页面不直接做耗时操作，只向 [`UiCommand`] 通道发命令，由 `app::FreeFuiApp` 消费。
+//! - UI 页面不直接做耗时操作，只向 [`UiCommand`] 通道发命令，由 `app::FfmpegFreeuiRsApp` 消费。
 //!
 //! 注意：Task 31 会把队列命令替换/桥接为 `core::queue::QueueCommand`；Task 32/33
 //! 会扩展探测、播放器与设置相关命令。
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use freefui_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
-use freefui_platform::monitor::{ProcessSnapshot, SystemSample};
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
 use crate::theme::Theme;
 
@@ -188,7 +188,7 @@ impl NoticeSnoozeChoice {
 /// 报错新手引导（模态；说明去哪看完整日志、去哪设置 ffmpeg 路径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorGuide {
-    /// 持久化/去重 key（[`Settings::is_notice_silenced`](freefui_core::settings::Settings::is_notice_silenced)）。
+    /// 持久化/去重 key（[`Settings::is_notice_silenced`](ffmpegfreeui_rs_core::settings::Settings::is_notice_silenced)）。
     pub key: String,
     /// 标题。
     pub title: String,
@@ -452,7 +452,7 @@ pub fn ui_event_channel() -> (Sender<UiEvent>, Receiver<UiEvent>) {
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use freefui_core::preset::EditMethod;
+use ffmpegfreeui_rs_core::preset::EditMethod;
 
 /// 应用层通知等级（与 UI 通知等级一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,7 +594,7 @@ pub fn drain_ui_events() -> Vec<AppUiEvent> {
 
 /// UI 页面发往应用层的命令。
 ///
-/// 页面只发语义化命令，不直接起进程/线程；`app::FreeFuiApp` 每帧统一消费。
+/// 页面只发语义化命令，不直接起进程/线程；`app::FfmpegFreeuiRsApp` 每帧统一消费。
 ///
 /// TODO(Task 31)：队列命令桥接为 `core::queue::QueueCommand`；
 /// TODO(Task 32)：`ProbeMedia` / `PlayMedia` 接 ffprobe/外部播放器线程；
@@ -730,12 +730,12 @@ mod tests {
         let patch = PanelPatch {
             in_point: Some("00:00:10.000".to_owned()),
             out_point: None,
-            clip_edit_method: freefui_core::preset::EditMethod::Rough,
+            clip_edit_method: ffmpegfreeui_rs_core::preset::EditMethod::Rough,
         };
         assert_eq!(patch.in_point.as_deref(), Some("00:00:10.000"));
         assert_eq!(
             patch.clip_edit_method,
-            freefui_core::preset::EditMethod::Rough
+            ffmpegfreeui_rs_core::preset::EditMethod::Rough
         );
     }
 

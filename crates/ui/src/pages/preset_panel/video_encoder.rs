@@ -6,13 +6,13 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::command::generate_benchmark_stage;
-use freefui_core::encoder::{
+use ffmpegfreeui_rs_core::command::generate_benchmark_stage;
+use ffmpegfreeui_rs_core::encoder::{
     find_video_encoder, video_categories_of, video_encoders_in_category, EncoderKind,
     ResolvedVideoEncoder, VideoEncoderData,
 };
-use freefui_core::preset::VideoEncoderType;
-use freefui_platform::gpu::GpuVendor;
+use ffmpegfreeui_rs_core::preset::VideoEncoderType;
+use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
 use crate::benchmark::{
     format_bytes, format_bytes_resource, format_frame_details, format_percent_resource,
@@ -688,7 +688,7 @@ fn render_benchmark_confirm(state: &mut AppState, ui: &egui::Ui) {
     let theme = state.theme;
     let mut action: Option<bool> = None;
     widgets::secondary_window(
-        egui::Id::unique("freefui-benchmark-confirm-window"),
+        egui::Id::unique("ffmpegfreeui-rs-benchmark-confirm-window"),
         "确认基准测试",
     )
     .resizable(false)
@@ -754,7 +754,7 @@ fn copy_line_hint(ui: &mut egui::Ui, state: &AppState) {
 fn render_param_combo(
     ui: &mut egui::Ui,
     label: &str,
-    params: &freefui_core::encoder::ParamList,
+    params: &ffmpegfreeui_rs_core::encoder::ParamList,
     value: &mut String,
     modified: &mut bool,
 ) {
@@ -840,9 +840,9 @@ mod tests {
 
     #[test]
     fn video_encoder_page_renders_three_groups_and_benchmark_card() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let root = std::env::temp_dir().join(format!(
-            "freefui-video-encoder-render-{}",
+            "ffmpegfreeui-rs-video-encoder-render-{}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
@@ -941,20 +941,20 @@ mod tests {
     #[test]
     fn start_block_reason_for_missing_ffmpeg() {
         let root = std::env::temp_dir().join(format!(
-            "freefui-ui-video-encoder-test-{}-{}",
+            "ffmpegfreeui-rs-ui-video-encoder-test-{}-{}",
             std::process::id(),
             line!()
         ));
         let mut state = AppState::new(
-            freefui_core::settings::DataPaths::from_root(&root),
-            freefui_core::settings::Settings::default(),
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(&root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
         );
         state.preset.video_encoder_codec = "libx264".to_owned();
         // ffmpeg 路径未探测到 → 禁用并提示。
         let reason = benchmark_start_block(&state).expect("应给出原因");
         assert!(reason.contains("ffmpeg"), "{reason}");
         // 复制流 → 给出复制流原因（先伪造 ffmpeg 路径）。
-        state.ffmpeg_paths = Some(freefui_platform::ffmpeg::FfmpegPaths {
+        state.ffmpeg_paths = Some(ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
             ffmpeg: "/usr/bin/ffmpeg".into(),
             ffprobe: "/usr/bin/ffprobe".into(),
             ffplay: None,

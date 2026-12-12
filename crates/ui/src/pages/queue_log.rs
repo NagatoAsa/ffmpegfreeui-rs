@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 mod log_view;
 
 use eframe::egui;
-use freefui_core::queue::log::{highlight_spans, ColorSpan, TokenKind};
+use ffmpegfreeui_rs_core::queue::log::{highlight_spans, ColorSpan, TokenKind};
 
 use crate::pages::queue::{
     QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, PERFORMANCE_NO_PROCESS,
@@ -578,7 +578,7 @@ where
     let mut window_open = state.open;
     let title = window_title(state);
     let mut closed_tasks: Vec<String> = Vec::new();
-    widgets::secondary_window(egui::Id::unique("freefui-task-log-window"), title)
+    widgets::secondary_window(egui::Id::unique("ffmpegfreeui-rs-task-log-window"), title)
         .open(&mut window_open)
         // 3FUI `Form_v6_编码队列_任务日志` ClientSize 634×461（最小 650×500 为外框尺寸）。
         .fixed_size(egui::vec2(634.0, 461.0))
@@ -847,7 +847,7 @@ fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bo
 fn append_highlighted(
     job: &mut egui::text::LayoutJob,
     text: &str,
-    spans: &[freefui_core::queue::log::ColorSpan],
+    spans: &[ffmpegfreeui_rs_core::queue::log::ColorSpan],
     mono: &egui::FontId,
     theme: Theme,
 ) {
@@ -1070,7 +1070,7 @@ mod tests {
 
     #[test]
     fn syntax_highlight_spans_and_colors() {
-        use freefui_core::queue::log::TokenKind;
+        use ffmpegfreeui_rs_core::queue::log::TokenKind;
         let theme = Theme::dark();
         assert_eq!(
             span_color(theme, TokenKind::Warning),

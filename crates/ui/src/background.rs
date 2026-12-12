@@ -14,14 +14,14 @@ use eframe::egui;
 const PROGRAMMATIC_SIZE: [usize; 2] = [768, 432];
 
 /// 程序化背景纹理名。
-const PROGRAMMATIC_TEXTURE_NAME: &str = "freefui-background-programmatic";
+const PROGRAMMATIC_TEXTURE_NAME: &str = "ffmpegfreeui-rs-background-programmatic";
 
 /// 用户背景图纹理名。
-const USER_TEXTURE_NAME: &str = "freefui-background-user";
+const USER_TEXTURE_NAME: &str = "ffmpegfreeui-rs-background-user";
 
 /// 背景状态：程序化背景 + 可选用户图片。
 ///
-/// 由 `app::FreeFuiApp` 持有；`ensure_textures` 每帧幂等调用，
+/// 由 `app::FfmpegFreeuiRsApp` 持有；`ensure_textures` 每帧幂等调用，
 /// 只有第一次会真正生成纹理。
 pub struct Background {
     programmatic: Option<egui::TextureHandle>,

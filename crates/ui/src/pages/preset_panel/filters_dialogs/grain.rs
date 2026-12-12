@@ -3,7 +3,7 @@
 //! 参数控件逐项对齐 3FUI `Form_v6_参数面板_胶片颗粒.vb` 的
 //! `配置胶片颗粒参数(序号, 参数名称文本, 最小值, 最大值, 默认值, 小数位数, 步进)`。
 
-use freefui_core::preset::{FilmGrainMethod, PresetV6};
+use ffmpegfreeui_rs_core::preset::{FilmGrainMethod, PresetV6};
 
 use crate::widgets::{self, ParamSliderSpec};
 
@@ -352,7 +352,7 @@ mod tests {
         }
         // 审查 Critical 回归：柔和平均强度空字段会让命令取 ffmpeg 默认 0。
         switch_method(&mut preset, FilmGrainMethod::NoiseSoftAverage);
-        let command = freefui_core::command::filters::film_grain_filter(&preset)
+        let command = ffmpegfreeui_rs_core::command::filters::film_grain_filter(&preset)
             .expect("柔和平均方式应生成 noise 滤镜");
         assert_eq!(command, "noise=alls=5:allf=t+a+u:all_seed=-1");
     }

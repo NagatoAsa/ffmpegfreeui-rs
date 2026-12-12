@@ -32,7 +32,7 @@
 
 ```bash
 scripts/cargo.sh build                 # debug 构建
-scripts/cargo.sh build --release -p freefui-app
+scripts/cargo.sh build --release -p ffmpegfreeui-rs-app
 scripts/test.sh                        # fmt --check + clippy -D warnings + 全 workspace 测试
 scripts/test.sh --quick                # 跳过 clippy
 scripts/e2e.sh                         # 无窗口端到端自检（需要真实 ffmpeg）
@@ -46,7 +46,7 @@ scripts/screenshot.sh --all artifacts/screenshots
 
 - **语言**：用户可见文案使用简体中文；代码注释可使用中文。
 - **并发模型**：不使用 async runtime；后台任务使用线程 + channel，UI 线程只做渲染/读取快照。
-- **命令生成**：尽量保持纯函数、可单测；不要绕过 `freefui-core` 的命令规划直接拼 ffmpeg 参数。
+- **命令生成**：尽量保持纯函数、可单测；不要绕过 `ffmpegfreeui-rs-core` 的命令规划直接拼 ffmpeg 参数。
 - **兼容性**：与 3FUI 对齐时只参考其行为与参数语义，不复制源码；LakeUI 不在跟进范围。
 - **测试**：修复 bug 先写回归测试；新增功能补相应单测/集成测试（必要时用假 ffmpeg 脚本）。
 - **格式**：`cargo fmt`；`clippy -D warnings` 必须为 0。

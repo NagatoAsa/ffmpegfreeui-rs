@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::EditMethod;
+use ffmpegfreeui_rs_core::preset::EditMethod;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -179,7 +179,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     #[test]
     fn edit_method_labels_match_3fui_designer_verbatim() {
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn renders_clip_page_without_panic() {
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-clip-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-clip-ui-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();

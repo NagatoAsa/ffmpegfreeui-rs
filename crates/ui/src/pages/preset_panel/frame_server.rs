@@ -13,14 +13,14 @@
 //! 命令生成时实际使用的脚本路径由输入文件名派生（`词干.input.avs` / `词干.input.vpy`，
 //! core `command/frameserver.rs`），本页保存的是 3FUI 中记录的脚本模板路径。
 //!
-//! 调试：设置 `FREEFUI_DEMO_PRESET=1` 时，空预设会填入示例脚本（仅用于截图/演示）。
+//! 调试：设置 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 时，空预设会填入示例脚本（仅用于截图/演示）。
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
@@ -33,7 +33,7 @@ const VPY_DIR: &str = "VapourSynth";
 /// 可编辑下拉的「浏览 ...」首项（3FUI `MCB_*脚本文件.Items.Add("浏览 ...")`）。
 const BROWSE_ITEM: &str = "浏览 ...";
 /// 调试演示数据开关（截图/人工演示用，不影响正常用户路径）。
-const DEMO_ENV: &str = "FREEFUI_DEMO_PRESET";
+const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
 
 /// 页面顶部说明（`Form_v6_参数面板_视频帧服务器` resx `HCL_视频帧服务器说明.Text`）。
 const FRAMESERVER_INTRO: [&str; 5] = [
@@ -347,7 +347,7 @@ fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
     })
 }
 
-/// 调试演示：`FREEFUI_DEMO_PRESET=1` 且脚本为空时，在程序目录写入示例脚本并填入。
+/// 调试演示：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 且脚本为空时，在程序目录写入示例脚本并填入。
 fn seed_demo(state: &mut AppState, app_dir: &Path) {
     if std::env::var_os(DEMO_ENV).is_none() {
         return;
@@ -401,7 +401,7 @@ fn write_demo_script(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefui_core::preset::overview::render_overview;
+    use ffmpegfreeui_rs_core::preset::overview::render_overview;
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)
@@ -427,8 +427,10 @@ mod tests {
         );
         assert_eq!(script_kind_for_path(Path::new("/scripts/a.txt")), None);
 
-        let app_dir =
-            std::env::temp_dir().join(format!("freefui-frameserver-test-{}", std::process::id()));
+        let app_dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-frameserver-test-{}",
+            std::process::id()
+        ));
         let inside = app_dir.join("AviSynth").join("示例.avs");
         std::fs::create_dir_all(inside.parent().expect("有父目录")).expect("创建测试目录");
         std::fs::write(&inside, "// demo").expect("写测试脚本");
@@ -436,7 +438,7 @@ mod tests {
             relative_to_app(&inside, &app_dir),
             "AviSynth/示例.avs".to_owned()
         );
-        let outside = std::env::temp_dir().join("freefui-outside.avs");
+        let outside = std::env::temp_dir().join("ffmpegfreeui-rs-outside.avs");
         assert!(!relative_to_app(&outside, &app_dir).is_empty());
         std::fs::remove_dir_all(&app_dir).ok();
     }
@@ -504,10 +506,10 @@ mod tests {
 
     #[test]
     fn renders_frame_server_page_without_panic() {
-        use freefui_core::settings::{DataPaths, Settings};
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("freefui-frameserver-ui-test")),
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-frameserver-ui-test")),
             Settings::default(),
         );
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();

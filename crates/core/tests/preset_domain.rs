@@ -5,10 +5,10 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use freefui_core::preset::builtin::builtin_presets;
-use freefui_core::preset::io::{PresetError, PresetIo, PresetStore};
-use freefui_core::preset::normalize::normalize;
-use freefui_core::preset::{PresetV6, PRESET_FIELD_KEYS};
+use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
+use ffmpegfreeui_rs_core::preset::io::{PresetError, PresetIo, PresetStore};
+use ffmpegfreeui_rs_core::preset::normalize::normalize;
+use ffmpegfreeui_rs_core::preset::{PresetV6, PRESET_FIELD_KEYS};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -16,7 +16,7 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
         .expect("系统时间早于 UNIX_EPOCH")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "freefui-preset-it-{tag}-{}-{nanos}",
+        "ffmpegfreeui-rs-preset-it-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建测试临时目录");
@@ -136,7 +136,7 @@ fn legacy_removed_encoder_choices_are_preserved_on_load() {
     assert_eq!(back.video_encoder_tune, "lossless");
 
     // 数据层确实已移除无效候选（NVENC 严格 p7~p1；HEVC 增加 mv）。
-    let hevc_nvenc = freefui_core::encoder::find_video_encoder("hevc_nvenc");
+    let hevc_nvenc = ffmpegfreeui_rs_core::encoder::find_video_encoder("hevc_nvenc");
     let hevc_data = hevc_nvenc.data();
     assert!(!hevc_data
         .preset
@@ -159,7 +159,7 @@ fn legacy_removed_encoder_choices_are_preserved_on_load() {
         "high"
     );
     assert!(
-        !freefui_core::encoder::find_video_encoder("libsvtav1")
+        !ffmpegfreeui_rs_core::encoder::find_video_encoder("libsvtav1")
             .data()
             .profile
             .values
@@ -186,10 +186,9 @@ fn preset_store_end_to_end() {
     let loaded = store.load("端到端").expect("读取");
     assert_eq!(loaded.preset_note, "端到端测试预设");
     // 保存时运行了规范化：缩放项进入排序系统
-    assert!(loaded
-        .filter_order
-        .iter()
-        .any(|item| item.filter_identifier == freefui_core::preset::FilterIdentifier::Scale));
+    assert!(loaded.filter_order.iter().any(
+        |item| item.filter_identifier == ffmpegfreeui_rs_core::preset::FilterIdentifier::Scale
+    ));
 
     store.rename("端到端", "重命名后").expect("重命名");
     assert!(store.load("端到端").is_err());

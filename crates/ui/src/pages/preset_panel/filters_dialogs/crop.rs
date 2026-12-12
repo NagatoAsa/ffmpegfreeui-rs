@@ -5,7 +5,7 @@
 //! 的编辑与示意预览（`Form_v6_参数面板_画面区域选择窗口.vb:342-357` 的解析规则）。
 //! 差异已记录在交付报告：B-38 以「小窗口 + 参数编辑/示意」形态落地，拖拽框选待排期。
 
-use freefui_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::theme;
 use crate::widgets;
@@ -53,7 +53,7 @@ pub(crate) fn format_crop_params(rect: CropRect) -> String {
 }
 
 fn source_size_memory_id() -> egui::Id {
-    egui::Id::unique("freefui-crop-dialog-source-size")
+    egui::Id::unique("ffmpegfreeui-rs-crop-dialog-source-size")
 }
 
 /// 示意预览的源分辨率（对话框本地状态，不写入预设）。
