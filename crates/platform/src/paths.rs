@@ -1769,6 +1769,7 @@ mod tests {
 
     /// W-AUD-07：同目录条目必须合并成一次 shell 调用（一个窗口多选），
     /// 不能每个文件各弹一个资源管理器窗口。
+    #[cfg(windows)]
     #[test]
     fn group_items_by_parent_merges_same_directory_and_dedupes() {
         let paths = [
