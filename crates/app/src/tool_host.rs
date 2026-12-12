@@ -931,7 +931,9 @@ fn run_bitrate_analysis(
 }
 
 /// 用 3FUI 原命令验证单个其他 VMAF 模型（默认 10s 超时；超时/错误都视为不可用）。
-#[cfg(test)]
+///
+/// 仅 Unix 测试模块使用（`mod tests` 是 `cfg(all(test, unix))`），按需门控。
+#[cfg(all(test, unix))]
 fn validate_vmaf_model_process(ffmpeg: &Path, model: &str) -> bool {
     validate_vmaf_model_process_cancellable(
         ffmpeg,
@@ -942,7 +944,7 @@ fn validate_vmaf_model_process(ffmpeg: &Path, model: &str) -> bool {
 }
 
 /// 可注入超时的验证实现（单测用假 ffmpeg 脚本；取消令牌用于 kill 子进程）。
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_vmaf_model_process_with_timeout(ffmpeg: &Path, model: &str, timeout: Duration) -> bool {
     validate_vmaf_model_process_cancellable(ffmpeg, model, timeout, &VmafModelCheckState::new())
 }

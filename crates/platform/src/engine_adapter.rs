@@ -37,8 +37,8 @@ use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::queue::{
     ChildHandle as QueueChildHandle, CommandPlan as QueueCommandPlan, ExitInfo as QueueExitInfo,
     GeneratedStage as QueueGeneratedStage, LineEvent as QueueLineEvent, PlanProvider,
-    ProcessError as QueueProcessError, ProcessRunner as QueueProcessRunner,
-    SpawnSpec as QueueSpawnSpec,
+    ProcessAffinityError as QueueProcessAffinityError, ProcessError as QueueProcessError,
+    ProcessRunner as QueueProcessRunner, SpawnSpec as QueueSpawnSpec,
 };
 
 use crate::ffmpeg::FfmpegPaths;
@@ -157,6 +157,12 @@ impl QueueChildHandle for AdapterChildHandle {
 
     fn terminate_tree(&mut self, grace: std::time::Duration) -> Result<(), QueueProcessError> {
         self.child.terminate_tree(grace).map_err(map_process_error)
+    }
+
+    /// 整棵进程树绑定处理器核心（W-AUD-01 收口）：平台层负责 Job 亲和 / 逐进程
+    /// 设置 + `GetProcessAffinityMask` 回读校验，失败信息由引擎写任务日志 + stderr。
+    fn set_affinity(&mut self, cores: &[u32]) -> Result<u64, QueueProcessAffinityError> {
+        self.child.set_affinity(cores)
     }
 
     /// 放弃控制（引擎 `ShutdownMode::Detach`）：
@@ -456,14 +462,18 @@ mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::preset::{CommandStage, EditMethod, PresetV6};
     use std::path::PathBuf;
+    // 仅 Unix 测试（真实 `sh` 子进程 + /proc 状态）使用。
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     fn proc_state(pid: u32) -> Option<char> {
         let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let index = text.rfind(')')?;
         text[index + 1..].trim_start().chars().next()
     }
 
+    #[cfg(unix)]
     fn wait_for_state(pid: u32, expected: &[char], timeout: Duration) -> Option<char> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -479,6 +489,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn recv_lines(
         receiver: &crossbeam_channel::Receiver<QueueLineEvent>,
         timeout: Duration,

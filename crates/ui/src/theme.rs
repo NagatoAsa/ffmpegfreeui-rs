@@ -1405,6 +1405,10 @@ struct SystemFont {
 }
 
 /// `fc-match` 的匹配结果（解析自 `-f "%{family}\t%{file}\t%{index}\t%{fontformat}"`）。
+///
+/// 仅 Linux 的 fontconfig 路径使用：非 Linux 不加载系统字体（保留捆绑字体），
+/// 这些辅助函数在该平台没有调用点，按平台门控而不是 `allow(dead_code)` 掩盖。
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FcMatch {
     /// 逗号分隔的字体族名列表。
@@ -1421,6 +1425,7 @@ struct FcMatch {
 ///
 /// fontconfig 把 TTC/OTC 的字体面索引编码在高 16 位（真实样本：Noto Sans CJK SC
 /// `index=262146=0x0004_0002` → 面 4）；非集合字体（<= 0xFFFF）一律使用面 0。
+#[cfg(target_os = "linux")]
 fn decode_ttc_index(fontconfig_index: u32) -> u32 {
     if fontconfig_index > 0xFFFF {
         fontconfig_index >> 16
@@ -1433,6 +1438,7 @@ fn decode_ttc_index(fontconfig_index: u32) -> u32 {
 ///
 /// `fc-match` 可能把民族名匹配到 `.fon`（`Windows FNT`）等非 sfnt 字体
 /// 直接交给 epaint 会在 `Family::new` 里 `panic!("Error parsing ... TTF/OTF font file")`。
+#[cfg(target_os = "linux")]
 fn font_format_supported(font_format: &str) -> bool {
     let format = font_format.to_ascii_lowercase();
     ["truetype", "cff", "opentype"]
@@ -1441,6 +1447,7 @@ fn font_format_supported(font_format: &str) -> bool {
 }
 
 /// 字体文件 magic 是否为 sfnt 家族（TTF/OTF/TTC）。
+#[cfg(target_os = "linux")]
 fn font_magic_supported(bytes: &[u8]) -> bool {
     let Some(magic) = bytes.get(..4) else {
         return false;
@@ -1452,11 +1459,13 @@ fn font_magic_supported(bytes: &[u8]) -> bool {
 }
 
 /// 字体格式与文件 magic 是否都受支持（两者都满足才允许交给 epaint）。
+#[cfg(target_os = "linux")]
 fn font_is_supported(bytes: &[u8], font_format: &str) -> bool {
     font_format_supported(font_format) && font_magic_supported(bytes)
 }
 
 /// 从 `fc-match` 输出解析匹配结果；字段缺失/异常时返回 `None`。
+#[cfg(target_os = "linux")]
 fn parse_fc_match(output: &str) -> Option<FcMatch> {
     let line = output.lines().find(|line| !line.trim().is_empty())?;
     let mut fields = line.split('\t');
@@ -1483,6 +1492,7 @@ fn parse_fc_match(output: &str) -> Option<FcMatch> {
 /// 匹配结果的字体族列表是否确实包含用户请求的族名（忽略大小写）。
 ///
 /// `fc-match` 即使族名不存在也会返回「最接近」的字体，必须核对，避免静默替换成别的字体。
+#[cfg(target_os = "linux")]
 fn family_matches(matched_families: &str, requested: &str) -> bool {
     let requested = requested.trim().to_lowercase();
     matched_families
@@ -1491,12 +1501,14 @@ fn family_matches(matched_families: &str, requested: &str) -> bool {
 }
 
 /// 读取大端 `u32`（越界返回 `None`）。
+#[cfg(target_os = "linux")]
 fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let chunk = bytes.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
 }
 
 /// 校验单个 sfnt 字体面（TTF/OTF 表目录）是否落在文件内。
+#[cfg(target_os = "linux")]
 fn validate_sfnt_face(bytes: &[u8], face_offset: usize) -> bool {
     let Some(header) = bytes.get(face_offset..face_offset.saturating_add(12)) else {
         return false;
@@ -1522,6 +1534,7 @@ fn validate_sfnt_face(bytes: &[u8], face_offset: usize) -> bool {
 ///
 /// TTC/OTC 会校验面索引是否越界、面偏移是否落在文件内；校验失败返回 `None`，
 /// 由调用方回退捆绑字体（绝不把不可解析的字体交给 epaint）。
+#[cfg(target_os = "linux")]
 fn font_face_index(bytes: &[u8], fontconfig_index: u32) -> Option<u32> {
     let face = decode_ttc_index(fontconfig_index);
     if bytes.get(..4) == Some(b"ttcf".as_slice()) {
@@ -1541,6 +1554,7 @@ fn font_face_index(bytes: &[u8], fontconfig_index: u32) -> Option<u32> {
 }
 
 /// 读取并校验一个字体文件；无效/不支持的字体会返回 `None`。
+#[cfg(target_os = "linux")]
 fn load_font_file(
     path: &std::path::Path,
     font_format: &str,
@@ -1688,6 +1702,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn load_system_font_ignores_empty_and_unknown_family() {
         assert!(load_system_font("").is_none());
@@ -1695,6 +1710,7 @@ mod tests {
         assert!(load_system_font("__ffmpegfreeui_rs_no_such_font_family__").is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn decode_ttc_index_uses_high_word() {
         // fontconfig 索引编码 = 字体面索引 << 16（真实样本 262146 = 面 4）。
@@ -1705,6 +1721,7 @@ mod tests {
         assert_eq!(decode_ttc_index(0x0001_0000), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn font_is_supported_requires_sfnt_format_and_magic() {
         let ttf = b"\x00\x01\x00\x00....".as_slice();
@@ -1720,6 +1737,7 @@ mod tests {
         assert!(!font_is_supported(ttf, ""));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn font_face_index_validates_ttc_bounds() {
         // 最小 TTC：2 个字体面，面 0 @20、面 1 @48（每面 = 12 字节 sfnt 头 + 1 张表 16 字节）。
@@ -1748,6 +1766,7 @@ mod tests {
         assert_eq!(font_face_index(&ttf, 0x0001_0000), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn invalid_font_file_falls_back_without_panic() {
         let dir = std::env::temp_dir().join(format!(
@@ -1771,10 +1790,13 @@ mod tests {
     }
 
     /// 真实 Noto Sans CJK TTC（本机路径；测试环境无该文件则跳过）。
+    #[cfg(target_os = "linux")]
     const REAL_CJK_TTC: &str = "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc";
     /// 真实 Windows FNT 字体（本机 'Terminal' 族匹配到的 .fon；无该文件则跳过）。
+    #[cfg(target_os = "linux")]
     const REAL_FNT_FONT: &str = "/usr/local/share/fonts/windows/app775.fon";
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn real_ttc_cjk_font_loads_with_face_index_without_panic() {
         let path = std::path::Path::new(REAL_CJK_TTC);
@@ -1808,6 +1830,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn real_windows_fnt_font_is_rejected_and_falls_back() {
         let path = std::path::Path::new(REAL_FNT_FONT);
@@ -1832,6 +1855,7 @@ mod tests {
         assert!(load_font_file(path, "Windows FNT", 3).is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parse_fc_match_reads_family_file_index_and_format() {
         let parsed = parse_fc_match("Noto Sans CJK SC\t/usr/share/fonts/x.ttc\t262146\tCFF\n")

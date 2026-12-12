@@ -201,6 +201,17 @@ pub trait ChildHandle: Send {
     fn resume(&mut self) -> Result<(), ProcessError>;
     /// 终止整个进程组（SIGTERM → 宽限 → SIGKILL）。
     fn terminate_tree(&mut self, grace: Duration) -> Result<(), ProcessError>;
+    /// 把该子进程**及其后代**（含包装器派生出的真实编码进程）绑定到指定逻辑核。
+    ///
+    /// 返回实际生效的处理器掩码（位图，bit n = 逻辑核 n）。平台实现必须先应用、
+    /// 再回读校验；无法生效时返回错误，由引擎写任务日志 **并输出 stderr**（不允许静默）。
+    /// 默认实现表示平台不支持。
+    fn set_affinity(&mut self, cores: &[u32]) -> Result<u64, ProcessAffinityError> {
+        let _ = cores;
+        Err(ProcessAffinityError::Other(
+            "当前平台不支持设置处理器核心".to_owned(),
+        ))
+    }
     /// 放弃对子进程的控制（退出 `ShutdownMode::Detach` 用）：
     /// 停止读取管道、不杀子进程、保持进程组。
     ///
@@ -261,10 +272,13 @@ impl ProcessSignal {
     }
 }
 
-/// 断开任务进程控制端口：身份校验 + 进程组信号（测试可注入 fake）。
+/// 断开任务进程控制端口：身份校验 + 进程组信号 + 处理器核心绑定（测试可注入 fake）。
 ///
 /// 生产实现 [`SystemProcessControl`] 在 Linux 上读 `/proc` 并用系统 `kill` 命令
 /// 向进程组发信号（core 不引入 `libc` 依赖）；非 Linux 平台返回不支持的默认实现。
+/// 处理器核心绑定（3FUI `Process.ProcessorAffinity`）由 platform 的原生实现覆盖
+/// （Windows `SetProcessAffinityMask`、Linux `sched_setaffinity`），core 不再自行
+/// 启动 `taskset` 子进程——那样在 Windows 上必然失败并污染任务日志。
 pub trait ProcessControl: Send + Sync {
     /// 查询进程当前身份；进程不存在/平台不支持返回 `None`。
     fn identity(&self, pid: u32) -> Option<ProcessIdentity>;
@@ -274,7 +288,34 @@ pub trait ProcessControl: Send + Sync {
     fn supported(&self) -> bool {
         true
     }
+    /// 是否支持把子进程绑定到指定处理器核心。
+    ///
+    /// 仅作能力探测/诊断用途；任务运行期绑定走 [`ChildHandle::set_affinity`]
+    /// （需要子进程句柄才能覆盖 Job/包装器派生出的真实编码进程）。
+    fn supports_affinity(&self) -> bool {
+        false
+    }
 }
+
+/// 处理器核心绑定失败类型（对齐 3FUI `编码任务_v6.vb:580-587` 的两类异常）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessAffinityError {
+    /// 进程已退出（3FUI `InvalidOperationException`；短命 ffprobe 常见，静默忽略）。
+    ProcessGone,
+    /// 其余错误（3FUI `Win32Exception`；写任务日志，不中断任务）。
+    Other(String),
+}
+
+impl std::fmt::Display for ProcessAffinityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProcessGone => formatter.write_str("进程已退出"),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ProcessAffinityError {}
 
 /// 生产用进程控制：Linux `/proc` 身份校验 + `kill` 命令发送进程组信号。
 #[derive(Debug, Default, Clone, Copy)]
@@ -620,10 +661,17 @@ impl Drop for TempCleanup {
     }
 }
 
+/// 回收站删除端口：把文件移入系统回收站，返回是否成功。
+///
+/// 平台实现由 `crates/app` 注入（Windows 用 shell `SHFileOperationW(FOF_ALLOWUNDO)`，
+/// Linux 用 `gio trash` 默认实现）。core 只定义端口，不感知平台细节。
+pub type RecycleFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// 尝试把文件移入系统回收站；返回是否成功。
 ///
 /// Linux 桌面用 `gio trash`（XDG 回收站规范）；命令不存在/失败返回 `false`，
 /// 调用方按 3FUI「删除到回收站」语义回退为永久删除并记录日志。
+/// 非 Unix 平台没有内置实现（由 `EngineConfig::recycle` 注入原生实现）。
 #[cfg(unix)]
 fn recycle_file(path: &Path) -> bool {
     use std::process::{Command, Stdio};
@@ -638,6 +686,8 @@ fn recycle_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 非 Unix 平台的内置实现：没有可用的进程内回收站 API，返回 `false`
+/// （生产路径由 `EngineConfig::recycle` 注入原生实现）。
 #[cfg(not(unix))]
 fn recycle_file(_path: &Path) -> bool {
     false
@@ -692,8 +742,10 @@ pub struct RuntimeSettings {
     pub ffmpeg_display: String,
     /// ffprobe 进程显示名。
     pub ffprobe_display: String,
-    /// 指定处理器核心（3FUI `指定处理器核心`；空 = 不限制）。引擎在每次子进程启动后用
-    /// `taskset -pc` 绑定（等价 3FUI `Process.ProcessorAffinity`，`编码任务_v6.vb:580-587`）。
+    /// 指定处理器核心（3FUI `指定处理器核心`；空 = 不限制）。引擎在每次子进程启动后通过
+    /// [`ChildHandle::set_affinity`] 端口绑定整棵进程树（等价 3FUI `Process.ProcessorAffinity`，
+    /// `编码任务_v6.vb:580-587`）；平台实现为 Windows `SetProcessAffinityMask`/Job 亲和、
+    /// Linux `sched_setaffinity`，core 不再自行启动 `taskset`。
     pub affinity_cores: Vec<u32>,
     /// 任务名称混淆（3FUI `任务名称混淆`；入队时套用，见 [`obfuscate_task_name`]）。
     pub task_name_obfuscation: TaskNameObfuscation,
@@ -956,72 +1008,36 @@ fn program_display(config: &EngineConfig, stage: CommandStage) -> String {
     crate::queue::format_process_name(program)
 }
 
-/// `taskset` 亲和性设置失败类型（对齐 3FUI 的两类异常）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AffinityError {
-    /// 进程已退出（3FUI `InvalidOperationException`；短命 ffprobe 常见，静默）。
-    ProcessGone,
-    /// 其余错误（3FUI `Win32Exception`；写任务日志）。
-    Other(String),
-}
-
-impl std::fmt::Display for AffinityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ProcessGone => f.write_str("进程已退出"),
-            Self::Other(message) => f.write_str(message),
-        }
-    }
-}
-
-/// `taskset` 的「进程不存在」错误（`LC_ALL=C` 下为 `No such process`）。
-fn is_process_gone_error(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("no such process") || lower.contains("no such pid")
-}
-
-/// 用 `taskset -pc <列表> <pid>` 把子进程绑定到指定 CPU（3FUI `Process.ProcessorAffinity`
-/// 的 Linux 等价；`编码任务_v6.vb:580-587`）。
+/// 把子进程（含其后代/包装器派生的真实编码进程）绑定到指定处理器核心
+/// （3FUI `Process.ProcessorAffinity`；`编码任务_v6.vb:580-587`）。
 ///
-/// 3FUI 在进程刚启动后设置并捕获两种异常：进程已退出（`InvalidOperationException`，静默）
-/// 与 Win32 错误（`Win32Exception`，写任务日志）。这里用 [`AffinityError`] 区分；
-/// `taskset` 不可用等其他错误一律按 Win32 错误处理，不中断任务。
-fn apply_process_affinity(pid: u32, cores: &[u32]) -> Result<(), AffinityError> {
-    if pid == 0 || cores.is_empty() {
-        return Ok(());
+/// 走 [`ChildHandle::set_affinity`] 端口：平台实现负责「整棵树应用 + 回读校验」
+/// （Windows Job 亲和 + `SetProcessAffinityMask`，Linux `sched_setaffinity`），
+/// core 不再自行启动 `taskset` 子进程。
+///
+/// 返回 `Ok(Some(实际掩码))`（成功）/ `Ok(None)`（未配置或进程已退出，按 3FUI
+/// `InvalidOperationException` 语义静默）/ `Err(诊断信息)`（需要写日志 + stderr）。
+fn apply_child_affinity(
+    child: &mut dyn ChildHandle,
+    cores: &[u32],
+) -> Result<Option<u64>, ProcessAffinityError> {
+    if cores.is_empty() {
+        return Ok(None);
     }
-    let list = cores
+    match child.set_affinity(cores) {
+        Ok(mask) => Ok(Some(mask)),
+        Err(ProcessAffinityError::ProcessGone) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 核心序号列表 → 逗号分隔文本（日志用，如 `0,1,2,3`）。
+fn format_affinity_cores(cores: &[u32]) -> String {
+    cores
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
-        .join(",");
-    let output = std::process::Command::new("taskset")
-        .arg("-pc")
-        .arg(&list)
-        .arg(pid.to_string())
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|error| AffinityError::Other(format!("调用 taskset 失败：{error}")))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if is_process_gone_error(detail) {
-        return Err(AffinityError::ProcessGone);
-    }
-    if detail.is_empty() {
-        Err(AffinityError::Other(format!(
-            "taskset 退出码 {:?}",
-            output.status.code()
-        )))
-    } else {
-        Err(AffinityError::Other(detail.to_owned()))
-    }
+        .join(",")
 }
 
 /// 队列事件（引擎 → UI）。
@@ -1153,8 +1169,13 @@ pub struct EngineConfig {
     pub affinity_cores: Vec<u32>,
     /// 任务名称混淆（3FUI `任务名称混淆`；默认不混淆）。
     pub task_name_obfuscation: TaskNameObfuscation,
-    /// 断开任务进程控制端口（PID 身份校验 + 进程组信号）。
+    /// 断开任务进程控制端口（PID 身份校验 + 进程组信号 + 处理器核心绑定）。
     pub process_control: Arc<dyn ProcessControl>,
+    /// 回收站删除端口（3FUI「失败输出删除到回收站」）。
+    ///
+    /// `None` 时用 Unix `gio trash` 默认实现；非 Unix 平台必须由 `crates/app`
+    /// 注入原生实现（Windows `SHFileOperationW`），否则「删除到回收站」会退化为永久删除。
+    pub recycle: Option<RecycleFn>,
     /// 断开任务内部轮询首检延迟（3FUI 恢复监视器首次 1000ms；测试可缩短）。
     pub disconnect_poll_initial_delay: Duration,
     /// 断开任务内部轮询周期（3FUI 恢复监视器 2000ms；测试可缩短）。
@@ -1187,6 +1208,7 @@ impl EngineConfig {
             affinity_cores: Vec::new(),
             task_name_obfuscation: TaskNameObfuscation::None,
             process_control: Arc::new(SystemProcessControl::new()),
+            recycle: None,
             disconnect_poll_initial_delay: DISCONNECT_POLL_INITIAL_DELAY,
             disconnect_poll_interval: DISCONNECT_POLL_INTERVAL,
         }
@@ -1202,6 +1224,12 @@ impl EngineConfig {
     /// 设置断开任务进程控制端口（测试注入 fake；生产默认 [`SystemProcessControl`]）。
     pub fn with_process_control(mut self, control: Arc<dyn ProcessControl>) -> Self {
         self.process_control = control;
+        self
+    }
+
+    /// 设置回收站删除端口（Windows 必须注入原生实现；Linux 可留空用 `gio trash`）。
+    pub fn with_recycle(mut self, recycle: RecycleFn) -> Self {
+        self.recycle = Some(recycle);
         self
     }
 
@@ -1334,6 +1362,144 @@ struct EngineState {
     /// 旧未处理任务缓存必须保留（迁移失败/坏旧缓存/合法空新文件）：
     /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（复核 Important）。
     legacy_cache_keep: bool,
+}
+
+/// 报废输出清理的判定：空路径/非本次创建/等于输入/非 `.mp4`/文件不存在 → 不清理。
+///
+/// `output_is_file` 由调用方传入（生产为 `Path::is_file()`），便于纯函数单测。
+fn should_cleanup_failed_output(
+    output: &Path,
+    input: &Path,
+    output_preexisted: bool,
+    output_is_file: bool,
+) -> bool {
+    !output_preexisted
+        && !output.as_os_str().is_empty()
+        && output_is_file
+        && output != input
+        && output
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+}
+
+/// 报废输出清理的执行结果（日志文本 + 是否调用过永久删除实现）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedOutputCleanup {
+    /// 写入任务日志的一行（含 `[ffmpegfreeui-rs]` 前缀）；`None` = 无动作。
+    pub message: Option<String>,
+    /// 是否调用了「永久删除」实现（测试用：断言回收站成功时未走永久删除路径）。
+    pub permanent_remove_attempted: bool,
+}
+
+/// 执行报废输出清理（3FUI `清理已报废MP4输出`，`编码任务_v6.vb:860-884`）。
+///
+/// `recycle` 与 `remove` 都以闭包注入，因此该「决策 + 副作用」可在任意平台单测：
+/// - 回收站成功 → 只写「删除到回收站」，**不**调用 `remove`；
+/// - 回收站不可用/失败 → 回退 `remove` 并写「（回收站不可用，已回退永久删除）」；
+///   `remove` 报 `NotFound`（文件已被 shell 静默永久删除）同样按回退成功记录；
+/// - `Permanently` → 直接 `remove`；`DoNothing` → 什么都不做。
+///
+/// 「回收站成功」由平台端口负责验证：`crates/platform` 的回收站实现只有在回收站条目
+/// 确实增加时才返回 `true`，否则返回 `false` 走这里的回退分支（C6）。
+fn cleanup_failed_output_file(
+    action: FailedOutputDelete,
+    reason: &str,
+    output: &Path,
+    // `RecycleFn` 是 `Arc<dyn Fn(..) -> bool + Send + Sync>`；这里只借用裸 `dyn Fn`，
+    // 生产调用方负责把 `Arc` 降级成 `&dyn Fn`，测试可直接给普通闭包（无需 Send + Sync）。
+    recycle: Option<&dyn Fn(&Path) -> bool>,
+    remove: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> FailedOutputCleanup {
+    match action {
+        FailedOutputDelete::DoNothing => FailedOutputCleanup {
+            message: None,
+            permanent_remove_attempted: false,
+        },
+        FailedOutputDelete::RecycleBin => {
+            let recycled = match recycle {
+                Some(recycle) => recycle(output),
+                None => recycle_file(output),
+            };
+            if recycled {
+                return FailedOutputCleanup {
+                    message: Some(format!(
+                        "[ffmpegfreeui-rs] {reason}后已将报废 MP4 输出文件删除到回收站"
+                    )),
+                    permanent_remove_attempted: false,
+                };
+            }
+            // 回退永久删除。`NotFound` 视为成功：回收站端口返回 false 的典型场景就是
+            // shell32 已经静默永久删除了文件（无法写入 `$Recycle.Bin` 时 `SHFileOperationW`
+            // 仍返回 0，见平台侧 C6 校验），此时目标状态已达成，不能记成「删除失败」。
+            let removed = match remove(output) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            let message = match removed {
+                Ok(()) => format!(
+                    "[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件（回收站不可用，已回退永久删除）"
+                ),
+                Err(error) => {
+                    format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}")
+                }
+            };
+            FailedOutputCleanup {
+                message: Some(message),
+                permanent_remove_attempted: true,
+            }
+        }
+        FailedOutputDelete::Permanently => {
+            let message = match remove(output) {
+                Ok(()) => format!("[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件"),
+                Err(error) => {
+                    format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}")
+                }
+            };
+            FailedOutputCleanup {
+                message: Some(message),
+                permanent_remove_attempted: true,
+            }
+        }
+    }
+}
+
+/// 视频预设未写输出容器时的回退容器（与 3FUI 面板「输出容器」默认一致）。
+pub const DEFAULT_VIDEO_OUTPUT_CONTAINER: &str = ".mp4";
+
+/// 计算输出路径；视频预设未写容器时用面板默认容器 `.mp4` 再算一次（V2 P2-1）。
+///
+/// 3FUI 内置「仅包含视频参数」类预设（`x264 最终压制 8bit 兼容` 等）**不写**输出容器，
+/// 由面板的「输出容器」下拉框提供（默认 `.mp4`）。命令行启动参数（`-i + --preset-file`）
+/// 没有面板，历史实现因此算出空输出路径 → ffmpeg 以空参数结束 → 任务立即失败。
+/// 这里通过「带默认容器的预设副本再算一次」复用全部自动命名/去重规则，
+/// 返回 `(路径, 使用的回退容器)`，由调用方写日志说明规则。
+fn compute_output_path_with_video_fallback(
+    preset: &crate::preset::PresetV6,
+    input: &Path,
+    reserved: &HashSet<PathBuf>,
+    now: SystemTime,
+) -> (PathBuf, Option<&'static str>) {
+    let path = crate::command::output::compute_output_path(preset, input, reserved, now);
+    if !path.as_os_str().is_empty() {
+        return (path, None);
+    }
+    let is_video = matches!(
+        preset.video_encoder_type,
+        crate::preset::VideoEncoderType::Video
+    );
+    if !is_video || !preset.output_container.trim().is_empty() {
+        return (path, None);
+    }
+    let mut fallback = preset.clone();
+    fallback.output_container = DEFAULT_VIDEO_OUTPUT_CONTAINER.to_owned();
+    let fallback_path =
+        crate::command::output::compute_output_path(&fallback, input, reserved, now);
+    if fallback_path.as_os_str().is_empty() {
+        (fallback_path, None)
+    } else {
+        (fallback_path, Some(DEFAULT_VIDEO_OUTPUT_CONTAINER))
+    }
 }
 
 impl EngineState {
@@ -2380,16 +2546,21 @@ impl EngineState {
             .map(|(_, task)| task.output.clone())
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
-        // 3FUI `编码队列_v6.vb:772-783`：非「正常使用」/空容器静默返回空路径，不是错误。
-        let path = crate::command::output::compute_output_path(
-            preset,
-            &input,
-            &reserved,
-            SystemTime::now(),
-        );
+        // 3FUI `编码队列_v6.vb:772-783`：非「正常使用」返回空路径，不是错误。
+        let (path, fallback_container) =
+            compute_output_path_with_video_fallback(preset, &input, &reserved, SystemTime::now());
         if !path.as_os_str().is_empty() {
             self.tasks[index].output = path;
             self.tasks[index].output_auto_named = true;
+            if let Some(container) = fallback_container {
+                // 输出自动命名规则必须可见（V2 P2-1：空输出导致 ffmpeg 立即失败）。
+                let message = format!(
+                    "[ffmpegfreeui-rs] 预设未指定输出容器，已按默认容器 {container} 自动命名输出：{}",
+                    self.tasks[index].output.display()
+                );
+                self.tasks[index].log.append_system("", message.clone());
+                eprintln!("{message}");
+            }
         }
     }
 
@@ -2406,6 +2577,14 @@ impl EngineState {
         let Some(preset) = task.preset.as_ref() else {
             return Err("任务缺少预设与命令行，无法生成执行计划".to_owned());
         };
+        // 输出为空：ffmpeg 会以空参数结尾启动并立刻失败（"output":""），
+        // 因此在启动前就明确报错（3FUI 同样拒绝空输出位置）。
+        if task.output.as_os_str().is_empty() {
+            return Err(
+                "输出路径为空：请检查预设的输出容器/命名规则，或在队列中手动指定输出文件"
+                    .to_owned(),
+            );
+        }
         let mut plan = self.config.planner.plan_with_scripts(
             preset,
             &task.input,
@@ -2461,17 +2640,38 @@ impl EngineState {
                 let process_id = child.pid();
                 runtime.child = Some(child);
                 // 3FUI `process.ProcessorAffinity = GetAffinityMask(...)`（`编码任务_v6.vb:580-587`）：
-                // 进程刚启动后立刻绑定处理器核心。短命进程已退出时 3FUI 静默忽略
-                // `InvalidOperationException`，只有 Win32 错误才写日志。
-                if !self.config.affinity_cores.is_empty() {
-                    match apply_process_affinity(process_id, &self.config.affinity_cores) {
-                        Ok(()) | Err(AffinityError::ProcessGone) => {}
-                        Err(AffinityError::Other(error)) => {
+                // 进程刚启动后立刻绑定处理器核心。绑定必须覆盖整棵进程树（Windows 上 ffmpeg
+                // 常经包装器 shim 启动，只绑根进程时真正的编码器仍是全核 → V2 P1-1）。
+                // 失败写任务日志 **并输出 stderr**（不能只在 UI 任务日志里，否则 CLI/自动化看不到）。
+                if self.config.affinity_cores.is_empty() {
+                    // 未配置：不绑定、不写日志（3FUI 同）。
+                } else {
+                    let cores = self.config.affinity_cores.clone();
+                    let outcome = match runtime.child.as_mut() {
+                        Some(child) => apply_child_affinity(child.as_mut(), &cores),
+                        None => Ok(None),
+                    };
+                    match outcome {
+                        Ok(Some(mask)) => {
                             let stage_name = self.task_stage_name(index);
                             self.tasks[index].log.append_system(
                                 &stage_name,
-                                format!("[ffmpegfreeui-rs] 设置处理器核心失败：{error}"),
+                                format!(
+                                    "[ffmpegfreeui-rs] 已绑定处理器核心：{}（实测掩码 {mask:#x}）",
+                                    format_affinity_cores(&cores)
+                                ),
                             );
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let stage_name = self.task_stage_name(index);
+                            let message = format!(
+                                "[ffmpegfreeui-rs] 设置处理器核心失败：{error}（任务继续，使用系统默认掩码）"
+                            );
+                            self.tasks[index]
+                                .log
+                                .append_system(&stage_name, message.clone());
+                            eprintln!("[ffmpegfreeui-rs][警告] {message}");
                         }
                     }
                 }
@@ -2912,22 +3112,24 @@ impl EngineState {
     ///
     /// - 只处理 `.mp4`（忽略大小写）；
     /// - 输出等于输入时不动；
-    /// - 三态：0=回收站（Linux 用 `gio trash`，不可用时回退永久删除并记录）、
-    ///   1=永久删除、2=什么都不做；
+    /// - 三态：0=回收站（平台注入实现，不可用时回退永久删除并记录）、1=永久删除、2=什么都不做；
     /// - 附加保护：只删除本任务本次创建的输出。
+    ///
+    /// 决策与副作用在 [`cleanup_failed_output_file`] 里（回收站/永久删除都以闭包注入），
+    /// 因此可以在任意平台单测「进回收站 / 回退永久删除 / 不清理」三条路径。
     fn cleanup_failed_output(&mut self, index: usize, runtime: &RunningTask, outcome: TaskOutcome) {
         let action = self.config.failed_output_delete;
         if action == FailedOutputDelete::DoNothing || runtime.output_preexisted {
             return;
         }
         let output = self.tasks[index].output.clone();
-        if output.as_os_str().is_empty() || !output.is_file() || output == self.tasks[index].input {
-            return;
-        }
-        let is_mp4 = output
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
-        if !is_mp4 {
+        let input = self.tasks[index].input.clone();
+        if !should_cleanup_failed_output(
+            &output,
+            &input,
+            runtime.output_preexisted,
+            output.is_file(),
+        ) {
             return;
         }
         let reason = if outcome == TaskOutcome::Stopped {
@@ -2935,40 +3137,15 @@ impl EngineState {
         } else {
             "失败"
         };
-        match action {
-            FailedOutputDelete::RecycleBin => {
-                if recycle_file(&output) {
-                    self.tasks[index].log.append_system(
-                        "",
-                        format!("[ffmpegfreeui-rs] {reason}后已将报废 MP4 输出文件删除到回收站"),
-                    );
-                } else {
-                    // Linux 无回收站实现（或回收站服务不可用）→ 记录后回退永久删除。
-                    match fs::remove_file(&output) {
-                        Ok(()) => self.tasks[index].log.append_system(
-                            "",
-                            format!(
-                                "[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件（系统无回收站支持）"
-                            ),
-                        ),
-                        Err(error) => self.tasks[index].log.append_system(
-                            "",
-                            format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}"),
-                        ),
-                    }
-                }
-            }
-            FailedOutputDelete::Permanently => match fs::remove_file(&output) {
-                Ok(()) => self.tasks[index].log.append_system(
-                    "",
-                    format!("[ffmpegfreeui-rs] {reason}后已永久删除报废 MP4 输出文件"),
-                ),
-                Err(error) => self.tasks[index].log.append_system(
-                    "",
-                    format!("[ffmpegfreeui-rs] {reason}后删除报废 MP4 输出文件失败：{error}"),
-                ),
-            },
-            FailedOutputDelete::DoNothing => {}
+        let recycle = self.config.recycle.clone();
+        let recycle_ref: Option<&dyn Fn(&Path) -> bool> = recycle
+            .as_ref()
+            .map(|recycle| recycle.as_ref() as &dyn Fn(&Path) -> bool);
+        let cleanup = cleanup_failed_output_file(action, reason, &output, recycle_ref, &|path| {
+            fs::remove_file(path)
+        });
+        if let Some(message) = cleanup.message {
+            self.tasks[index].log.append_system("", message);
         }
     }
 
@@ -3356,27 +3533,38 @@ impl EngineState {
             return;
         }
         let stage_name = self.task_stage_name(index);
-        let result = match self.running.get_mut(id) {
+        // 执行中却没有子进程句柄说明状态与运行时不一致：必须留日志，不能静默吞掉
+        // 用户点下的「暂停」（W5/F2：静默 return 会让 UI 一直显示「正在处理」）。
+        // 先完成借用（running/child），拿到结果后再改 tasks，避免同时借用 self。
+        let attempt: Result<u32, String> = match self.running.get_mut(id) {
+            None => Err("任务处于执行中但没有运行中的子进程".to_owned()),
             Some(runtime) => match runtime.child.as_mut() {
-                Some(child) => child.suspend(),
-                None => return,
+                None => Err("当前阶段尚未启动子进程".to_owned()),
+                Some(child) => {
+                    let pid = child.pid();
+                    child
+                        .suspend()
+                        .map(|()| pid)
+                        .map_err(|error| format!("进程 {pid} 暂停失败：{error}；任务仍在继续处理"))
+                }
             },
-            None => return,
         };
-        match result {
-            Ok(()) => {
+        match attempt {
+            Ok(_) => {
                 self.tasks[index].pause();
                 self.tasks[index]
                     .log
                     .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已暂停");
                 self.notify_updated(id);
             }
-            Err(error) => {
+            Err(message) => {
+                // 明确日志 + 通知 UI 刷新（状态保持「正在处理」，用户能看到未生效原因）。
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[ffmpegfreeui-rs] 暂停失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 暂停失败：{message}"),
                     true,
                 );
+                self.notify_updated(id);
             }
         }
     }
@@ -3393,27 +3581,34 @@ impl EngineState {
             return;
         }
         let stage_name = self.task_stage_name(index);
-        let result = match self.running.get_mut(id) {
+        let attempt: Result<u32, String> = match self.running.get_mut(id) {
+            None => Err("任务处于执行中但没有运行中的子进程".to_owned()),
             Some(runtime) => match runtime.child.as_mut() {
-                Some(child) => child.resume(),
-                None => return,
+                None => Err("当前阶段尚未启动子进程".to_owned()),
+                Some(child) => {
+                    let pid = child.pid();
+                    child
+                        .resume()
+                        .map(|()| pid)
+                        .map_err(|error| format!("进程 {pid} 恢复失败：{error}；任务仍保持已暂停"))
+                }
             },
-            None => return,
         };
-        match result {
-            Ok(()) => {
+        match attempt {
+            Ok(_) => {
                 self.tasks[index].resume();
                 self.tasks[index]
                     .log
                     .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已恢复");
                 self.notify_updated(id);
             }
-            Err(error) => {
+            Err(message) => {
                 self.tasks[index].log.append(
                     &stage_name,
-                    format!("[ffmpegfreeui-rs] 恢复失败：{error}"),
+                    format!("[ffmpegfreeui-rs] 恢复失败：{message}"),
                     true,
                 );
+                self.notify_updated(id);
             }
         }
     }
@@ -6593,100 +6788,6 @@ mod tests {
         assert_eq!(config.task_name_obfuscation, TaskNameObfuscation::None);
     }
 
-    #[test]
-    fn processor_affinity_is_noop_when_unset_or_without_pid() {
-        // 空 core 列表 / pid 0 不得调用 taskset（等价 3FUI 只在非空时设置 ProcessorAffinity）。
-        assert!(apply_process_affinity(0, &[0, 2]).is_ok());
-        assert!(apply_process_affinity(std::process::id(), &[]).is_ok());
-    }
-
-    #[test]
-    fn processor_affinity_classifies_process_gone_like_3fui_invalid_operation() {
-        // 3FUI 只静默 `InvalidOperationException`（进程已退出），其余错误写日志。
-        assert!(is_process_gone_error(
-            "taskset: failed to get pid 12's affinity: No such process"
-        ));
-        assert!(is_process_gone_error(
-            "taskset: failed to set pid 12's affinity: no such process"
-        ));
-        assert!(!is_process_gone_error(
-            "taskset: failed to set pid 12's affinity: Invalid argument"
-        ));
-
-        // 不存在的 PID 必然得到「No such process」；环境无 taskset 时跳过。
-        if std::process::Command::new("taskset")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
-        assert_eq!(
-            apply_process_affinity(i32::MAX as u32, &[0]),
-            Err(AffinityError::ProcessGone),
-            "2147483647 号进程不存在，应归类为 ProcessGone"
-        );
-    }
-
-    /// 环境允许时验证 taskset 真的把新子进程绑定到当前进程允许的 CPU（修复 §10）。
-    #[test]
-    fn processor_affinity_actually_binds_child_to_allowed_cpu() {
-        let self_pid = std::process::id().to_string();
-        let Ok(current) = std::process::Command::new("taskset")
-            .args(["-pc", &self_pid])
-            .env("LC_ALL", "C")
-            .output()
-        else {
-            return; // 没有 taskset：环境不允许，跳过。
-        };
-        if !current.status.success() {
-            return;
-        }
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&current.stdout),
-            String::from_utf8_lossy(&current.stderr)
-        );
-        let Some(list) = text.rsplit(':').next() else {
-            return;
-        };
-        let Some(cpu) = list
-            .split(|ch: char| !ch.is_ascii_digit())
-            .find(|part| !part.is_empty())
-            .and_then(|part| part.parse::<u32>().ok())
-        else {
-            return;
-        };
-
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .expect("启动 sleep 子进程");
-        let pid = child.id();
-        let outcome = apply_process_affinity(pid, &[cpu]);
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let allowed = status
-            .lines()
-            .find(|line| line.starts_with("Cpus_allowed_list:"))
-            .and_then(|line| line.split(':').nth(1))
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert_eq!(
-            outcome,
-            Ok(()),
-            "taskset 绑定应成功（目标 CPU {cpu}，当前允许集 {list:?}）"
-        );
-        assert_eq!(
-            allowed,
-            cpu.to_string(),
-            "子进程 Cpus_allowed_list 应只剩目标 CPU {cpu}"
-        );
-    }
-
     // ---------------- t12：帧服务器脚本清理（假 ffmpeg runner） ----------------
 
     /// 任务正常完成/失败/手动停止后，本任务生成的 avs 脚本必须被删除
@@ -7057,5 +7158,410 @@ mod tests {
                 .any(|(_, signal)| *signal == "KILL"),
             "必须尝试 SIGKILL 后才能判失败"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 跨平台单测：处理器核心绑定（W-AUD-01 收口）
+//
+// 该模块不依赖 `sh`/`/proc`，Windows 上也会执行：验证引擎把核心列表交给子进程端口，
+// 并把「进程已退出」静默、真实错误上抛（由引擎写任务日志 + stderr）。
+// 平台侧「整树应用 + 回读校验」由 `crates/platform/tests/affinity_windows.rs` 覆盖。
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod child_affinity_port_tests {
+    use super::{apply_child_affinity, format_affinity_cores, ChildHandle, ExitInfo, LineEvent};
+    use super::{ProcessAffinityError, ProcessError};
+    use crossbeam_channel::Receiver;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// 记录 set_affinity 调用并可注入结果的假子进程句柄。
+    #[derive(Default)]
+    struct FakeChild {
+        calls: Mutex<Vec<Vec<u32>>>,
+        result: Mutex<Option<Result<u64, ProcessAffinityError>>>,
+        stdout_rx: Option<Receiver<LineEvent>>,
+        stderr_rx: Option<Receiver<LineEvent>>,
+    }
+
+    impl FakeChild {
+        fn with_result(result: Result<u64, ProcessAffinityError>) -> Self {
+            let child = Self::default();
+            *child.result.lock().expect("affinity 锁") = Some(result);
+            child
+        }
+
+        fn calls(&self) -> Vec<Vec<u32>> {
+            self.calls.lock().expect("affinity 锁").clone()
+        }
+    }
+
+    impl ChildHandle for FakeChild {
+        fn pid(&self) -> u32 {
+            4242
+        }
+        fn stdout_lines(&self) -> &Receiver<LineEvent> {
+            self.stdout_rx.as_ref().expect("stdout 通道")
+        }
+        fn stderr_lines(&self) -> &Receiver<LineEvent> {
+            self.stderr_rx.as_ref().expect("stderr 通道")
+        }
+        fn try_wait(&mut self) -> Result<Option<ExitInfo>, ProcessError> {
+            Ok(None)
+        }
+        fn wait(&mut self) -> Result<ExitInfo, ProcessError> {
+            Ok(ExitInfo::from_code(Some(0)))
+        }
+        fn suspend(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+        fn terminate_tree(&mut self, _grace: Duration) -> Result<(), ProcessError> {
+            Ok(())
+        }
+        fn set_affinity(&mut self, cores: &[u32]) -> Result<u64, ProcessAffinityError> {
+            self.calls.lock().expect("affinity 锁").push(cores.to_vec());
+            self.result
+                .lock()
+                .expect("affinity 锁")
+                .clone()
+                .unwrap_or(Ok(0xF))
+        }
+    }
+
+    fn fake_child() -> FakeChild {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(tx);
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        drop(tx2);
+        FakeChild {
+            stdout_rx: Some(rx),
+            stderr_rx: Some(rx2),
+            ..FakeChild::default()
+        }
+    }
+
+    #[test]
+    fn affinity_is_forwarded_to_child_handle_with_configured_cores() {
+        let mut child = fake_child();
+        let mask = apply_child_affinity(&mut child, &[0, 1, 2, 3]).expect("应成功");
+        assert_eq!(mask, Some(0xF), "返回实测掩码供日志回读校验");
+        assert_eq!(child.calls(), vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn affinity_is_noop_without_cores() {
+        let mut child = fake_child();
+        assert_eq!(apply_child_affinity(&mut child, &[]).unwrap(), None);
+        assert!(child.calls().is_empty(), "空核心列表不得调用端口");
+    }
+
+    #[test]
+    fn affinity_is_silent_for_exited_process_and_reports_other_errors() {
+        // 3FUI 只静默 `InvalidOperationException`（进程已退出）。
+        let mut gone = FakeChild::with_result(Err(ProcessAffinityError::ProcessGone));
+        assert_eq!(apply_child_affinity(&mut gone, &[0]).unwrap(), None);
+
+        let mut failed = FakeChild::with_result(Err(ProcessAffinityError::Other(
+            "亲和性未完全生效：期望 0xf，实际 0xffff".to_owned(),
+        )));
+        let error =
+            apply_child_affinity(&mut failed, &[0]).expect_err("真实错误必须上抛给引擎写日志");
+        assert!(error.to_string().contains("未完全生效"), "{error}");
+    }
+
+    #[test]
+    fn affinity_cores_log_text_is_comma_separated() {
+        assert_eq!(format_affinity_cores(&[0, 1, 2, 3]), "0,1,2,3");
+        assert_eq!(format_affinity_cores(&[]), "");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 跨平台单测：启动预设任务的输出回退（V2 P2-1）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod output_fallback_tests {
+    use super::{compute_output_path_with_video_fallback, DEFAULT_VIDEO_OUTPUT_CONTAINER};
+    use crate::preset::{AutoNamingOption, PresetV6, VideoEncoderType};
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn preset() -> PresetV6 {
+        PresetV6 {
+            video_encoder_type: VideoEncoderType::Video,
+            auto_naming_option: AutoNamingOption::Disabled,
+            ..PresetV6::default()
+        }
+    }
+
+    fn fixed_now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_589_702_400)
+    }
+
+    #[test]
+    fn video_preset_without_container_falls_back_to_default_mp4() {
+        // 3FUI「仅包含视频参数」预设不写容器：命令行启动任务必须回退到面板默认容器，
+        // 否则空输出会让 ffmpeg 立即失败（journal `"output":""`）。
+        let input = PathBuf::from("/videos/素材 一.mkv");
+        let reserved = HashSet::new();
+        let (path, container) =
+            compute_output_path_with_video_fallback(&preset(), &input, &reserved, fixed_now());
+        assert_eq!(container, Some(DEFAULT_VIDEO_OUTPUT_CONTAINER));
+        assert!(!path.as_os_str().is_empty(), "视频预设不得算出空输出路径");
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
+        assert_eq!(path.parent(), input.parent(), "默认落在输入目录");
+    }
+
+    #[test]
+    fn explicit_container_or_non_video_keeps_original_semantics() {
+        let input = PathBuf::from("/videos/in.mkv");
+        let reserved = HashSet::new();
+
+        // 已显式指定容器：不回退、不改写。
+        let mut with_container = preset();
+        with_container.output_container = ".mkv".to_owned();
+        let (path, container) = compute_output_path_with_video_fallback(
+            &with_container,
+            &input,
+            &reserved,
+            fixed_now(),
+        );
+        assert_eq!(container, None);
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mkv"));
+
+        // 非视频预设（图片/未选择）：保持 3FUI 语义，返回空路径由调用方报可执行错误。
+        let mut image = preset();
+        image.video_encoder_type = VideoEncoderType::Image;
+        let (path, container) =
+            compute_output_path_with_video_fallback(&image, &input, &reserved, fixed_now());
+        assert_eq!(container, None);
+        assert!(path.as_os_str().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 跨平台单测：报废输出清理（W-AUD-02 消费点）
+//
+// 回收站与永久删除都以闭包注入，因此不依赖 Windows 回收站/交互桌面即可验证
+// 「进回收站 → 不走永久删除」「回退永久删除」「非 .mp4 不清理」三条路径。
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod failed_output_cleanup_tests {
+    use super::{cleanup_failed_output_file, should_cleanup_failed_output, FailedOutputDelete};
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    /// 记录调用次数的假端口。
+    struct Probes {
+        recycle_calls: RefCell<Vec<PathBuf>>,
+        remove_calls: RefCell<Vec<PathBuf>>,
+    }
+
+    impl Probes {
+        fn new() -> Self {
+            Self {
+                recycle_calls: RefCell::new(Vec::new()),
+                remove_calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    fn output_path() -> PathBuf {
+        PathBuf::from("/outputs/报废 输出.mp4")
+    }
+
+    #[test]
+    fn recycle_success_does_not_fall_back_to_permanent_delete() {
+        let probes = Probes::new();
+        let path = output_path();
+        let recycle = |target: &Path| {
+            probes.recycle_calls.borrow_mut().push(target.to_path_buf());
+            true
+        };
+        let remove = |target: &Path| {
+            probes.remove_calls.borrow_mut().push(target.to_path_buf());
+            Ok(())
+        };
+        let cleanup = cleanup_failed_output_file(
+            FailedOutputDelete::RecycleBin,
+            "失败",
+            &path,
+            Some(&recycle),
+            &remove,
+        );
+        assert_eq!(
+            probes.recycle_calls.borrow().len(),
+            1,
+            "回收站端口必须被调用一次"
+        );
+        assert_eq!(
+            probes.recycle_calls.borrow().first(),
+            Some(&path),
+            "回收站端口应收到输出路径"
+        );
+        assert!(
+            probes.remove_calls.borrow().is_empty(),
+            "回收站成功时不得再走永久删除"
+        );
+        assert!(!cleanup.permanent_remove_attempted);
+        let message = cleanup.message.expect("回收站成功应写日志");
+        assert!(message.contains("删除到回收站"), "{message}");
+        assert!(
+            !message.contains("永久删除"),
+            "不应出现永久删除文案：{message}"
+        );
+    }
+
+    #[test]
+    fn recycle_failure_falls_back_to_permanent_delete_with_clear_log() {
+        let probes = Probes::new();
+        let path = output_path();
+        let recycle = |target: &Path| {
+            probes.recycle_calls.borrow_mut().push(target.to_path_buf());
+            false
+        };
+        let remove = |target: &Path| {
+            probes.remove_calls.borrow_mut().push(target.to_path_buf());
+            Ok(())
+        };
+        let cleanup = cleanup_failed_output_file(
+            FailedOutputDelete::RecycleBin,
+            "手动停止",
+            &path,
+            Some(&recycle),
+            &remove,
+        );
+        assert_eq!(
+            probes.remove_calls.borrow().len(),
+            1,
+            "回退时应永久删除一次"
+        );
+        assert!(cleanup.permanent_remove_attempted);
+        let message = cleanup.message.expect("回退应写日志");
+        assert!(message.contains("回退永久删除"), "{message}");
+        assert!(message.contains("手动停止"), "日志应带清理原因：{message}");
+    }
+
+    #[test]
+    fn recycle_failure_with_already_removed_file_still_logs_fallback() {
+        // C6：回收站端口返回 false 的典型原因是 shell32 已静默永久删除（无法写 `$Recycle.Bin`）。
+        // 回退时文件已不存在不是「删除失败」，日志必须仍是「回退永久删除」。
+        let probes = Probes::new();
+        let path = output_path();
+        let recycle = |target: &Path| {
+            probes.recycle_calls.borrow_mut().push(target.to_path_buf());
+            false
+        };
+        let remove = |target: &Path| {
+            probes.remove_calls.borrow_mut().push(target.to_path_buf());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "系统找不到指定的文件。",
+            ))
+        };
+        let cleanup = cleanup_failed_output_file(
+            FailedOutputDelete::RecycleBin,
+            "失败",
+            &path,
+            Some(&recycle),
+            &remove,
+        );
+        assert_eq!(
+            probes.remove_calls.borrow().len(),
+            1,
+            "回退仍应尝试永久删除"
+        );
+        assert!(cleanup.permanent_remove_attempted);
+        let message = cleanup.message.expect("回退应写日志");
+        assert!(message.contains("回退永久删除"), "{message}");
+        assert!(
+            !message.contains("失败："),
+            "文件已被 shell 永久删除时不得记成删除失败：{message}"
+        );
+    }
+
+    #[test]
+    fn permanently_mode_skips_recycle_port() {
+        let probes = Probes::new();
+        let path = output_path();
+        let recycle = |target: &Path| {
+            probes.recycle_calls.borrow_mut().push(target.to_path_buf());
+            true
+        };
+        let remove = |target: &Path| {
+            probes.remove_calls.borrow_mut().push(target.to_path_buf());
+            Ok(())
+        };
+        let cleanup = cleanup_failed_output_file(
+            FailedOutputDelete::Permanently,
+            "失败",
+            &path,
+            Some(&recycle),
+            &remove,
+        );
+        assert!(
+            probes.recycle_calls.borrow().is_empty(),
+            "永久删除模式不得调用回收站"
+        );
+        assert_eq!(probes.remove_calls.borrow().len(), 1);
+        assert!(cleanup
+            .message
+            .expect("永久删除应写日志")
+            .contains("已永久删除"));
+    }
+
+    #[test]
+    fn do_nothing_mode_has_no_side_effects() {
+        let probes = Probes::new();
+        let path = output_path();
+        let recycle = |target: &Path| {
+            probes.recycle_calls.borrow_mut().push(target.to_path_buf());
+            true
+        };
+        let remove = |target: &Path| {
+            probes.remove_calls.borrow_mut().push(target.to_path_buf());
+            Ok(())
+        };
+        let cleanup = cleanup_failed_output_file(
+            FailedOutputDelete::DoNothing,
+            "失败",
+            &path,
+            Some(&recycle),
+            &remove,
+        );
+        assert!(probes.recycle_calls.borrow().is_empty());
+        assert!(probes.remove_calls.borrow().is_empty());
+        assert_eq!(cleanup.message, None);
+    }
+
+    #[test]
+    fn non_mp4_output_is_never_cleaned() {
+        // 3FUI 只清理 `.mp4`：`.mkv`/`.mov` 等一律不删（对照用例）。
+        let input = PathBuf::from("/outputs/in.mp4");
+        assert!(!should_cleanup_failed_output(
+            &PathBuf::from("/outputs/out.mkv"),
+            &input,
+            false,
+            true
+        ));
+        assert!(should_cleanup_failed_output(
+            &PathBuf::from("/outputs/out.MP4"),
+            &input,
+            false,
+            true
+        ));
+        // 本次之前就存在 / 等于输入 / 文件不存在 → 不清理。
+        let mp4 = PathBuf::from("/outputs/out.mp4");
+        assert!(!should_cleanup_failed_output(&mp4, &input, true, true));
+        assert!(!should_cleanup_failed_output(&mp4, &mp4, false, true));
+        assert!(!should_cleanup_failed_output(&mp4, &input, false, false));
     }
 }

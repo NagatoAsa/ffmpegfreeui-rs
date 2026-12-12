@@ -855,9 +855,10 @@ impl Task {
 pub use cache::{CacheError, PendingTask, PendingTaskCache};
 pub use engine::{
     concurrency_limit, ChildHandle, CommandPlan, CorePlanProvider, EngineConfig, ExitInfo,
-    GeneratedStage, LineEvent, PlanProvider, ProcessControl, ProcessError, ProcessIdentity,
-    ProcessRunner, ProcessSignal, QueueCommand, QueueEngine, QueueEvent, RuntimeSettings,
-    SavedProcessIdentity, ShutdownMode, SpawnSpec, SystemProcessControl, TaskSummary, TempCleanup,
+    GeneratedStage, LineEvent, PlanProvider, ProcessAffinityError, ProcessControl, ProcessError,
+    ProcessIdentity, ProcessRunner, ProcessSignal, QueueCommand, QueueEngine, QueueEvent,
+    RecycleFn, RuntimeSettings, SavedProcessIdentity, ShutdownMode, SpawnSpec,
+    SystemProcessControl, TaskSummary, TempCleanup,
 };
 pub use persistence::{
     load_queue, migrate_from_pending_cache, process_identity, queue_file_path, save_queue,

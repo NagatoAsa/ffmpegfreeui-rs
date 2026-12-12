@@ -43,6 +43,55 @@ use serde_json::{json, Map, Value};
 /// 报告文件名（写入工作目录根）。
 const REPORT_FILE: &str = "self-test-report.json";
 
+/// 自检队列数据目录的固定后缀（`<dir>/self-test/data`，与用户数据目录不同名）。
+const SELF_TEST_DATA_SUBDIR: &str = "self-test/data";
+
+/// 自检数据目录的归属标记文件名（首次创建时写入，后续运行据此确认可安全清理）。
+const SELF_TEST_OWNER_MARKER: &str = "self-test-owned";
+
+/// 准备自检队列数据目录，返回 [`DataPaths`]；必要时清掉上次自检残留的队列。
+///
+/// 安全约束（R-03）：只允许清理**自检自己创建**的目录，绝不碰用户数据目录。判定顺序：
+/// 1. 目录不存在 → 创建并写归属标记；
+/// 2. 目录存在且带归属标记 → 清理其中的 `QueueTasks.json` / `.bak`（自检复用目录）；
+/// 3. 目录存在、无标记且非空 → 返回中文错误提示换目录。
+fn prepare_self_test_data_root(work_dir: &Path) -> Result<DataPaths, String> {
+    let data = DataPaths::from_root(work_dir.join(SELF_TEST_DATA_SUBDIR));
+    let root = data.root.clone();
+    let marker = root.join(SELF_TEST_OWNER_MARKER);
+    if root.exists() {
+        let owned = marker.is_file();
+        let empty = std::fs::read_dir(&root)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !owned && !empty {
+            return Err(format!(
+                "自检数据目录 {} 不是自检创建的（缺少归属标记）且非空；为免误删用户队列，\
+                 请改用空目录或删除该目录后重试：--self-test <新目录>",
+                root.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("无法创建自检数据目录 {}：{error}", root.display()))?;
+    std::fs::write(&marker, b"ffmpegfreeui-rs self-test data\n")
+        .map_err(|error| format!("无法写入自检归属标记 {}：{error}", marker.display()))?;
+    // 自检独占该目录：清掉上次残留的队列（主文件 + `.bak`，缺失时恢复会回退到 `.bak`）。
+    let queue_file = ffmpegfreeui_rs_core::queue::queue_file_path(&data);
+    let queue_backup = ffmpegfreeui_rs_core::queue::persistence::queue_backup_path(&queue_file);
+    for path in [&queue_file, &queue_backup] {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "无法清理上次自检残留的队列文件 {}：{error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(data)
+}
+
 /// 自检报告（app `--self-test` 与 platform bin 共用；`summary_lines` 为中文摘要文本）。
 #[derive(Debug, Clone, Default)]
 pub struct SelfTestReport {
@@ -492,7 +541,9 @@ impl SelfTest {
         let outputs_dir = self.work_dir.join("outputs");
         std::fs::create_dir_all(&outputs_dir)
             .map_err(|error| format!("无法创建输出目录 {}：{error}", outputs_dir.display()))?;
-        let data = DataPaths::from_root(self.work_dir.join("data"));
+        // 队列数据固定放 `<dir>/self-test/data`（与用户数据目录不同名）；
+        // 目录归属校验 + 上次残留队列清理见 `prepare_self_test_data_root`。
+        let data = prepare_self_test_data_root(&self.work_dir)?;
         let config = EngineConfig::new(
             platform_runner(),
             platform_planner(&environment.paths),
@@ -1206,5 +1257,96 @@ fn summarize_section(key: &str, details: &Value) -> Option<String> {
                 .unwrap_or(0)
         )),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 自检数据目录归属校验（R-03）：只清理自检自己创建的目录，绝不误删用户队列
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod self_test_data_root_tests {
+    use super::{prepare_self_test_data_root, SELF_TEST_OWNER_MARKER};
+    use ffmpegfreeui_rs_core::queue::{persistence::queue_backup_path, queue_file_path};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-selftest-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn fresh_dir_is_created_with_owner_marker() {
+        let work = temp_dir("fresh");
+        let data = prepare_self_test_data_root(&work).expect("空目录应可初始化");
+        assert!(data.root.is_dir(), "应创建 <dir>/self-test/data");
+        assert!(
+            data.root.ends_with("self-test/data") || data.root.ends_with("self-test\\data"),
+            "自检数据目录必须是 <dir>/self-test/data，实际 {}",
+            data.root.display()
+        );
+        assert!(
+            data.root.join(SELF_TEST_OWNER_MARKER).is_file(),
+            "应写入归属标记"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn owned_dir_clears_stale_queue_but_keeps_marker() {
+        let work = temp_dir("owned");
+        let data = prepare_self_test_data_root(&work).expect("首次初始化");
+        let queue = queue_file_path(&data);
+        let backup = queue_backup_path(&queue);
+        std::fs::write(&queue, b"{}").expect("写残留队列");
+        std::fs::write(&backup, b"{}").expect("写残留备份");
+
+        let data_again = prepare_self_test_data_root(&work).expect("带归属标记的目录应可复用");
+        assert!(
+            !queue_file_path(&data_again).exists(),
+            "残留 QueueTasks.json 应被清理"
+        );
+        assert!(
+            !queue_backup_path(&queue_file_path(&data_again)).exists(),
+            "残留 .bak 应被清理"
+        );
+        assert!(
+            data_again.root.join(SELF_TEST_OWNER_MARKER).is_file(),
+            "归属标记应保留"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn foreign_non_empty_dir_is_rejected_with_chinese_hint() {
+        let work = temp_dir("foreign");
+        let foreign = work.join("self-test").join("data");
+        std::fs::create_dir_all(&foreign).expect("创建外来目录");
+        std::fs::write(foreign.join("QueueTasks.json"), b"{\"tasks\":[]}").expect("写用户队列");
+
+        let error = prepare_self_test_data_root(&work).expect_err("无标记的非空目录必须拒绝");
+        assert!(error.contains("自检数据目录"), "{error}");
+        assert!(error.contains("不是自检创建"), "{error}");
+        assert!(
+            foreign.join("QueueTasks.json").is_file(),
+            "拒绝时不得删除用户队列"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn empty_foreign_dir_is_allowed_and_adopted() {
+        let work = temp_dir("empty");
+        std::fs::create_dir_all(work.join("self-test").join("data")).expect("创建空目录");
+        let data = prepare_self_test_data_root(&work).expect("空目录可直接采用");
+        assert!(data.root.join(SELF_TEST_OWNER_MARKER).is_file());
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

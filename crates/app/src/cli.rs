@@ -171,17 +171,15 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
+    // 非 Unix：Windows 的「可执行」由扩展名/PE 决定，此处只要求是普通文件。
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -594,6 +592,10 @@ fn help_text() -> String {
     out.push('\n');
     out.push_str("  --self-test <目录>   无窗口端到端自检（只使用指定目录，不写用户数据目录；全通过 exit 0）");
     out.push('\n');
+    out.push_str("                       队列数据固定在 <目录>/self-test/data，每次运行会清理该目录上次的队列；");
+    out.push('\n');
+    out.push_str("                       该目录不是自检创建且非空时拒绝运行（避免误删用户队列）");
+    out.push('\n');
     out.push_str("  --page <页面id>      启动时打开的页面，例如 start / queue / prepare");
     out.push('\n');
     out.push_str("  --ffmpeg <路径>      显式指定 ffmpeg（仅本次运行，优先于设置路径）");
@@ -633,10 +635,18 @@ fn help_text() -> String {
     );
     out.push('\n');
     out.push_str(
-        "  FFMPEGFREEUI_RS_SOCKET_PATH         单实例 Unix socket 路径（默认 /tmp/ffmpegfreeui-rs-<uid>.sock）",
+        "  FFMPEGFREEUI_RS_SOCKET_PATH         单实例 Unix socket 路径（Linux；默认 /tmp/ffmpegfreeui-rs-<uid>.sock）",
+    );
+    out.push('\n');
+    out.push_str(
+        "  FFMPEGFREEUI_RS_SINGLE_INSTANCE_PORT 单实例回环端口（Windows；1-65535，默认按用户名派生，非法值回退默认）",
     );
     out.push('\n');
     out.push_str("  FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE  设为任意值禁用单实例（允许多开）");
+    out.push('\n');
+    out.push_str(
+        "  FFMPEGFREEUI_RS_ATTACH_CONSOLE      设为任意值时 GUI 启动也接回父控制台（Windows，调试用）",
+    );
     out.push('\n');
     out
 }

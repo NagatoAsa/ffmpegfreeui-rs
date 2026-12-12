@@ -38,17 +38,27 @@ use bus::AppBus;
 use single_instance::{AcquireOutcome, SingleInstanceListener};
 
 fn main() -> ExitCode {
-    // GUI 子系统下从终端运行时，先接回父控制台，保证 `--version`/`--help`/`--self-test`
-    // 等 CLI 输出可见；从资源管理器双击时无父控制台，此调用为空操作。
-    #[cfg(windows)]
-    ffmpegfreeui_rs_platform::console::prepare_stdio();
-
     // 原始参数保留一份：单实例转发时原样转给已运行实例。
     let raw_args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
     let cli = cli::Cli::parse(raw_args.iter().cloned());
+
+    // Windows GUI 子系统：只有 CLI 模式才需要接回父控制台打印输出。
+    //
+    // W-AUD-08：GUI 主路径若 attach 父控制台，进程会挂在该控制台名下，关闭终端窗口时
+    // Windows 发 `CTRL_CLOSE_EVENT` 直接结束进程 → 跳过保存队列/Detach/释放系统状态。
+    // 因此仅在 `--help`/`--version`/`--self-test`（或显式 `FFMPEGFREEUI_RS_ATTACH_CONSOLE=1`
+    // 调试开关）时接回控制台。
+    #[cfg(windows)]
+    if cli.help
+        || cli.version
+        || cli.self_test.is_some()
+        || std::env::var_os("FFMPEGFREEUI_RS_ATTACH_CONSOLE").is_some()
+    {
+        ffmpegfreeui_rs_platform::console::prepare_stdio();
+    }
 
     if cli.help {
         cli::print_help();

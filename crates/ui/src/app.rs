@@ -17,9 +17,11 @@ use std::time::Duration;
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::settings::{
-    DataPaths, LinuxBackend, NoticeSnoozeSpan, PathSettings, SystemStateWhileRunning,
-    WindowChromeMode,
+    DataPaths, NoticeSnoozeSpan, PathSettings, SystemStateWhileRunning, WindowChromeMode,
 };
+// Linux 后端枚举只在 Linux 上使用（W-AUD-15：非 Linux 不参与后端探测）。
+#[cfg(target_os = "linux")]
+use ffmpegfreeui_rs_core::settings::LinuxBackend;
 use ffmpegfreeui_rs_platform::ffmpeg;
 use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
 use ffmpegfreeui_rs_platform::power::{self, PowerMode};
@@ -33,6 +35,7 @@ use crate::widgets;
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
 const WINDOW_CHROME_ENV: &str = "FFMPEGFREEUI_RS_WINDOW_CHROME";
 /// Linux 窗口后端环境变量（`auto` / `wayland` / `x11`，优先于设置；重启生效）。
+#[cfg(target_os = "linux")]
 const LINUX_BACKEND_ENV: &str = "FFMPEGFREEUI_RS_BACKEND";
 /// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
 const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
@@ -114,24 +117,38 @@ pub fn run_app_with_session_options(
     let startup_settings = paths.load_or_default();
     // Linux 后端：Wayland 原生的 winit 0.30 后端不实现文件拖放；
     // 选择 X11 时清掉 WAYLAND_DISPLAY，让 winit 走 XWayland（支持拖拽）。
+    //
+    // 非 Linux 平台没有 X11/Wayland 概念：后端探测与环境变量处理整段门控，
+    // 避免 Windows/macOS 启动日志谎报「后端=X11/XWayland」（W-AUD-15）。
+    #[cfg(target_os = "linux")]
     let backend_override = std::env::var(LINUX_BACKEND_ENV).ok();
+    #[cfg(target_os = "linux")]
     let requested_backend = resolve_linux_backend(
         startup_settings.ui.linux_backend,
         backend_override.as_deref(),
     );
+    #[cfg(target_os = "linux")]
     let display_available = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    #[cfg(target_os = "linux")]
     let use_x11 = requested_backend == LinuxBackend::X11 && display_available;
+    #[cfg(target_os = "linux")]
     if requested_backend == LinuxBackend::X11 && !display_available {
         eprintln!(
             "[ffmpegfreeui-rs][警告] 已选择 X11 后端，但当前会话没有 DISPLAY（XWayland），\
              回退到 Wayland 原生后端"
         );
     }
+    #[cfg(target_os = "linux")]
     if use_x11 {
         // 清掉 WAYLAND_DISPLAY：winit 用标准环境变量选择后端（DISPLAY 走 XWayland）。
         std::env::remove_var("WAYLAND_DISPLAY");
     }
+    #[cfg(target_os = "linux")]
     let wayland = detect_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
+    // 拖放能力提示（UI 用）：非 Linux 平台没有 X11/Wayland，固定走「支持拖放」分支。
+    // 这里保留 `PlatformBackend::X11` 只作为「拖放可用」的既有语义，不再进入启动日志。
     let platform_backend = if wayland {
         PlatformBackend::Wayland
     } else {
@@ -144,28 +161,25 @@ pub fn run_app_with_session_options(
         env_override.as_deref(),
     );
     eprintln!(
-        "[ffmpegfreeui-rs] 窗口边框：{}（{}，设置={:?}{}）；后端={}{}",
+        "[ffmpegfreeui-rs] 窗口边框：{}（{}，设置={:?}{}）",
         if system_chrome {
             "系统标题栏"
         } else {
             "自绘标题栏"
         },
-        if wayland { "Wayland" } else { "X11" },
+        platform_backend_label(wayland),
         startup_settings.ui.window_chrome,
         env_override
             .as_deref()
             .map(|value| format!("，环境变量={value}"))
             .unwrap_or_default(),
-        if wayland {
-            "Wayland 原生"
-        } else {
-            "X11/XWayland"
-        },
-        backend_override
-            .as_deref()
-            .map(|value| format!("（FFMPEGFREEUI_RS_BACKEND={value}）"))
-            .unwrap_or_default()
     );
+    // Linux：把 `FFMPEGFREEUI_RS_BACKEND` 的实际取值回显到日志（诊断需要；不影响 Windows 行）。
+    #[cfg(target_os = "linux")]
+    if let Some(value) = backend_override.as_deref() {
+        eprintln!("[ffmpegfreeui-rs] 后端覆盖：FFMPEGFREEUI_RS_BACKEND={value}");
+    }
+    #[cfg(target_os = "linux")]
     if requested_backend == LinuxBackend::X11 && !use_x11 {
         eprintln!("[ffmpegfreeui-rs] 后端回退：Wayland 原生（设置/环境变量请求 X11 但无 DISPLAY）");
     }
@@ -305,10 +319,36 @@ fn resolve_window_chrome(
     }
 }
 
+/// 启动日志里的窗口后端标签。
+///
+/// 只有 Linux 才有 X11/Wayland 之分；Windows 打印 `win32`，其它平台打印 `原生窗口`，
+/// 避免误导诊断（W-AUD-15：Windows 上曾谎报「后端=X11/XWayland」）。
+fn platform_backend_label(wayland: bool) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        if wayland {
+            "Wayland"
+        } else {
+            "X11"
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = wayland;
+        "win32"
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
+    {
+        let _ = wayland;
+        "原生窗口"
+    }
+}
+
 /// 解析 Linux 窗口后端：环境变量(`FFMPEGFREEUI_RS_BACKEND`)优先于设置。
 ///
 /// `Auto` 保持当前会话默认（有 Wayland 用 Wayland，否则 X11）；`X11` 会让启动代码
 /// 清掉 `WAYLAND_DISPLAY` 以走 XWayland（用户反馈：Wayland 原生模式无法拖拽文件）。
+#[cfg(target_os = "linux")]
 fn resolve_linux_backend(mode: LinuxBackend, env_override: Option<&str>) -> LinuxBackend {
     match env_override.map(str::trim) {
         Some(value) if value.eq_ignore_ascii_case("x11") => LinuxBackend::X11,
@@ -323,6 +363,7 @@ fn resolve_linux_backend(mode: LinuxBackend, env_override: Option<&str>) -> Linu
 /// 条件：`WAYLAND_DISPLAY` 非空，且 `WINIT_UNIX_BACKEND` 未被显式设为 `x11`
 /// （兼容旧 winit 的 X11 强制约定）。注意 winit 0.30 的实际后端选择仍优先
 /// `WAYLAND_DISPLAY`，真机验证 X11 路径需 `env -u WAYLAND_DISPLAY`。
+#[cfg(target_os = "linux")]
 fn detect_wayland() -> bool {
     let has_wayland_display =
         std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
@@ -2856,6 +2897,7 @@ mod tests {
         assert_eq!(titlebar_border_color(&light, false), light.window_border);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_backend_env_and_settings_resolve() {
         use ffmpegfreeui_rs_core::settings::LinuxBackend;

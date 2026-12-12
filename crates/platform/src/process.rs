@@ -29,6 +29,9 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 pub const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
 /// 读取线程等待管道可读的最长时间：超时后回到循环检查 [`ChildHandle::detach`] 停止标志。
+///
+/// 仅 Unix 读取循环使用：Windows 读取线程是阻塞读，没有 poll 超时概念。
+#[cfg(unix)]
 const READER_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// `detach` 时 join 读取线程的最长时间；超时后放弃 join（线程会在下次检查时自行退出）。
@@ -329,6 +332,10 @@ pub struct ChildHandle {
     child: Child,
     pid: u32,
     /// 进程组 id：`process_group(0)` 后等于子进程 pid。
+    ///
+    /// 仅 Unix 的进程组信号（`kill(-pgid, ...)`）使用；Windows 用 Job Object +
+    /// 进程树枚举，不存在进程组语义。
+    #[cfg(unix)]
     pgid: i32,
     start: Instant,
     stdout_rx: Option<Receiver<LineEvent>>,
@@ -490,7 +497,41 @@ impl ChildHandle {
         }
     }
 
-    /// 暂停整个进程组（Unix `SIGSTOP`；Windows 用 `NtSuspendProcess`）。
+    /// 把子进程**及其后代**绑定到指定逻辑核（3FUI `Process.ProcessorAffinity`）。
+    ///
+    /// Windows 实现：Job 级亲和（`JOB_OBJECT_LIMIT_AFFINITY`，覆盖包装器派生出的真实
+    /// 编码器）、逐进程 `SetProcessAffinityMask` 兜底、`GetProcessAffinityMask` 回读校验。
+    /// 回读不一致时重试约 1.5s（包装器派生有时序），仍不一致则返回错误（由引擎写任务
+    /// 日志 + stderr，不允许静默）。
+    ///
+    /// Linux：`sched_setaffinity`（子进程 fork 时继承）+ `sched_getaffinity` 回读。
+    ///
+    /// 返回实际生效的处理器掩码（bit n = 逻辑核 n）。
+    pub fn set_affinity(
+        &mut self,
+        cores: &[u32],
+    ) -> Result<u64, ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+        #[cfg(windows)]
+        {
+            win::set_tree_affinity(self.pid, self.job, cores)
+        }
+        #[cfg(unix)]
+        {
+            set_process_affinity(self.pid, cores)
+        }
+        #[cfg(all(not(windows), not(unix)))]
+        {
+            let _ = cores;
+            Err(ffmpegfreeui_rs_core::queue::ProcessAffinityError::Other(
+                "当前平台不支持设置处理器核心".to_owned(),
+            ))
+        }
+    }
+
+    /// 暂停整个进程组（Unix `SIGSTOP`；Windows 挂起整棵进程树的所有线程）。
+    ///
+    /// Windows 上子进程常是**包装器**（例如 scoop shim → 真正的 ffmpeg），只挂起根进程
+    /// 不会冻结真正的编码进程；因此这里与断开任务路径一致，按进程树整体挂起。
     pub fn suspend(&mut self) -> Result<(), ProcessError> {
         if self.try_wait()?.is_some() {
             return Err(ProcessError::NotRunning {
@@ -501,12 +542,12 @@ impl ChildHandle {
         #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Stop)?;
         #[cfg(windows)]
-        win::suspend(self.pid)?;
+        win::suspend_tree(self.pid)?;
         self.suspended = true;
         Ok(())
     }
 
-    /// 恢复整个进程组（Unix `SIGCONT`；Windows 用 `NtResumeProcess`）。
+    /// 恢复整个进程组（Unix `SIGCONT`；Windows 恢复整棵进程树的所有线程）。
     pub fn resume(&mut self) -> Result<(), ProcessError> {
         if self.try_wait()?.is_some() {
             return Err(ProcessError::NotRunning {
@@ -517,7 +558,7 @@ impl ChildHandle {
         #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Continue)?;
         #[cfg(windows)]
-        win::resume(self.pid)?;
+        win::resume_tree(self.pid)?;
         self.suspended = false;
         Ok(())
     }
@@ -549,13 +590,14 @@ impl ChildHandle {
         {
             let _ = grace;
             self.suspended = false;
-            match self.job {
-                Some(job) => win::terminate_job(job),
-                // Job 创建失败时退化为只终止单一进程。
-                None => {
-                    let _ = self.child.kill();
-                }
+            // Job 路径负责连带终止；Job 缺失/分配失败时 TerminateJobObject 是空操作，
+            // 因此两种路径都补一次按进程树的原生终止（叶子→根），避免「停不掉」。
+            // 顺序：先按树终止（父进程还活着时子进程仍能被枚举到），再补杀根进程。
+            if let Some(job) = self.job {
+                win::terminate_job(job);
             }
+            terminate_process_tree(self.pid);
+            let _ = self.child.kill();
             if self.wait_until(Duration::from_secs(2))? {
                 return Ok(());
             }
@@ -584,6 +626,10 @@ impl Drop for ChildHandle {
         // detach 后：不再终止/收尸（进程组与子进程由调用方/系统接管）。
         if self.exited.is_none() && !self.detached {
             let _ = self.terminate_tree(Duration::from_millis(300));
+            // Windows 兜底：`terminate_tree` 返回错误（Job 为空操作 + 轮询超时）时，
+            // 再按进程树补杀一次，避免句柄释放后进程继续写输出。
+            #[cfg(windows)]
+            terminate_process_tree(self.pid);
         }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
@@ -638,6 +684,77 @@ impl GroupSignal {
             Self::Kill => "SIGKILL",
         }
     }
+}
+
+/// 把进程绑定到指定逻辑核（Linux `sched_setaffinity`），并回读校验。
+///
+/// 子进程 fork 时继承亲和性，因此只需要绑定根进程；回读用 `sched_getaffinity`
+/// 确认掩码确实生效（不生效则返回错误，由引擎写任务日志 + stderr）。
+#[cfg(target_os = "linux")]
+fn set_process_affinity(
+    pid: u32,
+    cores: &[u32],
+) -> Result<u64, ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+    use ffmpegfreeui_rs_core::queue::ProcessAffinityError;
+
+    if pid == 0 {
+        return Err(ProcessAffinityError::Other("进程 id 为 0".to_owned()));
+    }
+    if cores.is_empty() {
+        return Err(ProcessAffinityError::Other("处理器核心列表为空".to_owned()));
+    }
+    // SAFETY: cpu_set_t 是 POD 结构；CPU_ZERO/CPU_SET 只在栈上写 CPU 位图。
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut mask: u64 = 0;
+        for core in cores {
+            if *core as usize >= libc::CPU_SETSIZE as usize {
+                return Err(ProcessAffinityError::Other(format!(
+                    "处理器核心序号越界：{core}（上限 {}）",
+                    libc::CPU_SETSIZE - 1
+                )));
+            }
+            libc::CPU_SET(*core as usize, &mut set);
+            if *core < 64 {
+                mask |= 1u64 << core;
+            }
+        }
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        if libc::sched_setaffinity(pid as libc::pid_t, size, &set) != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(libc::ESRCH) {
+                ProcessAffinityError::ProcessGone
+            } else {
+                ProcessAffinityError::Other(format!("sched_setaffinity 失败：{error}"))
+            });
+        }
+        // 回读校验：实际掩码不得超出目标集合。
+        let mut actual: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(pid as libc::pid_t, size, &mut actual) == 0 {
+            for core in 0..libc::CPU_SETSIZE {
+                if libc::CPU_ISSET(core as usize, &actual) && (core as u32) < 64 {
+                    if mask & (1u64 << core) == 0 {
+                        return Err(ProcessAffinityError::Other(format!(
+                            "亲和性未完全生效：逻辑核 {core} 仍在允许集合内（期望掩码 {mask:#x}）"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(mask)
+    }
+}
+
+/// 非 Linux 的 Unix（macOS/BSD）：无 `sched_setaffinity`，按平台不支持处理。
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_process_affinity(
+    _pid: u32,
+    _cores: &[u32],
+) -> Result<u64, ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+    Err(ffmpegfreeui_rs_core::queue::ProcessAffinityError::Other(
+        "当前平台不支持设置处理器核心".to_owned(),
+    ))
 }
 
 /// 向整个进程组发送信号（`kill(-pgid, sig)`）。
@@ -697,6 +814,7 @@ fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     Ok(ChildHandle {
         child,
         pid,
+        #[cfg(unix)]
         pgid: pid as i32,
         start: Instant::now(),
         stdout_rx: Some(stdout_rx),
@@ -832,11 +950,26 @@ fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     })?;
     let pid = child.id();
     // Job Object：KILL_ON_JOB_CLOSE，终止时连带整棵进程树（帧服务器子进程等）。
-    let job = win::create_job();
-    if let Some(job) = job {
-        let _ = win::assign_process(child.as_raw_handle() as _, job);
-    }
-    let job = job.map(|handle| handle as usize);
+    //
+    // 分配失败时必须丢弃 Job（置 `None`）而不是保留空 Job：
+    // 子进程不在 Job 内时 `TerminateJobObject` 是空操作，保留句柄会让
+    // [`ChildHandle::terminate_tree`] 误以为「已终止整棵树」→ 轮询超时 → 进程泄漏。
+    let job = match win::create_job() {
+        Some(job) => {
+            if win::assign_process(child.as_raw_handle() as _, job) {
+                Some(job as usize)
+            } else {
+                let error = std::io::Error::last_os_error();
+                eprintln!(
+                    "[ffmpegfreeui-rs][警告] 无法把子进程（pid={pid}）加入 Job Object：{error}；\
+                     退化为单进程控制（停止/退出会额外按进程树补杀）"
+                );
+                win::close_job(job as usize);
+                None
+            }
+        }
+        None => None,
+    };
     let reader_stop = Arc::new(AtomicBool::new(false));
     let (stdout_rx, stdout_thread) =
         spawn_reader(child.stdout.take(), "stdout", Arc::clone(&reader_stop));
@@ -845,7 +978,6 @@ fn spawn_child(spec: SpawnSpec) -> Result<ChildHandle, ProcessError> {
     Ok(ChildHandle {
         child,
         pid,
-        pgid: pid as i32,
         start: Instant::now(),
         stdout_rx: Some(stdout_rx),
         stderr_rx: Some(stderr_rx),
@@ -906,22 +1038,18 @@ where
     }
 }
 
-/// Windows 进程控制（Job Object + ntdll 挂起/恢复）的最小封装。
+/// Windows 进程控制（Job Object + 按线程挂起/恢复）的最小封装。
 #[cfg(windows)]
 mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
-
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn NtSuspendProcess(process: HANDLE) -> i32;
-        fn NtResumeProcess(process: HANDLE) -> i32;
-    }
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    };
 
     /// 创建 `KILL_ON_JOB_CLOSE` 的 Job（失败时返回 `None`，退化为单进程控制）。
     pub(super) fn create_job() -> Option<HANDLE> {
@@ -966,78 +1094,280 @@ mod win {
         }
     }
 
-    fn open_for_suspend(pid: u32, action: &'static str) -> Result<HANDLE, super::ProcessError> {
-        // SAFETY: 标准 Win32 调用。
-        let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
-        if handle.is_null() {
-            return Err(super::ProcessError::Signal {
-                pgid: pid as i32,
-                signal: action,
-                source: std::io::Error::last_os_error(),
-            });
-        }
-        Ok(handle)
-    }
-
-    pub(super) fn suspend(pid: u32) -> Result<(), super::ProcessError> {
-        let handle = open_for_suspend(pid, "NtSuspendProcess")?;
-        // SAFETY: handle 有效；NtSuspendProcess 返回 NTSTATUS。
-        let status = unsafe { NtSuspendProcess(handle) };
-        // SAFETY: 关闭临时句柄。
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if status < 0 {
-            return Err(super::ProcessError::Signal {
-                pgid: pid as i32,
-                signal: "NtSuspendProcess",
-                source: std::io::Error::other(format!("NTSTATUS={status:#x}")),
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) fn resume(pid: u32) -> Result<(), super::ProcessError> {
-        let handle = open_for_suspend(pid, "NtResumeProcess")?;
-        // SAFETY: handle 有效；NtResumeProcess 返回 NTSTATUS。
-        let status = unsafe { NtResumeProcess(handle) };
-        // SAFETY: 关闭临时句柄。
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if status < 0 {
-            return Err(super::ProcessError::Signal {
-                pgid: pid as i32,
-                signal: "NtResumeProcess",
-                source: std::io::Error::other(format!("NTSTATUS={status:#x}")),
-            });
-        }
-        Ok(())
-    }
-
-    /// 挂起整棵进程树：先挂起父进程（阻止继续派生子进程），再尽力挂起后代。
+    /// 挂起单个进程的全部线程；返回成功挂起的线程数。
     ///
-    /// 后代可能在上一次快照后退出：单个后代失败忽略；根进程失败（已退出/无权限）才报错。
-    pub(super) fn suspend_tree(pid: u32) -> Result<(), super::ProcessError> {
-        let tree = super::process_tree_pids(pid);
-        suspend(pid)?;
-        for target in tree {
-            if target != pid {
-                let _ = suspend(target);
+    /// 线程可能在上一次快照后退出：单个线程失败忽略，一个都挂不上时返回 0，
+    /// 由调用方决定是否视为错误（根进程一个线程都挂不上 = 已退出/无权限）。
+    pub(super) fn suspend_process_threads(pid: u32) -> usize {
+        let mut suspended = 0;
+        for thread_id in super::process_thread_ids(&[pid]) {
+            // SAFETY: 标准 Win32 调用；线程可能已退出，失败时忽略。
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+            if handle.is_null() {
+                continue;
+            }
+            // SAFETY: handle 有效；SuspendThread 递增线程挂起计数。
+            let previous = unsafe { SuspendThread(handle) };
+            // SAFETY: 关闭本函数持有的线程句柄（挂起计数保留在目标线程上）。
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if previous != u32::MAX {
+                suspended += 1;
             }
         }
+        suspended
+    }
+
+    /// 恢复单个进程的全部线程（每次 `ResumeThread` 抵扣一次挂起计数）。
+    pub(super) fn resume_process_threads(pid: u32) -> usize {
+        let mut resumed = 0;
+        for thread_id in super::process_thread_ids(&[pid]) {
+            // SAFETY: 标准 Win32 调用；线程可能已退出，失败时忽略。
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+            if handle.is_null() {
+                continue;
+            }
+            // SAFETY: handle 有效；ResumeThread 递减线程挂起计数。
+            let previous = unsafe { ResumeThread(handle) };
+            // SAFETY: 关闭本函数持有的线程句柄。
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if previous != u32::MAX {
+                resumed += 1;
+            }
+        }
+        resumed
+    }
+
+    /// 挂起整棵进程树（含包装器与真正的编码进程）。
+    ///
+    /// Windows 没有 Job 级挂起 API；`NtSuspendProcess` 需要 `PROCESS_SUSPEND_RESUME`
+    /// 且只作用于**单个**进程。真实部署里 `ffmpeg` 常由包装器启动
+    /// （例如 scoop shim → `apps\ffmpeg\…\ffmpeg.exe`），只挂起根进程不会冻结真正的编码：
+    /// CPU 与输出会继续增长（W5/F2 实测）。受限令牌/沙箱还会直接拒绝 `PROCESS_SUSPEND_RESUME`
+    /// （`STATUS_ACCESS_DENIED`），而 `SuspendThread` 只需 `THREAD_SUSPEND_RESUME`。
+    ///
+    /// 顺序：先挂起根进程（阻止继续派生子进程），再挂起快照里的全部后代；
+    /// 根进程一个线程都挂不上（已退出/无权限）才返回错误。
+    pub(super) fn suspend_tree(pid: u32) -> Result<(), super::ProcessError> {
+        // 快照包含 root 与全部后代（父在子前）。
+        let tree = super::process_tree_pids(pid);
+        let root_suspended = suspend_process_threads(pid);
+        if root_suspended == 0 {
+            return Err(super::ProcessError::Signal {
+                pgid: pid as i32,
+                signal: "SuspendThread",
+                source: std::io::Error::other(format!(
+                    "进程 {pid} 没有可挂起的线程（已退出或无权限）"
+                )),
+            });
+        }
+        for target in tree.iter().filter(|target| **target != pid) {
+            let _ = suspend_process_threads(*target);
+        }
         Ok(())
     }
 
-    /// 恢复整棵进程树：先尽力恢复后代，最后恢复父进程。
+    /// 恢复整棵进程树：先恢复后代，最后恢复根进程。
+    ///
+    /// 与 [`suspend_tree`](Self::suspend_tree) 对称：根进程一个线程都恢复不了
+    /// （已退出/无权限）时返回错误，由引擎写任务日志 + stderr；后代失败仍尽力而为。
     pub(super) fn resume_tree(pid: u32) -> Result<(), super::ProcessError> {
         let tree = super::process_tree_pids(pid);
-        for target in &tree {
-            if *target != pid {
-                let _ = resume(*target);
+        for target in tree.iter().filter(|target| **target != pid) {
+            let _ = resume_process_threads(*target);
+        }
+        if resume_process_threads(pid) == 0 {
+            return Err(super::ProcessError::Signal {
+                pgid: pid as i32,
+                signal: "ResumeThread",
+                source: std::io::Error::other(format!(
+                    "进程 {pid} 没有可恢复的线程（已退出或无权限）"
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    /// 把进程绑定到指定处理器核心（`SetProcessAffinityMask`）。
+    ///
+    /// 需要 `PROCESS_SET_INFORMATION`；受限令牌/沙箱可能直接拒绝（返回明确错误）。
+    /// 只支持单一处理器组（≤64 逻辑核）。
+    /// 逻辑核列表 → 处理器掩码（单处理器组，≤64 核）。
+    pub(super) fn affinity_mask(
+        cores: &[u32],
+    ) -> Result<usize, ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+        use ffmpegfreeui_rs_core::queue::ProcessAffinityError;
+        if cores.is_empty() {
+            return Err(ProcessAffinityError::Other("处理器核心列表为空".to_owned()));
+        }
+        let mut mask: usize = 0;
+        for core in cores {
+            if *core >= usize::BITS {
+                return Err(ProcessAffinityError::Other(format!(
+                    "处理器核心序号越界：{core}（单处理器组上限 {}）",
+                    usize::BITS - 1
+                )));
+            }
+            mask |= 1usize << core;
+        }
+        Ok(mask)
+    }
+
+    /// 把**一个**进程绑定到 `mask`（3FUI `Process.ProcessorAffinity` 的 Windows 等价）。
+    pub(super) fn set_process_affinity_mask(
+        pid: u32,
+        mask: usize,
+    ) -> Result<(), ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+        use ffmpegfreeui_rs_core::queue::ProcessAffinityError;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, SetProcessAffinityMask, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION,
+        };
+
+        // SAFETY: 标准 Win32 调用；句柄在函数内关闭，失败时用 errno 构造错误。
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                return Err(match error.raw_os_error() {
+                    // ERROR_INVALID_PARAMETER：进程已退出（Windows 对不存在的 PID 返回 87）。
+                    Some(87) => ProcessAffinityError::ProcessGone,
+                    _ => ProcessAffinityError::Other(format!("打开进程 {pid} 失败：{error}")),
+                });
+            }
+            let ok = SetProcessAffinityMask(handle, mask);
+            let error = std::io::Error::last_os_error();
+            let _ = CloseHandle(handle);
+            if ok == 0 {
+                return Err(match error.raw_os_error() {
+                    Some(87) => ProcessAffinityError::ProcessGone,
+                    _ => ProcessAffinityError::Other(format!(
+                        "SetProcessAffinityMask 失败（进程 {pid}，掩码 {mask:#x}）：{error}"
+                    )),
+                });
             }
         }
-        resume(pid)
+        Ok(())
+    }
+
+    /// 回读进程当前处理器掩码（`GetProcessAffinityMask`）。
+    pub(super) fn process_affinity_mask(pid: u32) -> Option<usize> {
+        use windows_sys::Win32::System::Threading::{
+            GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: 标准 Win32 调用；句柄在函数内关闭。
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut process_mask: usize = 0;
+            let mut system_mask: usize = 0;
+            let ok = GetProcessAffinityMask(handle, &mut process_mask, &mut system_mask);
+            let _ = CloseHandle(handle);
+            (ok != 0).then_some(process_mask)
+        }
+    }
+
+    /// 给 Job 设置亲和限制（`JOB_OBJECT_LIMIT_AFFINITY`），保留 `KILL_ON_JOB_CLOSE`。
+    ///
+    /// Job 亲和由系统强制应用于 Job 内**全部进程及其后代**，因此能覆盖
+    /// 「包装器 shim 派生真正编码器」的场景（只对根进程 `SetProcessAffinityMask`
+    /// 覆盖不到，V2 P1-1 即此）。
+    pub(super) fn set_job_affinity(job: usize, mask: usize) -> Result<(), String> {
+        // SAFETY: job 为本进程持有的有效 Job 句柄；结构体仅用于写 LimitFlags/Affinity。
+        unsafe {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_AFFINITY;
+            info.BasicLimitInformation.Affinity = mask;
+            let ok = SetInformationJobObject(
+                job as HANDLE,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return Err(format!(
+                    "SetInformationJobObject(LIMIT_AFFINITY) 失败：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// 整棵进程树绑定到 `cores`：Job 亲和 → 逐进程兜底 → 回读校验（含派生竞态重试）。
+    pub(super) fn set_tree_affinity(
+        root: u32,
+        job: Option<usize>,
+        cores: &[u32],
+    ) -> Result<u64, ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
+        use ffmpegfreeui_rs_core::queue::ProcessAffinityError;
+
+        let mask = affinity_mask(cores)?;
+        let job_error = match job {
+            Some(job) => set_job_affinity(job, mask).err(),
+            None => Some("Job 不可用（创建/分配失败）".to_owned()),
+        };
+        // 逐进程兜底：Job 不可用（创建/分配失败）时仍尝试直接设置。
+        let mut last_error: Option<String> = None;
+        for pid in super::process_tree_pids(root) {
+            if let Err(ProcessAffinityError::Other(message)) = set_process_affinity_mask(pid, mask)
+            {
+                last_error = Some(message);
+            }
+        }
+
+        // 回读校验：包装器可能在上面的快照之后才派生真正的编码进程，最多重试 1.5s。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            let tree = super::process_tree_pids(root);
+            let mut offenders: Vec<(u32, Option<usize>)> = Vec::new();
+            for pid in &tree {
+                match process_affinity_mask(*pid) {
+                    // 已退出（读不到掩码）不算「未生效」。
+                    None => {}
+                    Some(current) if current & !mask != 0 => offenders.push((*pid, Some(current))),
+                    Some(_) => {}
+                }
+            }
+            if offenders.is_empty() {
+                return Ok(mask as u64);
+            }
+            if std::time::Instant::now() >= deadline {
+                let detail = offenders
+                    .iter()
+                    .map(|(pid, current)| match current {
+                        Some(mask) => format!("pid {pid} 掩码 {mask:#x}"),
+                        None => format!("pid {pid} 掩码未知"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("，");
+                let mut message =
+                    format!("亲和性未完全生效：期望掩码 {mask:#x}（{cores:?}），实际 {detail}");
+                if let Some(error) = &job_error {
+                    message.push_str(&format!("；Job 亲和不可用（{error}），已退化逐进程设置"));
+                }
+                if let Some(error) = &last_error {
+                    message.push_str(&format!("；最后一次设置错误：{error}"));
+                }
+                return Err(ProcessAffinityError::Other(message));
+            }
+            // 对新派生的后代再补一次设置，然后短暂等待。
+            for (pid, _) in &offenders {
+                let _ = set_process_affinity_mask(*pid, mask);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Detach 时解除 `KILL_ON_JOB_CLOSE` 并关闭句柄：子进程树在宿主退出后继续运行。
@@ -1069,7 +1399,7 @@ mod win {
 /// 断开任务挂起/恢复/终止共用；快照与操作之间存在极小竞态（子进程可能刚创建），
 /// 因此各操作对单个后代失败采取尽力而为（后代失败忽略，根进程失败才报错）。
 #[cfg(windows)]
-fn process_tree_pids(root: u32) -> Vec<u32> {
+pub fn process_tree_pids(root: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1115,6 +1445,46 @@ fn process_tree_pids(root: u32) -> Vec<u32> {
         }
     }
     targets
+}
+
+/// Windows：枚举给定进程集合的全部线程 id（一次 Toolhelp 线程快照）。
+///
+/// 按线程挂起/恢复用：`SuspendThread` 只需要 `THREAD_SUSPEND_RESUME`，
+/// 不依赖受限令牌下会被拒绝的 `PROCESS_SUSPEND_RESUME`。
+#[cfg(windows)]
+fn process_thread_ids(pids: &[u32]) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+
+    // SAFETY: 标准 Toolhelp 快照调用；失败时没有可操作的线程。
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut thread_ids = Vec::new();
+    // SAFETY: snapshot 有效、entry 可写且 dwSize 已设置。
+    if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+        loop {
+            if pids.contains(&entry.th32OwnerProcessID) {
+                thread_ids.push(entry.th32ThreadID);
+            }
+            // SAFETY: 同上；枚举结束时返回 0。
+            if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: 关闭本函数持有的快照句柄。
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    thread_ids
 }
 
 /// Windows：终止单个进程（失败忽略：进程可能已退出/无权限）。
@@ -1198,18 +1568,62 @@ pub fn windows_process_action(signal: ProcessSignal) -> WindowsProcessAction {
     }
 }
 
-/// 平台进程控制端口：Windows 使用 Windows 实现；其余平台沿用 core 默认实现
-/// （Linux `/proc` + `kill`；macOS 等不支持平台 `supported() == false`，恢复时按已停止处理）。
+/// 平台进程控制端口：Windows / Linux 用原生实现；其余平台沿用 core 默认实现
+/// （macOS 等不支持平台 `supported() == false`，恢复时按已停止处理）。
 ///
-/// app 在 `EngineConfig` 中注入本函数返回值。Windows 实现**未实机验证**（仅交叉编译检查）。
+/// app 在 `EngineConfig` 中注入本函数返回值。
+///
+/// 处理器核心绑定（W-AUD-01）必须在这里落地：core 的默认实现不支持亲和性，
+/// 旧代码由 core 直接 spawn `taskset`，在 Windows 上 100% 失败并污染任务日志。
 pub fn platform_process_control() -> Arc<dyn ProcessControl> {
     #[cfg(windows)]
     {
         Arc::new(WindowsProcessControl::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(LinuxProcessControl::new())
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         Arc::new(ffmpegfreeui_rs_core::queue::SystemProcessControl::new())
+    }
+}
+
+/// Linux 进程控制：复用 core 的 `/proc` 身份 + `kill` 信号实现，并补上原生亲和性
+/// （`sched_setaffinity`，替代旧的 `taskset` 子进程）。
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxProcessControl(ffmpegfreeui_rs_core::queue::SystemProcessControl);
+
+#[cfg(target_os = "linux")]
+impl LinuxProcessControl {
+    /// 新建。
+    pub fn new() -> Self {
+        Self(ffmpegfreeui_rs_core::queue::SystemProcessControl::new())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessControl for LinuxProcessControl {
+    fn identity(&self, pid: u32) -> Option<ffmpegfreeui_rs_core::queue::ProcessIdentity> {
+        self.0.identity(pid)
+    }
+
+    fn signal_group(
+        &self,
+        pgid: u32,
+        signal: ProcessSignal,
+    ) -> Result<(), ffmpegfreeui_rs_core::queue::ProcessError> {
+        self.0.signal_group(pgid, signal)
+    }
+
+    fn supported(&self) -> bool {
+        self.0.supported()
+    }
+
+    fn supports_affinity(&self) -> bool {
+        true
     }
 }
 
@@ -1264,6 +1678,10 @@ impl ProcessControl for WindowsProcessControl {
     }
 
     fn supported(&self) -> bool {
+        true
+    }
+
+    fn supports_affinity(&self) -> bool {
         true
     }
 }
@@ -1556,5 +1974,81 @@ mod windows_tests {
         let own = windows_process_start_ticks(std::process::id()).expect("自身创建时间必须可读");
         assert!(own > 0);
         assert_eq!(windows_process_start_ticks(u32::MAX - 1), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux：处理器核心绑定行为测试（W-AUD-01）
+//
+// 绑定走 `sched_setaffinity`（根进程），子进程 fork 时继承；回读用
+// `/proc/<pid>/status` 的 `Cpus_allowed_list` 复核，不依赖外部命令。
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_affinity_tests {
+    use super::set_process_affinity;
+
+    /// 解析 `Cpus_allowed_list`（形如 `0-15` 或 `0,2,4-5`）。
+    fn parse_allowed_list(text: &str) -> Vec<u32> {
+        let mut cores = Vec::new();
+        for part in text.split(',') {
+            match part.trim().split_once('-') {
+                Some((start, end)) => {
+                    if let (Ok(start), Ok(end)) =
+                        (start.trim().parse::<u32>(), end.trim().parse::<u32>())
+                    {
+                        cores.extend(start..=end);
+                    }
+                }
+                None => {
+                    if let Ok(core) = part.trim().parse::<u32>() {
+                        cores.push(core);
+                    }
+                }
+            }
+        }
+        cores
+    }
+
+    fn cpus_allowed_list(pid: u32) -> Vec<u32> {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("Cpus_allowed_list:"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .map(parse_allowed_list)
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn linux_affinity_binds_self_to_single_core_and_restores() {
+        let pid = std::process::id();
+        let before = cpus_allowed_list(pid);
+        assert!(!before.is_empty(), "必须能读取本进程 Cpus_allowed_list");
+        let target = before[0];
+
+        let mask = set_process_affinity(pid, &[target]).expect("sched_setaffinity 绑定单核应成功");
+        assert_eq!(mask, 1u64 << target, "返回掩码应只含目标核 {target}");
+        assert_eq!(
+            cpus_allowed_list(pid),
+            vec![target],
+            "绑定后 Cpus_allowed_list 应只剩逻辑核 {target}"
+        );
+
+        set_process_affinity(pid, &before).expect("恢复原始处理器集合失败");
+        assert_eq!(
+            cpus_allowed_list(pid),
+            before,
+            "恢复后 Cpus_allowed_list 应与原始集合一致"
+        );
+    }
+
+    #[test]
+    fn linux_affinity_rejects_out_of_range_core() {
+        let error = set_process_affinity(std::process::id(), &[u32::MAX])
+            .expect_err("越界核心序号必须报错");
+        assert!(error.to_string().contains("越界"), "{error}");
     }
 }

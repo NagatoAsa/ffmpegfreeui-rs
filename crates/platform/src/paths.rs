@@ -278,18 +278,30 @@ pub struct SystemRevealLauncher;
 
 impl RevealLauncher for SystemRevealLauncher {
     fn show_items(&self, paths: &[PathBuf]) -> std::io::Result<bool> {
-        let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
-        if uris.is_empty() {
-            return Ok(true);
+        // Windows：shell 原生「打开目录并选中多项」（不启动 explorer.exe）。
+        #[cfg(windows)]
+        {
+            if paths.is_empty() {
+                return Ok(true);
+            }
+            let selected = select_items_in_explorer(paths);
+            Ok(selected == paths.len())
         }
-        // 注意：无 D-Bus 会话/无 FileManager1 时命令会失败，这里统一视为「需回退」。
-        if run_launcher_with_timeout("gdbus", &gdbus_show_items_argv(&uris)) {
-            return Ok(true);
+        #[cfg(not(windows))]
+        {
+            let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+            if uris.is_empty() {
+                return Ok(true);
+            }
+            // 注意：无 D-Bus 会话/无 FileManager1 时命令会失败，这里统一视为「需回退」。
+            if run_launcher_with_timeout("gdbus", &gdbus_show_items_argv(&uris)) {
+                return Ok(true);
+            }
+            if run_launcher_with_timeout("dbus-send", &dbus_send_show_items_argv(&uris)) {
+                return Ok(true);
+            }
+            Ok(false)
         }
-        if run_launcher_with_timeout("dbus-send", &dbus_send_show_items_argv(&uris)) {
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     fn open_directory(&self, directory: &Path) -> std::io::Result<()> {
@@ -326,21 +338,28 @@ fn run_launcher_with_timeout(program: &str, args: &[String]) -> bool {
     }
 }
 
-/// 非 Linux 平台：无 D-Bus，直接回退打开目录。
-#[cfg(not(target_os = "linux"))]
+/// 非 Linux 且非 Windows 平台：无 D-Bus，直接回退打开目录。
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 fn run_launcher_with_timeout(_program: &str, _args: &[String]) -> bool {
     false
 }
 
 /// 在系统文件管理器中打开（并尽量选中）`path` 所在目录。
 ///
-/// - 传入文件 → 打开其父目录；
+/// - 传入文件 → 打开其父目录（Windows 上同时选中该文件）；
 /// - 传入目录 → 打开该目录；
 /// - 路径不存在也允许（凭父目录定位，任务失败后常用）。
 pub fn reveal_in_file_manager(path: impl AsRef<Path>) -> Result<(), RevealError> {
     let path = path.as_ref();
     if path.as_os_str().is_empty() {
         return Err(RevealError::EmptyPath);
+    }
+    // Windows：文件存在时用 shell 原生「打开目录并选中」一步完成（对齐 3FUI
+    // `explorer /select,` 的观感，但不启动 explorer.exe 进程）。
+    // 目录本身仍走「打开该目录」（否则只是在上层目录里高亮它，不是用户要的定位）。
+    #[cfg(windows)]
+    if path.is_file() && select_items_in_explorer(&[path.to_path_buf()]) > 0 {
+        return Ok(());
     }
     let target = if path.is_dir() {
         path.to_path_buf()
@@ -352,6 +371,1176 @@ pub fn reveal_in_file_manager(path: impl AsRef<Path>) -> Result<(), RevealError>
     };
     let target = std::path::absolute(&target).unwrap_or(target);
     open_directory(&target)
+}
+
+/// 按父目录分组（文件 → 父目录；目录 → 自身），保持首次出现顺序。
+///
+/// Windows「打开目录并选中多项」用它把同一目录的条目合并成一次 shell 调用，
+/// 避免批量定位时弹出多个资源管理器窗口。
+#[must_use]
+pub fn group_items_by_parent<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for path in paths {
+        if path.as_os_str().is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let parent = if path.is_dir() {
+            path.clone()
+        } else {
+            match path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => parent.to_path_buf(),
+                None => PathBuf::from("."),
+            }
+        };
+        match groups.iter_mut().find(|(group, _)| *group == parent) {
+            Some((_, items)) => items.push(path.clone()),
+            None => groups.push((parent, vec![path.clone()])),
+        }
+    }
+    groups
+}
+
+/// Windows：在资源管理器中打开各条目所在目录并选中它们（原生 shell API）。
+///
+/// 同目录的条目共用一次调用（一个窗口内多选）；返回成功处理的条目数。
+/// 任何条目失败（路径不存在/无权限/COM 不可用）都返回 0，由调用方回退「只打开目录」。
+#[cfg(windows)]
+#[must_use]
+pub fn select_items_in_explorer(paths: &[PathBuf]) -> usize {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows_sys::Win32::UI::Shell::{
+        ILFindLastID, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    };
+
+    /// `SHParseDisplayName` 成功返回 0；失败返回 HRESULT 错误码。
+    const S_OK: i32 = 0;
+
+    fn parse_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut pidl = std::ptr::null_mut();
+        // SAFETY: wide 以 NUL 结尾且在调用期间存活；ppidl 可写。
+        let status = unsafe {
+            SHParseDisplayName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != S_OK || pidl.is_null() {
+            return None;
+        }
+        Some(pidl)
+    }
+
+    if paths.is_empty() {
+        return 0;
+    }
+    // COM：shell 的「打开并选中」依赖 COM；返回 S_FALSE(1) 也需配对 CoUninitialize。
+    // SAFETY: CoInitializeEx/CoUninitialize 成对出现，仅在 S_OK/S_FALSE 时配对释放。
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let needs_uninit = hr == S_OK || hr == 1;
+
+    let mut selected = 0usize;
+    for (directory, items) in group_items_by_parent(paths.iter()) {
+        let Some(folder_pidl) = parse_pidl(&directory) else {
+            continue;
+        };
+        // 子项 PIDL：先解析完整路径，再取最后一个 item id（相对父目录）。
+        let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(items.len());
+        let mut children: Vec<*const ITEMIDLIST> = Vec::with_capacity(items.len());
+        for item in &items {
+            if let Some(pidl) = parse_pidl(item) {
+                // SAFETY: pidl 非空且有效；ILFindLastID 返回指向 pidl 内部的指针。
+                children.push(unsafe { ILFindLastID(pidl) }.cast_const());
+                full_pidls.push(pidl);
+            }
+        }
+        if !children.is_empty() {
+            // SAFETY: folder_pidl 与 children 在调用期间有效；数组长度与 cidl 一致。
+            let status = unsafe {
+                SHOpenFolderAndSelectItems(folder_pidl, children.len() as u32, children.as_ptr(), 0)
+            };
+            if status == S_OK {
+                selected += children.len();
+            }
+        }
+        // SAFETY: 释放 SHParseDisplayName 分配的 PIDL（CoTaskMemFree）与 folder PIDL。
+        unsafe {
+            for pidl in full_pidls {
+                CoTaskMemFree(pidl.cast());
+            }
+            CoTaskMemFree(folder_pidl.cast());
+        }
+    }
+    if needs_uninit {
+        // SAFETY: 与上面的 CoInitializeEx 配对。
+        unsafe { CoUninitialize() };
+    }
+    selected
+}
+
+// ---------------------------------------------------------------------------
+// 回收站（Windows 原生实现 + 可复核的成功判据，W-AUD-02 / C6）
+// ---------------------------------------------------------------------------
+
+/// 回收站统计快照（Windows `SHQueryRecycleBinW` 的条目数与总字节数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecycleBinSnapshot {
+    /// 该卷当前用户回收站里的条目数。
+    pub num_items: i64,
+    /// 该卷当前用户回收站占用的总字节数。
+    pub size: i64,
+}
+
+/// 「这次删除确实进了回收站」的证据来源。
+///
+/// `SHFileOperationW` 的成功返回值**不足以**判定进回收站：当进程无法在
+/// `\<卷\>\$Recycle.Bin\<用户 SID\>` 里创建 `$R`/`$I` 条目时（低完整性/受限令牌、
+/// 卷不支持回收站、条目超过配额等），shell32 会**静默降级为永久删除，仍返回 0**
+/// 且 `fAnyOperationsAborted = 0`。实测见 `closeout/fix-recycle/`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecycleProof {
+    /// `SHQueryRecycleBinW` 前后快照显示该卷回收站条目数或总字节数增加。
+    BinDelta,
+    /// 回收站 `$I` 元数据里找到本次删除的原路径（文件系统级证据）。
+    Metadata,
+    /// 没有任何可复核证据：不能声称「删除到回收站」。
+    None,
+}
+
+impl RecycleProof {
+    /// 是否是「确实进了回收站」的正向证据。
+    #[must_use]
+    pub fn confirmed(self) -> bool {
+        matches!(self, Self::BinDelta | Self::Metadata)
+    }
+}
+
+/// 判定 `SHQueryRecycleBinW` 前后快照是否证明「该卷回收站确实新增了条目」。
+///
+/// 任一快照缺失（查询不可用：受限令牌、非本地卷、shell namespace 不可用）都返回
+/// `false`——查询不可用**不能**当作成功证据。
+#[must_use]
+pub fn recycle_bin_delta_confirmed(
+    before: Option<RecycleBinSnapshot>,
+    after: Option<RecycleBinSnapshot>,
+) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            after.num_items > before.num_items || after.size > before.size
+        }
+        _ => false,
+    }
+}
+
+/// 回收站删除的最终判定：shell 报告成功、源路径确实消失、且回收站侧有独立证据，三者缺一不可。
+///
+/// 这是「日志不得谎报『删除到回收站』」的唯一出口：任一条件不成立就返回 `false`，
+/// 由调用方回退永久删除并如实记录。
+#[must_use]
+pub fn recycle_attempt_confirmed(
+    operation_result: u32,
+    aborted: bool,
+    source_removed: bool,
+    proof: RecycleProof,
+) -> bool {
+    operation_result == 0 && !aborted && source_removed && proof.confirmed()
+}
+
+/// 解析回收站 `$I` 元数据里的原始路径（Vista 及以后：version = 2）。
+///
+/// 布局：`u64 version`、`u64 文件大小`、`u64 删除时间(FILETIME)`、
+/// `u32 路径字符数`、`UTF-16LE 原始路径`。长度字段越界时按可用字节截断，
+/// 不 panic（回收站目录内容不可全信）。v1（Win9x/NT4）格式不解析。
+#[must_use]
+pub fn decode_recycle_metadata_path(bytes: &[u8]) -> Option<String> {
+    const HEADER: usize = 28;
+    if bytes.len() < HEADER {
+        return None;
+    }
+    let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    if version != 2 {
+        return None;
+    }
+    let declared_chars = u32::from_le_bytes(bytes[24..HEADER].try_into().ok()?) as usize;
+    let available_chars = (bytes.len() - HEADER) / 2;
+    let take = declared_chars.min(available_chars);
+    if take == 0 {
+        return None;
+    }
+    let utf16: Vec<u16> = (0..take)
+        .map(|index| {
+            let offset = HEADER + index * 2;
+            u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+        })
+        .collect();
+    let text = String::from_utf16_lossy(&utf16);
+    let trimmed = text.trim_end_matches('\0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// 产品进程/线程的令牌事实（诊断用；C6-R2-F1 要求证明「产品令牌是否真的受限」）。
+///
+/// 语义（`winnt.h`）：`TokenIsRestricted = 40`（该令牌是否由 `CreateRestrictedToken` 建立且带
+/// restricting SID 列表）、`TokenRestrictedSids = 11`（列表长度）、`TokenIntegrityLevel = 25`
+/// （完整性级别 SID 的最后一个子授权：0x1000 Low / 0x2000 Medium / 0x3000 High / 0x4000 System）、
+/// `TokenType = 8`（1=primary、2=impersonation）；`impersonating` 表示该线程当前是否持有
+/// impersonation 令牌（用 `OpenThreadToken` 探测，随后 `RevertToSelf` 回进程令牌）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TokenFacts {
+    /// 令牌用户 SID（`S-1-5-21-…`）；取失败时为 `未知`。
+    pub user_sid: String,
+    /// `TokenIsRestricted`（`None` = 查询失败）。
+    pub restricted: Option<bool>,
+    /// `TokenRestrictedSids` 的数量。
+    pub restricting_sids: Option<u32>,
+    /// 完整性级别标签：`Low`/`Medium`/`High`/`System`/`Untrusted`/`Protected`/`未知`。
+    pub integrity: &'static str,
+    /// 该线程是否持有 impersonation 令牌（`None` = 无法判定）。
+    pub impersonating: Option<bool>,
+}
+
+impl TokenFacts {
+    /// 单行文本（`sid=… restricted=… restricting_sids=… integrity=… impersonation=…`）。
+    #[must_use]
+    pub fn text(&self) -> String {
+        fn tri(value: Option<bool>) -> &'static str {
+            match value {
+                Some(true) => "是",
+                Some(false) => "否",
+                None => "未知",
+            }
+        }
+        format!(
+            "sid={} restricted={} restricting_sids={} integrity={} impersonation={}",
+            if self.user_sid.is_empty() {
+                "未知"
+            } else {
+                self.user_sid.as_str()
+            },
+            tri(self.restricted),
+            match self.restricting_sids {
+                Some(count) => count.to_string(),
+                None => "未知".to_owned(),
+            },
+            self.integrity,
+            tri(self.impersonating),
+        )
+    }
+}
+
+/// 一次回收站尝试的可复核诊断快照。
+///
+/// 每次尝试都往 stderr 写一行 [`RecycleAttemptReport::line`]：令牌事实、调用线程套间、
+/// 专用 STA 线程的 `CoInitializeEx` HRESULT/套间、`SHFileOperationW` 返回值、回收站目录与可写性、
+/// `SHQueryRecycleBinW` 前后快照、`$I` 扫描结果、证据等级与原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleAttemptReport {
+    /// 产品进程/线程令牌事实。
+    pub token: TokenFacts,
+    /// 调用方线程（引擎工作线程）的 COM 套间标签：`STA`/`MTA`/`NA`/`MAIN-STA`/`NONE`(未初始化)。
+    pub caller_apartment: &'static str,
+    /// 专用 STA 线程 `CoInitializeEx(APARTMENTTHREADED)` 的 HRESULT；线程未启动/超时时为
+    /// [`SKIPPED_OPERATION_HR`]（打印为「未执行」，不得用 0 冒充成功）。
+    pub worker_init_hr: i32,
+    /// 专用 STA 线程初始化后的套间标签（正常应为 `STA`/`MAIN-STA`）。
+    pub worker_apartment: &'static str,
+    /// `SHFileOperationW` 返回值（HRESULT 风格；0 = 成功）。未执行时为 [`SKIPPED_OPERATION_HR`]。
+    pub operation_hr: u32,
+    /// `SHFileOperationW` 的 `fAnyOperationsAborted`。
+    pub aborted: bool,
+    /// 预检/校验使用的回收站目录（诊断用；`None` = 拿不到卷根或 SID）。
+    pub bin_dir: Option<String>,
+    /// 回收站目录写预检结果。**仅作诊断**，不再据此跳过 shell（C6-R2-F1）。
+    pub bin_writable: Option<bool>,
+    /// `SHQueryRecycleBinW` 前快照的 HRESULT（`None` = 未查询）。
+    pub qbin_hr: Option<i32>,
+    /// `SHQueryRecycleBinW` 前快照（`None` = 查询不可用）。
+    pub bin_before: Option<RecycleBinSnapshot>,
+    /// `SHQueryRecycleBinW` 后快照。
+    pub bin_after: Option<RecycleBinSnapshot>,
+    /// `$I` 元数据扫描是否命中本次原路径（**独立于证据等级**，BinDelta 时也照实打印）。
+    pub metadata_hit: bool,
+    /// 原路径是否已消失。
+    pub source_removed: bool,
+    /// 最终证据等级。
+    pub proof: RecycleProof,
+    /// 专用线程是否超时（例如 shell 弹了模态 UI 无法返回）。
+    pub timed_out: bool,
+}
+
+/// `SHFileOperationW` 未执行时的占位 HRESULT（线程未启动/超时/启动失败）。
+pub const SKIPPED_OPERATION_HR: u32 = u32::MAX;
+
+impl RecycleAttemptReport {
+    /// 单行诊断（写 stderr；不含换行）。
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "[ffmpegfreeui-rs][回收站诊断] 令牌：{}；调用线程套间={}；\
+             专用线程 CoInitializeEx(STA)={} 套间={}；回收站目录={} 可写={}；\
+             SHQueryRecycleBinW hr={} {}→{}；SHFileOperationW hr={} aborted={}；\
+             $I 扫描={}；原路径消失={}；超时={}；证据等级={}；原因={}",
+            self.token.text(),
+            self.caller_apartment,
+            hr_text(self.worker_init_hr as u32),
+            self.worker_apartment,
+            self.bin_dir.as_deref().unwrap_or("未知"),
+            match self.bin_writable {
+                Some(true) => "是",
+                Some(false) => "否",
+                None => "无法判定",
+            },
+            match self.qbin_hr {
+                Some(hr) => format!("0x{hr:08X}"),
+                None => "未查询".to_owned(),
+            },
+            snapshot_text(self.bin_before),
+            snapshot_text(self.bin_after),
+            hr_text(self.operation_hr),
+            self.aborted,
+            if self.metadata_hit {
+                "命中"
+            } else {
+                "未命中"
+            },
+            self.source_removed,
+            self.timed_out,
+            proof_label(self.proof),
+            recycle_cause_hint(self),
+        )
+    }
+}
+
+/// HRESULT 文本：`0x00000000`；占位值显示为「未执行」。
+#[must_use]
+pub fn hr_text(hr: u32) -> String {
+    if hr == SKIPPED_OPERATION_HR {
+        "未执行".to_owned()
+    } else {
+        format!("0x{hr:08X}")
+    }
+}
+
+/// 回收站快照文本：`条目数/字节数` 或「不可用」。
+#[must_use]
+pub fn snapshot_text(snapshot: Option<RecycleBinSnapshot>) -> String {
+    match snapshot {
+        Some(snapshot) => format!("{}/{}", snapshot.num_items, snapshot.size),
+        None => "不可用".to_owned(),
+    }
+}
+
+/// 证据等级标签（C6-R2-F2：诊断字段统一为 `BinDelta`/`Metadata`/`None`）。
+#[must_use]
+pub fn proof_label(proof: RecycleProof) -> &'static str {
+    match proof {
+        RecycleProof::BinDelta => "BinDelta",
+        RecycleProof::Metadata => "Metadata",
+        RecycleProof::None => "None",
+    }
+}
+
+/// 失败原因定位（与证据等级分开，避免「判定」一词同时指证据与结论）。
+///
+/// 依据实测事实分档，不做无根据推断：
+/// - shell 返回非 0 / 被取消 / 超时 → 各自独立文案；
+/// - **失败但回收站目录可写** → shell 侧静默降级（令牌 restricting SID 或卷策略）；
+/// - 失败且目录不可写/未知 → 指向令牌不可写或查询不可用，并留给诊断字段继续定位。
+#[must_use]
+pub fn recycle_cause_hint(report: &RecycleAttemptReport) -> &'static str {
+    if report.timed_out {
+        return "shell 调用超时（可能被模态 UI 阻塞）";
+    }
+    if report.operation_hr == SKIPPED_OPERATION_HR {
+        return "专用线程未执行 shell（线程启动失败或未完成）";
+    }
+    if report.operation_hr != 0 {
+        return "SHFileOperationW 返回错误码（见 hr）";
+    }
+    if report.aborted {
+        return "shell 报告操作被取消（fAnyOperationsAborted=1）";
+    }
+    if report.proof.confirmed() {
+        return "已确认进入回收站";
+    }
+    if report.bin_writable == Some(true) {
+        return "回收站目录可写且 shell 返回成功，但未出现 $R/$I 条目：\
+                shell 在此令牌/策略下静默降级为永久删除";
+    }
+    "未确认进入回收站：回收站目录不可写或查询不可用（见令牌与 hr 字段）"
+}
+
+/// 把文件移到系统回收站（Windows：`SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)`）。
+///
+/// **整条链路都在同一个专用 STA 线程里完成**（C6-R2-F1）：`RevertToSelf` 回到进程令牌 →
+/// 采令牌事实 → 回收站目录与写预检（**仅诊断，不再据此跳过 shell**）→ `SHQueryRecycleBinW` 前快照
+/// → `SHFileOperationW` → 后快照 + `$I` 扫描。这样预检、快照、shell 与校验共享同一令牌上下文，
+/// 不会再出现「调用线程套间/令牌不同」造成的自相矛盾。
+///
+/// 预检只写日志、不做门禁：C6-R2-F1 实测过预检 false-negative 会把本可回收的文件回退成永久删除，
+/// 因此判据只由「shell 是否真的建了条目」决定（[`recycle_attempt_confirmed`]）。
+#[cfg(windows)]
+#[must_use]
+pub fn recycle_to_trash(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let outcome = recycle_on_dedicated_sta_thread(path);
+    let report = RecycleAttemptReport {
+        token: outcome.token,
+        caller_apartment: outcome.caller_apartment,
+        worker_init_hr: outcome.worker_init_hr,
+        worker_apartment: outcome.worker_apartment,
+        operation_hr: outcome.operation_hr,
+        aborted: outcome.aborted,
+        bin_dir: outcome.bin_dir,
+        bin_writable: outcome.bin_writable,
+        qbin_hr: outcome.qbin_hr,
+        bin_before: outcome.bin_before,
+        bin_after: outcome.bin_after,
+        metadata_hit: outcome.metadata_hit,
+        source_removed: outcome.source_removed,
+        proof: outcome.proof,
+        timed_out: outcome.timed_out,
+    };
+    eprintln!("{}", report.line());
+    recycle_attempt_confirmed(
+        report.operation_hr,
+        report.aborted,
+        report.source_removed,
+        report.proof,
+    )
+}
+
+/// 非 Windows：无进程内回收站实现（Unix 由 core 的 `gio trash` 负责）。
+#[cfg(not(windows))]
+#[must_use]
+pub fn recycle_to_trash(_path: &Path) -> bool {
+    false
+}
+
+/// 专用 STA 线程完成一次回收站尝试后的全部结果。
+#[cfg(windows)]
+struct RecycleOutcome {
+    token: TokenFacts,
+    caller_apartment: &'static str,
+    worker_init_hr: i32,
+    worker_apartment: &'static str,
+    operation_hr: u32,
+    aborted: bool,
+    bin_dir: Option<String>,
+    bin_writable: Option<bool>,
+    qbin_hr: Option<i32>,
+    bin_before: Option<RecycleBinSnapshot>,
+    bin_after: Option<RecycleBinSnapshot>,
+    metadata_hit: bool,
+    source_removed: bool,
+    proof: RecycleProof,
+    timed_out: bool,
+}
+
+impl RecycleOutcome {
+    /// 线程未运行（启动失败/超时）时的占位结果：HRESULT 一律用「未执行」哨兵，不用 0。
+    #[cfg(windows)]
+    fn not_run(
+        caller_apartment: &'static str,
+        worker_apartment: &'static str,
+        timed_out: bool,
+    ) -> Self {
+        Self {
+            token: TokenFacts::default(),
+            caller_apartment,
+            worker_init_hr: SKIPPED_OPERATION_HR as i32,
+            worker_apartment,
+            operation_hr: SKIPPED_OPERATION_HR,
+            aborted: false,
+            bin_dir: None,
+            bin_writable: None,
+            qbin_hr: None,
+            bin_before: None,
+            bin_after: None,
+            metadata_hit: false,
+            source_removed: false,
+            proof: RecycleProof::None,
+            timed_out,
+        }
+    }
+}
+
+/// 在专用 STA 线程里执行完整回收站流程（超时 30 s；超时按失败处理且不 join）。
+///
+/// 标志说明：`FOF_ALLOWUNDO`（进回收站）+ `FOF_NOCONFIRMATION`（不问用户）+
+/// `FOF_NOERRORUI`（后台进程不弹错误 UI，避免工作线程被模态框卡死）；C6 曾额外加过
+/// `FOF_SILENT`，已按 C7 评审去掉以排除标志差异。`fFlags` 是 16 位
+/// （`FILEOPERATION_FLAGS` 低半部），`FOFX_*` 放不进来。
+#[cfg(windows)]
+fn recycle_on_dedicated_sta_thread(path: &Path) -> RecycleOutcome {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::mpsc;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let caller_apartment = apartment_label_current_thread();
+    let target = path.to_path_buf();
+    let (tx, rx) = mpsc::channel::<RecycleOutcome>();
+    let spawned = std::thread::Builder::new()
+        .name("recycle-sta".to_owned())
+        .spawn(move || {
+            // SAFETY: 本线程内 CoInitializeEx/CoUninitialize 成对；S_OK/S_FALSE 才需要配对。
+            const S_OK: i32 = 0;
+            const S_FALSE: i32 = 1;
+            let init_hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let worker_apartment = apartment_label_current_thread();
+
+            // 统一令牌上下文：先记录是否有 impersonation，再 RevertToSelf 回到进程令牌，
+            // 之后所有探测/快照/shell/校验都在该令牌下发生。
+            let impersonating = thread_impersonating();
+            // SAFETY: 无参调用；成功即线程不再 impersonate。
+            let _reverted = unsafe { windows_sys::Win32::Security::RevertToSelf() } != 0;
+            let token = token_facts(impersonating);
+
+            let bin_dir_path = recycle_bin_dir_of(&target);
+            let bin_dir = bin_dir_path
+                .as_ref()
+                .map(|dir| dir.to_string_lossy().to_string());
+            let bin_writable = bin_dir_path.as_deref().and_then(probe_bin_writable);
+            let volume_root = volume_root_of(&target);
+            let (bin_before, qbin_hr) = match volume_root.as_deref() {
+                Some(root) => query_recycle_bin_with_hr(root),
+                None => (None, None),
+            };
+
+            // 删除前记下大小：`$I` 元数据里有原始大小，用于「按名字 + 大小」二次命中。
+            let size_before = std::fs::metadata(&target)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let started_at = std::time::SystemTime::now();
+
+            let mut from: Vec<u16> = target.as_os_str().encode_wide().collect();
+            from.push(0);
+            from.push(0);
+            let mut operation = SHFILEOPSTRUCTW {
+                hwnd: std::ptr::null_mut(),
+                wFunc: FO_DELETE,
+                pFrom: from.as_ptr(),
+                pTo: std::ptr::null(),
+                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI) as u16,
+                fAnyOperationsAborted: 0,
+                hNameMappings: std::ptr::null_mut(),
+                lpszProgressTitle: std::ptr::null(),
+            };
+            // SAFETY: 结构体字段与 from 缓冲区在调用期间有效；SHFileOperationW 阻塞完成。
+            let result = unsafe { SHFileOperationW(&mut operation) };
+            let aborted = operation.fAnyOperationsAborted != 0;
+            let source_removed = !target.exists();
+
+            // 校验 + `$I` 扫描（`$I` 结果独立于证据等级，始终记录）。
+            let (proof, metadata_hit) = if result == 0 && !aborted {
+                verify_recycled(
+                    &target,
+                    volume_root.as_deref(),
+                    bin_before,
+                    size_before,
+                    started_at,
+                )
+            } else {
+                (RecycleProof::None, false)
+            };
+            let bin_after = volume_root.as_deref().and_then(query_recycle_bin);
+
+            if init_hr == S_OK || init_hr == S_FALSE {
+                // SAFETY: 与上面的 CoInitializeEx 配对。
+                unsafe { CoUninitialize() };
+            }
+            let _ = tx.send(RecycleOutcome {
+                token,
+                caller_apartment,
+                worker_init_hr: init_hr,
+                worker_apartment,
+                operation_hr: result as u32,
+                aborted,
+                bin_dir,
+                bin_writable,
+                qbin_hr,
+                bin_before,
+                bin_after,
+                metadata_hit,
+                source_removed,
+                proof,
+                timed_out: false,
+            });
+        });
+
+    match (spawned, rx.recv_timeout(TIMEOUT)) {
+        (Ok(_handle), Ok(outcome)) => outcome,
+        // 线程未在期限内返回：不 join（可能卡在 shell 模态 UI 上），按失败处理。
+        (Ok(_handle), Err(_)) => RecycleOutcome::not_run(caller_apartment, "TIMEOUT", true),
+        (Err(_), _) => RecycleOutcome::not_run(caller_apartment, "SPAWN-FAILED", false),
+    }
+}
+
+/// 当前线程是否持有 impersonation 令牌（`OpenThreadToken(..., open_as_self=true)`）。
+#[cfg(windows)]
+fn thread_impersonating() -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: token 可写；线程句柄为伪句柄，无需关闭。
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+    if ok != 0 {
+        // SAFETY: token 由 OpenThreadToken 产生，成对关闭。
+        unsafe { CloseHandle(token) };
+        return Some(true);
+    }
+    // 失败通常就是 ERROR_NO_TOKEN（没有 impersonation）；其他错误按未知处理。
+    let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    const ERROR_NO_TOKEN: i32 = 1008;
+    if error == ERROR_NO_TOKEN {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 采集当前（进程）令牌的用户 SID、`TokenIsRestricted`、restricting SID 数、完整性级别。
+#[cfg(windows)]
+fn token_facts(impersonating: Option<bool>) -> TokenFacts {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: token 可写；进程句柄是伪句柄。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return TokenFacts::default();
+    }
+    let facts = TokenFacts {
+        user_sid: token_user_sid(token).unwrap_or_default(),
+        restricted: token_is_restricted(token),
+        restricting_sids: token_restricted_sid_count(token),
+        integrity: token_integrity_label(token),
+        impersonating,
+    };
+    // SAFETY: 与 OpenProcessToken 配对。
+    unsafe { CloseHandle(token) };
+    facts
+}
+
+#[cfg(windows)]
+fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+    let mut size: u32 = 0;
+    // SAFETY: 先取长度；buffer 为空且长度为 0 是文档允许的。
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: buffer 容量与长度一致。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: 成功时 buffer 前缀是 TOKEN_USER。
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    // SAFETY: SID 指向 buffer 内，格式化只读。
+    unsafe { sid_to_string(token_user.User.Sid) }
+}
+
+/// `TokenIsRestricted = 40`（`BOOLEAN`）。
+#[cfg(windows)]
+fn token_is_restricted(token: windows_sys::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows_sys::Win32::Security::GetTokenInformation;
+    const TOKEN_IS_RESTRICTED: i32 = 40;
+    // 注意：BOOLEAN 由 API 按 4 字节写入，缓冲区必须是 4 字节（用 u32 而不是 u8，避免越界写）。
+    let mut value: u32 = 0;
+    let mut size: u32 = 0;
+    // SAFETY: 出参是 4 字节可写缓冲，长度与实际分配一致。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_IS_RESTRICTED,
+            std::ptr::from_mut(&mut value).cast(),
+            4,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(value != 0)
+    }
+}
+
+/// `TokenRestrictedSids = 11`（`TOKEN_GROUPS`：`DWORD GroupCount` + 数组）。
+#[cfg(windows)]
+fn token_restricted_sid_count(token: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows_sys::Win32::Security::GetTokenInformation;
+    const TOKEN_RESTRICTED_SIDS: i32 = 11;
+    let mut size: u32 = 0;
+    // SAFETY: 先取长度。
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_RESTRICTED_SIDS,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: buffer 容量与长度一致；TOKEN_GROUPS 首字段是 GroupCount。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_RESTRICTED_SIDS,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        buffer[0], buffer[1], buffer[2], buffer[3],
+    ]))
+}
+
+/// `TokenIntegrityLevel = 25`（`TOKEN_MANDATORY_LABEL`：`SID_AND_ATTRIBUTES` →
+/// 完整性 SID 的最后一个子授权）。
+#[cfg(windows)]
+fn token_integrity_label(token: windows_sys::Win32::Foundation::HANDLE) -> &'static str {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_MANDATORY_LABEL};
+    const TOKEN_INTEGRITY_LEVEL: i32 = 25;
+    let mut size: u32 = 0;
+    // SAFETY: 先取长度。
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    if size == 0 {
+        return "未知";
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: buffer 容量与长度一致。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return "未知";
+    }
+    // SAFETY: 成功时 buffer 前缀是 TOKEN_MANDATORY_LABEL。
+    let label = unsafe { &*(buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+    // SAFETY: SID 结构在 buffer 内；读最后一个子授权。
+    let rid = unsafe {
+        let base = label.Label.Sid.cast::<u8>();
+        if base.is_null() {
+            return "未知";
+        }
+        let count = *base.add(1) as usize;
+        if count == 0 {
+            return "未知";
+        }
+        let offset = 8 + (count - 1) * 4;
+        u32::from_le_bytes([
+            *base.add(offset),
+            *base.add(offset + 1),
+            *base.add(offset + 2),
+            *base.add(offset + 3),
+        ])
+    };
+    match rid {
+        0x0000 => "Untrusted",
+        0x1000 => "Low",
+        0x2000 => "Medium",
+        0x3000 => "High",
+        0x4000 => "System",
+        0x5000 => "Protected",
+        _ => "其他",
+    }
+}
+
+/// 当前线程的 COM 套间标签（`CoGetApartmentType`）。
+///
+/// `NONE` = 该线程没有初始化 COM；`STA`/`MTA`/`NA`/`MAIN-STA` 来自 `APTTYPE`。
+#[cfg(windows)]
+fn apartment_label_current_thread() -> &'static str {
+    use windows_sys::Win32::System::Com::{
+        CoGetApartmentType, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA,
+    };
+    let mut apartment_type = 0;
+    let mut qualifier = 0;
+    // SAFETY: 两个出参都是可写的局部变量。
+    let hr = unsafe { CoGetApartmentType(&mut apartment_type, &mut qualifier) };
+    if hr != 0 {
+        return "NONE";
+    }
+    match apartment_type {
+        APTTYPE_STA => "STA",
+        APTTYPE_MTA => "MTA",
+        APTTYPE_NA => "NA",
+        APTTYPE_MAINSTA => "MAIN-STA",
+        _ => "OTHER",
+    }
+}
+
+/// 回收站目录 `\<卷\>\$Recycle.Bin\<当前用户 SID\>`。
+#[cfg(windows)]
+fn recycle_bin_dir_of(path: &Path) -> Option<PathBuf> {
+    let volume_root = volume_root_of(path)?;
+    let sid = current_user_sid()?;
+    Some(volume_root.join("$Recycle.Bin").join(sid))
+}
+
+/// 回收站目录写探测（**仅诊断**，不参与决策）：能否在该目录创建并删除临时文件。
+///
+/// C6-R2-F1 的教训：把预检当门禁会在 false-negative 时把本可回收的文件回退成永久删除，
+/// 因此这里只记录事实，判据仍由「shell 是否真的建了条目」决定。
+#[cfg(windows)]
+fn probe_bin_writable(dir: &Path) -> Option<bool> {
+    let probe = dir.join(format!("ffmpegfreeui-rs-rb-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"x") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Some(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// 回收站校验：先看 `SHQueryRecycleBinW` 增量，再看 `$I` 元数据；短暂重试以容忍 shell
+/// 写完文件数据后才落 `$I` 的时间差（总计约 500 ms）。
+#[cfg(windows)]
+fn verify_recycled(
+    path: &Path,
+    volume_root: Option<&Path>,
+    bin_before: Option<RecycleBinSnapshot>,
+    size_before: u64,
+    started_at: std::time::SystemTime,
+) -> (RecycleProof, bool) {
+    const ATTEMPTS: u32 = 10;
+    const INTERVAL: Duration = Duration::from_millis(50);
+    let mut metadata_hit = false;
+    for attempt in 0..ATTEMPTS {
+        let bin_delta =
+            recycle_bin_delta_confirmed(bin_before, volume_root.and_then(query_recycle_bin));
+        if recycle_metadata_matches(path, size_before, started_at) {
+            metadata_hit = true;
+        }
+        if bin_delta {
+            return (RecycleProof::BinDelta, metadata_hit);
+        }
+        if metadata_hit {
+            return (RecycleProof::Metadata, true);
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(INTERVAL);
+        }
+    }
+    (RecycleProof::None, metadata_hit)
+}
+
+/// 在当前用户的回收站目录里找本次删除的 `$I` 元数据。
+#[cfg(windows)]
+fn recycle_metadata_matches(
+    path: &Path,
+    size_before: u64,
+    started_at: std::time::SystemTime,
+) -> bool {
+    let Some(bin_dir) = recycle_bin_dir_of(path) else {
+        return false;
+    };
+    recycle_metadata_matches_in(&bin_dir, path, size_before, started_at)
+}
+
+/// 在指定回收站目录里找本次删除的 `$I` 元数据（目录可注入，便于单测）。
+///
+/// 判据（任一成立即可）：`$I` 里记录的原始路径与本路径相同；或 文件名 + 原始大小都相同
+/// 且删除时间不早于本次操作（`$I` 名与 `$R` 名同源，无法事先知道）。
+#[cfg(windows)]
+fn recycle_metadata_matches_in(
+    bin_dir: &Path,
+    path: &Path,
+    size_before: u64,
+    started_at: std::time::SystemTime,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return false;
+    };
+    let expected_path = path.as_os_str().to_string_lossy().to_string();
+    let expected_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 容忍 shell 侧时间戳精度差：删除时间只要不早于操作前 2 秒即算本次。
+    let not_before = started_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(started_at);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("$I") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 64 * 1024 {
+            continue;
+        }
+        if let Ok(modified) = metadata.modified() {
+            if modified < not_before {
+                continue;
+            }
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Some(original) = decode_recycle_metadata_path(&bytes) else {
+            continue;
+        };
+        if paths_equal_ignoring_case(&original, &expected_path) {
+            return true;
+        }
+        // 元数据里的原始大小在 `$I` 头部第 8..16 字节。
+        let recorded_size = bytes
+            .get(8..16)
+            .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or(u64::MAX);
+        if size_before > 0
+            && recorded_size == size_before
+            && paths_equal_ignoring_case(
+                Path::new(&original)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .as_str(),
+                &expected_name,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 两个路径是否相同（Windows 路径大小写不敏感，忽略末尾分隔符）。
+#[cfg(windows)]
+fn paths_equal_ignoring_case(left: &str, right: &str) -> bool {
+    left.trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(right.trim_end_matches(['\\', '/']))
+}
+
+/// 文件所在卷的根（如 `C:\`）：优先 `GetVolumePathNameW`，失败时退回盘符前缀。
+#[cfg(windows)]
+fn volume_root_of(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: wide 以 NUL 结尾且在调用期间存活；buffer 容量与传入长度一致。
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if ok != 0 {
+        let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+        if length > 0 {
+            let root = String::from_utf16_lossy(&buffer[..length]);
+            if !root.is_empty() {
+                return Some(PathBuf::from(root));
+            }
+        }
+    }
+    // 回退：`C:\dir\file` → `C:\`；UNC/相对路径没有盘符根，返回 None（校验退化为 `$I` 扫描）。
+    let text = path.as_os_str().to_string_lossy().to_string();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Some(PathBuf::from(format!("{}:\\", &text[..1])));
+    }
+    None
+}
+
+/// `SHQueryRecycleBinW` 查询某卷回收站条目数/总字节数；HRESULT 非 0（受限令牌、非本地卷、
+/// shell namespace 不可用）返回 `None`。
+#[cfg(windows)]
+fn query_recycle_bin(volume_root: &Path) -> Option<RecycleBinSnapshot> {
+    query_recycle_bin_with_hr(volume_root).0
+}
+
+/// 同 [`query_recycle_bin`]，额外返回 `SHQueryRecycleBinW` 的 HRESULT（诊断用，C6-R2-F1）。
+#[cfg(windows)]
+fn query_recycle_bin_with_hr(volume_root: &Path) -> (Option<RecycleBinSnapshot>, Option<i32>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+
+    let mut root = volume_root.as_os_str().encode_wide().collect::<Vec<u16>>();
+    root.push(0);
+    let mut info = SHQUERYRBINFO {
+        cbSize: u32::try_from(std::mem::size_of::<SHQUERYRBINFO>()).unwrap_or(0),
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    // SAFETY: root 以 NUL 结尾且在调用期间存活；info 已按文档填写 cbSize。
+    let hr = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+    if hr != 0 {
+        return (None, Some(hr));
+    }
+    (
+        Some(RecycleBinSnapshot {
+            num_items: info.i64NumItems,
+            size: info.i64Size,
+        }),
+        Some(0),
+    )
+}
+
+/// 当前进程令牌的用户 SID 字符串（`S-1-5-21-…`）。
+///
+/// 用 `OpenProcessToken` + `GetTokenInformation(TokenUser)` 而不是
+/// `WindowsIdentity::GetCurrent()`：受限令牌无法被复制，托管 API 在沙箱内会抛
+/// `Invalid token for impersonation`。
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: token 可写；进程句柄为伪句柄，无需关闭。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut size: u32 = 0;
+    // SAFETY: 第一次调用只取所需长度（buffer 为空、长度为 0 是文档允许的）。
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
+    }
+    if size == 0 {
+        // SAFETY: token 由 OpenProcessToken 产生，成对关闭。
+        unsafe { CloseHandle(token) };
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: buffer 容量与传入长度一致；成功时内容是 TOKEN_USER。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    // SAFETY: 与 OpenProcessToken 成对。
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetTokenInformation 成功时 buffer 以前缀形式包含一个 TOKEN_USER。
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    // SAFETY: TokenUser 的 User.Sid 指向 buffer 内的 SID；格式化为字符串只读访问。
+    unsafe { sid_to_string(token_user.User.Sid) }
+}
+
+/// SID → `S-1-…` 字符串（手工格式化，避免依赖 `ConvertSidToStringSidW`）。
+///
+/// # Safety
+///
+/// `sid` 必须指向一个有效期内的合法 SID（`Revision`/`SubAuthorityCount` 可读）。
+#[cfg(windows)]
+unsafe fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    let base = sid.cast::<u8>();
+    let revision = *base;
+    let count = *base.add(1) as usize;
+    if count > 15 {
+        return None;
+    }
+    let authority = (0..6).fold(0u64, |acc, index| {
+        (acc << 8) | u64::from(*base.add(2 + index))
+    });
+    let mut text = format!("S-{revision}-{authority}");
+    for index in 0..count {
+        let offset = 8 + index * 4;
+        let value = u32::from_le_bytes([
+            *base.add(offset),
+            *base.add(offset + 1),
+            *base.add(offset + 2),
+            *base.add(offset + 3),
+        ]);
+        let _ = write!(text, "-{value}");
+    }
+    Some(text)
 }
 
 #[cfg(target_os = "linux")]
@@ -456,7 +1645,8 @@ fn spawn_detached(
     Ok(())
 }
 
-#[cfg(not(unix))]
+/// 非 Unix 且非 Windows 平台（如 wasm/redox）：无原生外壳，退回 `xdg-open`。
+#[cfg(all(not(unix), not(windows)))]
 fn spawn_detached(
     program: &'static str,
     prefix_args: &[&'static str],
@@ -574,6 +1764,31 @@ mod tests {
         );
         assert!(dedupe_paths(&[PathBuf::new()]).is_empty(), "空路径被忽略");
         assert!(batch_directories(&[]).is_empty());
+    }
+
+    /// W-AUD-07：同目录条目必须合并成一次 shell 调用（一个窗口多选），
+    /// 不能每个文件各弹一个资源管理器窗口。
+    #[test]
+    fn group_items_by_parent_merges_same_directory_and_dedupes() {
+        let paths = [
+            PathBuf::from("C:\\输出\\a.mkv"),
+            PathBuf::from("C:\\输出\\b.mkv"),
+            PathBuf::from("C:\\其它\\c.mkv"),
+            PathBuf::from("C:\\输出\\a.mkv"),
+        ];
+        let groups = group_items_by_parent(paths.iter());
+        assert_eq!(groups.len(), 2, "两个父目录 → 两次调用：{groups:?}");
+        assert_eq!(groups[0].0, PathBuf::from("C:\\输出"));
+        assert_eq!(
+            groups[0].1,
+            vec![
+                PathBuf::from("C:\\输出\\a.mkv"),
+                PathBuf::from("C:\\输出\\b.mkv")
+            ],
+            "同一目录的条目合并并去重（保持首次出现顺序）"
+        );
+        assert_eq!(groups[1].0, PathBuf::from("C:\\其它"));
+        assert!(group_items_by_parent([].iter()).is_empty());
     }
 
     #[test]
@@ -743,5 +1958,451 @@ mod tests {
             !outcome.selected.is_empty() || !outcome.opened_dirs.is_empty(),
             "真实桌面应至少成功选中或回退打开目录：{outcome:?}"
         );
+    }
+
+    // ---- 回收站成功判据（C6：不得把「静默永久删除」当成「删除到回收站」） ----
+
+    fn snapshot(num_items: i64, size: i64) -> RecycleBinSnapshot {
+        RecycleBinSnapshot { num_items, size }
+    }
+
+    #[test]
+    fn bin_delta_requires_actual_increase() {
+        assert!(recycle_bin_delta_confirmed(
+            Some(snapshot(52, 1000)),
+            Some(snapshot(53, 1000))
+        ));
+        assert!(recycle_bin_delta_confirmed(
+            Some(snapshot(52, 1000)),
+            Some(snapshot(52, 1786))
+        ));
+        assert!(
+            !recycle_bin_delta_confirmed(Some(snapshot(52, 1000)), Some(snapshot(52, 1000))),
+            "条目数与大小都没变时不得判成功"
+        );
+        assert!(
+            !recycle_bin_delta_confirmed(Some(snapshot(52, 1000)), Some(snapshot(51, 900))),
+            "条目减少（别人清空回收站）不得判成功"
+        );
+    }
+
+    #[test]
+    fn bin_delta_unavailable_is_not_evidence() {
+        // 受限令牌下 SHQueryRecycleBinW 返回 E_ACCESSDENIED；查询不可用不能算成功证据。
+        assert!(!recycle_bin_delta_confirmed(None, Some(snapshot(53, 1000))));
+        assert!(!recycle_bin_delta_confirmed(Some(snapshot(52, 1000)), None));
+        assert!(!recycle_bin_delta_confirmed(None, None));
+    }
+
+    #[test]
+    fn confirmation_requires_all_four_conditions() {
+        assert!(recycle_attempt_confirmed(
+            0,
+            false,
+            true,
+            RecycleProof::BinDelta
+        ));
+        assert!(recycle_attempt_confirmed(
+            0,
+            false,
+            true,
+            RecycleProof::Metadata
+        ));
+        // shell 说成功、文件消失，但回收站没有证据 → 这正是 C6 的静默永久删除。
+        assert!(
+            !recycle_attempt_confirmed(0, false, true, RecycleProof::None),
+            "无回收站证据时不得声称「删除到回收站」"
+        );
+        assert!(!recycle_attempt_confirmed(
+            0,
+            true,
+            true,
+            RecycleProof::BinDelta
+        ));
+        assert!(!recycle_attempt_confirmed(
+            5,
+            false,
+            true,
+            RecycleProof::BinDelta
+        ));
+        assert!(!recycle_attempt_confirmed(
+            0,
+            false,
+            false,
+            RecycleProof::BinDelta
+        ));
+    }
+
+    /// 构造一条 Vista+ 版 `$I` 元数据。
+    fn recycle_metadata(version: u64, size: u64, delete_ticks: u64, path: &str) -> Vec<u8> {
+        let utf16: Vec<u16> = path.encode_utf16().collect();
+        let mut bytes = Vec::with_capacity(28 + utf16.len() * 2);
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&delete_ticks.to_le_bytes());
+        bytes.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        for unit in utf16 {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn decode_recycle_metadata_reads_original_path() {
+        let path = r"C:\Users\Nagat\Project\报废 输入 120s_2026.12.12-15.33.02.mp4";
+        let bytes = recycle_metadata(2, 786_480, 0, path);
+        assert_eq!(decode_recycle_metadata_path(&bytes).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn decode_recycle_metadata_rejects_unsupported_and_truncated() {
+        let path = r"C:\temp\a.mp4";
+        // v1（Win9x/NT4）不解析。
+        assert_eq!(
+            decode_recycle_metadata_path(&recycle_metadata(1, 10, 0, path)),
+            None
+        );
+        // 头部不完整。
+        assert_eq!(decode_recycle_metadata_path(&[0u8; 27]), None);
+        // 声明长度大于实际字节：按可用字节截断，不 panic、不越界。
+        let mut bytes = recycle_metadata(2, 10, 0, path);
+        bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        let decoded = decode_recycle_metadata_path(&bytes).expect("应截断后仍解析");
+        assert!(decoded.starts_with(r"C:\temp\a.mp4"), "实际：{decoded}");
+        // 空路径。
+        assert_eq!(
+            decode_recycle_metadata_path(&recycle_metadata(2, 0, 0, "")),
+            None
+        );
+    }
+
+    // ---- 回收站诊断行（C7 评审 C6-F4 / C6-R2-F1：令牌/套间/HRESULT 必须可记录、可断言） ----
+
+    fn sample_token() -> TokenFacts {
+        TokenFacts {
+            user_sid: "S-1-5-21-4218153329-1656218585-4226591478-1001".to_owned(),
+            restricted: Some(false),
+            restricting_sids: Some(0),
+            integrity: "Medium",
+            impersonating: Some(false),
+        }
+    }
+
+    #[test]
+    fn token_facts_text_covers_all_fields() {
+        let text = sample_token().text();
+        assert!(text.contains("sid=S-1-5-21-4218153329"), "{text}");
+        assert!(text.contains("restricted=否"), "{text}");
+        assert!(text.contains("restricting_sids=0"), "{text}");
+        assert!(text.contains("integrity=Medium"), "{text}");
+        assert!(text.contains("impersonation=否"), "{text}");
+        // 未知值也要能打印，不能 panic 或输出空。
+        let unknown = TokenFacts::default().text();
+        assert!(unknown.contains("sid=未知"), "{unknown}");
+        assert!(unknown.contains("restricted=未知"), "{unknown}");
+        assert!(unknown.contains("restricting_sids=未知"), "{unknown}");
+        assert!(unknown.contains("impersonation=未知"), "{unknown}");
+        // 受限令牌形态。
+        let restricted = TokenFacts {
+            restricted: Some(true),
+            restricting_sids: Some(4),
+            integrity: "Low",
+            impersonating: Some(true),
+            ..sample_token()
+        }
+        .text();
+        assert!(restricted.contains("restricted=是"), "{restricted}");
+        assert!(restricted.contains("restricting_sids=4"), "{restricted}");
+        assert!(restricted.contains("integrity=Low"), "{restricted}");
+        assert!(restricted.contains("impersonation=是"), "{restricted}");
+    }
+
+    #[test]
+    fn attempt_report_line_records_token_apartment_hr_and_snapshots() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: None,
+            qbin_hr: Some(0),
+            caller_apartment: "MTA",
+            worker_init_hr: 0,
+            worker_apartment: "STA",
+            operation_hr: 0,
+            aborted: false,
+            bin_writable: Some(true),
+            bin_before: Some(snapshot(52, 11_428_392_685)),
+            bin_after: Some(snapshot(52, 11_428_392_685)),
+            metadata_hit: false,
+            source_removed: true,
+            proof: RecycleProof::None,
+            timed_out: false,
+        };
+        let line = report.line();
+        // C6-R2-F1：必须先给出产品自身令牌事实。
+        assert!(line.contains("令牌：sid=S-1-5-21-"), "{line}");
+        assert!(line.contains("restricted=否"), "{line}");
+        assert!(line.contains("integrity=Medium"), "{line}");
+        assert!(line.contains("impersonation=否"), "{line}");
+        assert!(line.contains("调用线程套间=MTA"), "{line}");
+        assert!(
+            line.contains("专用线程 CoInitializeEx(STA)=0x00000000"),
+            "{line}"
+        );
+        assert!(line.contains("套间=STA"), "{line}");
+        assert!(line.contains("SHFileOperationW hr=0x00000000"), "{line}");
+        assert!(line.contains("可写=是"), "{line}");
+        assert!(
+            line.contains("SHQueryRecycleBinW hr=0x00000000 52/11428392685→52/11428392685"),
+            "{line}"
+        );
+        // C6-R2-F2：字段名是「证据等级」，取值为枚举名。
+        assert!(line.contains("证据等级=None"), "{line}");
+        assert!(line.contains("$I 扫描=未命中"), "{line}");
+        assert!(
+            line.contains("原因=回收站目录可写且 shell 返回成功"),
+            "{line}"
+        );
+    }
+
+    /// C6-R2-F2：BinDelta 时也必须单独打印 `$I` 扫描结果（旧实现只在 Metadata 才置 true）。
+    #[test]
+    fn bin_delta_report_prints_metadata_scan_separately() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: Some(r"C:\$Recycle.Bin\S-1-5-21-1001".to_owned()),
+            qbin_hr: Some(0),
+            caller_apartment: "MTA",
+            worker_init_hr: 0,
+            worker_apartment: "STA",
+            operation_hr: 0,
+            aborted: false,
+            bin_writable: Some(true),
+            bin_before: Some(snapshot(56, 11_431_538_605)),
+            bin_after: Some(snapshot(57, 11_432_325_085)),
+            metadata_hit: true,
+            source_removed: true,
+            proof: RecycleProof::BinDelta,
+            timed_out: false,
+        };
+        let line = report.line();
+        assert!(line.contains("证据等级=BinDelta"), "{line}");
+        assert!(line.contains("$I 扫描=命中"), "{line}");
+        assert!(line.contains("原因=已确认进入回收站"), "{line}");
+    }
+
+    /// C6-R2-F4：线程未启动时 HRESULT 必须是「未执行」哨兵，不能是 0。
+    #[test]
+    fn not_started_thread_uses_skipped_sentinel() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: None,
+            qbin_hr: None,
+            caller_apartment: "NONE",
+            worker_init_hr: SKIPPED_OPERATION_HR as i32,
+            worker_apartment: "TIMEOUT",
+            operation_hr: SKIPPED_OPERATION_HR,
+            aborted: false,
+            bin_writable: Some(false),
+            bin_before: None,
+            bin_after: None,
+            metadata_hit: false,
+            source_removed: false,
+            proof: RecycleProof::None,
+            timed_out: true,
+        };
+        let line = report.line();
+        assert!(
+            line.contains("专用线程 CoInitializeEx(STA)=未执行"),
+            "未启动必须是「未执行」而不是 0x00000000：{line}"
+        );
+        assert!(line.contains("SHFileOperationW hr=未执行"), "{line}");
+        assert!(line.contains("SHQueryRecycleBinW hr=未查询"), "{line}");
+        assert!(line.contains("回收站目录=未知"), "{line}");
+        assert!(line.contains("超时=true"), "{line}");
+        assert!(line.contains("原因=shell 调用超时"), "{line}");
+        // 哨兵本身与 SKIPPED_OPERATION_HR 一致（i32 -1 ≡ u32::MAX）。
+        assert_eq!(SKIPPED_OPERATION_HR as i32 as u32, SKIPPED_OPERATION_HR);
+    }
+
+    #[test]
+    fn proof_label_and_text_helpers_agree() {
+        assert_eq!(proof_label(RecycleProof::BinDelta), "BinDelta");
+        assert_eq!(proof_label(RecycleProof::Metadata), "Metadata");
+        assert_eq!(proof_label(RecycleProof::None), "None");
+        assert_eq!(hr_text(SKIPPED_OPERATION_HR), "未执行");
+        assert_eq!(hr_text(0), "0x00000000");
+        assert_eq!(hr_text(0x8007_0005), "0x80070005");
+        assert_eq!(snapshot_text(None), "不可用");
+        assert_eq!(snapshot_text(Some(snapshot(3, 9))), "3/9");
+    }
+    /// 预检不可写 / 查询不可用时仍要如实打印事实，但不得再据此跳过 shell（C6-R2-F1）。
+    #[test]
+    fn unsupported_query_and_unwritable_bin_are_reported_not_fatal() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: Some(r"C:\$Recycle.Bin\S-1-5-21-1001".to_owned()),
+            qbin_hr: Some(-2147024891),
+            caller_apartment: "NONE",
+            worker_init_hr: 0,
+            worker_apartment: "STA",
+            operation_hr: 0,
+            aborted: false,
+            bin_writable: Some(false),
+            bin_before: None,
+            bin_after: None,
+            metadata_hit: false,
+            source_removed: true,
+            proof: RecycleProof::None,
+            timed_out: false,
+        };
+        let line = report.line();
+        assert!(
+            line.contains(r"回收站目录=C:\$Recycle.Bin\S-1-5-21-1001"),
+            "{line}"
+        );
+        assert!(line.contains("可写=否"), "{line}");
+        assert!(
+            line.contains("SHQueryRecycleBinW hr=0x80070005 不可用→不可用"),
+            "{line}"
+        );
+        // 关键：shell 已尝试过，原因不得再写「未调用 shell」（C6-R2-F1 的误判就出在这里）。
+        assert!(!line.contains("未调用 shell"), "{line}");
+        assert!(line.contains("证据等级=None"), "{line}");
+    }
+
+    /// C7 评审 C6-F2：「确认阻断点后修正日志原因」——原因必须按实测事实分档。
+    #[test]
+    fn cause_hint_names_the_actual_blocker() {
+        let base =
+            |proof: RecycleProof, operation_hr: u32, writable: Option<bool>| RecycleAttemptReport {
+                token: sample_token(),
+                bin_dir: None,
+                qbin_hr: Some(0),
+                caller_apartment: "MTA",
+                worker_init_hr: 0,
+                worker_apartment: "STA",
+                operation_hr,
+                aborted: false,
+                bin_writable: writable,
+                bin_before: Some(snapshot(52, 1000)),
+                bin_after: Some(snapshot(52, 1000)),
+                metadata_hit: false,
+                source_removed: true,
+                proof,
+                timed_out: false,
+            };
+        // 线程未执行 shell：原因必须是「未执行」档，而不是指向目录可写性。
+        assert!(
+            recycle_cause_hint(&base(RecycleProof::None, SKIPPED_OPERATION_HR, Some(false)))
+                .contains("未执行 shell")
+        );
+        // shell 报错。
+        assert!(recycle_cause_hint(&base(RecycleProof::None, 5, Some(true))).contains("返回错误码"));
+        // 目录可写 + shell 返回 0 + 无条目 = shell 静默降级（C6-F2 的实测形态）。
+        let silently_degraded = recycle_cause_hint(&base(RecycleProof::None, 0, Some(true)));
+        assert!(
+            silently_degraded.contains("静默降级"),
+            "{silently_degraded}"
+        );
+        assert!(silently_degraded.contains("可写"), "{silently_degraded}");
+        // 成功档。
+        assert!(
+            recycle_cause_hint(&base(RecycleProof::BinDelta, 0, Some(true)))
+                .contains("已确认进入回收站")
+        );
+        // 超时档。
+        let mut timed_out = base(RecycleProof::None, 0, Some(true));
+        timed_out.timed_out = true;
+        assert!(recycle_cause_hint(&timed_out).contains("超时"));
+        // 被取消档。
+        let mut aborted = base(RecycleProof::None, 0, Some(true));
+        aborted.aborted = true;
+        assert!(recycle_cause_hint(&aborted).contains("取消"));
+    }
+
+    // ---- 回收站 `$I` 扫描（Windows：注入临时“回收站目录”覆盖正/反向命中） ----
+
+    #[cfg(windows)]
+    fn write_metadata(dir: &std::path::Path, name: &str, size: u64, path: &str) -> PathBuf {
+        let file = dir.join(name);
+        let bytes = recycle_metadata(2, size, 0, path);
+        std::fs::write(&file, bytes).expect("写 $I 元数据");
+        file
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metadata_scan_matches_exact_original_path() {
+        let dir = TempDir::new("rb-exact");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = PathBuf::from(r"C:\输出\报废 输入 120s_2026.12.12-15.33.02.mp4");
+        write_metadata(
+            &bin,
+            "$IAAAAAA.mp4",
+            786_480,
+            r"C:\输出\报废 输入 120s_2026.12.12-15.33.02.mp4",
+        );
+        // 其它条目不应干扰。
+        write_metadata(&bin, "$IBBBBBB.mkv", 1, r"C:\别的\文件.mkv");
+        std::fs::write(bin.join("$RAAAAAA.mp4"), vec![0u8; 16]).unwrap();
+
+        let started_at = std::time::SystemTime::now() - Duration::from_secs(60);
+        assert!(
+            recycle_metadata_matches_in(&bin, &target, 786_480, started_at),
+            "原路径逐字相同必须命中"
+        );
+        // 大小写不敏感（Windows 路径语义）。
+        let upper = PathBuf::from(r"C:\输出\报废 输入 120s_2026.12.12-15.33.02.MP4");
+        assert!(recycle_metadata_matches_in(
+            &bin, &upper, 786_480, started_at
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metadata_scan_matches_name_and_size_and_rejects_stale_entries() {
+        let dir = TempDir::new("rb-name-size");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // 只写「同名 + 同大小」，路径前缀不同（shell 侧可能做 `\\?\` 或规范化）。
+        let entry = write_metadata(&bin, "$ICCCCCC.mp4", 786_480, r"\\?\C:\输出\报废.mp4");
+        let target = PathBuf::from(r"C:\另一个前缀\报废.mp4");
+        let started_at = std::time::SystemTime::now() - Duration::from_secs(60);
+        assert!(
+            recycle_metadata_matches_in(&bin, &target, 786_480, started_at),
+            "同名 + 同大小必须命中（$I 名不可预知）"
+        );
+        // 大小不同则不命中。
+        assert!(!recycle_metadata_matches_in(&bin, &target, 123, started_at));
+
+        // 早于本次操作 2 秒以上的老条目不算本次删除。
+        let stale = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&entry)
+            .expect("打开 $I");
+        file.set_modified(stale).expect("改 mtime");
+        drop(file);
+        assert!(
+            !recycle_metadata_matches_in(&bin, &target, 786_480, std::time::SystemTime::now()),
+            "mtime 早于本次操作的条目不得被当成本次删除"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metadata_scan_tolerates_missing_directory_and_garbage_entries() {
+        let dir = TempDir::new("rb-missing");
+        let target = PathBuf::from(r"C:\输出\报废.mp4");
+        let started_at = std::time::SystemTime::now();
+        assert!(
+            !recycle_metadata_matches_in(&dir.path().join("不存在"), &target, 1, started_at),
+            "目录不存在时必须返回 false（不能 panic）"
+        );
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("$IGARBAG"), [0u8; 3]).unwrap();
+        std::fs::write(bin.join("not-a-metadata.txt"), b"xxxx").unwrap();
+        assert!(!recycle_metadata_matches_in(&bin, &target, 1, started_at));
     }
 }

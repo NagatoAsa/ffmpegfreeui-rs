@@ -721,7 +721,16 @@ fn build_engine_config(
     // 断开任务身份校验端口：Windows 用 PID + 进程创建时间 + 系统启动标识；
     // 其它平台沿用 core 默认实现（Linux `/proc` + `kill`；macOS 等不支持平台恢复时按
     // 「已停止」处理）——注入不改变既有行为。
+    // 处理器核心绑定也走同一端口（Windows `SetProcessAffinityMask` / Linux `sched_setaffinity`）。
     config = config.with_process_control(platform_process_control());
+    // 回收站端口：Windows 用 shell `SHFileOperationW(FOF_ALLOWUNDO)`（W-AUD-02：
+    // 不注入时「删除到回收站」会退化为永久删除）；Linux 留空由 core 用 `gio trash`。
+    #[cfg(windows)]
+    {
+        config = config.with_recycle(std::sync::Arc::new(|path: &std::path::Path| {
+            ffmpegfreeui_rs_platform::paths::recycle_to_trash(path)
+        }));
+    }
     config.ffmpeg = ffmpeg.ffmpeg.clone();
     config.ffprobe = ffmpeg.ffprobe.clone();
     // 3FUI 并发是「索引式」：引擎上限 = clamp（设置 + 1, 1, 10）；
@@ -837,8 +846,12 @@ fn handle_startup_args(
                     let _ = queue_tx.send(QueueCommand::AddPreset {
                         name,
                         input,
+                        // 启动参数没有输出路径：必须声明「自动命名」，由引擎按预设的
+                        // 输出容器/命名规则计算（3FUI `计算输出位置`）。
+                        // 旧实现用 `PathBuf::new() + output_auto_named:false`，导致任务以
+                        // 空输出参数启动、ffmpeg 立即失败（W1/W2 P2 缺陷）。
                         output: PathBuf::new(),
-                        output_auto_named: false,
+                        output_auto_named: true,
                         preset: Box::new(preset_data),
                         allow_auto_start: switches.auto_start.load(Ordering::Relaxed),
                     });
@@ -1001,6 +1014,18 @@ mod tests {
             assert!(identity.start_ticks > 0, "starttime 必须为正");
             assert!(!identity.boot_id.is_empty(), "boot_id 必须非空");
         }
+        // W-AUD-02：Windows 必须注入原生回收站实现，否则「删除到回收站」退化为永久删除。
+        assert_eq!(
+            config.recycle.is_some(),
+            cfg!(windows),
+            "回收站端口应由平台注入（Windows）或留空（Linux 用 gio trash）"
+        );
+        // W-AUD-01：处理器核心绑定必须走平台端口（不再由 core spawn taskset）。
+        assert_eq!(
+            config.process_control.supports_affinity(),
+            cfg!(any(windows, target_os = "linux")),
+            "亲和性能力应与平台实现一致"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1717,6 +1742,114 @@ mod tests {
         );
         let shutdown = runtime2.shutdown_detach();
         assert!(!shutdown.timed_out, "二次退出超时");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows 专项：引擎配置必须注入原生平台能力（W-AUD-01 亲和性 / W-AUD-02 回收站）
+//
+// 上方的 `mod tests` 是 `cfg(all(test, unix))`（依赖 sh/进程组），因此这里单独放
+// Windows 也能跑的接线断言。
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, windows))]
+mod windows_wiring_tests {
+    use super::*;
+    use crate::cli::parse_startup_args;
+
+    #[test]
+    fn build_engine_config_injects_native_recycle_and_affinity() {
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-wiring-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("创建临时数据目录");
+        let paths = DataPaths::from_root(&root);
+        let settings = Settings::default();
+        let ffmpeg = FfmpegPaths {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            ffplay: None,
+        };
+        let config = build_engine_config(&settings, &paths, &ffmpeg);
+
+        // W-AUD-02：不注入时「删除到回收站」会退化为永久删除。
+        assert!(
+            config.recycle.is_some(),
+            "Windows 必须注入原生回收站实现（SHFileOperationW）"
+        );
+        // W-AUD-01：core 不再 spawn taskset，能力必须由平台端口提供。
+        assert!(
+            config.process_control.supports_affinity(),
+            "Windows 必须支持处理器核心绑定（SetProcessAffinityMask）"
+        );
+
+        // 注入的实现必须是可用的原生端口，且**不得谎报**：
+        // 行为级铁证（`$Recycle.Bin` 的 `$I` 元数据命中）在
+        // `crates/platform/tests/recycle_windows.rs` 里断言；这里只做接线层检查。
+        let probe = root.join("回收站 探针.mp4");
+        std::fs::write(&probe, b"x").expect("写临时文件");
+        let recycle = config.recycle.as_ref().expect("回收站端口");
+        let recycled = recycle(&probe);
+        eprintln!(
+            "[wiring] 回收站端口 recycled={recycled}；原路径仍存在={}",
+            probe.exists()
+        );
+        if recycled {
+            assert!(!probe.exists(), "回收站端口声称成功时原路径必须已消失");
+        } else {
+            // 低完整性/受限令牌无法写 `C:\$Recycle.Bin\<SID>` 时 shell32 会静默永久删除，
+            // 端口如实返回 false，由引擎记录「回收站不可用，已回退永久删除」（C6）。
+            // 此时原路径可能已被 shell 删掉，也可能是端口主动放弃——两种都不谎报。
+            eprintln!("[wiring] 回收站端口返回 false：由引擎回退永久删除并如实记录原因");
+        }
+        let _ = std::fs::remove_file(&probe);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// W1/W2 P2：`-i <输入> --preset-file <预设>` 建的队列任务必须声明「输出自动命名」，
+    /// 否则输出路径为空 → 命令行以 `""` 结尾 → ffmpeg 立即失败。
+    #[test]
+    fn startup_preset_task_marks_output_auto_named() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-wiring-startup-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("创建临时数据目录");
+        let paths = DataPaths::from_root(&root);
+        let store = PresetStore::new(paths.preset_dir.clone());
+        let args = parse_startup_args(&[
+            "-i".to_owned(),
+            "C:\\视频\\输入 文件.mkv".to_owned(),
+            "--preset-file".to_owned(),
+            "RTX50 AV1".to_owned(),
+        ]);
+        let (queue_tx, queue_rx) = crossbeam_channel::unbounded();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let settings = Settings::default();
+        let switches = QueueRuntimeSwitches::new(&settings);
+        let warnings = handle_startup_args(&args, &queue_tx, &event_tx, &store, &switches);
+        assert!(warnings.is_empty(), "内置预设不应告警：{warnings:?}");
+
+        match queue_rx.try_recv().expect("启动参数应产生一条队列命令") {
+            QueueCommand::AddPreset {
+                input,
+                output,
+                output_auto_named,
+                ..
+            } => {
+                assert_eq!(input, PathBuf::from("C:\\视频\\输入 文件.mkv"));
+                assert!(
+                    output.as_os_str().is_empty(),
+                    "启动参数不提供输出路径（由引擎按预设命名）"
+                );
+                assert!(
+                    output_auto_named,
+                    "必须声明自动命名，否则空输出会导致 ffmpeg 立即失败"
+                );
+            }
+            other => panic!("期望 AddPreset，实际 {other:?}"),
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }
