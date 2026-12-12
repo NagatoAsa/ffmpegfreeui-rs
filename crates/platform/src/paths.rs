@@ -866,6 +866,7 @@ struct RecycleOutcome {
     timed_out: bool,
 }
 
+#[cfg(windows)]
 impl RecycleOutcome {
     /// 线程未运行（启动失败/超时）时的占位结果：HRESULT 一律用「未执行」哨兵，不用 0。
     #[cfg(windows)]
