@@ -733,12 +733,13 @@ fn set_process_affinity(
         let mut actual: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(pid as libc::pid_t, size, &mut actual) == 0 {
             for core in 0..libc::CPU_SETSIZE {
-                if libc::CPU_ISSET(core as usize, &actual) && (core as u32) < 64 {
-                    if mask & (1u64 << core) == 0 {
-                        return Err(ProcessAffinityError::Other(format!(
-                            "亲和性未完全生效：逻辑核 {core} 仍在允许集合内（期望掩码 {mask:#x}）"
-                        )));
-                    }
+                if libc::CPU_ISSET(core as usize, &actual)
+                    && (core as u32) < 64
+                    && mask & (1u64 << core) == 0
+                {
+                    return Err(ProcessAffinityError::Other(format!(
+                        "亲和性未完全生效：逻辑核 {core} 仍在允许集合内（期望掩码 {mask:#x}）"
+                    )));
                 }
             }
         }
