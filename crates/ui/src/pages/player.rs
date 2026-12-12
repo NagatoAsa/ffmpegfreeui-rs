@@ -1,18 +1,27 @@
-//! 调试播放器页：页面内嵌视频画面 + ffplay 后台音频，不打开任何外部播放器窗口。
+//! 调试播放器页：按 3FUI `Form_v6_调试播放器` 的 849×638 布局，在页面内嵌视频画面 +
+//! ffplay 后台音频。
 //!
-//! - 视频：外部 ffmpeg 子进程把媒体解码为固定 1280×720 RGBA rawvideo，从 stdout 读完整帧
-//!   到「最新帧」槽；本页每帧取最新帧上传 egui 纹理并绘制在页面内，源分辨率/比例由
-//!   `scale` + `pad` 保持；
-//! - 音频：ffplay 以 `-nodisp -vn -autoexit` 在后台播放（无窗口）；未找到 ffplay 时只播放
-//!   画面并提示「无音频（未找到 ffplay）」；
-//! - 控制：顶部「打开播放器 / 停止」+ 可点击/拖动进度条（当前/总时长，读取 ffmpeg stderr
-//!   的 `Duration:`/`time=`）；参数区保留文件路径、入点、预览时长、预览滤镜、音量、循环；
+//! 布局/交互对齐（静态阅读上游 Designer/源码推断，独立实现，不复制代码与文案）：
+//! - 顶部 42 高工具行：左侧「打开」「关闭」两个 80×32 按钮（间距 10），右侧进度条占满
+//!   剩余宽度，显示「当前 / 总时长」并支持点击/拖动跳转；
+//! - 工具行以下全部空间是视频区（无纵向滚动、无状态行、无参数区/说明区）：无画面时居中
+//!   显示空状态提示，播放时把 1280×720 帧按 16:9 等比居中绘制，周边黑底；
+//! - 「打开」用系统文件对话框选择媒体后立即播放；「关闭」停止并清空画面；媒体文件拖入
+//!   本页立即播放（对齐上游 `ModernPanel2_DragDrop`）；进度条跳转通过 `start_seconds`
+//!   从目标位置重新解码；
+//! - 播放参数固定用 [`PlayerOptions`] 默认值（起点 0、全长、无滤镜、不循环、音量 100）。
+//!
+//! 实现：
+//! - 视频：外部 ffmpeg 子进程把媒体解码为固定 1280×720 RGBA rawvideo，从 stdout 读完整
+//!   帧到「最新帧」槽；本页每帧取最新帧上传 egui 纹理；
+//! - 音频：ffplay 以 `-nodisp -vn -autoexit` 在后台播放（无窗口）；ffplay 缺失/失败不影响
+//!   视频画面，启动/播放错误统一走应用通知；
 //! - 生命周期：停止按钮、退出路径的 [`shutdown_player_process`] 与离开本页（看门狗）都会
 //!   终止视频/音频进程；页面状态（含纹理、播放起点）保存在本模块静态区，跨帧复用。
 //!
 //! 路由 id：`player`；不修改 `AppState`/`app.rs`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -20,9 +29,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use ffmpegfreeui_rs_core::queue::progress::parse_time_seconds;
 use ffmpegfreeui_rs_platform::player::{
-    AudioState, PlayerHandle, PlayerOptions, PlayerStatus, FRAME_BYTES, VIDEO_HEIGHT, VIDEO_WIDTH,
+    PlayerHandle, PlayerOptions, PlayerStatus, FRAME_BYTES, VIDEO_HEIGHT, VIDEO_WIDTH,
 };
 
 use crate::events::UiCommand;
@@ -30,17 +38,28 @@ use crate::state::AppState;
 use crate::theme::{self, Theme};
 use crate::widgets;
 
-/// 预览滤镜选项（空 = 只用固定的缩放/补边链）。
-const FILTER_OPTIONS: &[&str] = &[
-    "",
-    "scale=640:-2",
-    "eq=brightness=0.05:contrast=1.1",
-    "hqdn3d=4:3:6:4.5",
-    "fps=10",
-];
-
 /// 3FUI `Form_v6_调试播放器` ClientSize 849×638：内容区限宽对齐，避免横向溢出。
 const MAX_PAGE_WIDTH: f32 = 849.0;
+/// 工具行按钮宽 80（3FUI `MB_打开`/`MB_关闭` Size 80×32）。
+const TOOLBAR_BUTTON_WIDTH: f32 = 80.0;
+/// 工具行按钮间距 10（3FUI `JustEmptyControl` Width 10）。
+const TOOLBAR_BUTTON_GAP: f32 = 10.0;
+/// 工具行底部留白 10（3FUI `Panel2.Padding = (0,0,0,10)`；行高合计 42）。
+const TOOLBAR_BOTTOM_PAD: f32 = 10.0;
+/// 进度条高度 32（与按钮同高，3FUI `ExcellentProgressBar1` Height 32）。
+const PROGRESS_HEIGHT: f32 = 32.0;
+/// 视频区黑底（播放画面周边统一黑底，不随深浅主题变化）。
+const VIDEO_BG: egui::Color32 = egui::Color32::BLACK;
+/// 空状态标题颜色（黑底上的浅灰，深浅主题都清晰）。
+const EMPTY_TITLE_COLOR: egui::Color32 = egui::Color32::from_rgb(232, 232, 232);
+/// 空状态提示颜色。
+const EMPTY_HINT_COLOR: egui::Color32 = egui::Color32::from_rgb(154, 154, 154);
+/// 空状态文案（本实现自有措辞；不照抄上游的「Windows 11 绑定窗口」说明）。
+const EMPTY_TITLE: &str = "未打开视频";
+const EMPTY_HINT: &str = "点击「打开」选择媒体文件，或把文件拖到这里";
+/// 已开始播放但首帧未到时的提示。
+const LOADING_TITLE: &str = "正在加载画面…";
+const LOADING_HINT: &str = "首帧解码完成后会显示在这里";
 /// 播放中的重绘间隔（约 60fps；帧到达时纹理立即更新）。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 /// 离开本页后多久未再渲染就自动停止播放（看门狗轮询间隔见 [`WATCHDOG_TICK`]）。
@@ -63,22 +82,8 @@ static LEAVE_NOTE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// 页面状态（跨帧保存；纹理也保存在这里）。
 struct PlayerPageState {
-    /// 媒体文件路径输入。
-    path_input: String,
-    /// 入点（秒或时间码文本）。
-    in_point: String,
-    /// 预览时长。
-    preview_duration: String,
-    /// 预览滤镜。
-    filter: String,
-    /// 音量（0..=100，传给 ffplay `-volume`）。
-    volume: f64,
-    /// 循环播放。
-    loop_play: bool,
-    /// 最近一次拖入填充的路径（避免每帧重复写输入框）。
-    last_dropped: Option<PathBuf>,
-    /// 最近一次错误。
-    last_error: Option<String>,
+    /// 当前媒体文件（进度条跳转时从同一文件重新解码；不在 UI 上显示）。
+    media: Option<PathBuf>,
     /// 视频纹理（第一帧到达时创建，之后逐帧更新）。
     texture: Option<egui::TextureHandle>,
     /// 最近一次播放器状态快照（播放结束后保留最终位置）。
@@ -92,14 +97,7 @@ struct PlayerPageState {
 impl Default for PlayerPageState {
     fn default() -> Self {
         Self {
-            path_input: String::new(),
-            in_point: String::new(),
-            preview_duration: String::new(),
-            filter: String::new(),
-            volume: 100.0,
-            loop_play: false,
-            last_dropped: None,
-            last_error: None,
+            media: None,
             texture: None,
             status: None,
             playback_start: 0.0,
@@ -165,6 +163,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         page.seek_preview = None;
     }
 
+    // 拖放媒体文件到本页立即播放（对齐 3FUI `ModernPanel2_DragDrop`）。
     let dropped_path: Option<PathBuf> = ui.ctx().input(|input| {
         input
             .raw
@@ -172,14 +171,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             .first()
             .map(|file| file.path().to_path_buf())
     });
-    let capabilities_error = state.capabilities_error.clone();
-
-    if let Some(path) = dropped_path {
-        if page.last_dropped.as_deref() != Some(path.as_path()) {
-            page.path_input = path.to_string_lossy().into_owned();
-            page.last_dropped = Some(path);
-        }
-    }
 
     // 1) 取最新帧、更新纹理；轮询视频进程是否自然结束。
     let mut playback_end = None;
@@ -206,9 +197,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             let detail = status
                 .last_error
                 .unwrap_or_else(|| "ffmpeg 未输出错误详情".to_owned());
-            let text = format!("视频播放异常退出（{}）：{detail}", exit_code_text(end.code));
-            state.error(text.clone());
-            page.last_error = Some(text);
+            state.error(format!(
+                "视频播放异常退出（{}）：{detail}",
+                exit_code_text(end.code)
+            ));
         }
     }
 
@@ -229,179 +221,55 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     };
 
     let mut open_clicked = false;
-    let mut stop_clicked = false;
+    let mut close_clicked = false;
     let mut commit_seek: Option<f64> = None;
 
-    widgets::page_scroll(ui, "player-page", |ui| {
-        ui.set_max_width(ui.available_width().min(MAX_PAGE_WIDTH));
+    // 3FUI `ModernPanel1.Padding=20` 由 CentralPanel 提供；这里只限制内容宽度并取消滚动。
+    // CentralPanel 的 Ui 已按面板宽度展开，`set_max_width` 不会缩小 `available_width`，
+    // 因此工具行/视频区的宽度都由下面显式给出（不再有第二套布局来源）。
+    let content_width = content_width(ui.available_width());
+    ui.set_max_width(content_width);
+    let progress_width = progress_bar_width(content_width);
+    // 工具行内/行间的 10px 间距由下面的 `add_space` 显式给出，避免默认 8px 叠加。
+    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-        // ---- 顶部工具行：打开 / 停止 / 可点击进度条 ----
-        ui.horizontal(|ui| {
-            if widgets::primary_button(ui, "打开播放器").clicked() {
-                open_clicked = true;
-            }
-            ui.add_space(6.0);
-            ui.add_enabled_ui(running, |ui| {
-                if widgets::danger_button(ui, "停止").clicked() {
-                    stop_clicked = true;
-                }
-            });
-            ui.add_space(12.0);
-            match seek_bar(ui, &theme, position, total, page.seek_preview, running) {
-                SeekAction::None => {}
-                SeekAction::Preview(seconds) => page.seek_preview = Some(seconds),
-                SeekAction::Commit(seconds) => commit_seek = Some(seconds),
-            }
-        });
-        ui.add_space(8.0);
-
-        // ---- 内嵌视频画面（无视频时 16:9 空画面 + 提示） ----
-        video_area(ui, &theme, page.texture.as_ref(), running);
-        ui.add_space(6.0);
-
-        // ---- 状态 / 音频 ----
-        ui.horizontal_wrapped(|ui| {
-            if running {
-                widgets::chip(ui, "播放中", theme.running);
-            } else {
-                widgets::chip(ui, "未播放", theme.text_secondary);
-            }
-            match &status.audio {
-                AudioState::Playing => {
-                    widgets::chip(ui, "音频：ffplay 后台播放", theme.completed);
-                }
-                AudioState::Missing => {
-                    widgets::wrapped_label(
-                        ui,
-                        "无音频（未找到 ffplay）",
-                        theme.warning,
-                        theme.font_small,
-                    );
-                }
-                AudioState::Failed(reason) => {
-                    widgets::wrapped_label(
-                        ui,
-                        format!("无音频（ffplay 启动失败：{reason}）"),
-                        theme.warning,
-                        theme.font_small,
-                    );
-                }
-                AudioState::Inactive => {}
-            }
-            if let Some(error) = &page.last_error {
-                widgets::wrapped_label(ui, error, theme.error, theme.font_small);
-            }
-        });
-        if let Some(error) = &capabilities_error {
-            widgets::wrapped_label(
-                ui,
-                format!("ffmpeg 探测异常：{error}"),
-                theme.warning,
-                theme.font_small,
-            );
+    // ---- 顶部工具行（42 高）：打开 / 关闭 / 占满剩余宽度的进度条 ----
+    ui.horizontal(|ui| {
+        if widgets::toolbar_button(ui, "打开", TOOLBAR_BUTTON_WIDTH).clicked() {
+            open_clicked = true;
         }
-        ui.add_space(10.0);
-
-        // ---- 播放参数（对齐 3FUI 调试播放器的参数区） ----
-        widgets::section_title(ui, "播放参数");
-        widgets::labeled_row(
+        ui.add_space(TOOLBAR_BUTTON_GAP);
+        if widgets::toolbar_button(ui, "关闭", TOOLBAR_BUTTON_WIDTH).clicked() {
+            close_clicked = true;
+        }
+        ui.add_space(TOOLBAR_BUTTON_GAP);
+        match seek_bar(
             ui,
-            widgets::RowLabel::new("文件路径")
-                .tooltip("选择后点顶部「打开播放器」；也可把媒体文件拖入本页"),
-            |ui| {
-                widgets::path_field(
-                    ui,
-                    "player-path",
-                    &mut page.path_input,
-                    "选择或拖入媒体文件",
-                    520.0,
-                    widgets::PathPickMode::File,
-                    "选择媒体文件",
-                );
-            },
-        );
-        widgets::labeled_row(
-            ui,
-            widgets::RowLabel::new("入点")
-                .param("-ss")
-                .tooltip("开始位置，如 00:00:05 或 5（秒）；留空 = 从头"),
-            |ui| {
-                widgets::text_field(
-                    ui,
-                    "player-in-point",
-                    &mut page.in_point,
-                    "例如 00:00:05",
-                    180.0,
-                );
-            },
-        );
-        widgets::labeled_row(
-            ui,
-            widgets::RowLabel::new("预览时长")
-                .param("-t")
-                .tooltip("从入点开始播放的时长，单位秒或时间码；留空 = 播放到结尾"),
-            |ui| {
-                widgets::text_field(
-                    ui,
-                    "player-preview-duration",
-                    &mut page.preview_duration,
-                    "秒或时间码，留空 = 全长",
-                    180.0,
-                );
-            },
-        );
-        widgets::labeled_row(
-            ui,
-            widgets::RowLabel::new("预览滤镜")
-                .param("-vf")
-                .tooltip("只影响预览画面，不改变编码参数；随下一次播放/跳转生效"),
-            |ui| {
-                let mut filter = page.filter.clone();
-                let response = widgets::combo_field(
-                    ui,
-                    "player-filter",
-                    &mut filter,
-                    FILTER_OPTIONS,
-                    300.0,
-                    Some("选择预览用的简化滤镜链"),
-                );
-                if response.changed {
-                    page.filter = filter;
-                }
-            },
-        );
-        widgets::labeled_row(
-            ui,
-            widgets::RowLabel::new("音量").tooltip("0–100；随下一次播放/跳转传给 ffplay"),
-            |ui| {
-                widgets::slider_field(ui, "player-volume", &mut page.volume, 0.0..=100.0, "");
-            },
-        );
-        widgets::labeled_row(
-            ui,
-            widgets::RowLabel::new("循环播放").tooltip("循环只影响预览，不影响编码"),
-            |ui| {
-                widgets::switch_field(ui, "player-loop", &mut page.loop_play, "循环");
-            },
-        );
-        ui.add_space(10.0);
-
-        // ---- 说明 ----
-        widgets::section_title(ui, "说明");
-        for line in [
-            "视频由 ffmpeg 解码为 1280×720 RGBA 后在本页绘制，不会打开外部播放器窗口。",
-            "音频由 ffplay 在后台播放（-nodisp，无窗口）；未找到 ffplay 时只播放画面。",
-            "入点/预览时长/滤镜/音量/循环只影响预览；点击或拖动进度条会从目标位置重新解码。",
-            "点「停止」、离开本页或退出程序都会结束视频与音频进程。",
-        ] {
-            widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_body);
+            &theme,
+            progress_width,
+            position,
+            total,
+            page.seek_preview,
+            running,
+        ) {
+            SeekAction::None => {}
+            SeekAction::Preview(seconds) => page.seek_preview = Some(seconds),
+            SeekAction::Commit(seconds) => commit_seek = Some(seconds),
         }
     });
+    ui.add_space(TOOLBAR_BOTTOM_PAD);
 
-    // 3) 响应工具行/进度条操作。
-    if open_clicked {
-        open_playback(state, page);
-    } else if stop_clicked {
+    // ---- 视频区：占满工具行以下的全部可用空间 ----
+    video_area(ui, &theme, page.texture.as_ref(), running, content_width);
+
+    // 3) 响应操作：拖放优先，其次是按钮与进度条。
+    if let Some(path) = dropped_path {
+        open_playback(state, page, &path);
+    } else if open_clicked {
+        if let Some(path) = pick_media_file() {
+            open_playback(state, page, &path);
+        }
+    } else if close_clicked {
         stop_playback(state, page);
     } else if let Some(target) = commit_seek {
         page.seek_preview = None;
@@ -417,53 +285,68 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 // 播放动作
 // ---------------------------------------------------------------------------
 
-fn open_playback(state: &mut AppState, page: &mut PlayerPageState) {
-    match start_playback(state, page, None) {
-        Ok(()) => {
-            let name = PathBuf::from(page.path_input.trim())
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| page.path_input.trim().to_owned());
-            state.info(format!("已打开播放器：{name}"));
-        }
-        Err(message) => {
-            let text = format!("无法打开播放器：{message}");
-            state.error(text.clone());
-            page.last_error = Some(text);
-        }
+/// 内容宽度：不超过 3FUI 客户区 849（页面本身已由 CentralPanel 提供 20 padding）。
+fn content_width(available_width: f32) -> f32 {
+    if available_width.is_finite() {
+        available_width.clamp(1.0, MAX_PAGE_WIDTH)
+    } else {
+        MAX_PAGE_WIDTH
     }
 }
 
+/// 进度条宽度：内容宽度扣掉两个按钮与两段 10px 间距后的剩余宽度。
+fn progress_bar_width(content_width: f32) -> f32 {
+    (content_width - 2.0 * TOOLBAR_BUTTON_WIDTH - 2.0 * TOOLBAR_BUTTON_GAP).max(1.0)
+}
+
+/// 系统文件对话框选择单个媒体文件（用户取消返回 `None`）。
+fn pick_media_file() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("选择媒体文件").pick_file()
+}
+
+/// 选择媒体文件后立即开始播放。
+fn open_playback(state: &mut AppState, page: &mut PlayerPageState, media: &Path) {
+    match start_playback(state, page, media, None) {
+        Ok(()) => state.info(format!("正在播放：{}", media_name(media))),
+        Err(message) => state.error(format!("无法播放 {}：{message}", media_name(media))),
+    }
+}
+
+/// 关闭：停止播放并清空画面。
 fn stop_playback(state: &mut AppState, page: &mut PlayerPageState) {
     let stopped = shutdown_player_process();
+    page.media = None;
     page.texture = None;
     page.status = None;
     page.seek_preview = None;
+    page.playback_start = 0.0;
     if stopped > 0 {
         state.info("已停止播放");
-    } else {
-        state.info("当前没有正在播放的视频");
     }
 }
 
+/// 进度条跳转：从目标位置重新解码同一个媒体文件。
 fn seek_playback(state: &mut AppState, page: &mut PlayerPageState, target: f64) {
-    match start_playback(state, page, Some(target)) {
+    let Some(media) = page.media.clone() else {
+        return;
+    };
+    match start_playback(state, page, &media, Some(target)) {
         Ok(()) => state.info(format!("已定位到 {}", format_play_time(target))),
-        Err(message) => {
-            let text = format!("无法定位到 {}：{message}", format_play_time(target));
-            state.error(text.clone());
-            page.last_error = Some(text);
-        }
+        Err(message) => state.error(format!(
+            "无法定位到 {}：{message}",
+            format_play_time(target)
+        )),
     }
 }
 
-/// 解析参数并启动播放（`start_override` 为进度条跳转的绝对起点）。
+/// 启动播放：`start_override` 是进度条跳转的绝对起点（秒），`None` = 从头播放。
 fn start_playback(
     state: &AppState,
     page: &mut PlayerPageState,
+    media: &Path,
     start_override: Option<f64>,
 ) -> Result<(), String> {
-    let options = build_options(page, start_override)?;
+    let options = build_options(media, start_override);
     if !options.media.is_file() {
         return Err(format!("文件不存在：{}", options.media.display()));
     }
@@ -482,50 +365,29 @@ fn start_playback(
         let mut slot = lock_session();
         *slot = Some(player);
     }
+    page.media = Some(media.to_path_buf());
     page.playback_start = playback_start;
     page.status = Some(status);
     page.seek_preview = None;
-    page.last_error = None;
     spawn_page_leave_watchdog();
     Ok(())
 }
 
-/// 由页面输入构造播放参数（纯逻辑，便于单测）。
-fn build_options(
-    page: &PlayerPageState,
-    start_override: Option<f64>,
-) -> Result<PlayerOptions, String> {
-    let path_text = page.path_input.trim();
-    if path_text.is_empty() {
-        return Err("请先在「文件路径」中填写媒体文件".to_owned());
+/// 播放参数：UI 不再暴露入点/时长/滤镜/音量/循环，统一用 [`PlayerOptions`] 默认值；
+/// 只有进度条跳转通过 `start_seconds` 覆盖起点（纯逻辑，便于单测）。
+fn build_options(media: &Path, start_override: Option<f64>) -> PlayerOptions {
+    let mut options = PlayerOptions::new(media);
+    if let Some(seconds) = start_override {
+        options.start_seconds = seconds.max(0.0);
     }
-    let start_seconds = match start_override {
-        Some(seconds) => seconds.max(0.0),
-        None => parse_optional_time(&page.in_point, "入点")?.unwrap_or(0.0),
-    };
-    let preview_seconds = parse_optional_time(&page.preview_duration, "预览时长")?;
-    let filter = Some(page.filter.trim())
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    Ok(PlayerOptions {
-        media: PathBuf::from(path_text),
-        start_seconds,
-        preview_seconds,
-        filter,
-        loop_play: page.loop_play,
-        volume: page.volume.clamp(0.0, 100.0).round() as u8,
-    })
+    options
 }
 
-/// 空文本 = 未指定；否则按 core 规则解析为秒。
-fn parse_optional_time(text: &str, label: &str) -> Result<Option<f64>, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    parse_time_seconds(text)
-        .map(Some)
-        .ok_or_else(|| format!("{label}格式无效：{text}（示例：00:00:05 或 5）"))
+fn media_name(media: &Path) -> String {
+    media.file_name().map_or_else(
+        || media.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn resolve_ffmpeg(state: &AppState) -> PathBuf {
@@ -642,19 +504,21 @@ enum SeekAction {
     Commit(f64),
 }
 
-/// 可点击/拖动的进度条：显示「当前 / 总时长」，返回拖拽预览或提交的跳转位置。
+/// 可点击/拖动的进度条：占满工具行剩余宽度，显示「当前 / 总时长」。
 fn seek_bar(
     ui: &mut egui::Ui,
     theme: &Theme,
+    width: f32,
     position: f64,
     total: f64,
     preview: Option<f64>,
     active: bool,
 ) -> SeekAction {
-    let height = theme.button_height.max(28.0);
-    let width = ui.available_width().max(120.0);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+    let width = width.max(1.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, PROGRESS_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
     let known_total = total.is_finite() && total > 0.0;
     let shown = preview.unwrap_or(position);
     let ratio = if known_total {
@@ -722,58 +586,71 @@ fn seek_ratio(rect: egui::Rect, x: f32) -> f64 {
     f64::from(((x - rect.left()) / rect.width()).clamp(0.0, 1.0))
 }
 
-/// 16:9 内嵌视频区域：有纹理时绘制画面，否则绘制空画面与提示。
+/// 把 1280×720 画面按比例居中放进视频区（周边留黑底，不拉伸变形）。
+fn fit_video_rect(stage: egui::Rect, frame: egui::Vec2) -> egui::Rect {
+    if stage.width() <= 0.0
+        || stage.height() <= 0.0
+        || frame.x <= 0.0
+        || frame.y <= 0.0
+        || !stage.width().is_finite()
+        || !stage.height().is_finite()
+    {
+        return stage;
+    }
+    let scale = (stage.width() / frame.x).min(stage.height() / frame.y);
+    egui::Rect::from_center_size(stage.center(), frame * scale)
+}
+
+/// 视频区：占满工具行以下的全部可用空间；有纹理时等比居中绘制，否则显示空状态提示。
 fn video_area(
     ui: &mut egui::Ui,
     theme: &Theme,
     texture: Option<&egui::TextureHandle>,
     running: bool,
+    width: f32,
 ) {
-    let width = ui.available_width().clamp(160.0, MAX_PAGE_WIDTH);
-    let size = egui::vec2(width, width * 9.0 / 16.0);
-    let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+    let width = width.max(1.0);
+    let available_height = ui.available_height();
+    let height = if available_height.is_finite() {
+        available_height.max(1.0)
+    } else {
+        360.0
+    };
+    let (response, painter) = ui.allocate_painter(egui::vec2(width, height), egui::Sense::hover());
     let rect = response.rect;
-    painter.rect_filled(rect, theme.corner_lg(), theme.bg);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, VIDEO_BG);
     match texture {
         Some(texture) => {
+            let target = fit_video_rect(rect, egui::vec2(VIDEO_WIDTH as f32, VIDEO_HEIGHT as f32));
             painter.image(
                 texture.id(),
-                rect,
+                target,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
         }
         None => {
             let (title, hint) = if running {
-                ("正在加载视频帧…", "首帧解码完成后会显示在页面内")
+                (LOADING_TITLE, LOADING_HINT)
             } else {
-                (
-                    "未打开视频",
-                    "点击「打开播放器」选择媒体文件，或将文件拖入本页",
-                )
+                (EMPTY_TITLE, EMPTY_HINT)
             };
             painter.text(
                 rect.center() - egui::vec2(0.0, 14.0),
                 egui::Align2::CENTER_CENTER,
                 title,
                 egui::FontId::proportional(theme.font_title),
-                theme.text_secondary,
+                EMPTY_TITLE_COLOR,
             );
             painter.text(
                 rect.center() + egui::vec2(0.0, 16.0),
                 egui::Align2::CENTER_CENTER,
                 hint,
                 egui::FontId::proportional(theme.font_small),
-                theme.text_weak,
+                EMPTY_HINT_COLOR,
             );
         }
     }
-    painter.rect_stroke(
-        rect,
-        theme.corner_lg(),
-        egui::Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
-    );
 }
 
 /// 秒 → `MM:SS` / `HH:MM:SS`（负数/非有限值按 0 处理）。
@@ -840,7 +717,18 @@ mod tests {
         texts
     }
 
-    fn render_headless(state: &mut AppState) -> Vec<String> {
+    fn default_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        }
+    }
+
+    /// 重置页面状态后按给定输入渲染一帧，返回本帧绘制的文本。
+    fn render_with_input(state: &mut AppState, input: egui::RawInput) -> Vec<String> {
         let _guard = lock_page_tests();
         let _ = shutdown_player_process();
         {
@@ -848,13 +736,6 @@ mod tests {
             *page = PlayerPageState::default();
         }
         let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1200.0),
-            )),
-            ..egui::RawInput::default()
-        };
         let (tx, _rx) = std::sync::mpsc::channel::<UiCommand>();
         let mut output = ctx.run_ui(input, |ui| render(state, ui, &tx));
         let texts = collect_texts(&output);
@@ -862,35 +743,64 @@ mod tests {
         texts
     }
 
+    fn render_headless(state: &mut AppState) -> Vec<String> {
+        render_with_input(state, default_input())
+    }
+
     #[test]
-    fn empty_state_renders_16_9_canvas_controls_and_params() {
+    fn empty_state_shows_only_toolbar_and_black_stage() {
         let mut state = test_state("empty");
         let texts = render_headless(&mut state);
         assert!(!has_session(), "空状态不应有播放会话");
-        for expected in [
-            "未打开视频",
-            "打开播放器",
-            "停止",
+
+        // 页面只应有：打开、关闭、进度条（00:00 / --:--）与空状态提示。
+        let actual: std::collections::BTreeSet<String> = texts
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let expected: std::collections::BTreeSet<String> =
+            ["打开", "关闭", "00:00 / --:--", EMPTY_TITLE, EMPTY_HINT]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(actual, expected, "空状态只应保留工具行与空状态提示");
+
+        // 自造参数/说明/状态与上游绑定窗口提示都不应出现。
+        let joined = actual.iter().cloned().collect::<Vec<_>>().join("\n");
+        for forbidden in [
             "文件路径",
             "入点",
             "预览时长",
             "预览滤镜",
             "音量",
-            "循环播放",
+            "循环",
+            "播放参数",
+            "说明",
+            "播放中",
+            "未播放",
+            "探测异常",
+            "Windows 11",
+            "绑定窗口",
+            "1280×720",
+            "16:9",
         ] {
             assert!(
-                texts
-                    .iter()
-                    .any(|text| text == expected || text.contains(expected)),
-                "缺少「{expected}」：{texts:?}"
+                !joined.contains(forbidden),
+                "不应出现「{forbidden}」：{joined}"
             );
         }
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("1280×720") || text.contains("16:9")),
-            "空状态应有内嵌画面说明：{texts:?}"
-        );
+    }
+
+    #[test]
+    fn content_width_is_capped_at_3fui_client_size() {
+        assert!((content_width(1600.0) - MAX_PAGE_WIDTH).abs() < f32::EPSILON);
+        assert!((content_width(MAX_PAGE_WIDTH) - MAX_PAGE_WIDTH).abs() < f32::EPSILON);
+        assert!((content_width(500.0) - 500.0).abs() < f32::EPSILON);
+        assert!((content_width(0.0) - 1.0).abs() < f32::EPSILON);
+        // 进度条 = 849 - 80 - 10 - 80 - 10 = 669（3FUI Panel2 的 180..809 区间）。
+        assert!((progress_bar_width(MAX_PAGE_WIDTH) - 669.0).abs() < f32::EPSILON);
+        assert!((progress_bar_width(500.0) - 320.0).abs() < f32::EPSILON);
+        assert!((progress_bar_width(100.0) - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -904,57 +814,41 @@ mod tests {
     }
 
     #[test]
-    fn options_parse_in_point_duration_filter_volume_and_loop() {
-        let mut page = PlayerPageState {
-            path_input: "/tmp/输入 媒体.mp4".to_owned(),
-            in_point: "00:00:05".to_owned(),
-            preview_duration: "10".to_owned(),
-            filter: "fps=10".to_owned(),
-            volume: 150.0,
-            loop_play: true,
-            ..PlayerPageState::default()
-        };
-
-        let options = build_options(&page, None).expect("参数应有效");
-        assert_eq!(options.media, PathBuf::from("/tmp/输入 媒体.mp4"));
-        assert!((options.start_seconds - 5.0).abs() < 1e-6);
-        assert_eq!(options.preview_seconds, Some(10.0));
-        assert_eq!(options.filter.as_deref(), Some("fps=10"));
+    fn player_options_default_to_full_length_without_filters() {
+        let media = Path::new("/tmp/输入 媒体.mp4");
+        let options = build_options(media, None);
+        assert_eq!(options.media, PathBuf::from(media));
+        assert_eq!(options.start_seconds, 0.0);
+        assert_eq!(options.preview_seconds, None);
+        assert_eq!(options.filter, None);
+        assert!(!options.loop_play);
         assert_eq!(options.volume, 100);
-        assert!(options.loop_play);
 
-        // 进度条跳转覆盖入点，但不改动入点输入框。
-        let seek = build_options(&page, Some(42.5)).expect("跳转参数应有效");
+        // 进度条跳转只覆盖起点，其它参数保持默认。
+        let seek = build_options(media, Some(42.5));
         assert!((seek.start_seconds - 42.5).abs() < 1e-6);
-
-        // 空入点/空时长 = 未指定；空滤镜 = None。
-        page.in_point.clear();
-        page.preview_duration.clear();
-        page.filter.clear();
-        page.volume = 0.0;
-        let defaults = build_options(&page, None).expect("空可选参数应有效");
-        assert_eq!(defaults.start_seconds, 0.0);
-        assert_eq!(defaults.preview_seconds, None);
-        assert_eq!(defaults.filter, None);
-        assert_eq!(defaults.volume, 0);
+        assert_eq!(seek.preview_seconds, None);
+        assert_eq!(seek.filter, None);
+        assert!(!seek.loop_play);
+        assert_eq!(seek.volume, 100);
+        // 负数起点钳到 0。
+        assert_eq!(build_options(media, Some(-3.0)).start_seconds, 0.0);
     }
 
     #[test]
-    fn invalid_in_point_duration_and_empty_path_are_rejected() {
-        let mut page = PlayerPageState {
-            path_input: "/tmp/a.mp4".to_owned(),
-            in_point: "abc".to_owned(),
-            ..PlayerPageState::default()
-        };
-        assert!(build_options(&page, None).is_err());
-
-        page.in_point.clear();
-        page.preview_duration = "-5".to_owned();
-        assert!(build_options(&page, None).is_err(), "负数时长应被拒绝");
-
-        page.preview_duration.clear();
-        page.path_input = "   ".to_owned();
-        assert!(build_options(&page, None).is_err(), "空路径应被拒绝");
+    fn missing_media_file_is_rejected_without_starting_session() {
+        let _guard = lock_page_tests();
+        let state = test_state("missing");
+        let mut page = PlayerPageState::default();
+        let result = start_playback(
+            &state,
+            &mut page,
+            Path::new("/nonexistent/ffmpegfreeui-rs-player.mp4"),
+            None,
+        );
+        assert!(result.is_err(), "不存在的媒体文件应被拒绝");
+        assert!(!has_session(), "被拒绝时不应启动播放会话");
+        assert_eq!(page.media, None);
     }
 
     #[test]
@@ -965,6 +859,23 @@ mod tests {
         assert!((seek_ratio(rect, 200.0) - 1.0).abs() < 1e-9);
         assert!((seek_ratio(rect, -50.0) - 0.0).abs() < 1e-9);
         assert!((seek_ratio(rect, 999.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn video_frame_is_letterboxed_without_distortion() {
+        let stage = egui::Rect::from_min_size(egui::pos2(20.0, 60.0), egui::vec2(800.0, 600.0));
+        let frame = egui::vec2(1280.0, 720.0);
+        let fitted = fit_video_rect(stage, frame);
+        assert!((fitted.width() - 800.0).abs() < 0.5);
+        assert!((fitted.height() - 450.0).abs() < 0.5);
+        assert!((fitted.center() - stage.center()).length() < 0.01);
+        assert!((fitted.width() / fitted.height() - 16.0 / 9.0).abs() < 1e-3);
+
+        // 高而窄的视频区按高度适配。
+        let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
+        let fitted = fit_video_rect(tall, frame);
+        assert!((fitted.height() - 225.0).abs() < 0.01);
+        assert!((fitted.width() - 400.0).abs() < 0.01);
     }
 
     #[test]
@@ -992,6 +903,7 @@ mod tests {
         let Some(media) = std::env::var_os("FFMPEGFREEUI_RS_REAL_MEDIA") else {
             panic!("请设置 FFMPEGFREEUI_RS_REAL_MEDIA");
         };
+        let media = PathBuf::from(media);
         let ffmpeg = std::env::var_os("FFMPEGFREEUI_RS_FFMPEG")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
@@ -1009,14 +921,7 @@ mod tests {
         {
             let mut page = page_state();
             *page = PlayerPageState::default();
-            page.path_input = media.to_string_lossy().into_owned();
-            page.in_point = "1".to_owned();
-            page.preview_duration = "10".to_owned();
-            page.volume = 40.0;
-        }
-        {
-            let mut page = page_state();
-            start_playback(&state, &mut page, None).expect("真实播放应能启动");
+            start_playback(&state, &mut page, &media, None).expect("真实播放应能启动");
         }
         assert!(has_session());
 
@@ -1090,9 +995,8 @@ mod tests {
         {
             let mut page = page_state();
             *page = PlayerPageState::default();
-            page.path_input = media.to_string_lossy().into_owned();
             mark_page_render();
-            start_playback(&state, &mut page, None).expect("fake 播放应能启动");
+            start_playback(&state, &mut page, &media, None).expect("fake 播放应能启动");
         }
         assert!(has_session(), "启动后应有播放会话");
 
@@ -1112,8 +1016,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 拖放媒体文件到页面立即开始播放（对齐 3FUI `ModernPanel2_DragDrop`）。
+    #[cfg(unix)]
+    #[test]
+    fn dropping_media_file_starts_playback_immediately() {
+        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Debug)]
+        struct DroppedPath(PathBuf);
+
+        impl egui::DroppedFile for DroppedPath {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-player-drop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let script = dir.join("fake-ffmpeg.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").expect("写入 fake 脚本失败");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("脚本元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("设置脚本可执行位失败");
+        let media = dir.join("拖入 媒体.mp4");
+        std::fs::write(&media, b"fake-media").expect("写入 fake 媒体失败");
+
+        let mut state = test_state("drop");
+        state.ffmpeg_paths = Some(FfmpegPaths {
+            ffmpeg: script.clone(),
+            ffprobe: script,
+            ffplay: Some(dir.join("missing-ffplay")),
+        });
+        let mut input = default_input();
+        input
+            .dropped_files
+            .push(std::sync::Arc::new(DroppedPath(media.clone())));
+        let _texts = render_with_input(&mut state, input);
+
+        assert!(has_session(), "拖入媒体文件后应立即开始播放");
+        {
+            let page = page_state();
+            assert_eq!(page.media.as_deref(), Some(media.as_path()));
+        }
+        assert_eq!(shutdown_player_process(), 1, "应停止一个播放会话");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn shutdown_player_process_is_idempotent_without_session() {
+        let _guard = lock_page_tests();
         assert_eq!(shutdown_player_process(), 0);
         assert_eq!(shutdown_player_process(), 0);
         assert!(!has_session());
