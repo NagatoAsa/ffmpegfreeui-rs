@@ -2577,9 +2577,11 @@ impl EngineState {
         let Some(preset) = task.preset.as_ref() else {
             return Err("任务缺少预设与命令行，无法生成执行计划".to_owned());
         };
-        // 输出为空：ffmpeg 会以空参数结尾启动并立刻失败（"output":""），
-        // 因此在启动前就明确报错（3FUI 同样拒绝空输出位置）。
-        if task.output.as_os_str().is_empty() {
+        // 输出为空：仅「正常使用输出文件」才必须拒绝（ffmpeg 会以空参数结尾立即失败）。
+        // 3FUI 的「不附加输出 / 声明丢弃输出」允许空路径，plan 会按对应语义生成命令。
+        if task.output.as_os_str().is_empty()
+            && preset.output_file_param_usage == crate::preset::OutputFileParamUsage::Normal
+        {
             return Err(
                 "输出路径为空：请检查预设的输出容器/命名规则，或在队列中手动指定输出文件"
                     .to_owned(),
