@@ -520,21 +520,48 @@ pub struct RecycleBinSnapshot {
 /// `\<卷\>\$Recycle.Bin\<用户 SID\>` 里创建 `$R`/`$I` 条目时（低完整性/受限令牌、
 /// 卷不支持回收站、条目超过配额等），shell32 会**静默降级为永久删除，仍返回 0**
 /// 且 `fAnyOperationsAborted = 0`。
+///
+/// 证据分级（只有 [`RecycleProof::Metadata`] 是单文件专属证据）：
+/// - `Metadata`：回收站 `$I` 元数据命中**本次文件**（原路径相同，或文件名 + 大小 +
+///   删除时间窗口相同）。这是唯一可以确认「本文件进了回收站」的证据。
+/// - `BinDelta`：只能是**整卷**回收站条目数/字节数增量，**不是**本文件专属证据——
+///   并发删除的其它文件也会产生同样的增量。它仅用于诊断（日志里说明「有增量但
+///   没有本文件的 `$I` 命中」），**不得单独判成功**。
+/// - `None`：没有可复核证据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecycleProof {
-    /// `SHQueryRecycleBinW` 前后快照显示该卷回收站条目数或总字节数增加。
+    /// 仅整卷回收站条目/字节增量：诊断用，**不证明本文件进入回收站**。
     BinDelta,
-    /// 回收站 `$I` 元数据里找到本次删除的原路径（文件系统级证据）。
+    /// 回收站 `$I` 元数据命中本次删除（文件系统级、单文件专属证据）。
     Metadata,
     /// 没有任何可复核证据：不能声称「删除到回收站」。
     None,
 }
 
 impl RecycleProof {
-    /// 是否是「确实进了回收站」的正向证据。
+    /// 是否是「本文件确实进了回收站」的正向证据。
+    ///
+    /// 只有 `$I` 单文件元数据命中才算确认；仅整卷增量（[`RecycleProof::BinDelta`]）
+    /// 不构成成功证据。
     #[must_use]
     pub fn confirmed(self) -> bool {
-        matches!(self, Self::BinDelta | Self::Metadata)
+        matches!(self, Self::Metadata)
+    }
+}
+
+/// 由「`$I` 是否命中本次文件」与「整卷回收站是否有增量」推导证据等级。
+///
+/// `$I` 命中优先且唯一可确认；仅整卷增量只能降级为诊断等级 `BinDelta`。
+/// 该函数是纯逻辑，便于跨平台单测验证回收站证据的优先级。
+#[cfg(any(windows, test))]
+#[must_use]
+fn recycle_proof_from_evidence(metadata_hit: bool, bin_delta: bool) -> RecycleProof {
+    if metadata_hit {
+        RecycleProof::Metadata
+    } else if bin_delta {
+        RecycleProof::BinDelta
+    } else {
+        RecycleProof::None
     }
 }
 
@@ -555,10 +582,12 @@ pub fn recycle_bin_delta_confirmed(
     }
 }
 
-/// 回收站删除的最终判定：shell 报告成功、源路径确实消失、且回收站侧有独立证据，三者缺一不可。
+/// 回收站删除的最终判定：shell 报告成功、源路径确实消失、且 `$I` 单文件元数据命中，
+/// 三者缺一不可。
 ///
 /// 这是「日志不得谎报『删除到回收站』」的唯一出口：任一条件不成立就返回 `false`，
-/// 由调用方回退永久删除并如实记录。
+/// 由调用方回退永久删除并如实记录。仅整卷回收站增量（`BinDelta`）**不算**证据：
+/// 并发删除的其它文件也会让整卷计数增加。
 #[must_use]
 pub fn recycle_attempt_confirmed(
     operation_result: u32,
@@ -655,11 +684,90 @@ impl TokenFacts {
     }
 }
 
+/// 专用 STA 线程未能正常返回结果时的中止原因（诊断字段）。
+///
+/// 旧实现把 `recv_timeout` 的所有 `Err(_)` 都当超时：工作线程 panic 导致通道
+/// `Disconnected` 时会被误报成「超时」。这里把「真正超时」与「线程已结束（panic /
+/// 提前退出）」分开记录，原因文案不得把 panic 写成超时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecycleAbort {
+    /// 线程正常返回了结果。
+    #[default]
+    NotAborted,
+    /// `recv_timeout` 超时：线程在期限内没有返回（可能卡在 shell 模态 UI），按失败处理且不 join。
+    Timeout,
+    /// 工作线程无法创建（`std::thread::Builder::spawn` 失败），shell 未执行。
+    SpawnFailed,
+    /// 通道在超时前断开（`Disconnected`）且 `join` 确认线程 panic；**不是**超时。
+    WorkerPanicked,
+    /// 通道在超时前断开，但 `join` 显示线程正常退出却没有发送结果（不应发生）。
+    WorkerExited,
+}
+
+/// 中止原因标签（诊断行用）。
+#[must_use]
+pub fn abort_label(abort: RecycleAbort) -> &'static str {
+    match abort {
+        RecycleAbort::NotAborted => "无",
+        RecycleAbort::Timeout => "超时",
+        RecycleAbort::SpawnFailed => "线程创建失败",
+        RecycleAbort::WorkerPanicked => "工作线程 panic",
+        RecycleAbort::WorkerExited => "工作线程提前退出",
+    }
+}
+
+/// 把 `recv_timeout` 的失败分支映射为中止原因（决定「超时」还是「线程已结束」）。
+///
+/// `Disconnected` 表示发送端已随工作线程结束而丢弃；线程此时已终止，`join` 的结果
+/// 决定是 panic（`worker_panicked = true`）还是正常退出但没有结果。该函数是纯逻辑，
+/// 便于跨平台单测证明两种情形不会被混同。
+#[cfg(any(windows, test))]
+#[must_use]
+fn abort_from_recv_error(
+    error: std::sync::mpsc::RecvTimeoutError,
+    worker_panicked: bool,
+) -> RecycleAbort {
+    match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => RecycleAbort::Timeout,
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            if worker_panicked {
+                RecycleAbort::WorkerPanicked
+            } else {
+                RecycleAbort::WorkerExited
+            }
+        }
+    }
+}
+
+/// 线程 panic 载荷 → 单行、限长的诊断文本（保持 [`RecycleAttemptReport::line`] 不含换行）。
+#[cfg(any(windows, test))]
+#[must_use]
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let text = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "（无文本 panic 信息）".to_owned()
+    };
+    let mut sanitized: String = text
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .take(160)
+        .collect();
+    sanitized = sanitized.trim().to_owned();
+    if sanitized.is_empty() {
+        "（空 panic 信息）".to_owned()
+    } else {
+        sanitized
+    }
+}
+
 /// 一次回收站尝试的可复核诊断快照。
 ///
 /// 每次尝试都往 stderr 写一行 [`RecycleAttemptReport::line`]：令牌事实、调用线程套间、
 /// 专用 STA 线程的 `CoInitializeEx` HRESULT/套间、`SHFileOperationW` 返回值、回收站目录与可写性、
-/// `SHQueryRecycleBinW` 前后快照、`$I` 扫描结果、证据等级与原因。
+/// `SHQueryRecycleBinW` 前后快照、`$I` 扫描结果、中止原因、证据等级与原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecycleAttemptReport {
     /// 产品进程/线程令牌事实。
@@ -685,14 +793,16 @@ pub struct RecycleAttemptReport {
     pub bin_before: Option<RecycleBinSnapshot>,
     /// `SHQueryRecycleBinW` 后快照。
     pub bin_after: Option<RecycleBinSnapshot>,
-    /// `$I` 元数据扫描是否命中本次原路径（**独立于证据等级**，BinDelta 时也照实打印）。
+    /// `$I` 元数据扫描是否命中本次原路径（**独立于证据等级**，仅整卷增量时也照实打印）。
     pub metadata_hit: bool,
     /// 原路径是否已消失。
     pub source_removed: bool,
-    /// 最终证据等级。
+    /// 最终证据等级（只有 `Metadata` 可确认成功）。
     pub proof: RecycleProof,
-    /// 专用线程是否超时（例如 shell 弹了模态 UI 无法返回）。
-    pub timed_out: bool,
+    /// 专用 STA 线程的中止原因：区分「真正超时」与「线程 panic/提前退出」。
+    pub abort: RecycleAbort,
+    /// 线程 panic 的文本信息（仅 `abort = WorkerPanicked` 时可能非空）。
+    pub worker_panic: Option<String>,
 }
 
 /// `SHFileOperationW` 未执行时的占位 HRESULT（线程未启动/超时/启动失败）。
@@ -702,11 +812,16 @@ impl RecycleAttemptReport {
     /// 单行诊断（写 stderr；不含换行）。
     #[must_use]
     pub fn line(&self) -> String {
+        let panic = self
+            .worker_panic
+            .as_deref()
+            .map(|text| format!("（panic 信息={text}）"))
+            .unwrap_or_default();
         format!(
             "[ffmpegfreeui-rs][回收站诊断] 令牌：{}；调用线程套间={}；\
              专用线程 CoInitializeEx(STA)={} 套间={}；回收站目录={} 可写={}；\
              SHQueryRecycleBinW hr={} {}→{}；SHFileOperationW hr={} aborted={}；\
-             $I 扫描={}；原路径消失={}；超时={}；证据等级={}；原因={}",
+             $I 扫描={}；原路径消失={}；中止原因={}{}；证据等级={}；原因={}",
             self.token.text(),
             self.caller_apartment,
             hr_text(self.worker_init_hr as u32),
@@ -731,7 +846,8 @@ impl RecycleAttemptReport {
                 "未命中"
             },
             self.source_removed,
-            self.timed_out,
+            abort_label(self.abort),
+            panic,
             proof_label(self.proof),
             recycle_cause_hint(self),
         )
@@ -757,12 +873,15 @@ pub fn snapshot_text(snapshot: Option<RecycleBinSnapshot>) -> String {
     }
 }
 
-/// 证据等级标签（诊断字段统一为 `BinDelta`/`Metadata`/`None`）。
+/// 证据等级标签（诊断字段）。
+///
+/// `BinDelta` 明确标注「仅整卷」，提醒读日志的人它不是本文件专属证据；
+/// 只有 `Metadata` 是单文件命中、可确认成功。
 #[must_use]
 pub fn proof_label(proof: RecycleProof) -> &'static str {
     match proof {
-        RecycleProof::BinDelta => "BinDelta",
-        RecycleProof::Metadata => "Metadata",
+        RecycleProof::BinDelta => "BinDelta(仅整卷)",
+        RecycleProof::Metadata => "Metadata(本文件 $I 命中)",
         RecycleProof::None => "None",
     }
 }
@@ -770,13 +889,27 @@ pub fn proof_label(proof: RecycleProof) -> &'static str {
 /// 失败原因定位（与证据等级分开，避免「判定」一词同时指证据与结论）。
 ///
 /// 依据实测事实分档，不做无根据推断：
-/// - shell 返回非 0 / 被取消 / 超时 → 各自独立文案；
+/// - 线程超时 / 线程 panic / 线程创建失败 → 各自独立文案（panic 不得写成超时）；
+/// - shell 返回非 0 / 被取消 → 各自独立文案；
 /// - **失败但回收站目录可写** → shell 侧静默降级（令牌 restricting SID 或卷策略）；
+/// - **仅有整卷增量、没有本文件 `$I` 命中** → 增量可能来自并发删除，不能当成功；
 /// - 失败且目录不可写/未知 → 指向令牌不可写或查询不可用，并留给诊断字段继续定位。
 #[must_use]
 pub fn recycle_cause_hint(report: &RecycleAttemptReport) -> &'static str {
-    if report.timed_out {
-        return "shell 调用超时（可能被模态 UI 阻塞）";
+    match report.abort {
+        RecycleAbort::Timeout => {
+            return "shell 调用超时（专用线程期限内未返回，可能被模态 UI 阻塞）";
+        }
+        RecycleAbort::WorkerPanicked => {
+            return "专用 STA 线程 panic 退出（不是超时；见 panic 信息与 stderr）";
+        }
+        RecycleAbort::SpawnFailed => {
+            return "专用 STA 线程创建失败（shell 未执行）";
+        }
+        RecycleAbort::WorkerExited => {
+            return "专用 STA 线程提前退出且未返回结果（shell 未执行）";
+        }
+        RecycleAbort::NotAborted => {}
     }
     if report.operation_hr == SKIPPED_OPERATION_HR {
         return "专用线程未执行 shell（线程启动失败或未完成）";
@@ -788,10 +921,14 @@ pub fn recycle_cause_hint(report: &RecycleAttemptReport) -> &'static str {
         return "shell 报告操作被取消（fAnyOperationsAborted=1）";
     }
     if report.proof.confirmed() {
-        return "已确认进入回收站";
+        return "已确认进入回收站（$I 元数据命中本次文件）";
+    }
+    if report.proof == RecycleProof::BinDelta {
+        return "整卷回收站条目/字节有增量，但未命中本次文件的 $I 元数据：\
+                增量可能来自并发删除的其它文件，不能证明本文件进入回收站";
     }
     if report.bin_writable == Some(true) {
-        return "回收站目录可写且 shell 返回成功，但未出现 $R/$I 条目：\
+        return "回收站目录可写且 shell 返回成功，但未出现本文件的 $R/$I 条目：\
                 shell 在此令牌/策略下静默降级为永久删除";
     }
     "未确认进入回收站：回收站目录不可写或查询不可用（见令牌与 hr 字段）"
@@ -805,7 +942,8 @@ pub fn recycle_cause_hint(report: &RecycleAttemptReport) -> &'static str {
 /// 不会再出现「调用线程套间/令牌不同」造成的自相矛盾。
 ///
 /// 预检只写日志、不做门禁：实测过预检 false-negative 会把本可回收的文件回退成永久删除，
-/// 因此判据只由「shell 是否真的建了条目」决定（[`recycle_attempt_confirmed`]）。
+/// 因此判据只由「`$I` 元数据是否命中本次文件」决定（[`recycle_attempt_confirmed`]）；
+/// 整卷回收站增量只作诊断，不单独构成成功证据。
 #[cfg(windows)]
 #[must_use]
 pub fn recycle_to_trash(path: &Path) -> bool {
@@ -828,7 +966,8 @@ pub fn recycle_to_trash(path: &Path) -> bool {
         metadata_hit: outcome.metadata_hit,
         source_removed: outcome.source_removed,
         proof: outcome.proof,
-        timed_out: outcome.timed_out,
+        abort: outcome.abort,
+        worker_panic: outcome.worker_panic,
     };
     eprintln!("{}", report.line());
     recycle_attempt_confirmed(
@@ -863,17 +1002,19 @@ struct RecycleOutcome {
     metadata_hit: bool,
     source_removed: bool,
     proof: RecycleProof,
-    timed_out: bool,
+    abort: RecycleAbort,
+    worker_panic: Option<String>,
 }
 
 #[cfg(windows)]
 impl RecycleOutcome {
-    /// 线程未运行（启动失败/超时）时的占位结果：HRESULT 一律用「未执行」哨兵，不用 0。
+    /// 线程未运行（启动失败/超时/panic/提前退出）时的占位结果：HRESULT 一律用「未执行」哨兵，不用 0。
     #[cfg(windows)]
     fn not_run(
         caller_apartment: &'static str,
         worker_apartment: &'static str,
-        timed_out: bool,
+        abort: RecycleAbort,
+        worker_panic: Option<String>,
     ) -> Self {
         Self {
             token: TokenFacts::default(),
@@ -890,12 +1031,17 @@ impl RecycleOutcome {
             metadata_hit: false,
             source_removed: false,
             proof: RecycleProof::None,
-            timed_out,
+            abort,
+            worker_panic,
         }
     }
 }
 
 /// 在专用 STA 线程里执行完整回收站流程（超时 30 s；超时按失败处理且不 join）。
+///
+/// 结果通道区分两种失败：`Timeout`（线程仍在跑，可能卡在 shell 模态 UI）与
+/// `Disconnected`（线程已结束：join 后区分 panic 与正常退出但没有结果）。两者在
+/// [`RecycleAbort`]、诊断行与原因文案中分别记录，不会把 panic 写成「超时」。
 ///
 /// 标志说明：`FOF_ALLOWUNDO`（进回收站）+ `FOF_NOCONFIRMATION`（不问用户）+
 /// `FOF_NOERRORUI`（后台进程不弹错误 UI，避免工作线程被模态框卡死）；曾额外加过
@@ -1006,15 +1152,46 @@ fn recycle_on_dedicated_sta_thread(path: &Path) -> RecycleOutcome {
                 metadata_hit,
                 source_removed,
                 proof,
-                timed_out: false,
+                abort: RecycleAbort::NotAborted,
+                worker_panic: None,
             });
         });
 
-    match (spawned, rx.recv_timeout(TIMEOUT)) {
-        (Ok(_handle), Ok(outcome)) => outcome,
-        // 线程未在期限内返回：不 join（可能卡在 shell 模态 UI 上），按失败处理。
-        (Ok(_handle), Err(_)) => RecycleOutcome::not_run(caller_apartment, "TIMEOUT", true),
-        (Err(_), _) => RecycleOutcome::not_run(caller_apartment, "SPAWN-FAILED", false),
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(_) => {
+            return RecycleOutcome::not_run(
+                caller_apartment,
+                "SPAWN-FAILED",
+                RecycleAbort::SpawnFailed,
+                None,
+            );
+        }
+    };
+    match rx.recv_timeout(TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // 真正的超时：线程仍在跑（可能卡在 shell 模态 UI），不 join，按失败处理。
+            RecycleOutcome::not_run(caller_apartment, "TIMEOUT", RecycleAbort::Timeout, None)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            // 通道断开 = 发送端已随工作线程结束而丢弃，线程此时已终止；join 会立即返回，
+            // 用它区分「线程 panic」与「正常退出但没有发送结果」——两者都不是超时。
+            match handle.join() {
+                Ok(()) => RecycleOutcome::not_run(
+                    caller_apartment,
+                    "EXITED",
+                    abort_from_recv_error(mpsc::RecvTimeoutError::Disconnected, false),
+                    None,
+                ),
+                Err(payload) => RecycleOutcome::not_run(
+                    caller_apartment,
+                    "PANICKED",
+                    abort_from_recv_error(mpsc::RecvTimeoutError::Disconnected, true),
+                    Some(panic_payload_text(payload.as_ref())),
+                ),
+            }
+        }
     }
 }
 
@@ -1067,6 +1244,124 @@ fn token_facts(impersonating: Option<bool>) -> TokenFacts {
     facts
 }
 
+/// SID 固定头长度：`Revision`(1) + `SubAuthorityCount`(1) + `IdentifierAuthority`(6)。
+#[cfg(any(windows, test))]
+const SID_HEADER_LEN: usize = 8;
+
+/// `SID_MAX_SUB_AUTHORITIES`（`winnt.h`）：一个 SID 最多 15 个子授权。
+#[cfg(any(windows, test))]
+const SID_MAX_SUB_AUTHORITIES: usize = 15;
+
+/// 校验 SID 缓冲区并返回其声明总长度（固定头 + 子授权）。
+///
+/// 以下任一情况返回 `None`，调用方据此输出「未知」，**不得继续读**：
+/// 空缓冲区、不足固定头、`SubAuthorityCount` 超过 [`SID_MAX_SUB_AUTHORITIES`]、
+/// 或声明长度超过实际可用字节（截断）。读取全部走安全切片下标，不 panic、不越界。
+#[cfg(any(windows, test))]
+#[must_use]
+fn sid_declared_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < SID_HEADER_LEN {
+        return None;
+    }
+    let count = usize::from(bytes[1]);
+    if count > SID_MAX_SUB_AUTHORITIES {
+        return None;
+    }
+    // count <= 15，`SID_HEADER_LEN + count * 4` 不会溢出。
+    let declared = SID_HEADER_LEN + count * 4;
+    if declared > bytes.len() {
+        return None;
+    }
+    Some(declared)
+}
+
+/// 读取 SID 的最后一个子授权（完整性级别 RID 用）。
+///
+/// 无子授权（`SubAuthorityCount = 0`）或缓冲区非法/截断时返回 `None`。
+#[cfg(any(windows, test))]
+#[must_use]
+fn sid_last_sub_authority(bytes: &[u8]) -> Option<u32> {
+    let declared = sid_declared_len(bytes)?;
+    let count = usize::from(bytes[1]);
+    if count == 0 {
+        return None;
+    }
+    let offset = declared - 4;
+    Some(u32::from_le_bytes(
+        bytes[offset..offset + 4].try_into().ok()?,
+    ))
+}
+
+/// SID 字节 → `S-1-…` 字符串（纯 helper，可在任意平台单测）。
+///
+/// 缓冲区非法/截断时返回 `None`（显示为「未知」），绝不按声明的
+/// `SubAuthorityCount` 越界读。
+#[cfg(any(windows, test))]
+#[must_use]
+fn sid_bytes_to_string(bytes: &[u8]) -> Option<String> {
+    let declared = sid_declared_len(bytes)?;
+    let revision = bytes[0];
+    let authority = bytes[2..SID_HEADER_LEN]
+        .iter()
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    let count = usize::from(bytes[1]);
+    debug_assert_eq!(SID_HEADER_LEN + count * 4, declared);
+    let mut text = format!("S-{revision}-{authority}");
+    for index in 0..count {
+        let offset = SID_HEADER_LEN + index * 4;
+        let value = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+        let _ = write!(text, "-{value}");
+    }
+    Some(text)
+}
+
+/// 完整性级别 RID → 标签（`TokenIntegrityLevel` SID 的最后一个子授权）。
+#[cfg(any(windows, test))]
+#[must_use]
+fn integrity_label_from_rid(rid: u32) -> &'static str {
+    match rid {
+        0x0000 => "Untrusted",
+        0x1000 => "Low",
+        0x2000 => "Medium",
+        0x3000 => "High",
+        0x4000 => "System",
+        0x5000 => "Protected",
+        _ => "其他",
+    }
+}
+
+/// 从 `GetTokenInformation` 的输出缓冲区里取出 SID 字节切片。
+///
+/// `TOKEN_USER` 与 `TOKEN_MANDATORY_LABEL` 的首字段都是 `SID_AND_ATTRIBUTES`，其 `Sid`
+/// 指针指向同一缓冲区。这里显式校验：缓冲区至少容纳结构体（`header_len`）、SID 指针非空、
+/// SID 落在结构体之后且在缓冲区内、SID 声明的长度不越过缓冲区末尾；任一不满足返回 `None`。
+/// 校验通过后返回从 SID 起始处到缓冲区末尾的只读切片，后续读取全部由
+/// [`sid_declared_len`] 约束。
+#[cfg(any(windows, test))]
+fn sid_slice_from_token_buffer(buffer: &[u8], header_len: usize) -> Option<&[u8]> {
+    if buffer.len() < header_len {
+        return None;
+    }
+    // SAFETY: 已确认 buffer.len() >= header_len，且 TOKEN_USER / TOKEN_MANDATORY_LABEL 的
+    // 首字段都是 `SID_AND_ATTRIBUTES.Sid`（指针）。`read_unaligned` 允许 buffer 未按指针对齐；
+    // 读取范围严格限制在已校验的 header_len 内。
+    let sid_ptr = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<*const u8>()) };
+    if sid_ptr.is_null() {
+        return None;
+    }
+    let buffer_start = buffer.as_ptr() as usize;
+    let sid_start = sid_ptr as usize;
+    let offset = sid_start.checked_sub(buffer_start)?;
+    // SID 必须位于结构体之后、缓冲区之内；越界（含指向其它分配）一律拒绝。
+    if offset < header_len || offset >= buffer.len() {
+        return None;
+    }
+    let sid_bytes = &buffer[offset..];
+    // 校验 SID 自身声明的长度不超出缓冲区末尾。
+    sid_declared_len(sid_bytes)?;
+    Some(sid_bytes)
+}
+
 #[cfg(windows)]
 fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
@@ -1078,7 +1373,7 @@ fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<Strin
         return None;
     }
     let mut buffer = vec![0u8; size as usize];
-    // SAFETY: buffer 容量与长度一致。
+    // SAFETY: buffer 容量与长度一致；成功时 API 在缓冲区写入 TOKEN_USER（含 SID）。
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -1091,10 +1386,9 @@ fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<Strin
     if ok == 0 {
         return None;
     }
-    // SAFETY: 成功时 buffer 前缀是 TOKEN_USER。
-    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
-    // SAFETY: SID 指向 buffer 内，格式化只读。
-    unsafe { sid_to_string(token_user.User.Sid) }
+    // 读取前校验缓冲区长度与 SID 指针偏移；非法返回 None（不按未校验指针读 SID）。
+    let sid_bytes = sid_slice_from_token_buffer(&buffer, std::mem::size_of::<TOKEN_USER>())?;
+    sid_bytes_to_string(sid_bytes)
 }
 
 /// `TokenIsRestricted = 40`（`BOOLEAN`）。
@@ -1155,6 +1449,10 @@ fn token_restricted_sid_count(token: windows_sys::Win32::Foundation::HANDLE) -> 
     if ok == 0 {
         return None;
     }
+    // 防御：TOKEN_GROUPS 首字段是 DWORD GroupCount；成功返回至少应写入 4 字节。
+    if buffer.len() < 4 {
+        return None;
+    }
     Some(u32::from_le_bytes([
         buffer[0], buffer[1], buffer[2], buffer[3],
     ]))
@@ -1181,7 +1479,7 @@ fn token_integrity_label(token: windows_sys::Win32::Foundation::HANDLE) -> &'sta
         return "未知";
     }
     let mut buffer = vec![0u8; size as usize];
-    // SAFETY: buffer 容量与长度一致。
+    // SAFETY: buffer 容量与长度一致；成功时 API 在缓冲区写入 TOKEN_MANDATORY_LABEL（含 SID）。
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -1194,35 +1492,16 @@ fn token_integrity_label(token: windows_sys::Win32::Foundation::HANDLE) -> &'sta
     if ok == 0 {
         return "未知";
     }
-    // SAFETY: 成功时 buffer 前缀是 TOKEN_MANDATORY_LABEL。
-    let label = unsafe { &*(buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
-    // SAFETY: SID 结构在 buffer 内；读最后一个子授权。
-    let rid = unsafe {
-        let base = label.Label.Sid.cast::<u8>();
-        if base.is_null() {
-            return "未知";
-        }
-        let count = *base.add(1) as usize;
-        if count == 0 {
-            return "未知";
-        }
-        let offset = 8 + (count - 1) * 4;
-        u32::from_le_bytes([
-            *base.add(offset),
-            *base.add(offset + 1),
-            *base.add(offset + 2),
-            *base.add(offset + 3),
-        ])
+    // 读取前校验结构体长度、SID 指针偏移与 SID 声明长度；非法一律「未知」。
+    let Some(sid_bytes) =
+        sid_slice_from_token_buffer(&buffer, std::mem::size_of::<TOKEN_MANDATORY_LABEL>())
+    else {
+        return "未知";
     };
-    match rid {
-        0x0000 => "Untrusted",
-        0x1000 => "Low",
-        0x2000 => "Medium",
-        0x3000 => "High",
-        0x4000 => "System",
-        0x5000 => "Protected",
-        _ => "其他",
-    }
+    let Some(rid) = sid_last_sub_authority(sid_bytes) else {
+        return "未知";
+    };
+    integrity_label_from_rid(rid)
 }
 
 /// 当前线程的 COM 套间标签（`CoGetApartmentType`）。
@@ -1274,8 +1553,19 @@ fn probe_bin_writable(dir: &Path) -> Option<bool> {
     }
 }
 
-/// 回收站校验：先看 `SHQueryRecycleBinW` 增量，再看 `$I` 元数据；短暂重试以容忍 shell
-/// 写完文件数据后才落 `$I` 的时间差（总计约 500 ms）。
+/// `$I` 元数据扫描的重试次数：shell 先把文件数据落到 `$R`，`$I` 可能稍晚出现。
+#[cfg(any(windows, test))]
+const RECYCLE_VERIFY_ATTEMPTS: u32 = 10;
+
+/// `$I` 元数据扫描的重试间隔（10 × 50 ms ≈ 500 ms 总预算）。
+#[cfg(any(windows, test))]
+const RECYCLE_VERIFY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 回收站校验：以回收站 `$I` 元数据是否命中**本次文件**为准；短暂重试以容忍 shell
+/// 写完文件数据后才落 `$I` 的时间差（10 × 50 ms，总计约 500 ms）。
+///
+/// 整卷 `SHQueryRecycleBinW` 增量只在最后作为诊断等级（`BinDelta`）记录：它不是本文件
+/// 专属证据，并发删除的其它文件也会让整卷计数增加，因此**不能**据此提前判成功。
 #[cfg(windows)]
 fn verify_recycled(
     path: &Path,
@@ -1284,26 +1574,23 @@ fn verify_recycled(
     size_before: u64,
     started_at: std::time::SystemTime,
 ) -> (RecycleProof, bool) {
-    const ATTEMPTS: u32 = 10;
-    const INTERVAL: Duration = Duration::from_millis(50);
     let mut metadata_hit = false;
-    for attempt in 0..ATTEMPTS {
-        let bin_delta =
-            recycle_bin_delta_confirmed(bin_before, volume_root.and_then(query_recycle_bin));
+    for attempt in 0..RECYCLE_VERIFY_ATTEMPTS {
         if recycle_metadata_matches(path, size_before, started_at) {
             metadata_hit = true;
+            break;
         }
-        if bin_delta {
-            return (RecycleProof::BinDelta, metadata_hit);
-        }
-        if metadata_hit {
-            return (RecycleProof::Metadata, true);
-        }
-        if attempt + 1 < ATTEMPTS {
-            std::thread::sleep(INTERVAL);
+        if attempt + 1 < RECYCLE_VERIFY_ATTEMPTS {
+            std::thread::sleep(RECYCLE_VERIFY_INTERVAL);
         }
     }
-    (RecycleProof::None, metadata_hit)
+    // 只有 `$I` 命中才可能返回 Metadata；仅整卷增量降级为诊断等级 BinDelta。
+    let bin_delta =
+        recycle_bin_delta_confirmed(bin_before, volume_root.and_then(query_recycle_bin));
+    (
+        recycle_proof_from_evidence(metadata_hit, bin_delta),
+        metadata_hit,
+    )
 }
 
 /// 在当前用户的回收站目录里找本次删除的 `$I` 元数据。
@@ -1505,43 +1792,9 @@ fn current_user_sid() -> Option<String> {
     if ok == 0 {
         return None;
     }
-    // SAFETY: GetTokenInformation 成功时 buffer 以前缀形式包含一个 TOKEN_USER。
-    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
-    // SAFETY: TokenUser 的 User.Sid 指向 buffer 内的 SID；格式化为字符串只读访问。
-    unsafe { sid_to_string(token_user.User.Sid) }
-}
-
-/// SID → `S-1-…` 字符串（手工格式化，避免依赖 `ConvertSidToStringSidW`）。
-///
-/// # Safety
-///
-/// `sid` 必须指向一个有效期内的合法 SID（`Revision`/`SubAuthorityCount` 可读）。
-#[cfg(windows)]
-unsafe fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String> {
-    if sid.is_null() {
-        return None;
-    }
-    let base = sid.cast::<u8>();
-    let revision = *base;
-    let count = *base.add(1) as usize;
-    if count > 15 {
-        return None;
-    }
-    let authority = (0..6).fold(0u64, |acc, index| {
-        (acc << 8) | u64::from(*base.add(2 + index))
-    });
-    let mut text = format!("S-{revision}-{authority}");
-    for index in 0..count {
-        let offset = 8 + index * 4;
-        let value = u32::from_le_bytes([
-            *base.add(offset),
-            *base.add(offset + 1),
-            *base.add(offset + 2),
-            *base.add(offset + 3),
-        ]);
-        let _ = write!(text, "-{value}");
-    }
-    Some(text)
+    // 读取前校验缓冲区长度与 SID 指针偏移；非法返回 None（不按未校验指针读 SID）。
+    let sid_bytes = sid_slice_from_token_buffer(&buffer, std::mem::size_of::<TOKEN_USER>())?;
+    sid_bytes_to_string(sid_bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -1997,42 +2250,82 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_requires_all_four_conditions() {
-        assert!(recycle_attempt_confirmed(
-            0,
-            false,
-            true,
-            RecycleProof::BinDelta
-        ));
+    fn confirmation_requires_metadata_and_shell_success_and_source_removed() {
+        // 唯一成功形态：shell 成功 + 源消失 + `$I` 单文件元数据命中。
         assert!(recycle_attempt_confirmed(
             0,
             false,
             true,
             RecycleProof::Metadata
         ));
+        // 仅整卷 BinDelta：并发删除的其它文件也会产生同样增量，不得单独判成功。
+        assert!(
+            !recycle_attempt_confirmed(0, false, true, RecycleProof::BinDelta),
+            "仅整卷 BinDelta 不是本文件专属证据，不得声称「删除到回收站」"
+        );
         // shell 说成功、文件消失，但回收站没有证据 → 这正是「静默永久删除」。
         assert!(
             !recycle_attempt_confirmed(0, false, true, RecycleProof::None),
             "无回收站证据时不得声称「删除到回收站」"
         );
+        // 其余条件缺一不可。
         assert!(!recycle_attempt_confirmed(
             0,
             true,
             true,
-            RecycleProof::BinDelta
+            RecycleProof::Metadata
         ));
         assert!(!recycle_attempt_confirmed(
             5,
             false,
             true,
-            RecycleProof::BinDelta
+            RecycleProof::Metadata
         ));
         assert!(!recycle_attempt_confirmed(
             0,
             false,
             false,
-            RecycleProof::BinDelta
+            RecycleProof::Metadata
         ));
+    }
+
+    /// 回收站单文件证据：`$I` 命中优先且唯一可确认；仅整卷增量只能降级为诊断等级。
+    #[test]
+    fn evidence_priority_requires_single_file_metadata() {
+        assert_eq!(
+            recycle_proof_from_evidence(true, true),
+            RecycleProof::Metadata,
+            "$I 命中优先于整卷增量"
+        );
+        assert_eq!(
+            recycle_proof_from_evidence(true, false),
+            RecycleProof::Metadata
+        );
+        assert_eq!(
+            recycle_proof_from_evidence(false, true),
+            RecycleProof::BinDelta,
+            "没有 $I 命中时，整卷增量只能降级为诊断等级"
+        );
+        assert_eq!(
+            recycle_proof_from_evidence(false, false),
+            RecycleProof::None
+        );
+        assert!(recycle_proof_from_evidence(true, false).confirmed());
+        assert!(
+            !recycle_proof_from_evidence(false, true).confirmed(),
+            "BinDelta-only 不得确认成功"
+        );
+    }
+
+    /// 回收站单文件证据：保留 10 × 50 ms（约 500 ms）的 `$I` 写入时间差重试预算。
+    #[test]
+    fn metadata_scan_retry_budget_stays_500ms() {
+        assert_eq!(RECYCLE_VERIFY_ATTEMPTS, 10);
+        assert_eq!(RECYCLE_VERIFY_INTERVAL, Duration::from_millis(50));
+        assert_eq!(
+            RECYCLE_VERIFY_INTERVAL * RECYCLE_VERIFY_ATTEMPTS,
+            Duration::from_millis(500)
+        );
     }
 
     /// 构造一条 Vista+ 版 `$I` 元数据。
@@ -2074,6 +2367,142 @@ mod tests {
         // 空路径。
         assert_eq!(
             decode_recycle_metadata_path(&recycle_metadata(2, 0, 0, "")),
+            None
+        );
+    }
+
+    // ---- SID 读取边界（纯 helper，Linux 也可单测） ----
+
+    /// 构造 SID 字节缓冲：`Revision` + `SubAuthorityCount` + 6 字节 authority + 子授权。
+    fn sid_bytes(revision: u8, authority: [u8; 6], sub_authorities: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SID_HEADER_LEN + sub_authorities.len() * 4);
+        bytes.push(revision);
+        bytes.push(u8::try_from(sub_authorities.len()).expect("子授权数应能放进 u8"));
+        bytes.extend_from_slice(&authority);
+        for value in sub_authorities {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn sid_helpers_reject_empty_and_truncated_buffers_without_panic() {
+        // 合法用户 SID：S-1-5-21-4218153329-1656218585-4226591478-1001。
+        let valid = sid_bytes(
+            1,
+            [0, 0, 0, 0, 0, 5],
+            &[21, 4_218_153_329, 1_656_218_585, 4_226_591_478, 1001],
+        );
+        assert_eq!(valid.len(), SID_HEADER_LEN + 5 * 4);
+        assert_eq!(sid_declared_len(&valid), Some(valid.len()));
+        assert_eq!(
+            sid_bytes_to_string(&valid).as_deref(),
+            Some("S-1-5-21-4218153329-1656218585-4226591478-1001")
+        );
+        assert_eq!(sid_last_sub_authority(&valid), Some(1001));
+
+        // 空缓冲：所有 helper 都返回 None（不 panic、不越界读）。
+        assert_eq!(sid_declared_len(&[]), None);
+        assert_eq!(sid_last_sub_authority(&[]), None);
+        assert_eq!(sid_bytes_to_string(&[]), None);
+
+        // 任意长度截断（0..len）都必须安全返回 None。
+        for len in 0..valid.len() {
+            let truncated = &valid[..len];
+            assert_eq!(sid_declared_len(truncated), None, "截断到 {len} 字节");
+            assert_eq!(sid_last_sub_authority(truncated), None, "截断到 {len} 字节");
+            assert_eq!(sid_bytes_to_string(truncated), None, "截断到 {len} 字节");
+        }
+
+        // 合法 SID 后有多余字节：只读声明长度，不影响解析。
+        let mut with_extra = valid.clone();
+        with_extra.extend_from_slice(&[0xAA; 8]);
+        assert_eq!(
+            sid_bytes_to_string(&with_extra),
+            sid_bytes_to_string(&valid)
+        );
+        assert_eq!(sid_last_sub_authority(&with_extra), Some(1001));
+
+        // 子授权数为 0：字符串可格式化，但「最后一个子授权」必须为 None。
+        let no_sub = sid_bytes(1, [0, 0, 0, 0, 0, 5], &[]);
+        assert_eq!(sid_bytes_to_string(&no_sub).as_deref(), Some("S-1-5"));
+        assert_eq!(sid_last_sub_authority(&no_sub), None);
+
+        // 子授权数超过 SID_MAX_SUB_AUTHORITIES：拒绝，绝不按声明越界读。
+        let mut too_many = valid.clone();
+        too_many[1] = 16;
+        assert_eq!(sid_declared_len(&too_many), None);
+        assert_eq!(sid_last_sub_authority(&too_many), None);
+        assert_eq!(sid_bytes_to_string(&too_many), None);
+
+        // 声明 5 个子授权但只给 4 个：截断 → None。
+        let mut short = valid.clone();
+        short.truncate(valid.len() - 4);
+        assert_eq!(sid_declared_len(&short), None);
+        assert_eq!(sid_last_sub_authority(&short), None);
+    }
+
+    /// 构造模拟 `GetTokenInformation` 输出：`header_len` 字节结构体 + SID，首字段写入指向 SID 的指针。
+    fn token_buffer_with_sid(header_len: usize, sid: &[u8]) -> Vec<u8> {
+        let mut buffer = vec![0u8; header_len + sid.len()];
+        let sid_addr = buffer.as_ptr() as usize + header_len;
+        buffer[..std::mem::size_of::<usize>()].copy_from_slice(&sid_addr.to_le_bytes());
+        buffer[header_len..].copy_from_slice(sid);
+        buffer
+    }
+
+    /// SID 读取边界：`TOKEN_USER` / `TOKEN_MANDATORY_LABEL` 的 SID 指针偏移与缓冲区边界校验。
+    #[test]
+    fn token_buffer_sid_slice_validates_offset_and_bounds() {
+        let sid = sid_bytes(1, [0, 0, 0, 0, 0, 5], &[21, 1001]);
+        // 合法布局：SID 位于结构体之后。
+        let buffer = token_buffer_with_sid(16, &sid);
+        let slice = sid_slice_from_token_buffer(&buffer, 16).expect("合法布局必须命中");
+        assert_eq!(sid_bytes_to_string(slice), sid_bytes_to_string(&sid));
+
+        // 缓冲区不足结构体长度：None（读取结构体之前就拒绝）。
+        assert_eq!(sid_slice_from_token_buffer(&buffer[..8], 16), None);
+
+        // 空 Sid 指针：None。
+        let mut null_ptr = buffer.clone();
+        null_ptr[..std::mem::size_of::<usize>()].fill(0);
+        assert_eq!(sid_slice_from_token_buffer(&null_ptr, 16), None);
+
+        // 指针指向结构体内部：偏移校验拒绝，不按未校验指针读 SID。
+        let mut inside = buffer.clone();
+        let inside_addr = inside.as_ptr() as usize + 4;
+        inside[..std::mem::size_of::<usize>()].copy_from_slice(&inside_addr.to_le_bytes());
+        assert_eq!(sid_slice_from_token_buffer(&inside, 16), None);
+
+        // 指针指向缓冲区末尾之外：边界校验拒绝。
+        let mut outside = buffer.clone();
+        let outside_addr = outside.as_ptr() as usize + outside.len();
+        outside[..std::mem::size_of::<usize>()].copy_from_slice(&outside_addr.to_le_bytes());
+        assert_eq!(sid_slice_from_token_buffer(&outside, 16), None);
+
+        // SID 声明长度超过缓冲区剩余字节：None（截断）。
+        let truncated = token_buffer_with_sid(16, &sid[..sid.len() - 1]);
+        assert_eq!(sid_slice_from_token_buffer(&truncated, 16), None);
+    }
+
+    #[test]
+    fn integrity_rid_maps_to_labels_and_unknown_is_reported() {
+        let high = sid_bytes(1, [0, 0, 0, 0, 0, 16], &[0x3000]);
+        assert_eq!(sid_last_sub_authority(&high), Some(0x3000));
+        for (rid, label) in [
+            (0x0000, "Untrusted"),
+            (0x1000, "Low"),
+            (0x2000, "Medium"),
+            (0x3000, "High"),
+            (0x4000, "System"),
+            (0x5000, "Protected"),
+        ] {
+            assert_eq!(integrity_label_from_rid(rid), label, "rid=0x{rid:04X}");
+        }
+        assert_eq!(integrity_label_from_rid(0x1234), "其他");
+        // 完整性 SID 没有子授权时必须判「未知」而不是 panic。
+        assert_eq!(
+            sid_last_sub_authority(&sid_bytes(1, [0, 0, 0, 0, 0, 16], &[])),
             None
         );
     }
@@ -2136,7 +2565,8 @@ mod tests {
             metadata_hit: false,
             source_removed: true,
             proof: RecycleProof::None,
-            timed_out: false,
+            abort: RecycleAbort::NotAborted,
+            worker_panic: None,
         };
         let line = report.line();
         // 必须先给出产品自身令牌事实。
@@ -2165,9 +2595,45 @@ mod tests {
         );
     }
 
-    /// BinDelta 时也必须单独打印 `$I` 扫描结果（旧实现只在 Metadata 才置 true）。
+    /// 回收站单文件证据：仅整卷 BinDelta（没有本文件 `$I` 命中）时必须如实判失败，原因要指出并发风险。
     #[test]
-    fn bin_delta_report_prints_metadata_scan_separately() {
+    fn bin_delta_only_report_is_not_confirmed() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: Some(r"C:\$Recycle.Bin\S-1-5-21-1001".to_owned()),
+            qbin_hr: Some(0),
+            caller_apartment: "MTA",
+            worker_init_hr: 0,
+            worker_apartment: "STA",
+            operation_hr: 0,
+            aborted: false,
+            bin_writable: Some(true),
+            bin_before: Some(snapshot(56, 11_431_538_605)),
+            bin_after: Some(snapshot(57, 11_432_325_085)),
+            metadata_hit: false,
+            source_removed: true,
+            proof: RecycleProof::BinDelta,
+            abort: RecycleAbort::NotAborted,
+            worker_panic: None,
+        };
+        let line = report.line();
+        assert!(line.contains("证据等级=BinDelta(仅整卷)"), "{line}");
+        assert!(line.contains("$I 扫描=未命中"), "{line}");
+        assert!(!line.contains("已确认进入回收站"), "{line}");
+        assert!(line.contains("原因=整卷回收站条目/字节有增量"), "{line}");
+        assert!(line.contains("并发删除"), "{line}");
+        // 判定出口同样必须是失败：BinDelta 不能单独算成功。
+        assert!(!recycle_attempt_confirmed(
+            report.operation_hr,
+            report.aborted,
+            report.source_removed,
+            report.proof
+        ));
+    }
+
+    /// 回收站单文件证据：`$I` 单文件元数据命中时原因才是「已确认进入回收站」。
+    #[test]
+    fn metadata_report_confirms_single_file_evidence() {
         let report = RecycleAttemptReport {
             token: sample_token(),
             bin_dir: Some(r"C:\$Recycle.Bin\S-1-5-21-1001".to_owned()),
@@ -2182,13 +2648,20 @@ mod tests {
             bin_after: Some(snapshot(57, 11_432_325_085)),
             metadata_hit: true,
             source_removed: true,
-            proof: RecycleProof::BinDelta,
-            timed_out: false,
+            proof: RecycleProof::Metadata,
+            abort: RecycleAbort::NotAborted,
+            worker_panic: None,
         };
         let line = report.line();
-        assert!(line.contains("证据等级=BinDelta"), "{line}");
+        assert!(line.contains("证据等级=Metadata(本文件 $I 命中)"), "{line}");
         assert!(line.contains("$I 扫描=命中"), "{line}");
         assert!(line.contains("原因=已确认进入回收站"), "{line}");
+        assert!(recycle_attempt_confirmed(
+            report.operation_hr,
+            report.aborted,
+            report.source_removed,
+            report.proof
+        ));
     }
 
     /// 线程未启动时 HRESULT 必须是「未执行」哨兵，不能是 0。
@@ -2209,7 +2682,8 @@ mod tests {
             metadata_hit: false,
             source_removed: false,
             proof: RecycleProof::None,
-            timed_out: true,
+            abort: RecycleAbort::Timeout,
+            worker_panic: None,
         };
         let line = report.line();
         assert!(
@@ -2219,17 +2693,26 @@ mod tests {
         assert!(line.contains("SHFileOperationW hr=未执行"), "{line}");
         assert!(line.contains("SHQueryRecycleBinW hr=未查询"), "{line}");
         assert!(line.contains("回收站目录=未知"), "{line}");
-        assert!(line.contains("超时=true"), "{line}");
+        assert!(line.contains("中止原因=超时"), "{line}");
         assert!(line.contains("原因=shell 调用超时"), "{line}");
+        assert!(!line.contains("工作线程 panic"), "{line}");
         // 哨兵本身与 SKIPPED_OPERATION_HR 一致（i32 -1 ≡ u32::MAX）。
         assert_eq!(SKIPPED_OPERATION_HR as i32 as u32, SKIPPED_OPERATION_HR);
     }
 
     #[test]
     fn proof_label_and_text_helpers_agree() {
-        assert_eq!(proof_label(RecycleProof::BinDelta), "BinDelta");
-        assert_eq!(proof_label(RecycleProof::Metadata), "Metadata");
+        assert_eq!(proof_label(RecycleProof::BinDelta), "BinDelta(仅整卷)");
+        assert_eq!(
+            proof_label(RecycleProof::Metadata),
+            "Metadata(本文件 $I 命中)"
+        );
         assert_eq!(proof_label(RecycleProof::None), "None");
+        assert_eq!(abort_label(RecycleAbort::NotAborted), "无");
+        assert_eq!(abort_label(RecycleAbort::Timeout), "超时");
+        assert_eq!(abort_label(RecycleAbort::SpawnFailed), "线程创建失败");
+        assert_eq!(abort_label(RecycleAbort::WorkerPanicked), "工作线程 panic");
+        assert_eq!(abort_label(RecycleAbort::WorkerExited), "工作线程提前退出");
         assert_eq!(hr_text(SKIPPED_OPERATION_HR), "未执行");
         assert_eq!(hr_text(0), "0x00000000");
         assert_eq!(hr_text(0x8007_0005), "0x80070005");
@@ -2254,7 +2737,8 @@ mod tests {
             metadata_hit: false,
             source_removed: true,
             proof: RecycleProof::None,
-            timed_out: false,
+            abort: RecycleAbort::NotAborted,
+            worker_panic: None,
         };
         let line = report.line();
         assert!(
@@ -2290,7 +2774,8 @@ mod tests {
                 metadata_hit: false,
                 source_removed: true,
                 proof,
-                timed_out: false,
+                abort: RecycleAbort::NotAborted,
+                worker_panic: None,
             };
         // 线程未执行 shell：原因必须是「未执行」档，而不是指向目录可写性。
         assert!(
@@ -2306,19 +2791,98 @@ mod tests {
             "{silently_degraded}"
         );
         assert!(silently_degraded.contains("可写"), "{silently_degraded}");
-        // 成功档。
+        // 成功档：必须是 $I 单文件命中。
         assert!(
-            recycle_cause_hint(&base(RecycleProof::BinDelta, 0, Some(true)))
+            recycle_cause_hint(&base(RecycleProof::Metadata, 0, Some(true)))
                 .contains("已确认进入回收站")
         );
-        // 超时档。
-        let mut timed_out = base(RecycleProof::None, 0, Some(true));
-        timed_out.timed_out = true;
-        assert!(recycle_cause_hint(&timed_out).contains("超时"));
+        // 回收站单文件证据：仅整卷增量时不确认，原因要指出可能是并发删除。
+        let bin_delta_only = recycle_cause_hint(&base(RecycleProof::BinDelta, 0, Some(true)));
+        assert!(bin_delta_only.contains("并发删除"), "{bin_delta_only}");
+        assert!(
+            !bin_delta_only.contains("已确认进入回收站"),
+            "{bin_delta_only}"
+        );
         // 被取消档。
         let mut aborted = base(RecycleProof::None, 0, Some(true));
         aborted.aborted = true;
         assert!(recycle_cause_hint(&aborted).contains("取消"));
+    }
+
+    /// 超时与 panic 诊断：`recv_timeout` 的 Timeout 与 Disconnected（panic/提前退出）必须映射成不同原因。
+    #[test]
+    fn abort_mapping_distinguishes_timeout_and_disconnected() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        let (tx, rx) = channel::<()>();
+        let timeout = rx
+            .recv_timeout(Duration::from_millis(1))
+            .expect_err("sender 存活且无消息时应超时");
+        assert_eq!(timeout, RecvTimeoutError::Timeout);
+        assert_eq!(abort_from_recv_error(timeout, false), RecycleAbort::Timeout);
+        // 即使 join 的 panic 标志为 true，Timeout 也不能被改写成 panic。
+        assert_eq!(abort_from_recv_error(timeout, true), RecycleAbort::Timeout);
+
+        drop(tx);
+        let disconnected = rx
+            .recv_timeout(Duration::from_millis(1))
+            .expect_err("sender 已丢弃时应返回 Disconnected");
+        assert_eq!(disconnected, RecvTimeoutError::Disconnected);
+        assert_eq!(
+            abort_from_recv_error(disconnected, true),
+            RecycleAbort::WorkerPanicked
+        );
+        assert_eq!(
+            abort_from_recv_error(disconnected, false),
+            RecycleAbort::WorkerExited
+        );
+    }
+
+    /// 超时与 panic 诊断：panic 载荷转成单行、限长文本；非文本载荷也要能处理。
+    #[test]
+    fn panic_payload_text_is_single_line_and_bounded() {
+        let text_payload: &(dyn std::any::Any + Send) = &"崩溃\n第二行";
+        let text = panic_payload_text(text_payload);
+        assert_eq!(text, "崩溃 第二行", "换行必须清理，保证诊断行单行");
+
+        let long_payload: String = "x".repeat(300);
+        let bounded: &(dyn std::any::Any + Send) = &long_payload;
+        assert_eq!(panic_payload_text(bounded).chars().count(), 160);
+
+        let non_text: u32 = 42;
+        let fallback: &(dyn std::any::Any + Send) = &non_text;
+        assert!(panic_payload_text(fallback).contains("无文本"));
+    }
+
+    /// 超时与 panic 诊断：panic 诊断行不得写成「超时」，原因也必须是 panic 档。
+    #[test]
+    fn worker_panic_is_reported_as_panic_not_timeout() {
+        let report = RecycleAttemptReport {
+            token: sample_token(),
+            bin_dir: None,
+            qbin_hr: None,
+            caller_apartment: "MTA",
+            worker_init_hr: SKIPPED_OPERATION_HR as i32,
+            worker_apartment: "PANICKED",
+            operation_hr: SKIPPED_OPERATION_HR,
+            aborted: false,
+            bin_writable: None,
+            bin_before: None,
+            bin_after: None,
+            metadata_hit: false,
+            source_removed: false,
+            proof: RecycleProof::None,
+            abort: RecycleAbort::WorkerPanicked,
+            worker_panic: Some("线程内断言失败".to_owned()),
+        };
+        let line = report.line();
+        assert!(line.contains("中止原因=工作线程 panic"), "{line}");
+        assert!(line.contains("panic 信息=线程内断言失败"), "{line}");
+        assert!(!line.contains("中止原因=超时"), "{line}");
+        let cause = recycle_cause_hint(&report);
+        assert!(cause.contains("panic"), "{cause}");
+        // 不得落到「shell 调用超时」这一档；文案里的「不是超时」是明确否定，可以保留。
+        assert!(!cause.contains("shell 调用超时"), "{cause}");
     }
 
     // ---- 回收站 `$I` 扫描（Windows：注入临时“回收站目录”覆盖正/反向命中） ----
