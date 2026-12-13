@@ -112,14 +112,18 @@ const VISUAL_SELECTOR_HEIGHT: f32 = 32.0;
 const ROW_GAP: f32 = 10.0;
 
 /// 小号常驻标签（3FUI 水印「如何操作」等在本实现里改为常驻短标签）。
+///
+/// 标签 → 控件间距由 [`widgets::inline_label_styled`] 统一给出
+/// （token `widgets::FORM_LABEL_GAP`），调用方不再自己 `add_space`。
 fn compact_label(ui: &mut egui::Ui, text: &'static str, tooltip: &'static str) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_secondary),
+    widgets::inline_label_styled(
+        ui,
+        text,
+        theme.font_small,
+        theme.text_secondary,
+        Some(tooltip),
     )
-    .on_hover_text(tooltip)
 }
 
 /// 固定宽度的行内单元（用于对齐 3FUI 复选框 178/168 的占位宽）。
@@ -249,7 +253,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     // 3FUI 用 `MCB_字幕流操作.WaterText = 如何操作` 表达含义；
                     // 本实现改为常驻短标签，避免空值时丢失字段语义。
                     compact_label(ui, "如何操作", "字幕流的处理方式（复制/转封装/转码）");
-                    ui.add_space(6.0);
                     let response = widgets::combo_enum_field(
                         ui,
                         "stream-subtitle-op",
@@ -372,7 +375,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         ),
                     ] {
                         compact_label(ui, label, hint);
-                        ui.add_space(6.0);
                         let response = match id_salt {
                             "stream-metadata-option" => widgets::combo_enum_field(
                                 ui,

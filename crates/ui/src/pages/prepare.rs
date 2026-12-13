@@ -1,9 +1,11 @@
 //! 准备文件页：添加文件/文件夹、排序、拖放、加入编码队列。
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 
 use crate::events::UiCommand;
 use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode, FilePickerOutcome};
@@ -13,6 +15,7 @@ use crate::state::{
     human_bytes, AppState, Page, PlatformBackend, PrepareSort, PreparedFile, TaskSummary,
     TaskSummaryState,
 };
+use crate::theme::Theme;
 use crate::widgets;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
@@ -23,7 +26,21 @@ fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
-/// 3FUI 工具条按钮尺寸（加入编码队列 100 / 移除选中 130 / 移除全部 170）。
+/// 3FUI 工具条按钮宽度（对照 1200×700 的 3FUI 截图实测：加入编码队列 130 /
+/// 添加文件 100 / 添加文件夹及子目录 170 / 移除选中 100 / 移除全部 100）。
+const BTN_ADD_TO_QUEUE_WIDTH: f32 = 130.0;
+/// 「添加文件」按钮宽度（3FUI 实测 100）。
+const BTN_ADD_FILES_WIDTH: f32 = 100.0;
+/// 「添加文件夹及子目录」按钮宽度（3FUI 实测 170）。
+const BTN_ADD_DIR_WIDTH: f32 = 170.0;
+/// 「移除选中」按钮宽度（3FUI 实测 100）。
+const BTN_REMOVE_SELECTED_WIDTH: f32 = 100.0;
+/// 「移除全部」按钮宽度（3FUI 实测 100）。
+const BTN_REMOVE_ALL_WIDTH: f32 = 100.0;
+/// 3FUI 工具条按钮间距（截图实测 10；egui 默认 8）。
+const TOOLBAR_GAP: f32 = 10.0;
+
+/// 3FUI 工具条按钮（圆角/主按钮强调色按主题；宽度与间距对齐 3FUI 截图）。
 fn sized_button(ui: &mut egui::Ui, text: &str, width: f32, primary: bool) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
     let mut button = egui::Button::new(egui::RichText::new(text).size(theme.font_button))
@@ -38,6 +55,317 @@ fn sized_button(ui: &mut egui::Ui, text: &str, width: f32, primary: bool) -> egu
         button = button.fill(theme.button_bg);
     }
     ui.add(button)
+}
+
+// ---------------------------------------------------------------------------
+// 文件表格（3FUI 外观：表头深色底 + 列分隔线 + 表头/单元格统一内边距）
+//
+// 说明：通用表格 `widgets::dyn_table` 的表头由 widgets.rs 统一渲染，本页要的 3FUI
+// 表头（深色底 + 列分隔线 + 左内边距）无法只从调用侧覆盖；为不改动 widgets.rs
+// （与表单间距任务冲突），这里在本页内实现最小表格渲染，交互行为对齐通用表格：
+// 单击/双击选行、上下方向键/PageUp/PageDown/Home/End 移动、Enter/Space 主操作、Esc 释放焦点。
+// ---------------------------------------------------------------------------
+
+/// 3FUI 表格单元格左内边距（表头与数据行一致；文字不贴边）。
+const TABLE_CELL_PADDING_X: i8 = 8;
+/// 3FUI 表格单元格右内边距（截断文字不贴列分隔线/右边界）。
+const TABLE_CELL_PADDING_RIGHT: i8 = 4;
+
+/// 表格列标题（3FUI：文件名 / 路径 / 大写后缀 / 大小）。
+const TABLE_TITLES: [&str; 4] = ["文件名", "路径", "大写后缀", "大小"];
+
+/// 单元格内容包装：表头与数据行共用同一内边距，保证左内边距一致。
+fn table_cell<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let cell_rect = ui.max_rect();
+    let mut content_left = cell_rect.left();
+    let inner = egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: TABLE_CELL_PADDING_X,
+            right: TABLE_CELL_PADDING_RIGHT,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            let out = add_contents(ui);
+            content_left = ui.min_rect().left();
+            out
+        });
+    #[cfg(test)]
+    cell_padding_probe::record(content_left - cell_rect.left());
+    inner.inner
+}
+
+/// 测试探针：记录每个单元格内容的实际左内边距（表头与数据行都经过 [`table_cell`]）。
+#[cfg(test)]
+mod cell_padding_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PADDINGS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// 清空记录。
+    pub(super) fn reset() {
+        PADDINGS.with(|paddings| paddings.borrow_mut().clear());
+    }
+
+    /// 记录一条内边距。
+    pub(super) fn record(padding: f32) {
+        PADDINGS.with(|paddings| paddings.borrow_mut().push(padding));
+    }
+
+    /// 取出全部记录（并清空）。
+    pub(super) fn take() -> Vec<f32> {
+        PADDINGS.with(|paddings| std::mem::take(&mut *paddings.borrow_mut()))
+    }
+}
+
+/// 准备文件表格交互结果（选中/双击/键盘导航）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PrepareTableOutcome {
+    /// 被单击的行。
+    clicked: Option<usize>,
+    /// 被双击的行。
+    double_clicked: Option<usize>,
+    /// 键盘导航后的新当前行（调用方同步为选中行）。
+    keyboard_move: Option<usize>,
+    /// 键盘 Enter/Space 主操作（语义与双击相同）。
+    activated: Option<usize>,
+}
+
+/// 准备文件表格（本页局部实现；列宽/表头/内边距对齐 3FUI，行为对齐通用表格）。
+fn prepare_table(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    files: &[PreparedFile],
+    selected: Option<usize>,
+    height: f32,
+) -> PrepareTableOutcome {
+    let mut outcome = PrepareTableOutcome::default();
+    let mut focused_row: Option<usize> = None;
+    let mut focused_id: Option<egui::Id> = None;
+    let mut visible: Option<(usize, usize)> = None;
+    let mut scroll_to_row: Option<usize> = None;
+    ui.scope(|ui| {
+        // 表格 token：只在本表格作用域内覆盖（与通用表格一致）。
+        let visuals = ui.visuals_mut();
+        visuals.override_text_color = Some(theme.table_row_text);
+        visuals.faint_bg_color = theme.table_row_alt_bg;
+        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        visuals.selection.bg_fill = theme.table_row_selected;
+        // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
+        visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
+        // 3FUI 表头是连续深色带：列之间没有间距，内边距由 `table_cell` 负责。
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        let ctx = ui.ctx().clone();
+        let kb_id = egui::Id::unique("ffmpegfreeui-rs-prepare-table-kb");
+        let mut kb: widgets::TableKeyboardState = ctx
+            .data(|data| data.get_temp::<widgets::TableKeyboardState>(kb_id))
+            .unwrap_or_default();
+        let page_rows = ((height / (theme.table_row_height + ui.spacing().item_spacing.y).max(1.0))
+            .floor() as usize)
+            .max(1);
+        // 先按上一帧的焦点行消费按键：必须在创建行之前消费，避免 egui 对焦点行的
+        // Space/Enter 假点击（否则会先按单击语义改选择）。
+        if let (Some(row), Some(id)) = (kb.focused_row, kb.focused_id) {
+            if row < files.len() && ctx.memory(|memory| memory.has_focus(id)) {
+                let modifiers = ui.input(|input| input.modifiers);
+                if !modifiers.any() {
+                    if let Some(action) =
+                        ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
+                    {
+                        if let Some(target) =
+                            widgets::list_nav_target(files.len(), Some(row), action)
+                        {
+                            outcome.keyboard_move = Some(target);
+                            kb.pending_focus = Some(target);
+                            let already_visible = kb
+                                .visible
+                                .is_some_and(|(first, last)| (first..=last).contains(&target));
+                            if !already_visible {
+                                scroll_to_row = Some(target);
+                            }
+                        }
+                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    }
+                    let enter = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    });
+                    let space = ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                    });
+                    if enter || space {
+                        // 主操作（与双击同义），同时把该行同步为选中行。
+                        outcome.activated = Some(row);
+                        outcome.keyboard_move = Some(row);
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    }) {
+                        // Esc 释放表格焦点（不形成键盘陷阱；下一次 Esc 交给页面清空选择）。
+                        if let Some(id) = kb.focused_id {
+                            ctx.memory_mut(|memory| memory.surrender_focus(id));
+                        }
+                        kb.focused_row = None;
+                        kb.focused_id = None;
+                    }
+                }
+            }
+        }
+
+        let mut builder = TableBuilder::new(ui)
+            .id_salt("prepare-files")
+            .sense(egui::Sense::click_and_drag())
+            .striped(true)
+            .resizable(false)
+            .vscroll(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .auto_shrink([false, false]);
+        if let Some(row) = scroll_to_row {
+            // 键盘导航目标在上一帧可见区之外：先滚到该行，下一帧渲染后再聚焦。
+            builder = builder.scroll_to_row(row, None);
+        }
+        for column in [
+            // 3FUI：文件名 300 / 路径占满剩余 / 大写后缀 80 / 大小 100。
+            Column::initial(300.0),
+            Column::remainder(),
+            Column::exact(80.0),
+            Column::exact(100.0),
+        ] {
+            builder = builder.column(column);
+        }
+
+        let table = builder.header(theme.table_header_height, |mut header| {
+            for title in TABLE_TITLES {
+                header.col(|ui| {
+                    let rect = ui.max_rect();
+                    // 3FUI：表头深色底（连续深色带，无列间隙）。
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::ZERO, theme.table_header_bg);
+                    table_cell(ui, |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(title)
+                                .size(theme.font_small)
+                                .color(theme.table_header_text),
+                        ));
+                    });
+                    // 3FUI：列间分隔线 2px，贴本列右缘（最右列也画右边界）。依据 1200×700 的
+                    // 3FUI 截图实测：准备页列分隔线占 x=389–390/963–964、队列表头占 x=456–457
+                    // 两列像素，均为 2px；页面内沿用同一口径，与队列页表头（2px）保持一致。
+                    ui.painter().vline(
+                        rect.right() - 1.0,
+                        rect.y_range(),
+                        egui::Stroke::new(2.0, theme.table_header_separator),
+                    );
+                    // 3FUI：表头底部 2px 分隔线。
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 1.0,
+                        egui::Stroke::new(2.0, theme.table_header_separator),
+                    );
+                });
+            }
+        });
+
+        let output = table.body(|body| {
+            body.rows(theme.table_row_height, files.len(), |mut row| {
+                let index = row.index();
+                row.set_selected(selected == Some(index));
+                let Some(file) = files.get(index) else {
+                    return;
+                };
+                let name = file.name.clone();
+                let path = file.path_display();
+                let ext = file.ext_upper.clone();
+                let size = file.size_text();
+                row.col(|ui| {
+                    table_cell(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&name).size(theme.font_body))
+                                .truncate(),
+                        );
+                    });
+                });
+                row.col(|ui| {
+                    table_cell(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&path)
+                                    .size(theme.font_small)
+                                    .color(theme.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+                row.col(|ui| {
+                    table_cell(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&ext)
+                                .size(theme.font_small)
+                                .color(theme.text_secondary),
+                        );
+                    });
+                });
+                row.col(|ui| {
+                    table_cell(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&size)
+                                .size(theme.font_small)
+                                .color(theme.text),
+                        );
+                    });
+                });
+                let response = row.response();
+                // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
+                if response.clicked() || response.double_clicked() {
+                    response.request_focus();
+                }
+                if kb.pending_focus == Some(index) {
+                    response.request_focus();
+                    kb.pending_focus = None;
+                }
+                if response.has_focus() {
+                    focused_row = Some(index);
+                    focused_id = ctx.memory(|memory| memory.focused());
+                }
+                visible = Some(match visible {
+                    Some((first, last)) => (first.min(index), last.max(index)),
+                    None => (index, index),
+                });
+                if response.double_clicked() {
+                    outcome.double_clicked = Some(index);
+                } else if response.clicked() {
+                    outcome.clicked = Some(index);
+                }
+            });
+        });
+
+        if files.is_empty() {
+            // 3FUI 空表格仍保留表头；空列表提示画在内容区左上（不贴边）。
+            ui.painter().text(
+                output.inner_rect.left_top() + egui::vec2(f32::from(TABLE_CELL_PADDING_X), 10.0),
+                egui::Align2::LEFT_TOP,
+                "列表为空：点「添加文件」选择文件，或把文件拖进窗口。",
+                egui::FontId::proportional(theme.font_small),
+                theme.text_secondary,
+            );
+        }
+
+        // 跨帧保存键盘状态：下一帧据此在创建行之前消费按键。
+        kb.focused_row = focused_row;
+        kb.focused_id = focused_id;
+        if let Some(visible) = visible {
+            kb.visible = Some(visible);
+        }
+        // 目标行既不可见也没有滚动请求时放弃待聚焦行，避免之后误抢焦点。
+        if kb.pending_focus.is_some() && scroll_to_row.is_none() {
+            kb.pending_focus = None;
+        }
+        ctx.data_mut(|data| data.insert_temp(kb_id, kb));
+    });
+    outcome
 }
 
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
@@ -63,7 +391,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     widgets::wrapped_label(
                         ui,
                         "系统不支持把文件拖进窗口（winit 0.30 的 Wayland 后端限制）。\
-                         请用「浏览文件…/浏览文件夹…」或「粘贴路径」；也可在\
+                         请用「添加文件/添加文件夹及子目录」或「粘贴路径」；也可在\
                          「软件设置 → 界面显示 → 窗口后端」改用 X11 后端后重启。",
                         theme.text_secondary,
                         theme.font_small,
@@ -78,91 +406,106 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(0, 4))
                 .show(ui, |ui| {
-                    // 3FUI 工具条基准宽 857；窗口更宽时按可用宽度铺开，避免计数文本被裁切。
+                    // 3FUI 工具条基准宽 857；窗口更宽时按可用宽度铺开。
                     ui.set_min_width(857.0_f32.min(ui.available_width()));
                     ui.set_min_height(32.0);
+                    // 3FUI 工具条按钮间距 10（egui 默认 8）。
+                    ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
                     ui.horizontal_wrapped(|ui| {
-                        if sized_button(ui, "加入编码队列", 100.0, true).clicked() {
+                        if sized_button(ui, "加入编码队列", BTN_ADD_TO_QUEUE_WIDTH, true).clicked()
+                        {
                             add_to_queue(state);
                         }
-                        if sized_button(ui, "移除选中", 130.0, false).clicked() {
+                        if sized_button(ui, "添加文件", BTN_ADD_FILES_WIDTH, false).clicked() {
+                            open_picker(state, FilePickerMode::OpenFiles);
+                        }
+                        if sized_button(ui, "添加文件夹及子目录", BTN_ADD_DIR_WIDTH, false)
+                            .clicked()
+                        {
+                            open_picker(state, FilePickerMode::OpenFolder);
+                        }
+                        if sized_button(ui, "移除选中", BTN_REMOVE_SELECTED_WIDTH, false).clicked()
+                        {
                             remove_selected(state);
                         }
-                        if sized_button(ui, "移除全部", 170.0, false).clicked() {
+                        if sized_button(ui, "移除全部", BTN_REMOVE_ALL_WIDTH, false).clicked() {
                             state.prepared_files.clear();
                             state.prepared_selected = None;
                             state.info("已清空准备文件列表");
                         }
-                        if widgets::secondary_button(ui, "粘贴路径").clicked() {
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                            ui.ctx().data_mut(|data| {
-                                data.insert_temp(egui::Id::unique(PASTE_PENDING_KEY), true);
-                            });
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("排序：")
-                                .size(theme.font_body)
-                                .color(theme.text),
-                        );
+                        // 3FUI：排序下拉没有前置标签，占据工具条剩余宽度（右缘与表格对齐）。
+                        // 说明：换行布局里 `ui.available_width()` 返回整行宽度而非剩余宽度，
+                        // 这里按光标位置手算剩余宽度；ComboBox 会撑满所在容器，故用固定宽度
+                        // 容器占位，避免「宽度 + 按钮间距 > 剩余宽度」被挤到下一行。
+                        let cursor_left = ui.cursor().min.x;
+                        let right_edge =
+                            ui.max_rect().right() - theme.scrollbar_width - TOOLBAR_GAP;
+                        let combo_width = (right_edge - cursor_left).max(140.0);
                         let current = state.prepare_sort;
                         let mut next = current;
-                        egui::ComboBox::from_id_salt("prepare-sort")
-                            .width(207.0)
-                            .selected_text(current.title())
-                            .show_ui(ui, |ui| {
-                                widgets::apply_popup_item_visuals(
-                                    ui,
-                                    &crate::theme::current(ui.ctx()),
-                                );
-                                for sort in PrepareSort::ALL {
-                                    if ui
-                                        .selectable_value(&mut next, *sort, sort.title())
-                                        .changed()
-                                    {
-                                        state.prepare_sort = *sort;
-                                        sort_files(state);
-                                        state.prepared_selected = None;
-                                    }
-                                }
-                            });
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "共 {} 个文件，合计 {}",
-                                state.prepared_files.len(),
-                                human_bytes(
-                                    state
-                                        .prepared_files
-                                        .iter()
-                                        .map(|file| file.size_bytes)
-                                        .sum::<u64>()
-                                )
-                            ))
-                            .size(theme.font_small)
-                            .color(theme.text_secondary),
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(combo_width, theme.control_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                egui::ComboBox::from_id_salt("prepare-sort")
+                                    .width(combo_width)
+                                    .selected_text(current.title())
+                                    .show_ui(ui, |ui| {
+                                        widgets::apply_popup_item_visuals(
+                                            ui,
+                                            &crate::theme::current(ui.ctx()),
+                                        );
+                                        for sort in PrepareSort::ALL {
+                                            if ui
+                                                .selectable_value(&mut next, *sort, sort.title())
+                                                .changed()
+                                            {
+                                                state.prepare_sort = *sort;
+                                                sort_files(state);
+                                                state.prepared_selected = None;
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("排序方式（切换会清空选中行）");
+                            },
                         );
                     });
                 });
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("添加：")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                if widgets::secondary_button(ui, "浏览文件…").clicked() {
-                    open_picker(state, FilePickerMode::OpenFiles);
-                }
-                if widgets::secondary_button(ui, "浏览文件夹…").clicked() {
-                    open_picker(state, FilePickerMode::OpenFolder);
+            // 3FUI 无此行：保留本项目的「粘贴路径」回退入口与添加说明，文件计数右对齐。
+            ui.horizontal(|ui| {
+                if widgets::secondary_button(ui, "粘贴路径").clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::unique(PASTE_PENDING_KEY), true);
+                    });
                 }
                 ui.label(
                     egui::RichText::new("支持多选文件；文件夹会递归添加")
                         .size(theme.font_small)
                         .color(theme.text_weak),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 与表格右缘对齐（表格为纵向滚动条预留了 scrollbar_width）。
+                    ui.add_space(theme.scrollbar_width);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "共 {} 个文件，合计 {}",
+                            state.prepared_files.len(),
+                            human_bytes(
+                                state
+                                    .prepared_files
+                                    .iter()
+                                    .map(|file| file.size_bytes)
+                                    .sum::<u64>()
+                            )
+                        ))
+                        .size(theme.font_small)
+                        .color(theme.text_secondary),
+                    );
+                });
             });
             egui::CollapsingHeader::new("手动输入路径")
                 .id_salt("prepare-manual-paths")
@@ -180,7 +523,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                 "输入要添加的文件路径",
                                 field_width,
                             );
-                            if widgets::secondary_button(ui, "添加文件").clicked() {
+                            if widgets::secondary_button(ui, "按路径添加").clicked() {
                                 add_file_by_path(state);
                             }
                             ui.add_space(8.0);
@@ -191,8 +534,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                 "输入要递归添加的文件夹路径",
                                 field_width,
                             );
-                            if widgets::secondary_button(ui, "添加文件夹及子目录").clicked()
-                            {
+                            if widgets::secondary_button(ui, "按路径递归添加").clicked() {
                                 add_dir_by_path(state);
                             }
                         });
@@ -206,7 +548,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                 "输入要添加的文件路径",
                                 field_width,
                             );
-                            if widgets::secondary_button(ui, "添加文件").clicked() {
+                            if widgets::secondary_button(ui, "按路径添加").clicked() {
                                 add_file_by_path(state);
                             }
                         });
@@ -219,122 +561,73 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                 "输入要递归添加的文件夹路径",
                                 field_width,
                             );
-                            if widgets::secondary_button(ui, "添加文件夹及子目录").clicked()
-                            {
+                            if widgets::secondary_button(ui, "按路径递归添加").clicked() {
                                 add_dir_by_path(state);
                             }
                         });
                     }
                 });
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(
-                    "也可以把文件直接拖进窗口任意位置追加；列表选中行后按 Delete 删除。",
-                )
-                .size(theme.font_small)
-                .color(theme.text_weak),
-            );
         });
         ui.add_space(10.0);
 
-        // ---- 文件表格 ----
-        flat_group(ui, |ui| {
-            widgets::section_title(ui, "待处理文件");
-            if state.prepared_files.is_empty() {
-                ui.add_space(12.0);
-                widgets::wrapped_label(
-                    ui,
-                    "列表为空：点「浏览文件…」选择，或把文件拖进窗口。",
-                    theme.text_secondary,
-                    theme.font_body,
-                );
-            } else {
-                let columns = [
-                    widgets::TableColumn::initial("文件名", 300.0),
-                    widgets::TableColumn::remainder("路径"),
-                    widgets::TableColumn::fixed("后缀", 70.0),
-                    widgets::TableColumn::fixed("大小", 100.0),
-                ];
-                let row_height = theme.table_row_height;
-                let selected = state.prepared_selected;
-                let mut new_selected = selected;
-                let mut opened: Option<usize> = None;
-                let outcome = widgets::dyn_table(
-                    ui,
-                    "prepare-files",
-                    &columns,
-                    state.prepared_files.len(),
-                    row_height,
-                    selected,
-                    |index, row| {
-                        let Some(file) = state.prepared_files.get(index) else {
-                            return;
-                        };
-                        let name = file.name.clone();
-                        let path = file.path_display();
-                        let ext = file.ext_upper.clone();
-                        let size = file.size_text();
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&name).size(theme.font_body))
-                                    .truncate(),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&path)
-                                        .size(theme.font_small)
-                                        .color(theme.text_secondary),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.label(
-                                egui::RichText::new(&ext)
-                                    .size(theme.font_small)
-                                    .color(theme.text_secondary),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.label(
-                                egui::RichText::new(&size)
-                                    .size(theme.font_small)
-                                    .color(theme.text),
-                            );
-                        });
-                    },
-                );
-                if let Some(index) = outcome.clicked.or(outcome.keyboard_move) {
-                    new_selected = Some(index);
-                }
-                // Enter/Space 主操作与双击同义（选中的同时提示当前文件）。
-                if let Some(index) = outcome.double_clicked.or(outcome.activated) {
-                    new_selected = Some(index);
-                    opened = Some(index);
-                }
-                state.prepared_selected = new_selected;
-                if let Some(index) = opened {
-                    if let Some(file) = state.prepared_files.get(index) {
-                        state.info(format!("已选中：{}", file.path_display()));
-                    }
-                }
-            }
+        // ---- 文件表格（3FUI：表格占满工具条与底部提示之间；表头深色带 + 列分隔线 + 内边距） ----
+        // 高度按「页面可视高度 - 已用高度 - 底部提示行」计算：表格内部滚动，底部提示常驻可见。
+        // 提示行高度 = 行间距 8 + 单行文字高度 + 6px 余量（避免贴到滚动区底边被裁切）。
+        let hint_height = 8.0 + theme.font_small + 14.0;
+        let viewport_height = ui.clip_rect().height();
+        let content_above = ui.min_rect().height();
+        let table_height =
+            (viewport_height - content_above - hint_height).max(theme.table_row_height * 4.0);
+        let mut table_outcome = PrepareTableOutcome::default();
+        egui::Frame::NONE.fill(theme.table_bg).show(ui, |ui| {
+            ui.set_height(table_height);
+            table_outcome = prepare_table(
+                ui,
+                &theme,
+                &state.prepared_files,
+                state.prepared_selected,
+                table_height,
+            );
         });
+        let mut new_selected = state.prepared_selected;
+        if let Some(index) = table_outcome.clicked.or(table_outcome.keyboard_move) {
+            new_selected = Some(index);
+        }
+        // Enter/Space 主操作与双击同义（选中的同时提示当前文件）。
+        let mut opened: Option<usize> = None;
+        if let Some(index) = table_outcome.double_clicked.or(table_outcome.activated) {
+            new_selected = Some(index);
+            opened = Some(index);
+        }
+        state.prepared_selected = new_selected;
+        if let Some(index) = opened {
+            if let Some(file) = state.prepared_files.get(index) {
+                state.info(format!("已选中：{}", file.path_display()));
+            }
+        }
+
+        // ---- 底部提示（3FUI：表格下方常驻一行提示） ----
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "也可以把文件直接拖进窗口任意位置追加；列表选中行后按 Delete 删除。",
+            )
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+        );
         ui.add_space(10.0);
 
         flat_group(ui, |ui| {
             widgets::section_title(ui, "使用说明");
             let drop_line = if state.platform_backend == PlatformBackend::Wayland {
-                "Wayland 原生模式不能整页拖放；可用「浏览文件…」「粘贴路径」，或切到 X11 后端后重启。"
+                "Wayland 原生模式不能整页拖放；可用「添加文件」「添加文件夹及子目录」「粘贴路径」，或切到 X11 后端后重启。"
             } else {
                 "支持整页拖放；文件夹递归时会跳过隐藏文件与系统保留目录。"
             };
             for line in [
                 drop_line,
                 "「加入编码队列」会使用当前预设（参数面板中的设置）为每个文件创建任务，可在编码队列页查看进度。",
-                "排序下拉会清空当前选中行。",
+                "排序下拉会清空当前选中行；「后缀名升序/降序」按大写后缀排序。",
             ] {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -734,13 +1027,44 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 /// 按当前排序方式排序。
 fn sort_files(state: &mut AppState) {
-    match state.prepare_sort {
+    sort_prepared_files(&mut state.prepared_files, state.prepare_sort);
+}
+
+/// 按指定排序方式排序准备文件（纯函数，便于回归测试）。
+///
+/// 「后缀名」排序大小写不敏感（按 `ext_upper` 逐字符折叠 ASCII 大小写比较），
+/// 使用稳定排序：同后缀文件保持列表原有次序（3FUI 列表顺序）。
+fn sort_prepared_files(files: &mut [PreparedFile], sort: PrepareSort) {
+    match sort {
         PrepareSort::ListAsc => {}
-        PrepareSort::ListDesc => state.prepared_files.reverse(),
-        PrepareSort::SizeAsc => state.prepared_files.sort_by_key(|file| file.size_bytes),
-        PrepareSort::SizeDesc => state
-            .prepared_files
-            .sort_by_key(|file| std::cmp::Reverse(file.size_bytes)),
+        PrepareSort::ListDesc => files.reverse(),
+        PrepareSort::SizeAsc => files.sort_by_key(|file| file.size_bytes),
+        PrepareSort::SizeDesc => {
+            files.sort_by_key(|file| std::cmp::Reverse(file.size_bytes));
+        }
+        PrepareSort::ExtAsc => {
+            files.sort_by(|a, b| compare_ext_ignore_case(&a.ext_upper, &b.ext_upper))
+        }
+        PrepareSort::ExtDesc => {
+            files.sort_by(|a, b| compare_ext_ignore_case(&b.ext_upper, &a.ext_upper));
+        }
+    }
+}
+
+/// 大小写不敏感的后缀比较（逐字符折叠，避免每次比较分配字符串）。
+fn compare_ext_ignore_case(left: &str, right: &str) -> Ordering {
+    let mut left = left.chars().flat_map(char::to_lowercase);
+    let mut right = right.chars().flat_map(char::to_lowercase);
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) => match a.cmp(&b) {
+                Ordering::Equal => {}
+                other => return other,
+            },
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
     }
 }
 
@@ -1013,5 +1337,121 @@ mod tests {
     #[test]
     fn queue_command_empty_file_list_is_rejected() {
         assert!(queue_command_for_prepared(&[], &PresetV6::default()).is_err());
+    }
+
+    /// 用户反馈 4：新增「按后缀名」排序——大小写不敏感，同后缀保持原有次序（稳定排序）。
+    #[test]
+    fn ext_sort_asc_is_case_insensitive_and_stable() {
+        let mut files: Vec<PreparedFile> = [
+            "/videos/a.MP4",
+            "/videos/b.mkv",
+            "/videos/c.mp4",
+            "/videos/d.Mkv",
+            "/videos/no_ext",
+        ]
+        .iter()
+        .map(|path| prepared(path))
+        .collect();
+        sort_prepared_files(&mut files, PrepareSort::ExtAsc);
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["no_ext", "b.mkv", "d.Mkv", "a.MP4", "c.mp4"],
+            "后缀名升序：空后缀最前、大小写不敏感、同后缀保持添加顺序"
+        );
+    }
+
+    /// 后缀名降序：组间反向，组内仍保持添加顺序（稳定排序，不因反转比较器而打乱同后缀）。
+    #[test]
+    fn ext_sort_desc_keeps_same_suffix_order() {
+        let mut files: Vec<PreparedFile> = [
+            "/videos/a.MP4",
+            "/videos/b.mkv",
+            "/videos/c.mp4",
+            "/videos/d.Mkv",
+            "/videos/no_ext",
+        ]
+        .iter()
+        .map(|path| prepared(path))
+        .collect();
+        sort_prepared_files(&mut files, PrepareSort::ExtDesc);
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a.MP4", "c.mp4", "b.mkv", "d.Mkv", "no_ext"],
+            "后缀名降序：同后缀组内保持添加顺序"
+        );
+    }
+
+    /// 后缀名比较是大小写不敏感的（`MP4` 与 `mp4`、`Mkv` 与 `MKV` 同组）。
+    #[test]
+    fn compare_ext_ignore_case_folds_ascii_case() {
+        assert_eq!(compare_ext_ignore_case("MP4", "mp4"), Ordering::Equal);
+        assert_eq!(compare_ext_ignore_case("mkv", "Mkv"), Ordering::Equal);
+        assert_eq!(compare_ext_ignore_case("", "MKV"), Ordering::Less);
+        assert_eq!(compare_ext_ignore_case("MKV", ""), Ordering::Greater);
+        assert_eq!(compare_ext_ignore_case("MP4", "MKV"), Ordering::Greater);
+    }
+
+    /// 排序下拉：新选项追加在末尾，旧选项顺序与默认值不变（兼容旧行为/旧截图）。
+    #[test]
+    fn prepare_sort_all_appends_extension_variants() {
+        assert_eq!(
+            PrepareSort::ALL,
+            &[
+                PrepareSort::ListAsc,
+                PrepareSort::ListDesc,
+                PrepareSort::SizeAsc,
+                PrepareSort::SizeDesc,
+                PrepareSort::ExtAsc,
+                PrepareSort::ExtDesc,
+            ]
+        );
+        assert_eq!(PrepareSort::ExtAsc.title(), "后缀名升序");
+        assert_eq!(PrepareSort::ExtDesc.title(), "后缀名降序");
+        // 排序只是会话内状态（不写 Settings），默认值保持「列表升序」。
+        assert_eq!(PrepareSort::default(), PrepareSort::ListAsc);
+    }
+
+    /// 3FUI 单元格内边距：表头与数据行都经过 `table_cell`，左内边距统一为 8px（文字不贴边）。
+    #[test]
+    fn table_cell_padding_is_uniform_for_header_and_rows() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let files = vec![
+            prepared("/videos/样例 A.mp4"),
+            prepared("/videos/样例 B.mkv"),
+        ];
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut paddings: Vec<f32> = Vec::new();
+        // 前几帧 egui_extras 会做尺寸测量（sizing pass）；取稳定后一帧的结果。
+        for _ in 0..3 {
+            cell_padding_probe::reset();
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let _ = prepare_table(ui, &theme, &files, None, 240.0);
+            });
+            // 测试不渲染到屏幕：丢弃纹理增量，避免 egui 报「TexturesDelta 未应用」。
+            output.textures_delta.clear();
+            paddings = cell_padding_probe::take();
+        }
+        assert_eq!(
+            paddings.len(),
+            12,
+            "应覆盖表头 4 列 + 2 行 × 4 列单元格：{paddings:?}"
+        );
+        // 期望值必须是字面量：不能引用 `TABLE_CELL_PADDING_X`，否则 token 被改成 0 时断言
+        // 仍然成立（自指断言）。保留 ±0.5 容差用于吸收像素取整。
+        for padding in &paddings {
+            assert!(
+                (padding - 8.0).abs() < 0.5,
+                "表头与数据行的左内边距应为 8px（±0.5），实际：{paddings:?}"
+            );
+        }
     }
 }

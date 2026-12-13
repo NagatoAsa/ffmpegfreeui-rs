@@ -549,6 +549,10 @@ pub enum PrepareSort {
     SizeAsc,
     /// 大小降序。
     SizeDesc,
+    /// 后缀名升序（大小写不敏感，同后缀保持添加顺序）。
+    ExtAsc,
+    /// 后缀名降序（大小写不敏感，同后缀保持添加顺序）。
+    ExtDesc,
 }
 
 impl PrepareSort {
@@ -560,15 +564,19 @@ impl PrepareSort {
             PrepareSort::ListDesc => "列表降序",
             PrepareSort::SizeAsc => "大小升序",
             PrepareSort::SizeDesc => "大小降序",
+            PrepareSort::ExtAsc => "后缀名升序",
+            PrepareSort::ExtDesc => "后缀名降序",
         }
     }
 
-    /// 全部排序方式。
+    /// 全部排序方式（顺序即下拉顺序；新选项追加在末尾，旧选项位置不变）。
     pub const ALL: &'static [PrepareSort] = &[
         PrepareSort::ListAsc,
         PrepareSort::ListDesc,
         PrepareSort::SizeAsc,
         PrepareSort::SizeDesc,
+        PrepareSort::ExtAsc,
+        PrepareSort::ExtDesc,
     ];
 }
 

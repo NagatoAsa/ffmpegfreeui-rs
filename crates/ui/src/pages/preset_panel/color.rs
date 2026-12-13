@@ -592,7 +592,7 @@ fn combo_row(
                 water,
                 COLOR_COMBO_WIDTH,
             );
-            ui.add_space(10.0);
+            ui.add_space(widgets::FORM_LABEL_GAP);
             widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
         },
     );
@@ -625,7 +625,7 @@ fn labeled_combo_row(
             water,
             COLOR_COMBO_WIDTH,
         );
-        ui.add_space(10.0);
+        ui.add_space(widgets::FORM_LABEL_GAP);
         widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
     });
     changed

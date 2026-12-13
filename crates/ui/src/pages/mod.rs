@@ -508,9 +508,9 @@ mod light_render_tests {
     #[test]
     fn light_start_page_renders_headless() {
         let texts = render_light_page("start", |state| state.page = Page::Start);
-        // 起始页三栏：文档与资源 / 版本与 ffmpeg / 变更日志。
+        // 起始页三栏：文档与资源 / 版本与 ffmpeg / 最近更新。
         assert!(texts.iter().any(|text| text.contains("文档与资源")));
-        assert!(texts.iter().any(|text| text.contains("变更日志")));
+        assert!(texts.iter().any(|text| text.contains("最近更新")));
         assert!(texts.iter().any(|text| text.contains("版本与 ffmpeg")));
     }
 

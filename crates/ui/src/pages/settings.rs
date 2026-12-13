@@ -244,7 +244,7 @@ fn row_combo_inline<T: Copy + PartialEq>(
     let mut changed = false;
     let response = settings_row(ui, |ui| {
         changed = settings_combo(ui, label, value, options, width);
-        ui.add_space(10.0);
+        ui.add_space(widgets::FORM_LABEL_GAP);
         widgets::wrapped_label(ui, label.to_owned(), theme.text, theme.font_body);
     });
     response.on_hover_text(tooltip);
@@ -640,7 +640,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                 &THEME_MODE_OPTIONS,
                 SETTINGS_WIDE_COMBO_WIDTH,
             );
-            ui.add_space(10.0);
+            ui.add_space(widgets::FORM_LABEL_GAP);
             widgets::wrapped_label(
                 ui,
                 "主题模式".to_owned(),
@@ -1123,9 +1123,9 @@ fn render_schedule(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                 SETTINGS_COMBO_WIDTH,
             )
             .changed();
-            ui.add_space(10.0);
+            ui.add_space(widgets::FORM_LABEL_GAP);
             let _ = widgets::text_field(ui, "processor-quick-fill", &mut quick_fill, "", 100.0);
-            ui.add_space(10.0);
+            ui.add_space(widgets::FORM_LABEL_GAP);
             ui.label(
                 egui::RichText::new("短文本框：输入 ?~? 然后 Enter 来快速填写")
                     .size(state.theme.font_small)

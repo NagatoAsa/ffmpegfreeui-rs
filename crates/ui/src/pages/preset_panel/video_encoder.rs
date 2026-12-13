@@ -411,7 +411,8 @@ fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
 fn multi_column_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     let theme = crate::theme::current(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+        // 行内「标签 → 控件」与「控件 → 标签」统一走 token（此前写死 10）。
+        ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
         ui.set_min_height(theme.row_height);
         add_contents(ui);
     });

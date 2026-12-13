@@ -29,6 +29,35 @@ use crate::theme::{self, Theme};
 
 /// 表单标签列基准宽度（：label 左 200 / 自适应）。
 pub const LABEL_WIDTH: f32 = 200.0;
+
+/// 表单「提示文字 ↔ 控件」水平间距 token（8px，深/浅色一致）。
+///
+/// 用户反馈「复选框/文本框的提示文字有的紧贴左边、有的有间距」的根因是同一层几处
+/// 各自覆盖了水平间距：`labeled_row` 直接吃父级 `Style::spacing.item_spacing.x`
+/// （页面把它改成 0.0 时标签就贴住控件），音频/字幕/附加内容页的行内标签用
+/// `add_space(4.0)` 或 `add_space(6.0)`，而「控件 → 行尾说明」又用 `add_space(10.0)`。
+///
+/// 统一规则（本 token 是唯一入口）：
+/// - 行标签（含 `--param` 注解）→ 控件；
+/// - 控件 → 同一行的常驻短标签/行尾说明；
+/// - 复选框方框 → 文字；开关文字 → 轨道。
+///
+/// 取值依据：3FUI Designer 行内 `JustEmptyControl` 与 egui 全局
+/// `item_spacing.x = 8`（`Theme::base` 两套调色板共用几何，故浅色/深色同值）。
+/// 只影响水平间距，不改变控件宽度、行高与文案。
+pub const FORM_LABEL_GAP: f32 = 8.0;
+
+/// 表单输入框内文字（含水印/提示）左内边距 token（8px）。
+///
+/// 与 [`FORM_LABEL_GAP`] 同值：3FUI `ModernTextBox` 的内边距与行内间隔一致，
+/// 保证「框外提示文字」和「框内水印」看起来是同一档距离。
+pub const FORM_TEXT_INSET: i8 = 8;
+
+/// 导航/列表搜索框内文字左内边距（10px，3FUI 侧栏搜索框 token）。
+///
+/// 不属于表单行，单独命名以免和 [`FORM_TEXT_INSET`] 混用。
+pub const SEARCH_TEXT_INSET: i8 = 10;
+
 /// 普通输入框默认宽度。
 pub const FIELD_WIDTH: f32 = 220.0;
 /// 下拉框默认宽度。
@@ -215,7 +244,57 @@ impl<'a> From<&'a str> for RowLabel<'a> {
     }
 }
 
-/// 一行表单：左侧标签（200px/自适应 + 参数名注解 + tooltip）+ 右侧控件，行高 42。
+/// 行内常驻短标签（3FUI `HCL_*`：没有标签列的「标签 + 控件」紧凑行）。
+///
+/// 音频/字幕/附加内容等页把这些行写成 `item_spacing.x = 0.0` + 显式间距；此前各自的
+/// `add_space(4.0/6.0/10.0)` 让同一列里「标签贴着控件」和「拉开 10px」并存。这里把
+/// 间距收敛到 [`FORM_LABEL_GAP`]，页面只调用本函数、不再自己写间距。
+///
+/// 返回标签响应（可继续 `.on_hover_text`）；调用方所在行仍应保持
+/// `item_spacing.x = 0.0`，否则间距会与行内默认间距叠加。
+/// 行内常驻短标签（可指定字号/文字色；标签后自动留 [`FORM_LABEL_GAP`]）。
+///
+/// 返回标签响应（可继续 `.on_hover_text`）；调用方所在行仍应保持
+/// `item_spacing.x = 0.0`，否则间距会与行内默认间距叠加。
+pub fn inline_label_styled(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    font_size: f32,
+    color: egui::Color32,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let text = text.into();
+    let mut response = ui.label(
+        egui::RichText::new(text.as_str())
+            .size(font_size)
+            .color(color),
+    );
+    if let Some(tooltip) = tooltip {
+        response = response.on_hover_text(tooltip);
+    }
+    ui.add_space(FORM_LABEL_GAP);
+    #[cfg(test)]
+    form_metrics::record_inline_row(|| text, response.rect.right(), ui.cursor().left());
+    response
+}
+
+/// 行内常驻短标签（正文字号 + 主文字色）。
+pub fn inline_label(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let theme = theme(ui);
+    inline_label_styled(ui, text, theme.font_body, theme.text, tooltip)
+}
+
+/// 一行表单：左侧标签（宽度上限 [`LABEL_WIDTH`]、含参数名注解 + tooltip）+ 右侧控件，
+/// 行高 [`Theme::row_height`]。
+///
+/// 标签列右边界 → 控件列左边界的水平间距固定为 [`FORM_LABEL_GAP`]：行内先清零
+/// `item_spacing.x` 再显式 `add_space`，因此父级把 `item_spacing.x` 改成 0.0/4.0/10.0
+/// （设置页 `settings_row`、滤镜弹窗等）都不会再让标签贴住控件或拉开；标签列与控件列
+/// 内部仍沿用调用方原有间距，控件之间的相对位置不变。
 pub fn labeled_row<'a>(
     ui: &mut egui::Ui,
     label: impl Into<RowLabel<'a>>,
@@ -224,14 +303,20 @@ pub fn labeled_row<'a>(
     let label = label.into();
     let theme = theme(ui);
     let row_height = theme.row_height;
+    // 调用方的控件间距：标签列（标签↔参数名注解）与控件列内部继续沿用。
+    let inner_spacing_x = ui.spacing().item_spacing.x;
+    let mut columns: Option<(f32, f32)> = None;
     let mut row_response = ui
         .horizontal(|ui| {
+            // 列与列之间的间距只由 token 决定（见 FORM_LABEL_GAP 文档）。
+            ui.spacing_mut().item_spacing.x = 0.0;
             let available = ui.available_width();
             let label_width = LABEL_WIDTH.min((available - 140.0).max(80.0));
-            ui.allocate_ui_with_layout(
+            let label_column = ui.allocate_ui_with_layout(
                 egui::vec2(label_width, row_height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = inner_spacing_x;
                     ui.add(egui::Label::new(label.text).truncate());
                     if let Some(param) = label.param {
                         ui.add_space(4.0);
@@ -244,27 +329,47 @@ pub fn labeled_row<'a>(
                     }
                 },
             );
+            ui.add_space(FORM_LABEL_GAP);
             let content_width = ui.available_width();
-            ui.allocate_ui_with_layout(
+            let control_column = ui.allocate_ui_with_layout(
                 egui::vec2(content_width, row_height),
                 egui::Layout::left_to_right(egui::Align::Center),
-                add_contents,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = inner_spacing_x;
+                    add_contents(ui);
+                },
             );
+            columns = Some((
+                label_column.response.rect.right(),
+                control_column.response.rect.left(),
+            ));
         })
         .response;
     if let Some(tooltip) = label.tooltip {
         row_response = row_response.on_hover_text(tooltip);
     }
     #[cfg(test)]
-    crate::layout_probe::record_response(
-        crate::layout_probe::KIND_LABELED_ROW,
-        || match label.param {
-            Some(param) => format!("{}（{param}）", label.text),
-            None => label.text.to_owned(),
-        },
-        &row_response,
-        ui,
-    );
+    {
+        if let Some((label_right, control_left)) = columns {
+            form_metrics::record_row(
+                || match label.param {
+                    Some(param) => format!("{}（{param}）", label.text),
+                    None => label.text.to_owned(),
+                },
+                label_right,
+                control_left,
+            );
+        }
+        crate::layout_probe::record_response(
+            crate::layout_probe::KIND_LABELED_ROW,
+            || match label.param {
+                Some(param) => format!("{}（{param}）", label.text),
+                None => label.text.to_owned(),
+            },
+            &row_response,
+            ui,
+        );
+    }
     row_response
 }
 
@@ -286,7 +391,7 @@ pub fn text_field(
                     egui::vec2(width, theme.control_height),
                     egui::TextEdit::singleline(buffer)
                         .hint_text(placeholder)
-                        .margin(egui::Margin::symmetric(8, 4))
+                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
                         .align(egui::Align2::LEFT_CENTER),
                 )
             })
@@ -338,7 +443,7 @@ pub fn path_field(
                     egui::vec2(text_width, theme.control_height),
                     egui::TextEdit::singleline(value)
                         .hint_text(placeholder)
-                        .margin(egui::Margin::symmetric(8, 4))
+                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
                         .align(egui::Align2::LEFT_CENTER),
                 )
             });
@@ -387,7 +492,7 @@ pub fn search_field(
                 egui::vec2(width, theme.control_height),
                 egui::TextEdit::singleline(buffer)
                     .hint_text(placeholder)
-                    .margin(egui::Margin::symmetric(10, 4))
+                    .margin(egui::Margin::symmetric(SEARCH_TEXT_INSET, 4))
                     .align(egui::Align2::LEFT_CENTER),
             )
         })
@@ -474,7 +579,7 @@ pub fn editable_combo(
                     egui::TextEdit::singleline(value)
                         .frame(egui::Frame::NONE)
                         .hint_text(water_text)
-                        .margin(egui::Margin::symmetric(8, 4))
+                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
                         .align(egui::Align2::LEFT_CENTER),
                 );
                 let (rect, arrow) = ui.allocate_exact_size(
@@ -580,6 +685,8 @@ pub fn param_checkbox(
     let theme = theme(ui);
     let enabled = ui.is_enabled();
     let text = text.into();
+    #[cfg(test)]
+    let probe_text = text.text().to_owned();
     let galley = text.into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
@@ -588,7 +695,8 @@ pub fn param_checkbox(
     );
     let size = theme.checkbox_size;
     let height = galley.size().y.max(theme.checkbox_control_height).max(size);
-    let width = size + 8.0 + galley.size().x;
+    // 方框 → 文字：与行标签 → 控件同一 token（见 FORM_LABEL_GAP）。
+    let width = size + FORM_LABEL_GAP + galley.size().x;
     let (rect, mut response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if enabled && response.hovered() {
@@ -641,11 +749,9 @@ pub fn param_checkbox(
             stroke,
         );
     }
+    let text_left = box_rect.right() + FORM_LABEL_GAP;
     ui.painter().galley(
-        egui::pos2(
-            box_rect.right() + 8.0,
-            rect.center().y - galley.size().y * 0.5,
-        ),
+        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
         galley,
         if enabled {
             theme.text
@@ -653,10 +759,14 @@ pub fn param_checkbox(
             theme.text_disabled
         },
     );
+    #[cfg(test)]
+    form_metrics::record_checkbox(|| probe_text.clone(), box_rect.right(), text_left);
     response
 }
 
 /// 开关（自绘胶囊轨道 + 圆形滑块；控件高 35、轨道 50×26、滑块边距 3）。
+///
+/// 文字 → 轨道间距与行标签 → 控件同一 token（[`FORM_LABEL_GAP`]）。
 pub fn switch_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -666,14 +776,18 @@ pub fn switch_field(
     let theme = theme(ui);
     ui.push_id(id_salt, |ui| {
         let font = egui::FontId::proportional(theme.font_body);
-        let label_width = if label.is_empty() {
+        let label_text = if label.is_empty() {
             0.0
         } else {
             ui.painter()
                 .layout_no_wrap(label.to_owned(), font, theme.text)
                 .size()
                 .x
-                + 10.0
+        };
+        let label_width = if label.is_empty() {
+            0.0
+        } else {
+            label_text + FORM_LABEL_GAP
         };
         let switch_size = egui::vec2(theme.switch_width, (theme.switch_height - 9.0).max(18.0));
         let total_width = label_width + switch_size.x;
@@ -726,6 +840,14 @@ pub fn switch_field(
             thumb_radius,
             egui::Stroke::new(1.0, theme.checkbox_border),
         );
+        #[cfg(test)]
+        if !label.is_empty() {
+            form_metrics::record_switch(
+                || label.to_owned(),
+                rect.left() + label_text,
+                track.left(),
+            );
+        }
         response
     })
     .inner
@@ -985,7 +1107,7 @@ pub fn multiline_field(
                     .desired_rows(rows)
                     .desired_width(width)
                     .font(egui::TextStyle::Monospace)
-                    .margin(egui::Margin::symmetric(8, 6)),
+                    .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 6)),
             )
         })
     })
@@ -2976,6 +3098,118 @@ pub fn matches_filter(filter: &str, title: &str) -> bool {
     nav_filter_matches(filter, title)
 }
 
+/// 表单「文字 ↔ 控件」水平间距记录器（**仅测试路径**）。
+///
+/// 目的：把「提示文字与框的间距」从人眼审查截图变成 headless 断言。控件在渲染时把
+/// 「左侧文字右边界」和「右侧控件左边界」记进线程局部槽位，测试即可断言
+/// `control_left - text_right == FORM_LABEL_GAP ± 0.5`（[`super::FORM_LABEL_GAP`]）。
+///
+/// 未启用时所有钩子只做一次布尔检查，不影响正常渲染；`enable` 返回的守卫在 `Drop`
+/// 时关闭记录（测试 panic 也不会把记录器泄漏给后续用例）。
+#[cfg(test)]
+pub(crate) mod form_metrics {
+    use std::cell::{Cell, RefCell};
+
+    /// 一次记录到的水平间距（逻辑点）。
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct GapRecord {
+        /// 记录种类：`labeled_row` / `checkbox` / `switch`。
+        pub(crate) kind: &'static str,
+        /// 文字标识（行标签 / 复选框文案 / 开关文案）。
+        pub(crate) label: String,
+        /// 左侧文字右边界。
+        pub(crate) text_right: f32,
+        /// 右侧控件左边界。
+        pub(crate) control_left: f32,
+    }
+
+    impl GapRecord {
+        /// 实测间距（控件左边界 − 文字右边界）。
+        pub(crate) fn gap(&self) -> f32 {
+            self.control_left - self.text_right
+        }
+    }
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static RECORDS: RefCell<Vec<GapRecord>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// 记录启用守卫：`Drop` 时关闭记录器。
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ENABLED.with(|enabled| enabled.set(false));
+        }
+    }
+
+    /// 启用本线程的记录器并清空旧记录。
+    pub(crate) fn enable() -> Guard {
+        RECORDS.with(|records| records.borrow_mut().clear());
+        ENABLED.with(|enabled| enabled.set(true));
+        Guard
+    }
+
+    /// 当前线程是否正在记录。
+    #[inline]
+    fn is_enabled() -> bool {
+        ENABLED.with(Cell::get)
+    }
+
+    /// 取走本次记录（取出后清空）。
+    pub(crate) fn take() -> Vec<GapRecord> {
+        RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut()))
+    }
+
+    fn push(kind: &'static str, label: String, text_right: f32, control_left: f32) {
+        // NaN/inf：控件没渲染出内容时 `min_rect` 可能是空矩形，跳过避免误判。
+        if !text_right.is_finite() || !control_left.is_finite() {
+            return;
+        }
+        RECORDS.with(|records| {
+            records.borrow_mut().push(GapRecord {
+                kind,
+                label,
+                text_right,
+                control_left,
+            });
+        });
+    }
+
+    /// 记录一行 [`super::labeled_row`] 的「标签右边界 → 控件左边界」。
+    pub(crate) fn record_row(label: impl FnOnce() -> String, text_right: f32, control_left: f32) {
+        if is_enabled() {
+            push("labeled_row", label(), text_right, control_left);
+        }
+    }
+
+    /// 记录一行 [`super::inline_label`] 的「常驻短标签右边界 → 控件左边界」。
+    pub(crate) fn record_inline_row(
+        label: impl FnOnce() -> String,
+        text_right: f32,
+        control_left: f32,
+    ) {
+        if is_enabled() {
+            push("inline_label", label(), text_right, control_left);
+        }
+    }
+
+    /// 记录复选框的「方框右边界 → 文字左边界」。
+    pub(crate) fn record_checkbox(label: impl FnOnce() -> String, box_right: f32, text_left: f32) {
+        if is_enabled() {
+            push("checkbox", label(), box_right, text_left);
+        }
+    }
+
+    /// 记录开关的「文字右边界 → 轨道左边界」。
+    pub(crate) fn record_switch(label: impl FnOnce() -> String, text_right: f32, track_left: f32) {
+        if is_enabled() {
+            push("switch", label(), text_right, track_left);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4803,5 +5037,292 @@ mod tests {
             },
         );
         output.textures_delta.clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // 表单「提示文字 ↔ 控件」间距（token = FORM_LABEL_GAP）
+    // -----------------------------------------------------------------------
+
+    /// 间距断言容差（egui 布局取整为像素）。
+    const GAP_TOLERANCE: f32 = 0.5;
+
+    /// token 本身与主题默认 `item_spacing.x` 同值（浅色/深色一致）。
+    #[test]
+    fn form_spacing_tokens_follow_theme_spacing() {
+        assert!(
+            (FORM_LABEL_GAP - 8.0).abs() < f32::EPSILON,
+            "表单间距 token 应为 8px，实际 {FORM_LABEL_GAP}"
+        );
+        assert_eq!(
+            f32::from(FORM_TEXT_INSET),
+            FORM_LABEL_GAP,
+            "输入框内文字内边距应与标签间距同值"
+        );
+        // 深/浅两套调色板共用 Theme::base 的几何：`item_spacing.x` 都是 8。
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let spacing = ctx.global_style().spacing.item_spacing.x;
+            assert!(
+                (spacing - FORM_LABEL_GAP).abs() < f32::EPSILON,
+                "主题 {} 的 item_spacing.x={spacing} 应等于表单间距 token",
+                if theme.is_light() { "light" } else { "dark" }
+            );
+        }
+    }
+
+    /// 合成用例：父级把 `item_spacing.x` 改成 0.0（设置页 `settings_row`、滤镜弹窗的写法）
+    /// 时，`labeled_row` 的标签列 → 控件列间距必须仍然是 token，而不是 0。
+    #[test]
+    fn labeled_row_keeps_token_gap_when_parent_zeroes_spacing() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut buffer = String::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 240.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _guard = form_metrics::enable();
+        let mut output = ctx.run_ui(input, |ui| {
+            // 模拟页面把行内间距清零。
+            ui.spacing_mut().item_spacing.x = 0.0;
+            labeled_row(ui, "标签", |ui| {
+                text_field(ui, "gap-probe", &mut buffer, "提示", 200.0);
+            });
+        });
+        output.textures_delta.clear();
+        let records = form_metrics::take();
+        let row = records
+            .iter()
+            .find(|record| record.kind == "labeled_row" && record.label == "标签")
+            .unwrap_or_else(|| panic!("未记录到 labeled_row「标签」：{records:?}"));
+        assert!(
+            (row.gap() - FORM_LABEL_GAP).abs() <= GAP_TOLERANCE,
+            "父级 item_spacing.x=0 时标签→控件间距应仍为 {}，实测 {}（label_right={}, control_left={}）",
+            FORM_LABEL_GAP,
+            row.gap(),
+            row.text_right,
+            row.control_left
+        );
+    }
+
+    /// 复选框「方框 → 文字」与开关「文字 → 轨道」用同一 token。
+    #[test]
+    fn checkbox_and_switch_text_gaps_match_token() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut checked = true;
+        let mut switched = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 240.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _guard = form_metrics::enable();
+        let mut output = ctx.run_ui(input, |ui| {
+            param_checkbox(ui, "启用快速预设", &mut checked);
+            switch_field(ui, "gap-switch", &mut switched, "保留元数据");
+        });
+        output.textures_delta.clear();
+        let records = form_metrics::take();
+        for kind in ["checkbox", "switch"] {
+            let record = records
+                .iter()
+                .find(|record| record.kind == kind)
+                .unwrap_or_else(|| panic!("未记录到 {kind}：{records:?}"));
+            assert!(
+                (record.gap() - FORM_LABEL_GAP).abs() <= GAP_TOLERANCE,
+                "{kind}「{}」文字与控件间距应为 {}，实测 {}",
+                record.label,
+                FORM_LABEL_GAP,
+                record.gap()
+            );
+        }
+    }
+
+    /// 渲染一页（真实 app 外壳几何：标题栏 + 左侧导航 + 内容区），返回本帧记录的间距。
+    ///
+    /// `theme` 决定深/浅色（页面与控件都从 Context 取主题）；`state` 由调用方给出页面。
+    fn render_page_gaps(
+        theme: Theme,
+        state: &mut crate::state::AppState,
+        width: f32,
+        height: f32,
+    ) -> Vec<form_metrics::GapRecord> {
+        // 页面测试共用全局锁（页面私有静态槽位）；探针记录器是线程局部的，可独立开关。
+        let _lock = crate::layout_probe::lock_page_tests();
+        let ctx = egui::Context::default();
+        // 与真实启动一致：安装捆绑中文字体，否则标签宽度与发布版不一致。
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        state.theme = theme;
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let _guard = form_metrics::enable();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("form-gap-titlebar")
+                    .exact_size(theme.titlebar_height)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::Panel::left("form-gap-sidebar")
+                    .exact_size(theme.sidebar_width)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::ZERO))
+                    .show(ui, |ui| {
+                        crate::pages::render_page(state.page, state, ui, &cmd_tx);
+                    });
+            });
+            output.textures_delta.clear();
+            records = form_metrics::take();
+        }
+        records
+    }
+
+    /// 临时数据目录 + 默认状态（不读写用户数据目录）。
+    fn gap_test_state(tag: &str) -> crate::state::AppState {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-form-gap-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::state::AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        )
+    }
+
+    /// 断言记录到的每个间距都等于 token，并证明确实记录到了足够多的行（防空断言）。
+    fn assert_gaps_match_token(page: &str, records: &[form_metrics::GapRecord], at_least: usize) {
+        assert!(
+            records.len() >= at_least,
+            "页面「{page}」只记录到 {} 个表单间距（期望 ≥ {at_least}），探针接线可能失效：{records:?}",
+            records.len()
+        );
+        let bad: Vec<&form_metrics::GapRecord> = records
+            .iter()
+            .filter(|record| (record.gap() - FORM_LABEL_GAP).abs() > GAP_TOLERANCE)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "页面「{page}」有 {} 处间距 ≠ {}px：{:?}",
+            bad.len(),
+            FORM_LABEL_GAP,
+            bad
+        );
+    }
+
+    /// 设置页（4 个子页 × 深/浅色）：所有表单行「标签 → 控件」间距 = token。
+    #[test]
+    fn settings_page_form_gaps_match_token_in_both_themes() {
+        use crate::state::{Page, SettingsPage};
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut seen: Vec<String> = Vec::new();
+            for page in [
+                SettingsPage::Interface,
+                SettingsPage::Schedule,
+                SettingsPage::Behavior,
+                SettingsPage::Advanced,
+            ] {
+                let tag = format!(
+                    "settings-{}-{}",
+                    page.id(),
+                    if theme.is_light() { "light" } else { "dark" }
+                );
+                let mut state = gap_test_state(&tag);
+                state.page = Page::Settings;
+                state.settings_page = page;
+                for (width, height) in [(1280.0, 960.0), (1184.0, 661.0)] {
+                    let records = render_page_gaps(theme, &mut state, width, height);
+                    // 逐页只校验间距（子页行数不同，条数由下面的整体统计兜底）。
+                    assert_gaps_match_token(
+                        &format!("设置/{} @{width}×{height}", page.id()),
+                        &records,
+                        0,
+                    );
+                    seen.extend(records.into_iter().map(|record| record.label));
+                }
+            }
+            // 界面显示页必须包含带参数名注解的行（证明记录的是真实表单行而非空断言）。
+            assert!(
+                seen.iter().any(|label| label.contains("ui.language")),
+                "设置页应记录到「界面语言（ui.language）」行：{seen:?}"
+            );
+            assert!(
+                seen.len() >= 6,
+                "设置页整体只记录到 {} 个表单间距，探针接线可能失效：{seen:?}",
+                seen.len()
+            );
+        }
+    }
+
+    /// 参数面板（质量/输出/音频/帧/色彩/编码器 × 深/浅色）：表单行间距 = token。
+    ///
+    /// 覆盖 `labeled_row` 行（参数名 → 控件）与 `inline_label` 行（音频比特率/质量参数
+    /// 等常驻短标签行，修复前是 4px）。
+    #[test]
+    fn param_panel_form_gaps_match_token_in_both_themes() {
+        use crate::state::ParamPage;
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut seen: Vec<String> = Vec::new();
+            let mut inline_rows = 0;
+            for page in [
+                ParamPage::Quality,
+                ParamPage::Output,
+                ParamPage::Audio,
+                ParamPage::VideoEncoder,
+                ParamPage::Color,
+                ParamPage::Frame,
+            ] {
+                let tag = format!(
+                    "param-{}-{}",
+                    page.id(),
+                    if theme.is_light() { "light" } else { "dark" }
+                );
+                let mut state = gap_test_state(&tag);
+                state.page = crate::state::Page::ParameterPanel;
+                state.param_page = page;
+                let records = render_page_gaps(theme, &mut state, 1280.0, 960.0);
+                assert_gaps_match_token(&format!("参数面板/{}", page.id()), &records, 0);
+                inline_rows += records
+                    .iter()
+                    .filter(|record| record.kind == "inline_label")
+                    .count();
+                seen.extend(records.into_iter().map(|record| record.label));
+            }
+            // 质量页必须出现带参数名注解的行；音频页必须出现常驻短标签行
+            // （`inline_label`，修复前 4px 就是这一批）。
+            assert!(
+                seen.iter().any(|label| label.contains("质量控制方式")),
+                "参数面板应记录到「质量控制方式」行：{seen:?}"
+            );
+            assert!(
+                inline_rows > 0,
+                "参数面板应记录到常驻短标签行（音频比特率/质量参数名）：{seen:?}"
+            );
+            assert!(
+                seen.len() >= 8,
+                "参数面板整体只记录到 {} 个表单间距，探针接线可能失效：{seen:?}",
+                seen.len()
+            );
+        }
     }
 }

@@ -466,6 +466,55 @@ pub struct QueuePageState {
     kb_menu_row: Option<usize>,
     /// 键盘菜单是否仍打开（由菜单自身关闭时置 false）。
     kb_menu_open: bool,
+    /// 框选（rubber band）进行中的状态；`None` = 未在框选。
+    pub band: Option<BandSelect>,
+    /// 上一帧 8 列表头单元格矩形（列宽拖动 / 单元格内边距回归测试用）。
+    pub table_column_rects: Vec<egui::Rect>,
+    /// 上一帧表格可用宽（列宽拖动后窗口变窄时用于重置列宽，见 [`render_table`]）。
+    table_width: Option<f32>,
+}
+
+/// 框选（rubber band）状态：在表格空白区按下主键拖动，选中与框选矩形相交的任务行。
+///
+/// 与「行上拖动 = 排序」互斥：起点必须落在表格空白区（不在任何行矩形内），
+/// 见 [`band_selection`] 与 [`render_table`] 里的手势分流。
+#[derive(Debug, Clone)]
+pub struct BandSelect {
+    /// 拖拽起点（屏幕坐标）。
+    pub start: egui::Pos2,
+    /// 当前框选矩形（屏幕坐标，起点到当前指针）。
+    pub rect: egui::Rect,
+    /// 框选开始前的选择（Ctrl/Shift 追加时保留；普通框选为空集）。
+    pub base: HashSet<String>,
+    /// 是否已超过启动阈值（空白区单击不算框选，也不清空选择）。
+    pub moved: bool,
+}
+
+impl BandSelect {
+    /// 以起点开始框选；`base` 为追加基础（普通框选传空集）。
+    #[must_use]
+    pub fn new(start: egui::Pos2, base: HashSet<String>) -> Self {
+        Self {
+            start,
+            rect: egui::Rect::from_min_max(start, start),
+            base,
+            moved: false,
+        }
+    }
+
+    /// 更新到当前指针位置（保持起点不动），并按拖动距离判定是否进入框选。
+    pub fn update(&mut self, pointer: egui::Pos2) {
+        self.rect = egui::Rect::from_two_pos(self.start, pointer);
+        if self.start.distance(pointer) > QUEUE_BAND_MIN_DRAG {
+            self.moved = true;
+        }
+    }
+}
+
+impl Default for BandSelect {
+    fn default() -> Self {
+        Self::new(egui::Pos2::ZERO, HashSet::new())
+    }
 }
 
 impl QueuePageState {
@@ -944,7 +993,47 @@ pub fn row_height(theme: &Theme, task: &QueueTaskUi, show_latest_log: bool) -> f
     }
 }
 
+/// 行内「主行带」高度 = 没有最新日志行时的整行高度（`theme.table_row_height`）。
+///
+/// 所有列的主行文字（名称首行、状态、进度等）都在这条带内垂直居中；名称列的
+/// 最新日志行按名称文字底边定位、不参与带内居中，[`row_height`] 为它新增的
+/// 底部空间正好容纳这一行。这样有无日志行时各列第一行文字的垂直位置完全一致，
+/// 日志行也不会把其它列文字顶偏。
+fn main_line_band_height(theme: &Theme) -> f32 {
+    theme.table_row_height
+}
+
+/// 单元格「主行带」矩形：顶部对齐、高 [`main_line_band_height`]、宽 = 单元格内容宽。
+fn main_line_band_rect(theme: &Theme, ui: &egui::Ui) -> egui::Rect {
+    let content = cell_content_rect(ui.max_rect());
+    egui::Rect::from_min_size(
+        content.left_top(),
+        egui::vec2(content.width(), main_line_band_height(theme)),
+    )
+}
+
+/// 在单元格「主行带」内渲染主行内容（带内左到右 + 垂直居中，与 `cell_layout` 一致）。
+///
+/// 用显式 `max_rect` 的 scope 而不是 `ui.vertical`/`allocate_ui`：后者在横向居中
+/// 布局里会被当成块整体居中/顶端排布，导致名称首行与其它列文字错位。
+fn cell_main_line<R>(
+    theme: &Theme,
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(main_line_band_rect(theme, ui))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        add_contents,
+    )
+    .inner
+}
+
 /// 名称单元格底部行：按设置显示最新日志（关闭时为空）。
+///
+/// `top` 是日志行顶边（由名称文字底边 + 1pt 得到，见名称列）：日志行以显式矩形
+/// 画在名称文字下方，不参与主行带的垂直居中，因此不会抬高名称首行、也不会改变其它列。
 ///
 /// 断开任务的逐字提示不放在名称单元格（3FUI `item.BottomLines` 是跨整行底行，
 /// 名称列 260pt 会截断 25 个全角字），改由 [`render_disconnected_hint`] 全宽横条渲染，
@@ -953,7 +1042,7 @@ fn render_task_bottom_line(
     ui: &mut egui::Ui,
     theme: &Theme,
     task: &QueueTaskUi,
-    _row_color: egui::Color32,
+    top: f32,
     show_latest_log: bool,
 ) {
     if task.disconnected || !show_latest_log {
@@ -967,14 +1056,25 @@ fn render_task_bottom_line(
     } else {
         theme.text_secondary
     };
-    ui.add_space(1.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(latest)
-                .size(theme.font_small)
-                .color(color),
-        )
-        .truncate(),
+    let content = cell_content_rect(ui.max_rect());
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(content.left(), top),
+        egui::vec2(content.width(), theme.font_small + 4.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(latest)
+                        .size(theme.font_small)
+                        .color(color),
+                )
+                .truncate(),
+            );
+        },
     );
 }
 
@@ -1585,6 +1685,88 @@ pub const QUEUE_COLUMN_BASE_WIDTHS: [f32; 8] = [200.0, 70.0, 80.0, 80.0, 150.0, 
 pub const QUEUE_COLUMN_MIN_WIDTHS: [f32; 8] = [140.0, 60.0, 60.0, 60.0, 110.0, 60.0, 70.0, 100.0];
 /// egui_extras 表格列间距（取主题 `item_spacing.x = 8`；8 列共 7 个间隙）。
 pub const QUEUE_COLUMN_SPACING: f32 = 8.0;
+/// 单元格左内边距（表头与数据行一致；对齐 3FUI 原版列表项文字距单元格左 8px）。
+pub const QUEUE_CELL_PADDING_LEFT: f32 = 8.0;
+/// 单元格右内边距（至少 4px：`truncate` 文字不贴住列分隔线/下一列）。
+pub const QUEUE_CELL_PADDING_RIGHT: f32 = 4.0;
+/// 表头列分隔线宽度（2px：3FUI 原版 `1200×700` 截图实测 —— 队列表头 x=456–457、
+/// 准备页 x=389–390/963–964，均为两列像素）。
+///
+/// 队列页与准备文件页口径一致（同为 2px）：准备页此前只显示 1px，是它的 `vline`
+/// 画在单元格 `Ui` 内、被 egui_extras 的单元格 clip 截掉一半，t8 已统一为 2px
+/// （见 `crate::pages::prepare`）。
+/// 本文件只负责队列页的表头带，具体绘制见 [`render_table`]。
+pub const QUEUE_HEADER_SEPARATOR_WIDTH: f32 = 2.0;
+/// 框选启动阈值：指针离开起点超过该距离才进入框选（空白区单击不清空选择）。
+pub const QUEUE_BAND_MIN_DRAG: f32 = 3.0;
+
+/// 单元格内容矩形：左右各留内边距（表头与数据行共用同一套内边距）。
+///
+/// 数据行与表头都走这一个函数，保证「表头文字左缘 = 数据文字左缘」；
+/// 右侧至少 [`QUEUE_CELL_PADDING_RIGHT`]，避免 `truncate` 文字贴住列边界。
+#[must_use]
+pub fn cell_content_rect(cell: egui::Rect) -> egui::Rect {
+    let left = cell.left() + QUEUE_CELL_PADDING_LEFT;
+    let right = (cell.right() - QUEUE_CELL_PADDING_RIGHT).max(left);
+    egui::Rect::from_min_max(
+        egui::pos2(left, cell.top()),
+        egui::pos2(right, cell.bottom()),
+    )
+}
+
+/// 表头背景带的列矩形：优先复用上一帧的实际列矩形（拖动列宽后即本帧几何），
+/// 首帧或窗口宽变化的那一帧退回本帧自适应列宽的推定矩形。
+///
+/// 背景带在 [`render_table`] 里按这些矩形**在 `TableBuilder` 之外**一次性绘制：
+/// 单元格 `Ui` 有 egui_extras 设的 clip，外扩到列间隙的填充与横跨间隙的底线会被裁掉。
+fn header_band_cells(
+    stored: &[egui::Rect],
+    band_left: f32,
+    band_top: f32,
+    width_changed: bool,
+    column_widths: &[f32],
+    spacing_x: f32,
+    header_height: f32,
+) -> Vec<egui::Rect> {
+    let reuse = !width_changed
+        && stored.len() == column_widths.len()
+        && stored.first().is_some_and(|cell| {
+            (cell.left() - band_left).abs() <= 0.5 && (cell.top() - band_top).abs() <= 0.5
+        });
+    if reuse {
+        return stored.to_vec();
+    }
+    let mut cells = Vec::with_capacity(column_widths.len());
+    let mut x = band_left;
+    for width in column_widths {
+        cells.push(egui::Rect::from_min_size(
+            egui::pos2(x, band_top),
+            egui::vec2(*width, header_height),
+        ));
+        x += *width + spacing_x;
+    }
+    cells
+}
+
+/// 框选结果：`base` ∪ 与 `band` 相交的可见行 id（按任务顺序）。
+///
+/// 「相交」包含部分覆盖（3FUI 框选按行矩形与框选矩形是否相交判定），
+/// 因此从表格下方空白处往上拖也能选中被覆盖的行。
+#[must_use]
+pub fn band_selection(
+    base: &HashSet<String>,
+    ids: &[String],
+    row_rects: &[egui::Rect],
+    band: egui::Rect,
+) -> HashSet<String> {
+    let mut selection = base.clone();
+    for (id, rect) in ids.iter().zip(row_rects.iter()) {
+        if rect.intersects(band) {
+            selection.insert(id.clone());
+        }
+    }
+    selection
+}
 
 /// 按可用宽度自适应 8 列宽度（窄列显示修复）。
 ///
@@ -1813,30 +1995,107 @@ fn render_table(
         visuals.override_text_color = Some(theme.table_row_text);
         visuals.faint_bg_color = theme.table_row_alt_bg;
         visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`（不是 `weak_bg_fill`）；
+        // 不覆盖会落到 egui 默认亮灰（实测 120,120,120），比选中行还亮。
+        visuals.widgets.hovered.bg_fill = theme.table_row_hover;
         visuals.selection.bg_fill = theme.table_row_selected;
         // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
+        // 可拖动列宽时 egui_extras 在每个分隔线上画一条贯穿整表的竖线（取
+        // `noninteractive.bg_stroke`）；这里静默常态线，只保留悬停/拖动时的强调线，
+        // 列分隔线由表头自己画（3FUI：分隔线只在表头高度内）。
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.accent);
     }
     // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先扣除其占位。
     let table_width = (ui.available_width() - theme.scrollbar_width).max(1.0);
+    let ui_spacing_x = ui.spacing().item_spacing.x;
     let column_widths = queue_column_widths(table_width);
+    let width_changed = page
+        .table_width
+        .is_none_or(|width| (width - table_width).abs() > 0.5);
+
+    // ---- 表头背景带（整表一次绘制，在 TableBuilder 之外）----
+    //
+    // 背景 / 列分隔线 / 底线不能在单元格 `Ui` 里画：egui_extras 给每个单元格设了 clip
+    // （`StripLayout::cell` 的 `shrink_clip_rect`），外扩到列间隙的填充与横跨间隙的
+    // hline 都会被裁掉 —— 列间隙露出 8px 页面底色、底线在间隙处断开（复审 R1 实测
+    // `review-after/queue-dark.png` y=112 竖条 / y=141 断开）。这里按整表矩形一次性
+    // 画连续背景带（覆盖全部列间隙）、每列右缘 2px 分隔线与底部 2px 线；单元格内只排文字。
+    let band_left = ui.cursor().min.x;
+    let band_top = ui.cursor().min.y;
+    let band_cells = header_band_cells(
+        &page.table_column_rects,
+        band_left,
+        band_top,
+        width_changed,
+        &column_widths,
+        ui_spacing_x,
+        theme.table_header_height,
+    );
+    let band_right = band_cells
+        .last()
+        .map_or(band_left + table_width, |cell| cell.right());
+    let band = egui::Rect::from_min_max(
+        egui::pos2(band_left, band_top),
+        egui::pos2(band_right, band_top + theme.table_header_height),
+    );
+    {
+        let painter = ui.painter();
+        painter.rect_filled(band, egui::CornerRadius::ZERO, theme.table_header_bg);
+        for cell in &band_cells {
+            let separator = egui::Rect::from_min_max(
+                egui::pos2(cell.right() - QUEUE_HEADER_SEPARATOR_WIDTH, band.top()),
+                egui::pos2(cell.right(), band.bottom()),
+            );
+            painter.rect_filled(
+                separator,
+                egui::CornerRadius::ZERO,
+                theme.table_header_separator,
+            );
+        }
+        // 表头底部 2px 线：横跨整条背景带（含列间隙），不再逐列断线。
+        painter.hline(
+            band.x_range(),
+            band.bottom() - QUEUE_HEADER_SEPARATOR_WIDTH * 0.5,
+            egui::Stroke::new(QUEUE_HEADER_SEPARATOR_WIDTH, theme.table_header_separator),
+        );
+    }
+
+    let mut column_rects: Vec<egui::Rect> = Vec::with_capacity(column_widths.len());
     let mut table = TableBuilder::new(ui)
         .id_salt("queue-task-table")
         .sense(egui::Sense::click_and_drag())
         .striped(false)
-        .resizable(false)
+        .resizable(true)
         .vscroll(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .auto_shrink([false, false]);
-    for width in column_widths {
-        table = table.column(Column::exact(width));
+    // 列宽在会话内可拖动（egui_extras 把拖动后的宽度存进表格状态）。窗口宽变化时
+    // 重置为自适应默认宽：否则拖动过的固定宽会让「窄窗不裁切」的自适应失效；
+    // 拖动本身不改变可用宽，所以不会打断正在进行的拖动。
+    if width_changed {
+        table.reset();
+        page.table_width = Some(table_width);
+    }
+    for (index, width) in column_widths.iter().enumerate() {
+        // `at_least` 取「自适应宽与最小宽的最小值」：极窄窗下自适应宽可能已低于
+        // 最小宽，此时不能把列重新撑回去（否则会溢出错位）。
+        let min_width = QUEUE_COLUMN_MIN_WIDTHS[index].min(*width);
+        table = table.column(
+            Column::initial(*width)
+                .at_least(min_width)
+                .clip(true)
+                .resizable(true),
+        );
     }
     if let Some(row) = kb_scroll_to {
         // 键盘导航目标行不在上一帧可见区：先滚到该行，下一帧渲染后再聚焦。
         table = table.scroll_to_row(row, None);
     }
     let table = table.header(theme.table_header_height, |mut header| {
-        for title in [
+        const TITLES: [&str; 8] = [
             "任务名称",
             "状态",
             "进度",
@@ -1845,26 +2104,36 @@ fn render_table(
             "质量",
             "比特率",
             "剩余/已用",
-        ] {
+        ];
+        for title in TITLES.iter() {
             header.col(|ui| {
-                let rect = ui.max_rect();
-                ui.painter()
-                    .rect_filled(rect, egui::CornerRadius::ZERO, theme.table_header_bg);
-                ui.add(egui::Label::new(
-                    egui::RichText::new(title)
-                        .size(theme.font_small)
-                        .color(theme.table_header_text),
-                ));
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom() - 1.0,
-                    egui::Stroke::new(2.0, theme.table_header_separator),
+                let cell = ui.max_rect();
+                column_rects.push(cell);
+                // 背景带/分隔线/底线已在 TableBuilder 之外整表画过一次（R1），
+                // 单元格内只排文字：用与数据行同一套内边距，主行带内左对齐 + 垂直居中。
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(cell_content_rect(cell))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(*title)
+                                    .size(theme.font_small)
+                                    .color(theme.table_header_text),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
             });
         }
     });
 
+    let mut body_rect: Option<egui::Rect> = None;
     table.body(|body| {
+        // 表格主体在屏幕上的矩形（含行下方空白）：框选起点的命中范围。
+        body_rect = Some(body.max_rect());
         body.heterogeneous_rows(heights.into_iter(), |mut row| {
             let index = row.index();
             let Some(task) = snapshot.tasks.get(index) else {
@@ -1875,22 +2144,29 @@ fn render_table(
             let row_color = task.state.color(theme);
 
             // 任务名称（可内联编辑；下方显示最新原始日志行）。
+            //
+            // 名称首行在「主行带」内垂直居中（与其它列同一条带），最新日志行画在
+            // 名称文字下方新增的底部空间里：日志行不再决定名称首行的位置。
             row.col(|ui| {
                 let editing = name_editing.as_deref() == Some(task.id.as_str());
                 if editing {
-                    let response = ui.add_sized(
-                        egui::vec2(ui.available_width().max(80.0), theme.control_height),
-                        egui::TextEdit::singleline(&mut name_buffer),
-                    );
-                    if !response.has_focus() {
-                        response.request_focus();
-                    }
+                    let (name_bottom, lost_focus) = cell_main_line(theme, ui, |ui| {
+                        let response = ui.add_sized(
+                            egui::vec2(ui.available_width().max(80.0), theme.control_height),
+                            egui::TextEdit::singleline(&mut name_buffer),
+                        );
+                        if !response.has_focus() {
+                            response.request_focus();
+                        }
+                        (response.rect.bottom(), response.lost_focus())
+                    });
+                    render_task_bottom_line(ui, theme, task, name_bottom + 1.0, show_latest_log);
                     let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
                     if escape {
                         name_editing = None;
                         name_buffer.clear();
-                    } else if enter || response.lost_focus() {
+                    } else if enter || lost_focus {
                         // 3FUI `AfterLabelEdit`：原样写回，允许空名（展示回退输入文件名）。
                         if name_buffer != task.name {
                             pending.command(QueueUiCommand::Rename {
@@ -1902,34 +2178,40 @@ fn render_table(
                         name_buffer.clear();
                     }
                 } else {
-                    ui.vertical(|ui| {
-                        ui.add_space(2.0);
+                    let name_bottom = cell_main_line(theme, ui, |ui| {
                         ui.add(
                             egui::Label::new(egui::RichText::new(&task.name).color(row_color))
                                 .truncate(),
-                        );
-                        render_task_bottom_line(ui, theme, task, row_color, show_latest_log);
+                        )
+                        .rect
+                        .bottom()
                     });
+                    render_task_bottom_line(ui, theme, task, name_bottom + 1.0, show_latest_log);
                 }
             });
 
             // 状态。
             row.col(|ui| {
-                let cursor = ui.cursor();
-                ui.painter().circle_filled(
-                    egui::pos2(cursor.left() + 4.0, cursor.center().y),
-                    4.0,
-                    row_color,
-                );
-                ui.add_space(12.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(task.state.label())
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    // 圆点与状态文字同在主行带内垂直居中。圆点画在左内边距内（不外挤
+                    // 文字宽度）：默认列宽 70 下「正在处理」需 48px，文字从内容左缘
+                    // +8px 起才能完整显示（修复前从 +16px 起会被截断成「正在…」）。
+                    let band = ui.max_rect();
+                    ui.painter().circle_filled(
+                        egui::pos2(band.left() + 3.5, band.center().y),
+                        3.0,
+                        row_color,
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(task.state.label())
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 进度。
@@ -1939,75 +2221,87 @@ fn render_table(
                     .get(&task.id)
                     .map(String::as_str)
                     .unwrap_or("");
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_progress_text(task, progress_text))
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_progress_text(task, progress_text))
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 效率（断开任务清空，3FUI `:25`）。
             row.col(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_speed_text(task))
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_speed_text(task))
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 大小 / 预估（实际超输入红、预估超输入黄、否则整行色）。
             row.col(|ui| {
                 let estimate_over = snapshot.estimate_size_over_input.contains(&task.id);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_size_estimate(task))
-                            .size(theme.font_small)
-                            .color(size_color(*theme, task, row_color, estimate_over)),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_size_estimate(task))
+                                .size(theme.font_small)
+                                .color(size_color(*theme, task, row_color, estimate_over)),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 质量（完成/停止/错误清空）。
             row.col(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_quality_text(task))
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_quality_text(task))
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 比特率（断开任务清空，3FUI `:30`）。
             row.col(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_bitrate_text(task))
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_bitrate_text(task))
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 剩余 / 已用（3FUI 文本；完成显示「耗时 …」）。
             row.col(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format_remaining_elapsed(task))
-                            .size(theme.font_small)
-                            .color(row_color),
-                    )
-                    .truncate(),
-                );
+                cell_main_line(theme, ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_remaining_elapsed(task))
+                                .size(theme.font_small)
+                                .color(row_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
 
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
@@ -2151,12 +2445,98 @@ fn render_table(
             dragging = None;
         }
     }
+    // ---- 框选（rubber band）----
+    // 手势分流：行上按下 = 拖动排序（上一段），表格空白区按下拖动 = 框选多选。
+    if let Some(body_rect) = body_rect {
+        update_band_selection(
+            ui,
+            &mut page.band,
+            body_rect,
+            &row_rects,
+            &ids,
+            &mut selected,
+            &mut anchor,
+            theme,
+        );
+    }
     page.table_rect = Some(ui.max_rect());
+    page.table_column_rects = column_rects;
     page.selected = selected;
     page.anchor = anchor;
     page.name_editing = name_editing;
     page.name_buffer = name_buffer;
     page.dragging = dragging;
+}
+
+/// 框选手势：表格空白区按下主键拖动 → 选中与框选矩形相交的行；Ctrl/Shift 追加。
+///
+/// - 起点必须在 [`TableBody::max_rect`] 内、且不在任何行矩形中（行上拖动仍是排序）；
+/// - 拖动距离超过 [`QUEUE_BAND_MIN_DRAG`] 才生效（空白区单击不清空选择）；
+/// - 框选矩形画在前景层，不会被表格裁剪；释放即结束框选（选择结果保留）。
+#[allow(clippy::too_many_arguments)]
+fn update_band_selection(
+    ui: &egui::Ui,
+    band: &mut Option<BandSelect>,
+    body_rect: egui::Rect,
+    row_rects: &[egui::Rect],
+    ids: &[String],
+    selected: &mut HashSet<String>,
+    anchor: &mut Option<String>,
+    theme: &Theme,
+) {
+    let (pointer, pressed, down, released, modifiers) = ui.input(|input| {
+        (
+            input.pointer.interact_pos(),
+            input.pointer.primary_pressed(),
+            input.pointer.primary_down(),
+            input.pointer.any_released(),
+            input.modifiers,
+        )
+    });
+    if pressed && band.is_none() {
+        if let Some(pos) = pointer {
+            if body_rect.contains(pos) && !row_rects.iter().any(|rect| rect.contains(pos)) {
+                let base = if modifiers.ctrl || modifiers.command || modifiers.shift {
+                    selected.clone()
+                } else {
+                    HashSet::new()
+                };
+                *band = Some(BandSelect::new(pos, base));
+            }
+        }
+    }
+    let Some(state) = band.as_mut() else {
+        return;
+    };
+    if down {
+        if let Some(pos) = pointer {
+            state.update(pos);
+        }
+    }
+    if state.moved {
+        *selected = band_selection(&state.base, ids, row_rects, state.rect);
+        if let Some(first) = ids.iter().find(|id| selected.contains(*id)) {
+            *anchor = Some(first.clone());
+        }
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("queue-band-select"),
+        ));
+        painter.rect_filled(
+            state.rect,
+            egui::CornerRadius::ZERO,
+            theme.accent.gamma_multiply(0.18),
+        );
+        painter.rect_stroke(
+            state.rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if released || !down {
+        *band = None;
+    }
 }
 
 // ---- 快捷键 / 拖放 ----
@@ -2185,6 +2565,7 @@ fn handle_shortcuts(
     if escape {
         page.selected.clear();
         page.dragging = None;
+        page.band = None;
         return;
     }
     let shortcuts = ctx.input(|input| {
@@ -2782,7 +3163,9 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                render_task_bottom_line(ui, &theme, &latest, egui::Color32::WHITE, show_latest_log);
+                // 日志行顶边由调用方给（真实路径是名称文字底边 + 1pt）。
+                let top = ui.max_rect().top() + theme.font_small;
+                render_task_bottom_line(ui, &theme, &latest, top, show_latest_log);
             });
             let texts = collect_texts(&output);
             output.textures_delta.clear();
@@ -2804,7 +3187,8 @@ mod tests {
             ..egui::RawInput::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            render_task_bottom_line(ui, &theme, &disconnected, egui::Color32::WHITE, true);
+            let top = ui.max_rect().top() + theme.font_small;
+            render_task_bottom_line(ui, &theme, &disconnected, top, true);
         });
         let texts = collect_texts(&output);
         output.textures_delta.clear();
@@ -3717,5 +4101,1384 @@ mod tests {
             None,
         );
         assert_eq!(state.notifications.back().unwrap().anchor, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 队列表格「主行带」对齐回归（headless 渲染 + 软件光栅化截图）
+// ---------------------------------------------------------------------------
+//
+// 用户反馈：编码队列页里任务名文字与其它列文字在垂直方向不齐，为显示日志行预留
+// 空间后更明显。本模块把这条反馈变成可复现的 headless 断言：
+// 1. 构造 3 类行（无日志 / Running + 日志 / Error + 日志），用真实 `render_table`
+//    渲染两帧，按 `Shape::Text` 的几何量出名称首行与状态/进度列文字的 `rect.top`
+//    与文字基线；
+// 2. 断言「主行带」不变量：名称首行与其它列文字基线一致、日志行仍完整落在名称
+//    下方、有日志行时不把其它列文字顶偏；
+// 3. 同一帧的网格用软件光栅化器画成 PNG（仅在设置
+//    `FFMPEGFREEUI_RS_QUEUE_ALIGN_PNG` 时落盘），供人眼复核修前/修后差异。
+//
+// 说明：表格「主行带」= 行顶部起 `theme.table_row_height` 高的区域，等价于没有
+// 日志行时的整行高度；所有列的主行文字都在这个带内垂直居中，日志行只占用名称列
+// 下方新增的底部带。
+#[cfg(test)]
+mod row_alignment_tests {
+    use super::*;
+    use crate::theme::Theme;
+    use std::collections::HashMap;
+
+    /// 截图画幅（逻辑点；像素比 1.0，与既有 1280 宽截图画幅一致）。
+    const SCREEN_WIDTH: f32 = 1280.0;
+    /// 表头 + 3 行（40 + 60 + 60）留白后的画幅高度。
+    const SCREEN_HEIGHT: f32 = 240.0;
+    /// 输出 PNG 的环境变量（值 = 目标文件路径）；未设置时不落盘。
+    const PNG_ENV: &str = "FFMPEGFREEUI_RS_QUEUE_ALIGN_PNG";
+
+    /// 基线容差：名称用 body（13.3，行高 16、ascent 13）字号、其它列用 small（12，
+    /// 行高 14、ascent 11）字号，同一主行带内垂直居中后基线差只有字号缩放的零头
+    /// （实测 1.0px）；留 0.5px 亚像素余量。修复前实测差 9px（无日志行）/ 19px（有日志行）。
+    const BASELINE_TOLERANCE: f32 = 1.5;
+    /// `rect.top` 容差：两字号行高 16/14 居中后 top 天然差 (16-14)/2 = 1.0px，
+    /// 同样留 0.5px 亚像素余量。修复前实测差 11px（无日志行）/ 21px（有日志行）。
+    const TOP_TOLERANCE: f32 = 1.5;
+
+    const NAME_NO_LOG: &str = "无日志任务.mkv";
+    const NAME_RUNNING: &str = "运行中任务.mkv";
+    const NAME_ERROR: &str = "错误任务.mkv";
+    const LOG_RUNNING: &str = "frame= 1440 fps= 25 q=29.0 size= 12288KiB speed=1.00x";
+    const LOG_ERROR: &str = "Conversion failed after retry; 输出已保留";
+
+    /// 一帧中某个文本段的几何（左上角/底边/文字基线，逻辑点）。
+    #[derive(Debug, Clone, PartialEq)]
+    struct TextProbe {
+        /// 文本内容。
+        text: String,
+        /// 绘制起点 x（= Label rect 左边）。
+        left: f32,
+        /// 绘制起点 y（= Label rect 顶边）。
+        top: f32,
+        /// 文本底边。
+        bottom: f32,
+        /// 第一行文字基线（屏幕坐标）。
+        baseline: f32,
+    }
+
+    /// 收集本帧所有文本段的几何。
+    fn text_probes(output: &egui::FullOutput) -> Vec<TextProbe> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<TextProbe>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    // TextShape.pos 是 galley 原点；行内 glyph.pos.y 是相对行的基线偏移。
+                    let baseline = text.galley.rows.first().map_or(text.pos.y, |placed| {
+                        let glyph_offset =
+                            placed.row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y);
+                        text.pos.y + placed.pos.y + glyph_offset
+                    });
+                    out.push(TextProbe {
+                        text: text.galley.text().to_owned(),
+                        left: text.pos.x,
+                        top: text.pos.y,
+                        bottom: text.pos.y + text.galley.size().y,
+                        baseline,
+                    });
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 按文本精确查找一段文字（找不到时把本帧全部文本写进失败信息）。
+    fn probe<'a>(probes: &'a [TextProbe], needle: &str) -> &'a TextProbe {
+        probes
+            .iter()
+            .find(|entry| entry.text == needle)
+            .unwrap_or_else(|| {
+                let texts: Vec<&str> = probes.iter().map(|entry| entry.text.as_str()).collect();
+                panic!("本帧没有文本「{needle}」，实际文本：{texts:?}")
+            })
+    }
+
+    /// 3 类行共用的任务快照字段（数值不参与对齐断言，只为截图可读）。
+    fn probe_task(id: &str, name: &str, state: QueueTaskState) -> QueueTaskUi {
+        QueueTaskUi {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            state,
+            progress: 0.42,
+            speed_text: "1.02x".to_owned(),
+            output_size_text: "8.0 MiB".to_owned(),
+            estimate_size_text: "19.1 MiB".to_owned(),
+            quality_text: "CRF 38".to_owned(),
+            bitrate_text: "1677.7 kb/s".to_owned(),
+            remaining_text: "00:25:12".to_owned(),
+            elapsed_text: "00:17:20".to_owned(),
+            ..QueueTaskUi::default()
+        }
+    }
+
+    /// 无日志 / Running + 日志 / Error + 日志 三类行。
+    fn probe_snapshot() -> QueueUiSnapshot {
+        let no_log = probe_task("no-log", NAME_NO_LOG, QueueTaskState::Completed);
+        let mut running = probe_task("running", NAME_RUNNING, QueueTaskState::Running);
+        running.latest_log = Some(LOG_RUNNING.to_owned());
+        let mut error = probe_task("error", NAME_ERROR, QueueTaskState::Error);
+        error.latest_log = Some(LOG_ERROR.to_owned());
+        error.log_is_error = true;
+        let mut snapshot = QueueUiSnapshot {
+            tasks: vec![no_log, running, error],
+            ..QueueUiSnapshot::default()
+        };
+        for (id, text) in [("no-log", "100%"), ("running", "42.0%"), ("error", "17.5%")] {
+            snapshot
+                .progress_texts
+                .insert(id.to_owned(), text.to_owned());
+        }
+        snapshot
+    }
+
+    /// 一次 headless 渲染的结果：活着的 `Context`（tessellate 需要字体/纹理配置）、
+    /// 最后一帧输出、本帧文本几何、累计纹理（字体图集）与最后一帧的页面状态
+    /// （列矩形、选择集合等回归断言用）。
+    struct Frame {
+        ctx: egui::Context,
+        output: egui::FullOutput,
+        probes: Vec<TextProbe>,
+        textures: HashMap<egui::TextureId, egui::ColorImage>,
+        page: QueuePageState,
+    }
+
+    /// 累计纹理增删（字体图集第一帧是整图、后续帧是补丁）。
+    fn apply_textures(
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        delta: &egui::TexturesDelta,
+    ) {
+        for (id, image_deltas) in &delta.set {
+            for image_delta in image_deltas {
+                let egui::ImageData::Color(image) = &image_delta.image;
+                let Some([patch_x, patch_y]) = image_delta.pos else {
+                    textures.insert(*id, image.as_ref().clone());
+                    continue;
+                };
+                let Some(target) = textures.get_mut(id) else {
+                    continue;
+                };
+                let target_width = target.size[0];
+                let target_height = target.size[1];
+                for (row, chunk) in image.pixels.chunks_exact(image.size[0]).enumerate() {
+                    for (col, pixel) in chunk.iter().enumerate() {
+                        let (x, y) = (patch_x + col, patch_y + row);
+                        if x < target_width && y < target_height {
+                            target.pixels[y * target_width + x] = *pixel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 渲染队列表格两帧（第二帧布局已稳定），返回最后一帧的几何与纹理。
+    fn render_frame(theme: &Theme) -> Frame {
+        render_scenario(
+            theme,
+            &probe_snapshot(),
+            HashSet::new(),
+            None,
+            None,
+            egui::vec2(SCREEN_WIDTH, SCREEN_HEIGHT),
+        )
+    }
+
+    /// 按指定快照/选择/指针/框选渲染队列表格三帧（悬停高亮在第二帧才生效），
+    /// 返回最后一帧的几何与纹理。截图与几何回归共用同一条渲染路径。
+    fn render_scenario(
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        selected: HashSet<String>,
+        pointer: Option<egui::Pos2>,
+        band: Option<BandSelect>,
+        size: egui::Vec2,
+    ) -> Frame {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        // 预设框选状态逐帧回填：截图取最后一帧，框选矩形与选中结果都要留在画面上。
+        let preset_band = band.clone();
+        let mut page = QueuePageState {
+            selected,
+            band,
+            ..QueuePageState::default()
+        };
+        let mut pending = Pending::default();
+        let mut textures = HashMap::new();
+        let mut probes = Vec::new();
+        let mut last_output = None;
+        for frame_index in 0..3 {
+            page.band = preset_band.clone();
+            let mut events = Vec::new();
+            // 第 1 帧把指针移到目标行：egui_extras 第 2 帧按上一帧 response 画悬停底色。
+            if let Some(pos) = pointer {
+                if frame_index == 1 {
+                    events.push(egui::Event::PointerMoved(pos));
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme.bg)
+                            .inner_margin(egui::Margin::same(8)),
+                    )
+                    .show(ui, |ui| {
+                        render_table(ui, theme, snapshot, &mut page, &mut pending, true);
+                    });
+            });
+            apply_textures(&mut textures, &output.textures_delta);
+            // 纹理增量必须被“消费”掉（epaint 在 Drop 时断言），这里已累计到本地图集。
+            output.textures_delta.clear();
+            probes = text_probes(&output);
+            last_output = Some(output);
+        }
+        Frame {
+            ctx,
+            output: last_output.expect("至少渲染一帧"),
+            probes,
+            textures,
+            page,
+        }
+    }
+
+    /// 断言主行带对齐不变量：名称首行与状态/进度列文字的基线与 `rect.top` 一致。
+    ///
+    /// 由 dark/light 两个主题共用（几何与调色板无关，浅色只是换色板）：
+    /// 修复前 dark 主题实测 Δtop 为 -11px（无日志行）/ -21px（有日志行）。
+    fn assert_main_line_alignment(theme: &Theme, tag: &str) {
+        let frame = render_frame(theme);
+        for (name, status, progress) in [
+            (NAME_NO_LOG, "已完成", "100%"),
+            (NAME_RUNNING, "正在处理", "42.0%"),
+            (NAME_ERROR, "错误", "17.5%"),
+        ] {
+            let name_probe = probe(&frame.probes, name);
+            for other in [probe(&frame.probes, status), probe(&frame.probes, progress)] {
+                let baseline_gap = (name_probe.baseline - other.baseline).abs();
+                assert!(
+                    baseline_gap <= BASELINE_TOLERANCE,
+                    "{tag}：「{name}」首行基线 {:.2} 与「{}」基线 {:.2} 差 {baseline_gap:.2}px\
+                     （容差 {BASELINE_TOLERANCE}）",
+                    name_probe.baseline,
+                    other.text,
+                    other.baseline
+                );
+                let top_gap = (name_probe.top - other.top).abs();
+                assert!(
+                    top_gap <= TOP_TOLERANCE,
+                    "{tag}：「{name}」首行 rect.top {:.2} 与「{}」rect.top {:.2} 差 {top_gap:.2}px\
+                     （容差 {TOP_TOLERANCE}；body/small 行高差本身 2px）",
+                    name_probe.top,
+                    other.text,
+                    other.top
+                );
+            }
+        }
+    }
+
+    /// 名称首行（第一行）与状态/进度列文字的基线与 `rect.top` 一致——无论该行是否
+    /// 在名称下方显示最新日志行（用户反馈的核心问题）。
+    ///
+    /// 深色 + 浅色两个调色板都断言同一不变量：状态圆点/行底色在浅色下是不同 token，
+    /// 若哪天有人按主题单独调布局，这里会红。
+    #[test]
+    fn queue_name_first_line_matches_status_and_progress_columns() {
+        assert_main_line_alignment(&Theme::dark(), "dark");
+        let light = Theme::light();
+        assert!(light.is_light(), "浅色用当前提：应拿到浅色调色板");
+        assert_main_line_alignment(&light, "light");
+    }
+
+    /// 最新日志行只占名称下方新增的底部带：名字与其它列的主行位置不受影响，
+    /// 日志行本身落在名称文字下方、与名称左对齐。
+    #[test]
+    fn queue_latest_log_keeps_main_line_and_sits_below_name() {
+        let frame = render_frame(&Theme::dark());
+        let mut gaps = Vec::new();
+        for (name, status, log) in [
+            (NAME_NO_LOG, "已完成", None),
+            (NAME_RUNNING, "正在处理", Some(LOG_RUNNING)),
+            (NAME_ERROR, "错误", Some(LOG_ERROR)),
+        ] {
+            let name_probe = probe(&frame.probes, name);
+            let status_probe = probe(&frame.probes, status);
+            gaps.push(name_probe.top - status_probe.top);
+            let Some(log) = log else {
+                continue;
+            };
+            let log_probe = probe(&frame.probes, log);
+            assert!(
+                log_probe.top >= name_probe.bottom,
+                "日志行「{log}」应完整落在名称下方：log.top={:.2}，name.bottom={:.2}",
+                log_probe.top,
+                name_probe.bottom
+            );
+            assert!(
+                (log_probe.left - name_probe.left).abs() <= 0.5,
+                "日志行应与名称左对齐：log.left={:.2}，name.left={:.2}",
+                log_probe.left,
+                name_probe.left
+            );
+        }
+        // 无日志行与有日志行的「名称首行 - 状态列」偏移必须一致：
+        // 日志行不得把其它列文字顶偏，也不得把名称首行抬高/压低。
+        let base_gap = gaps[0];
+        for (index, gap) in gaps.iter().enumerate() {
+            assert!(
+                (gap - base_gap).abs() <= BASELINE_TOLERANCE,
+                "第 {index} 行的「名称首行 - 状态列」偏移 {gap:.2}px 与无日志行 {base_gap:.2}px 不一致"
+            );
+        }
+    }
+
+    /// 复核截图：设置 `FFMPEGFREEUI_RS_QUEUE_ALIGN_PNG=<文件路径>` 时把同一帧的
+    /// 网格软件光栅化后写 PNG（常规测试运行不落盘），并打印每段文字的几何。
+    #[test]
+    fn queue_table_alignment_screenshot() {
+        let frame = render_frame(&Theme::dark());
+        for entry in &frame.probes {
+            println!(
+                "top={:>6.1} bottom={:>6.1} baseline={:>6.1} left={:>6.1} {:?}",
+                entry.top, entry.bottom, entry.baseline, entry.left, entry.text
+            );
+        }
+        let Some(path) = std::env::var_os(PNG_ENV) else {
+            return;
+        };
+        let size = [SCREEN_WIDTH as usize, SCREEN_HEIGHT as usize];
+        let pixels = rasterize(&frame, size, Theme::dark().bg);
+        let path = std::path::Path::new(&path);
+        write_png(path, size, &pixels);
+        println!("已写出队列对齐截图：{}", path.display());
+    }
+
+    // ---- 表头/内边距/选中/框选 截图与几何回归 ----
+
+    /// 截图/回归场景画幅（逻辑点；1280 宽与既有截图画幅一致）。
+    const SCENARIO_WIDTH: f32 = 1280.0;
+    /// 4 行（40×4）+ 表头 40 + 余量，留出表格下方空白（框选起点区）。
+    const SCENARIO_HEIGHT: f32 = 320.0;
+    /// 输出 PNG 的环境变量（值 = 文件前缀，如 `artifacts/ui-polish/before`）；
+    /// 未设置时不落盘。
+    const UI_PNG_ENV: &str = "FFMPEGFREEUI_RS_QUEUE_UI_PNG";
+
+    const NAME_PENDING: &str = "等待开始片段.mkv";
+    const NAME_PAUSED: &str = "已暂停任务.mkv";
+    const NAME_DONE: &str = "已完成任务.mkv";
+    const LOG_PAUSED: &str =
+        "frame= 2401 fps= 33 q=28.0 size= 20480KiB speed=0.471x elapsed=0:00:12.05";
+
+    /// 截图/回归场景：未处理 / 运行中（带日志）/ 已暂停（带日志 + 剩余/已用）/ 已完成。
+    ///
+    /// 覆盖 3FUI 原版截图的四个要点：表头、选中行（多选）、行内最新日志、暂停任务的
+    /// `剩余 - 已用`（`5m52s - 2s`）。
+    fn scenario_snapshot() -> QueueUiSnapshot {
+        let mut pending = probe_task("pending", NAME_PENDING, QueueTaskState::Pending);
+        // 未处理任务的时间列为空（3FUI `默认时间文本`）。
+        pending.remaining_text.clear();
+        pending.elapsed_text.clear();
+        let mut running = probe_task("running", NAME_RUNNING, QueueTaskState::Running);
+        running.latest_log = Some(LOG_RUNNING.to_owned());
+        let mut paused = probe_task("paused", NAME_PAUSED, QueueTaskState::Paused);
+        paused.latest_log = Some(LOG_PAUSED.to_owned());
+        paused.remaining_text = "5m52s".to_owned();
+        paused.elapsed_text = "2s".to_owned();
+        // 完成任务的时间列为「耗时 …」（适配层 `format_old_elapsed` 的产物）。
+        let mut done = probe_task("done", NAME_DONE, QueueTaskState::Completed);
+        done.remaining_text.clear();
+        done.elapsed_text = "耗时 3 分 12 秒".to_owned();
+        let mut snapshot = QueueUiSnapshot {
+            tasks: vec![pending, running, paused, done],
+            ..QueueUiSnapshot::default()
+        };
+        for (id, text) in [
+            ("pending", ""),
+            ("running", "42.0%"),
+            ("paused", "17.5%"),
+            ("done", "100%"),
+        ] {
+            snapshot
+                .progress_texts
+                .insert(id.to_owned(), text.to_owned());
+        }
+        snapshot
+    }
+
+    /// 场景选中集合：多选「运行中 + 已暂停」两行。
+    fn scenario_selection() -> HashSet<String> {
+        HashSet::from(["running".to_owned(), "paused".to_owned()])
+    }
+
+    /// 选择集合字面量（本模块内使用；`tests` 模块的同名 helper 不可见）。
+    fn set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// 把一帧按主题渲染成 PNG（`prefix-<theme>-<scenario>.png`）；未设置环境变量时不落盘。
+    fn write_scenario_png(
+        frame: &Frame,
+        prefix: &std::ffi::OsStr,
+        theme_tag: &str,
+        scenario: &str,
+        background: egui::Color32,
+    ) {
+        let size = [SCENARIO_WIDTH as usize, SCENARIO_HEIGHT as usize];
+        let pixels = rasterize(frame, size, background);
+        let path = format!(
+            "{}-{theme_tag}-{scenario}.png",
+            std::path::Path::new(prefix).display()
+        );
+        let path = std::path::Path::new(&path);
+        write_png(path, size, &pixels);
+        println!("已写出队列 UI 截图：{}", path.display());
+    }
+
+    /// 修前/修后复核截图：多选两行 + 悬停未选中行，深色/浅色各一张。
+    ///
+    /// 运行方式（`cargo test ... queue_table_polish_screenshot`）：
+    /// `FFMPEGFREEUI_RS_QUEUE_UI_PNG=artifacts/ui-polish/before`。
+    #[test]
+    fn queue_table_polish_screenshot() {
+        let snapshot = scenario_snapshot();
+        let hover = Some(egui::pos2(600.0, 75.0));
+        let Some(prefix) = std::env::var_os(UI_PNG_ENV) else {
+            return;
+        };
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let frame = render_scenario(
+                &theme,
+                &snapshot,
+                scenario_selection(),
+                hover,
+                None,
+                egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+            );
+            write_scenario_png(&frame, &prefix, tag, "selected", theme.bg);
+        }
+    }
+
+    /// 框选进行中的截图（同时断言框选矩形确实结算出选中行）。
+    #[test]
+    fn queue_band_selection_screenshot() {
+        let theme = Theme::dark();
+        let mut band = BandSelect::new(egui::pos2(600.0, 300.0), HashSet::new());
+        band.update(egui::pos2(900.0, 150.0));
+        assert!(band.moved);
+        let frame = render_scenario(
+            &theme,
+            &scenario_snapshot(),
+            HashSet::new(),
+            None,
+            Some(band),
+            egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+        );
+        assert!(
+            !frame.page.selected.is_empty(),
+            "框选矩形覆盖行时应结算出选中集合"
+        );
+        let Some(prefix) = std::env::var_os(UI_PNG_ENV) else {
+            return;
+        };
+        write_scenario_png(&frame, &prefix, "dark", "band", theme.bg);
+    }
+
+    /// 一帧 headless 渲染（可注入指针事件），返回本帧文本几何。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> Vec<TextProbe> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut pending = Pending::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    render_table(ui, theme, snapshot, page, &mut pending, true);
+                });
+        });
+        apply_textures(textures, &output.textures_delta);
+        output.textures_delta.clear();
+        text_probes(&output)
+    }
+
+    /// 用固定主题/画幅起一个 headless 表格会话（字体与样式已安装）。
+    fn harness_context(theme: &Theme) -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        ctx
+    }
+
+    /// 表头单元格矩形（按列）。
+    fn column_rects(page: &QueuePageState) -> &[egui::Rect] {
+        &page.table_column_rects
+    }
+
+    /// 指针按下事件。
+    fn pointer_press(pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        }
+    }
+
+    /// 指针释放事件。
+    fn pointer_release(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    // ---- 表头/内边距/列宽/选中/框选 回归 ----
+
+    /// 像素探针：读软件光栅化后的 RGB（测试画幅固定为 `SCENARIO_*`）。
+    fn pixel_at(pixels: &[[u8; 4]], size: [usize; 2], x: f32, y: f32) -> [u8; 3] {
+        let index = y as usize * size[0] + x as usize;
+        let pixel = pixels[index];
+        [pixel[0], pixel[1], pixel[2]]
+    }
+
+    /// RGB 三元组（`Color32` → 断言用）。
+    fn rgb(color: egui::Color32) -> [u8; 3] {
+        [color.r(), color.g(), color.b()]
+    }
+
+    /// 像素颜色近似比较（软件光栅化的纹理采样/取整会带来 ±1 误差）。
+    fn assert_rgb_near(actual: [u8; 3], expected: [u8; 3], message: &str) {
+        let close = actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| actual.abs_diff(*expected) <= 1);
+        assert!(
+            close,
+            "{message}：实际 {actual:?}，期望 {expected:?}（容差 1）"
+        );
+    }
+
+    /// R1（复审阻断）：表头背景带与底线必须是**像素级**连续 —— 列间隙不能露出页面底色，
+    /// 底线不能在间隙断开。深/浅各断言一次。
+    ///
+    /// 旧断言只比较相邻填充矩形首尾相接（`header_fill_rect`），而实际绘制发生在
+    /// 单元格 `Ui` 内、被 egui_extras 的单元格 clip 裁掉，所以假绿。这里直接光栅化
+    /// 真实渲染结果，在列间隙中点取像素：
+    /// - 表头中部：必须是 `table_header_bg`（页面底色 `theme.bg` 紧邻其外）；
+    /// - 底线 y：必须是 `table_header_separator`。
+    #[test]
+    fn queue_header_band_is_pixel_continuous_across_column_gaps() {
+        let size = [SCENARIO_WIDTH as usize, SCENARIO_HEIGHT as usize];
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let frame = render_scenario(
+                &theme,
+                &scenario_snapshot(),
+                HashSet::new(),
+                None,
+                None,
+                egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+            );
+            let rects = column_rects(&frame.page).to_vec();
+            assert_eq!(rects.len(), 8, "{tag}：队列表格应有 8 列");
+            let pixels = rasterize(&frame, size, theme.bg);
+            let header_bg = rgb(theme.table_header_bg);
+            let separator = rgb(theme.table_header_separator);
+            let page_bg = rgb(theme.bg);
+            assert_ne!(
+                header_bg, page_bg,
+                "{tag}：表头底色不能等于页面底色（否则断言无意义）"
+            );
+            // 表头带竖向中部（文字只占列内，间隙里没有文字）。
+            let y = ((rects[0].top() + rects[0].bottom()) * 0.5).floor();
+            for index in 0..rects.len() - 1 {
+                let gap_mid = ((rects[index].right() + rects[index + 1].left()) * 0.5).floor();
+                assert!(
+                    (rects[index].right() - rects[index + 1].left()).abs() >= 6.0,
+                    "{tag}：第 {index}/{index} 列间隙应存在（egui_extras 列间距 8px）"
+                );
+                let pixel = pixel_at(&pixels, size, gap_mid, y);
+                assert_rgb_near(
+                    pixel,
+                    header_bg,
+                    &format!(
+                        "{tag}：第 {index}/{} 列间隙（x={gap_mid}, y={y}）应为表头底色 {header_bg:?}（被单元格 clip 裁掉就会是页面底色 {page_bg:?}）",
+                        index + 1
+                    ),
+                );
+            }
+            // 底线：2px 线覆盖 [bottom-2, bottom)，取 bottom-1 一行；在间隙 x 处必须连续。
+            let y_line = (rects[0].bottom() - 1.0).floor();
+            for index in 0..rects.len() - 1 {
+                let gap_mid = ((rects[index].right() + rects[index + 1].left()) * 0.5).floor();
+                let pixel = pixel_at(&pixels, size, gap_mid, y_line);
+                assert_rgb_near(
+                    pixel,
+                    separator,
+                    &format!(
+                        "{tag}：第 {index}/{} 列间隙的底线（x={gap_mid}, y={y_line}）应为分隔线色 {separator:?}（旧实现逐列画 hline，间隙处断开）",
+                        index + 1
+                    ),
+                );
+            }
+            // 反证：表头带下方一行应是页面底色，确保 y 采样没落在表头带下方。
+            let below = pixel_at(&pixels, size, 600.0, (rects[0].bottom() + 6.0).floor());
+            assert_rgb_near(below, page_bg, &format!("{tag}：表头带下方应为页面底色"));
+        }
+    }
+
+    /// R2：内边距断言用**字面量**（8 / 4 / 2），不用 token 自身 —— 把
+    /// `QUEUE_CELL_PADDING_LEFT` 改成 0 时这里必须失败。
+    #[test]
+    fn queue_cell_content_rect_uses_literal_padding() {
+        let cell = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 40.0));
+        let content = cell_content_rect(cell);
+        assert_eq!(content.left(), cell.left() + 8.0, "左内边距必须是 8px");
+        assert_eq!(content.right(), cell.right() - 4.0, "右内边距必须是 4px");
+        // 极窄单元格：右内边距不得把内容宽压成负值。
+        let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(6.0, 10.0));
+        assert_eq!(cell_content_rect(narrow).width(), 0.0);
+        // R5：队列表头分隔线口径 2px（3FUI 原版实测 x=456–457 两列像素；准备页 t8 起
+        // 同为 2px —— 此前只显示 1px 是 vline 被单元格 clip 截掉一半）。
+        assert_eq!(QUEUE_HEADER_SEPARATOR_WIDTH, 2.0);
+    }
+
+    /// 表头带复用上一帧列矩形（拖动列宽后对齐），首帧/窗口宽变化退回自适应列宽。
+    #[test]
+    fn queue_header_band_cells_reuse_previous_rects_until_width_changes() {
+        let stored = vec![
+            egui::Rect::from_min_size(egui::pos2(8.0, 48.0), egui::vec2(200.0, 40.0)),
+            egui::Rect::from_min_size(egui::pos2(216.0, 48.0), egui::vec2(70.0, 40.0)),
+        ];
+        let widths = [180.0f32, 70.0];
+        let reused = header_band_cells(
+            &stored,
+            8.0,
+            48.0,
+            false,
+            &widths,
+            QUEUE_COLUMN_SPACING,
+            40.0,
+        );
+        assert_eq!(reused, stored, "未变宽时应复用上一帧列矩形");
+        let fresh = header_band_cells(
+            &stored,
+            8.0,
+            48.0,
+            true,
+            &widths,
+            QUEUE_COLUMN_SPACING,
+            40.0,
+        );
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[0].width(), 180.0, "变宽后退回自适应列宽");
+        assert_eq!(fresh[1].left(), 8.0 + 180.0 + 8.0, "推定列矩形含列间距");
+        // 首帧（无上一帧矩形）同样走推定路径。
+        let first = header_band_cells(&[], 8.0, 48.0, false, &widths, QUEUE_COLUMN_SPACING, 40.0);
+        assert_eq!(first.len(), 2);
+    }
+
+    /// 表头文字与 8 列数据文字使用同一左内边距（`列左缘 + 8px`），名称列日志行同步。
+    #[test]
+    fn queue_header_and_cells_use_the_same_left_padding() {
+        let theme = Theme::dark();
+        let frame = render_scenario(
+            &theme,
+            &scenario_snapshot(),
+            HashSet::new(),
+            None,
+            None,
+            egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+        );
+        let rects = column_rects(&frame.page).to_vec();
+        assert_eq!(rects.len(), 8, "队列表格应有 8 列");
+        let titles = [
+            "任务名称",
+            "状态",
+            "进度",
+            "效率",
+            "大小/预估",
+            "质量",
+            "比特率",
+            "剩余/已用",
+        ];
+        for (index, title) in titles.iter().enumerate() {
+            let entry = probe(&frame.probes, title);
+            // R2：字面量 8px（不用 token，token 改 0 时本断言必须失败）。
+            let expected = rects[index].left() + 8.0;
+            assert!(
+                (entry.left - expected).abs() <= 0.5,
+                "表头「{title}」左缘 {:.2} 应为列左缘 + 8 = {expected:.2}",
+                entry.left
+            );
+        }
+        // 运行中行 8 列都有文本：逐列核对数据行左内边距。
+        let running_cells = [
+            NAME_RUNNING,
+            "正在处理",
+            "42.0%",
+            "1.02x",
+            "8.0 MiB - 19.1 MiB",
+            "CRF 38",
+            "1677.7 kb/s",
+            "00:25:12 - 00:17:20",
+        ];
+        for (index, text) in running_cells.iter().enumerate() {
+            let entry = probe(&frame.probes, text);
+            // 状态列先画状态圆点（在内边距内）再 `add_space(8)`，文字额外右移 8px。
+            let inner_offset = if index == 1 { 8.0 } else { 0.0 };
+            let expected = rects[index].left() + 8.0 + inner_offset;
+            assert!(
+                (entry.left - expected).abs() <= 0.5,
+                "第 {index} 列「{text}」左缘 {:.2} 应为列左缘 + 8 (+{inner_offset}) = {expected:.2}（文字贴边回归）",
+                entry.left
+            );
+            assert!(
+                entry.left >= rects[index].left() + 8.0 - 0.5,
+                "第 {index} 列文字不得贴住单元格左缘"
+            );
+        }
+        // 名称列下方的最新日志行同样带内边距。
+        let log = probe(&frame.probes, LOG_RUNNING);
+        assert!(
+            (log.left - (rects[0].left() + 8.0)).abs() <= 0.5,
+            "日志行左缘 {:.2} 应与名称列左内边距（8px）一致",
+            log.left
+        );
+    }
+
+    /// 暂停行显示「剩余 - 已用」（3FUI `5m52s - 2s`）；完成行只显示「耗时 …」；
+    /// 未处理行时间列为空。
+    #[test]
+    fn queue_paused_row_shows_remaining_and_elapsed() {
+        let theme = Theme::dark();
+        let frame = render_scenario(
+            &theme,
+            &scenario_snapshot(),
+            HashSet::new(),
+            None,
+            None,
+            egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+        );
+        let count = |needle: &str| {
+            frame
+                .probes
+                .iter()
+                .filter(|entry| entry.text == needle)
+                .count()
+        };
+        assert_eq!(
+            count("5m52s - 2s"),
+            1,
+            "暂停任务应同时显示剩余与已用：{:?}",
+            frame
+                .probes
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(count("00:25:12 - 00:17:20"), 1, "运行中任务显示剩余 - 已用");
+        assert_eq!(
+            count("耗时 3 分 12 秒"),
+            1,
+            "完成任务只显示「耗时 …」（不显示剩余）"
+        );
+        // 未处理行的时间列为空：整帧不应出现未处理行的剩余/已用文本。
+        assert!(
+            !frame.probes.iter().any(|entry| entry.text == "00:25:12"),
+            "未处理任务不应显示剩余时间"
+        );
+    }
+
+    /// 默认列宽 = 自适应结果（拖动支持不改变默认宽度）；窗口变窄后重新自适应；
+    /// 拖动列分隔线后宽度按位移变化（会话内生效）。
+    #[test]
+    fn queue_default_column_widths_and_drag_resize() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let wide = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                wide,
+                Vec::new(),
+            );
+        }
+        let default_widths: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        let expected = queue_column_widths(wide.x - 16.0 - theme.scrollbar_width);
+        for (index, (width, expected)) in default_widths.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (width - expected).abs() <= 1.0,
+                "第 {index} 列默认宽 {width:.2} 与自适应结果 {expected:.2} 不一致（默认列宽回归）"
+            );
+        }
+        // 变窄：列宽重新自适应（拖动宽度不会破坏窄窗不裁切的修复）。
+        let narrow = egui::vec2(900.0, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                narrow,
+                Vec::new(),
+            );
+        }
+        let narrow_widths: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        let narrow_expected = queue_column_widths(narrow.x - 16.0 - theme.scrollbar_width);
+        for (index, (width, expected)) in
+            narrow_widths.iter().zip(narrow_expected.iter()).enumerate()
+        {
+            assert!(
+                (width - expected).abs() <= 1.0,
+                "窄窗第 {index} 列宽 {width:.2} 应为自适应结果 {expected:.2}"
+            );
+        }
+        // 拖动第 1 列分隔线（egui_extras 手柄在列间隙中点）右移 40px。
+        let handle = egui::pos2(
+            (narrow_widths[0] + 8.0 + (narrow_widths[0] + 8.0 + QUEUE_COLUMN_SPACING)) * 0.5,
+            column_rects(&page)[0].center().y,
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            narrow,
+            vec![
+                egui::Event::PointerMoved(handle),
+                pointer_press(handle, egui::Modifiers::NONE),
+            ],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            narrow,
+            vec![egui::Event::PointerMoved(handle + egui::vec2(40.0, 0.0))],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            narrow,
+            vec![pointer_release(handle + egui::vec2(40.0, 0.0))],
+        );
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                narrow,
+                Vec::new(),
+            );
+        }
+        let dragged: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        assert!(
+            (dragged[0] - (narrow_widths[0] + 40.0)).abs() <= 2.0,
+            "拖动列分隔线 40px 后第 1 列宽应为 {:.2}，实际 {:.2}（列宽拖动未生效）",
+            narrow_widths[0] + 40.0,
+            dragged[0]
+        );
+        assert!(
+            (dragged[1] - narrow_widths[1]).abs() <= 2.0,
+            "其它列宽度不应随拖动变化：{dragged:?}"
+        );
+    }
+
+    /// 选中/悬停/未选中三态：整行纯色（零圆角）、铺满表格宽度。
+    ///
+    /// R3/R4：期望颜色写**字面量**（深色选中 `#363636` = 54,54,54；悬停 46,46,46；
+    /// 页面底 24,24,24），不引用 `theme.table_row_selected/hover` —— 把 token 改回
+    /// 80/60 时本测试必须失败。
+    #[test]
+    fn queue_row_selection_three_states_are_solid_full_width() {
+        const SELECTED: [u8; 3] = [54, 54, 54];
+        const HOVER: [u8; 3] = [46, 46, 46];
+        const PAGE_BG: [u8; 3] = [24, 24, 24];
+        let theme = Theme::dark();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let frame = render_scenario(
+            &theme,
+            &scenario_snapshot(),
+            scenario_selection(),
+            Some(egui::pos2(600.0, 75.0)),
+            None,
+            size,
+        );
+        // token 与字面量对齐（防主题漂移，但断言本身不依赖 token）。
+        assert_eq!(rgb(theme.table_row_selected), SELECTED, "深色选中底色");
+        assert_eq!(rgb(theme.table_row_hover), HOVER, "深色悬停底色");
+        let pixels = rasterize(&frame, [size.x as usize, size.y as usize], theme.bg);
+        let sample = |x: f32, y: f32| pixel_at(&pixels, [size.x as usize, size.y as usize], x, y);
+        let running = probe(&frame.probes, NAME_RUNNING);
+        let pending = probe(&frame.probes, NAME_PENDING);
+        let done = probe(&frame.probes, NAME_DONE);
+        // 选中行：行内左右两端、靠上位置都是同一个纯色（非圆角卡片）。
+        let selected_px = sample(1150.0, running.top - 4.0);
+        assert_eq!(
+            selected_px, SELECTED,
+            "选中行应为纯色整行高亮：{selected_px:?}"
+        );
+        assert_eq!(
+            sample(5.0, running.top - 4.0),
+            SELECTED,
+            "选中行高亮必须铺满整表宽度（左缘 5px 处同色，非圆角）"
+        );
+        assert_eq!(
+            sample(5.0, running.top - 14.0),
+            SELECTED,
+            "选中行高亮必须覆盖行顶部（非圆角卡片）"
+        );
+        // 悬停行：队列 token 字面量 46,46,46，不是 egui 默认亮灰（120,120,120）。
+        assert_eq!(
+            sample(1150.0, pending.top - 4.0),
+            HOVER,
+            "悬停行应为 46,46,46"
+        );
+        // 未选中行：页面底色。
+        assert_eq!(
+            sample(1150.0, done.top - 4.0),
+            PAGE_BG,
+            "未选中行不应有高亮底色"
+        );
+    }
+
+    /// 框选纯逻辑：与框选矩形相交的行并入集合，Ctrl/Shift 基础选择保留；
+    /// 拖动距离小于阈值不算框选。
+    #[test]
+    fn queue_band_selection_merges_intersecting_rows_and_base() {
+        let ids: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let rects: Vec<egui::Rect> = (0..4)
+            .map(|index| {
+                egui::Rect::from_min_size(
+                    egui::pos2(0.0, index as f32 * 40.0),
+                    egui::vec2(100.0, 40.0),
+                )
+            })
+            .collect();
+        let band = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(90.0, 119.0));
+        assert_eq!(
+            band_selection(&HashSet::new(), &ids, &rects, band),
+            set(&["a", "b", "c"]),
+            "框选应包含部分覆盖的行"
+        );
+        assert_eq!(
+            band_selection(&set(&["d"]), &ids, &rects, band),
+            set(&["a", "b", "c", "d"]),
+            "Ctrl 追加时应保留框选前的选择"
+        );
+        let empty_band =
+            egui::Rect::from_min_max(egui::pos2(500.0, 500.0), egui::pos2(500.0, 500.0));
+        assert_eq!(
+            band_selection(&set(&["d"]), &ids, &rects, empty_band),
+            set(&["d"]),
+            "框选矩形不在任何行上时只保留基础选择"
+        );
+        let mut state = BandSelect::new(egui::pos2(10.0, 10.0), set(&["a"]));
+        state.update(egui::pos2(12.0, 12.0));
+        assert!(!state.moved, "位移小于阈值不算框选（空白区单击不清空选择）");
+        state.update(egui::pos2(40.0, 30.0));
+        assert!(state.moved, "位移超过阈值进入框选");
+        assert_eq!(
+            state.rect,
+            egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(40.0, 30.0))
+        );
+    }
+
+    /// 手势分流：空白区按拖 = 框选多选（选择集合按行矩形相交结算）；
+    /// 空白区单击不清空选择；行上拖动仍走排序（不产生框选）。
+    #[test]
+    fn queue_band_drag_in_blank_area_selects_rows() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let mut probes = Vec::new();
+        for _ in 0..2 {
+            probes = harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let done = probe(&probes, NAME_DONE);
+        let blank = egui::pos2(600.0, done.top + 40.0);
+        assert!(
+            blank.y < size.y - 8.0,
+            "表格下方需要有空白区供框选起点：{blank:?}"
+        );
+        // 1) 空白区单击（无位移）：不清空既有选择。
+        page.selected = set(&["running"]);
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(blank),
+                pointer_press(blank, egui::Modifiers::NONE),
+            ],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![pointer_release(blank)],
+        );
+        assert_eq!(page.selected, set(&["running"]), "空白区单击不应清空选择");
+        // 2) 空白区按下后向上拖到「已暂停」行：选中被覆盖的行（paused + done）。
+        let paused = probe(&probes, NAME_PAUSED);
+        let target = egui::pos2(320.0, paused.top - 15.0);
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(blank),
+                pointer_press(blank, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(page.band.is_some(), "空白区按下应进入框选状态");
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        assert_eq!(
+            page.selected,
+            set(&["paused", "done"]),
+            "框选应选中与矩形相交的行，实际：{:?}",
+            page.selected
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![pointer_release(target)],
+        );
+        assert!(page.band.is_none(), "释放后结束框选");
+        assert_eq!(page.selected, set(&["paused", "done"]), "框选结果保留");
+        // 3) 行上拖动仍是排序手势：不产生框选状态。
+        let running = probe(&probes, NAME_RUNNING);
+        let row_pos = egui::pos2(300.0, running.top - 4.0);
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(row_pos),
+                pointer_press(row_pos, egui::Modifiers::NONE),
+            ],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![egui::Event::PointerMoved(row_pos + egui::vec2(0.0, 20.0))],
+        );
+        assert!(page.band.is_none(), "行上拖动应为排序手势，不得启动框选");
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![pointer_release(row_pos + egui::vec2(0.0, 20.0))],
+        );
+    }
+
+    // ---- 软件光栅化（测试专用：把 epaint 网格画成 RGBA，供截图人眼复核）----
+
+    /// 采样纹理（双线性；egui 的颜色是预乘 alpha，sRGB 空间直接乘顶点色）。
+    fn sample_texture(texture: &egui::ColorImage, uv: egui::Pos2) -> [f32; 4] {
+        let width = texture.size[0];
+        let height = texture.size[1];
+        if width == 0 || height == 0 {
+            return [0.0; 4];
+        }
+        let fetch = |x: i64, y: i64| -> [f32; 4] {
+            let x = x.clamp(0, width as i64 - 1) as usize;
+            let y = y.clamp(0, height as i64 - 1) as usize;
+            let color = texture.pixels[y * width + x];
+            [
+                color.r() as f32,
+                color.g() as f32,
+                color.b() as f32,
+                color.a() as f32,
+            ]
+        };
+        let x = uv.x * width as f32 - 0.5;
+        let y = uv.y * height as f32 - 0.5;
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let corners = [
+            fetch(x0, y0),
+            fetch(x0 + 1, y0),
+            fetch(x0, y0 + 1),
+            fetch(x0 + 1, y0 + 1),
+        ];
+        let mut out = [0.0f32; 4];
+        for (channel, value) in out.iter_mut().enumerate() {
+            let top = corners[0][channel] * (1.0 - fx) + corners[1][channel] * fx;
+            let bottom = corners[2][channel] * (1.0 - fx) + corners[3][channel] * fx;
+            *value = top * (1.0 - fy) + bottom * fy;
+        }
+        out
+    }
+
+    /// 三角形边函数（用于重心坐标）。
+    fn edge(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+
+    /// 光栅化一个三角形（重心坐标 + 纹理采样 + 预乘 alpha 的 src-over 混合）。
+    fn rasterize_triangle(
+        buffer: &mut [[f32; 4]],
+        size: [usize; 2],
+        vertices: &[egui::epaint::Vertex; 3],
+        clip: egui::Rect,
+        texture: &egui::ColorImage,
+        pixels_per_point: f32,
+    ) {
+        let points = vertices.map(|vertex| vertex.pos * pixels_per_point);
+        let clip_min = clip.min * pixels_per_point;
+        let clip_max = clip.max * pixels_per_point;
+        let x_start = points
+            .iter()
+            .map(|point| point.x)
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(clip_min.x.floor())
+            .max(0.0);
+        let x_end = points
+            .iter()
+            .map(|point| point.x)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min(clip_max.x.ceil())
+            .min(size[0] as f32);
+        let y_start = points
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(clip_min.y.floor())
+            .max(0.0);
+        let y_end = points
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min(clip_max.y.ceil())
+            .min(size[1] as f32);
+        let area = edge(points[0], points[1], points[2]);
+        if area.abs() < 1.0e-6 {
+            return;
+        }
+        let mut y = y_start as i64;
+        while y < y_end as i64 {
+            let mut x = x_start as i64;
+            while x < x_end as i64 {
+                let sample = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                let weights = [
+                    edge(points[1], points[2], sample) / area,
+                    edge(points[2], points[0], sample) / area,
+                    edge(points[0], points[1], sample) / area,
+                ];
+                if weights.iter().all(|weight| *weight >= -1.0e-5) {
+                    let uv = egui::pos2(
+                        weights[0] * vertices[0].uv.x
+                            + weights[1] * vertices[1].uv.x
+                            + weights[2] * vertices[2].uv.x,
+                        weights[0] * vertices[0].uv.y
+                            + weights[1] * vertices[1].uv.y
+                            + weights[2] * vertices[2].uv.y,
+                    );
+                    let color = [
+                        weights[0] * vertices[0].color.r() as f32
+                            + weights[1] * vertices[1].color.r() as f32
+                            + weights[2] * vertices[2].color.r() as f32,
+                        weights[0] * vertices[0].color.g() as f32
+                            + weights[1] * vertices[1].color.g() as f32
+                            + weights[2] * vertices[2].color.g() as f32,
+                        weights[0] * vertices[0].color.b() as f32
+                            + weights[1] * vertices[1].color.b() as f32
+                            + weights[2] * vertices[2].color.b() as f32,
+                        weights[0] * vertices[0].color.a() as f32
+                            + weights[1] * vertices[1].color.a() as f32
+                            + weights[2] * vertices[2].color.a() as f32,
+                    ];
+                    let texel = sample_texture(texture, uv);
+                    let source = [
+                        texel[0] * color[0] / 255.0,
+                        texel[1] * color[1] / 255.0,
+                        texel[2] * color[2] / 255.0,
+                        texel[3] * color[3] / 255.0,
+                    ];
+                    let keep = 1.0 - (source[3] / 255.0).clamp(0.0, 1.0);
+                    let target = &mut buffer[y as usize * size[0] + x as usize];
+                    for (channel, value) in target.iter_mut().enumerate() {
+                        *value = source[channel] + *value * keep;
+                    }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// 把本帧网格画成 RGBA 缓冲（底色 = 页面背景）。
+    fn rasterize(frame: &Frame, size: [usize; 2], background: egui::Color32) -> Vec<[u8; 4]> {
+        let pixels_per_point = frame.output.pixels_per_point;
+        let mut buffer = vec![
+            [
+                background.r() as f32,
+                background.g() as f32,
+                background.b() as f32,
+                255.0,
+            ];
+            size[0] * size[1]
+        ];
+        for primitive in frame
+            .ctx
+            .tessellate(frame.output.shapes.clone(), pixels_per_point)
+        {
+            let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+                continue;
+            };
+            let Some(texture) = frame.textures.get(&mesh.texture_id) else {
+                continue;
+            };
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let vertices = [
+                    mesh.vertices[triangle[0] as usize],
+                    mesh.vertices[triangle[1] as usize],
+                    mesh.vertices[triangle[2] as usize],
+                ];
+                rasterize_triangle(
+                    &mut buffer,
+                    size,
+                    &vertices,
+                    primitive.clip_rect,
+                    texture,
+                    pixels_per_point,
+                );
+            }
+        }
+        buffer
+            .into_iter()
+            .map(|pixel| {
+                [
+                    pixel[0].clamp(0.0, 255.0) as u8,
+                    pixel[1].clamp(0.0, 255.0) as u8,
+                    pixel[2].clamp(0.0, 255.0) as u8,
+                    255,
+                ]
+            })
+            .collect()
+    }
+
+    /// 写 PNG（失败即 panic：截图是验收产物，静默失败没有意义）。
+    fn write_png(path: &std::path::Path, size: [usize; 2], pixels: &[[u8; 4]]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("创建截图目录");
+        }
+        let raw: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let image = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, raw)
+            .expect("RGBA 缓冲与画幅尺寸一致");
+        image.save(path).expect("写出 PNG 截图");
     }
 }

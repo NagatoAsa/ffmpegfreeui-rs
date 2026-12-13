@@ -384,7 +384,6 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 compact_label(ui, "章节来源");
-                ui.add_space(6.0);
                 let mut source = state.preset.chapter_source;
                 let response = widgets::combo_enum_field(
                     ui,
@@ -400,7 +399,6 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 }
                 ui.add_space(TOOLBAR_GAP);
                 compact_label(ui, "章节文件");
-                ui.add_space(6.0);
                 let mut path = state.preset.chapter_file_path.clone();
                 let options = [CHAPTER_BROWSE.to_owned()];
                 let width = (ui.available_width() - CHAPTER_TUTORIAL_WIDTH - 12.0).max(200.0);
@@ -740,13 +738,12 @@ fn fixed_cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui
 }
 
 /// 小号常驻标签（3FUI 水印改常驻文本时使用）。
+///
+/// 标签 → 控件间距由 [`widgets::inline_label_styled`] 统一给出
+/// （`widgets::FORM_LABEL_GAP`），字号/颜色保持原样。
 fn compact_label(ui: &mut egui::Ui, text: &'static str) {
     let theme = crate::theme::current(ui.ctx());
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_secondary),
-    );
+    widgets::inline_label_styled(ui, text, theme.font_small, theme.text_secondary, None);
 }
 
 /// 3FUI 工具条后半段：删除所选(100) → 全部清空(100) → 导出(70) → 导入(70)，间隔 10。
@@ -789,7 +786,6 @@ fn json_path_row(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, wh
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         compact_label(ui, "JSON 路径");
-        ui.add_space(6.0);
         let field_width = (ui.available_width() - PICKER_WIDTH - 8.0).max(200.0);
         changed = widgets::text_field(
             ui,

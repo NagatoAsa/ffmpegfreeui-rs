@@ -654,7 +654,10 @@ fn task_ui(
     if estimate_over {
         estimate_size_over_input.insert(summary.id.as_str().to_owned());
     }
-    let remaining_text = if summary.state == TaskState::Running {
+    // 3FUI `默认时间文本`：运行中与已暂停都显示「剩余 - 已用」。暂停不产生新的进度
+    // 事件，ETA 保留暂停前最后一次解析结果（引擎不清空 `Progress.eta_text`）；
+    // 只有终态/未处理才清空剩余（完成走 `耗时 …`、停止/错误只显示已用）。
+    let remaining_text = if matches!(summary.state, TaskState::Running | TaskState::Paused) {
         progress.eta_text.clone()
     } else {
         String::new()
@@ -1215,6 +1218,84 @@ mod tests {
         assert!(task.can_resume && task.can_stop);
         assert!(!task.can_remove && !task.can_reset && !task.can_sort);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 用户反馈 5（暂停任务剩余列为空）：暂停保留最后 ETA，「剩余/已用」两列都有值。
+    ///
+    /// 3FUI `默认时间文本` 口径：运行中/已暂停显示「剩余 - 已用」；完成只显示「耗时 …」；
+    /// 停止/错误只显示已用；ETA 尚不可用时只显示已用。
+    #[test]
+    fn paused_task_keeps_last_eta_while_terminal_tasks_clear_remaining() {
+        let mut paused = summary_for(TaskState::Paused);
+        paused.executing = true;
+        paused.progress.eta_text = "5m52s".to_owned();
+        let task = task_ui(
+            &paused,
+            "",
+            "",
+            None,
+            false,
+            &paused.progress,
+            "2s".to_owned(),
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            task.remaining_text, "5m52s",
+            "已暂停任务必须保留暂停前的最后 ETA（剩余列不能为空）"
+        );
+        assert_eq!(task.elapsed_text, "2s");
+        // 运行中同样显示剩余。
+        let mut running = summary_for(TaskState::Running);
+        running.progress.eta_text = "1m30s".to_owned();
+        let task = task_ui(
+            &running,
+            "",
+            "",
+            None,
+            false,
+            &running.progress,
+            "10s".to_owned(),
+            &mut HashSet::new(),
+        );
+        assert_eq!(task.remaining_text, "1m30s");
+        // 终态：完成只显示「耗时 …」、停止/错误只显示已用（不显示剩余）。
+        for (state, elapsed) in [
+            (TaskState::Completed, "耗时 1 分 2 秒"),
+            (TaskState::Stopped, "1m2s"),
+            (TaskState::Error, "1m2s"),
+        ] {
+            let mut summary = summary_for(state);
+            summary.progress.eta_text = "5m52s".to_owned();
+            let task = task_ui(
+                &summary,
+                "",
+                "",
+                None,
+                false,
+                &summary.progress,
+                elapsed.to_owned(),
+                &mut HashSet::new(),
+            );
+            assert!(
+                task.remaining_text.is_empty(),
+                "状态 {state:?} 不应显示剩余时间"
+            );
+            assert_eq!(task.elapsed_text, elapsed, "状态 {state:?} 的已用时文本");
+        }
+        // 暂停但 ETA 尚不可用：剩余列为空，只显示已用。
+        let no_eta = summary_for(TaskState::Paused);
+        let task = task_ui(
+            &no_eta,
+            "",
+            "",
+            None,
+            false,
+            &no_eta.progress,
+            "2s".to_owned(),
+            &mut HashSet::new(),
+        );
+        assert!(task.remaining_text.is_empty());
+        assert_eq!(task.elapsed_text, "2s");
     }
 
     /// 底部日志仅运行/暂停/错误；进度文本与旧版耗时格式。

@@ -418,7 +418,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         LABEL_BITRATE,
                         "填写比特率会清空两组质量参数（CBR 方式）；与质量参数二选一",
                     );
-                    ui.add_space(4.0);
                     bitrate_changed = widgets::editable_combo(
                         ui,
                         "audio-bitrate",
@@ -638,14 +637,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 }
 
 ///  常驻短标签（带 tooltip）；不依赖水印表达含义。
+///
+/// 标签 → 控件的水平间距由 [`widgets::inline_label`] 统一给出（token
+/// `widgets::FORM_LABEL_GAP`），调用方不再自己 `add_space`。
 fn inline_label(ui: &mut egui::Ui, text: &'static str, tooltip: &'static str) {
-    let theme = crate::theme::current(ui.ctx());
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_body)
-            .color(theme.text),
-    )
-    .on_hover_text(tooltip);
+    widgets::inline_label(ui, text, Some(tooltip));
 }
 
 /// 一组质量参数（常驻标签 + 参数名下拉 + 常驻值标签 + 值输入框）。
@@ -668,14 +664,12 @@ fn quality_group(
 ) -> bool {
     let mut changed = false;
     inline_label(ui, label_name, name_tooltip);
-    ui.add_space(4.0);
     if widgets::editable_combo(ui, name_id, name, options, QUALITY_NAME_WIDTH, water_name).changed()
     {
         changed = true;
     }
-    ui.add_space(8.0);
+    ui.add_space(widgets::FORM_LABEL_GAP);
     inline_label(ui, label_value, value_tooltip);
-    ui.add_space(4.0);
     if widgets::text_field(
         ui,
         value_id,
@@ -726,14 +720,14 @@ fn spec_row_editable(
                 {
                     changed = true;
                 }
-                ui.add_space(8.0);
+                ui.add_space(widgets::FORM_LABEL_GAP);
                 ui.label(
                     egui::RichText::new(label)
                         .size(theme.font_body)
                         .color(theme.text),
                 )
                 .on_hover_text(format!("{label}（{param}）"));
-                ui.add_space(6.0);
+                ui.add_space(widgets::FORM_LABEL_GAP);
                 widgets::wrapped_label(ui, hint, theme.text_secondary, theme.font_small);
                 changed
             },

@@ -437,6 +437,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 let available = ui.available_width();
                 let value_label_width = 44.0;
                 let icon_width = 22.0;
+                // 宽度预算沿用 10px（控件宽度与 v0.10.3 一致）；实际行内间距由
+                // `widgets::FORM_LABEL_GAP` 统一给出，不再单独写 10px。
                 let spacing = 10.0;
                 let value_width = 100.0_f32
                     .min((available - value_label_width - icon_width - spacing * 2.0).max(60.0));
@@ -462,7 +464,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.video_quality_param_name = video_param_store(&display);
                     state.preset_modified = true;
                 }
-                ui.add_space(spacing);
+                ui.add_space(widgets::FORM_LABEL_GAP);
                 ui.label(
                     egui::RichText::new(LABEL_QUALITY_VALUE)
                         .size(theme.font_small)

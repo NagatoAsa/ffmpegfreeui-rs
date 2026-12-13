@@ -1,10 +1,10 @@
-//! 起始页面：跨平台重实现项目的顶栏 + 三栏（文档与资源 / 版本与 ffmpeg / 变更日志）。
+//! 起始页面：跨平台重实现项目的顶栏 + 三栏（文档与资源 / 版本与 ffmpeg / 最近更新）。
 //!
 //! 顶栏保留应用图标、产品名、副标题、ffmpeg 状态与「重新探测 ffmpeg / 清理内存」；
 //! 三栏只包含本项目的通用内容：
 //! - 左：FFmpeg 官方文档、FFmpeg 滤镜文档、egui 项目主页（第三方通用链接）；
 //! - 中：版本、ffmpeg 状态与路径、数据目录；
-//! - 右：本项目 v0.1–v0.10 变更日志。
+//! - 右：最近更新（只显示最近一次更新，历史版本保留在常量里便于追溯）。
 
 use std::sync::mpsc::Sender;
 
@@ -19,8 +19,18 @@ const FFMPEG_DOCS_URL: &str = "https://ffmpeg.org/documentation.html";
 const FFMPEG_FILTERS_URL: &str = "https://ffmpeg.org/ffmpeg-filters.html";
 const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 
-/// 本项目变更日志（仅本项目版本记录）。
+/// 本项目变更日志（仅本项目版本记录），按从新到旧排列。
+///
+/// 主界面只渲染首条（最近一次更新），完整历史保留在这里，方便后续追加与追溯。
 const CHANGELOG: &[(&str, &str)] = &[
+    (
+        "v0.10.4",
+        "任务队列与准备文件页对齐原版界面布局：表头连续底色与列分隔线、列宽可左右拖动、\
+         单元格内容留出内边距；任务队列支持在空白处拖动框选多个任务、选中行整行高亮；\
+         准备文件页工具条与表头重排，并新增按后缀名升序/降序排序；\
+         表单提示文字与输入框、复选框之间的间距统一为 8px；\
+         修复任务暂停时「剩余/已用」列不显示剩余时间的问题。",
+    ),
     (
         "v0.10.3",
         "Windows 失败输出进回收站的成功判定更严格：必须在回收站中查到该文件的 $I 元数据证据\
@@ -185,6 +195,13 @@ const CHANGELOG: &[(&str, &str)] = &[
         "首个可运行版本：文件选择器、队列实时信息、原生对话框与质量参数下拉等迭代。",
     ),
 ];
+
+/// 变更日志只显示最近一次更新：取数据源首条（新版本记录要加在数组最前面）。
+///
+/// 数据源为空时返回 [`None`]，渲染侧跳过条目而不是 panic。
+fn latest_changelog_entry<'a>(changelog: &'a [(&'a str, &'a str)]) -> Option<(&'a str, &'a str)> {
+    changelog.first().copied()
+}
 
 fn cornflower_blue() -> egui::Color32 {
     egui::Color32::from_rgb(100, 149, 237)
@@ -463,20 +480,20 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                         }
                     });
 
-                    // 右栏：本项目变更日志。
+                    // 右栏：最近更新（只显示最近一次更新，历史保留在 CHANGELOG 常量里）。
                     let ui = &mut columns[2];
                     widgets::card(ui, |ui| {
-                        column_title(ui, "变更日志");
-                        for (version, text) in CHANGELOG {
+                        column_title(ui, "最近更新");
+                        if let Some((version, text)) = latest_changelog_entry(CHANGELOG) {
                             ui.label(
-                                egui::RichText::new(*version)
+                                egui::RichText::new(version)
                                     .size(theme.font_small)
                                     .strong()
                                     .color(theme.accent),
                             );
                             widgets::wrapped_label(
                                 ui,
-                                (*text).to_owned(),
+                                text.to_owned(),
                                 theme.text_secondary,
                                 theme.font_small,
                             );
@@ -645,15 +662,15 @@ mod tests {
         };
         let docs = x_of("文档与资源");
         let version = x_of("版本与 ffmpeg");
-        let changelog = x_of("变更日志");
+        let latest_update = x_of("最近更新");
         assert!(
-            docs < version && version < changelog,
-            "三列顺序错误：{docs}/{version}/{changelog}"
+            docs < version && version < latest_update,
+            "三列顺序错误：{docs}/{version}/{latest_update}"
         );
         assert!(version - docs > 100.0, "左/中列重叠：{docs}/{version}");
         assert!(
-            changelog - version > 100.0,
-            "中/右列重叠：{version}/{changelog}"
+            latest_update - version > 100.0,
+            "中/右列重叠：{version}/{latest_update}"
         );
     }
 
@@ -661,6 +678,8 @@ mod tests {
     fn renders_generic_docs_version_and_own_changelog() {
         let texts = render_start_texts();
         let has = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+        // 版本号跟随当前发布版本，升版时不必改测试。
+        let latest_version = format!("v{}", ffmpegfreeui_rs_core::VERSION);
         for needle in [
             "FFmpeg 官方文档",
             "FFmpeg 滤镜文档",
@@ -668,14 +687,14 @@ mod tests {
             "版本与 ffmpeg",
             "ffmpeg 状态",
             "数据目录",
-            "变更日志",
-            "v0.10.0",
+            "最近更新",
+            latest_version.as_str(),
             "重新探测 ffmpeg",
             "清理内存",
         ] {
             assert!(has(needle), "起始页缺少「{needle}」：{texts:#?}");
         }
-        // 变更日志常量的历史条目不应因可见区域裁剪而丢失（渲染只校验可见的当前版本）。
+        // 变更日志常量仍保留完整历史条目，只是主界面不再全部列出。
         assert!(
             CHANGELOG.iter().any(|(version, _)| *version == "v0.1.x"),
             "变更日志常量缺少最早的 v0.1.x 条目"
@@ -694,6 +713,66 @@ mod tests {
             assert!(
                 !has(legacy),
                 "起始页不应再出现原项目内容「{legacy}」：{texts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_changelog_entry_follows_source_order() {
+        assert_eq!(
+            latest_changelog_entry(&[]),
+            None,
+            "空变更日志不应 panic，也不应有条目"
+        );
+        assert_eq!(
+            latest_changelog_entry(&[("v9.9.9", "最新"), ("v9.9.8", "更早")]),
+            Some(("v9.9.9", "最新")),
+            "应只取数组首条"
+        );
+        let latest = latest_changelog_entry(CHANGELOG).expect("变更日志数据源不应为空");
+        assert_eq!(
+            latest.0,
+            format!("v{}", ffmpegfreeui_rs_core::VERSION),
+            "变更日志首条应与当前发布版本一致"
+        );
+        assert!(
+            CHANGELOG.len() > 1,
+            "变更日志数据源应保留历史条目，便于后续追加"
+        );
+    }
+
+    #[test]
+    fn latest_update_panel_renders_only_latest_release() {
+        let latest = latest_changelog_entry(CHANGELOG).expect("变更日志数据源不应为空");
+        let texts = render_start_texts();
+        let has = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+        // 标题按整节点（精确相等）判定：正文里偶然出现「变更日志」不算旧标题回归。
+        let has_title = |title: &str| texts.iter().any(|(text, _)| text.as_str() == title);
+        assert!(
+            has_title("最近更新"),
+            "起始页右栏标题应为「最近更新」：{texts:#?}"
+        );
+        assert!(
+            !has_title("变更日志"),
+            "起始页不应再出现旧标题「变更日志」：{texts:#?}"
+        );
+        assert!(
+            has(latest.0),
+            "起始页最近更新栏缺少最新版本「{}」：{texts:#?}",
+            latest.0
+        );
+        assert!(
+            has(latest.1),
+            "起始页最近更新栏缺少最新版本的说明文字：{texts:#?}"
+        );
+        for (version, text) in CHANGELOG.iter().skip(1) {
+            assert!(
+                !has(version),
+                "起始页最近更新栏不应再显示更早版本「{version}」：{texts:#?}"
+            );
+            assert!(
+                !has(text),
+                "起始页最近更新栏不应再显示更早版本「{version}」的正文：{texts:#?}"
             );
         }
     }
