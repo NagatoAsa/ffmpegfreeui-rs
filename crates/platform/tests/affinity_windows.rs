@@ -1,16 +1,20 @@
-//! Windows 处理器核心绑定回归测试（W-AUD-01 收口 / V2 P1-1）。
+//! Windows 处理器核心绑定回归测试（真实进程树 + 回读校验）。
 //!
-//! 背景：t5 已把 core 的 `taskset` spawn 换成平台端口，但 V2 实机复验发现
-//! `queue.processor_affinity="0,1,2,3"` 后 **shim 与真实编码器掩码仍是 0xFFFF**：
-//! ① 旧实现只对根进程调 `SetProcessAffinityMask`，而真正编码器是 shim 之后派生的；
-//! ② 受限令牌下 `PROCESS_SET_INFORMATION` 被拒，且失败只写任务日志（stderr 不可见）。
+//! 背景：`SetProcessAffinityMask` 只对单个进程生效，而真实部署里 ffmpeg 常由包装器
+//! （scoop shim）派生，只设置根进程时真正编码器的掩码可能仍在全部核心上；受限令牌下
+//! `PROCESS_SET_INFORMATION` 被拒且失败只写任务日志（stderr 不可见）。
 //!
 //! 现在 `ChildHandle::set_affinity`：Job 级亲和（`JOB_OBJECT_LIMIT_AFFINITY`，覆盖
 //! 包装器派生出的后代）+ 逐进程 `SetProcessAffinityMask` 兜底 + `GetProcessAffinityMask`
-//! 回读校验。本测试用**真实 ffmpeg（经 scoop shim，即一层包装器）**验证：
+//! 回读校验（至少一个存活进程可读且全部与目标一致才报成功）。本测试用**真实 ffmpeg
+//! （经 scoop shim，即一层包装器）**验证：
 //! - 绑定后根进程（shim）与派生出的真实编码器的掩码都落在目标集合内；
 //! - 返回的实测掩码与目标一致；
 //! - 越界核心序号报错（不静默）。
+//!
+//! 真实进程用例默认跳过：需要 Windows 实机且显式设置
+//! `FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1`（避免 CI/日常测试启动真实编码器）。
+//! 受限令牌（自动化沙箱）下允许走「错误按契约上报」分支，但只在上述开关打开时才算通过。
 
 #![cfg(windows)]
 
@@ -25,6 +29,11 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
     GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+/// 实机（真实 ffmpeg 进程）用例开关：默认跳过，避免 CI/日常测试产生真实副作用。
+fn runtime_tests_enabled() -> bool {
+    std::env::var("FFMPEGFREEUI_RS_WINDOWS_RT_TESTS").as_deref() == Ok("1")
+}
 
 /// 找到可用的 ffmpeg（`FFMPEGFREEUI_RS_TEST_FFMPEG` 优先，否则 PATH 上的 `ffmpeg`）。
 fn ffmpeg_program() -> Option<PathBuf> {
@@ -139,6 +148,10 @@ impl Drop for TreeGuard {
 
 #[test]
 fn affinity_binds_wrapped_ffmpeg_tree_and_reads_back_mask() {
+    if !runtime_tests_enabled() {
+        eprintln!("跳过：真实进程用例需 Windows 实机且设置 FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1");
+        return;
+    }
     let Some(program) = ffmpeg_program() else {
         eprintln!("跳过：未找到 ffmpeg（设置 FFMPEGFREEUI_RS_TEST_FFMPEG 指向可执行文件）");
         return;
@@ -189,6 +202,14 @@ fn affinity_binds_wrapped_ffmpeg_tree_and_reads_back_mask() {
                 mask, target_mask as u64,
                 "返回的实测掩码应为目标集合 {target_mask:#x}"
             );
+            // 成功分支必须至少能回读根进程的真实掩码（不允许「读不到也报成功」）。
+            let root_mask =
+                process_affinity_mask(root).expect("Ok 分支要求根进程掩码可回读（否则不应报成功）");
+            assert_eq!(
+                root_mask & !target_mask,
+                0,
+                "根进程 {root} 掩码 {root_mask:#x} 超出目标 {target_mask:#x}"
+            );
             for pid in process_tree_pids(root) {
                 let Some(actual) = process_affinity_mask(pid) else {
                     continue;
@@ -202,6 +223,9 @@ fn affinity_binds_wrapped_ffmpeg_tree_and_reads_back_mask() {
             }
         }
         Err(error) => {
+            // 本分支只在显式打开实机测试开关（FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1）时执行：
+            // 受限令牌/自动化沙箱下无法修改亲和性时，实现必须按契约上报回读不一致与原因，
+            // 不允许静默；此处接受该错误，但要求错误内容可定位（见下）。
             let text = error.to_string();
             assert!(
                 text.contains("未完全生效"),

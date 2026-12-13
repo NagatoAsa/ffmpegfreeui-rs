@@ -2392,7 +2392,7 @@ mod tests {
         }
     }
 
-    /// F4（t22 复核）：保存校验警告锚定到「立即保存」按钮矩形；无锚点时退回普通通知。
+    /// 保存校验警告锚定到「立即保存」按钮矩形；无锚点时退回普通通知。
     #[test]
     fn request_save_warning_is_anchored_to_save_button() {
         let mut state = test_state("save-anchor");
@@ -2417,7 +2417,7 @@ mod tests {
         assert_eq!(warning.anchor, None);
     }
 
-    /// F1(t8)：清除缓存文件的结果通知锚定触发按钮（成功/失败都带锚点）。
+    /// 清除缓存文件的结果通知锚定触发按钮（成功/失败都带锚点）。
     #[test]
     fn clear_cache_notice_is_anchored_to_trigger_button() {
         let root = std::env::temp_dir().join(format!(

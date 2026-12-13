@@ -1,4 +1,4 @@
-//! 布局越界自动回归探针（**仅测试路径**，B1）。
+//! 布局越界自动回归探针（**仅测试路径**）。
 //!
 //! 目标：把「窄窗/高缩放时参数控件被挤出水平视口」从人眼审查截图变成 headless 断言。
 //!
@@ -398,7 +398,7 @@ mod tests {
         }
     }
 
-    /// 回归(t6 F1)：预设管理行 B（覆盖保存当前 / 名称框 / 变更名称）在最小窗口下不越界。
+    /// 回归：预设管理行 B（覆盖保存当前 / 名称框 / 变更名称）在最小窗口下不越界。
     #[test]
     fn preset_manager_row_b_controls_stay_inside_min_window() {
         for &scale in SCALES {
@@ -418,7 +418,7 @@ mod tests {
         }
     }
 
-    /// 回归(t6 F3)：音频质量两行（参数名 + 常驻值标签 + 质量值输入）在窄窗下不越界。
+    /// 回归：音频质量两行（参数名 + 常驻值标签 + 质量值输入）在窄窗下不越界。
     #[test]
     fn audio_quality_rows_stay_inside_at_narrow_windows() {
         const NARROW_WINDOWS: &[(f32, f32)] = &[(1184.0, 661.0), (1280.0, 960.0)];
@@ -503,7 +503,7 @@ mod tests {
     }
 
     /// 敏感度证明 2：把真实参数页放进「低于支持下限」的窄视口（800×661）后，
-    /// 同一套 harness/断言必须能报出越界——证明 F1/F3 一类回归会被拦截，
+    /// 同一套 harness/断言必须能报出越界——证明这类回归会被拦截，
     /// 而不是只在人造 UI 上有效。该尺寸低于 `MIN_INNER_SIZE`，不作为回归基线。
     #[test]
     fn probe_reports_real_page_overflow_below_min_window_width() {

@@ -1,7 +1,11 @@
-//! Whisper 字幕生成页（对齐 3FUI `Form_v6_集成工具_Whisper生成字幕`）。
+//! Whisper 字幕生成页（对齐 3FUI 6.6.8 `Form_v6_集成工具_Whisper生成字幕`）。
 //!
-//! 输入/模型/VAD/输出路径 + 语言/GPU/队列/VAD 子参数；「添加到编码队列」是唯一执行方式
-//! （3FUI `使用命令行添加任务到编码队列`）。缺 `whisper` 滤镜时禁止提交并给出中文提示。
+//! 结构按 Designer：标题 → 顶部按钮（添加到编码队列 150 / 重置页面 100 / 输出文件另存为
+//! 150）→ 输入/音频流索引 → 模型/GPU 加速/GPU 设备索引 → 语言/音频缓存长度/字幕片段最大
+//! 字符数/翻译成英语 → VAD 模型 → VAD 三参数 → 输出类型/输出文件。
+//!
+//! 「添加到编码队列」是唯一执行方式（3FUI `使用命令行添加任务到编码队列`）。缺 `whisper`
+//! 滤镜时禁止提交并给出中文提示；`ExcellentTrackBar` 用 `DragValue` 等价。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,10 +16,7 @@ use ffmpegfreeui_rs_core::tools::whisper::{
     WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions,
 };
 
-use crate::pages::tools::{
-    enum_combo, path_row, path_row_with_picker, status_line, submit_queue_scheduled,
-    take_dropped_paths,
-};
+use crate::pages::tools::{enum_combo, status_line, submit_queue_scheduled, take_dropped_paths};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -259,7 +260,13 @@ fn parse_vad_number(text: &str, label: &str, min: f64, max: f64) -> Result<f64, 
     Ok(value)
 }
 
-/// 渲染 Whisper 页。
+/// 3FUI `MB_重置页面`：恢复默认参数并给出状态提示。
+fn reset_page(page: &mut WhisperPageState) {
+    *page = WhisperPageState::default();
+    page.status = "已重置页面".to_owned();
+}
+
+/// 渲染 Whisper 页（3FUI 6.6.8 `Form_v6_集成工具_Whisper生成字幕` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
     let theme = theme::current(ui.ctx());
 
@@ -273,7 +280,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
         }
     }
 
-    // 能力探测提示。
+    // 能力探测提示（项目扩展：入队前会再次校验 whisper 滤镜）。
     let filters = app.capabilities.as_ref().map(|caps| caps.filters.clone());
     let available = filters.as_ref().map(whisper_filter_available);
     egui::Frame::NONE
@@ -322,213 +329,27 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
         });
     ui.add_space(6.0);
 
+    // 页标题 + 说明（3FUI HCL_*标题）。
+    widgets::param_group_title(ui, "Whisper 音频滤镜生成字幕");
+    widgets::wrapped_label(
+        ui,
+        "如果有批量生成需求，可以直接使用标准流程的「完全自己写」模式。",
+        theme.text_secondary,
+        theme.font_small,
+    );
+
     let input_before = page.input.clone();
     let format_before = page.format;
-    super::flat_group(ui, |ui| {
-        widgets::section_title(ui, "输入与输出");
-        path_row(
-            ui,
-            "输入文件",
-            "视频或音频文件（可拖入文件/目录）",
-            &mut page.input,
-            "/videos/in.mkv",
-        );
-        path_row(
-            ui,
-            "音频流序号",
-            "同类型内序号（0 起；空=不显式 -map）",
-            &mut page.audio_stream,
-            "0",
-        );
-        path_row(
-            ui,
-            "Whisper 模型",
-            "whisper.cpp ggml 模型文件（如 ggml-medium.bin）",
-            &mut page.model,
-            "/models/ggml-medium.bin",
-        );
-        path_row_with_picker(
-            ui,
-            "输出文件",
-            "选择输入后自动填为源目录/源词干 + 格式后缀，可手动修改",
-            &mut page.destination,
-            "输出目标文件路径",
-            widgets::PathPickMode::SaveFile,
-        );
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("输出类型")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            enum_combo(
-                ui,
-                "whisper-format",
-                &mut page.format,
-                &[
-                    (WhisperFormat::Srt, format_label(WhisperFormat::Srt)),
-                    (WhisperFormat::Text, format_label(WhisperFormat::Text)),
-                    (WhisperFormat::Json, format_label(WhisperFormat::Json)),
-                ],
-                190.0,
-            );
-        });
-    });
-    if (page.input != input_before || page.format != format_before) && !page.input.trim().is_empty()
-    {
-        sync_auto_destination(page);
-    }
 
-    super::flat_group(ui, |ui| {
-        widgets::section_title(ui, "识别参数");
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("语言")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            enum_combo(
-                ui,
-                "whisper-language",
-                &mut page.language,
-                &WhisperLanguage::all()
-                    .iter()
-                    .map(|language| (*language, language_label(*language)))
-                    .collect::<Vec<_>>(),
-                160.0,
-            );
-            ui.checkbox(&mut page.translate, "翻译成英语");
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("队列长度")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            ui.add(
-                egui::DragValue::new(&mut page.queue)
-                    .range(1..=60)
-                    .speed(1.0),
-            );
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("字幕片段最大字符数")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            ui.add(
-                egui::DragValue::new(&mut page.max_len)
-                    .range(0..=100)
-                    .speed(1.0),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("GPU")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            widgets::combo_enum_field(
-                ui,
-                "whisper-gpu",
-                &mut page.gpu,
-                &[
-                    (GpuChoice::Auto, "自动"),
-                    (GpuChoice::Enabled { device: 0 }, "启用（指定设备）"),
-                    (GpuChoice::Disabled, "禁用"),
-                ],
-                180.0,
-                None,
-            );
-            if matches!(page.gpu, GpuChoice::Enabled { .. }) {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("设备")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut page.gpu_device)
-                            .range(0..=64)
-                            .speed(1.0),
-                    )
-                    .changed()
-                {
-                    page.gpu = GpuChoice::Enabled {
-                        device: page.gpu_device.max(0) as u32,
-                    };
-                }
-            }
-        });
-    });
-
-    super::flat_group(ui, |ui| {
-        widgets::section_title(ui, "VAD（可选）");
-        path_row(
-            ui,
-            "VAD 模型",
-            "留空 = 不使用 VAD；设置后阈值/最短语音/最短静音参与滤镜参数",
-            &mut page.vad_model,
-            "/models/ggml-silero-v6.2.0.bin",
-        );
-        let vad_enabled = !page.vad_model.trim().is_empty();
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(vad_enabled, |ui| {
-                ui.label(
-                    egui::RichText::new("阈值")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                widgets::text_field(
-                    ui,
-                    "whisper-vad-threshold",
-                    &mut page.vad_threshold,
-                    "0.5",
-                    80.0,
-                );
-                ui.label(
-                    egui::RichText::new("最短语音（秒）")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                widgets::text_field(
-                    ui,
-                    "whisper-vad-min-speech",
-                    &mut page.vad_min_speech_duration,
-                    "0.1",
-                    80.0,
-                );
-                ui.label(
-                    egui::RichText::new("最短静音（秒）")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                widgets::text_field(
-                    ui,
-                    "whisper-vad-min-silence",
-                    &mut page.vad_min_silence_duration,
-                    "0.5",
-                    80.0,
-                );
-            });
-        });
-        if !vad_enabled {
-            widgets::wrapped_label(
-                ui,
-                "未设置 VAD 模型：VAD 阈值与最短语音/静音参数被忽略（本程序同样不写这些参数）。",
-                theme.text_weak,
-                theme.font_small,
-            );
-        }
-    });
-
-    ui.horizontal(|ui| {
+    // 3FUI `Panel13` 顶部按钮行：添加到编码队列 150 / 重置页面 100 / 输出文件另存为 150。
+    super::tool_row(ui, |ui| {
         let clickable = available != Some(false);
         if ui
             .add_enabled(
                 clickable,
                 egui::Button::new("添加到编码队列").fill(theme.accent),
             )
+            .on_hover_text("校验 whisper 参数并加入编码队列（不直接执行）")
             .clicked()
         {
             page.errors.clear();
@@ -564,16 +385,252 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
                 page.errors.push(error);
             }
         }
+        if super::tool_button(ui, "重置页面", 100.0).clicked() {
+            reset_page(page);
+        }
+        if super::tool_button(ui, "输出文件另存为", 150.0).clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择字幕输出文件")
+                .add_filter("所有文件", &["*"])
+                .set_file_name(
+                    Path::new(&page.destination)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+                .save_file()
+            {
+                page.destination = path.to_string_lossy().into_owned();
+            }
+        }
         if available == Some(false) {
             widgets::chip(ui, "缺少 whisper 滤镜：无法添加", theme.error);
         }
-        widgets::wrapped_label(
+    });
+
+    // 3FUI `Panel4/Panel2`：输入文件(Fill)+ 音频流索引(120)。
+    super::label_row(ui, |ui| {
+        let width = super::visible_width(ui).max(200.0);
+        super::cell(ui, (width - 120.0).max(120.0), 30.0, |ui| {
+            super::inline_label(ui, "输入文件");
+        });
+        super::cell(ui, 120.0, 30.0, |ui| {
+            super::inline_label(ui, "音频流索引");
+        });
+    });
+    super::tool_row(ui, |ui| {
+        let width = (super::visible_width(ui) - 120.0).max(120.0);
+        widgets::text_field(
             ui,
-            "Whisper 只加入编码队列，不直接执行。",
-            theme.text_weak,
-            theme.font_small,
+            "whisper-input",
+            &mut page.input,
+            "视频或音频文件（可拖入文件/目录）",
+            width,
+        );
+        super::cell(ui, 120.0, 32.0, |ui| {
+            widgets::text_field(
+                ui,
+                "whisper-audio-stream",
+                &mut page.audio_stream,
+                "0",
+                120.0,
+            );
+        });
+    });
+
+    // 3FUI `Panel3/Panel1`：选择模型文件(Fill)/ GPU 加速(120)/ GPU 设备索引(120)。
+    super::label_row(ui, |ui| {
+        let width = super::visible_width(ui).max(200.0);
+        super::cell(ui, (width - 240.0).max(120.0), 30.0, |ui| {
+            super::inline_label(ui, "选择模型文件");
+        });
+        super::cell(ui, 120.0, 30.0, |ui| {
+            super::inline_label(ui, "GPU 加速");
+        });
+        super::cell(ui, 120.0, 30.0, |ui| {
+            super::inline_label(ui, "GPU 设备索引");
+        });
+    });
+    super::tool_row(ui, |ui| {
+        let width = (super::visible_width(ui) - 240.0).max(120.0);
+        widgets::text_field(
+            ui,
+            "whisper-model",
+            &mut page.model,
+            "/models/ggml-medium.bin",
+            width,
+        );
+        super::cell(ui, 120.0, 32.0, |ui| {
+            widgets::combo_enum_field(
+                ui,
+                "whisper-gpu",
+                &mut page.gpu,
+                &[
+                    (GpuChoice::Auto, "自动"),
+                    (GpuChoice::Enabled { device: 0 }, "启用"),
+                    (GpuChoice::Disabled, "禁用"),
+                ],
+                120.0,
+                None,
+            );
+        });
+        super::cell(ui, 120.0, 32.0, |ui| {
+            if ui
+                .add_enabled(
+                    matches!(page.gpu, GpuChoice::Enabled { .. }),
+                    egui::DragValue::new(&mut page.gpu_device)
+                        .range(0..=64)
+                        .speed(1.0),
+                )
+                .changed()
+            {
+                page.gpu = GpuChoice::Enabled {
+                    device: page.gpu_device.max(0) as u32,
+                };
+            }
+        });
+    });
+
+    // 3FUI `Panel5/Panel6`：语言 150 / 音频缓存长度 160 / 字幕片段最大字符数 160 / 翻译成英语。
+    super::label_row(ui, |ui| {
+        super::cell(ui, 150.0, 30.0, |ui| {
+            super::inline_label(ui, "要识别的语言");
+        });
+        super::cell(ui, 160.0, 30.0, |ui| {
+            super::inline_label(ui, "音频缓存长度");
+        });
+        super::cell(ui, 160.0, 30.0, |ui| {
+            super::inline_label(ui, "字幕片段最大字符数");
+        });
+    });
+    super::tool_row(ui, |ui| {
+        super::cell(ui, 150.0, 32.0, |ui| {
+            enum_combo(
+                ui,
+                "whisper-language",
+                &mut page.language,
+                &WhisperLanguage::all()
+                    .iter()
+                    .map(|language| (*language, language_label(*language)))
+                    .collect::<Vec<_>>(),
+                150.0,
+            );
+        });
+        super::cell(ui, 160.0, 32.0, |ui| {
+            ui.add_sized(
+                egui::vec2(160.0, theme.control_height),
+                egui::DragValue::new(&mut page.queue)
+                    .range(1..=60)
+                    .speed(1.0),
+            );
+        });
+        super::cell(ui, 160.0, 32.0, |ui| {
+            ui.add_sized(
+                egui::vec2(160.0, theme.control_height),
+                egui::DragValue::new(&mut page.max_len)
+                    .range(0..=100)
+                    .speed(1.0),
+            );
+        });
+        widgets::param_checkbox(ui, "翻译成英语", &mut page.translate);
+    });
+    if (page.input != input_before || page.format != format_before) && !page.input.trim().is_empty()
+    {
+        sync_auto_destination(page);
+    }
+
+    // 3FUI `Panel10/Panel9`：VAD 模型文件（单列 Fill）。
+    super::label_row(ui, |ui| {
+        super::inline_label(ui, "VAD 语音活动检测模型文件");
+    });
+    super::tool_row(ui, |ui| {
+        let width = super::visible_width(ui);
+        widgets::text_field(
+            ui,
+            "whisper-vad-model",
+            &mut page.vad_model,
+            "/models/ggml-silero-v6.2.0.bin",
+            width,
+        );
+        let vad_enabled = !page.vad_model.trim().is_empty();
+        if !vad_enabled {
+            super::inline_note(ui, "留空 = 不使用 VAD");
+        }
+    });
+
+    // 3FUI `Panel8/Panel7`：VAD 阈值 / 最短语音持续时间 / 最短静音持续时间（各 200）。
+    let vad_enabled = !page.vad_model.trim().is_empty();
+    super::label_row(ui, |ui| {
+        for (label, width) in [
+            ("VAD 阈值", 200.0),
+            ("VAD 最短语音持续时间", 200.0),
+            ("VAD 最短静音持续时间", 200.0),
+        ] {
+            super::cell(ui, width, 30.0, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .size(theme.font_small)
+                            .color(theme.text_secondary),
+                    )
+                    .truncate(),
+                );
+            });
+        }
+    });
+    super::tool_row(ui, |ui| {
+        ui.add_enabled_ui(vad_enabled, |ui| {
+            for (id, value, placeholder) in [
+                ("whisper-vad-threshold", &mut page.vad_threshold, "0.5"),
+                (
+                    "whisper-vad-min-speech",
+                    &mut page.vad_min_speech_duration,
+                    "0.1",
+                ),
+                (
+                    "whisper-vad-min-silence",
+                    &mut page.vad_min_silence_duration,
+                    "0.5",
+                ),
+            ] {
+                super::cell(ui, 200.0, 32.0, |ui| {
+                    widgets::text_field(ui, id, value, placeholder, 200.0);
+                });
+            }
+        });
+    });
+
+    // 3FUI `Panel12/Panel11`：输出类型 150 + 输出文件 Fill。
+    super::label_row(ui, |ui| {
+        super::cell(ui, 150.0, 30.0, |ui| {
+            super::inline_label(ui, "输出类型");
+        });
+        super::inline_label(ui, "输出文件");
+    });
+    super::tool_row(ui, |ui| {
+        super::cell(ui, 150.0, 32.0, |ui| {
+            enum_combo(
+                ui,
+                "whisper-format",
+                &mut page.format,
+                &[
+                    (WhisperFormat::Srt, format_label(WhisperFormat::Srt)),
+                    (WhisperFormat::Text, format_label(WhisperFormat::Text)),
+                    (WhisperFormat::Json, format_label(WhisperFormat::Json)),
+                ],
+                150.0,
+            );
+        });
+        let width = super::visible_width(ui);
+        widgets::text_field(
+            ui,
+            "whisper-destination",
+            &mut page.destination,
+            "输出文件",
+            width,
         );
     });
+
     status_line(ui, theme, &page.status);
     for error in &page.errors {
         widgets::wrapped_label(ui, format!("错误：{error}"), theme.error, theme.font_small);
@@ -583,6 +640,169 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+    fn test_app() -> AppState {
+        AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-whisper-{}", line!())),
+            ),
+            Settings::default(),
+        )
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn whisper_layout_matches_3fui_668() {
+        // 3FUI 6.6.8 顺序：标题 → 顶部按钮 → 输入/音频流 → 模型/GPU/GPU 设备 →
+        // 语言/缓存长度/字幕片段 → VAD 模型 → VAD 三参数 → 输出类型/输出文件。
+        let _probe = crate::layout_probe::enable();
+        let app = test_app();
+        let mut page = WhisperPageState::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            texts = collect_texts(&output);
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let pos = |needle: &str| -> usize {
+            texts
+                .iter()
+                .position(|text| text == needle)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
+        for pair in [
+            ("Whisper 音频滤镜生成字幕", "添加到编码队列"),
+            ("添加到编码队列", "重置页面"),
+            ("重置页面", "输出文件另存为"),
+            ("输出文件另存为", "输入文件"),
+            ("输入文件", "音频流索引"),
+            ("音频流索引", "选择模型文件"),
+            ("选择模型文件", "GPU 加速"),
+            ("GPU 加速", "GPU 设备索引"),
+            ("GPU 设备索引", "要识别的语言"),
+            ("要识别的语言", "音频缓存长度"),
+            ("音频缓存长度", "字幕片段最大字符数"),
+            ("字幕片段最大字符数", "翻译成英语"),
+            ("翻译成英语", "VAD 语音活动检测模型文件"),
+            ("VAD 语音活动检测模型文件", "VAD 阈值"),
+            ("VAD 阈值", "VAD 最短语音持续时间"),
+            ("VAD 最短语音持续时间", "VAD 最短静音持续时间"),
+            ("VAD 最短静音持续时间", "输出类型"),
+        ] {
+            assert!(
+                pos(pair.0) < pos(pair.1),
+                "顺序应为「{}」在「{}」之前",
+                pair.0,
+                pair.1
+            );
+        }
+        let field_width = |needle: &str| -> f32 {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect.width())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少输入框「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
+        assert!(field_width("whisper-input") > 500.0);
+        assert!((field_width("whisper-audio-stream") - 120.0).abs() < 1.0);
+        assert!(field_width("whisper-model") > 400.0);
+        for id in [
+            "whisper-vad-threshold",
+            "whisper-vad-min-speech",
+            "whisper-vad-min-silence",
+        ] {
+            assert!((field_width(id) - 200.0).abs() < 1.0, "{id} 应为 200");
+        }
+        assert!(field_width("whisper-destination") > 500.0);
+    }
+
+    #[test]
+    fn whisper_page_controls_are_tab_focusable() {
+        // 全局键盘：工具页控件均为原生 egui 交互控件（按钮/输入框/下拉/复选框），
+        // Tab 能把焦点移入页面（随后 Enter/Space 激活按钮、Esc 关闭弹层由全局焦点链提供）。
+        let app = test_app();
+        let mut page = WhisperPageState::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            output.textures_delta.clear();
+        }
+        let tab = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..raw.clone()
+        };
+        let mut output = ctx.run_ui(tab, |ui| render(&app, ui, &mut page));
+        output.textures_delta.clear();
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_some(),
+            "Tab 后应有页面控件获得焦点（全局焦点链）"
+        );
+    }
+
+    #[test]
+    fn whisper_reset_page_restores_defaults() {
+        let mut page = WhisperPageState {
+            input: "/videos/a.mkv".to_owned(),
+            model: "/models/ggml.bin".to_owned(),
+            status: "已添加到编码队列".to_owned(),
+            ..WhisperPageState::default()
+        };
+        reset_page(&mut page);
+        assert!(page.input.is_empty());
+        assert!(page.model.is_empty());
+        assert_eq!(page.status, "已重置页面");
+    }
 
     #[test]
     fn language_labels_cover_all_and_unique() {

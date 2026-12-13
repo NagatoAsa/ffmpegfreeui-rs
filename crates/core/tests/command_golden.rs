@@ -126,7 +126,7 @@ fn b1_minimal() {
 
 #[test]
 fn b2_linear_filter() {
-    // B2 线性滤镜：scale 进入 -filter:v，映射仍为 -map 0:v:0?。
+    // 线性滤镜：scale 进入 -filter:v，映射仍为 -map 0:v:0?。
     let mut preset = base_video();
     preset.video_encoder_preset = "slow".to_owned();
     preset.video_quality_control_mode = QualityControlMode::Crf;
@@ -139,7 +139,7 @@ fn b2_linear_filter() {
 
 #[test]
 fn b3_two_pass() {
-    // B3 二压：TPE + 基础码率 → pass1（-an + -f null -）+ pass2。
+    // 二压：TPE + 基础码率 → pass1（-an + -f null -）+ pass2。
     let mut preset = base_video();
     preset.video_encoder_preset = "slow".to_owned();
     preset.video_quality_control_mode = QualityControlMode::Tpe;
@@ -149,7 +149,7 @@ fn b3_two_pass() {
 
 #[test]
 fn b4_discard_output() {
-    // B4 丢弃输出：正常单次但输出目标写 -f null -。
+    // 丢弃输出：正常单次但输出目标写 -f null -。
     let mut preset = base_video();
     preset.output_file_param_usage = OutputFileParamUsage::DeclareDiscardOutput;
     check("b4_discard_output", &preset, "mkv");
@@ -157,7 +157,7 @@ fn b4_discard_output() {
 
 #[test]
 fn b5_full_filtergraph() {
-    // B5 完整图：自定义滤镜含 []; 结构 → -filter_complex + [vout] 标签映射。
+    // 完整图：自定义滤镜含 []; 结构 → -filter_complex + [vout] 标签映射。
     let mut preset = base_video();
     preset.video_encoder_preset = "medium".to_owned();
     preset.filter_order = vec![custom_item(
@@ -169,7 +169,7 @@ fn b5_full_filtergraph() {
 
 #[test]
 fn b6_keep_audio() {
-    // B6 保留其他音频：-map 0:a? + 负映射 + -c:a copy，再编码主音频。
+    // 保留其他音频：-map 0:a? + 负映射 + -c:a copy，再编码主音频。
     let mut preset = base_video();
     preset.audio_encoder_id = "aac.native".to_owned();
     preset.audio_bitrate = "192k".to_owned();

@@ -266,7 +266,7 @@ pub struct FromFilter {
 pub struct GraphResult {
     /// `-filter_complex` 的图内容（`;` 连接；空串表示无完整图）。
     pub graph: String,
-    /// `-map`/`-c:* copy` 等映射参数（已去重、保持顺序；T15 用单空格连接）。
+    /// `-map`/`-c:* copy` 等映射参数（已去重、保持顺序；以单空格连接）。
     pub map_args: Vec<String>,
     /// `-filter:v`/`-filter:a` 输出滤镜参数。
     pub output_filter_args: Vec<String>,

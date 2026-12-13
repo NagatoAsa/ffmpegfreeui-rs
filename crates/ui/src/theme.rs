@@ -811,7 +811,7 @@ pub struct Theme {
     /// 当前调色板（`&DARK` / `&LIGHT`）。
     pub palette: &'static Palette,
 
-    // ---- 几何（78 项 shared token 的 U5 子集）----
+    // ---- 几何（78 项 shared token 的子集）----
     /// 标题栏高度 42。
     pub titlebar_height: f32,
     /// 一级侧栏宽度 200。

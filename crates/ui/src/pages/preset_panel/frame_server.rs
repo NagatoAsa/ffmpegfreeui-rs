@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn frame_server_page_fits_min_window() {
-        // 跨页布局探针矩阵在「extras」页中断（t4 写作用域），帧服务器在其后未被覆盖；
+        // 跨页布局探针矩阵在「extras」页中断，帧服务器在其后未被覆盖；
         // 这里单独按最小窗口 + 1.25 缩放跑本页的越界断言。
         for scale in [1.0_f32, 1.25] {
             let session = crate::layout_probe::ProbeSession::new(scale);

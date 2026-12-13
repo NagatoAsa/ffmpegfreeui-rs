@@ -1,7 +1,10 @@
 //! 简易质量评测页（对齐 3FUI `Form_v6_集成工具_质量评测`）。
 //!
 //! 布局顺序与原版一致：原视频选择 → 评测长度/开始时间 → 要评测的项目 →
-//! VMAF 模型 / SubSample / Pooling → 对比文件列表 → 开始/清除/移除/导出/图表按钮。
+//! 结构按 6.6.8 Designer：标题 → 原视频行（选择原视频 120 → 路径 Fill → 添加对比视频 120）
+//! → 评测长度/起始时间行 → 评测项目行 → VMAF 模型（标签行 + 控件行：刷新 60 / 模型 Fill /
+//! SubSample 132 / Pooling 150）→ 对比文件列表（列 350/80×4，高 262）→
+//! 开始/清除/移除/导出/图表按钮(100/100/100/100/100/117/100)。
 //! 评测在 app 宿主后台执行，本页每帧读取 [`QualityRunState`] 快照展示实时状态。
 
 use std::collections::BTreeSet;
@@ -29,7 +32,7 @@ pub const QUALITY_METRICS: [QualityMetric; 4] = [
     QualityMetric::Xpsnr,
 ];
 
-/// 指标序号（0..4）。
+/// 指标序号(0..4)。
 #[must_use]
 pub fn metric_index(metric: QualityMetric) -> usize {
     match metric {
@@ -119,7 +122,7 @@ pub struct VmafModelCheckSnapshot {
     pub checked: usize,
     /// 当前正在验证的模型名（或错误文案）。
     pub current_model: String,
-    /// 验证成功、需按原名追加的模型（3FUI `IsOtherModel=true`）。
+    /// 验证成功、需按原名追加的模型(3FUI `IsOtherModel=true`)。
     pub other_models: Vec<String>,
     /// 本轮扫描时 libvmaf_cuda 是否可用。
     pub cuda_available: bool,
@@ -589,7 +592,7 @@ pub struct QualityPageState {
     pub pool_index: usize,
     /// SubSample 下拉下标。
     pub subsample_index: usize,
-    /// 模型下标（0 = AUTO）。
+    /// 模型下标(0 = AUTO)。
     pub model_index: usize,
     /// 当前模型候选。
     pub model_items: Vec<VmafModelItem>,
@@ -615,7 +618,7 @@ pub struct QualityPageState {
     pub persist_loaded: bool,
     /// 上一次持久化内容（避免每帧写盘）。
     pub last_persisted: String,
-    /// 从磁盘恢复、待模型列表就绪后应用的模型选择（label, cuda, local）。
+    /// 从磁盘恢复、待模型列表就绪后应用的模型选择(label, cuda, local)。
     pub pending_model: Option<(String, bool, bool)>,
     /// 待提交的一轮评测（覆盖成绩询问）。
     pub pending_run: Option<PreparedQualityRun>,
@@ -1018,7 +1021,19 @@ fn save_persisted_page(app: &AppState, page: &mut QualityPageState) {
     }
 }
 
-/// 渲染质量评测页。/// 渲染质量评测页。
+/// 键盘排序（Alt+↑/↓）后的候选新下标；越界返回 `None`。
+fn keyboard_move_target(len: usize, from: usize, up: bool) -> Option<usize> {
+    if len == 0 || from >= len {
+        return None;
+    }
+    if up {
+        from.checked_sub(1)
+    } else {
+        (from + 1 < len).then_some(from + 1)
+    }
+}
+
+/// 渲染质量评测页。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let theme = theme::current(ui.ctx());
 
@@ -1044,7 +1059,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                 &mut page.model_items,
                 &["vmaf_v0.6.1".to_owned(), "vmaf_4k_v0.6.1".to_owned()],
             );
-            // 选中追加的「其他模型」以证明按原名显示（IsOtherModel）。
+            // 选中追加的「其他模型」以证明按原名显示(IsOtherModel)。
             if let Some(index) = page.model_items.iter().rposition(|item| item.is_other) {
                 page.model_index = index;
                 page.model_note = "其他模型（已通过 libvmaf 加载验证）".to_owned();
@@ -1103,12 +1118,21 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         };
     }
 
-    // ---- 原视频 ----
-    super::flat_group(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let enabled = !running && !page.model_checking;
+    // 页标题 + 说明（3FUI HCL_*标题）。
+    widgets::param_group_title(ui, "简易质量评测");
+    widgets::wrapped_label(
+        ui,
+        "任何一种评测标准都不是万能的，请以人眼视觉感受为准。",
+        theme.text_secondary,
+        theme.font_small,
+    );
+
+    // ---- 原视频（3FUI `Panel1`：选择原视频 120 → 路径 Fill → 添加对比视频 120）----
+    super::tool_row(ui, |ui| {
+        let enabled = !running && !page.model_checking;
+        super::cell(ui, 120.0, 32.0, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                if widgets::primary_button(ui, "选择原视频").clicked() {
+                if super::tool_button(ui, "选择原视频", 120.0).clicked() {
                     if let Some(path) =
                         open_video_file_dialog(false).and_then(|paths| paths.into_iter().next())
                     {
@@ -1117,23 +1141,21 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     }
                 }
             });
-            ui.add_space(8.0);
-            ui.add_enabled_ui(enabled, |ui| {
-                let width = (ui.available_width() - 8.0).clamp(160.0, 560.0);
-                let response = widgets::text_field(
-                    ui,
-                    "quality-reference",
-                    &mut page.reference,
-                    "原视频文件路径",
-                    width,
-                );
-                response.on_hover_text("原视频（高质量参考）");
-            });
         });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        let width = (super::visible_width(ui) - 130.0).max(160.0);
+        ui.add_enabled_ui(enabled, |ui| {
+            widgets::text_field(
+                ui,
+                "quality-reference",
+                &mut page.reference,
+                "原视频文件路径",
+                width,
+            )
+            .on_hover_text("原视频（高质量参考）");
+        });
+        super::cell(ui, 120.0, 32.0, |ui| {
             ui.add_enabled_ui(!running, |ui| {
-                if widgets::primary_button(ui, "添加对比视频").clicked() {
+                if super::tool_button(ui, "添加对比视频", 120.0).clicked() {
                     if let Some(paths) = open_video_file_dialog(true) {
                         for path in paths {
                             if !page.candidates.iter().any(|item| item.path == path) {
@@ -1144,50 +1166,39 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     }
                 }
             });
-            widgets::wrapped_label(
-                ui,
-                "原文件放最上面的文本框，对比文件放到下方列表；可拖入/选择多个文件",
-                theme.text_secondary,
-                theme.font_small,
-            );
         });
+        super::inline_note(ui, "原文件放最上面的文本框，对比文件放到下方列表");
     });
-    ui.add_space(8.0);
 
-    // ---- 评测参数 ----
+    // ---- 评测参数（3FUI `Panel2`：标签 130 + 输入 150 + 标签 190 + 输入 150）----
     super::flat_group(ui, |ui| {
         let enabled = !running;
-        ui.add_enabled_ui(enabled, |ui| {
-            // 每组「标签+输入框」作为整体换行，避免小窗口下标签留下、输入框被挤成一条缝。
-            ui.horizontal_wrapped(|ui| {
-                for (label, value, placeholder, id) in [
-                    (
-                        "进行评测的长度：",
-                        &mut page.duration,
-                        "空=完整全片",
+        super::tool_row(ui, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                super::cell(ui, 130.0, 32.0, |ui| {
+                    super::inline_label(ui, "进行评测的长度：");
+                });
+                super::cell(ui, 150.0, 32.0, |ui| {
+                    widgets::text_field(
+                        ui,
                         "quality-duration",
-                    ),
-                    (
-                        "从指定时间开始评测：",
-                        &mut page.start,
-                        "空=从头开始",
-                        "quality-start",
-                    ),
-                ] {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(340.0, theme.control_height),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .size(theme.font_small)
-                                    .color(theme.text_secondary),
-                            );
-                            widgets::text_field(ui, id, value, placeholder, 170.0);
-                        },
+                        &mut page.duration,
+                        "不写 = 完整全片",
+                        150.0,
                     );
-                    ui.add_space(8.0);
-                }
+                });
+                super::cell(ui, 190.0, 32.0, |ui| {
+                    super::inline_label(ui, "从指定时间开始评测：");
+                });
+                super::cell(ui, 150.0, 32.0, |ui| {
+                    widgets::text_field(
+                        ui,
+                        "quality-start",
+                        &mut page.start,
+                        "不写 = 从头开始",
+                        150.0,
+                    );
+                });
             });
         });
         ui.add_space(4.0);
@@ -1283,10 +1294,13 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         let row_height = theme.table_row_height;
         // 按可用宽度分配列宽，避免窗口较窄时 PSNR/SSIM 等列被挤出右边界。
         // 预留列间距（4 个）+ 滚动条/边框余量，避免 fixed 列总和把卡片边框挤出右边界。
+        // 3FUI 列宽：文件 350 / PSNR·SSIM·VMAF·XPSNR 各 80；窄窗按可用宽度等比收缩。
         let available_width = ui.available_width().max(320.0);
         let reserved = 52.0;
-        let metric_width = ((available_width - reserved - 80.0) / 5.0).clamp(44.0, 120.0);
-        let file_width = (available_width - reserved - metric_width * 4.0).max(80.0);
+        let metric_width = 80.0_f32
+            .min((available_width - reserved - 120.0) / 4.0)
+            .max(44.0);
+        let file_width = (available_width - reserved - metric_width * 4.0).clamp(120.0, 350.0);
         let columns = [
             widgets::TableColumn::fixed("文件", file_width),
             widgets::TableColumn::fixed("PSNR", metric_width),
@@ -1311,9 +1325,16 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         let ctx = ui.ctx().clone();
         let mut drag_from = page.drag_from;
         let mut drop_to = None;
+
+        #[cfg(test)]
+        if crate::layout_probe::is_enabled() {
+            if let Ok(mut slot) = TEST_LIST_HEIGHT.lock() {
+                *slot = Some(262.0);
+            }
+        }
         let outcome = ui
             .allocate_ui_with_layout(
-                egui::vec2(table_width, 240.0),
+                egui::vec2(table_width, 262.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(table_width);
@@ -1416,6 +1437,11 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                 },
             )
             .inner;
+        // 表格键盘：↑/↓ 移动当前行并单选；Enter/Space 与单击同义（选中该行）。
+        if let Some(moved) = outcome.keyboard_move.or(outcome.activated) {
+            page.selected_rows.clear();
+            page.selected_rows.insert(moved);
+        }
         if let Some(clicked) = outcome.clicked {
             let modifiers = ui.ctx().input(|input| input.modifiers);
             if modifiers.command || modifiers.ctrl {
@@ -1445,6 +1471,25 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             page.drag_from = None;
         } else {
             page.drag_from = drag_from;
+        }
+        // 拖拽排序的键盘替代：Alt+↑/↓ 移动当前选中候选（同一顺序语义，选中跟随移动项）。
+        if ui.ctx().input(|input| input.modifiers.alt) {
+            let alt_up = ui
+                .ctx()
+                .input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+            let alt_down = ui
+                .ctx()
+                .input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+            if alt_up || alt_down {
+                if let Some(from) = page.primary_selected() {
+                    if let Some(to) = keyboard_move_target(page.candidates.len(), from, alt_up) {
+                        let item = page.candidates.remove(from);
+                        page.candidates.insert(to, item);
+                        page.selected_rows.clear();
+                        page.selected_rows.insert(to);
+                    }
+                }
+            }
         }
         if page.candidates.is_empty() {
             widgets::wrapped_label(
@@ -1485,7 +1530,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new("清除记录").min_size(egui::vec2(90.0, theme.control_height)),
+                    egui::Button::new("清除记录").min_size(egui::vec2(100.0, theme.control_height)),
                 )
                 .clicked()
             {
@@ -1500,7 +1545,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new("清除全部").min_size(egui::vec2(90.0, theme.control_height)),
+                    egui::Button::new("清除全部").min_size(egui::vec2(100.0, theme.control_height)),
                 )
                 .clicked()
             {
@@ -1511,7 +1556,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new("移除文件").min_size(egui::vec2(90.0, theme.control_height)),
+                    egui::Button::new("移除文件").min_size(egui::vec2(100.0, theme.control_height)),
                 )
                 .clicked()
             {
@@ -1529,7 +1574,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new("移除全部").min_size(egui::vec2(90.0, theme.control_height)),
+                    egui::Button::new("移除全部").min_size(egui::vec2(100.0, theme.control_height)),
                 )
                 .clicked()
             {
@@ -1542,7 +1587,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new("导出记录").min_size(egui::vec2(90.0, theme.control_height)),
+                    egui::Button::new("导出记录").min_size(egui::vec2(117.0, theme.control_height)),
                 )
                 .clicked()
             {
@@ -1956,7 +2001,13 @@ fn show_model_check_tip(ui: &egui::Ui, page: &mut QualityPageState) {
         .request_repaint_after(std::time::Duration::from_millis(100));
 }
 
-/// VMAF 模型/子采样/Pooling 选择（3FUI 版式：标签在上、控件在下；窗口变窄时自动换行）。
+#[cfg(test)]
+pub(crate) static TEST_LIST_HEIGHT: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+
+/// VMAF 模型/子采样/Pooling 选择（3FUI `Panel5` 标签行 + `Panel4` 控件行）。
+///
+/// 标签行：选择 VMAF 模型（覆盖刷新 + 模型）| SubSample 132 | Pooling 150；
+/// 控件行：刷新 60 | 模型 Fill | SubSample 132 | Pooling 150。
 fn render_model_selector(
     ui: &mut egui::Ui,
     page: &mut QualityPageState,
@@ -1965,90 +2016,90 @@ fn render_model_selector(
     _snapshot: &QualityRunSnapshot,
 ) {
     const GAP: f32 = 10.0;
-    // U6 I-05：原单行 horizontal_wrapped 在 150%（内容约 600pt）会把 Pooling 挤成孤行。
-    // 固定两层：第 1 行「刷新 + 模型」，第 2 行「SubSample + Pooling」，不再由换行决定归属。
-    // 模型组是「标签在上 + 控件在下」两行布局；刷新/取消按钮先空出标签行高度，
-    // 从而与右侧模型选择控件（下拉框/复选框）在同一水平线上对齐。
-    let label_row_height = ui
-        .painter()
-        .layout_no_wrap(
-            "选择 VMAF 模型".to_owned(),
-            egui::FontId::proportional(theme.font_small),
-            theme.text_secondary,
-        )
-        .size()
-        .y;
-    let button_top_padding = label_row_height + ui.spacing().item_spacing.y;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        let buttons_width = if page.model_checking {
-            60.0 * 2.0 + GAP
-        } else {
-            60.0
-        };
-        ui.allocate_ui_with_layout(
-            egui::vec2(buttons_width, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.add_space(button_top_padding);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    ui.add_enabled_ui(enabled, |ui| {
-                        if ui
-                            .add_sized(
-                                egui::vec2(60.0, theme.control_height),
-                                egui::Button::new("刷新"),
-                            )
-                            .on_hover_text("刷新 VMAF 模型列表，并逐个检查运行库中未列出的其他模型")
-                            .clicked()
-                        {
-                            start_model_check(page);
-                        }
-                    });
-                    if page.model_checking
-                        && ui
-                            .add_sized(
-                                egui::vec2(60.0, theme.control_height),
-                                egui::Button::new("取消"),
-                            )
-                            .on_hover_text("取消检查其他 VMAF 模型")
-                            .clicked()
-                    {
-                        if let Some(host) = host() {
-                            host.cancel_vmaf_model_check();
-                        }
-                    }
-                });
-            },
-        );
-        // 模型组：宽度随窗口收缩，窄窗口自动换到下一行。
-        let model_width = ui.available_width().clamp(190.0, 405.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(model_width, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(model_width);
-                ui.label(
-                    egui::RichText::new("选择 VMAF 模型")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                )
-                .on_hover_text(VMAF_MODEL_TOOLTIP);
-                let mut open_local = false;
-                ui.add_enabled_ui(enabled, |ui| {
-                    let response = model_selector_button(ui, page, model_width, theme);
-                    page.model_anchor = Some(response.rect);
-                    egui::Popup::menu(&response)
-                        .id(ui.make_persistent_id("quality-model-popup"))
-                        .width(model_width)
-                        .show(|ui| {
-                            ui.set_min_width(model_width);
-                            egui::ScrollArea::vertical()
-                                .max_height(320.0)
-                                .show(ui, |ui| {
-                                    let (base_indices, other_indices) =
-                                        popup_model_indices(&page.model_items);
-                                    for index in base_indices {
+    const REFRESH_WIDTH: f32 = 60.0;
+    const SUBSAMPLE_WIDTH: f32 = 132.0;
+    const POOLING_WIDTH: f32 = 150.0;
+    let model_width =
+        (super::visible_width(ui) - REFRESH_WIDTH - SUBSAMPLE_WIDTH - POOLING_WIDTH - GAP * 3.0)
+            .max(160.0);
+    // 标签行（3FUI `HtmlColorLabel` 行，高 25/30）。
+    super::label_row(ui, |ui| {
+        super::cell(ui, REFRESH_WIDTH + model_width + GAP, 25.0, |ui| {
+            ui.label(
+                egui::RichText::new("选择 VMAF 模型")
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
+            )
+            .on_hover_text(VMAF_MODEL_TOOLTIP);
+        });
+        super::cell(ui, SUBSAMPLE_WIDTH, 25.0, |ui| {
+            ui.label(
+                egui::RichText::new("SubSample")
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
+            );
+        });
+        super::cell(ui, POOLING_WIDTH, 25.0, |ui| {
+            ui.label(
+                egui::RichText::new("Pooling")
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
+            );
+        });
+    });
+    // 控件行(3FUI `Panel4`)。
+    super::tool_row(ui, |ui| {
+        super::cell(ui, REFRESH_WIDTH, 32.0, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if ui
+                    .add_sized(
+                        egui::vec2(REFRESH_WIDTH, theme.control_height),
+                        egui::Button::new("刷新"),
+                    )
+                    .on_hover_text("刷新 VMAF 模型列表，并逐个检查运行库中未列出的其他模型")
+                    .clicked()
+                {
+                    start_model_check(page);
+                }
+            });
+        });
+        let mut open_local = false;
+        super::cell(ui, model_width, 32.0, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let response = model_selector_button(ui, page, model_width, theme);
+                page.model_anchor = Some(response.rect);
+                egui::Popup::menu(&response)
+                    .id(ui.make_persistent_id("quality-model-popup"))
+                    .width(model_width)
+                    .show(|ui| {
+                        ui.set_min_width(model_width);
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                let (base_indices, other_indices) =
+                                    popup_model_indices(&page.model_items);
+                                for index in base_indices {
+                                    let item = &page.model_items[index];
+                                    let selected = page.model_index == index;
+                                    if model_popup_row(ui, item, selected, model_width, theme) {
+                                        page.model_index = index;
+                                        page.model_note.clear();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("浏览本地模型文件 …").clicked() {
+                                    open_local = true;
+                                    ui.close();
+                                }
+                                if ui.button("本地 FFmpeg 的其他 VMAF 模型").clicked() {
+                                    start_model_check(page);
+                                    ui.close();
+                                }
+                                // 3FUI：验证通过的其他模型插入「检查入口」之后（列表末尾），按原名显示。
+                                if !other_indices.is_empty() {
+                                    ui.separator();
+                                    for index in other_indices {
                                         let item = &page.model_items[index];
                                         let selected = page.model_index == index;
                                         if model_popup_row(ui, item, selected, model_width, theme) {
@@ -2057,109 +2108,71 @@ fn render_model_selector(
                                             ui.close();
                                         }
                                     }
-                                    ui.separator();
-                                    if ui.button("浏览本地模型文件 …").clicked() {
-                                        open_local = true;
-                                        ui.close();
-                                    }
-                                    if ui.button("本地 FFmpeg 的其他 VMAF 模型").clicked() {
-                                        start_model_check(page);
-                                        ui.close();
-                                    }
-                                    // 3FUI：验证通过的其他模型插入「检查入口」之后（列表末尾），按原名显示。
-                                    if !other_indices.is_empty() {
-                                        ui.separator();
-                                        for index in other_indices {
-                                            let item = &page.model_items[index];
-                                            let selected = page.model_index == index;
-                                            if model_popup_row(
-                                                ui,
-                                                item,
-                                                selected,
-                                                model_width,
-                                                theme,
-                                            ) {
-                                                page.model_index = index;
-                                                page.model_note.clear();
-                                                ui.close();
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                });
-                if open_local {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("VMAF 模型 JSON 文件", &["json"])
-                        .add_filter("所有文件", &["*"])
-                        .pick_file()
-                    {
-                        let item = VmafModelItem::local(path);
-                        page.local_models.push(item.clone());
-                        page.model_items.push(item);
-                        page.model_index = page.model_items.len() - 1;
-                        page.model_note.clear();
+                                }
+                            });
+                    });
+            });
+        });
+        super::cell(ui, SUBSAMPLE_WIDTH, 32.0, |ui| {
+            let mut subsample = page.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1);
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ComboBox::from_id_salt("quality-subsample")
+                    .width(SUBSAMPLE_WIDTH)
+                    .selected_text(SUBSAMPLE_OPTIONS[subsample])
+                    .show_ui(ui, |ui| {
+                        widgets::apply_popup_item_visuals(ui, theme);
+                        for (index, value) in SUBSAMPLE_OPTIONS.iter().enumerate() {
+                            ui.selectable_value(&mut subsample, index, *value);
+                        }
+                    });
+            });
+            page.subsample_index = subsample;
+        });
+        super::cell(ui, POOLING_WIDTH, 32.0, |ui| {
+            let mut pool = page.pool_index.min(POOL_OPTIONS.len() - 1);
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ComboBox::from_id_salt("quality-pool")
+                    .width(POOLING_WIDTH)
+                    .selected_text(POOL_LABELS[pool])
+                    .show_ui(ui, |ui| {
+                        widgets::apply_popup_item_visuals(ui, theme);
+                        for (index, label) in POOL_LABELS.iter().enumerate() {
+                            ui.selectable_value(&mut pool, index, *label);
+                        }
+                    });
+            });
+            page.pool_index = pool;
+        });
+        // 项目扩展：检查其他 VMAF 模型时的取消按钮（3FUI 无此按钮）。
+        if page.model_checking {
+            super::cell(ui, REFRESH_WIDTH + 10.0, 32.0, |ui| {
+                if ui
+                    .add_sized(
+                        egui::vec2(REFRESH_WIDTH, theme.control_height),
+                        egui::Button::new("取消"),
+                    )
+                    .on_hover_text("取消检查其他 VMAF 模型")
+                    .clicked()
+                {
+                    if let Some(host) = host() {
+                        host.cancel_vmaf_model_check();
                     }
                 }
-            },
-        );
-    });
-    ui.add_space(4.0);
-    // 第 2 行：SubSample + Pooling 固定同排（各自宽度 118/140，合计 < 300pt）。
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        // SubSample 组。
-        ui.allocate_ui_with_layout(
-            egui::vec2(118.0, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(118.0);
-                ui.label(
-                    egui::RichText::new("SubSample")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let mut subsample = page.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1);
-                ui.add_enabled_ui(enabled, |ui| {
-                    egui::ComboBox::from_id_salt("quality-subsample")
-                        .width(110.0)
-                        .selected_text(SUBSAMPLE_OPTIONS[subsample])
-                        .show_ui(ui, |ui| {
-                            widgets::apply_popup_item_visuals(ui, theme);
-                            for (index, value) in SUBSAMPLE_OPTIONS.iter().enumerate() {
-                                ui.selectable_value(&mut subsample, index, *value);
-                            }
-                        });
-                });
-                page.subsample_index = subsample;
-            },
-        );
-        // Pooling 组。
-        ui.allocate_ui_with_layout(
-            egui::vec2(140.0, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(140.0);
-                ui.label(
-                    egui::RichText::new("Pooling")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let mut pool = page.pool_index.min(POOL_OPTIONS.len() - 1);
-                ui.add_enabled_ui(enabled, |ui| {
-                    egui::ComboBox::from_id_salt("quality-pool")
-                        .width(132.0)
-                        .selected_text(POOL_LABELS[pool])
-                        .show_ui(ui, |ui| {
-                            widgets::apply_popup_item_visuals(ui, theme);
-                            for (index, label) in POOL_LABELS.iter().enumerate() {
-                                ui.selectable_value(&mut pool, index, *label);
-                            }
-                        });
-                });
-                page.pool_index = pool;
-            },
-        );
+            });
+        }
+        if open_local {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("VMAF 模型 JSON 文件", &["json"])
+                .add_filter("所有文件", &["*"])
+                .pick_file()
+            {
+                let item = VmafModelItem::local(path);
+                page.local_models.push(item.clone());
+                page.model_items.push(item);
+                page.model_index = page.model_items.len() - 1;
+                page.model_note.clear();
+            }
+        }
     });
 }
 
@@ -2992,6 +3005,124 @@ mod tests {
 
     use super::*;
 
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+    fn test_app() -> AppState {
+        AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-quality-tools-{}", line!())),
+            ),
+            Settings::default(),
+        )
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn quality_tools_layout_matches_3fui_668() {
+        // 3FUI 6.6.8 顺序：标题 → 原视频行（选择原视频 → 路径 → 添加对比视频）→
+        // 评测长度/起始时间 → 评测项目 → VMAF 模型（标签行 + 控件行）→ 对比列表 → 底部按钮。
+        let _probe = crate::layout_probe::enable();
+        let app = test_app();
+        let mut page = QualityPageState::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            texts = collect_texts(&output);
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let pos = |needle: &str| -> usize {
+            texts
+                .iter()
+                .position(|text| text == needle)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
+        for pair in [
+            ("简易质量评测", "选择原视频"),
+            ("选择原视频", "添加对比视频"),
+            ("添加对比视频", "进行评测的长度："),
+            ("进行评测的长度：", "从指定时间开始评测："),
+            ("从指定时间开始评测：", "要评测的项目"),
+            ("要评测的项目", "PSNR"),
+            ("PSNR", "SSIM"),
+            ("SSIM", "VMAF"),
+            ("VMAF", "XPSNR"),
+            ("XPSNR", "选择 VMAF 模型"),
+            ("选择 VMAF 模型", "SubSample"),
+            ("SubSample", "Pooling"),
+            ("Pooling", "刷新"),
+            ("刷新", "对比文件列表"),
+            ("对比文件列表", "开始评测"),
+            ("开始评测", "清除记录"),
+            ("清除记录", "清除全部"),
+            ("清除全部", "移除文件"),
+            ("移除文件", "移除全部"),
+            ("移除全部", "导出记录"),
+            ("导出记录", "图表窗口"),
+        ] {
+            assert!(
+                pos(pair.0) < pos(pair.1),
+                "顺序应为「{}」在「{}」之前",
+                pair.0,
+                pair.1
+            );
+        }
+        let field_width = |needle: &str| -> f32 {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect.width())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少输入框「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
+        assert!(field_width("quality-reference") > 400.0);
+        assert!((field_width("quality-duration") - 150.0).abs() < 1.0);
+        assert!((field_width("quality-start") - 150.0).abs() < 1.0);
+        let height = TEST_LIST_HEIGHT
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .expect("应记录对比列表高度");
+        assert!(
+            (height - 262.0).abs() < 1.0,
+            "对比列表高度应为 262，实际 {height}"
+        );
+    }
+
     #[test]
     fn vmaf_model_check_state_progress_finish_cancel() {
         let state = VmafModelCheckState::new();
@@ -3203,7 +3334,7 @@ mod tests {
         assert!(text.contains("  模型说明：AUTO 选择：V1 · 3H"));
         assert!(!text.contains("实际模型："));
 
-        // 手动模型时写实际模型（3FUI ModelValue），AUTO 时不写。
+        // 手动模型时写实际模型(3FUI ModelValue)，AUTO 时不写。
         page.model_items = vec![
             VmafModelItem::auto(),
             build_vmaf_model_items(&["vmaf_v1.0.16_3d0h".to_owned()], false)[1].clone(),
@@ -3347,7 +3478,7 @@ mod tests {
 
     #[test]
     fn model_items_align_with_3fui_display() {
-        // 非 NEG 旧模型不进入主列表；官方 HDR 目录（V1）参与排序成为首个内置模型。
+        // 非 NEG 旧模型不进入主列表；官方 HDR 目录(V1)参与排序成为首个内置模型。
         let names = vec!["vmaf_v0.6.1".to_owned()];
         let items = build_vmaf_model_items(&names, false);
         assert!(items[0].is_auto);
@@ -3509,5 +3640,15 @@ mod tests {
             overwrite_page.pending_run.is_some(),
             "无输入时覆盖确认应保持待确认"
         );
+    }
+
+    #[test]
+    fn keyboard_move_target_steps_candidates() {
+        assert_eq!(keyboard_move_target(3, 1, true), Some(0));
+        assert_eq!(keyboard_move_target(3, 1, false), Some(2));
+        assert_eq!(keyboard_move_target(3, 0, true), None, "首项不能再上移");
+        assert_eq!(keyboard_move_target(3, 2, false), None, "末项不能再下移");
+        assert_eq!(keyboard_move_target(0, 0, true), None);
+        assert_eq!(keyboard_move_target(3, 9, false), None);
     }
 }

@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-//! L1 Linux 原生 GPU provider 的产品路径契约测试。
+//! Linux 原生 GPU provider 的产品路径契约测试。
 //!
 //! 本文件作为独立集成测试编译 `ffmpegfreeui-rs-platform` 时**不会启用 `cfg(test)`**，因此
 //! 验证的是真实产品代码：Linux 监控已不再通过 PATH 查找/启动 `nvidia-smi`。

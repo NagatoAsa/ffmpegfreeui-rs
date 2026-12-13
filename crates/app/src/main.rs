@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 
     // Windows GUI 子系统：只有 CLI 模式才需要接回父控制台打印输出。
     //
-    // W-AUD-08：GUI 主路径若 attach 父控制台，进程会挂在该控制台名下，关闭终端窗口时
+    // GUI 主路径若 attach 父控制台，进程会挂在该控制台名下，关闭终端窗口时
     // Windows 发 `CTRL_CLOSE_EVENT` 直接结束进程 → 跳过保存队列/Detach/释放系统状态。
     // 因此仅在 `--help`/`--version`/`--self-test`（或显式 `FFMPEGFREEUI_RS_ATTACH_CONSOLE=1`
     // 调试开关）时接回控制台。
@@ -83,9 +83,15 @@ fn main() -> ExitCode {
     }
 
     // --ffmpeg/--ffprobe/--ffplay：会话级路径覆盖（不写回设置；显式覆盖必须可用，否则启动即失败）。
+    // 非法覆盖在打印前先接回父控制台：发布版 Windows 使用 GUI 子系统（无控制台），
+    // 交互终端里直接 eprintln 不可见；GUI 主路径（覆盖合法）不接回控制台，
+    // 避免进程挂在终端名下（关闭终端会连带结束进程）。
+    // 该错误可见性仍需 Windows 交互终端实机复核（当前开发环境为 Linux，未实机验证）。
     let path_overrides = match cli.ffmpeg_path_overrides() {
         Ok(overrides) => overrides,
         Err(message) => {
+            #[cfg(windows)]
+            ffmpegfreeui_rs_platform::console::prepare_stdio();
             eprintln!("[ffmpegfreeui-rs][错误] {message}");
             return ExitCode::FAILURE;
         }
@@ -684,7 +690,7 @@ mod tests {
         );
     }
 
-    /// t16：CLI 路径覆盖只作用于会话设置副本，不修改原设置（保存设置不会持久化覆盖）。
+    /// CLI 路径覆盖只作用于会话设置副本，不修改原设置（保存设置不会持久化覆盖）。
     #[test]
     fn session_settings_apply_cli_overrides_without_mutating_settings() {
         let mut settings = Settings::default();

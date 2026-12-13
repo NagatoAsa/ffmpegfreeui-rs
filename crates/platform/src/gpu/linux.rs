@@ -1,4 +1,4 @@
-//! Linux 原生 GPU provider（L1）。
+//! Linux 原生 GPU provider。
 //!
 //! 数据来源：
 //! - 适配器枚举：`/sys/class/drm/card*` 的 `device/{vendor,device,uevent}` + PCI BDF
@@ -284,7 +284,7 @@ fn assign_nvml_indices(
             nvml_bdf.insert(index, bdf);
         }
     }
-    // 第一轮：PCI BDF 精确对齐。
+    // 先按 PCI BDF 精确对齐。
     for adapter in adapters
         .iter_mut()
         .filter(|adapter| adapter.info.vendor == GpuVendor::Nvidia)
@@ -301,7 +301,7 @@ fn assign_nvml_indices(
             adapter.nvml_index = Some(index);
         }
     }
-    // 第二轮：没有 BDF（或 BDF 对不上）的 NVIDIA 适配器按顺序占用剩余 NVML 设备。
+    // 再处理没有 BDF（或 BDF 对不上）的 NVIDIA 适配器：按顺序占用剩余 NVML 设备。
     let mut spare: Vec<u32> = (0..device_count)
         .filter(|index| !paired.contains(index))
         .collect();

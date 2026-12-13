@@ -1,6 +1,6 @@
-//! Whisper 字幕生成（Task 36）：用 ffmpeg `whisper` 音频滤镜从视频/音频生成字幕。
+//! Whisper 字幕生成：用 ffmpeg `whisper` 音频滤镜从视频/音频生成字幕。
 //!
-//! 对照 research `tools-and-monitoring.md` §Whisper：
+//! 对照 §Whisper：
 //! ```text
 //! ffmpeg -hide_banner -nostdin -y -i "<in>" [-map 0:a:<idx>] -vn -sn -dn \
 //!   -af "whisper=model='<model>':language=<lang>:translate=<true|false>:queue=<n>\
@@ -69,7 +69,7 @@ impl WhisperLanguage {
         }
     }
 
-    /// 3FUI 界面列出的全部语言（顺序与 research 一致）。
+    /// 3FUI 界面列出的全部语言（顺序与 一致）。
     pub fn all() -> &'static [Self] {
         &[
             Self::Auto,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ffmpegfreeui-rs 端到端验收（Task 37）：无窗口自检 + 报告断言。
+# ffmpegfreeui-rs 端到端验收：无窗口自检 + 报告断言。
 #
 # 用法：
 #   scripts/e2e.sh [工作目录]        # 默认 artifacts/self-test

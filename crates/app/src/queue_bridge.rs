@@ -1665,10 +1665,7 @@ mod tests {
         while Instant::now() < deadline {
             match events.recv_timeout(Duration::from_millis(50)) {
                 Ok(AppEvent::Notice { message, .. }) => {
-                    assert!(
-                        !message.contains("已恢复"),
-                        "W3 要求静默恢复，不得提示：{message}"
-                    );
+                    assert!(!message.contains("已恢复"), "静默恢复不得提示：{message}");
                 }
                 Ok(_) => {}
                 Err(_) => {}

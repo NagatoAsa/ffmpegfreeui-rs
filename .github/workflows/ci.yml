@@ -75,12 +75,12 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev pkg-config gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
       - name: cargo check (x86_64-pc-windows-msvc)
-        run: cargo check --workspace --target x86_64-pc-windows-msvc
+        run: cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
 
       - name: cargo check (aarch64-pc-windows-msvc)
-        run: cargo check --workspace --target aarch64-pc-windows-msvc
+        run: cargo check --workspace --all-targets --target aarch64-pc-windows-msvc
 
       - name: cargo check (aarch64-unknown-linux-gnu)
-        run: cargo check --workspace --target aarch64-unknown-linux-gnu
+        run: cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

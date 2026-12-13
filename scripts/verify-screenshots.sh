@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ffmpegfreeui-rs 全页面截图矩阵（Task 28 独立验收）：遍历主页面/子页面路由 id 生成截图。
+# ffmpegfreeui-rs 全页面截图矩阵：遍历主页面/子页面路由 id 生成截图。
 #
 # 用法：
 #   scripts/verify-screenshots.sh [产物目录]    # 默认 artifacts/verification/screenshots

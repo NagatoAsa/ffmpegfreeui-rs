@@ -56,7 +56,7 @@ pub enum ToolNotifyLevel {
 pub struct ExtraFile {
     /// 文件路径。
     pub path: PathBuf,
-    /// 文本内容（UTF-8）。
+    /// 文本内容(UTF-8)。
     pub contents: String,
 }
 
@@ -150,7 +150,7 @@ pub trait ToolsHost: Send + Sync {
         false
     }
 
-    /// 当前 ffmpeg 的 libvmaf 是否支持 HDR 模型（zimg）。
+    /// 当前 ffmpeg 的 libvmaf 是否支持 HDR 模型(zimg)。
     fn vmaf_hdr_available(&self) -> bool {
         true
     }
@@ -301,6 +301,95 @@ fn with_page_state<T: Default + Clone + Send + Sync + 'static>(
 pub(crate) fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     add_contents(ui);
     ui.add_space(8.0);
+}
+
+// ---------------------------------------------------------------------------
+// 3FUI 集成工具布局原语（对齐 6.6.8 `Form_v6_集成工具_*` 的 Panel 行）
+// ---------------------------------------------------------------------------
+
+/// 3FUI 行内常驻短标签（`HtmlColorLabel` 文案，小号弱化色）。
+pub(crate) fn inline_label(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let theme = theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text.into())
+            .size(theme.font_small)
+            .color(theme.text_secondary),
+    )
+}
+
+/// 行内说明（弱化小字；与 3FUI `HtmlColorLabel` 说明同义）。
+pub(crate) fn inline_note(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let theme = theme::current(ui.ctx());
+    ui.label(
+        egui::RichText::new(text.into())
+            .size(theme.font_small)
+            .color(theme.text_weak),
+    )
+}
+
+/// 当前行剩余可见宽度（按滚动视口右边界裁剪，避免把滚动内容撑宽导致水平越界）。
+pub(crate) fn visible_width(ui: &egui::Ui) -> f32 {
+    (ui.clip_rect().right() - ui.cursor().left() - 2.0).max(120.0)
+}
+
+/// 3FUI 行容器：固定行高 + 行内间距 10（`JustEmptyControl` 10 宽）。
+pub(crate) fn tool_row_sized(
+    ui: &mut egui::Ui,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(height);
+        add_contents(ui);
+    });
+}
+
+/// 3FUI 42px 参数行（控件行）。
+pub(crate) fn tool_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    tool_row_sized(ui, 42.0, add_contents);
+}
+
+/// 3FUI 30px 标签行（`HtmlColorLabel` 行）。
+pub(crate) fn label_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    tool_row_sized(ui, 30.0, add_contents);
+}
+
+/// 固定宽高的行内单元格（`set_min_width` 保证列宽不被内容收缩）。
+pub(crate) fn cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            add_contents(ui);
+        },
+    );
+}
+
+/// 3FUI 工具栏按钮（`ModernButton`，固定宽 × 32）。
+pub(crate) fn tool_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
+    widgets::toolbar_button(ui, text, width)
+}
+
+/// 固定高度列表/表格滚动容器（3FUI `UltraDetailListView` / 多行框高度）。
+pub(crate) fn list_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, add_contents)
+        .inner
 }
 
 /// 宿主未接线提示条。
@@ -464,7 +553,7 @@ pub fn submit_queue(task_name: &str, input: Option<PathBuf>, commands: Vec<ToolC
     submit_queue_with_files(task_name, input, commands, Vec::new(), false)
 }
 
-/// 提交允许参与自动调度的入队请求（3FUI Whisper）。
+/// 提交允许参与自动调度的入队请求(3FUI Whisper)。
 pub fn submit_queue_scheduled(
     task_name: &str,
     input: Option<PathBuf>,
@@ -509,7 +598,7 @@ pub fn take_dropped_paths(ui: &egui::Ui) -> Vec<PathBuf> {
     expand_dropped_paths(dropped)
 }
 
-/// 展开拖入路径：目录只取顶层文件（3FUI `SearchOption.TopDirectoryOnly`）。
+/// 展开拖入路径：目录只取顶层文件(3FUI `SearchOption.TopDirectoryOnly`)。
 pub fn expand_dropped_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut result = Vec::new();
     for path in paths {

@@ -446,7 +446,7 @@ fn real_tools_quality_vmaf_alignment_seek_and_isolation_when_env_configured() {
         0.5,
         &stats,
     );
-    let planned = plan_jobs(&job).expect("规划 R1/R3 命令失败");
+    let planned = plan_jobs(&job).expect("规划命令失败");
     assert_eq!(planned.len(), 2);
     let vmaf_command = planned
         .iter()

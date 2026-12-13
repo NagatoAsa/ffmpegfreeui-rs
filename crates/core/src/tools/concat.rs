@@ -1,4 +1,4 @@
-//! 合并工具（Task 34）：concat demuxer + `-c copy` 无损拼接。
+//! 合并工具：concat demuxer + `-c copy` 无损拼接。
 //!
 //! 对照 3FUI `Form_v6_集成工具_合并.vb`：
 //! ```text
@@ -151,7 +151,7 @@ pub fn validate_concat_request(files: &[PathBuf], output: &Path) -> Result<(), T
 /// 比较多个媒体信息是否可无损拼接，返回中文问题列表（空 Vec = 一致）。
 ///
 /// 以第一个文件为基准比较：视频/音频/字幕流数量、视频编码、分辨率、帧率、时基、
-/// 音频编码（research §合并 要求校验 codec/分辨率/帧率/时基/流数）。
+/// 音频编码。
 pub fn check_consistency(infos: &[MediaInfo]) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(reference) = infos.first() else {

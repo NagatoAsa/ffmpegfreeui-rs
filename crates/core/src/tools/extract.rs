@@ -1,4 +1,4 @@
-//! 抽流工具（Task 34）：从容器中抽取单条视频/音频/字幕/附件流。
+//! 抽流工具：从容器中抽取单条视频/音频/字幕/附件流。
 //!
 //! 对照 3FUI `Form_v6_集成工具_抽流.vb`：
 //! - 普通流：`ffmpeg -hide_banner -nostdin -i "<src>" -map 0:<globalIndex> -c copy
@@ -186,7 +186,7 @@ fn is_mov_text(target: &ExtractTarget) -> bool {
             .is_some_and(|codec| codec.eq_ignore_ascii_case("mov_text"))
 }
 
-/// 推荐输出扩展名（不带点），按 research §抽流 的规则：
+/// 推荐输出扩展名（不带点），按
 ///
 /// - 视频/音频/字幕查 `encoder::container` 映射表；
 /// - 附件优先原文件名扩展名，其次 MIME 表，兜底 `bin`；

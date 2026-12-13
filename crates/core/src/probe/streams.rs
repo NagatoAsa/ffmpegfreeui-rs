@@ -757,7 +757,7 @@ Stream #0:1: Audio: aac (LC), 44100 Hz, stereo, fltp
         assert_eq!(build_selection("2", StreamKind::Subtitle, &[1]), "2:s:1");
     }
 
-    /// t49 回归：真实 ac3 `5.1(side)` 声道布局不得为空。
+    /// 回归：真实 ac3 `5.1(side)` 声道布局不得为空。
     ///
     /// 真实 ffprobe 对 sample 的 compact 字段是 `channels=6|channel_layout=5.1(side)`；
     /// 选择器消费的 `ffprobe -hide_banner` 文本行把同一布局写成 `5.1(side)`。

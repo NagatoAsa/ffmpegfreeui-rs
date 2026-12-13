@@ -1,9 +1,9 @@
-//! Windows 回收站「COM 套间」实机对照（C7 评审 C6-F2/F3 的鉴别性实验）。
+//! Windows 回收站「COM 套间」鉴别性对照（真实回收站条目）。
 //!
-//! 背景：C6 曾用 PowerShell/C# 做「PS 主线程 / 新建线程 / STA / MTA」四组对照，得出
-//! 「COM 不是差异点」的结论。该实验**在 STA 轴上无效**：CLR/`new Thread()` 会把托管线程
-//! 初始化为 MTA，`CoInitializeEx(STA)` 只能拿到 `RPC_E_CHANGED_MODE (0x80010106)`，
-//! 因此四组里没有真正的 STA 线程（`probe/sta-mta-probe.log` 实测复现了这一点）。
+//! 背景：曾用 PowerShell/C# 做「PS 主线程 / 新建线程 / STA / MTA」四组对照，
+//! 得出「COM 不是差异点」的结论。该实验**在 STA 轴上无效**：CLR/`new Thread()` 会把
+//! 托管线程初始化为 MTA，`CoInitializeEx(STA)` 只能拿到
+//! `RPC_E_CHANGED_MODE (0x80010106)`，因此四组里没有真正的 STA 线程。
 //!
 //! 本测试用 **Rust 原生线程**（不受 CLR 影响）做真正的对照：
 //! - `no-init`：不调用 `CoInitializeEx`（等价旧产品实现的引擎工作线程）
@@ -17,8 +17,11 @@
 //! 三组差异才说明套间是原因；否则两种套间都会静默永久删除，测试会显式标记
 //! `可鉴别=false` 并只断言「不谎报」相关事实（不得把永久删除说成回收站）。
 //!
-//! 用法（captain 在非受限 Medium/High 会话里跑，得到 A 分支的鉴别性证据）：
+//! 本用例会向**真实回收站**写入条目，默认跳过：需要 Windows 实机、非受限
+//! Medium/High 会话，并显式设置 `FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1`。
+//! 运行方式：
 //! ```text
+//! set FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1
 //! cargo test -p ffmpegfreeui-rs-platform --test recycle_apartment_windows -- --nocapture
 //! ```
 
@@ -31,9 +34,14 @@ use windows_sys::Win32::System::Com::{
     APTTYPE_STA, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE,
-    SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FO_DELETE, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
+
+/// 实机（真实回收站）用例开关：默认跳过，避免 CI/日常测试向真实回收站写条目。
+fn runtime_tests_enabled() -> bool {
+    std::env::var("FFMPEGFREEUI_RS_WINDOWS_RT_TESTS").as_deref() == Ok("1")
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Apartment {
@@ -126,7 +134,8 @@ fn shell_delete_on_new_thread(path: &Path, apartment: Apartment) -> (i32, &'stat
                 wFunc: FO_DELETE,
                 pFrom: from.as_ptr(),
                 pTo: std::ptr::null(),
-                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16,
+                // FOF_NOERRORUI：shell 出错时不弹模态错误框，避免无人值守/测试挂起。
+                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI) as u16,
                 fAnyOperationsAborted: 0,
                 hNameMappings: std::ptr::null_mut(),
                 lpszProgressTitle: std::ptr::null(),
@@ -141,11 +150,19 @@ fn shell_delete_on_new_thread(path: &Path, apartment: Apartment) -> (i32, &'stat
             let _ = tx.send((init_hr, observed, result as u32, aborted));
         })
         .expect("启动套间对照线程");
-    let values = rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .unwrap_or((i32::MIN, "TIMEOUT", u32::MAX, false));
-    let _ = handle.join();
-    values
+    // 有界等待：即使 shell 弹出模态框（FOF_NOERRORUI 已降低概率）也不会永久阻塞测试。
+    // 超时/通道断开时不再无界 join（线程可能卡在系统调用里），直接返回 TIMEOUT 标记；
+    // 线程随测试进程退出回收，不产生真实回收站条目之外的副作用。
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(values) => {
+            let _ = handle.join();
+            values
+        }
+        Err(error) => {
+            eprintln!("[recycle-apartment] 套间线程 30s 内未返回（{error}），不再无限等待 join");
+            (i32::MIN, "TIMEOUT", u32::MAX, false)
+        }
+    }
 }
 
 /// 文件所在卷根（`C:\`）。
@@ -277,7 +294,7 @@ fn format_sid(sid: *mut std::ffi::c_void) -> Option<String> {
 }
 
 fn run_case(dir: &Path, apartment: Apartment) -> CaseResult {
-    let file = dir.join(format!("C7 套间对照 {}.mp4", apartment.label()));
+    let file = dir.join(format!("回收站套间对照 {}.mp4", apartment.label()));
     std::fs::write(&file, vec![b'x'; 786_480]).expect("写临时文件");
     let before = recycle_entries(&file).unwrap_or_default();
     let (init_hr, observed_apartment, operation_hr, aborted) =
@@ -300,6 +317,10 @@ fn run_case(dir: &Path, apartment: Apartment) -> CaseResult {
 
 #[test]
 fn sta_and_mta_threads_compared_for_recycle_bin_entries() {
+    if !runtime_tests_enabled() {
+        eprintln!("跳过：真实回收站用例需 Windows 实机且设置 FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1");
+        return;
+    }
     let dir = temp_dir("compare");
     let probe = dir.join("环境探测.txt");
     std::fs::write(&probe, b"x").expect("写探测文件");
@@ -349,19 +370,21 @@ fn sta_and_mta_threads_compared_for_recycle_bin_entries() {
         }
     }
 
+    // 套间判定与回收站是否可写无关：Rust 原生线程上 CoInitializeEx(APARTMENTTHREADED)
+    // 必须得到 STA/MAIN-STA（`CoGetApartmentType` 对本进程第一个 STA 返回 APTTYPE_MAINSTA，
+    // 它同样是单线程套间）。该断言不依赖 conclusive，环境不满足时也要校验。
+    let sta = cases
+        .iter()
+        .find(|case| case.apartment == "sta")
+        .expect("sta 用例");
+    assert!(
+        matches!(sta.observed_apartment, "STA" | "MAIN-STA"),
+        "Rust 原生线程上 CoInitializeEx(APARTMENTTHREADED) 必须得到 STA/MAIN-STA（实测 {}）",
+        sta.observed_apartment
+    );
+
     if conclusive {
         // 可鉴别：STA 线程必须能真正回收（产品的专用 STA 线程据此实现）。
-        let sta = cases
-            .iter()
-            .find(|case| case.apartment == "sta")
-            .expect("sta 用例");
-        // `CoGetApartmentType` 对「本进程第一个 STA」会返回 APTTYPE_MAINSTA，
-        // 它同样是单线程套间，两者都算 STA。
-        assert!(
-            matches!(sta.observed_apartment, "STA" | "MAIN-STA"),
-            "Rust 原生线程上 CoInitializeEx(APARTMENTTHREADED) 必须得到 STA/MAIN-STA（实测 {}）",
-            sta.observed_apartment
-        );
         assert!(
             sta.new_recycle_entries >= 1,
             "可鉴别环境下 STA 线程直接调用 SHFileOperationW 必须新增 $R 条目；实际 {}",

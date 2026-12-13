@@ -159,7 +159,7 @@ impl QueueChildHandle for AdapterChildHandle {
         self.child.terminate_tree(grace).map_err(map_process_error)
     }
 
-    /// 整棵进程树绑定处理器核心（W-AUD-01 收口）：平台层负责 Job 亲和 / 逐进程
+    /// 整棵进程树绑定处理器核心：平台层负责 Job 亲和 / 逐进程
     /// 设置 + `GetProcessAffinityMask` 回读校验，失败信息由引擎写任务日志 + stderr。
     fn set_affinity(&mut self, cores: &[u32]) -> Result<u64, QueueProcessAffinityError> {
         self.child.set_affinity(cores)

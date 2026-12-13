@@ -19,7 +19,7 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::settings::{
     DataPaths, NoticeSnoozeSpan, PathSettings, SystemStateWhileRunning, WindowChromeMode,
 };
-// Linux 后端枚举只在 Linux 上使用（W-AUD-15：非 Linux 不参与后端探测）。
+// Linux 后端枚举只在 Linux 上使用（非 Linux 不参与后端探测）。
 #[cfg(target_os = "linux")]
 use ffmpegfreeui_rs_core::settings::LinuxBackend;
 use ffmpegfreeui_rs_platform::ffmpeg;
@@ -39,7 +39,7 @@ const WINDOW_CHROME_ENV: &str = "FFMPEGFREEUI_RS_WINDOW_CHROME";
 const LINUX_BACKEND_ENV: &str = "FFMPEGFREEUI_RS_BACKEND";
 /// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
 const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
-/// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661（见 U2 报告口径）。
+/// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661。
 const MIN_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
 /// ThisIsYourWindow `CaptionPadding=5`。
 const CAPTION_PADDING: f32 = 5.0;
@@ -119,7 +119,7 @@ pub fn run_app_with_session_options(
     // 选择 X11 时清掉 WAYLAND_DISPLAY，让 winit 走 XWayland（支持拖拽）。
     //
     // 非 Linux 平台没有 X11/Wayland 概念：后端探测与环境变量处理整段门控，
-    // 避免 Windows/macOS 启动日志谎报「后端=X11/XWayland」（W-AUD-15）。
+    // 避免 Windows/macOS 启动日志谎报「后端=X11/XWayland」。
     #[cfg(target_os = "linux")]
     let backend_override = std::env::var(LINUX_BACKEND_ENV).ok();
     #[cfg(target_os = "linux")]
@@ -322,7 +322,7 @@ fn resolve_window_chrome(
 /// 启动日志里的窗口后端标签。
 ///
 /// 只有 Linux 才有 X11/Wayland 之分；Windows 打印 `win32`，其它平台打印 `原生窗口`，
-/// 避免误导诊断（W-AUD-15：Windows 上曾谎报「后端=X11/XWayland」）。
+/// 避免误导诊断（Windows 上曾谎报「后端=X11/XWayland」）。
 fn platform_backend_label(wayland: bool) -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -374,7 +374,7 @@ fn detect_wayland() -> bool {
 
 /// 原子保存设置；失败时给出错误通知。返回是否保存成功。
 ///
-/// P1-C「不再提示」列表也走同一条持久化路径（静默保存，避免再弹「设置已保存」）。
+/// 「不再提示」列表也走同一条持久化路径（静默保存，避免再弹「设置已保存」）。
 fn persist_settings(state: &mut AppState) -> bool {
     match state.data.save_atomic(&state.settings) {
         Ok(()) => true,
@@ -1133,7 +1133,7 @@ impl FfmpegFreeuiRsApp {
             added += 1;
         }
         if added > 0 {
-            // P1-C 接入点：重复拖放的低优先级提示，可「不再提示」。
+            // 低优先级提示接入点：重复拖放等提示可「不再提示」。
             self.state.notify_dismissible(
                 "notice.prepare.files_dropped",
                 crate::events::NotificationLevel::Info,
@@ -1148,7 +1148,7 @@ impl FfmpegFreeuiRsApp {
     /// 应用主题（启动/设置变化/系统主题变化后调用）。
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let mut theme = crate::theme::Theme::for_mode_ctx(ctx, self.state.settings.ui.theme);
-        // 截图模式关闭动画，保证首帧就是稳定终态（S1/S2 入场动画不污染截图验收）。
+        // 截图模式关闭动画，保证首帧就是稳定终态（入场动画不污染截图验收）。
         theme.animations = self.state.settings.ui.animations && self.state.screenshot.is_none();
         self.state.theme = theme;
         theme.apply(ctx, self.state.scale);
@@ -1714,7 +1714,7 @@ fn apply_capability_event(
 /// 标题栏图标矩形：3FUI `IconSize=24`、`IconPadding=4,0,0,0`，绝对 x = CaptionPadding 5 + 4 = 9。
 ///
 /// 注意 `rect` 是标题栏 Panel 内容区（已扣掉 frame 的 CaptionPadding），这里只加 IconPadding，
-/// 避免把 CaptionPadding 加两次（U1 bug：图标实测 x=14）。
+/// 避免把 CaptionPadding 加两次（图标实测 x=14，此前会重复计入）。
 #[must_use]
 fn caption_icon_rect(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(

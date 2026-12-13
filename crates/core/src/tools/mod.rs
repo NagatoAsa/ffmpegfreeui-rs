@@ -1,4 +1,4 @@
-//! 集成工具的命令生成与结果解析（Task 34-36 的 core 侧）。
+//! 集成工具的命令生成与结果解析（的 core 侧）。
 //!
 //! 覆盖：混流 `mux`、合并 `concat`、抽流 `extract`、质量评测 `quality`、
 //! 比特率可视化 `bitrate`、Whisper 字幕生成 `whisper`。
@@ -10,7 +10,6 @@
 //! 阶段/命令行/滤镜图/映射参数/说明…），队列执行时直接用 `program` + `argv`，
 //! 日志/复制用 `stage.command_line`。
 //!
-//! 参考：`项目设计说明`。
 
 pub mod bitrate;
 pub mod concat;

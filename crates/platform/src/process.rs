@@ -501,8 +501,9 @@ impl ChildHandle {
     ///
     /// Windows 实现：Job 级亲和（`JOB_OBJECT_LIMIT_AFFINITY`，覆盖包装器派生出的真实
     /// 编码器）、逐进程 `SetProcessAffinityMask` 兜底、`GetProcessAffinityMask` 回读校验。
-    /// 回读不一致时重试约 1.5s（包装器派生有时序），仍不一致则返回错误（由引擎写任务
-    /// 日志 + stderr，不允许静默）。
+    /// 只有「至少一个存活进程回读成功且所有可读存活进程的掩码与期望一致」才返回成功；
+    /// 全不可读、超集或子集都返回带原因的错误（由引擎写任务日志 + stderr，不允许静默）。
+    /// 回读不一致时重试约 1.5s（包装器派生有时序）。
     ///
     /// Linux：`sched_setaffinity`（子进程 fork 时继承）+ `sched_getaffinity` 回读。
     ///
@@ -539,6 +540,11 @@ impl ChildHandle {
                 action: "暂停",
             });
         }
+        // 幂等：已暂停时直接成功，避免对已挂起线程再次 SuspendThread（挂起计数叠加后
+        // 一次恢复无法解冻）。Windows 的整树回滚保证失败时 suspended 仍为 false。
+        if self.suspended {
+            return Ok(());
+        }
         #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Stop)?;
         #[cfg(windows)]
@@ -554,6 +560,10 @@ impl ChildHandle {
                 pid: self.pid,
                 action: "恢复",
             });
+        }
+        // 幂等：未暂停时没有可恢复的挂起计数。
+        if !self.suspended {
+            return Ok(());
         }
         #[cfg(unix)]
         send_group_signal(self.pgid, GroupSignal::Continue)?;
@@ -1095,13 +1105,24 @@ mod win {
         }
     }
 
-    /// 挂起单个进程的全部线程；返回成功挂起的线程数。
+    /// 挂起单个进程的全部线程，返回该进程在整树操作中的结果。
     ///
-    /// 线程可能在上一次快照后退出：单个线程失败忽略，一个都挂不上时返回 0，
-    /// 由调用方决定是否视为错误（根进程一个线程都挂不上 = 已退出/无权限）。
-    pub(super) fn suspend_process_threads(pid: u32) -> usize {
-        let mut suspended = 0;
-        for thread_id in super::process_thread_ids(&[pid]) {
+    /// 线程可能在上一次快照后退出：个别线程失败忽略，只要有一个线程挂起成功即算生效；
+    /// 一个都挂不上时区分「进程已退出」（`Gone`，不算失败）与「存在但无权限」（`Failed`）。
+    pub(super) fn suspend_process_threads(pid: u32) -> super::TreeStepOutcome {
+        let Some(thread_ids) = super::process_thread_ids(&[pid]) else {
+            return super::TreeStepOutcome::Failed(format!("进程 {pid} 的线程快照枚举失败"));
+        };
+        if thread_ids.is_empty() {
+            return if super::process_exists(pid) {
+                super::TreeStepOutcome::Failed(format!("进程 {pid} 存在但枚举不到线程（无权限）"))
+            } else {
+                super::TreeStepOutcome::Gone
+            };
+        }
+        let attempted = thread_ids.len();
+        let mut applied = 0usize;
+        for thread_id in thread_ids {
             // SAFETY: 标准 Win32 调用；线程可能已退出，失败时忽略。
             let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
             if handle.is_null() {
@@ -1114,16 +1135,35 @@ mod win {
                 let _ = CloseHandle(handle);
             }
             if previous != u32::MAX {
-                suspended += 1;
+                applied += 1;
             }
         }
-        suspended
+        if applied > 0 {
+            super::TreeStepOutcome::Applied
+        } else if super::process_exists(pid) {
+            super::TreeStepOutcome::Failed(format!(
+                "进程 {pid} 的 {attempted} 个线程挂起全部失败（无权限）"
+            ))
+        } else {
+            super::TreeStepOutcome::Gone
+        }
     }
 
     /// 恢复单个进程的全部线程（每次 `ResumeThread` 抵扣一次挂起计数）。
-    pub(super) fn resume_process_threads(pid: u32) -> usize {
-        let mut resumed = 0;
-        for thread_id in super::process_thread_ids(&[pid]) {
+    pub(super) fn resume_process_threads(pid: u32) -> super::TreeStepOutcome {
+        let Some(thread_ids) = super::process_thread_ids(&[pid]) else {
+            return super::TreeStepOutcome::Failed(format!("进程 {pid} 的线程快照枚举失败"));
+        };
+        if thread_ids.is_empty() {
+            return if super::process_exists(pid) {
+                super::TreeStepOutcome::Failed(format!("进程 {pid} 存在但枚举不到线程（无权限）"))
+            } else {
+                super::TreeStepOutcome::Gone
+            };
+        }
+        let attempted = thread_ids.len();
+        let mut applied = 0usize;
+        for thread_id in thread_ids {
             // SAFETY: 标准 Win32 调用；线程可能已退出，失败时忽略。
             let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
             if handle.is_null() {
@@ -1136,60 +1176,61 @@ mod win {
                 let _ = CloseHandle(handle);
             }
             if previous != u32::MAX {
-                resumed += 1;
+                applied += 1;
             }
         }
-        resumed
+        if applied > 0 {
+            super::TreeStepOutcome::Applied
+        } else if super::process_exists(pid) {
+            super::TreeStepOutcome::Failed(format!(
+                "进程 {pid} 的 {attempted} 个线程恢复全部失败（无权限）"
+            ))
+        } else {
+            super::TreeStepOutcome::Gone
+        }
     }
 
     /// 挂起整棵进程树（含包装器与真正的编码进程）。
     ///
-    /// Windows 没有 Job 级挂起 API；`NtSuspendProcess` 需要 `PROCESS_SUSPEND_RESUME`
-    /// 且只作用于**单个**进程。真实部署里 `ffmpeg` 常由包装器启动
-    /// （例如 scoop shim → `apps\ffmpeg\…\ffmpeg.exe`），只挂起根进程不会冻结真正的编码：
-    /// CPU 与输出会继续增长（W5/F2 实测）。受限令牌/沙箱还会直接拒绝 `PROCESS_SUSPEND_RESUME`
-    /// （`STATUS_ACCESS_DENIED`），而 `SuspendThread` 只需 `THREAD_SUSPEND_RESUME`。
+    /// Windows 没有 Job 级挂起 API；这里按线程 `SuspendThread` 挂起
+    /// （只需要 `THREAD_SUSPEND_RESUME`）。真实部署里 ffmpeg 常由包装器启动，
+    /// 只挂起根进程不会冻结真正的编码：先挂起根进程（阻止继续派生子进程），
+    /// 再反复枚举并挂起新出现的后代，直到进程树稳定；存活后代挂起失败会聚合为错误
+    /// （由引擎写任务日志 + stderr，不允许静默）。
     ///
-    /// 顺序：先挂起根进程（阻止继续派生子进程），再挂起快照里的全部后代；
-    /// 根进程一个线程都挂不上（已退出/无权限）才返回错误。
+    /// Windows 运行时行为仍需 Windows 实机复核（本仓库开发环境为 Linux，
+    /// 只有交叉编译与平台无关单测覆盖）。
     pub(super) fn suspend_tree(pid: u32) -> Result<(), super::ProcessError> {
-        // 快照包含 root 与全部后代（父在子前）。
-        let tree = super::process_tree_pids(pid);
-        let root_suspended = suspend_process_threads(pid);
-        if root_suspended == 0 {
-            return Err(super::ProcessError::Signal {
-                pgid: pid as i32,
-                signal: "SuspendThread",
-                source: std::io::Error::other(format!(
-                    "进程 {pid} 没有可挂起的线程（已退出或无权限）"
-                )),
-            });
-        }
-        for target in tree.iter().filter(|target| **target != pid) {
-            let _ = suspend_process_threads(*target);
-        }
-        Ok(())
+        super::stabilize_suspend_tree(
+            pid,
+            || super::process_tree_pids(pid),
+            suspend_process_threads,
+            resume_process_threads,
+        )
+        .map_err(|error| super::ProcessError::Signal {
+            pgid: pid as i32,
+            signal: "SuspendThread",
+            source: std::io::Error::other(error.to_string()),
+        })
     }
 
-    /// 恢复整棵进程树：先恢复后代，最后恢复根进程。
+    /// 恢复整棵进程树：先恢复后代（反复枚举至稳定），最后恢复根进程。
     ///
-    /// 与 [`suspend_tree`](Self::suspend_tree) 对称：根进程一个线程都恢复不了
-    /// （已退出/无权限）时返回错误，由引擎写任务日志 + stderr；后代失败仍尽力而为。
+    /// 根进程始终尝试恢复（避免任务被永久冻结）；根或后代恢复失败都会聚合为错误。
+    /// Windows 运行时行为仍需 Windows 实机复核（本仓库开发环境为 Linux，
+    /// 只有交叉编译与平台无关单测覆盖）。
     pub(super) fn resume_tree(pid: u32) -> Result<(), super::ProcessError> {
-        let tree = super::process_tree_pids(pid);
-        for target in tree.iter().filter(|target| **target != pid) {
-            let _ = resume_process_threads(*target);
-        }
-        if resume_process_threads(pid) == 0 {
-            return Err(super::ProcessError::Signal {
-                pgid: pid as i32,
-                signal: "ResumeThread",
-                source: std::io::Error::other(format!(
-                    "进程 {pid} 没有可恢复的线程（已退出或无权限）"
-                )),
-            });
-        }
-        Ok(())
+        super::stabilize_resume_tree(
+            pid,
+            || super::process_tree_pids(pid),
+            resume_process_threads,
+            suspend_process_threads,
+        )
+        .map_err(|error| super::ProcessError::Signal {
+            pgid: pid as i32,
+            signal: "ResumeThread",
+            source: std::io::Error::other(error.to_string()),
+        })
     }
 
     /// 把进程绑定到指定处理器核心（`SetProcessAffinityMask`）。
@@ -1282,7 +1323,7 @@ mod win {
     ///
     /// Job 亲和由系统强制应用于 Job 内**全部进程及其后代**，因此能覆盖
     /// 「包装器 shim 派生真正编码器」的场景（只对根进程 `SetProcessAffinityMask`
-    /// 覆盖不到，V2 P1-1 即此）。
+    /// 覆盖不到）。
     pub(super) fn set_job_affinity(job: usize, mask: usize) -> Result<(), String> {
         // SAFETY: job 为本进程持有的有效 Job 句柄；结构体仅用于写 LimitFlags/Affinity。
         unsafe {
@@ -1329,45 +1370,38 @@ mod win {
         }
 
         // 回读校验：包装器可能在上面的快照之后才派生真正的编码进程，最多重试 1.5s。
+        // 成功条件（见 [`super::affinity_readback_verdict`]）：至少一个存活进程回读成功，
+        // 且全部存活进程的掩码都与期望一致；全不可读/超集/子集都返回带原因的错误，
+        // 不再把「读不到掩码」当成生效。
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         loop {
-            let tree = super::process_tree_pids(root);
-            let mut offenders: Vec<(u32, Option<usize>)> = Vec::new();
-            for pid in &tree {
-                match process_affinity_mask(*pid) {
-                    // 已退出（读不到掩码）不算「未生效」。
-                    None => {}
-                    Some(current) if current & !mask != 0 => offenders.push((*pid, Some(current))),
-                    Some(_) => {}
+            let observed: Vec<(u32, Option<usize>)> = super::process_tree_pids(root)
+                .into_iter()
+                .map(|pid| (pid, process_affinity_mask(pid)))
+                .collect();
+            match super::affinity_readback_verdict(
+                mask,
+                &observed,
+                job_error.as_deref(),
+                last_error.as_deref(),
+            ) {
+                Ok(readback) => return Ok(readback),
+                Err(failure) => {
+                    // 只有「读到掩码但不一致」才值得重试；全不可读重试没有意义。
+                    if failure.had_live_readback && std::time::Instant::now() < deadline {
+                        for pid in &failure.retry {
+                            if let Err(ProcessAffinityError::Other(message)) =
+                                set_process_affinity_mask(*pid, mask)
+                            {
+                                last_error = Some(message);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
+                    return Err(ProcessAffinityError::Other(failure.message));
                 }
             }
-            if offenders.is_empty() {
-                return Ok(mask as u64);
-            }
-            if std::time::Instant::now() >= deadline {
-                let detail = offenders
-                    .iter()
-                    .map(|(pid, current)| match current {
-                        Some(mask) => format!("pid {pid} 掩码 {mask:#x}"),
-                        None => format!("pid {pid} 掩码未知"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("，");
-                let mut message =
-                    format!("亲和性未完全生效：期望掩码 {mask:#x}（{cores:?}），实际 {detail}");
-                if let Some(error) = &job_error {
-                    message.push_str(&format!("；Job 亲和不可用（{error}），已退化逐进程设置"));
-                }
-                if let Some(error) = &last_error {
-                    message.push_str(&format!("；最后一次设置错误：{error}"));
-                }
-                return Err(ProcessAffinityError::Other(message));
-            }
-            // 对新派生的后代再补一次设置，然后短暂等待。
-            for (pid, _) in &offenders {
-                let _ = set_process_affinity_mask(*pid, mask);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 
@@ -1398,7 +1432,8 @@ mod win {
 /// Windows：枚举 `root` 及其全部后代 PID（Toolhelp 快照父子索引；父在子前）。
 ///
 /// 断开任务挂起/恢复/终止共用；快照与操作之间存在极小竞态（子进程可能刚创建），
-/// 因此各操作对单个后代失败采取尽力而为（后代失败忽略，根进程失败才报错）。
+/// 因此挂起/恢复在根进程之后反复枚举直到进程树稳定，并把存活后代的失败聚合上报；
+/// 终止按叶子→根遍历，单个进程失败忽略（进程可能已退出/无权限）。
 #[cfg(windows)]
 pub fn process_tree_pids(root: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1452,8 +1487,11 @@ pub fn process_tree_pids(root: u32) -> Vec<u32> {
 ///
 /// 按线程挂起/恢复用：`SuspendThread` 只需要 `THREAD_SUSPEND_RESUME`，
 /// 不依赖受限令牌下会被拒绝的 `PROCESS_SUSPEND_RESUME`。
+///
+/// 返回 `None` 表示线程快照本身建立失败（无法判断进程是否有线程），
+/// 调用方应作为失败上报而不是静默跳过。
 #[cfg(windows)]
-fn process_thread_ids(pids: &[u32]) -> Vec<u32> {
+fn process_thread_ids(pids: &[u32]) -> Option<Vec<u32>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -1462,7 +1500,7 @@ fn process_thread_ids(pids: &[u32]) -> Vec<u32> {
     // SAFETY: 标准 Toolhelp 快照调用；失败时没有可操作的线程。
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return None;
     }
     let mut entry = THREADENTRY32 {
         dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
@@ -1485,7 +1523,24 @@ fn process_thread_ids(pids: &[u32]) -> Vec<u32> {
     unsafe {
         let _ = CloseHandle(snapshot);
     }
-    thread_ids
+    Some(thread_ids)
+}
+
+/// Windows：进程是否仍存在（能打开查询句柄即视为存在；读不到查询句柄按已退出处理）。
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: 标准 Win32 调用；句柄在本函数内关闭。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let _ = CloseHandle(handle);
+        true
+    }
 }
 
 /// Windows：终止单个进程（失败忽略：进程可能已退出/无权限）。
@@ -1558,7 +1613,8 @@ pub enum WindowsProcessAction {
 
 /// [`ProcessSignal`] → Windows 行为映射。
 ///
-/// Windows 没有 POSIX 信号：暂停/恢复用 ntdll `NtSuspendProcess`/`NtResumeProcess`，
+/// Windows 没有 POSIX 信号：暂停/恢复按线程挂起/恢复整棵进程树
+/// （`SuspendThread`/`ResumeThread`，需要 `THREAD_SUSPEND_RESUME`），
 /// 终止用 `TerminateProcess`（叶子→根）；`Terminate`（SIGTERM）与 `Kill`（SIGKILL）
 /// 语义相同，引擎侧宽限期由「轮询进程身份是否消失」实现（core `signal_tree_with_grace`）。
 pub fn windows_process_action(signal: ProcessSignal) -> WindowsProcessAction {
@@ -1569,13 +1625,355 @@ pub fn windows_process_action(signal: ProcessSignal) -> WindowsProcessAction {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 整树挂起/恢复与亲和回读判定（平台无关）
+//
+// Windows 的 SuspendThread/ResumeThread、进程树枚举与 GetProcessAffinityMask 在
+// `#[cfg(windows)]` 里；这里只放可在任意平台单测的判定逻辑，避免失败路径只能靠
+// Windows 实机发现。Windows 运行时行为仍需 Windows 实机复核。
+// ---------------------------------------------------------------------------
+
+/// 整树操作中单个进程的结果（由注入闭包返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeStepOutcome {
+    /// 至少一个线程被成功挂起/恢复。
+    Applied,
+    /// 进程已退出（没有可操作的线程），不算失败。
+    Gone,
+    /// 进程存在但操作失败（无权限等），必须聚合上报。
+    Failed(String),
+}
+
+/// 整树挂起/恢复失败：根进程与后代分开聚合，便于引擎写任务日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeOperationError {
+    /// 根进程失败原因（如果有）。
+    pub root: Option<String>,
+    /// 后代失败列表：pid + 原因。
+    pub descendants: Vec<(u32, String)>,
+    /// 本次已成功操作的进程（挂起/恢复），失败时据此回滚。
+    pub applied: Vec<u32>,
+    /// 回滚失败列表：pid + 原因（非空时表示回滚不完整，进程状态可能处于中间态）。
+    pub rollback: Vec<(u32, String)>,
+    /// 其他说明（如进程树长时间不稳定、根进程已退出）。
+    pub note: Option<String>,
+}
+
+impl std::fmt::Display for TreeOperationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(root) = &self.root {
+            parts.push(format!("根进程：{root}"));
+        }
+        if !self.descendants.is_empty() {
+            let detail = self
+                .descendants
+                .iter()
+                .map(|(pid, error)| format!("pid {pid}：{error}"))
+                .collect::<Vec<_>>()
+                .join("，");
+            parts.push(format!(
+                "{} 个后代进程操作失败（{detail}）",
+                self.descendants.len()
+            ));
+        }
+        if !self.rollback.is_empty() {
+            let detail = self
+                .rollback
+                .iter()
+                .map(|(pid, error)| format!("pid {pid}：{error}"))
+                .collect::<Vec<_>>()
+                .join("，");
+            parts.push(format!("回滚失败：{detail}"));
+        }
+        if let Some(note) = &self.note {
+            parts.push(note.clone());
+        }
+        write!(formatter, "{}", parts.join("；"))
+    }
+}
+
+/// 反复枚举并操作新出现的后代，直到进程树稳定（一轮内没有新的、未处理过的 pid）。
+///
+/// 返回 `(本次成功操作的进程列表, 后代失败列表, 是否稳定)`；`done` 同时记录成功与已退出
+/// （`Gone`）的进程，避免对同一进程重复 `SuspendThread`（重复挂起会叠加挂起计数，
+/// 恢复一次不够）。成功操作的进程列表用于失败回滚。
+fn stabilize_descendants<E, O>(
+    root: u32,
+    mut enumerate: E,
+    operate: &mut O,
+) -> (Vec<u32>, Vec<(u32, String)>, bool)
+where
+    E: FnMut() -> Vec<u32>,
+    O: FnMut(u32) -> TreeStepOutcome,
+{
+    /// 防止进程树持续扩展导致死循环的上限（正常进程树远小于此值）。
+    const MAX_ROUNDS: usize = 8;
+    let mut done: Vec<u32> = vec![root];
+    let mut applied: Vec<u32> = Vec::new();
+    let mut failures: Vec<(u32, String)> = Vec::new();
+    for _ in 0..MAX_ROUNDS {
+        let mut tree = enumerate();
+        tree.sort_unstable();
+        tree.dedup();
+        let pending: Vec<u32> = tree
+            .into_iter()
+            .filter(|pid| !done.contains(pid) && !failures.iter().any(|(failed, _)| failed == pid))
+            .collect();
+        if pending.is_empty() {
+            return (applied, failures, true);
+        }
+        for pid in pending {
+            match operate(pid) {
+                TreeStepOutcome::Applied => {
+                    done.push(pid);
+                    applied.push(pid);
+                }
+                TreeStepOutcome::Gone => done.push(pid),
+                TreeStepOutcome::Failed(message) => failures.push((pid, message)),
+            }
+        }
+    }
+    (applied, failures, false)
+}
+
+/// 失败时回滚本次已成功操作的进程（逆序执行 `rollback`），返回回滚失败列表。
+fn rollback_applied<B>(applied: &[u32], rollback: &mut B) -> Vec<(u32, String)>
+where
+    B: FnMut(u32) -> TreeStepOutcome,
+{
+    applied
+        .iter()
+        .rev()
+        .filter_map(|pid| match rollback(*pid) {
+            TreeStepOutcome::Applied | TreeStepOutcome::Gone => None,
+            TreeStepOutcome::Failed(message) => Some((*pid, message)),
+        })
+        .collect()
+}
+
+/// 挂起整棵进程树：先挂起根进程（阻止继续派生），再反复枚举并挂起新出现的后代，
+/// 直到进程树稳定；任何存活后代挂起失败都会聚合为错误（不再静默）。
+///
+/// **事务语义**：失败时 `rollback` 逆序回滚本次已成功挂起的进程（通常是 `ResumeThread`），
+/// 使 `Err` 表示整棵树没有被暂停（回滚失败会在错误里列明）；根进程失败时不操作后代。
+/// 重复调用由调用方保证幂等（`ChildHandle::suspend` 先检查 `suspended`，避免挂起计数叠加）。
+///
+/// `enumerate` 返回当前树（含根与全部后代），`suspend` 对单个 pid 执行挂起，
+/// `rollback` 对单个 pid 执行恢复。Windows 运行时行为仍需 Windows 实机复核；
+/// 本函数为平台无关判定逻辑，可在 Linux 单测。
+pub fn stabilize_suspend_tree<E, O, B>(
+    root: u32,
+    enumerate: E,
+    mut suspend: O,
+    mut rollback: B,
+) -> Result<(), TreeOperationError>
+where
+    E: FnMut() -> Vec<u32>,
+    O: FnMut(u32) -> TreeStepOutcome,
+    B: FnMut(u32) -> TreeStepOutcome,
+{
+    let mut applied: Vec<u32> = Vec::new();
+    match suspend(root) {
+        TreeStepOutcome::Applied => applied.push(root),
+        TreeStepOutcome::Gone => {
+            return Err(TreeOperationError {
+                root: Some(format!("进程 {root} 没有可挂起的线程（已退出或无权限）")),
+                descendants: Vec::new(),
+                applied,
+                rollback: Vec::new(),
+                note: None,
+            })
+        }
+        TreeStepOutcome::Failed(message) => {
+            return Err(TreeOperationError {
+                root: Some(message),
+                descendants: Vec::new(),
+                applied,
+                rollback: Vec::new(),
+                note: None,
+            })
+        }
+    }
+    let (desc_applied, descendants, stable) = stabilize_descendants(root, enumerate, &mut suspend);
+    applied.extend(desc_applied);
+    if descendants.is_empty() && stable {
+        return Ok(());
+    }
+    let rollback_failures = rollback_applied(&applied, &mut rollback);
+    let note = (!stable).then(|| "进程树在多轮枚举后仍在扩展，可能存在未被挂起的后代".to_owned());
+    Err(TreeOperationError {
+        root: None,
+        descendants,
+        applied,
+        rollback: rollback_failures,
+        note,
+    })
+}
+
+/// 恢复整棵进程树：先恢复全部后代（反复枚举至稳定），最后恢复根进程。
+///
+/// **事务语义**：后代恢复失败或进程树不稳定时，`rollback` 逆序回滚本次已恢复的后代
+/// （通常是 `SuspendThread`），根进程保持挂起，使 `Err` 表示整棵树仍处于暂停状态；
+/// 仅当后代全部恢复后才恢复根进程，根恢复失败时同样回滚后代。根进程已退出时不再回滚
+/// （已恢复的后代继续运行，并在错误里说明）。Windows 运行时行为仍需 Windows 实机复核；
+/// 本函数为平台无关判定逻辑，可在 Linux 单测。
+pub fn stabilize_resume_tree<E, O, B>(
+    root: u32,
+    enumerate: E,
+    mut resume: O,
+    mut rollback: B,
+) -> Result<(), TreeOperationError>
+where
+    E: FnMut() -> Vec<u32>,
+    O: FnMut(u32) -> TreeStepOutcome,
+    B: FnMut(u32) -> TreeStepOutcome,
+{
+    let (desc_applied, descendants, stable) = stabilize_descendants(root, enumerate, &mut resume);
+    if !descendants.is_empty() || !stable {
+        let rollback_failures = rollback_applied(&desc_applied, &mut rollback);
+        let note =
+            (!stable).then(|| "进程树在多轮枚举后仍在扩展，可能存在未被恢复的后代".to_owned());
+        return Err(TreeOperationError {
+            root: None,
+            descendants,
+            applied: desc_applied,
+            rollback: rollback_failures,
+            note,
+        });
+    }
+    match resume(root) {
+        TreeStepOutcome::Applied => Ok(()),
+        TreeStepOutcome::Gone => Err(TreeOperationError {
+            root: Some(format!("进程 {root} 没有可恢复的线程（已退出或无权限）")),
+            descendants: Vec::new(),
+            applied: desc_applied,
+            rollback: Vec::new(),
+            note: Some("根进程已退出；已恢复的后代继续运行".to_owned()),
+        }),
+        TreeStepOutcome::Failed(message) => {
+            let rollback_failures = rollback_applied(&desc_applied, &mut rollback);
+            Err(TreeOperationError {
+                root: Some(message),
+                descendants: Vec::new(),
+                applied: desc_applied,
+                rollback: rollback_failures,
+                note: Some("根进程未恢复，已回滚已恢复的后代".to_owned()),
+            })
+        }
+    }
+}
+
+/// 单个进程的亲和回读分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityReadbackState {
+    /// 回读成功且与期望掩码完全一致。
+    Exact(usize),
+    /// 回读成功但含期望之外的位（实际绑定范围更大）。
+    Superset(usize),
+    /// 回读成功但缺少期望中的位（实际绑定范围更小）。
+    Subset(usize),
+    /// 读不到掩码（进程已退出或无查询权限）。
+    Unreadable,
+}
+
+impl AffinityReadbackState {
+    fn describe(self, pid: u32) -> String {
+        match self {
+            Self::Exact(mask) => format!("pid {pid} 掩码 {mask:#x}"),
+            Self::Superset(mask) => format!("pid {pid} 掩码 {mask:#x}（超出期望）"),
+            Self::Subset(mask) => format!("pid {pid} 掩码 {mask:#x}（少于期望）"),
+            Self::Unreadable => format!("pid {pid} 掩码不可读"),
+        }
+    }
+}
+
+/// 把一次回读结果分类（纯函数，便于跨平台单测）。
+pub fn classify_affinity_readback(
+    expected: usize,
+    current: Option<usize>,
+) -> AffinityReadbackState {
+    match current {
+        None => AffinityReadbackState::Unreadable,
+        Some(current) if current == expected => AffinityReadbackState::Exact(current),
+        Some(current) if current & !expected != 0 => AffinityReadbackState::Superset(current),
+        Some(current) => AffinityReadbackState::Subset(current),
+    }
+}
+
+/// 亲和回读失败：消息与是否值得重试（存在可读掩码但不一致时才重试）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffinityReadbackFailure {
+    /// 中文失败原因（含实际掩码与 Job/设置错误）。
+    pub message: String,
+    /// 需要重试设置的进程 pid。
+    pub retry: Vec<u32>,
+    /// 是否至少读到一个存活进程的掩码（决定重试是否有意义）。
+    pub had_live_readback: bool,
+}
+
+/// 亲和回读判定：所有存活进程的回读掩码都必须与期望一致，且至少有一个可读掩码，
+/// 才算绑定生效；全不可读、超集（含期望之外的位）或子集（缺少期望位）都返回带原因的
+/// 错误，不再把「读不到掩码」当成成功。
+///
+/// 纯函数，便于在 Linux 单测覆盖失败路径；Windows 运行时行为仍需 Windows 实机复核。
+pub fn affinity_readback_verdict(
+    expected: usize,
+    observed: &[(u32, Option<usize>)],
+    job_error: Option<&str>,
+    last_error: Option<&str>,
+) -> Result<u64, AffinityReadbackFailure> {
+    let mut live = 0usize;
+    let mut offenders: Vec<(u32, AffinityReadbackState)> = Vec::new();
+    for (pid, current) in observed {
+        match classify_affinity_readback(expected, *current) {
+            AffinityReadbackState::Unreadable => {}
+            AffinityReadbackState::Exact(_) => live += 1,
+            state => {
+                live += 1;
+                offenders.push((*pid, state));
+            }
+        }
+    }
+    let mut suffix = String::new();
+    if let Some(error) = job_error {
+        suffix.push_str(&format!("；Job 亲和不可用（{error}），已退化逐进程设置"));
+    }
+    if let Some(error) = last_error {
+        suffix.push_str(&format!("；最后一次设置错误：{error}"));
+    }
+    if live == 0 {
+        return Err(AffinityReadbackFailure {
+            message: format!(
+                "亲和性无法回读：{} 个进程均读不到处理器掩码（已退出或无查询权限），无法证明绑定生效{suffix}",
+                observed.len()
+            ),
+            retry: Vec::new(),
+            had_live_readback: false,
+        });
+    }
+    if !offenders.is_empty() {
+        let detail = offenders
+            .iter()
+            .map(|(pid, state)| state.describe(*pid))
+            .collect::<Vec<_>>()
+            .join("，");
+        return Err(AffinityReadbackFailure {
+            message: format!("亲和性未完全生效：期望掩码 {expected:#x}，实际 {detail}{suffix}"),
+            retry: offenders.iter().map(|(pid, _)| *pid).collect(),
+            had_live_readback: true,
+        });
+    }
+    Ok(expected as u64)
+}
+
 /// 平台进程控制端口：Windows / Linux 用原生实现；其余平台沿用 core 默认实现
 /// （macOS 等不支持平台 `supported() == false`，恢复时按已停止处理）。
 ///
 /// app 在 `EngineConfig` 中注入本函数返回值。
 ///
-/// 处理器核心绑定（W-AUD-01）必须在这里落地：core 的默认实现不支持亲和性，
-/// 旧代码由 core 直接 spawn `taskset`，在 Windows 上 100% 失败并污染任务日志。
+/// 处理器核心绑定必须在这里落地：core 的默认实现不支持亲和性，
+/// 旧代码由 core 直接 spawn `taskset`，在 Windows 上会失败并污染任务日志。
 pub fn platform_process_control() -> Arc<dyn ProcessControl> {
     #[cfg(windows)]
     {
@@ -1979,7 +2377,7 @@ mod windows_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Linux：处理器核心绑定行为测试（W-AUD-01）
+// Linux：处理器核心绑定行为测试
 //
 // 绑定走 `sched_setaffinity`（根进程），子进程 fork 时继承；回读用
 // `/proc/<pid>/status` 的 `Cpus_allowed_list` 复核，不依赖外部命令。
@@ -2051,5 +2449,430 @@ mod linux_affinity_tests {
         let error = set_process_affinity(std::process::id(), &[u32::MAX])
             .expect_err("越界核心序号必须报错");
         assert!(error.to_string().contains("越界"), "{error}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 整树挂起/恢复与亲和回读的失败路径单测
+//
+// 用注入闭包模拟 Windows 的进程树枚举与线程操作，覆盖「树扩展 / 后代失败 /
+// 后代退出 / 根失败 / 全不可读 / 超集 / 子集 / 精确匹配」；Windows 运行时
+// 行为仍需 Windows 实机复核。
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tree_and_affinity_verdict_tests {
+    use super::{
+        affinity_readback_verdict, classify_affinity_readback, stabilize_resume_tree,
+        stabilize_suspend_tree, AffinityReadbackState, TreeStepOutcome,
+    };
+    use std::cell::RefCell;
+
+    #[test]
+    fn suspend_keeps_enumerating_until_tree_is_stable() {
+        // 根挂起后派生出一个新后代：必须继续枚举并挂起它（不能只处理初始快照）。
+        let tree = RefCell::new(vec![100u32]);
+        let operated = RefCell::new(Vec::new());
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_suspend_tree(
+            100,
+            || tree.borrow().clone(),
+            |pid| {
+                operated.borrow_mut().push(pid);
+                if pid == 100 {
+                    tree.borrow_mut().push(101);
+                }
+                TreeStepOutcome::Applied
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        assert!(result.is_ok(), "稳定后应成功：{result:?}");
+        assert_eq!(*operated.borrow(), vec![100, 101], "根先挂起，再挂起新后代");
+        assert!(rolled_back.borrow().is_empty(), "成功路径不应回滚");
+    }
+
+    #[test]
+    fn suspend_aggregates_live_descendant_failures_and_rolls_back() {
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_suspend_tree(
+            100,
+            || vec![100, 200, 300],
+            |pid| match pid {
+                200 => TreeStepOutcome::Failed("拒绝访问".to_owned()),
+                300 => TreeStepOutcome::Failed("线程快照失败".to_owned()),
+                _ => TreeStepOutcome::Applied,
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        let error = result.expect_err("存活后代挂起失败必须报错");
+        assert_eq!(
+            error.descendants,
+            vec![
+                (200, "拒绝访问".to_owned()),
+                (300, "线程快照失败".to_owned())
+            ]
+        );
+        assert_eq!(error.applied, vec![100], "只有根进程被成功挂起");
+        assert_eq!(
+            *rolled_back.borrow(),
+            vec![100],
+            "失败时必须回滚已挂起的根进程"
+        );
+        assert!(
+            error.rollback.is_empty(),
+            "回滚成功时不应有回滚失败：{error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("200") && text.contains("拒绝访问"), "{text}");
+        assert!(
+            text.contains("300") && text.contains("线程快照失败"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suspend_treats_exited_descendant_as_success() {
+        // 后代在上一次快照后退出（Gone）不是失败，不应产生错误。
+        let result = stabilize_suspend_tree(
+            100,
+            || vec![100, 200],
+            |pid| {
+                if pid == 100 {
+                    TreeStepOutcome::Applied
+                } else {
+                    TreeStepOutcome::Gone
+                }
+            },
+            |_pid| panic!("成功路径不应回滚"),
+        );
+        assert!(result.is_ok(), "后代退出不应让暂停失败：{result:?}");
+    }
+
+    #[test]
+    fn suspend_reports_root_failure_without_touching_descendants() {
+        let operated = RefCell::new(Vec::new());
+        let result = stabilize_suspend_tree(
+            100,
+            || vec![100, 200],
+            |pid| {
+                operated.borrow_mut().push(pid);
+                if pid == 100 {
+                    TreeStepOutcome::Failed("无权限".to_owned())
+                } else {
+                    TreeStepOutcome::Applied
+                }
+            },
+            |_pid| panic!("根进程失败时没有可回滚的进程"),
+        );
+        let error = result.expect_err("根进程挂起失败必须报错");
+        assert!(error.root.is_some(), "错误应指明根进程：{error:?}");
+        assert_eq!(error.descendants.len(), 0);
+        assert!(error.applied.is_empty());
+        assert_eq!(*operated.borrow(), vec![100], "根失败后不再操作后代");
+    }
+
+    #[test]
+    fn suspend_reports_rollback_failure() {
+        let result = stabilize_suspend_tree(
+            100,
+            || vec![100, 200],
+            |pid| {
+                if pid == 100 {
+                    TreeStepOutcome::Applied
+                } else {
+                    TreeStepOutcome::Failed("拒绝访问".to_owned())
+                }
+            },
+            |_pid| TreeStepOutcome::Failed("恢复失败".to_owned()),
+        );
+        let error = result.expect_err("后代挂起失败必须报错");
+        assert_eq!(error.applied, vec![100]);
+        assert_eq!(error.rollback, vec![(100, "恢复失败".to_owned())]);
+        assert!(error.to_string().contains("回滚失败"), "{error}");
+    }
+
+    #[test]
+    fn suspend_unstable_tree_rolls_back_applied_processes() {
+        // 进程树持续扩展（每轮都出现新后代）时必须以回滚收尾，不能留下部分挂起状态。
+        let tree = RefCell::new(vec![100u32]);
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_suspend_tree(
+            100,
+            || tree.borrow().clone(),
+            |pid| {
+                tree.borrow_mut().push(pid + 1);
+                TreeStepOutcome::Applied
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        let error = result.expect_err("树持续扩展必须报错");
+        assert!(
+            error
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("仍在扩展")),
+            "错误应说明树未稳定：{error:?}"
+        );
+        assert!(!error.applied.is_empty());
+        assert_eq!(
+            rolled_back.borrow().len(),
+            error.applied.len(),
+            "所有已挂起进程都必须回滚"
+        );
+        assert!(error.rollback.is_empty());
+    }
+
+    #[test]
+    fn resume_restores_descendants_before_root() {
+        let operated = RefCell::new(Vec::new());
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_resume_tree(
+            100,
+            || vec![100, 200],
+            |pid| {
+                operated.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        assert!(result.is_ok(), "稳定后应成功：{result:?}");
+        assert_eq!(*operated.borrow(), vec![200, 100], "后代先恢复、根最后");
+        assert!(rolled_back.borrow().is_empty());
+    }
+
+    #[test]
+    fn resume_reports_root_failure_and_rolls_back_descendants() {
+        let operated = RefCell::new(Vec::new());
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_resume_tree(
+            100,
+            || vec![100, 200],
+            |pid| {
+                operated.borrow_mut().push(pid);
+                if pid == 100 {
+                    TreeStepOutcome::Failed("无权限".to_owned())
+                } else {
+                    TreeStepOutcome::Applied
+                }
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        assert_eq!(*operated.borrow(), vec![200, 100], "后代先恢复、根最后");
+        assert_eq!(
+            *rolled_back.borrow(),
+            vec![200],
+            "根恢复失败必须回滚已恢复后代"
+        );
+        let error = result.expect_err("根恢复失败必须报错");
+        assert!(error.root.is_some(), "错误应指明根进程：{error:?}");
+        assert_eq!(error.applied, vec![200]);
+    }
+
+    #[test]
+    fn resume_keeps_root_suspended_when_descendant_fails() {
+        let operated = RefCell::new(Vec::new());
+        let rolled_back = RefCell::new(Vec::new());
+        let result = stabilize_resume_tree(
+            100,
+            || vec![100, 200, 300],
+            |pid| {
+                operated.borrow_mut().push(pid);
+                if pid == 300 {
+                    TreeStepOutcome::Failed("拒绝访问".to_owned())
+                } else {
+                    TreeStepOutcome::Applied
+                }
+            },
+            |pid| {
+                rolled_back.borrow_mut().push(pid);
+                TreeStepOutcome::Applied
+            },
+        );
+        let error = result.expect_err("后代恢复失败必须报错");
+        assert_eq!(error.descendants, vec![(300, "拒绝访问".to_owned())]);
+        assert_eq!(error.applied, vec![200]);
+        assert_eq!(*rolled_back.borrow(), vec![200], "已恢复后代应回滚为挂起");
+        assert_eq!(
+            *operated.borrow(),
+            vec![200, 300],
+            "后代未全部恢复时根进程必须保持挂起（不调用恢复）"
+        );
+    }
+
+    #[test]
+    fn resume_reports_rollback_failure_when_descendant_fails() {
+        let result = stabilize_resume_tree(
+            100,
+            || vec![100, 200, 300],
+            |pid| {
+                if pid == 300 {
+                    TreeStepOutcome::Failed("拒绝访问".to_owned())
+                } else {
+                    TreeStepOutcome::Applied
+                }
+            },
+            |_pid| TreeStepOutcome::Failed("仍是挂起失败".to_owned()),
+        );
+        let error = result.expect_err("后代恢复失败必须报错");
+        assert_eq!(error.rollback, vec![(200, "仍是挂起失败".to_owned())]);
+        assert!(error.to_string().contains("回滚失败"), "{error}");
+    }
+
+    #[test]
+    fn affinity_readback_states_classify_all_cases() {
+        let expected = 0b1011usize;
+        assert_eq!(
+            classify_affinity_readback(expected, Some(expected)),
+            AffinityReadbackState::Exact(expected)
+        );
+        assert_eq!(
+            classify_affinity_readback(expected, Some(0b1111)),
+            AffinityReadbackState::Superset(0b1111)
+        );
+        assert_eq!(
+            classify_affinity_readback(expected, Some(0b0011)),
+            AffinityReadbackState::Subset(0b0011)
+        );
+        assert_eq!(
+            classify_affinity_readback(expected, None),
+            AffinityReadbackState::Unreadable
+        );
+    }
+
+    #[test]
+    fn affinity_verdict_rejects_all_unreadable_with_errors() {
+        let failure = affinity_readback_verdict(
+            0b11,
+            &[(100, None), (200, None)],
+            Some("Job 创建失败"),
+            Some("拒绝访问"),
+        )
+        .expect_err("全部读不到掩码时必须报错");
+        assert!(!failure.had_live_readback);
+        assert!(failure.retry.is_empty());
+        assert!(failure.message.contains("均读不到"), "{}", failure.message);
+        assert!(
+            failure.message.contains("Job 创建失败"),
+            "必须带 Job 失败原因：{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("拒绝访问"),
+            "必须带最后一次设置错误：{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn affinity_verdict_rejects_all_unreadable_without_errors() {
+        let failure =
+            affinity_readback_verdict(0b11, &[(100, None)], None, None).expect_err("必须报错");
+        assert!(!failure.had_live_readback);
+        assert!(failure.message.contains("均读不到"), "{}", failure.message);
+    }
+
+    #[test]
+    fn affinity_verdict_rejects_superset_and_subset() {
+        let superset =
+            affinity_readback_verdict(0b11, &[(100, Some(0b111))], None, None).expect_err("超集");
+        assert!(superset.had_live_readback);
+        assert_eq!(superset.retry, vec![100]);
+        assert!(
+            superset.message.contains("超出期望"),
+            "{}",
+            superset.message
+        );
+
+        let subset =
+            affinity_readback_verdict(0b111, &[(100, Some(0b11))], None, None).expect_err("子集");
+        assert!(subset.had_live_readback);
+        assert_eq!(subset.retry, vec![100]);
+        assert!(subset.message.contains("少于期望"), "{}", subset.message);
+    }
+
+    #[test]
+    fn affinity_verdict_accepts_exact_readback_with_exited_siblings() {
+        let mask =
+            affinity_readback_verdict(0b1011, &[(100, Some(0b1011)), (200, None)], None, None)
+                .expect("至少一个存活进程精确匹配即成功（已退出进程不算失败）");
+        assert_eq!(mask, 0b1011);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_suspend_idempotency_tests {
+    use super::{ProcessRunner, SpawnSpec, SystemProcessRunner};
+    use std::time::{Duration, Instant};
+
+    /// 状态轮询超时与间隔：SIGSTOP/SIGCONT 生效与 `/proc` 状态更新有调度延迟，
+    /// 只轮询等待、不做「立即读一次就断言」的竞态假设。
+    const STATE_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+    const STATE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+    /// 读取 `/proc/<pid>/stat` 的进程状态字符（`T` = 停止）。
+    fn process_state(pid: u32) -> Option<char> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = text.rsplit_once(')')?.1.trim_start();
+        rest.chars().next()
+    }
+
+    /// 轮询 `/proc/<pid>/stat` 直到状态满足 `accept` 或超时；返回最后读到的状态。
+    fn wait_for_state(pid: u32, accept: impl Fn(char) -> bool) -> Option<char> {
+        let deadline = Instant::now() + STATE_POLL_TIMEOUT;
+        loop {
+            let state = process_state(pid);
+            if state.is_some_and(&accept) {
+                return state;
+            }
+            if Instant::now() >= deadline {
+                return state;
+            }
+            std::thread::sleep(STATE_POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn repeated_suspend_is_idempotent_and_single_resume_restarts() {
+        let runner = SystemProcessRunner::new();
+        let spec = SpawnSpec::new("/bin/sh").args(["-c", "sleep 30"]);
+        let mut child = runner.spawn(spec).expect("启动 sleep 子进程");
+        let pid = child.pid();
+        std::thread::sleep(Duration::from_millis(100));
+
+        child.suspend().expect("首次暂停");
+        child.suspend().expect("重复暂停应幂等（不叠加挂起计数）");
+        assert!(child.is_suspended());
+        assert_eq!(
+            wait_for_state(pid, |state| state == 'T'),
+            Some('T'),
+            "暂停后 500ms 内进程状态应变为 T（SIGSTOP 生效）"
+        );
+
+        child.resume().expect("一次恢复");
+        assert!(!child.is_suspended());
+        let resumed_state = wait_for_state(pid, |state| state != 'T');
+        assert_ne!(
+            resumed_state,
+            Some('T'),
+            "恢复后 500ms 内进程不应仍处于停止态（SIGCONT 生效）"
+        );
+        assert!(child.is_running(), "恢复后子进程应继续运行");
+
+        let _ = child.terminate_tree(Duration::from_secs(2));
     }
 }

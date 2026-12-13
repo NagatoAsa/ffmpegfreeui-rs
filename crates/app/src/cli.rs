@@ -1092,7 +1092,7 @@ mod tests {
         assert!(summary.contains("出点=10"));
     }
 
-    /// t16/N2：帮助不再包含已移除的 UDP 开关，并说明路径覆盖是会话级。
+    /// 帮助不再包含已移除的 UDP 开关，并说明路径覆盖是会话级。
     #[test]
     fn help_text_drops_udp_and_describes_session_path_overrides() {
         let help = help_text();
@@ -1117,7 +1117,7 @@ mod tests {
         }
     }
 
-    /// t16：CLI 路径覆盖要求存在且可执行；未提供保持 None；非法路径给出中文错误。
+    /// CLI 路径覆盖要求存在且可执行；未提供保持 None；非法路径给出中文错误。
     #[test]
     fn ffmpeg_path_overrides_validate_executable_paths() {
         // 未提供任何覆盖 → 全部 None（保持设置原值）。

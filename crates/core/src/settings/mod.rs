@@ -700,7 +700,7 @@ pub struct Settings {
     pub queue: QueueSettings,
     /// 行为设置。
     pub behavior: BehaviorSettings,
-    /// 用户点过「不再提示」的通知 key 列表（P1-C；稳定排序去重，旧 Settings.json 缺字段为空）。
+    /// 用户点过「不再提示」的通知 key 列表（稳定排序去重，旧 Settings.json 缺字段为空）。
     ///
     /// 只存放可安全抑制的提示性通知 key；错误/关键警告不应写入。查询/记录请用
     /// [`Settings::is_notice_suppressed`] / [`Settings::suppress_notice`]。
@@ -748,7 +748,7 @@ impl Settings {
         serde_json::to_string_pretty(self)
     }
 
-    /// 该通知 key 是否已被用户「不再提示」（P1-C）。
+    /// 该通知 key 是否已被用户「不再提示」。
     ///
     /// 空 key 视为未抑制；查询时对 key 做 trim（与 [`Settings::suppress_notice`] 一致）。
     #[must_use]
@@ -1125,7 +1125,7 @@ impl Settings {
             }
         }
 
-        // P1-C「不再提示」列表：手改/旧版本可能未排序或含空白项，静默规范化（不产生可见警告）。
+        // 「不再提示」列表：手改/旧版本可能未排序或含空白项，静默规范化（不产生可见警告）。
         self.normalize_suppressed_notices();
         // 定时免打扰：清理空白/过期项（静默；不影响其它设置的校验结果）。
         self.normalize_snoozed_notices(SystemTime::now());
@@ -1610,7 +1610,7 @@ mod tests {
 
     #[test]
     fn suppressed_notices_default_empty_and_legacy_json_loads() {
-        // P1-C：旧 Settings.json 没有 suppressed_notices 字段时按默认空列表加载。
+        // 旧 Settings.json 没有 suppressed_notices 字段时按默认空列表加载。
         let legacy = r#"{"version":1,"queue":{"concurrency":2}}"#;
         let settings = Settings::from_json(legacy).expect("旧设置应可加载");
         assert!(settings.suppressed_notices.is_empty());

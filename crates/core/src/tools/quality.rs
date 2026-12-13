@@ -1,4 +1,4 @@
-//! 质量评测工具（Task 35）：PSNR / SSIM / VMAF / XPSNR 命令与结果解析。
+//! 质量评测工具：PSNR / SSIM / VMAF / XPSNR 命令与结果解析。
 //!
 //! 对照 3FUI 6.6.6（`250a15a` / `2b7cbd5` / `7c6c99f`）：
 //! ```text
@@ -2291,7 +2291,7 @@ mod tests {
             select_auto_vmaf_model(&items, 1920, 1080, 25.0, true).expect("应自动选择 HDR 模型");
         assert!(selected.is_hdr);
 
-        // R4（7c6c99f）：长边 > 2560 或短边 > 1440 才选 4K 档。
+        // （7c6c99f）：长边 > 2560 或短边 > 1440 才选 4K 档。
         let (selected, _) = select_auto_vmaf_model(&items, 2560, 1440, 25.0, false)
             .expect("2560×1440 应自动选择普通档");
         assert!(
@@ -2587,7 +2587,7 @@ mod tests {
 
     #[test]
     fn plan_vmaf_seek_trim_precedes_scale_and_pad() {
-        // R3 与 R1 组合：settb → trim(start_pts) → setpts → scale/format/pad → libvmaf。
+        //  与 组合：settb → trim(start_pts) → setpts → scale/format/pad → libvmaf。
         let mut job = geometry_job((1920, 1080), (1440, 1080), vec![QualityMetric::Vmaf]);
         job.start = 12.5;
         let graph = graph_of(&plan_jobs(&job).expect("应规划成功")[0]);

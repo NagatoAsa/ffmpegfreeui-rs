@@ -2,7 +2,7 @@
 //! 跨平台：Linux 为主要开发验证平台，Windows 已实现平台集成，macOS 为实验性支持。
 //!
 //! - [`reveal_in_file_manager`]：单文件定位（打开所在目录，历史 API，行为不变）；
-//! - [`reveal_many`]：批量定位（上游 3FUI 6.6.0 P1-B 行为参考）：Linux 下先尝试调用
+//! - [`reveal_many`]：批量定位（上游 3FUI 6.6.0 行为参考）：Linux 下先尝试调用
 //!   `org.freedesktop.FileManager1.ShowItems`（`gdbus`/`dbus-send` 子进程，文件 URI
 //!   百分号编码）让文件管理器**多选高亮**；无 D-Bus / FileManager1 / 调用失败时
 //!   回退为按父目录去重后打开目录（`xdg-open`/`gio open`），并返回成功/失败明细。
@@ -39,7 +39,7 @@ pub enum RevealError {
 }
 
 // ---------------------------------------------------------------------------
-// 批量定位（P1-B：多文件「在文件管理器中定位」）
+// 批量定位（多文件「在文件管理器中定位」）
 // ---------------------------------------------------------------------------
 
 /// 定位单个文件失败明细（批量 API 用，不 panic、不中断）。
@@ -502,7 +502,7 @@ pub fn select_items_in_explorer(paths: &[PathBuf]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 回收站（Windows 原生实现 + 可复核的成功判据，W-AUD-02 / C6）
+// 回收站（Windows 原生实现 + 可复核的成功判据）
 // ---------------------------------------------------------------------------
 
 /// 回收站统计快照（Windows `SHQueryRecycleBinW` 的条目数与总字节数）。
@@ -519,7 +519,7 @@ pub struct RecycleBinSnapshot {
 /// `SHFileOperationW` 的成功返回值**不足以**判定进回收站：当进程无法在
 /// `\<卷\>\$Recycle.Bin\<用户 SID\>` 里创建 `$R`/`$I` 条目时（低完整性/受限令牌、
 /// 卷不支持回收站、条目超过配额等），shell32 会**静默降级为永久删除，仍返回 0**
-/// 且 `fAnyOperationsAborted = 0`。实测见 `closeout/fix-recycle/`。
+/// 且 `fAnyOperationsAborted = 0`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecycleProof {
     /// `SHQueryRecycleBinW` 前后快照显示该卷回收站条目数或总字节数增加。
@@ -605,7 +605,7 @@ pub fn decode_recycle_metadata_path(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// 产品进程/线程的令牌事实（诊断用；C6-R2-F1 要求证明「产品令牌是否真的受限」）。
+/// 产品进程/线程的令牌事实（诊断用；用于证明「产品令牌是否真的受限」）。
 ///
 /// 语义（`winnt.h`）：`TokenIsRestricted = 40`（该令牌是否由 `CreateRestrictedToken` 建立且带
 /// restricting SID 列表）、`TokenRestrictedSids = 11`（列表长度）、`TokenIntegrityLevel = 25`
@@ -677,7 +677,7 @@ pub struct RecycleAttemptReport {
     pub aborted: bool,
     /// 预检/校验使用的回收站目录（诊断用；`None` = 拿不到卷根或 SID）。
     pub bin_dir: Option<String>,
-    /// 回收站目录写预检结果。**仅作诊断**，不再据此跳过 shell（C6-R2-F1）。
+    /// 回收站目录写预检结果。**仅作诊断**，不再据此跳过 shell。
     pub bin_writable: Option<bool>,
     /// `SHQueryRecycleBinW` 前快照的 HRESULT（`None` = 未查询）。
     pub qbin_hr: Option<i32>,
@@ -757,7 +757,7 @@ pub fn snapshot_text(snapshot: Option<RecycleBinSnapshot>) -> String {
     }
 }
 
-/// 证据等级标签（C6-R2-F2：诊断字段统一为 `BinDelta`/`Metadata`/`None`）。
+/// 证据等级标签（诊断字段统一为 `BinDelta`/`Metadata`/`None`）。
 #[must_use]
 pub fn proof_label(proof: RecycleProof) -> &'static str {
     match proof {
@@ -799,12 +799,12 @@ pub fn recycle_cause_hint(report: &RecycleAttemptReport) -> &'static str {
 
 /// 把文件移到系统回收站（Windows：`SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)`）。
 ///
-/// **整条链路都在同一个专用 STA 线程里完成**（C6-R2-F1）：`RevertToSelf` 回到进程令牌 →
+/// **整条链路都在同一个专用 STA 线程里完成**：`RevertToSelf` 回到进程令牌 →
 /// 采令牌事实 → 回收站目录与写预检（**仅诊断，不再据此跳过 shell**）→ `SHQueryRecycleBinW` 前快照
 /// → `SHFileOperationW` → 后快照 + `$I` 扫描。这样预检、快照、shell 与校验共享同一令牌上下文，
 /// 不会再出现「调用线程套间/令牌不同」造成的自相矛盾。
 ///
-/// 预检只写日志、不做门禁：C6-R2-F1 实测过预检 false-negative 会把本可回收的文件回退成永久删除，
+/// 预检只写日志、不做门禁：实测过预检 false-negative 会把本可回收的文件回退成永久删除，
 /// 因此判据只由「shell 是否真的建了条目」决定（[`recycle_attempt_confirmed`]）。
 #[cfg(windows)]
 #[must_use]
@@ -898,8 +898,8 @@ impl RecycleOutcome {
 /// 在专用 STA 线程里执行完整回收站流程（超时 30 s；超时按失败处理且不 join）。
 ///
 /// 标志说明：`FOF_ALLOWUNDO`（进回收站）+ `FOF_NOCONFIRMATION`（不问用户）+
-/// `FOF_NOERRORUI`（后台进程不弹错误 UI，避免工作线程被模态框卡死）；C6 曾额外加过
-/// `FOF_SILENT`，已按 C7 评审去掉以排除标志差异。`fFlags` 是 16 位
+/// `FOF_NOERRORUI`（后台进程不弹错误 UI，避免工作线程被模态框卡死）；曾额外加过
+/// `FOF_SILENT`，已去掉以排除标志差异。`fFlags` 是 16 位
 /// （`FILEOPERATION_FLAGS` 低半部），`FOFX_*` 放不进来。
 #[cfg(windows)]
 fn recycle_on_dedicated_sta_thread(path: &Path) -> RecycleOutcome {
@@ -1259,7 +1259,7 @@ fn recycle_bin_dir_of(path: &Path) -> Option<PathBuf> {
 
 /// 回收站目录写探测（**仅诊断**，不参与决策）：能否在该目录创建并删除临时文件。
 ///
-/// C6-R2-F1 的教训：把预检当门禁会在 false-negative 时把本可回收的文件回退成永久删除，
+/// 教训：把预检当门禁会在 false-negative 时把本可回收的文件回退成永久删除，
 /// 因此这里只记录事实，判据仍由「shell 是否真的建了条目」决定。
 #[cfg(windows)]
 fn probe_bin_writable(dir: &Path) -> Option<bool> {
@@ -1436,7 +1436,7 @@ fn query_recycle_bin(volume_root: &Path) -> Option<RecycleBinSnapshot> {
     query_recycle_bin_with_hr(volume_root).0
 }
 
-/// 同 [`query_recycle_bin`]，额外返回 `SHQueryRecycleBinW` 的 HRESULT（诊断用，C6-R2-F1）。
+/// 同 [`query_recycle_bin`]，额外返回 `SHQueryRecycleBinW` 的 HRESULT（诊断用）。
 #[cfg(windows)]
 fn query_recycle_bin_with_hr(volume_root: &Path) -> (Option<RecycleBinSnapshot>, Option<i32>) {
     use std::os::windows::ffi::OsStrExt;
@@ -1686,7 +1686,7 @@ mod tests {
         assert_eq!(resolved, std::path::absolute(dir.path()).unwrap());
     }
 
-    // ---- P1-B：批量定位（纯函数 / 注入后端） ----
+    // ---- 批量定位（纯函数 / 注入后端） ----
 
     #[derive(Debug)]
     enum FakeShow {
@@ -1767,7 +1767,7 @@ mod tests {
         assert!(batch_directories(&[]).is_empty());
     }
 
-    /// W-AUD-07：同目录条目必须合并成一次 shell 调用（一个窗口多选），
+    /// 同目录条目必须合并成一次 shell 调用（一个窗口多选），
     /// 不能每个文件各弹一个资源管理器窗口。
     #[cfg(windows)]
     #[test]
@@ -1962,7 +1962,7 @@ mod tests {
         );
     }
 
-    // ---- 回收站成功判据（C6：不得把「静默永久删除」当成「删除到回收站」） ----
+    // ---- 回收站成功判据（不得把「静默永久删除」当成「删除到回收站」） ----
 
     fn snapshot(num_items: i64, size: i64) -> RecycleBinSnapshot {
         RecycleBinSnapshot { num_items, size }
@@ -2010,7 +2010,7 @@ mod tests {
             true,
             RecycleProof::Metadata
         ));
-        // shell 说成功、文件消失，但回收站没有证据 → 这正是 C6 的静默永久删除。
+        // shell 说成功、文件消失，但回收站没有证据 → 这正是「静默永久删除」。
         assert!(
             !recycle_attempt_confirmed(0, false, true, RecycleProof::None),
             "无回收站证据时不得声称「删除到回收站」"
@@ -2051,7 +2051,7 @@ mod tests {
 
     #[test]
     fn decode_recycle_metadata_reads_original_path() {
-        let path = r"C:\Users\Nagat\Project\报废 输入 120s_2026.12.12-15.33.02.mp4";
+        let path = r"C:/Users/测试/Project/报废 输入 120s_2026.12.12-15.33.02.mp4";
         let bytes = recycle_metadata(2, 786_480, 0, path);
         assert_eq!(decode_recycle_metadata_path(&bytes).as_deref(), Some(path));
     }
@@ -2078,7 +2078,7 @@ mod tests {
         );
     }
 
-    // ---- 回收站诊断行（C7 评审 C6-F4 / C6-R2-F1：令牌/套间/HRESULT 必须可记录、可断言） ----
+    // ---- 回收站诊断行（令牌/套间/HRESULT 必须可记录、可断言） ----
 
     fn sample_token() -> TokenFacts {
         TokenFacts {
@@ -2139,7 +2139,7 @@ mod tests {
             timed_out: false,
         };
         let line = report.line();
-        // C6-R2-F1：必须先给出产品自身令牌事实。
+        // 必须先给出产品自身令牌事实。
         assert!(line.contains("令牌：sid=S-1-5-21-"), "{line}");
         assert!(line.contains("restricted=否"), "{line}");
         assert!(line.contains("integrity=Medium"), "{line}");
@@ -2156,7 +2156,7 @@ mod tests {
             line.contains("SHQueryRecycleBinW hr=0x00000000 52/11428392685→52/11428392685"),
             "{line}"
         );
-        // C6-R2-F2：字段名是「证据等级」，取值为枚举名。
+        // 字段名是「证据等级」，取值为枚举名。
         assert!(line.contains("证据等级=None"), "{line}");
         assert!(line.contains("$I 扫描=未命中"), "{line}");
         assert!(
@@ -2165,7 +2165,7 @@ mod tests {
         );
     }
 
-    /// C6-R2-F2：BinDelta 时也必须单独打印 `$I` 扫描结果（旧实现只在 Metadata 才置 true）。
+    /// BinDelta 时也必须单独打印 `$I` 扫描结果（旧实现只在 Metadata 才置 true）。
     #[test]
     fn bin_delta_report_prints_metadata_scan_separately() {
         let report = RecycleAttemptReport {
@@ -2191,7 +2191,7 @@ mod tests {
         assert!(line.contains("原因=已确认进入回收站"), "{line}");
     }
 
-    /// C6-R2-F4：线程未启动时 HRESULT 必须是「未执行」哨兵，不能是 0。
+    /// 线程未启动时 HRESULT 必须是「未执行」哨兵，不能是 0。
     #[test]
     fn not_started_thread_uses_skipped_sentinel() {
         let report = RecycleAttemptReport {
@@ -2236,7 +2236,7 @@ mod tests {
         assert_eq!(snapshot_text(None), "不可用");
         assert_eq!(snapshot_text(Some(snapshot(3, 9))), "3/9");
     }
-    /// 预检不可写 / 查询不可用时仍要如实打印事实，但不得再据此跳过 shell（C6-R2-F1）。
+    /// 预检不可写 / 查询不可用时仍要如实打印事实，但不得再据此跳过 shell。
     #[test]
     fn unsupported_query_and_unwritable_bin_are_reported_not_fatal() {
         let report = RecycleAttemptReport {
@@ -2266,12 +2266,12 @@ mod tests {
             line.contains("SHQueryRecycleBinW hr=0x80070005 不可用→不可用"),
             "{line}"
         );
-        // 关键：shell 已尝试过，原因不得再写「未调用 shell」（C6-R2-F1 的误判就出在这里）。
+        // 关键：shell 已尝试过，原因不得再写「未调用 shell」（误判就出在这里）。
         assert!(!line.contains("未调用 shell"), "{line}");
         assert!(line.contains("证据等级=None"), "{line}");
     }
 
-    /// C7 评审 C6-F2：「确认阻断点后修正日志原因」——原因必须按实测事实分档。
+    /// 「确认阻断点后修正日志原因」——原因必须按实测事实分档。
     #[test]
     fn cause_hint_names_the_actual_blocker() {
         let base =
@@ -2299,7 +2299,7 @@ mod tests {
         );
         // shell 报错。
         assert!(recycle_cause_hint(&base(RecycleProof::None, 5, Some(true))).contains("返回错误码"));
-        // 目录可写 + shell 返回 0 + 无条目 = shell 静默降级（C6-F2 的实测形态）。
+        // 目录可写 + shell 返回 0 + 无条目 = shell 静默降级（实测形态）。
         let silently_degraded = recycle_cause_hint(&base(RecycleProof::None, 0, Some(true)));
         assert!(
             silently_degraded.contains("静默降级"),

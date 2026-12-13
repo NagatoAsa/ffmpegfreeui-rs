@@ -12,7 +12,7 @@
 //! - 页面容器：[`page_scroll`]、[`card`]、[`section_title`]、[`page_header`]；
 //! - 浮层：[`show_notifications`]（浮动通知）、[`show_confirm_modal`]（暗色确认模态）、
 //!   [`floating_tip`]；
-//! - 二级窗口：[`secondary_window`]（统一 Frame/标题样式 + 淡入/滑入入场，B3）；
+//! - 二级窗口：[`secondary_window`]（统一 Frame/标题样式 + 淡入/滑入入场）；
 //! - 按钮与标记：[`primary_button`]、[`secondary_button`]、[`danger_button`]、
 //!   [`toolbar_button`]、[`chip`]。
 
@@ -570,7 +570,7 @@ pub fn checkbox_field(
 /// 3FUI ModernCheckBox（16px 框体 / 32px 控件高）：
 /// 参数页/弹窗统一使用；token 依据 `ModernCheckBox.vb:537,548`（框 16、圆角 2）。
 ///
-/// 说明：U5 前实现的 22px 框体在 3FUI 源码中不存在（见 lakeui-visual-tokens §6.2），
+/// 说明：早期实现的 22px 框体在 3FUI 源码中不存在，
 /// 本实现按 token 文档结论统一为 16px；控件整体高度取 32，与原 `294×32` Designer 一致。
 pub fn param_checkbox(
     ui: &mut egui::Ui,
@@ -1669,7 +1669,7 @@ pub const INFO_ICON_SIZE: f32 = 14.0;
 /// 信息图标（ⓘ）：painter 绘制圆环 + ASCII `i`，悬停显示说明文本。
 ///
 /// 不能依赖 U+24D8（`ⓘ`）字形：HarmonyOS/Ubuntu/NotoEmoji 等字体都没有该码位，
-/// epaint 回退为空白 `.notdef`，图标会不可见(t6 F2)。这里用图元绘制圆环，再用
+/// epaint 回退为空白 `.notdef`，图标会不可见。这里用图元绘制圆环，再用
 /// 一定存在的 ASCII `i` 作为中心字符，保证任意字体环境下都可辨认。
 pub fn info_icon(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
     let theme = theme(ui);
@@ -1699,7 +1699,7 @@ pub fn info_icon(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
 }
 
 // ---------------------------------------------------------------------------
-// 3FUI 参数面板布局原语(U3)：ModernPanel1.Padding=20 平铺 + HtmlColorLabel 分组标题
+// 3FUI 参数面板布局原语：ModernPanel1.Padding=20 平铺 + HtmlColorLabel 分组标题
 // + 固定 42 高行；无卡片、无自造页头。依据：
 // - 3FUI `Form_v6_参数面板_*.Designer.vb` 子 Form `ModernPanel1.Padding = 20`；
 // - 分组标题 `HtmlColorLabel` Font 13pt（≈17.3px）、Silver #
@@ -1740,7 +1740,7 @@ pub fn param_group_title(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Re
 /// 3FUI 参数子页平铺分组容器（无卡片底色/边框/16px 内边距；仅满宽垂直布局）。
 ///
 /// 用于批量迁移：保留页面原有分组结构，但视觉上回到 3FUI `ModernPanel1.Padding=20`
-/// 的平铺样式（真正逐行 42px 网格细化见 U3 后续批次）。
+/// 的平铺样式（逐行 42px 网格细化属后续完善）。
 pub fn param_flat_card<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -2726,7 +2726,7 @@ pub fn floating_tip(ctx: &egui::Context, anchor: egui::Align2, offset: egui::Vec
 }
 
 // ---------------------------------------------------------------------------
-// 二级窗口(B3)：统一样式与入场动效
+// 二级窗口：统一样式与入场动效
 // ---------------------------------------------------------------------------
 
 /// 二级窗口统一内边距（逻辑点）。
@@ -3874,7 +3874,7 @@ mod tests {
         assert_eq!(from_str.text, "简单");
     }
 
-    /// F2 回归：ⓘ 图标必须由图元绘制（不依赖 U+24D8 字形），且 hover 热区有效。
+    /// 回归：ⓘ 图标必须由图元绘制（不依赖 U+24D8 字形），且 hover 热区有效。
     #[test]
     fn info_icon_draws_ring_and_ascii_letter_and_is_hoverable() {
         fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {

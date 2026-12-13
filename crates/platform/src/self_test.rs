@@ -49,29 +49,44 @@ const SELF_TEST_DATA_SUBDIR: &str = "self-test/data";
 /// 自检数据目录的归属标记文件名（首次创建时写入，后续运行据此确认可安全清理）。
 const SELF_TEST_OWNER_MARKER: &str = "self-test-owned";
 
+/// 校验自检数据目录的归属（只读，不创建/清理任何文件）。
+///
+/// 安全约束：只允许清理**自检自己创建**的目录，绝不碰用户数据目录。判定顺序：
+/// 1. 目录不存在 → 允许（稍后由 [`prepare_self_test_data_root`] 创建并写归属标记）；
+/// 2. 目录存在且带归属标记 → 允许（自检可复用并清理自己的残留队列）；
+/// 3. 目录存在、无标记且非空 → 返回中文错误提示换目录。
+///
+/// 必须在自检写入任何文件（含工作目录与报告）之前调用；`read_dir` 失败按 IO/权限错误
+/// 单独上报，不再伪装成「缺少归属标记且非空」。
+fn check_self_test_data_root(work_dir: &Path) -> Result<(), String> {
+    let root = work_dir.join(SELF_TEST_DATA_SUBDIR);
+    if !root.exists() {
+        return Ok(());
+    }
+    if root.join(SELF_TEST_OWNER_MARKER).is_file() {
+        return Ok(());
+    }
+    let mut entries = std::fs::read_dir(&root)
+        .map_err(|error| format!("无法读取自检数据目录 {}：{error}", root.display()))?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "自检数据目录 {} 不是自检创建的（缺少归属标记）且非空；为免误删用户队列，\
+             请改用空目录或删除该目录后重试：--self-test <新目录>",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
 /// 准备自检队列数据目录，返回 [`DataPaths`]；必要时清掉上次自检残留的队列。
 ///
-/// 安全约束（R-03）：只允许清理**自检自己创建**的目录，绝不碰用户数据目录。判定顺序：
-/// 1. 目录不存在 → 创建并写归属标记；
-/// 2. 目录存在且带归属标记 → 清理其中的 `QueueTasks.json` / `.bak`（自检复用目录）；
-/// 3. 目录存在、无标记且非空 → 返回中文错误提示换目录。
+/// 调用前必须先通过 [`check_self_test_data_root`]（`SelfTest::run` 在写任何文件之前
+/// 已执行该守卫；这里再校验一次，保证单独调用也不会误删）。
 fn prepare_self_test_data_root(work_dir: &Path) -> Result<DataPaths, String> {
+    check_self_test_data_root(work_dir)?;
     let data = DataPaths::from_root(work_dir.join(SELF_TEST_DATA_SUBDIR));
     let root = data.root.clone();
     let marker = root.join(SELF_TEST_OWNER_MARKER);
-    if root.exists() {
-        let owned = marker.is_file();
-        let empty = std::fs::read_dir(&root)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
-        if !owned && !empty {
-            return Err(format!(
-                "自检数据目录 {} 不是自检创建的（缺少归属标记）且非空；为免误删用户队列，\
-                 请改用空目录或删除该目录后重试：--self-test <新目录>",
-                root.display()
-            ));
-        }
-    }
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("无法创建自检数据目录 {}：{error}", root.display()))?;
     std::fs::write(&marker, b"ffmpegfreeui-rs self-test data\n")
@@ -284,7 +299,21 @@ impl SelfTest {
     }
 
     fn run(&mut self) -> bool {
-        // 0) 工作目录。
+        // 0) 数据目录归属守卫：必须在任何写文件（工作目录、素材、输出、报告）之前执行。
+        //    外来非空目录直接拒绝，且不创建/不删除该目录里的任何文件（含归属标记与用户队列）。
+        let started = Instant::now();
+        let guard = check_self_test_data_root(&self.work_dir);
+        let guard_result = guard.map(
+            |()| json!({"path": self.work_dir.join(SELF_TEST_DATA_SUBDIR).display().to_string()}),
+        );
+        self.record("data-root", started, guard_result);
+        if !self.failures.is_empty() {
+            self.duration_ms = 0;
+            self.summary_lines = self.guard_failure_summary();
+            return false;
+        }
+
+        // 1) 工作目录。
         let started = Instant::now();
         let result = std::fs::create_dir_all(&self.work_dir)
             .map(|()| json!({"path": self.work_dir.display().to_string()}))
@@ -368,6 +397,33 @@ impl SelfTest {
         ok && write_error.is_none()
     }
 
+    /// 数据目录归属守卫失败时的摘要（不写报告，避免改动被拒绝的目录）。
+    fn guard_failure_summary(&self) -> Vec<String> {
+        let mut lines: Vec<String> = vec![
+            "ffmpegfreeui-rs 自检（无窗口端到端）".to_owned(),
+            format!("工作目录：{}", self.work_dir.display()),
+            String::new(),
+        ];
+        if let Some(section) = self.sections.get("data-root") {
+            let duration = section
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lines.push(format!("  [✗] 数据目录归属（{duration}ms）"));
+            if let Some(error) = section.get("error").and_then(Value::as_str) {
+                lines.push(format!("      原因：{error}"));
+            }
+        }
+        lines.push(String::new());
+        lines.push("结果：存在失败".to_owned());
+        lines.push(String::new());
+        for failure in &self.failures {
+            lines.push(format!("  失败：{failure}"));
+        }
+        lines.push("未写入自检报告（数据目录未通过归属校验，拒绝改动该目录）".to_owned());
+        lines
+    }
+
     /// 生成中文摘要（不直接打印；由 app/bin 输出，便于测试断言）。
     fn build_summary(
         &self,
@@ -380,6 +436,7 @@ impl SelfTest {
         lines.push(format!("工作目录：{}", self.work_dir.display()));
         lines.push(String::new());
         let titles = [
+            ("data-root", "数据目录归属"),
             ("workdir", "工作目录"),
             ("environment", "环境探测"),
             ("prepare", "测试素材"),
@@ -1261,12 +1318,15 @@ fn summarize_section(key: &str, details: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 自检数据目录归属校验（R-03）：只清理自检自己创建的目录，绝不误删用户队列
+// 自检数据目录归属校验：只清理自检自己创建的目录，绝不误删用户队列
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod self_test_data_root_tests {
-    use super::{prepare_self_test_data_root, SELF_TEST_OWNER_MARKER};
+    use super::REPORT_FILE;
+    use super::{
+        prepare_self_test_data_root, run_self_test, SELF_TEST_DATA_SUBDIR, SELF_TEST_OWNER_MARKER,
+    };
     use ffmpegfreeui_rs_core::queue::{persistence::queue_backup_path, queue_file_path};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1327,7 +1387,7 @@ mod self_test_data_root_tests {
     #[test]
     fn foreign_non_empty_dir_is_rejected_with_chinese_hint() {
         let work = temp_dir("foreign");
-        let foreign = work.join("self-test").join("data");
+        let foreign = work.join(SELF_TEST_DATA_SUBDIR);
         std::fs::create_dir_all(&foreign).expect("创建外来目录");
         std::fs::write(foreign.join("QueueTasks.json"), b"{\"tasks\":[]}").expect("写用户队列");
 
@@ -1347,6 +1407,47 @@ mod self_test_data_root_tests {
         std::fs::create_dir_all(work.join("self-test").join("data")).expect("创建空目录");
         let data = prepare_self_test_data_root(&work).expect("空目录可直接采用");
         assert!(data.root.join(SELF_TEST_OWNER_MARKER).is_file());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn run_refuses_foreign_non_empty_data_root_before_writing_anything() {
+        let work = temp_dir("guard-run");
+        let foreign = work.join(SELF_TEST_DATA_SUBDIR);
+        std::fs::create_dir_all(&foreign).expect("创建外来目录");
+        std::fs::write(foreign.join("QueueTasks.json"), b"{\"tasks\":[]}").expect("写用户队列");
+        let sentinel = foreign.join("用户哨兵.txt");
+        std::fs::write(&sentinel, b"keep").expect("写哨兵文件");
+
+        let report = run_self_test(&work);
+
+        assert!(!report.ok, "外来非空数据目录必须拒绝运行自检");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.contains("数据目录")),
+            "失败原因应指明数据目录归属：{:?}",
+            report.failures
+        );
+        assert!(
+            !work.join(REPORT_FILE).exists(),
+            "拒绝时不得写入自检报告（不污染被拒绝的目录）"
+        );
+        assert!(
+            !work.join("outputs").exists(),
+            "拒绝时不得创建 outputs 目录"
+        );
+        assert!(!work.join("media").exists(), "拒绝时不得创建 media 目录");
+        assert!(
+            foreign.join("QueueTasks.json").is_file(),
+            "拒绝时不得删除用户队列"
+        );
+        assert!(sentinel.is_file(), "拒绝时不得删除用户哨兵文件");
+        assert!(
+            !foreign.join(SELF_TEST_OWNER_MARKER).exists(),
+            "拒绝时不得给外来目录写归属标记"
+        );
         let _ = std::fs::remove_dir_all(&work);
     }
 }

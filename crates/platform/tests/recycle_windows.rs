@@ -1,23 +1,30 @@
-//! Windows 回收站删除回归测试（W-AUD-02 / C6）。
+//! Windows 回收站删除回归测试（真实回收站条目）。
 //!
-//! 背景一（W-AUD-02）：`FailedOutputDelete::RecycleBin` 是默认设置（「删除到回收站」）。
+//! 背景一：`FailedOutputDelete::RecycleBin` 是默认设置（「删除到回收站」）。
 //! 更早的实现在非 Unix 平台 `recycle_file` 恒返回 `false` → 走 `fs::remove_file` 分支 →
 //! **永久删除**，用户以为能从回收站找回，实际不可恢复。
 //!
-//! 背景二（C6）：`SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)` 在**无法写入**
+//! 背景二：`SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)` 在**无法写入**
 //! `\<卷\>\$Recycle.Bin\<用户 SID\>` 时（低完整性令牌、受限令牌、卷不支持回收站、
 //! 条目超过配额……）会**静默降级为永久删除，并且仍然返回 0**、
 //! `fAnyOperationsAborted = 0`、原路径消失。旧的成功判据
-//! `result == 0 && !aborted && !exists` 因此会把永久删除记成「删除到回收站」
-//! （本轮 Medium/Low 实机 2/2 复现：原输出消失、`$R` 52→52、日志谎报）。
+//! `result == 0 && !aborted && !exists` 因此会把永久删除记成「删除到回收站」。
 //!
-//! 本文件的断言就是 C6 的验收口径：**声称成功就必须有回收站条目为证**；
+//! 本文件的断言就是验收口径：**声称成功就必须有回收站条目为证**；
 //! 没有证据时必须返回 `false`（由引擎回退永久删除并如实记录）。
 //! 两种环境（回收站可写 / 不可写）都通过，而旧实现会在不可写环境里失败。
+//!
+//! 真实资源用例默认跳过：需要 Windows 实机且显式设置
+//! `FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1`（避免 CI/日常测试向真实回收站写条目）。
 
 #![cfg(windows)]
 
 use ffmpegfreeui_rs_platform::paths::{decode_recycle_metadata_path, recycle_to_trash};
+
+/// 实机（真实回收站）用例开关：默认跳过，避免 CI/日常测试产生真实副作用。
+fn runtime_tests_enabled() -> bool {
+    std::env::var("FFMPEGFREEUI_RS_WINDOWS_RT_TESTS").as_deref() == Ok("1")
+}
 
 /// 唯一临时目录（避免与并发测试/其它进程冲突）。
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -94,9 +101,13 @@ fn recycle_bin_writable(path: &std::path::Path) -> Option<bool> {
     Some(false)
 }
 
-/// C6 核心回归：返回 `true` 必须有回收站条目为证；返回 `false` 时不得相反地存在条目。
+/// 核心回归：返回 `true` 必须有回收站条目为证；返回 `false` 时不得相反地存在条目。
 #[test]
 fn recycle_to_trash_reports_success_only_with_recycle_bin_entry() {
+    if !runtime_tests_enabled() {
+        eprintln!("跳过：真实回收站用例需 Windows 实机且设置 FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1");
+        return;
+    }
     let dir = temp_dir("ok");
     let file = dir.join("报废 输出 中文 名.mp4");
     std::fs::write(&file, vec![b'x'; 786_480]).expect("写临时文件");
@@ -149,6 +160,10 @@ fn recycle_to_trash_reports_false_for_missing_path() {
 /// 但回收站端口本身按 `SHFileOperationW` 语义支持目录；这里防止实现退化成只处理文件）。
 #[test]
 fn recycle_to_trash_handles_directory_without_false_success() {
+    if !runtime_tests_enabled() {
+        eprintln!("跳过：真实回收站用例需 Windows 实机且设置 FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1");
+        return;
+    }
     let dir = temp_dir("dir");
     let target = dir.join("报废 目录");
     std::fs::create_dir_all(&target).expect("创建子目录");

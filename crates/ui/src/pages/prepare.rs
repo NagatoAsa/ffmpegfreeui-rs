@@ -17,13 +17,13 @@ use crate::widgets;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 /// 准备文件页。
-/// U4b：3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
+/// 3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
 fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     add_contents(ui);
     ui.add_space(8.0);
 }
 
-/// U4b：3FUI 工具条按钮尺寸（加入编码队列 100 / 移除选中 130 / 移除全部 170）。
+/// 3FUI 工具条按钮尺寸（加入编码队列 100 / 移除选中 130 / 移除全部 170）。
 fn sized_button(ui: &mut egui::Ui, text: &str, width: f32, primary: bool) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
     let mut button = egui::Button::new(egui::RichText::new(text).size(theme.font_button))

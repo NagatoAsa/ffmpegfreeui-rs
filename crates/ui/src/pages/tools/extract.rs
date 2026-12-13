@@ -1,4 +1,7 @@
-//! 抽流工具页（对齐 3FUI `Form_v6_集成工具_抽流`）。
+//! 抽流工具页（对齐 3FUI 6.6.8 `Form_v6_集成工具_抽流`）。
+//!
+//! 结构按 Designer：标题 → 工具栏（打开文件 100 / 提取所选 100 / 清除页面 100 /
+//! 输出位置 Fill）→ 流列表（高 480）。源文件路径行是本项目扩展（键盘/无拖放兜底）。
 //!
 //! 打开/拖入媒体 → ffprobe 流列表（勾选）→ 输出位置（默认源目录）→「提取所选」直接
 //! 执行：单选弹保存对话框，多选按 `源_类型序号_编码器.扩展名` 自动命名（附件用原文件名，
@@ -17,7 +20,7 @@ use ffmpegfreeui_rs_core::tools::extract::{
 };
 use ffmpegfreeui_rs_core::tools::ToolCommand;
 
-use crate::pages::tools::{host, path_row, path_row_with_picker, status_line, take_dropped_paths};
+use crate::pages::tools::{host, status_line, take_dropped_paths};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -245,7 +248,7 @@ pub fn unique_output_path(path: &Path, used: &mut HashSet<PathBuf>) -> PathBuf {
     }
 }
 
-/// 渲染抽流页。
+/// 渲染抽流页（3FUI 6.6.8 `Form_v6_集成工具_抽流` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
     let _ = app;
     let theme = theme::current(ui.ctx());
@@ -263,41 +266,100 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
         }
     }
 
-    super::flat_group(ui, |ui| {
-        widgets::section_title(ui, "源文件");
-        path_row(
-            ui,
-            "源文件",
-            "要抽流的媒体文件（可拖入文件/目录）",
-            &mut page.source,
-            "/videos/in.mkv",
-        );
-        path_row_with_picker(
-            ui,
-            "输出位置",
-            "留空 = 输出到原目录；可选择一个已存在的目录",
-            &mut page.output_dir,
-            "输出到原目录",
-            widgets::PathPickMode::Folder,
-        );
-        ui.horizontal(|ui| {
-            if widgets::primary_button(ui, "读取流").clicked() && !running {
+    // 页标题 + 操作说明（3FUI HCL_*标题/ToolTip 语义）。
+    widgets::param_group_title(ui, "将指定的流单独输出到文件");
+    widgets::wrapped_label(
+        ui,
+        "多选时按流类型自动命名；单选时用左键点提取会打开另存为，右键是提取到原目录。",
+        theme.text_secondary,
+        theme.font_small,
+    );
+
+    // 3FUI `Panel1` 工具栏：打开文件 100 → 提取所选 100 → 清除页面 100 → 输出位置 Fill。
+    super::tool_row(ui, |ui| {
+        if super::tool_button(ui, "打开文件", 100.0).clicked() && !running {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择要抽流的媒体文件")
+                .add_filter("所有文件", &["*"])
+                .pick_file()
+            {
+                page.source = path.to_string_lossy().into_owned();
                 probe_source(page);
             }
-            widgets::wrapped_label(
-                ui,
-                "双击或点击「读取流」用 ffprobe 列出可抽取的流。Wayland 下若拖放不可用，请使用路径框/文件选择器。",
-                theme.text_weak,
-                theme.font_small,
-            );
-        });
+        }
+        if running {
+            let percent = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.percent)
+                .unwrap_or(0.0);
+            if widgets::danger_button(ui, &format!("{percent:.1}%")).clicked() {
+                if let Some(host) = host() {
+                    host.cancel_extract();
+                }
+                page.status = "已请求取消".to_owned();
+            }
+        } else if super::tool_button(ui, "提取所选", 100.0).clicked() {
+            extract_selected(page, &run_state, ui, theme);
+        }
+        if super::tool_button(ui, "清除页面", 100.0).clicked() && !running {
+            clear_page(page);
+        }
+        // 3FUI `MCB_输出位置`（可编辑下拉：输出到原目录 / 浏览 ...）。
+        let mut output = page.output_dir.clone();
+        let options = ["输出到原目录".to_owned(), "浏览 ...".to_owned()];
+        let combo_width = super::visible_width(ui).max(200.0);
+        let response = widgets::editable_combo(
+            ui,
+            "extract-output",
+            &mut output,
+            &options,
+            combo_width,
+            "输出到原目录",
+        );
+        if response.changed {
+            if output == "输出到原目录" {
+                page.output_dir.clear();
+            } else if output == "浏览 ..." {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择抽流输出目录")
+                    .pick_folder()
+                {
+                    page.output_dir = path.to_string_lossy().into_owned();
+                }
+            } else {
+                page.output_dir = output;
+            }
+        }
     });
 
+    // 源文件路径行：3FUI 只通过「打开文件」/拖入，这里保留手输路径（键盘无障碍与 Wayland 兜底），
+    // 属项目扩展。
+    super::tool_row(ui, |ui| {
+        super::inline_label(ui, "源文件");
+        let width = (super::visible_width(ui) - 110.0).max(160.0);
+        let response = widgets::text_field(
+            ui,
+            "extract-source",
+            &mut page.source,
+            "/videos/in.mkv",
+            width,
+        );
+        if response.changed() && !running && !page.source.trim().is_empty() {
+            probe_source(page);
+        }
+    });
+
+    // 3FUI `UltraDetailListView1`（Designer 高 480）：多列展示流信息。
     if !page.rows.is_empty() {
-        super::flat_group(ui, |ui| {
-            widgets::section_title(ui, "流列表");
+        #[cfg(test)]
+        if crate::layout_probe::is_enabled() {
+            if let Ok(mut slot) = TEST_LIST_HEIGHT.lock() {
+                *slot = Some(480.0);
+            }
+        }
+        super::list_scroll(ui, "extract-list", 480.0, |ui| {
             for row in &page.rows {
-                ui.horizontal(|ui| {
+                super::tool_row(ui, |ui| {
                     let mut checked = page.selected.contains(&row.index);
                     if ui
                         .add_enabled(!running, egui::Checkbox::without_text(&mut checked))
@@ -309,58 +371,20 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
                             page.selected.remove(&row.index);
                         }
                     }
-                    widgets::chip(ui, row.kind.label(), theme.accent);
-                    widgets::wrapped_label(
-                        ui,
-                        format!(
-                            "#{} · {} · .{} · {}",
-                            row.index, row.codec, row.extension, row.output_name
-                        ),
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
+                    super::cell(ui, 80.0, 32.0, |ui| {
+                        widgets::chip(ui, row.kind.label(), theme.accent);
+                    });
+                    super::cell(ui, 150.0, 32.0, |ui| {
+                        super::inline_label(ui, format!("#{} · {}", row.index, row.codec));
+                    });
+                    super::cell(ui, 60.0, 32.0, |ui| {
+                        super::inline_label(ui, format!(".{}", row.extension));
+                    });
+                    super::inline_label(ui, row.output_name.clone());
                 });
             }
         });
     }
-
-    ui.horizontal(|ui| {
-        if let Some(snapshot) = &snapshot {
-            if snapshot.running {
-                if widgets::danger_button(ui, &format!("{:.1}%", snapshot.percent)).clicked() {
-                    if let Some(host) = host() {
-                        host.cancel_extract();
-                    }
-                    page.status = "已请求取消".to_owned();
-                }
-                if !snapshot.current.is_empty() {
-                    widgets::wrapped_label(
-                        ui,
-                        format!(
-                            "正在提取 {}/{}：{}",
-                            snapshot.completed + 1,
-                            snapshot.total,
-                            snapshot.current
-                        ),
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                }
-                return;
-            }
-        }
-        if widgets::primary_button(ui, "提取所选").clicked() {
-            extract_selected(page, &run_state, ui, theme);
-        }
-        if !snapshot.as_ref().is_some_and(|snapshot| snapshot.finished) {
-            widgets::wrapped_label(
-                ui,
-                "多选自动命名；单选会弹出保存对话框。",
-                theme.text_weak,
-                theme.font_small,
-            );
-        }
-    });
 
     if let Some(snapshot) = &snapshot {
         if snapshot.finished && (page.status == "开始提取" || page.status == "已请求取消")
@@ -379,6 +403,20 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
     for warning in &page.warnings {
         widgets::wrapped_label(ui, warning.clone(), theme.error, theme.font_small);
     }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LIST_HEIGHT: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+
+/// 3FUI `MB_清除页面`：清空源文件、输出目录、流列表与状态。
+fn clear_page(page: &mut ExtractPageState) {
+    page.source.clear();
+    page.output_dir.clear();
+    page.media = None;
+    page.selected.clear();
+    page.rows.clear();
+    page.status.clear();
+    page.warnings.clear();
 }
 
 fn probe_source(page: &mut ExtractPageState) {
@@ -515,6 +553,120 @@ fn extract_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+    fn test_app() -> AppState {
+        AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-extract-{}", line!())),
+            ),
+            Settings::default(),
+        )
+    }
+
+    fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn extract_layout_matches_3fui_668() {
+        // 3FUI 6.6.8：标题 → 工具栏（打开文件/提取所选/清除页面/输出位置）→ 流列表。
+        let _probe = crate::layout_probe::enable();
+        let app = test_app();
+        let mut page = ExtractPageState::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            texts = collect_texts(&output);
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let pos = |needle: &str| -> usize {
+            texts
+                .iter()
+                .position(|text| text == needle)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
+        for pair in [
+            ("将指定的流单独输出到文件", "打开文件"),
+            ("打开文件", "提取所选"),
+            ("提取所选", "清除页面"),
+            ("清除页面", "源文件"),
+        ] {
+            assert!(
+                pos(pair.0) < pos(pair.1),
+                "顺序应为「{}」在「{}」之前",
+                pair.0,
+                pair.1
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "读取流"));
+        assert!(texts.iter().any(|text| text == "输出到原目录"));
+        let combo_width = records
+            .iter()
+            .find(|record| {
+                record.kind == crate::layout_probe::KIND_EDITABLE_COMBO
+                    && record.label.contains("extract-output")
+            })
+            .map(|record| record.rect.width())
+            .expect("应记录输出位置下拉");
+        assert!(
+            combo_width > 300.0,
+            "输出位置应填满剩余宽度，实际 {combo_width}"
+        );
+    }
+
+    #[test]
+    fn extract_clear_page_resets_state() {
+        let mut page = ExtractPageState {
+            source: "/videos/a.mkv".to_owned(),
+            output_dir: "/out".to_owned(),
+            rows: vec![ExtractStreamRow {
+                index: 0,
+                type_index: 0,
+                kind: ExtractKind::Video,
+                codec: "h264".to_owned(),
+                extension: "h264".to_owned(),
+                output_name: "a_video_0.h264".to_owned(),
+                attachment: false,
+            }],
+            ..ExtractPageState::default()
+        };
+        page.selected.insert(0);
+        page.status = "已读取 1 个流".to_owned();
+        clear_page(&mut page);
+        assert!(page.source.is_empty());
+        assert!(page.output_dir.is_empty());
+        assert!(page.rows.is_empty());
+        assert!(page.selected.is_empty());
+        assert!(page.media.is_none());
+        assert!(page.status.is_empty());
+    }
 
     fn row(index: i32, output_name: &str) -> ExtractStreamRow {
         ExtractStreamRow {

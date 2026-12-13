@@ -22,6 +22,14 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 本项目变更日志（仅本项目版本记录）。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.10.2",
+        "公开仓集成工具页源码补齐（合并/混流/抽流/质量评测/比特率/Whisper 六页维护到最新实现）并清理内部引用；\
+         Windows 稳定性修复：队列暂停/恢复挂起整棵进程树失败时会写任务日志与标准错误，不再静默；\
+         处理器亲和回读不到掩码或掩码不一致时如实报错，不再显示成功；\
+         非法的 --ffmpeg/--ffprobe/--ffplay 路径会在交互终端提示错误，不再静默失败；\
+         以上 Windows 运行时改动待 Windows 实机复核。",
+    ),
+    (
         "v0.10.1",
         "Windows 实机验证修复：队列暂停改为按线程挂起整棵进程树（修复 Windows 暂停不冻结）；\
          处理器亲和性改为 Job 级亲和 + 逐进程兜底并回读实际掩码；失败输出删除到回收站前校验条目，\
@@ -104,8 +112,7 @@ const CHANGELOG: &[(&str, &str)] = &[
         "v0.6.9",
         "Windows 性能监控改为原生 DXGI + PDH（三厂适配器/逐引擎占用）+ NVML（N 卡温度/功耗），\
          不再每秒启动 nvidia-smi；监控页参考原项目版式重做为 40/60 两栏、4 张表盘与 3 列引擎状态卡；\
-         进程树终止、打开文件/目录、完成提示音改用原生 API（移除 taskkill/explorer），质量评测命令补隐藏控制台。\
-         Windows 实机 849 passed / 0 failed / 4 ignored；Linux CI fmt/clippy/test 全绿。",
+         进程树终止、打开文件/目录、完成提示音改用原生 API（移除 taskkill/explorer），质量评测命令补隐藏控制台。",
     ),
     (
         "v0.6.8",

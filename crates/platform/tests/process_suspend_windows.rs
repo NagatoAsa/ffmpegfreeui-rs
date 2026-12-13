@@ -1,19 +1,22 @@
-//! Windows 进程级 suspend/resume 回归测试（W5/F2 暂停缺陷、W-AUD-04）。
+//! Windows 进程级 suspend/resume 回归测试（真实进程树）。
 //!
-//! 背景（W0 F2 / W5 实测）：Windows 上点「暂停」后任务仍显示「正在处理」，
-//! 输出与 CPU 继续增长。两个成因：
+//! 背景：Windows 上点「暂停」后任务曾仍显示「正在处理」、输出与 CPU 继续增长。
+//! 两个成因：
 //!
-//! 1. 旧实现只对**根进程**调 `NtSuspendProcess`，而真实部署里 `ffmpeg` 常由包装器
-//!    启动（scoop shim → `apps\ffmpeg\…\ffmpeg.exe`），真正的编码进程不会被冻结；
+//! 1. 旧实现只对**根进程**暂停，而真实部署里 `ffmpeg` 常由包装器启动
+//!    （scoop shim → `apps\ffmpeg\…\ffmpeg.exe`），真正的编码进程不会被冻结；
 //! 2. `OpenProcess(PROCESS_SUSPEND_RESUME)` 在受限令牌/沙箱下会被拒绝
 //!    （`STATUS_ACCESS_DENIED`），暂停完全失败。
 //!
 //! 现在 `ChildHandle::suspend/resume` 走「按线程挂起整棵进程树」（`SuspendThread`），
-//! 本测试用**真实 ffmpeg 进程**验证：
+//! 并在根挂起后重新枚举至稳定、聚合后代失败。本测试用**真实 ffmpeg 进程**验证：
 //!
 //! - 暂停后整棵进程树的 CPU 时间冻结；
 //! - 恢复后 CPU 时间重新推进；
 //! - 终止后整棵树消失（无残留进程）。
+//!
+//! 真实进程用例默认跳过：需要 Windows 实机且显式设置
+//! `FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1`（避免 CI/日常测试启动真实编码器）。
 
 #![cfg(windows)]
 
@@ -28,6 +31,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+/// 实机（真实 ffmpeg 进程）用例开关：默认跳过，避免 CI/日常测试产生真实副作用。
+fn runtime_tests_enabled() -> bool {
+    std::env::var("FFMPEGFREEUI_RS_WINDOWS_RT_TESTS").as_deref() == Ok("1")
+}
 
 /// 找到可用的 ffmpeg（`FFMPEGFREEUI_RS_TEST_FFMPEG` 优先，否则 PATH 上的 `ffmpeg`）。
 fn ffmpeg_program() -> Option<PathBuf> {
@@ -95,6 +103,10 @@ fn wait_cpu_growth(root: u32, baseline: u64, timeout: Duration) -> bool {
 
 #[test]
 fn suspend_freezes_whole_process_tree_and_resume_restarts_it() {
+    if !runtime_tests_enabled() {
+        eprintln!("跳过：真实进程用例需 Windows 实机且设置 FFMPEGFREEUI_RS_WINDOWS_RT_TESTS=1");
+        return;
+    }
     let Some(program) = ffmpeg_program() else {
         eprintln!("跳过：未找到 ffmpeg（设置 FFMPEGFREEUI_RS_TEST_FFMPEG 指向 ffmpeg 可执行文件）");
         return;

@@ -2368,7 +2368,7 @@ drm-memory-system: 1 KiB
     #[test]
     #[ignore = "需要本机 Intel i915/xe GPU 且 rc6 sysfs 可读"]
     fn intel_gpu_real_sample_two_samples() {
-        // L1：Linux 已统一走原生 GpuSampler（不再按旧 GpuBackend::Intel 采样）。
+        // Linux 已统一走原生 GpuSampler（不再按旧 GpuBackend::Intel 采样）。
         let mut sampler = gpu::GpuSampler::new().expect("本机应能创建原生 GPU 采样器");
         let first = sampler.sample();
         std::thread::sleep(std::time::Duration::from_millis(200));

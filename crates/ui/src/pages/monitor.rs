@@ -7,7 +7,7 @@
 //! - GPU 不可用时显示降级说明（容器/无 DRM/权限不足 → `Unavailable`；Windows 走原生
 //!   DXGI+PDH+NVML，Linux 走 NVML `.so` + amdgpu sysfs + i915/xe fdinfo/rc6）。
 //!
-//! 3FUI `Form_v6_性能监控` 三个来源下拉（U6b）：
+//! 3FUI `Form_v6_性能监控` 三个来源下拉：
 //! - `MCB_选择 CPU 组`：`全部核心` + `CpuMonitor.GetProcessorGroupName(i)`（Linux 单组=CPU 型号）；
 //! - `MCB_选择显卡数据来源`：只列实际可用数据源（Linux 内置 GpuMonitor；LHM 为 Windows 专用，
 //!   不编造）；
@@ -382,7 +382,7 @@ fn page_state() -> MutexGuard<'static, MonitorPageState> {
 }
 
 /// 页面入口：渲染性能监控页。
-/// U4b：3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
+/// 3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
 fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     add_contents(ui);
     ui.add_space(8.0);
@@ -537,7 +537,7 @@ fn monitor_two_columns(content_width: f32) -> bool {
 
 /// CPU 卡片：来源下拉 + 概览 + 总占用曲线 + 每核网格（每格含迷你曲线）。
 fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSample) {
-    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    // 两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     let group_options = cpu_group_options(&page.cpu_groups);
@@ -750,7 +750,7 @@ fn gpu_card(
     gpu: &GpuSnapshot,
     engines: &[EngineUsage],
 ) {
-    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    // 两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     let source_options = gpu_source_options();
@@ -1189,7 +1189,7 @@ fn selected_intel_device(page: &MonitorPageState) -> Option<&GpuDevice> {
 
 /// 内存卡片：堆叠面积曲线 + 数字明细。
 fn memory_card(ui: &mut egui::Ui, history: &[MemPoint]) {
-    // U4b：两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
+    // 两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     flat_group(ui, |ui| {
@@ -2138,7 +2138,7 @@ mod tests {
         let light = theme::Theme::light();
         assert_ne!(light.gauge_track, light.progress_track);
         assert_ne!(light.gauge_track, light.chart_bg);
-        // 白底上可见（U6 实测 progress_track #ECF3FA 仅 1.12:1）。
+        // 白底上可见（实测 progress_track #ECF3FA 仅 1.12:1）。
         assert!(light.gauge_track.r() < 230);
         assert!(light.gauge_track.g() < 235);
         assert!(light.gauge_track.b() < 245);

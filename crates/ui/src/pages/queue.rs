@@ -1586,7 +1586,7 @@ pub const QUEUE_COLUMN_MIN_WIDTHS: [f32; 8] = [140.0, 60.0, 60.0, 60.0, 110.0, 6
 /// egui_extras 表格列间距（取主题 `item_spacing.x = 8`；8 列共 7 个间隙）。
 pub const QUEUE_COLUMN_SPACING: f32 = 8.0;
 
-/// 按可用宽度自适应 8 列宽度（U6 修复）。
+/// 按可用宽度自适应 8 列宽度（窄列显示修复）。
 ///
 /// 原实现固定 `initial/at_least` 合计 880pt，150% 档有效宽约 1067pt、内容区仅约 860pt，
 /// 且 `TableBuilder` 无横向滚动，第 8 列被窗口右缘裁切。这里把列宽压到

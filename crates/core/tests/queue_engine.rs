@@ -775,7 +775,7 @@ impl PlanProvider for OutputWritingPlanner {
         _media_duration_seconds: Option<f64>,
     ) -> CommandPlan {
         // 运行期校验任务帧服务器脚本已生成且替换了 <FilePath>：任务结束后引擎会删除脚本
-        // （t12：`编码任务_v6.vb:541,922-928`），不能等 Completed 后再检查内容。
+        // （`编码任务_v6.vb:541,922-928`），不能等 Completed 后再检查内容。
         let input_dir = input.parent().expect("输入目录").display();
         let expected = format!("FFVideoSource(\"{}\")", input.display());
         let script = format!(
@@ -851,7 +851,7 @@ fn engine_creates_output_dir_generates_frameserver_script_and_applies_times() {
     assert_eq!(summary.output, output);
     // 输出目录（含保留子文件夹结构）在任务开始前创建，阶段成功写出。
     assert!(output.is_file(), "输出文件应存在");
-    //  / t12：任务专属帧服务器脚本在运行期已生成且内容替换 <FilePath>
+    // 任务专属帧服务器脚本在运行期已生成且内容替换 <FilePath>
     // （由上面的假 ffmpeg 命令校验，失败会让任务变成 Error 从而等不到 Completed）；
     // 任务完成后引擎必须删除脚本，不得残留。
     let script = input_root

@@ -1,4 +1,4 @@
-//! 比特率可视化（Task 36）：聚合 ffprobe 包数据为每秒/每帧/每关键帧码率点。
+//! 比特率可视化：聚合 ffprobe 包数据为每秒/每帧/每关键帧码率点。
 //!
 //! 对照 3FUI `比特率可视化数据核心.vb`：
 //! - 包命令：`ffprobe -v error -show_packets -show_entries packet=stream_index,

@@ -1360,7 +1360,7 @@ struct EngineState {
     /// 自动保存跳过并等待人工处理（可用 [`QueueEvent::QueueLoadFailed`] 提示）。
     queue_load_error: Option<String>,
     /// 旧未处理任务缓存必须保留（迁移失败/坏旧缓存/合法空新文件）：
-    /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（复核 Important）。
+    /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（重要）。
     legacy_cache_keep: bool,
 }
 
@@ -1400,7 +1400,7 @@ pub struct FailedOutputCleanup {
 /// - `Permanently` → 直接 `remove`；`DoNothing` → 什么都不做。
 ///
 /// 「回收站成功」由平台端口负责验证：`crates/platform` 的回收站实现只有在回收站条目
-/// 确实增加时才返回 `true`，否则返回 `false` 走这里的回退分支（C6）。
+/// 确实增加时才返回 `true`，否则返回 `false` 走这里的回退分支。
 fn cleanup_failed_output_file(
     action: FailedOutputDelete,
     reason: &str,
@@ -1430,7 +1430,7 @@ fn cleanup_failed_output_file(
             }
             // 回退永久删除。`NotFound` 视为成功：回收站端口返回 false 的典型场景就是
             // shell32 已经静默永久删除了文件（无法写入 `$Recycle.Bin` 时 `SHFileOperationW`
-            // 仍返回 0，见平台侧 C6 校验），此时目标状态已达成，不能记成「删除失败」。
+            // 仍返回 0，见平台侧回收站条目校验），此时目标状态已达成，不能记成「删除失败」。
             let removed = match remove(output) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1467,7 +1467,7 @@ fn cleanup_failed_output_file(
 /// 视频预设未写输出容器时的回退容器（与 3FUI 面板「输出容器」默认一致）。
 pub const DEFAULT_VIDEO_OUTPUT_CONTAINER: &str = ".mp4";
 
-/// 计算输出路径；视频预设未写容器时用面板默认容器 `.mp4` 再算一次（V2 P2-1）。
+/// 计算输出路径；视频预设未写容器时用面板默认容器 `.mp4` 再算一次。
 ///
 /// 3FUI 内置「仅包含视频参数」类预设（`x264 最终压制 8bit 兼容` 等）**不写**输出容器，
 /// 由面板的「输出容器」下拉框提供（默认 `.mp4`）。命令行启动参数（`-i + --preset-file`）
@@ -2553,7 +2553,7 @@ impl EngineState {
             self.tasks[index].output = path;
             self.tasks[index].output_auto_named = true;
             if let Some(container) = fallback_container {
-                // 输出自动命名规则必须可见（V2 P2-1：空输出导致 ffmpeg 立即失败）。
+                // 输出自动命名规则必须可见（空输出会导致 ffmpeg 立即失败）。
                 let message = format!(
                     "[ffmpegfreeui-rs] 预设未指定输出容器，已按默认容器 {container} 自动命名输出：{}",
                     self.tasks[index].output.display()
@@ -2643,7 +2643,7 @@ impl EngineState {
                 runtime.child = Some(child);
                 // 3FUI `process.ProcessorAffinity = GetAffinityMask(...)`（`编码任务_v6.vb:580-587`）：
                 // 进程刚启动后立刻绑定处理器核心。绑定必须覆盖整棵进程树（Windows 上 ffmpeg
-                // 常经包装器 shim 启动，只绑根进程时真正的编码器仍是全核 → V2 P1-1）。
+                // 常经包装器 shim 启动，只绑根进程时真正的编码器仍是全核）。
                 // 失败写任务日志 **并输出 stderr**（不能只在 UI 任务日志里，否则 CLI/自动化看不到）。
                 if self.config.affinity_cores.is_empty() {
                     // 未配置：不绑定、不写日志（3FUI 同）。
@@ -3422,7 +3422,7 @@ impl EngineState {
             self.config.stop_grace,
             |saved| !self.process_identity_matches(saved),
         );
-        // t21-e 安全语义：终止返回错误且进程身份仍匹配（进程很可能仍在运行）时，不置
+        // 安全语义：终止返回错误且进程身份仍匹配（进程很可能仍在运行）时，不置
         // 「已停止」、不清理帧服务器脚本，保持断开态等待下次停止/轮询自然结束；
         // 否则会误删运行中进程正在使用的 `.avs/.vpy`（不删除仍被使用的文件）。
         if let Err(error) = &signal_result {
@@ -3536,7 +3536,7 @@ impl EngineState {
         }
         let stage_name = self.task_stage_name(index);
         // 执行中却没有子进程句柄说明状态与运行时不一致：必须留日志，不能静默吞掉
-        // 用户点下的「暂停」（W5/F2：静默 return 会让 UI 一直显示「正在处理」）。
+        // 用户点下的「暂停」（静默 return 会让 UI 一直显示「正在处理」）。
         // 先完成借用（running/child），拿到结果后再改 tasks，避免同时借用 self。
         let attempt: Result<u32, String> = match self.running.get_mut(id) {
             None => Err("任务处于执行中但没有运行中的子进程".to_owned()),
@@ -6547,7 +6547,7 @@ mod tests {
         assert_eq!(state.tasks[0].state, TaskState::Running);
     }
 
-    // ---------------- 复核修复（第二轮）：旧缓存保留 / 空队列文件 / 迁移写失败 ----------------
+    // ---------------- 旧缓存保留 / 空队列文件 / 迁移写失败 ----------------
 
     /// 坏旧未处理缓存：迁移失败必须保留原文件，Wait/Stop 退出都不得删除或覆写。
     #[test]
@@ -6790,7 +6790,7 @@ mod tests {
         assert_eq!(config.task_name_obfuscation, TaskNameObfuscation::None);
     }
 
-    // ---------------- t12：帧服务器脚本清理（假 ffmpeg runner） ----------------
+    // ---------------- 帧服务器脚本清理（假 ffmpeg runner） ----------------
 
     /// 任务正常完成/失败/手动停止后，本任务生成的 avs 脚本必须被删除
     /// （3FUI `编码任务_v6.vb:541,922-928`）。
@@ -6974,9 +6974,9 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    // ---------------- t31：帧服务器清理边界加固 ----------------
+    // ---------------- 帧服务器清理边界加固 ----------------
 
-    /// t31-1：`TempCleanup` 对 files/prefixes/dirs 去重（计划端口与启动登记会重复登记脚本）。
+    /// `TempCleanup` 对 files/prefixes/dirs 去重（计划端口与启动登记会重复登记脚本）。
     #[test]
     fn temp_cleanup_deduplicates_files_prefixes_and_dirs() {
         let dir = TempDir::new("cleanup-dedupe");
@@ -7007,7 +7007,7 @@ mod tests {
         assert_eq!(cleanup.cleanup(), 0, "清理应幂等");
     }
 
-    /// t21-a：移除任务时清理其残留帧服务器脚本（3FUI `释放资源`）；
+    /// 移除任务时清理其残留帧服务器脚本（3FUI `释放资源`）；
     /// 内容不同的用户文件必须保留（只删本项目生成的内容）。
     #[test]
     fn remove_task_cleans_frameserver_scripts() {
@@ -7093,7 +7093,7 @@ mod tests {
         (task, script)
     }
 
-    /// t21-a：断开任务停止成功后清理脚本（进程身份校验 + 信号端口用 FakeControl，无需真实进程）。
+    /// 断开任务停止成功后清理脚本（进程身份校验 + 信号端口用 FakeControl，无需真实进程）。
     #[test]
     fn stop_disconnected_task_cleans_scripts_after_process_stops() {
         let dir = TempDir::new("stop-disconnected-ok");
@@ -7116,7 +7116,7 @@ mod tests {
         assert!(!script.exists(), "进程已结束的任务停止后应清理帧服务器脚本");
     }
 
-    /// t21-e：终止返回错误且进程身份仍匹配（进程仍在运行）时保持断开态、
+    /// 终止返回错误且进程身份仍匹配（进程仍在运行）时保持断开态、
     /// 不清理帧服务器脚本，记录日志等待下次停止/自然结束。
     #[test]
     fn stop_disconnected_keeps_scripts_when_termination_fails_and_process_still_matches() {
@@ -7164,7 +7164,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// 跨平台单测：处理器核心绑定（W-AUD-01 收口）
+// 跨平台单测：处理器核心绑定
 //
 // 该模块不依赖 `sh`/`/proc`，Windows 上也会执行：验证引擎把核心列表交给子进程端口，
 // 并把「进程已退出」静默、真实错误上抛（由引擎写任务日志 + stderr）。
@@ -7284,7 +7284,7 @@ mod child_affinity_port_tests {
 }
 
 // ---------------------------------------------------------------------------
-// 跨平台单测：启动预设任务的输出回退（V2 P2-1）
+// 跨平台单测：启动预设任务的输出回退
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -7349,7 +7349,7 @@ mod output_fallback_tests {
 }
 
 // ---------------------------------------------------------------------------
-// 跨平台单测：报废输出清理（W-AUD-02 消费点）
+// 跨平台单测：报废输出清理
 //
 // 回收站与永久删除都以闭包注入，因此不依赖 Windows 回收站/交互桌面即可验证
 // 「进回收站 → 不走永久删除」「回退永久删除」「非 .mp4 不清理」三条路径。
@@ -7454,7 +7454,7 @@ mod failed_output_cleanup_tests {
 
     #[test]
     fn recycle_failure_with_already_removed_file_still_logs_fallback() {
-        // C6：回收站端口返回 false 的典型原因是 shell32 已静默永久删除（无法写 `$Recycle.Bin`）。
+        // 回收站端口返回 false 的典型原因是 shell32 已静默永久删除（无法写 `$Recycle.Bin`）。
         // 回退时文件已不存在不是「删除失败」，日志必须仍是「回退永久删除」。
         let probes = Probes::new();
         let path = output_path();

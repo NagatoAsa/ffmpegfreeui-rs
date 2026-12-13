@@ -11,7 +11,7 @@
 //!
 //! 写入方式：先写同目录唯一临时文件，再 `rename` 到目标路径（同一文件系统内原子替换）。
 //! 任何一步失败都删除临时文件并返回 [`FrameserverError::WriteScript`]——不会在目标路径
-//! 留下半截脚本(t21-d)；生成中途失败的回滚逻辑仍覆盖此前已成功写出的脚本。
+//! 留下半截脚本；生成中途失败的回滚逻辑仍覆盖此前已成功写出的脚本。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -262,7 +262,7 @@ fn generate_one(
 ///
 /// - 临时文件与目标同目录，保证 `rename` 在同一文件系统内原子替换（Unix 覆盖已有文件；
 ///   Windows `std::fs::rename` 使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 同样覆盖）；
-/// - 任一步失败都删除临时文件，目标路径不会出现半截内容(t21-d)；
+/// - 任一步失败都删除临时文件，目标路径不会出现半截内容；
 /// - 临时文件名含进程 id + 单调计数，避免并发写出时互相覆盖；若残留同名临时文件
 ///   （上次崩溃 + PID 复用）则换下一个计数重试，最多 `TEMP_FILE_ATTEMPTS` 次。
 fn write_script_atomically(
@@ -557,7 +557,7 @@ mod tests {
             .collect()
     }
 
-    /// 原子写入成功：目标内容完整，且不留下临时文件(t21-d)。
+    /// 原子写入成功：目标内容完整，且不留下临时文件。
     #[test]
     fn generation_writes_atomically_without_temp_leftovers() {
         let dir = temp_dir("atomic-ok");

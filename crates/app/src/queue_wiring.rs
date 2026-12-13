@@ -723,7 +723,7 @@ fn build_engine_config(
     // 「已停止」处理）——注入不改变既有行为。
     // 处理器核心绑定也走同一端口（Windows `SetProcessAffinityMask` / Linux `sched_setaffinity`）。
     config = config.with_process_control(platform_process_control());
-    // 回收站端口：Windows 用 shell `SHFileOperationW(FOF_ALLOWUNDO)`（W-AUD-02：
+    // 回收站端口：Windows 用 shell `SHFileOperationW(FOF_ALLOWUNDO)`（
     // 不注入时「删除到回收站」会退化为永久删除）；Linux 留空由 core 用 `gio trash`。
     #[cfg(windows)]
     {
@@ -849,7 +849,7 @@ fn handle_startup_args(
                         // 启动参数没有输出路径：必须声明「自动命名」，由引擎按预设的
                         // 输出容器/命名规则计算（3FUI `计算输出位置`）。
                         // 旧实现用 `PathBuf::new() + output_auto_named:false`，导致任务以
-                        // 空输出参数启动、ffmpeg 立即失败（W1/W2 P2 缺陷）。
+                        // 空输出参数启动、ffmpeg 立即失败。
                         output: PathBuf::new(),
                         output_auto_named: true,
                         preset: Box::new(preset_data),
@@ -1014,13 +1014,13 @@ mod tests {
             assert!(identity.start_ticks > 0, "starttime 必须为正");
             assert!(!identity.boot_id.is_empty(), "boot_id 必须非空");
         }
-        // W-AUD-02：Windows 必须注入原生回收站实现，否则「删除到回收站」退化为永久删除。
+        // Windows 必须注入原生回收站实现，否则「删除到回收站」退化为永久删除。
         assert_eq!(
             config.recycle.is_some(),
             cfg!(windows),
             "回收站端口应由平台注入（Windows）或留空（Linux 用 gio trash）"
         );
-        // W-AUD-01：处理器核心绑定必须走平台端口（不再由 core spawn taskset）。
+        // 处理器核心绑定必须走平台端口（不再由 core spawn taskset）。
         assert_eq!(
             config.process_control.supports_affinity(),
             cfg!(any(windows, target_os = "linux")),
@@ -1489,7 +1489,7 @@ mod tests {
             .collect();
         assert!(
             !archived.is_empty(),
-            "坏队列文件应归档为 .corrupt-*（P1-A）：{archived:?}"
+            "坏队列文件应归档为 .corrupt-*：{archived:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&archived[0]).expect("读取归档文件"),
@@ -1747,7 +1747,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Windows 专项：引擎配置必须注入原生平台能力（W-AUD-01 亲和性 / W-AUD-02 回收站）
+// Windows 专项：引擎配置必须注入原生平台能力（亲和性 / 回收站）
 //
 // 上方的 `mod tests` 是 `cfg(all(test, unix))`（依赖 sh/进程组），因此这里单独放
 // Windows 也能跑的接线断言。
@@ -1772,12 +1772,12 @@ mod windows_wiring_tests {
         };
         let config = build_engine_config(&settings, &paths, &ffmpeg);
 
-        // W-AUD-02：不注入时「删除到回收站」会退化为永久删除。
+        // 不注入时「删除到回收站」会退化为永久删除。
         assert!(
             config.recycle.is_some(),
             "Windows 必须注入原生回收站实现（SHFileOperationW）"
         );
-        // W-AUD-01：core 不再 spawn taskset，能力必须由平台端口提供。
+        // core 不再 spawn taskset，能力必须由平台端口提供。
         assert!(
             config.process_control.supports_affinity(),
             "Windows 必须支持处理器核心绑定（SetProcessAffinityMask）"
@@ -1798,7 +1798,7 @@ mod windows_wiring_tests {
             assert!(!probe.exists(), "回收站端口声称成功时原路径必须已消失");
         } else {
             // 低完整性/受限令牌无法写 `C:\$Recycle.Bin\<SID>` 时 shell32 会静默永久删除，
-            // 端口如实返回 false，由引擎记录「回收站不可用，已回退永久删除」（C6）。
+            // 端口如实返回 false，由引擎记录「回收站不可用，已回退永久删除」。
             // 此时原路径可能已被 shell 删掉，也可能是端口主动放弃——两种都不谎报。
             eprintln!("[wiring] 回收站端口返回 false：由引擎回退永久删除并如实记录原因");
         }
@@ -1807,7 +1807,7 @@ mod windows_wiring_tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// W1/W2 P2：`-i <输入> --preset-file <预设>` 建的队列任务必须声明「输出自动命名」，
+    /// `-i <输入> --preset-file <预设>` 建的队列任务必须声明「输出自动命名」，
     /// 否则输出路径为空 → 命令行以 `""` 结尾 → ffmpeg 立即失败。
     #[test]
     fn startup_preset_task_marks_output_auto_named() {

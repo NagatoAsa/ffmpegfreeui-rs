@@ -1,4 +1,4 @@
-//! ffprobe 媒体信息页（U6a 结构重做）：复刻 3FUI `Form_v6_媒体信息`。
+//! ffprobe 媒体信息页（结构重做）：复刻 3FUI `Form_v6_媒体信息`。
 //!
 //! 3FUI 结构（`界面 v6 主页面/Form_v6_媒体信息.Designer.vb`，ClientSize 883×645）：
 //! - 顶部 `Panel2`（42 高）内一个整宽按钮 `MB_打开文件`（843×32），文案按语义重写：
@@ -799,7 +799,7 @@ mod tests {
             texts.iter().any(|text| text == OPEN_FILE_BUTTON_TEXT),
             "应渲染媒体信息整宽按钮文案：{texts:#?}"
         );
-        // t8：跨平台措辞——Linux 不写 ffprobe.exe；文案语义不变。
+        // 跨平台措辞——Linux 不写 ffprobe.exe；文案语义不变。
         assert!(OPEN_FILE_BUTTON_TEXT.contains("ffprobe"));
         assert!(!OPEN_FILE_BUTTON_TEXT.contains(".exe"));
         assert!(OPEN_FILE_BUTTON_TEXT.contains("不兼容转译模式"));
