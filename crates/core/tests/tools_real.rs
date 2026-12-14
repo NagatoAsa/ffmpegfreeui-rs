@@ -15,16 +15,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ffmpegfreeui_rs_core::probe::{commands, parse_media_info_json, MediaInfo};
-use ffmpegfreeui_rs_core::tools::bitrate::{analyze_selected, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::probe::{MediaInfo, commands, parse_media_info_json};
+use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView, analyze_selected};
 use ffmpegfreeui_rs_core::tools::concat::{build_concat_command, build_concat_list};
-use ffmpegfreeui_rs_core::tools::extract::{build_extract_command, ExtractTarget};
-use ffmpegfreeui_rs_core::tools::mux::{build_mux_command, MuxDefaults, MuxInput};
+use ffmpegfreeui_rs_core::tools::extract::{ExtractTarget, build_extract_command};
+use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput, build_mux_command};
 use ffmpegfreeui_rs_core::tools::quality::{
-    parse_stats, plan_jobs, QualityCandidate, QualityCommand, QualityJob, QualityMetric, VmafModel,
-    VmafPool, VMAF_NON_HDR_ERROR,
+    QualityCandidate, QualityCommand, QualityJob, QualityMetric, VMAF_NON_HDR_ERROR, VmafModel,
+    VmafPool, parse_stats, plan_jobs,
 };
-use ffmpegfreeui_rs_core::tools::whisper::{build_whisper_command, WhisperFormat, WhisperOptions};
+use ffmpegfreeui_rs_core::tools::whisper::{WhisperFormat, WhisperOptions, build_whisper_command};
 
 // ---------------------------------------------------------------------------
 // 环境探测

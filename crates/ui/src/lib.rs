@@ -20,12 +20,16 @@ pub mod native_picker;
 pub mod pages;
 pub mod screenshot;
 pub mod state;
+pub mod table_layout;
 pub mod theme;
 pub mod ui_layout;
 pub mod widgets;
 
-pub use app::{run_app, run_app_with_options, run_app_with_page, run_app_with_session_options};
+pub use app::{
+    run_app, run_app_with_options, run_app_with_page, run_app_with_prepared_session_options,
+    run_app_with_session_options,
+};
 pub use state::{
-    clear_runtime_ffmpeg_paths, install_runtime_ffmpeg_paths, runtime_ffmpeg_executable,
-    runtime_ffmpeg_paths, FfmpegPathOverrides,
+    FfmpegPathOverrides, clear_runtime_ffmpeg_paths, install_runtime_ffmpeg_paths,
+    runtime_ffmpeg_executable, runtime_ffmpeg_paths,
 };

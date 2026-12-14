@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
-use ffmpegfreeui_rs_core::tools::extract::{
-    build_extract_command, suggest_extension, suggest_output_name, validate_extract, ExtractKind,
-    ExtractTarget,
-};
 use ffmpegfreeui_rs_core::tools::ToolCommand;
+use ffmpegfreeui_rs_core::tools::extract::{
+    ExtractKind, ExtractTarget, build_extract_command, suggest_extension, suggest_output_name,
+    validate_extract,
+};
 
 use crate::pages::tools::{host, status_line, take_dropped_paths};
 use crate::state::AppState;
@@ -259,33 +259,33 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
 
     // 拖放：3FUI 在文件放下时直接打开（探测）第一个文件。
     let dropped = take_dropped_paths(ui);
-    if !running {
-        if let Some(path) = dropped.first() {
-            page.source = path.to_string_lossy().into_owned();
-            probe_source(page);
-        }
+    if !running && let Some(path) = dropped.first() {
+        page.source = path.to_string_lossy().into_owned();
+        probe_source(page);
     }
 
-    // 页标题 + 操作说明（3FUI HCL_*标题/ToolTip 语义）。
-    widgets::param_group_title(ui, "将指定的流单独输出到文件");
-    widgets::wrapped_label(
+    // 标题与说明同一行（原版单个 HtmlColorLabel）。
+    super::page_title(
         ui,
+        "将指定的流单独输出到文件",
         "多选时按流类型自动命名；单选时用左键点提取会打开另存为，右键是提取到原目录。",
-        theme.text_secondary,
-        theme.font_small,
     );
+    ui.add_space(6.0);
 
     // 3FUI `Panel1` 工具栏：打开文件 100 → 提取所选 100 → 清除页面 100 → 输出位置 Fill。
-    super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "打开文件", 100.0).clicked() && !running {
-            if let Some(path) = rfd::FileDialog::new()
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        let toolbar_width = ui.available_width();
+        if super::tone_button(ui, "打开文件", widgets::ButtonTone::Positive, 100.0).clicked()
+            && !running
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("选择要抽流的媒体文件")
                 .add_filter("所有文件", &["*"])
                 .pick_file()
-            {
-                page.source = path.to_string_lossy().into_owned();
-                probe_source(page);
-            }
+        {
+            page.source = path.to_string_lossy().into_owned();
+            probe_source(page);
         }
         if running {
             let percent = snapshot
@@ -298,16 +298,20 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
                 }
                 page.status = "已请求取消".to_owned();
             }
-        } else if super::tool_button(ui, "提取所选", 100.0).clicked() {
+        } else if super::tone_button(ui, "提取所选", widgets::ButtonTone::Positive, 100.0).clicked()
+        {
             extract_selected(page, &run_state, ui, theme);
         }
-        if super::tool_button(ui, "清除页面", 100.0).clicked() && !running {
+        if super::tone_button(ui, "清除页面", widgets::ButtonTone::Neutral, 100.0).clicked()
+            && !running
+        {
             clear_page(page);
         }
         // 3FUI `MCB_输出位置`（可编辑下拉：输出到原目录 / 浏览 ...）。
         let mut output = page.output_dir.clone();
         let options = ["输出到原目录".to_owned(), "浏览 ...".to_owned()];
-        let combo_width = super::visible_width(ui).max(200.0);
+        // 用当前行真实剩余宽度，含箭头/内边距均不得越出内容右界。
+        let combo_width = (toolbar_width - 330.0).max(120.0);
         let response = widgets::editable_combo(
             ui,
             "extract-output",
@@ -332,76 +336,103 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
         }
     });
 
-    // 源文件路径行：3FUI 只通过「打开文件」/拖入，这里保留手输路径（键盘无障碍与 Wayland 兜底），
-    // 属项目扩展。
-    super::tool_row(ui, |ui| {
-        super::inline_label(ui, "源文件");
-        let width = (super::visible_width(ui) - 110.0).max(160.0);
-        let response = widgets::text_field(
-            ui,
-            "extract-source",
-            &mut page.source,
-            "/videos/in.mkv",
-            width,
-        );
-        if response.changed() && !running && !page.source.trim().is_empty() {
-            probe_source(page);
-        }
-    });
-
-    // 3FUI `UltraDetailListView1`（Designer 高 480）：多列展示流信息。
-    if !page.rows.is_empty() {
-        #[cfg(test)]
-        if crate::layout_probe::is_enabled() {
-            if let Ok(mut slot) = TEST_LIST_HEIGHT.lock() {
-                *slot = Some(480.0);
-            }
-        }
-        super::list_scroll(ui, "extract-list", 480.0, |ui| {
-            for row in &page.rows {
-                super::tool_row(ui, |ui| {
-                    let mut checked = page.selected.contains(&row.index);
-                    if ui
-                        .add_enabled(!running, egui::Checkbox::without_text(&mut checked))
-                        .changed()
-                    {
-                        if checked {
-                            page.selected.insert(row.index);
-                        } else {
-                            page.selected.remove(&row.index);
-                        }
-                    }
-                    super::cell(ui, 80.0, 32.0, |ui| {
-                        widgets::chip(ui, row.kind.label(), theme.accent);
-                    });
-                    super::cell(ui, 150.0, 32.0, |ui| {
-                        super::inline_label(ui, format!("#{} · {}", row.index, row.codec));
-                    });
-                    super::cell(ui, 60.0, 32.0, |ui| {
-                        super::inline_label(ui, format!(".{}", row.extension));
-                    });
-                    super::inline_label(ui, row.output_name.clone());
-                });
-            }
-        });
+    // 3FUI `UltraDetailListView1`：隐藏表头、单列铺满；空态也保留整块灰圆角面板。
+    let list_width = ui.available_width();
+    // 状态/错误不在列表壳内绘制；先从 Fill 高度扣除估算的换行消息区，避免贴底被裁切。
+    let messages_reserved = message_area_height(&page.status, &page.warnings);
+    let list_height = (ui.available_height() - messages_reserved).max(120.0);
+    #[cfg(test)]
+    if crate::layout_probe::is_enabled()
+        && let Ok(mut slot) = TEST_LIST_HEIGHT.lock()
+    {
+        *slot = Some(list_height);
     }
+    ui.allocate_ui_with_layout(
+        egui::vec2(list_width, list_height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_min_size(egui::vec2(list_width, list_height));
+            widgets::list_shell_frame(&theme).show(ui, |ui| {
+                ui.set_min_size(egui::vec2(list_width, list_height));
+                ui.set_max_width(list_width);
+                egui::ScrollArea::vertical()
+                    .id_salt("extract-list")
+                    .max_height(list_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row in &page.rows {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add_space(10.0);
+                                ui.set_min_height(32.0);
+                                let mut checked = page.selected.contains(&row.index);
+                                let response = ui.add_enabled_ui(!running, |ui| {
+                                    widgets::list_checkbox(ui, "", &mut checked)
+                                });
+                                if response.inner.changed() {
+                                    if checked {
+                                        page.selected.insert(row.index);
+                                    } else {
+                                        page.selected.remove(&row.index);
+                                    }
+                                }
+                                let summary = format!(
+                                    "{}    #{} · {}    .{}    {}",
+                                    row.kind.label(),
+                                    row.index,
+                                    row.codec,
+                                    row.extension,
+                                    row.output_name
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(summary)
+                                            .size(theme.font_body)
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&row.output_name);
+                            });
+                        }
+                    });
+            });
+        },
+    );
 
-    if let Some(snapshot) = &snapshot {
-        if snapshot.finished && (page.status == "开始提取" || page.status == "已请求取消")
-        {
-            if !snapshot.error.is_empty() {
-                page.status = format!("提取失败：{}", snapshot.error);
-            } else if snapshot.cancelled {
-                page.status = "已取消".to_owned();
-            } else {
-                page.status = format!("已提取 {} 个流", snapshot.completed);
-            }
+    if let Some(snapshot) = &snapshot
+        && snapshot.finished
+        && (page.status == "开始提取" || page.status == "已请求取消")
+    {
+        if !snapshot.error.is_empty() {
+            page.status = format!("提取失败：{}", snapshot.error);
+        } else if snapshot.cancelled {
+            page.status = "已取消".to_owned();
+        } else {
+            page.status = format!("已提取 {} 个流", snapshot.completed);
         }
     }
 
     status_line(ui, theme, &page.status);
     for warning in &page.warnings {
         widgets::wrapped_label(ui, warning.clone(), theme.error, theme.font_small);
+    }
+}
+
+/// 估算列表下方状态/警告实际需要的高度（约56字符一行、每行24px，另留8px间距）。
+pub(super) fn message_area_height(status: &str, warnings: &[String]) -> f32 {
+    let wrapped_lines = |text: &str| text.chars().count().div_ceil(56).max(1);
+    let mut lines = 0usize;
+    if !status.is_empty() {
+        lines += wrapped_lines(status);
+    }
+    for warning in warnings {
+        lines += wrapped_lines(warning);
+    }
+    if lines == 0 {
+        0.0
+    } else {
+        8.0 + lines as f32 * 24.0
     }
 }
 
@@ -616,7 +647,6 @@ mod tests {
             ("将指定的流单独输出到文件", "打开文件"),
             ("打开文件", "提取所选"),
             ("提取所选", "清除页面"),
-            ("清除页面", "源文件"),
         ] {
             assert!(
                 pos(pair.0) < pos(pair.1),
@@ -625,6 +655,14 @@ mod tests {
                 pair.1
             );
         }
+        assert!(
+            !texts.iter().any(|text| text == "源文件"),
+            "源文件行已移出主界面"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "/videos/in.mkv"),
+            "不再常显手输源路径"
+        );
         assert!(!texts.iter().any(|text| text == "读取流"));
         assert!(texts.iter().any(|text| text == "输出到原目录"));
         let combo_width = records

@@ -18,20 +18,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::Sender;
-use ffmpegfreeui_rs_core::preset::overview::{overview_text, render_overview};
 use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::overview::{overview_text, render_overview};
 use ffmpegfreeui_rs_core::queue::log::{LogCategory, LogEntry};
-use ffmpegfreeui_rs_core::queue::progress::{format_compact_time, format_size, Progress};
+use ffmpegfreeui_rs_core::queue::progress::{Progress, format_compact_time, format_size};
 use ffmpegfreeui_rs_core::queue::{QueueEvent, TaskState, TaskSummary};
 use ffmpegfreeui_rs_core::settings::Settings;
 use ffmpegfreeui_rs_platform::monitor::Monitor;
 use ffmpegfreeui_rs_ui::pages::queue::{
-    QueueBridge, QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, QueueTaskState,
-    QueueTaskUi, QueueUiCommand, QueueUiSnapshot, PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE,
+    PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueBridge, QueueLogEntryUi, QueueLogLevel,
+    QueueLogUi, QueuePerformanceUi, QueueTaskState, QueueTaskUi, QueueUiCommand, QueueUiSnapshot,
 };
 
 use crate::bus::{AppEvent, NoticeLevel};
-use crate::queue_wiring::{task_command_text, QueueWiring};
+use crate::queue_wiring::{QueueWiring, task_command_text};
 
 /// 队列页桥生产实现。
 pub struct UiQueueBridge {
@@ -270,10 +270,10 @@ impl UiQueueBridge {
             };
         };
         let task_id = summary.id.as_str().to_owned();
-        if let Some((at, ui)) = state.last_performance.get(&task_id) {
-            if at.elapsed() < Duration::from_secs(1) {
-                return ui.clone();
-            }
+        if let Some((at, ui)) = state.last_performance.get(&task_id)
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return ui.clone();
         }
         if state.monitor.is_none() {
             state.monitor = Some(Monitor::new());
@@ -713,20 +713,20 @@ fn task_ui(
 
 /// 完成任务的输出大小（3FUI `设置完成输出大小`：实际文件大小 + `(xx%)`）。
 fn completed_size_text(summary: &TaskSummary, input_size: u64) -> (String, bool, bool) {
-    if let Ok(metadata) = std::fs::metadata(&summary.output) {
-        if metadata.is_file() {
-            let output_bytes = metadata.len();
-            let size_text = format_size(((output_bytes as f64) / 1024.0).round() as u64);
-            let text = if input_size > 0 {
-                format!(
-                    "{size_text} ({:.0}%)",
-                    output_bytes as f64 / input_size as f64 * 100.0
-                )
-            } else {
-                size_text
-            };
-            return (text, input_size > 0 && output_bytes > input_size, false);
-        }
+    if let Ok(metadata) = std::fs::metadata(&summary.output)
+        && metadata.is_file()
+    {
+        let output_bytes = metadata.len();
+        let size_text = format_size(((output_bytes as f64) / 1024.0).round() as u64);
+        let text = if input_size > 0 {
+            format!(
+                "{size_text} ({:.0}%)",
+                output_bytes as f64 / input_size as f64 * 100.0
+            )
+        } else {
+            size_text
+        };
+        return (text, input_size > 0 && output_bytes > input_size, false);
     }
     // 3FUI 兜底：输出文件不存在时用进度里的输出大小（无百分比）。
     if summary.progress.size_kb > 0 {
@@ -1650,8 +1650,8 @@ mod tests {
     /// → `QueueWiring::save_now` → 引擎 `SaveQueueNow`（失败文本可让 UI 取消退出）。
     #[test]
     fn save_queue_before_quit_uses_engine_save_now() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         let root = temp_root("bridge-save-before-quit");
         let paths = DataPaths::from_root(&root);

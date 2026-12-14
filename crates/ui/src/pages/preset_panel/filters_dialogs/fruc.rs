@@ -116,7 +116,7 @@ mod tests {
     fn layout_matches_3fui_control_order_and_widths() {
         // Designer：总开关 → 目标帧率 150 → 质量和速度 150 → 网格大小 150；
         // Vulkan 流程提示为 Dock=Bottom，渲染在末尾。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_nv_fruc_target_fps = "60".to_owned();
         let trace = tests_support::trace(FilterDialogKind::Fruc, &mut preset, 584.0);

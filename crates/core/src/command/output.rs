@@ -14,8 +14,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -184,16 +184,16 @@ pub fn local_utc_offset_seconds(now: SystemTime) -> i32 {
     let seconds = unix_seconds(now);
     if let Ok(tz) = std::env::var("TZ") {
         let tz = tz.trim();
-        if !tz.is_empty() {
-            if let Some(offset) = offset_from_tz_value(tz, seconds) {
-                return offset;
-            }
-        }
-    }
-    if let Ok(bytes) = std::fs::read("/etc/localtime") {
-        if let Some(offset) = offset_from_tzif(&bytes, seconds) {
+        if !tz.is_empty()
+            && let Some(offset) = offset_from_tz_value(tz, seconds)
+        {
             return offset;
         }
+    }
+    if let Ok(bytes) = std::fs::read("/etc/localtime")
+        && let Some(offset) = offset_from_tzif(&bytes, seconds)
+    {
+        return offset;
     }
     0
 }
@@ -766,17 +766,17 @@ pub fn apply_output_times(preset: &PresetV6, input: &Path, output: &Path) -> Res
     }
     let mut times = std::fs::FileTimes::new();
     let mut apply = false;
-    if preset.naming_keep_modification_time {
-        if let Ok(modified) = input_metadata.modified() {
-            times = times.set_modified(modified);
-            apply = true;
-        }
+    if preset.naming_keep_modification_time
+        && let Ok(modified) = input_metadata.modified()
+    {
+        times = times.set_modified(modified);
+        apply = true;
     }
-    if preset.naming_keep_access_time {
-        if let Ok(accessed) = input_metadata.accessed() {
-            times = times.set_accessed(accessed);
-            apply = true;
-        }
+    if preset.naming_keep_access_time
+        && let Ok(accessed) = input_metadata.accessed()
+    {
+        times = times.set_accessed(accessed);
+        apply = true;
     }
     // `保留创建时间`：Linux 无等价可写接口（statx btime 只读），按移植差异忽略。
     if !apply {

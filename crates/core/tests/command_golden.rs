@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ffmpegfreeui_rs_core::command::{generate_plan, CommandPlan, CommandStage};
+use ffmpegfreeui_rs_core::command::{CommandPlan, CommandStage, generate_plan};
 use ffmpegfreeui_rs_core::preset::{
     AttachmentItem, AttachmentOption, AttachmentType, ChapterOption, ChapterSource,
     FilterIdentifier, FilterOrderItem, FilterStreamType, MetadataItem, MetadataOption,

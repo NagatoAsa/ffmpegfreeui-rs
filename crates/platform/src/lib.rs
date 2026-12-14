@@ -20,8 +20,9 @@ pub mod self_test;
 pub mod sound;
 #[cfg(windows)]
 pub mod window_drag;
+pub mod window_env;
 
 pub use engine_adapter::{
-    map_command_stage, platform_planner, platform_runner, AdapterChildHandle, CorePlanProvider,
+    AdapterChildHandle, CorePlanProvider, map_command_stage, platform_planner, platform_runner,
 };
-pub use self_test::{run_self_test, SelfTestReport};
+pub use self_test::{SelfTestReport, run_self_test};

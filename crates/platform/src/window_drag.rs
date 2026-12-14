@@ -15,8 +15,8 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 /// `WM_DROPFILES`：资源管理器投递拖放文件（`winuser.h`）。
 const WM_DROPFILES: u32 = 0x0233;
@@ -39,7 +39,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[link(name = "user32")]
-extern "system" {
+unsafe extern "system" {
     /// 放行/拦截某条窗口消息（UIPI）。
     fn ChangeWindowMessageFilterEx(
         hwnd: *mut c_void,
@@ -66,7 +66,7 @@ extern "system" {
 }
 
 #[link(name = "shell32")]
-extern "system" {
+unsafe extern "system" {
     /// 从 `HDROP` 取拖放文件数量/路径。
     fn DragQueryFileW(hdrop: *mut c_void, ifile: u32, file: *mut u16, chars: u32) -> u32;
     /// 释放 `WM_DROPFILES` 的 `HDROP`。

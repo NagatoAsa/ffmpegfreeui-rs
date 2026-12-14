@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ffmpegfreeui_rs_core::command::{
-    generate_plan, probe_duration_command, GeneratedStage as CommandGeneratedStage, ProcessProgram,
+    GeneratedStage as CommandGeneratedStage, ProcessProgram, generate_plan, probe_duration_command,
 };
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::queue::{
@@ -477,10 +477,10 @@ mod tests {
     fn wait_for_state(pid: u32, expected: &[char], timeout: Duration) -> Option<char> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(state) = proc_state(pid) {
-                if expected.contains(&state) {
-                    return Some(state);
-                }
+            if let Some(state) = proc_state(pid)
+                && expected.contains(&state)
+            {
+                return Some(state);
             }
             if Instant::now() >= deadline {
                 return proc_state(pid);
@@ -642,10 +642,12 @@ mod tests {
             .find(|stage| stage.temp_files.contains(&expected))
             .expect("存在引用脚本的阶段");
         assert!(input_stage.argv.iter().any(|arg| arg == "-i"));
-        assert!(input_stage
-            .argv
-            .iter()
-            .any(|arg| arg == "/videos/in.task-id.avs"));
+        assert!(
+            input_stage
+                .argv
+                .iter()
+                .any(|arg| arg == "/videos/in.task-id.avs")
+        );
         // 未启用帧服务器时不声明任何临时脚本。
         let plain =
             provider.plan_with_scripts(&PresetV6::default(), input, output, Some(3.5), "task-id");
@@ -707,10 +709,12 @@ mod tests {
             Path::new("/outputs/输出.mkv"),
             Some(3.0),
         );
-        assert!(!plan_with_duration
-            .stages
-            .iter()
-            .any(|stage| stage.stage == CommandStage::ProbeDuration));
+        assert!(
+            !plan_with_duration
+                .stages
+                .iter()
+                .any(|stage| stage.stage == CommandStage::ProbeDuration)
+        );
     }
 
     #[test]

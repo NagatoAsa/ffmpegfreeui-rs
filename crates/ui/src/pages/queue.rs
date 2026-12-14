@@ -23,11 +23,12 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use ffmpegfreeui_rs_core::settings::Settings;
-use ffmpegfreeui_rs_platform::paths::{reveal_many, RevealOutcome};
+use ffmpegfreeui_rs_platform::paths::{RevealOutcome, reveal_many};
 
 use crate::events::{NotificationLevel, UiCommand};
 use crate::pages::{queue_log, queue_view_params};
 use crate::state::{AppState, TaskSummaryState};
+use crate::table_layout::{ColumnLayoutState, ColumnSpec};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -476,10 +477,8 @@ pub struct QueuePageState {
     hovered_task: Option<String>,
     /// 上一帧表格可用宽（列宽拖动后窗口变窄时用于重置列宽，见 [`render_table`]）。
     table_width: Option<f32>,
-    /// 上一帧实际渲染出的 8 列宽度（列宽持久化：变化 > 0.5px 时写入）。
-    last_column_widths: Option<[f32; 8]>,
-    /// 待落盘的 8 列宽度（指针松开后写入，避免拖动中逐帧写设置文件）。
-    pending_column_widths: Option<[f32; 8]>,
+    /// 8 列当前布局与表头拖动状态（列宽求解/相邻列转移/释放提交共用）。
+    column_layout: ColumnLayoutState,
     /// 数据目录根（`<数据目录>/ui-layout.json` 所在目录；由 [`render`] 每帧下发）。
     ///
     /// 为 `None` 时（直接调用 [`render_table`] 的测试/预览路径）列宽只在 egui 临时数据里
@@ -657,21 +656,21 @@ pub fn classify_locate_targets(
             continue;
         };
         targets.tasks += 1;
-        if let Some(output) = task.output_path.as_deref().filter(|path| !path.is_empty()) {
-            if exists(output) {
-                if seen.insert(output.to_owned()) {
-                    targets.outputs.push(output.to_owned());
-                }
-                continue;
+        if let Some(output) = task.output_path.as_deref().filter(|path| !path.is_empty())
+            && exists(output)
+        {
+            if seen.insert(output.to_owned()) {
+                targets.outputs.push(output.to_owned());
             }
+            continue;
         }
-        if let Some(input) = task_input_path(snapshot, id).filter(|path| !path.is_empty()) {
-            if exists(&input) {
-                if seen.insert(input.clone()) {
-                    targets.inputs.push(input);
-                }
-                continue;
+        if let Some(input) = task_input_path(snapshot, id).filter(|path| !path.is_empty())
+            && exists(&input)
+        {
+            if seen.insert(input.clone()) {
+                targets.inputs.push(input);
             }
+            continue;
         }
         targets.missing += 1;
     }
@@ -1085,7 +1084,8 @@ fn render_task_bottom_line(
                         .size(theme.font_small)
                         .color(color),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
         },
     );
@@ -1584,18 +1584,15 @@ fn render_task_menu(
     }
     if ui.button("将任务参数覆盖到参数面板").clicked() {
         // 3FUI：仅单选且任务有预设时生效，其余静默返回（菜单项始终可点）。
-        if selected.len() == 1 {
-            if let Some(id) = selected.first() {
-                if let Some(preset_json) = snapshot.presets.get(id) {
-                    if let Ok(preset) =
-                        serde_json::from_str::<ffmpegfreeui_rs_core::preset::PresetV6>(preset_json)
-                    {
-                        state.preset = preset;
-                        state.selected_preset_name = None;
-                        state.preset_modified = true;
-                    }
-                }
-            }
+        if selected.len() == 1
+            && let Some(id) = selected.first()
+            && let Some(preset_json) = snapshot.presets.get(id)
+            && let Ok(preset) =
+                serde_json::from_str::<ffmpegfreeui_rs_core::preset::PresetV6>(preset_json)
+        {
+            state.preset = preset;
+            state.selected_preset_name = None;
+            state.preset_modified = true;
         }
         ui.close();
     }
@@ -1712,15 +1709,9 @@ pub const QUEUE_CELL_PADDING_RIGHT: f32 = 4.0;
 /// （见 `crate::pages::prepare`）。
 /// 本文件只负责队列页的表头带，具体绘制见 [`render_table`]。
 pub const QUEUE_HEADER_SEPARATOR_WIDTH: f32 = 2.0;
-/// 列间拖动参考线（egui_extras resize handle）相对**列右缘**的偏移 = 列间距的一半。
+/// 内部列宽拖动边界相对**列右缘**的偏移 = 列间距的一半（两列间隙正中）。
 ///
-/// egui_extras `Table::body` 的 x 游标从 `列左缘 - item_spacing/2` 起算，每列推进
-/// `width + item_spacing` 后把 resize 手柄放在该 x 上，所以手柄（悬停时显示的竖线）
-/// 恒在 `列右缘 + item_spacing/2` = 两列间隙的正中。表头 2px 分隔线必须画在这个中心，
-/// 否则用户看到的「拖动手柄竖线」与「表头边框线」错位（用户问题 2）。
-///
-/// 旧实现把分隔线画在 `[cell.right() - 2, cell.right()]`（中心 = 右缘 - 1），
-/// 与参考线相差 `1 + item_spacing/2` = 5px。
+/// 表头 2px 分隔线与共享手柄状态机都使用该中心，不绘制任何悬停/拖动辅助线。
 pub const QUEUE_HEADER_SEPARATOR_GAP_OFFSET: f32 = QUEUE_COLUMN_SPACING * 0.5;
 /// 框选启动阈值：指针离开起点超过该距离才进入框选（空白区单击不清空选择）。
 pub const QUEUE_BAND_MIN_DRAG: f32 = 3.0;
@@ -1728,6 +1719,8 @@ pub const QUEUE_BAND_MIN_DRAG: f32 = 3.0;
 const QUEUE_COLUMN_WIDTHS_KEY: &str = "ffmpegfreeui-rs-queue-column-widths";
 /// 队列 8 列宽度在 `ui-layout.json` 里的键（与窗口几何共用布局文件，各写各的键）。
 const QUEUE_COLUMN_WIDTHS_LAYOUT_KEY: &str = "queue_column_widths";
+/// 队列表格列布局状态在页面状态中的稳定标识。
+const QUEUE_COLUMN_LAYOUT_ID: &str = "ffmpegfreeui-rs-queue-task-table-layout";
 
 /// 单元格内容矩形：左右各留内边距（表头与数据行共用同一套内边距）。
 ///
@@ -1743,11 +1736,17 @@ pub fn cell_content_rect(cell: egui::Rect) -> egui::Rect {
     )
 }
 
-/// 列间表头分隔线矩形：**中心**落在 egui_extras 拖动参考线上（列间隙正中）。
+/// 给单元格左侧增加内缩（右缘不变），让首列文字/日志按卡片左 gutter 整体右移，
+/// 同时收窄其可用宽；只在首列使用，其它列仍直接走 [`cell_content_rect`]。
+fn inset_cell_left(cell: egui::Rect, left_inset: f32) -> egui::Rect {
+    let inset = left_inset.clamp(0.0, cell.width().max(0.0));
+    egui::Rect::from_min_max(egui::pos2(cell.left() + inset, cell.top()), cell.max)
+}
+
+/// 列间表头分隔线矩形：**中心**落在内部列宽拖动边界上（列间隙正中）。
 ///
-/// `spacing` = `ui.spacing().item_spacing.x`（egui_extras 用的同一个值，通常 8）。
-/// 绘制顺序上这条线在表头背景带之上、`TableBuilder` 之下；参考线由 egui_extras 在
-/// 悬停/拖动时按 `hovered/active.bg_stroke` 画在同一 x 上，两者因此重合。
+/// `spacing` = `ui.spacing().item_spacing.x`（通常 8）。背景带在 `TableBuilder` 之外
+/// 一次绘制；悬停/拖动只改变光标与列宽，不画辅助线。
 #[must_use]
 pub fn header_separator_rect(cell: egui::Rect, spacing: f32) -> egui::Rect {
     let center = cell.right() + spacing * 0.5;
@@ -1758,15 +1757,15 @@ pub fn header_separator_rect(cell: egui::Rect, spacing: f32) -> egui::Rect {
     )
 }
 
-/// 表格最右边界（末列右缘）的表头竖线矩形：贴着表格右缘内侧画。
+/// 表头最右边界（`band.right()`，与界面右缘重合）的竖线矩形：贴着右缘内侧画。
 ///
-/// 末列右缘不可拖（以窗口为界，见 [`render_table`] 的 `Column::resizable(false)`），
-/// 因此这里没有 egui_extras 参考线需要对齐，保留为表格右边框。
+/// 第 8 列单元格只到滚动条槽之前；表头右侧视觉边框仍锚定表头背景带右缘（界面右缘），
+/// 且只注册内部 N-1 条拖动手柄，末列右边框不可拖。
 #[must_use]
-pub fn header_trailing_edge_rect(cell: egui::Rect) -> egui::Rect {
+pub fn header_trailing_edge_rect(band: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_max(
-        egui::pos2(cell.right() - QUEUE_HEADER_SEPARATOR_WIDTH, cell.top()),
-        egui::pos2(cell.right(), cell.bottom()),
+        egui::pos2(band.right() - QUEUE_HEADER_SEPARATOR_WIDTH, band.top()),
+        egui::pos2(band.right(), band.bottom()),
     )
 }
 
@@ -1802,10 +1801,10 @@ pub fn queue_load_column_widths(
     ctx: &egui::Context,
     root: Option<&std::path::Path>,
 ) -> Option<[f32; 8]> {
-    if let Some(root) = root {
-        if let Some(widths) = load_column_widths_from_layout(root) {
-            return Some(widths);
-        }
+    if let Some(root) = root
+        && let Some(widths) = load_column_widths_from_layout(root)
+    {
+        return Some(widths);
     }
     ctx.data(|data| data.get_temp::<[f32; 8]>(egui::Id::unique(QUEUE_COLUMN_WIDTHS_KEY)))
 }
@@ -1902,81 +1901,39 @@ pub fn band_selection(
     selection
 }
 
-/// 按可用宽度自适应 8 列宽度（窄列显示修复）。
-///
-/// 原实现固定 `initial/at_least` 合计 880pt，150% 档有效宽约 1067pt、内容区仅约 860pt，
-/// 且 `TableBuilder` 无横向滚动，第 8 列被窗口右缘裁切。这里把列宽压到
-/// `可用宽 - 7×列距` 内：宽屏保持基准宽（余量给末列），窄屏在基准/最小之间线性收缩，
-/// 极窄时按最小宽等比收缩；返回的各列宽 + 间隙恒不超过可用宽，因此不再裁切。
-#[must_use]
-pub fn queue_column_widths(available_width: f32) -> [f32; 8] {
-    let usable = (available_width - QUEUE_COLUMN_SPACING * 7.0).max(0.0);
-    let base_total: f32 = QUEUE_COLUMN_BASE_WIDTHS.iter().sum();
-    let min_total: f32 = QUEUE_COLUMN_MIN_WIDTHS.iter().sum();
-    let mut widths = QUEUE_COLUMN_BASE_WIDTHS;
-    if usable >= base_total {
-        // 100% 宽屏：维持基准列宽，余量给末列（与旧 `Column::remainder` 行为一致）。
-        widths[7] += usable - base_total;
-    } else if usable >= min_total {
-        let t = (usable - min_total) / (base_total - min_total);
-        for (width, (base, min)) in widths.iter_mut().zip(
-            QUEUE_COLUMN_BASE_WIDTHS
-                .iter()
-                .zip(QUEUE_COLUMN_MIN_WIDTHS.iter()),
-        ) {
-            *width = min + (base - min) * t;
-        }
-    } else if min_total > 0.0 {
-        let scale = usable / min_total;
-        for (width, min) in widths.iter_mut().zip(QUEUE_COLUMN_MIN_WIDTHS.iter()) {
-            *width = min * scale;
-        }
-    }
-    widths
+/// 队列 8 列的布局约束：前 7 列保持基准/最小宽，第 8 列吃剩余空间。
+fn queue_column_specs() -> [ColumnSpec; 8] {
+    std::array::from_fn(|index| ColumnSpec {
+        preferred: QUEUE_COLUMN_BASE_WIDTHS[index],
+        min: QUEUE_COLUMN_MIN_WIDTHS[index],
+        max: f32::INFINITY,
+        grow: index == 7,
+    })
 }
 
-/// 按「已保存列宽」初始化 8 列宽度；`saved = None` 时与 [`queue_column_widths`] 完全一致
-/// （默认列宽 200/70/80/80/150/80/100/末列剩余 不变）。
+fn queue_widths_from(preferred: &[f32; 8], available_width: f32) -> [f32; 8] {
+    let specs = queue_column_specs();
+    let widths =
+        crate::table_layout::solve_widths(preferred, &specs, available_width, QUEUE_COLUMN_SPACING);
+    let mut result = [0.0f32; 8];
+    result.copy_from_slice(&widths);
+    result
+}
+
+/// 按可用宽度自适应 8 列宽度：宽屏保持基准宽（余量给末列），窄屏在基准/最小之间
+/// 按可压缩量比例收缩，极窄时按最小宽等比收缩；各列宽 + 间隙恒等于表格内容宽。
+#[must_use]
+pub fn queue_column_widths(available_width: f32) -> [f32; 8] {
+    queue_widths_from(&QUEUE_COLUMN_BASE_WIDTHS, available_width)
+}
+
+/// 按「已保存列宽」初始化 8 列宽度；`saved = None` 时与 [`queue_column_widths`] 完全一致。
 ///
-/// 规则（末列宽度恒 = 其余列用剩的空间，与表格里 `Column::remainder()` 一致）：
-/// 1. 每列不低于「最小宽与自适应宽取小」（极窄窗下自适应宽已低于最小宽）；
-/// 2. 前 7 列总和不超出 `可用宽 - 7×列距 - 末列下限`，超出时按各列可压缩量等比压缩；
-/// 3. 末列 = 剩余空间，因此表格总宽恒等于可用宽（窗口变窄时不裁切第 8 列）；
-/// 4. 可用宽连各列下限都放不下时回退 [`queue_column_widths`] 的等比缩放。
+/// 保存值先夹紧到各列最小/最大宽；超出可用宽时按可压缩量比例收缩到下限，仍不足则
+/// 等比压缩全部列；未超出时末列吸收剩余空间，因此总宽恒等于表格内容宽。
 #[must_use]
 pub fn queue_column_widths_with_saved(available_width: f32, saved: Option<[f32; 8]>) -> [f32; 8] {
-    let Some(saved) = saved else {
-        return queue_column_widths(available_width);
-    };
-    let baseline = queue_column_widths(available_width);
-    let usable = (available_width - QUEUE_COLUMN_SPACING * 7.0).max(0.0);
-    let mut floors = [0.0f32; 8];
-    let mut total_floors = 0.0;
-    for index in 0..8 {
-        floors[index] = QUEUE_COLUMN_MIN_WIDTHS[index].min(baseline[index]);
-        total_floors += floors[index];
-    }
-    if usable <= 0.0 || usable < total_floors {
-        // 极窄窗：保存值没有意义，回退自适应等比缩放（保证不裁切）。
-        return baseline;
-    }
-    let mut widths = saved;
-    for (width, floor) in widths.iter_mut().zip(floors.iter()) {
-        *width = width.max(*floor);
-    }
-    // 前 7 列必须给末列留出下限空间（末列是 `Column::remainder()`，宽度由剩余空间决定）。
-    let leading: f32 = widths[..7].iter().sum();
-    let leading_floor: f32 = floors[..7].iter().sum();
-    let room = (usable - floors[7]).max(leading_floor);
-    if leading > room {
-        let compressible = (leading - leading_floor).max(f32::EPSILON);
-        let ratio = ((leading - room) / compressible).clamp(0.0, 1.0);
-        for index in 0..7 {
-            widths[index] -= (widths[index] - floors[index]) * ratio;
-        }
-    }
-    widths[7] = (usable - widths[..7].iter().sum::<f32>()).max(floors[7]);
-    widths
+    queue_widths_from(&saved.unwrap_or(QUEUE_COLUMN_BASE_WIDTHS), available_width)
 }
 
 /// 8 列任务表格（动态行高、选择、内联编辑、双击、右键、拖动排序）。
@@ -2071,101 +2028,83 @@ fn render_table(
         let kb_active = page
             .kb_focused_id
             .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
-        if let (true, Some(row)) = (kb_active, page.kb_focused_row) {
-            if row < ids.len() {
-                if modifiers.alt {
-                    let up = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)
-                    });
-                    let down = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
-                    });
-                    if up || down {
-                        if let Some(order) =
-                            move_selection(&snapshot.tasks, &selected, if up { -1 } else { 1 })
-                        {
-                            pending.command(QueueUiCommand::ReorderAll(order));
-                        }
-                    }
-                } else if modifiers.command {
-                    // Ctrl+A：全选（表格持有焦点时由这里接管；全局快捷键只在无焦点时生效）。
-                    if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::A))
-                    {
-                        selected = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
-                    }
-                } else if !modifiers.any() {
-                    if let Some(action) =
-                        ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
-                    {
-                        if let Some(target) = widgets::list_nav_target(ids.len(), Some(row), action)
-                        {
-                            selected = HashSet::from([ids[target].clone()]);
-                            anchor = Some(ids[target].clone());
-                            page.kb_pending_focus = Some(target);
-                            let already_visible = page
-                                .kb_visible
-                                .is_some_and(|(first, last)| (first..=last).contains(&target));
-                            if !already_visible {
-                                kb_scroll_to = Some(target);
-                            }
-                        }
-                        ui.ctx()
-                            .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                    }
-                    // Enter/Space/Delete 与无焦点时的队列快捷键同义；在创建行之前消费，避免
-                    // egui 对焦点单元格的假点击先把多选收敛成单选。
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    }) {
-                        if let Some(command) =
-                            shortcut_command(QueueShortcut::Enter, &selected, &snapshot.tasks)
-                        {
-                            pending.command(command);
-                        }
-                    }
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-                    }) {
-                        if let Some(command) =
-                            shortcut_command(QueueShortcut::Space, &selected, &snapshot.tasks)
-                        {
-                            pending.command(command);
-                        }
-                    }
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                    }) {
-                        if let Some(command) =
-                            shortcut_command(QueueShortcut::Delete, &selected, &snapshot.tasks)
-                        {
-                            pending.command(command);
-                        }
-                    }
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
-                    }) {
-                        page.kb_menu_row = Some(row);
-                        page.kb_menu_open = true;
-                    }
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    }) {
-                        if let Some(id) = page.kb_focused_id {
-                            ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
-                        }
-                        page.kb_focused_row = None;
-                        page.kb_focused_id = None;
-                        page.kb_menu_row = None;
-                        page.kb_menu_open = false;
-                    }
-                } else if modifiers.shift
-                    && ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
-                    })
+        if let (true, Some(row)) = (kb_active, page.kb_focused_row)
+            && row < ids.len()
+        {
+            if modifiers.alt {
+                let up = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+                let down = ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                });
+                if (up || down)
+                    && let Some(order) =
+                        move_selection(&snapshot.tasks, &selected, if up { -1 } else { 1 })
                 {
+                    pending.command(QueueUiCommand::ReorderAll(order));
+                }
+            } else if modifiers.command {
+                // Ctrl+A：全选（表格持有焦点时由这里接管；全局快捷键只在无焦点时生效）。
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
+                    selected = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
+                }
+            } else if !modifiers.any() {
+                if let Some(action) =
+                    ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
+                {
+                    if let Some(target) = widgets::list_nav_target(ids.len(), Some(row), action) {
+                        selected = HashSet::from([ids[target].clone()]);
+                        anchor = Some(ids[target].clone());
+                        page.kb_pending_focus = Some(target);
+                        let already_visible = page
+                            .kb_visible
+                            .is_some_and(|(first, last)| (first..=last).contains(&target));
+                        if !already_visible {
+                            kb_scroll_to = Some(target);
+                        }
+                    }
+                    ui.ctx()
+                        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                }
+                // Enter/Space/Delete 与无焦点时的队列快捷键同义；在创建行之前消费，避免
+                // egui 对焦点单元格的假点击先把多选收敛成单选。
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    && let Some(command) =
+                        shortcut_command(QueueShortcut::Enter, &selected, &snapshot.tasks)
+                {
+                    pending.command(command);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+                    && let Some(command) =
+                        shortcut_command(QueueShortcut::Space, &selected, &snapshot.tasks)
+                {
+                    pending.command(command);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+                    && let Some(command) =
+                        shortcut_command(QueueShortcut::Delete, &selected, &snapshot.tasks)
+                {
+                    pending.command(command);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)) {
                     page.kb_menu_row = Some(row);
                     page.kb_menu_open = true;
                 }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    if let Some(id) = page.kb_focused_id {
+                        ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
+                    }
+                    page.kb_focused_row = None;
+                    page.kb_focused_id = None;
+                    page.kb_menu_row = None;
+                    page.kb_menu_open = false;
+                }
+            } else if modifiers.shift
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+            {
+                page.kb_menu_row = Some(row);
+                page.kb_menu_open = true;
             }
         }
     }
@@ -2183,25 +2122,48 @@ fn render_table(
         visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
         // 不再调用 `row.set_selected`：egui_extras 只画零圆角、外扩 3px 填满列间隙的整行
         // 矩形（v0.10.4 做法，已按 3FUI 官方截图作废），其 `selection.*` 覆盖也不再需要。
-        // 可拖动列宽时 egui_extras 在每个分隔线上画一条贯穿整表的竖线（取
-        // `noninteractive.bg_stroke`）；这里静默常态线，只保留悬停/拖动时的强调线，
-        // 列分隔线由表头自己画（3FUI：分隔线只在表头高度内）。
+        // 列宽拖动由共享表头手柄接管（egui_extras 不再 resizable），不画辅助线；
+        // 同时静默表格交互描边，确保悬停/拖动时不会出现强调色竖线。
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.accent);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
     }
-    // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先扣除其占位。
-    // `table_area.right()` 是队列表格/界面右缘：表头背景带与底线一直铺到这里
-    // （含滚动条占位），不再在末列右缘与界面右缘之间露出页面底色。
+    // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先按 egui_extras 的同一口径
+    // 扣除 `scroll.allocated_width()`（本主题 bar 8 + inner margin 2 = 10px，不是仅 8px），
+    // 否则计划列宽、首帧推定 band_cells 与真实 remainder 末列会相差 2px。
+    // `table_area.right()` 是队列表格/界面右缘：表头背景带与底线一直铺到这里，
+    // 最后的竖线由下面的 `header_trailing_edge_rect(band)` 锚定在这个右缘。
     let table_area = ui.available_rect_before_wrap();
-    let table_width = (table_area.width() - theme.scrollbar_width).max(1.0);
+    let scroll_reserve = ui.spacing().scroll.allocated_width();
+    let table_width = (table_area.width() - scroll_reserve).max(1.0);
+    // 卡片左右 gutter 统一使用稳定的滚动槽预留宽；首列标题/名称/日志同步内缩同一值，
+    // 保证文字左 padding 仍从「卡片左缘 + 8px」起算，不依赖窗口宽度硬编码。
+    let row_side_inset = scroll_reserve.max(0.0);
     let ui_spacing_x = ui.spacing().item_spacing.x;
-    // 启动/窗口宽变化时用已保存的列宽初始化（默认值不变：无保存值时 = 自适应基准宽）。
+    // 启动/窗口宽变化时用已保存的列宽初始化（无保存值时 = 自适应基准宽）；
+    // 拖动中沿用当前列宽，释放提交后写回 ui-layout.json。
+    let specs = queue_column_specs();
     let saved_widths = queue_load_column_widths(&ctx, page.data_root.as_deref());
-    let column_widths = queue_column_widths_with_saved(table_width, saved_widths);
+    let preferred_widths = saved_widths.unwrap_or(QUEUE_COLUMN_BASE_WIDTHS);
+    let layout_id = egui::Id::unique(QUEUE_COLUMN_LAYOUT_ID);
+    let widths_vec = page.column_layout.widths_for_preferred(
+        &specs,
+        &preferred_widths,
+        table_width,
+        ui_spacing_x,
+    );
+    let mut column_widths = [0.0_f32; 8];
+    column_widths.copy_from_slice(&widths_vec);
     let width_changed = page
         .table_width
         .is_none_or(|width| (width - table_width).abs() > 0.5);
+    let band_width_changed = width_changed
+        || page.table_column_rects.len() != 8
+        || page
+            .table_column_rects
+            .iter()
+            .zip(column_widths.iter())
+            .any(|(rect, width)| (rect.width() - *width).abs() > 0.5);
 
     // ---- 表头背景带（整表一次绘制，在 TableBuilder 之外）----
     //
@@ -2216,15 +2178,15 @@ fn render_table(
         &page.table_column_rects,
         band_left,
         band_top,
-        width_changed,
+        band_width_changed,
         &column_widths,
         ui_spacing_x,
         theme.table_header_height,
     );
-    // 表头背景带右缘 = 界面右缘（`table_area.right()`）。末列 `Column::remainder()` 的列
-    // 矩形止于滚动条占位之前（末列右缘），表头带/底线继续铺满滚动条占位到界面右缘，
-    // 与 3FUI 官方表头底线越过末列分隔线一致；底下的 `painter.hline(band.x_range(), ..)`
-    // 同步延伸，因此右侧不再露出 `theme.bg` 页面底色缝。
+    // 表头背景带右缘 = 界面右缘（`table_area.right()`）。末列单元格止于滚动条槽之前，
+    // 但表头作为一整条带继续铺到界面右缘；末列右边框画在 band
+    // 右缘内侧最后 2px，边框右侧不再有残余表头填色（不会出现视觉上的第 9 格）。
+    // 底线随 `band.x_range()` 连续铺到界面右缘。
     let band_right = table_area
         .right()
         .max(band_cells.last().map_or(f32::MIN, |cell| cell.right()))
@@ -2237,10 +2199,11 @@ fn render_table(
         let painter = ui.painter();
         painter.rect_filled(band, egui::CornerRadius::ZERO, theme.table_header_bg);
         for (index, cell) in band_cells.iter().enumerate() {
-            // 列间 7 条分隔线画在「列间隙正中」= egui_extras 拖动参考线的 x，两者重合
-            // （[`header_separator_rect`]）；末列右缘是表格边界、不可拖，保留为右边框。
+            // 列间 7 条分隔线画在「列间隙正中」= 共享列宽手柄的边界 x
+            // （[`header_separator_rect`]）；最后一条是末列右边框，锚定 band.right()，
+            // 不注册手柄，也不会在滚动条槽左侧提前结束。
             let separator = if index + 1 == band_cells.len() {
-                header_trailing_edge_rect(*cell)
+                header_trailing_edge_rect(band)
             } else {
                 header_separator_rect(*cell, ui_spacing_x)
             };
@@ -2265,39 +2228,17 @@ fn render_table(
         // 避免 8 列/行都成为 Tab 停靠点，也避免鼠标点击把焦点落到首列单元格上画蓝框。
         .sense(egui::Sense::CLICK | egui::Sense::DRAG)
         .striped(false)
-        .resizable(true)
+        .resizable(false)
         .vscroll(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .auto_shrink([false, false]);
-    // 列宽在会话内可拖动（egui_extras 把拖动后的宽度存进表格状态）。窗口宽变化时
-    // 重置并重新按「已保存列宽 → 自适应」初始化：保存值会被压进新可用宽
-    // （[`queue_column_widths_with_saved`]），所以窄窗仍不裁切第 8 列；
-    // 拖动本身不改变可用宽，所以不会打断正在进行的拖动。
+    // 列宽全部由共享布局求解并以 exact 宽渲染；egui_extras 不接管任何 resize。
     if width_changed {
         table.reset();
         page.table_width = Some(table_width);
     }
-    for (index, width) in column_widths.iter().enumerate() {
-        // `at_least` 取「自适应宽与最小宽的最小值」：极窄窗下自适应宽可能已低于
-        // 最小宽，此时不能把列重新撑回去（否则会溢出错位）。
-        let min_width = QUEUE_COLUMN_MIN_WIDTHS[index].min(*width);
-        let is_last = index + 1 == column_widths.len();
-        let column = if is_last {
-            // 末列：吃掉其余列用剩的空间（`remainder`），因此表格右缘恒等于可用宽
-            // ——「以窗口为界」。末列右缘 = 表格右边界，不可拖：egui_extras 只在
-            // 每列**右缘**放 resize 手柄，末列 `resizable(false)` 正好禁掉最右边界；
-            // 最左边界（首列左缘）本就没有手柄（手柄从第一列右缘才开始），天然不可拖。
-            Column::remainder()
-                .at_least(min_width)
-                .clip(true)
-                .resizable(false)
-        } else {
-            Column::initial(*width)
-                .at_least(min_width)
-                .clip(true)
-                .resizable(true)
-        };
-        table = table.column(column);
+    for width in &column_widths {
+        table = table.column(Column::exact(*width).clip(true).resizable(false));
     }
     if let Some(row) = kb_scroll_to {
         // 键盘导航目标行不在上一帧可见区：先滚到该行，下一帧渲染后再聚焦。
@@ -2314,15 +2255,20 @@ fn render_table(
             "比特率",
             "剩余/已用",
         ];
-        for title in TITLES.iter() {
+        for (index, title) in TITLES.iter().enumerate() {
             header.col(|ui| {
                 let cell = ui.max_rect();
                 column_rects.push(cell);
+                let content_cell = if index == 0 {
+                    inset_cell_left(cell, row_side_inset)
+                } else {
+                    cell
+                };
                 // 背景带/分隔线/底线已在 TableBuilder 之外整表画过一次（R1），
                 // 单元格内只排文字：用与数据行同一套内边距，主行带内左对齐 + 垂直居中。
                 ui.scope_builder(
                     egui::UiBuilder::new()
-                        .max_rect(cell_content_rect(cell))
+                        .max_rect(cell_content_rect(content_cell))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.add(
@@ -2331,7 +2277,8 @@ fn render_table(
                                     .size(theme.font_small)
                                     .color(theme.table_header_text),
                             )
-                            .truncate(),
+                            .truncate()
+                            .selectable(false),
                         );
                     },
                 );
@@ -2359,6 +2306,7 @@ fn render_table(
                 egui::Id::unique(("ffmpegfreeui-rs-queue-row-focus", task.id.as_str()));
             let hovered = page.hovered_task.as_deref() == Some(task.id.as_str());
             let mut row_focus: Option<egui::Response> = None;
+            let mut row_pointer: Option<egui::Response> = None;
 
             // 任务名称（可内联编辑；下方显示最新原始日志行）。
             //
@@ -2366,16 +2314,14 @@ fn render_table(
             // 名称文字下方新增的底部空间里：日志行不再决定名称首行的位置。
             row.col(|ui| {
                 let cell = ui.max_rect();
-                // 3FUI 官方选中行是带圆角的浅色块（不画内框/列框、不铺满列间隙）：
-                // 行矩形 = 首列左缘到本帧表头末列右缘（= 表格末列边界），纵向 = 整行矩形。
+                // 3FUI 式选中/悬停卡片：带圆角、不画内框/列框、不铺满列间隙。
+                // 左右统一按稳定的滚动槽预留宽 `row_side_inset` 内缩，互相对称；
+                // 首列文字/日志随后在卡片左缘基础上再留 8px 单元格内边距。
+                let row_left = cell.left() + row_side_inset;
+                let row_right = (table_area.right() - row_side_inset).max(row_left);
                 let row_rect = egui::Rect::from_min_max(
-                    egui::pos2(cell.left(), cell.top()),
-                    egui::pos2(
-                        column_rects
-                            .last()
-                            .map_or(cell.right(), |rect| rect.right()),
-                        cell.bottom(),
-                    ),
+                    egui::pos2(row_left, cell.top()),
+                    egui::pos2(row_right, cell.bottom()),
                 );
                 let highlight = if is_selected {
                     Some(theme.table_row_selected)
@@ -2399,46 +2345,81 @@ fn render_table(
                     row_focus_id,
                     egui::Sense::focusable_noninteractive(),
                 ));
-                let editing = name_editing.as_deref() == Some(task.id.as_str());
-                if editing {
-                    let (name_bottom, lost_focus) = cell_main_line(theme, ui, |ui| {
-                        let response = ui.add_sized(
-                            egui::vec2(ui.available_width().max(80.0), theme.control_height),
-                            egui::TextEdit::singleline(&mut name_buffer),
-                        );
-                        if !response.has_focus() {
-                            response.request_focus();
-                        }
-                        (response.rect.bottom(), response.lost_focus())
-                    });
-                    render_task_bottom_line(ui, theme, task, name_bottom + 1.0, show_latest_log);
-                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-                    if escape {
-                        name_editing = None;
-                        name_buffer.clear();
-                    } else if enter || lost_focus {
-                        // 3FUI `AfterLabelEdit`：原样写回，允许空名（展示回退输入文件名）。
-                        if name_buffer != task.name {
-                            pending.command(QueueUiCommand::Rename {
-                                id: task.id.clone(),
-                                name: name_buffer.clone(),
+                // 列间隙没有单元格子控件承载点击/拖动：补一个整行宽透明交互层，
+                // 只负责表体分隔线附近也归属整行（列宽拖动只在表头注册手柄）。
+                row_pointer = Some(ui.interact(
+                    row_rect,
+                    egui::Id::unique(("ffmpegfreeui-rs-queue-row-pointer", task.id.as_str())),
+                    egui::Sense::CLICK | egui::Sense::DRAG,
+                ));
+                // 首列名称/编辑框/最新日志统一在左侧内缩 `row_side_inset` 的单元格 scope
+                // 内绘制；`cell_content_rect` 再补 8px，使内容左缘 = 卡片左缘 + 8px，
+                // 文字和日志墨迹都不会落进卡片外的 gutter。
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(inset_cell_left(cell, row_side_inset))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        let editing = name_editing.as_deref() == Some(task.id.as_str());
+                        if editing {
+                            let (name_bottom, lost_focus) = cell_main_line(theme, ui, |ui| {
+                                let response = ui.add_sized(
+                                    egui::vec2(
+                                        ui.available_width().max(80.0),
+                                        theme.control_height,
+                                    ),
+                                    egui::TextEdit::singleline(&mut name_buffer),
+                                );
+                                if !response.has_focus() {
+                                    response.request_focus();
+                                }
+                                (response.rect.bottom(), response.lost_focus())
                             });
+                            render_task_bottom_line(
+                                ui,
+                                theme,
+                                task,
+                                name_bottom + 1.0,
+                                show_latest_log,
+                            );
+                            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                            if escape {
+                                name_editing = None;
+                                name_buffer.clear();
+                            } else if enter || lost_focus {
+                                // 3FUI `AfterLabelEdit`：原样写回，允许空名（展示回退输入文件名）。
+                                if name_buffer != task.name {
+                                    pending.command(QueueUiCommand::Rename {
+                                        id: task.id.clone(),
+                                        name: name_buffer.clone(),
+                                    });
+                                }
+                                name_editing = None;
+                                name_buffer.clear();
+                            }
+                        } else {
+                            let name_bottom = cell_main_line(theme, ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&task.name).color(row_color),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                )
+                                .rect
+                                .bottom()
+                            });
+                            render_task_bottom_line(
+                                ui,
+                                theme,
+                                task,
+                                name_bottom + 1.0,
+                                show_latest_log,
+                            );
                         }
-                        name_editing = None;
-                        name_buffer.clear();
-                    }
-                } else {
-                    let name_bottom = cell_main_line(theme, ui, |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&task.name).color(row_color))
-                                .truncate(),
-                        )
-                        .rect
-                        .bottom()
-                    });
-                    render_task_bottom_line(ui, theme, task, name_bottom + 1.0, show_latest_log);
-                }
+                    },
+                );
             });
 
             // 状态。
@@ -2460,7 +2441,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2479,7 +2461,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2493,7 +2476,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2508,7 +2492,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(size_color(*theme, task, row_color, estimate_over)),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2522,7 +2507,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2536,7 +2522,8 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -2550,13 +2537,15 @@ fn render_table(
                                 .size(theme.font_small)
                                 .color(row_color),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
 
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
-            let response = row.response();
+            let row_pointer = row_pointer.expect("名称列应创建整行透明交互层");
+            let response = row.response().union(row_pointer);
             row_rects.push(response.rect);
             // 悬停态记录给下一帧自绘行高亮卡片用（与 egui_extras 的悬停判定同一滞后节奏）。
             // 只覆盖命中的行：未被悬停的行不能把已命中的 id 清掉。
@@ -2646,6 +2635,21 @@ fn render_table(
         });
     });
     *ui.visuals_mut() = saved_visuals;
+    // 表头内部 N-1 条分隔线手柄：仅表头内起拖、可离开表头继续、释放提交一次；
+    // 窗口宽变化只由布局求解归一化，不在这里落盘。
+    let resize = crate::table_layout::handle_header_resize(
+        ui,
+        layout_id,
+        &mut page.column_layout,
+        &specs,
+        band,
+        ui_spacing_x,
+    );
+    if let Some(committed) = resize.committed
+        && let Ok(widths) = <[f32; 8]>::try_from(committed)
+    {
+        queue_store_column_widths(&ctx, page.data_root.as_deref(), widths);
+    }
 
     // 跨帧保存键盘焦点状态（下一帧在创建行之前消费按键）。
     page.kb_focused_row = kb_focused_row;
@@ -2660,41 +2664,38 @@ fn render_table(
 
     // 拖动插入指示线 + 释放时排序（前景层绘制，避免被表格裁剪）。
     if let Some(drag_id) = &dragging {
-        if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
-            if let Some(target) = row_rects
+        if let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+            && let Some(target) = row_rects
                 .iter()
                 .position(|rect| rect.y_range().contains(pointer.y))
-            {
-                let rect = row_rects[target];
-                let y = if pointer.y < rect.center().y {
-                    rect.top()
-                } else {
-                    rect.bottom()
-                };
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::unique("queue-drag-insert-line"),
-                ));
-                painter.hline(rect.x_range(), y, egui::Stroke::new(2.0, theme.accent));
-            }
+        {
+            let rect = row_rects[target];
+            let y = if pointer.y < rect.center().y {
+                rect.top()
+            } else {
+                rect.bottom()
+            };
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("queue-drag-insert-line"),
+            ));
+            painter.hline(rect.x_range(), y, egui::Stroke::new(2.0, theme.accent));
         }
         if ui.input(|input| input.pointer.any_released()) {
-            if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
-                if let Some(target) = row_rects
+            if let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+                && let Some(target) = row_rects
                     .iter()
                     .position(|rect| rect.y_range().contains(pointer.y))
-                {
-                    if let Some(from) = ids.iter().position(|id| id == drag_id) {
-                        let mut order = ids.clone();
-                        let moved = order.remove(from);
-                        order.insert(target.min(order.len()), moved);
-                        if reorder_preserves_locked_positions(&snapshot.tasks, &order) {
-                            pending.command(QueueUiCommand::ReorderAll(order));
-                        } else {
-                            // 3FUI `ItemOrderChanged`：失败提示并刷新整表。
-                            pending.prompt = Some("运行中的任务不能排序".to_owned());
-                        }
-                    }
+                && let Some(from) = ids.iter().position(|id| id == drag_id)
+            {
+                let mut order = ids.clone();
+                let moved = order.remove(from);
+                order.insert(target.min(order.len()), moved);
+                if reorder_preserves_locked_positions(&snapshot.tasks, &order) {
+                    pending.command(QueueUiCommand::ReorderAll(order));
+                } else {
+                    // 3FUI `ItemOrderChanged`：失败提示并刷新整表。
+                    pending.prompt = Some("运行中的任务不能排序".to_owned());
                 }
             }
             dragging = None;
@@ -2715,27 +2716,6 @@ fn render_table(
         );
     }
     page.table_rect = Some(ui.max_rect());
-    // ---- 列宽持久化（用户第 4 项）----
-    //
-    // 取本帧**实际渲染**出的 8 列宽（表头单元格 rect），与上一帧比较：
-    // - 任一列变化 > 0.5px（用户拖动分隔线）→ 记为待落盘；
-    // - 指针松开后写一次（拖动中不逐帧写设置文件）；窗口宽变化帧（自适应/重置）
-    //   不落盘，避免把「窗口缩放后的自适应宽」误存成用户偏好。
-    if let Some(actual) = column_widths_from_rects(&column_rects) {
-        let changed = page
-            .last_column_widths
-            .is_none_or(|previous| column_widths_changed(&previous, &actual));
-        // 首帧与窗口宽变化帧只记录基准，不落盘：那时列宽来自自适应，不是用户偏好。
-        if changed && !width_changed && page.last_column_widths.is_some() {
-            page.pending_column_widths = Some(actual);
-        }
-        page.last_column_widths = Some(actual);
-    }
-    if !ui.input(|input| input.pointer.any_down()) {
-        if let Some(widths) = page.pending_column_widths.take() {
-            queue_store_column_widths(&ctx, page.data_root.as_deref(), widths);
-        }
-    }
     page.table_column_rects = column_rects;
     page.table_row_rects = layout_row_rects;
     page.hovered_task = hovered_task_next;
@@ -2793,25 +2773,24 @@ fn update_band_selection(
             input.modifiers,
         )
     });
-    if pressed && band.is_none() {
-        if let Some(pos) = pointer {
-            if body_rect.contains(pos) && !row_rects.iter().any(|rect| rect.contains(pos)) {
-                let base = if modifiers.ctrl || modifiers.command || modifiers.shift {
-                    selected.clone()
-                } else {
-                    HashSet::new()
-                };
-                *band = Some(BandSelect::new(pos, base));
-            }
-        }
+    if pressed
+        && band.is_none()
+        && let Some(pos) = pointer
+        && body_rect.contains(pos)
+        && !row_rects.iter().any(|rect| rect.contains(pos))
+    {
+        let base = if modifiers.ctrl || modifiers.command || modifiers.shift {
+            selected.clone()
+        } else {
+            HashSet::new()
+        };
+        *band = Some(BandSelect::new(pos, base));
     }
     let Some(state) = band.as_mut() else {
         return;
     };
-    if down {
-        if let Some(pos) = pointer {
-            state.update(pos);
-        }
+    if down && let Some(pos) = pointer {
+        state.update(pos);
     }
     if state.moved {
         *selected = band_selection(&state.base, ids, row_rects, state.rect);
@@ -2876,10 +2855,10 @@ fn handle_shortcuts(
         ]
     });
     for (shortcut, pressed) in shortcuts {
-        if pressed {
-            if let Some(command) = shortcut_command(shortcut, &page.selected, &snapshot.tasks) {
-                pending.command(command);
-            }
+        if pressed
+            && let Some(command) = shortcut_command(shortcut, &page.selected, &snapshot.tasks)
+        {
+            pending.command(command);
         }
     }
 }
@@ -2929,15 +2908,15 @@ fn apply_pending(
     snapshot: &QueueUiSnapshot,
     cmd_tx: &Sender<UiCommand>,
 ) {
-    if let Some(text) = pending.copy_text {
-        if !text.trim().is_empty() {
-            ctx.copy_text(text);
-            // 提示带条数（「已复制 N 个任务命令行」），ExFloatingTip 锚定触发按钮。
-            let notice = copy_commands_notice(pending.copy_count.unwrap_or(1));
-            match pending.copy_anchor {
-                Some(anchor) => state.info_at(anchor, notice),
-                None => state.info(notice),
-            }
+    if let Some(text) = pending.copy_text
+        && !text.trim().is_empty()
+    {
+        ctx.copy_text(text);
+        // 提示带条数（「已复制 N 个任务命令行」），ExFloatingTip 锚定触发按钮。
+        let notice = copy_commands_notice(pending.copy_count.unwrap_or(1));
+        match pending.copy_anchor {
+            Some(anchor) => state.info_at(anchor, notice),
+            None => state.info(notice),
         }
     }
     if let Some(message) = pending.prompt {
@@ -4466,6 +4445,8 @@ mod row_alignment_tests {
         text: String,
         /// 绘制起点 x（= Label rect 左边）。
         left: f32,
+        /// 绘制终点 x（= Label 文字右边界）。
+        right: f32,
         /// 绘制起点 y（= Label rect 顶边）。
         top: f32,
         /// 文本底边。
@@ -4489,6 +4470,7 @@ mod row_alignment_tests {
                     out.push(TextProbe {
                         text: text.galley.text().to_owned(),
                         left: text.pos.x,
+                        right: text.pos.x + text.galley.size().x,
                         top: text.pos.y,
                         bottom: text.pos.y + text.galley.size().y,
                         baseline,
@@ -4637,10 +4619,10 @@ mod row_alignment_tests {
             page.band = preset_band.clone();
             let mut events = Vec::new();
             // 第 1 帧把指针移到目标行：egui_extras 第 2 帧按上一帧 response 画悬停底色。
-            if let Some(pos) = pointer {
-                if frame_index == 1 {
-                    events.push(egui::Event::PointerMoved(pos));
-                }
+            if let Some(pos) = pointer
+                && frame_index == 1
+            {
+                events.push(egui::Event::PointerMoved(pos));
             }
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -5230,7 +5212,8 @@ mod row_alignment_tests {
         assert_eq!(first.len(), 2);
     }
 
-    /// 表头文字与 8 列数据文字使用同一左内边距（`列左缘 + 8px`），名称列日志行同步。
+    /// 表头/数据文字沿用 `列左缘 + 8px`；首列额外加与卡片一致的稳定 `side_inset`，
+    /// 使标题、名称首行、最新日志都从卡片左缘 + 8px 起绘（当前 18 + 8 = 26px）。
     #[test]
     fn queue_header_and_cells_use_the_same_left_padding() {
         let theme = Theme::dark();
@@ -5241,6 +5224,17 @@ mod row_alignment_tests {
             None,
             None,
             egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT),
+        );
+        let side_inset = frame
+            .ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width()
+            .max(0.0);
+        assert!(
+            (side_inset - 10.0).abs() <= 0.01,
+            "首列内容应使用与卡片相同的稳定滚动槽 inset=10，实际 {side_inset:.2}"
         );
         let rects = column_rects(&frame.page).to_vec();
         assert_eq!(rects.len(), 8, "队列表格应有 8 列");
@@ -5257,10 +5251,11 @@ mod row_alignment_tests {
         for (index, title) in titles.iter().enumerate() {
             let entry = probe(&frame.probes, title);
             // R2：字面量 8px（不用 token，token 改 0 时本断言必须失败）。
-            let expected = rects[index].left() + 8.0;
+            let first_column_inset = if index == 0 { side_inset } else { 0.0 };
+            let expected = rects[index].left() + first_column_inset + 8.0;
             assert!(
                 (entry.left - expected).abs() <= 0.5,
-                "表头「{title}」左缘 {:.2} 应为列左缘 + 8 = {expected:.2}",
+                "表头「{title}」左缘 {:.2} 应为列左缘 + 首列 inset + 8 = {expected:.2}",
                 entry.left
             );
         }
@@ -5279,22 +5274,23 @@ mod row_alignment_tests {
             let entry = probe(&frame.probes, text);
             // 状态列先画状态圆点（在内边距内）再 `add_space(8)`，文字额外右移 8px。
             let inner_offset = if index == 1 { 8.0 } else { 0.0 };
-            let expected = rects[index].left() + 8.0 + inner_offset;
+            let first_column_inset = if index == 0 { side_inset } else { 0.0 };
+            let expected = rects[index].left() + first_column_inset + 8.0 + inner_offset;
             assert!(
                 (entry.left - expected).abs() <= 0.5,
-                "第 {index} 列「{text}」左缘 {:.2} 应为列左缘 + 8 (+{inner_offset}) = {expected:.2}（文字贴边回归）",
+                "第 {index} 列「{text}」左缘 {:.2} 应为列左缘 + 首列 inset + 8 (+{inner_offset}) = {expected:.2}（文字贴边回归）",
                 entry.left
             );
             assert!(
-                entry.left >= rects[index].left() + 8.0 - 0.5,
+                entry.left >= rects[index].left() + first_column_inset + 8.0 - 0.5,
                 "第 {index} 列文字不得贴住单元格左缘"
             );
         }
         // 名称列下方的最新日志行同样带内边距。
         let log = probe(&frame.probes, LOG_RUNNING);
         assert!(
-            (log.left - (rects[0].left() + 8.0)).abs() <= 0.5,
-            "日志行左缘 {:.2} 应与名称列左内边距（8px）一致",
+            (log.left - (rects[0].left() + side_inset + 8.0)).abs() <= 0.5,
+            "日志行左缘 {:.2} 应与名称列卡片左缘 + 8px 内边距一致",
             log.left
         );
     }
@@ -5348,6 +5344,11 @@ mod row_alignment_tests {
     fn queue_default_column_widths_and_drag_resize() {
         let theme = Theme::dark();
         let ctx = harness_context(&theme);
+        let scroll_reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
         let snapshot = scenario_snapshot();
         let mut page = QueuePageState::default();
         let mut textures = HashMap::new();
@@ -5367,12 +5368,11 @@ mod row_alignment_tests {
             .iter()
             .map(|rect| rect.width())
             .collect();
-        let expected = queue_column_widths(wide.x - 16.0 - theme.scrollbar_width);
+        let expected = queue_column_widths(wide.x - 16.0 - scroll_reserve);
         for (index, (width, expected)) in default_widths.iter().zip(expected.iter()).enumerate() {
-            // 末列是 `Column::remainder()`：egui_extras 用自身 `available_width` 取整后分配
-            // 剩余宽（`Sizing::to_lengths` 会 floor），与 `queue_column_widths` 的估算最多
-            // 差 2px；前 7 列仍是精确 initial 宽（容差 1px）。
-            let tolerance = if index == 7 { 2.5 } else { 1.0 };
+            // 末列是 `Column::remainder()`：egui_extras 的 `Sizing::to_lengths` 会 floor，
+            // 与 `queue_column_widths` 的估算最多差 1px；前 7 列仍是精确 initial 宽。
+            let tolerance = if index == 7 { 1.0 } else { 0.5 };
             assert!(
                 (width - expected).abs() <= tolerance,
                 "第 {index} 列默认宽 {width:.2} 与自适应结果 {expected:.2} 不一致（默认列宽回归）"
@@ -5395,18 +5395,18 @@ mod row_alignment_tests {
             .iter()
             .map(|rect| rect.width())
             .collect();
-        let narrow_expected = queue_column_widths(narrow.x - 16.0 - theme.scrollbar_width);
+        let narrow_expected = queue_column_widths(narrow.x - 16.0 - scroll_reserve);
         for (index, (width, expected)) in
             narrow_widths.iter().zip(narrow_expected.iter()).enumerate()
         {
-            // 末列 remainder 同宽屏说明（取整后最多差 2px）。
-            let tolerance = if index == 7 { 2.5 } else { 1.0 };
+            // 末列 remainder 同宽屏说明（取整后最多差 1px）。
+            let tolerance = if index == 7 { 1.0 } else { 0.5 };
             assert!(
                 (width - expected).abs() <= tolerance,
                 "窄窗第 {index} 列宽 {width:.2} 应为自适应结果 {expected:.2}"
             );
         }
-        // 拖动第 1 列分隔线（egui_extras 手柄在列间隙中点）右移 40px。
+        // 拖动第 1 条列间分隔线（列间隙中点）左移 40px：相邻两列一减一增，其余列不变。
         let handle = egui::pos2(
             (narrow_widths[0] + 8.0 + (narrow_widths[0] + 8.0 + QUEUE_COLUMN_SPACING)) * 0.5,
             column_rects(&page)[0].center().y,
@@ -5430,7 +5430,7 @@ mod row_alignment_tests {
             &mut page,
             &mut textures,
             narrow,
-            vec![egui::Event::PointerMoved(handle + egui::vec2(40.0, 0.0))],
+            vec![egui::Event::PointerMoved(handle - egui::vec2(40.0, 0.0))],
         );
         harness_frame(
             &ctx,
@@ -5439,7 +5439,7 @@ mod row_alignment_tests {
             &mut page,
             &mut textures,
             narrow,
-            vec![pointer_release(handle + egui::vec2(40.0, 0.0))],
+            vec![pointer_release(handle - egui::vec2(40.0, 0.0))],
         );
         for _ in 0..2 {
             harness_frame(
@@ -5457,14 +5457,80 @@ mod row_alignment_tests {
             .map(|rect| rect.width())
             .collect();
         assert!(
-            (dragged[0] - (narrow_widths[0] + 40.0)).abs() <= 2.0,
-            "拖动列分隔线 40px 后第 1 列宽应为 {:.2}，实际 {:.2}（列宽拖动未生效）",
-            narrow_widths[0] + 40.0,
+            (dragged[0] - (narrow_widths[0] - 40.0)).abs() <= 2.0,
+            "拖动列分隔线 -40px 后第 1 列宽应为 {:.2}，实际 {:.2}（列宽拖动未生效）",
+            narrow_widths[0] - 40.0,
             dragged[0]
         );
         assert!(
-            (dragged[1] - narrow_widths[1]).abs() <= 2.0,
-            "其它列宽度不应随拖动变化：{dragged:?}"
+            (dragged[1] - (narrow_widths[1] + 40.0)).abs() <= 2.0,
+            "相邻第二列应吸收 +40px：期望 {:.2}，实际 {:.2}",
+            narrow_widths[1] + 40.0,
+            dragged[1]
+        );
+        assert!(
+            dragged[2..]
+                .iter()
+                .zip(narrow_widths[2..].iter())
+                .all(|(actual, expected)| (actual - expected).abs() <= 2.0),
+            "其余六列不应随该边界拖动变化：{dragged:?}"
+        );
+    }
+
+    /// 计划列宽必须扣除 egui_extras 实际使用的 `scroll.allocated_width()`（8+2=10px），
+    /// 不能只扣主题 `bar_width=8`，否则首帧推定表头带与真实 remainder 末列相差 2px。
+    #[test]
+    fn queue_table_width_uses_allocated_scroll_reserve() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        assert!(
+            (reserve - 10.0).abs() <= 0.01,
+            "本主题 solid 滚动条总预留应为 bar 8px + inner margin 2px = 10px，实际 {reserve:.2}"
+        );
+        assert!(
+            (theme.scrollbar_width - 8.0).abs() <= 0.01,
+            "主题滚动条 bar 宽仍是 8px，与总预留不同"
+        );
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let expected = (size.x - 16.0 - reserve).max(1.0);
+        assert_eq!(
+            page.table_width,
+            Some(expected),
+            "计划表格宽应等于界面可用宽减去 egui_extras 的 allocated reserve"
+        );
+        let expected_widths = queue_column_widths(expected);
+        let rects = column_rects(&page);
+        assert_eq!(rects.len(), 8, "队列表格应有 8 列");
+        assert!(
+            (rects[7].width() - expected_widths[7]).abs() <= 1.0,
+            "末列 remainder 宽 {:.2} 应与同一 allocated reserve 下的自适应宽 {:.2} 一致",
+            rects[7].width(),
+            expected_widths[7]
+        );
+        let expected_right = size.x - 8.0 - reserve;
+        assert!(
+            (rects[7].right() - expected_right).abs() <= 0.5,
+            "实际末列右缘 {:.2} 应为界面右缘减 allocated reserve（{expected_right:.2}）",
+            rects[7].right()
         );
     }
 
@@ -5623,12 +5689,37 @@ mod row_alignment_tests {
         assert_ne!(
             cursor_at(&mut page, egui::pos2(rects[0].left() + 1.0, y)),
             egui::CursorIcon::ResizeColumn,
-            "表头左缘（最左边界）不可拖：egui_extras 手柄只从首列右缘开始"
+            "表头左缘（最左边界）不可拖：只注册内部 N-1 条分隔线手柄"
+        );
+        let center_first = header_separator_rect(rects[0], QUEUE_COLUMN_SPACING)
+            .center()
+            .x;
+        assert_ne!(
+            cursor_at(&mut page, egui::pos2(center_first, rects[0].top() - 6.0)),
+            egui::CursorIcon::ResizeColumn,
+            "表头可见区域上方不注册列宽手柄"
         );
         assert_ne!(
-            cursor_at(&mut page, egui::pos2(rects[7].right() - 1.0, y)),
+            cursor_at(&mut page, egui::pos2(center_first, rects[0].bottom() + 6.0)),
             egui::CursorIcon::ResizeColumn,
-            "末列右缘（最右边界）不可拖：末列 resizable(false)"
+            "表体列分隔线位置不注册列宽手柄（只在表头区域内起拖）"
+        );
+        let last_cell_right = rects[7].right();
+        for x in [
+            last_cell_right - 1.0,
+            last_cell_right,
+            last_cell_right + 1.0,
+        ] {
+            assert_ne!(
+                cursor_at(&mut page, egui::pos2(x, y)),
+                egui::CursorIcon::ResizeColumn,
+                "末列右缘（x={x:.1}，最右边界，不注册手柄）不可拖"
+            );
+        }
+        assert_ne!(
+            cursor_at(&mut page, egui::pos2(size.x - 8.0 - 1.0, y)),
+            egui::CursorIcon::ResizeColumn,
+            "界面右缘的表头末边框不可拖（只有内部 N-1 条手柄）"
         );
     }
 
@@ -5678,8 +5769,7 @@ mod row_alignment_tests {
             );
         }
         // 最右边界：从末列右缘向左拖 40px，列宽必须全部不变。
-        let rects = column_rects(&page).to_vec();
-        let right_edge = egui::pos2(rects[7].right() - 1.0, y);
+        let right_edge = egui::pos2(size.x - 8.0 - 1.0, y);
         harness_drag(
             &ctx,
             &theme,
@@ -5697,7 +5787,7 @@ mod row_alignment_tests {
                 "拖动末列右缘不得改变第 {index} 列宽（最右边界不可拖）：{baseline:?} -> {after_right:?}"
             );
         }
-        // 列间：第 1 条分隔线右拖 40px → 首列变宽（7 条列间边界仍可拖）。
+        // 列间：第 1 条分隔线左拖 40px → 首列变窄、相邻第二列变宽，其余列不变。
         let rects = column_rects(&page).to_vec();
         let separator = header_separator_rect(rects[0], QUEUE_COLUMN_SPACING).center();
         harness_drag(
@@ -5708,15 +5798,614 @@ mod row_alignment_tests {
             &mut textures,
             size,
             egui::pos2(separator.x, y),
-            egui::pos2(separator.x + 40.0, y),
+            egui::pos2(separator.x - 40.0, y),
         );
         let after_inner = widths_now(&page);
         assert!(
-            (after_inner[0] - (baseline[0] + 40.0)).abs() <= 2.0,
-            "拖动第 1 条列间分隔线 40px 后首列宽应为 {:.2}，实际 {:.2}",
-            baseline[0] + 40.0,
+            (after_inner[0] - (baseline[0] - 40.0)).abs() <= 2.0,
+            "拖动第 1 条列间分隔线 -40px 后首列宽应为 {:.2}，实际 {:.2}",
+            baseline[0] - 40.0,
             after_inner[0]
         );
+        assert!(
+            (after_inner[1] - (baseline[1] + 40.0)).abs() <= 2.0,
+            "相邻第二列应吸收 +40px：期望 {:.2}，实际 {:.2}",
+            baseline[1] + 40.0,
+            after_inner[1]
+        );
+        assert!(
+            after_inner[2..]
+                .iter()
+                .zip(baseline[2..].iter())
+                .all(|(actual, expected)| (actual - expected).abs() <= 2.0),
+            "其余六列不应变化：{baseline:?} -> {after_inner:?}"
+        );
+    }
+
+    /// 用户反馈：点击队列任务文字无法选中。逐列点击 8 个数据 Label 的真实文字中心，
+    /// Label 必须 inert（不截击 click/drag），由整行响应完成选中。
+    #[test]
+    fn queue_label_centers_click_each_of_eight_columns() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let mut probes = Vec::new();
+        for _ in 0..2 {
+            probes = harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let running_cells = [
+            NAME_RUNNING,
+            "正在处理",
+            "42.0%",
+            "1.02x",
+            "8.0 MiB - 19.1 MiB",
+            "CRF 38",
+            "1677.7 kb/s",
+            "00:25:12 - 00:17:20",
+        ];
+        let running_row = page.table_row_rects[1];
+        for text in running_cells {
+            let entry = probes
+                .iter()
+                .find(|entry| {
+                    entry.text == text
+                        && entry.top >= running_row.top()
+                        && entry.top < running_row.bottom()
+                })
+                .unwrap_or_else(|| {
+                    let texts: Vec<&str> = probes.iter().map(|entry| entry.text.as_str()).collect();
+                    panic!("运行中行缺少文本「{text}」，实际文本：{texts:?}")
+                });
+            let pos = egui::pos2(
+                (entry.left + entry.right) * 0.5,
+                (entry.top + entry.bottom) * 0.5,
+            );
+            page.selected.clear();
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    pointer_press(pos, egui::Modifiers::NONE),
+                    pointer_release(pos),
+                ],
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running"]),
+                "点击「{text}」文字中心（{pos:?}）应选中所在行；Label 默认 selectable 会截走点击"
+            );
+            let _ = harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+            );
+        }
+    }
+
+    /// 表体列分隔线附近点击应选中行；拖动应触发整行拖动，绝不允许从表体起拖改变列宽。
+    #[test]
+    fn queue_body_separator_click_and_drag_never_resize_columns() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let widths = |page: &QueuePageState| -> Vec<f32> {
+            column_rects(page).iter().map(|rect| rect.width()).collect()
+        };
+        let baseline = widths(&page);
+        let handle_x = header_separator_rect(column_rects(&page)[0], QUEUE_COLUMN_SPACING)
+            .center()
+            .x;
+        let row_y = page.table_row_rects[1].center().y;
+        let pos = egui::pos2(handle_x, row_y);
+
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_press(pos, egui::Modifiers::NONE),
+                pointer_release(pos),
+            ],
+        );
+        assert_eq!(
+            page.selected,
+            set(&["running"]),
+            "表体列分隔线附近单击应选中所在行"
+        );
+        assert_eq!(widths(&page), baseline, "表体列分隔线附近单击不得改变列宽");
+
+        page.selected.clear();
+        let target = pos + egui::vec2(40.0, 0.0);
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_press(pos, egui::Modifiers::NONE),
+            ],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        assert_eq!(
+            widths(&page),
+            baseline,
+            "从表体列分隔线附近横向拖动绝不得改变任何列宽"
+        );
+        assert_eq!(
+            page.dragging.as_deref(),
+            Some("running"),
+            "从表体列分隔线附近拖动应进入整行排序拖动，而不是列宽拖动"
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![pointer_release(target)],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            Vec::new(),
+        );
+        assert_eq!(widths(&page), baseline, "表体拖动释放后列宽仍保持不变");
+    }
+
+    /// 从表头分隔线起拖后离开表头/进入表体仍按总位移调整相邻两列；仅在释放时落盘一次，
+    /// 拖动中不写 `ui-layout.json`。
+    #[test]
+    fn queue_header_drag_continues_outside_header_and_saves_on_release() {
+        let theme = Theme::dark();
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-drag-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            data_root: Some(root.clone()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let widths = |page: &QueuePageState| -> Vec<f32> {
+            column_rects(page).iter().map(|rect| rect.width()).collect()
+        };
+        let baseline = widths(&page);
+        let rects = column_rects(&page).to_vec();
+        let start = egui::pos2(
+            header_separator_rect(rects[0], QUEUE_COLUMN_SPACING)
+                .center()
+                .x,
+            rects[0].center().y,
+        );
+        let target = egui::pos2(start.x - 40.0, page.table_row_rects[1].center().y + 12.0);
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_press(start, egui::Modifiers::NONE),
+            ],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        // 指针仍按下：再渲染一帧取得新的实际列几何，此时不得落盘。
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            Vec::new(),
+        );
+        let during = widths(&page);
+        assert!(
+            (during[0] - (baseline[0] - 40.0)).abs() <= 1.0,
+            "离开表头继续拖动 -40px 后首列应 {:.2}，实际 {:.2}",
+            baseline[0] - 40.0,
+            during[0]
+        );
+        assert!(
+            (during[1] - (baseline[1] + 40.0)).abs() <= 1.0,
+            "相邻第二列应吸收 +40px：期望 {:.2}，实际 {:.2}",
+            baseline[1] + 40.0,
+            during[1]
+        );
+        for index in 2..8 {
+            assert!(
+                (during[index] - baseline[index]).abs() <= 0.5,
+                "第 {index} 列不应随第 0/1 列边界拖动变化：{baseline:?} -> {during:?}"
+            );
+        }
+        assert!(
+            crate::ui_layout::load_raw(&root)
+                .and_then(|map| map.get("queue_column_widths").cloned())
+                .is_none(),
+            "指针未释放时不得写入 ui-layout.json"
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![pointer_release(target)],
+        );
+        harness_frame(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            Vec::new(),
+        );
+        let saved = queue_load_column_widths(&ctx, Some(&root))
+            .expect("离开表头后释放也应提交列宽到 ui-layout.json");
+        assert!(
+            (saved[0] - during[0]).abs() <= 1.0,
+            "落盘首列宽应为拖动值：{saved:?}"
+        );
+        assert!(
+            (saved[1] - during[1]).abs() <= 1.0,
+            "落盘相邻列宽应为拖动值：{saved:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 悬停或拖动表头列分隔线时不得绘制任何强调色辅助线（深/浅主题、整帧像素扫描）。
+    #[test]
+    fn queue_header_hover_and_active_drag_have_no_accent_guide() {
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let dims = [size.x as usize, size.y as usize];
+        let snapshot = scenario_snapshot();
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = harness_context(&theme);
+            let mut page = QueuePageState::default();
+            let mut textures = HashMap::new();
+            for _ in 0..3 {
+                let _ = harness_frame_with_ring(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut textures,
+                    size,
+                    Vec::new(),
+                );
+            }
+            let rects = column_rects(&page).to_vec();
+            let point = egui::pos2(
+                header_separator_rect(rects[2], QUEUE_COLUMN_SPACING)
+                    .center()
+                    .x,
+                rects[2].center().y,
+            );
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let accent = rgb(theme.accent);
+
+            let hovered = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(point)],
+            );
+            let pixels = rasterize(&hovered, dims, theme.bg);
+            assert_eq!(
+                color_bounds(&pixels, dims, accent, 6, whole),
+                None,
+                "{tag}：悬停表头列手柄时整帧不得出现 accent 辅助线（accent={accent:?}）"
+            );
+
+            let target = egui::pos2(point.x + 24.0, page.table_row_rects[1].center().y);
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    pointer_press(point, egui::Modifiers::NONE),
+                ],
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(target)],
+            );
+            let active = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+            assert!(
+                page.column_layout.is_dragging(),
+                "{tag}：像素扫描时应处于表头列宽拖动中"
+            );
+            let pixels = rasterize(&active, dims, theme.bg);
+            assert_eq!(
+                color_bounds(&pixels, dims, accent, 6, whole),
+                None,
+                "{tag}：拖动表头列手柄期间整帧不得出现 accent 辅助线（accent={accent:?}）"
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![pointer_release(target)],
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+    }
+
+    /// 拖动到极限时按相邻两列的最小宽夹紧（总宽不变），不会把列压成负宽或挤出右边界。
+    #[test]
+    fn queue_header_drag_clamps_at_minimum_widths() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let baseline: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        let total_before: f32 = baseline.iter().sum::<f32>() + QUEUE_COLUMN_SPACING * 7.0;
+        let rects = column_rects(&page).to_vec();
+        let start = egui::pos2(
+            header_separator_rect(rects[0], QUEUE_COLUMN_SPACING)
+                .center()
+                .x,
+            rects[0].center().y,
+        );
+        let target = egui::pos2(start.x - 1000.0, start.y);
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            start,
+            target,
+        );
+        let dragged: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        let total_after: f32 = dragged.iter().sum::<f32>() + QUEUE_COLUMN_SPACING * 7.0;
+        assert!(
+            (total_after - total_before).abs() <= 0.5,
+            "拖动夹紧后总宽必须保持 {total_before:.2}，实际 {total_after:.2}"
+        );
+        assert!(
+            (dragged[0] - QUEUE_COLUMN_MIN_WIDTHS[0]).abs() <= 0.5,
+            "首列应夹紧到最小宽 {:.2}，实际 {:.2}",
+            QUEUE_COLUMN_MIN_WIDTHS[0],
+            dragged[0]
+        );
+        assert!(
+            (dragged[1] - (baseline[1] + baseline[0] - QUEUE_COLUMN_MIN_WIDTHS[0])).abs() <= 0.5,
+            "第二列应吸收首列让出的宽度：期望 {:.2}，实际 {:.2}",
+            baseline[1] + baseline[0] - QUEUE_COLUMN_MIN_WIDTHS[0],
+            dragged[1]
+        );
+        for index in 2..8 {
+            assert!(
+                (dragged[index] - baseline[index]).abs() <= 0.5,
+                "第 {index} 列不应变化：{baseline:?} -> {dragged:?}"
+            );
+        }
+    }
+
+    /// 窗口宽变化只做自适应重排，不写回 `ui-layout.json`；只有表头列宽拖动释放才落盘。
+    #[test]
+    fn queue_window_resize_reflows_without_writing_layout() {
+        let theme = Theme::dark();
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-resize-nowrite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            data_root: Some(root.clone()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let wide = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for size in [
+            wide,
+            wide,
+            egui::vec2(920.0, SCENARIO_HEIGHT),
+            egui::vec2(920.0, SCENARIO_HEIGHT),
+        ] {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        assert!(
+            crate::ui_layout::load_raw(&root)
+                .and_then(|map| map.get("queue_column_widths").cloned())
+                .is_none(),
+            "启动与窗口缩放自适应不得写列宽"
+        );
+        let narrow: Vec<f32> = column_rects(&page)
+            .iter()
+            .map(|rect| rect.width())
+            .collect();
+        let total: f32 = narrow.iter().sum::<f32>() + QUEUE_COLUMN_SPACING * 7.0;
+        assert!(
+            total <= 920.0 - 16.0 + 0.5,
+            "窄窗列宽总和 {total:.2} 不得超过内容可用宽"
+        );
+
+        let rects = column_rects(&page).to_vec();
+        let start = egui::pos2(
+            header_separator_rect(rects[0], QUEUE_COLUMN_SPACING)
+                .center()
+                .x,
+            rects[0].center().y,
+        );
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            egui::vec2(920.0, SCENARIO_HEIGHT),
+            start,
+            start + egui::vec2(24.0, 0.0),
+        );
+        let saved_after_drag = crate::ui_layout::load_raw(&root)
+            .and_then(|map| map.get("queue_column_widths").cloned())
+            .expect("拖动释放应写入 queue_column_widths");
+        for size in [
+            egui::vec2(1080.0, SCENARIO_HEIGHT),
+            egui::vec2(1080.0, SCENARIO_HEIGHT),
+        ] {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let saved_after_resize = crate::ui_layout::load_raw(&root)
+            .and_then(|map| map.get("queue_column_widths").cloned())
+            .expect("之前保存的列宽键应保留");
+        assert_eq!(
+            saved_after_resize, saved_after_drag,
+            "窗口调整后的自适应列宽不得覆盖用户拖动保存值"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 用户第 4 项：列宽落盘到 `<数据目录>/ui-layout.json`，重启（新 ctx/新页面状态）后
@@ -5798,7 +6487,7 @@ mod row_alignment_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 行高亮形态对齐 3FUI 官方截图：选中/悬停 = 带圆角的浅色卡片（不是整行矩形）。
+    /// 行高亮形态对齐 3FUI：选中/悬停 = 带圆角的浅色卡片，左右按右侧 gutter 对称内缩。
     ///
     /// 3FUI 截图（1200×700，深色）像素采样：页面底 `#181818`（24,24,24）、第一行选中高亮
     /// 填充 `#363636`（54,54,54）、行高 46px、圆角半径按覆盖率拟合 ≈12px；高亮 x=211..1170
@@ -5849,6 +6538,26 @@ mod row_alignment_tests {
             );
             let rows = frame.page.table_row_rects.clone();
             assert_eq!(rows.len(), 4, "{tag}：应记录 4 条任务行矩形");
+            let table_left = column_rects(&frame.page)[0].left();
+            let table_right = size.x - 8.0;
+            let last_column_right = column_rects(&frame.page)[7].right();
+            let right_gutter = table_right - last_column_right;
+            assert!(
+                (right_gutter - 10.0).abs() <= 0.5,
+                "{tag}：右侧滚动条槽应留 10px，实际 {right_gutter:.2}"
+            );
+            for (index, row) in rows.iter().enumerate() {
+                let left_gutter = row.left() - table_left;
+                let actual_right_gutter = table_right - row.right();
+                assert!(
+                    (left_gutter - right_gutter).abs() <= 0.5,
+                    "{tag}：第 {index} 行高亮左 gutter {left_gutter:.2} 应与右 gutter {right_gutter:.2} 对称"
+                );
+                assert!(
+                    (actual_right_gutter - right_gutter).abs() <= 0.5,
+                    "{tag}：第 {index} 行高亮右边界不得继续内缩（右 gutter {actual_right_gutter:.2}，应 {right_gutter:.2}）"
+                );
+            }
             let pixels = rasterize(&frame, dims, theme.bg);
             let sample = |x: f32, y: f32| pixel_at(&pixels, dims, x, y);
             // 行 0 = pending（悬停），行 1/2 = running/paused（选中），行 3 = done（未选中）。
@@ -5866,12 +6575,22 @@ mod row_alignment_tests {
                 assert_rgb_near(
                     sample(row.left() + 1.0, mid_y),
                     selected_rgb,
-                    &format!("{tag}：选中行 {index} 左缘（直边）应为卡片填充色"),
+                    &format!("{tag}：选中行 {index} 卡片左缘（直边）应为填充色"),
+                );
+                assert_rgb_near(
+                    sample(table_left + 1.0, mid_y),
+                    page_bg,
+                    &format!("{tag}：选中行 {index} 左侧 gutter 应为页面底色（不得贴左缘）"),
                 );
                 assert_rgb_near(
                     sample(row.right() - 2.0, mid_y),
                     selected_rgb,
                     &format!("{tag}：选中行 {index} 右缘应铺到末列右边界"),
+                );
+                assert_rgb_near(
+                    sample(row.right() + 1.0, mid_y),
+                    page_bg,
+                    &format!("{tag}：选中行 {index} 右侧 gutter 应保持页面底色"),
                 );
                 // 圆角：左上角 (left+1, top+1) 在圆角外 → 页面底色；(left+8, top+8) 在圆角内 → 填充色。
                 assert_rgb_near(
@@ -5920,7 +6639,12 @@ mod row_alignment_tests {
             assert_rgb_near(
                 sample(hover_row.left() + 1.0, hover_row.center().y),
                 hover_rgb,
-                &format!("{tag}：悬停行左缘（直边）应为悬停卡片填充色"),
+                &format!("{tag}：悬停行卡片左缘（直边）应为悬停填充色"),
+            );
+            assert_rgb_near(
+                sample(table_left + 1.0, hover_row.center().y),
+                page_bg,
+                &format!("{tag}：悬停行左侧 gutter 应为页面底色（不得贴左缘）"),
             );
             assert_rgb_near(
                 sample(hover_row.left() + 1.0, hover_row.top() + 1.0),
@@ -5956,14 +6680,95 @@ mod row_alignment_tests {
         }
     }
 
-    /// 表头背景带与 2px 底线必须一直铺到表格/界面右缘（含滚动条占位）：
-    /// 末列右缘（表头单元格右缘）与界面右缘之间不得再露出页面底色（用户反馈 C）。
+    /// 首列名称标题与最新日志都必须从「卡片左缘 + 8px」起绘；在深/浅主题下直接扫描
+    /// 选中行与悬停行卡片左缘之外的 gutter 像素，任何字形墨迹都不得落在 row_rect.left() 左侧
+    /// （旧的 x=16..17 是第一列文字/日志越出 x=18 卡片左缘的直接回归点）。
     #[test]
-    fn queue_header_band_and_bottom_line_extend_to_right_edge() {
+    fn queue_first_column_ink_stays_inside_highlight_card_padding() {
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let dims = [size.x as usize, size.y as usize];
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let snapshot = scenario_snapshot();
+            // 选中 running、悬停 paused：两张卡片都有名称标题和 latest log。
+            let probe_frame =
+                render_scenario(&theme, &snapshot, set(&["running"]), None, None, size);
+            let hover_at = probe_frame.page.table_row_rects[2].center();
+            let frame = render_scenario(
+                &theme,
+                &snapshot,
+                set(&["running"]),
+                Some(hover_at),
+                None,
+                size,
+            );
+            let rows = frame.page.table_row_rects.clone();
+            assert_eq!(rows.len(), 4, "{tag}：应记录 4 条任务行矩形");
+            let table_left = column_rects(&frame.page)[0].left();
+            let pixels = rasterize(&frame, dims, theme.bg);
+            let page_bg = rgb(theme.bg);
+            for (index, state) in [(1usize, "选中"), (2usize, "悬停")] {
+                let row = rows[index];
+                let left_gutter = row.left() - table_left;
+                assert!(
+                    left_gutter > 0.0 && (left_gutter - 10.0).abs() <= 0.5,
+                    "{tag}：{state}行 {index} 左 gutter 应保持 10px，实际 {left_gutter:.2}"
+                );
+                let x_start = table_left.floor().max(0.0) as usize;
+                let x_end = row.left().floor().max(0.0) as usize;
+                let y_start = row.top().floor().max(0.0) as usize;
+                let y_end = row.bottom().ceil().max(0.0) as usize;
+                let mut outside_ink = Vec::new();
+                for y in y_start..y_end {
+                    for x in x_start..x_end {
+                        let actual = pixel_at(&pixels, dims, x as f32, y as f32);
+                        let close = actual
+                            .iter()
+                            .zip(page_bg.iter())
+                            .all(|(actual, expected)| actual.abs_diff(*expected) <= 1);
+                        if !close {
+                            outside_ink.push((x, y, actual));
+                        }
+                    }
+                }
+                assert!(
+                    outside_ink.is_empty(),
+                    "{tag}：{state}行 {index} 在卡片左缘 {:.1} 之外出现首列标题/日志墨迹（或非页面底色）：{:?}",
+                    row.left(),
+                    &outside_ink[..outside_ink.len().min(16)]
+                );
+                let expected_left = row.left() + 8.0;
+                let title_text = if index == 1 {
+                    NAME_RUNNING
+                } else {
+                    NAME_PAUSED
+                };
+                let log_text = if index == 1 { LOG_RUNNING } else { LOG_PAUSED };
+                let title = probe(&frame.probes, title_text);
+                let log = probe(&frame.probes, log_text);
+                assert!(
+                    (title.left - expected_left).abs() <= 0.5,
+                    "{tag}：{state}行 {index} 标题左缘 {:.2} 应为卡片左缘 + 8 = {expected_left:.2}",
+                    title.left
+                );
+                assert!(
+                    (log.left - expected_left).abs() <= 0.5,
+                    "{tag}：{state}行 {index} 最新日志左缘 {:.2} 应为卡片左缘 + 8 = {expected_left:.2}",
+                    log.left
+                );
+            }
+        }
+    }
+
+    /// 表头只有 8 个可见格子：前 7 条列间线 + 末列右边框。
+    /// 末列「剩余/已用」的视觉右边界锚定 band.right()/界面右缘，最后 2px 为边框，
+    /// 边框右侧不得再残留表头底色或内部竖线（否则会像多出第 9 格）。
+    #[test]
+    fn queue_header_ends_at_interface_edge_without_extra_cell() {
         let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
         let dims = [size.x as usize, size.y as usize];
         // CentralPanel 内边距 8px → 界面右缘内最后一列像素 x = 1280 - 8 - 1 = 1271。
-        let edge_x = size.x - 8.0 - 1.0;
+        let edge_right = size.x - 8.0;
+        let edge_x = edge_right - 1.0;
         for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
             let frame = render_scenario(
                 &theme,
@@ -5983,25 +6788,39 @@ mod row_alignment_tests {
             let y_line = (rects[0].bottom() - 1.0).floor();
             let last_right = rects[7].right();
             assert!(
-                edge_x > last_right + 1.0,
-                "{tag}：末列右缘 {last_right:.1} 与界面右缘之间应有滚动条占位可验证（edge={edge_x}）"
+                edge_right > last_right + 1.0,
+                "{tag}：末列 cell 右缘 {last_right:.1} 与界面右缘 {edge_right:.1} 之间应有滚动条槽可验证"
             );
+            // 界面右缘内侧最后 2px 必须就是末列右边框（红：旧实现此处仍是表头底色）。
+            for x in [(edge_right - QUEUE_HEADER_SEPARATOR_WIDTH).floor(), edge_x] {
+                assert_rgb_near(
+                    pixel_at(&pixels, dims, x, y_mid),
+                    separator,
+                    &format!(
+                        "{tag}：末列右边框必须锚定界面右缘（x={x} 处应为分隔线色 {separator:?}）"
+                    ),
+                );
+            }
+            // 旧末列 cell 右缘及滚动条槽内属于第 8 列内部，不能再出现一条内部竖线。
             for x in [
-                (last_right + 1.0).floor(),
+                (last_right - QUEUE_HEADER_SEPARATOR_WIDTH).floor(),
+                last_right.floor(),
                 (last_right + 4.0).floor(),
-                edge_x,
             ] {
                 assert_rgb_near(
                     pixel_at(&pixels, dims, x, y_mid),
                     header_bg,
                     &format!(
-                        "{tag}：表头背景带应铺到界面右缘（x={x} 处应为表头底色 {header_bg:?}，不得露页面底色 {page_bg:?}）"
+                        "{tag}：第 8 列内部（x={x}）应为表头底色 {header_bg:?}，不得残留内部竖线或页面底色"
                     ),
                 );
+            }
+            // 表头 2px 底线仍须从第 8 列内部连续铺到界面右缘。
+            for x in [(last_right + 4.0).floor(), edge_x] {
                 assert_rgb_near(
                     pixel_at(&pixels, dims, x, y_line),
                     separator,
-                    &format!("{tag}：表头底线应铺到界面右缘（x={x} 处应为分隔线色 {separator:?}）"),
+                    &format!("{tag}：表头底线应连续铺到界面右缘（x={x} 处应为分隔线色）"),
                 );
             }
             // 界外（画幅边缘）与表头带下方仍应是页面底色：确认采样位置正确。

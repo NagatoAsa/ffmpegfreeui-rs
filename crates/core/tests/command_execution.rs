@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ffmpegfreeui_rs_core::command::{generate_plan, CommandPlan, GeneratedStage, ProcessProgram};
+use ffmpegfreeui_rs_core::command::{CommandPlan, GeneratedStage, ProcessProgram, generate_plan};
 use ffmpegfreeui_rs_core::preset::{
     AttachmentItem, AttachmentOption, AttachmentType, ChapterOption, ChapterSource, CommandStage,
     EditMethod, FilterIdentifier, FilterOrderItem, FilterStreamType, MetadataItem, MetadataOption,

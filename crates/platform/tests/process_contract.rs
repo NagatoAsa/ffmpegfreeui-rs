@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_platform::cleanup::TempArtifacts;
 use ffmpegfreeui_rs_platform::monitor::{
-    compute_cpu_usage, disk_usage, parse_meminfo, parse_proc_pid_stat, parse_proc_stat,
-    GpuSnapshot, Monitor,
+    GpuSnapshot, Monitor, compute_cpu_usage, disk_usage, parse_meminfo, parse_proc_pid_stat,
+    parse_proc_stat,
 };
 use ffmpegfreeui_rs_platform::paths::reveal_in_file_manager;
 use ffmpegfreeui_rs_platform::process::{
@@ -120,10 +120,10 @@ fn line_reader_truncates_overlong_lines_and_marks_them() {
 fn wait_for_proc_state(pid: u32, expected: &[char], timeout: Duration) -> Option<char> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(state) = proc_state(pid) {
-            if expected.contains(&state) {
-                return Some(state);
-            }
+        if let Some(state) = proc_state(pid)
+            && expected.contains(&state)
+        {
+            return Some(state);
         }
         if Instant::now() >= deadline {
             return proc_state(pid);

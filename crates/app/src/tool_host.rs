@@ -14,16 +14,16 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use ffmpegfreeui_rs_core::probe::streams::{parse_ffprobe_stream_output, StreamParseError};
-use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::probe::streams::{StreamParseError, parse_ffprobe_stream_output};
+use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
 use ffmpegfreeui_rs_core::tools::bitrate::{self, BitratePrecision, BitrateView};
 use ffmpegfreeui_rs_core::tools::extract::{extract_percent, parse_progress_time};
 use ffmpegfreeui_rs_core::tools::quality::{self, QualityCommand, QualityJob};
 use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolProgram};
-use ffmpegfreeui_rs_platform::ffmpeg::{probe, FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, probe};
 use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::StreamProbeState;
 use ffmpegfreeui_rs_ui::pages::tools::bitrate::{
     BitrateFileStatus, BitrateRequestFile, BitrateRunState,
@@ -112,14 +112,14 @@ impl AppToolsHost {
 
     fn write_extra_files(&self, extra_files: &[ExtraFile]) {
         for extra in extra_files {
-            if let Some(parent) = extra.path.parent() {
-                if let Err(error) = std::fs::create_dir_all(parent) {
-                    self.notify(
-                        ToolNotifyLevel::Warning,
-                        format!("创建辅助目录失败 {}：{error}", parent.display()),
-                    );
-                    continue;
-                }
+            if let Some(parent) = extra.path.parent()
+                && let Err(error) = std::fs::create_dir_all(parent)
+            {
+                self.notify(
+                    ToolNotifyLevel::Warning,
+                    format!("创建辅助目录失败 {}：{error}", parent.display()),
+                );
+                continue;
             }
             if let Err(error) = std::fs::write(&extra.path, extra.contents.as_bytes()) {
                 self.notify(
@@ -1195,15 +1195,13 @@ fn run_quality_commands(
                     }
                     // exit != 0：硬解命令失败后自动用软件解码重试一次；
                     // 回退也失败才把该项判失败。
-                    if !using_fallback {
-                        if let Some(fallback) = &command.fallback {
-                            state.log("硬解失败，回退软件解码");
-                            // 清掉失败尝试可能留下的部分 stats/JSON，避免回退解析到旧数据。
-                            remove_quality_artifacts(command);
-                            attempt_command = fallback;
-                            using_fallback = true;
-                            continue;
-                        }
+                    if !using_fallback && let Some(fallback) = &command.fallback {
+                        state.log("硬解失败，回退软件解码");
+                        // 清掉失败尝试可能留下的部分 stats/JSON，避免回退解析到旧数据。
+                        remove_quality_artifacts(command);
+                        attempt_command = fallback;
+                        using_fallback = true;
+                        continue;
                     }
                     let error = last_stderr_error(&stderr);
                     state.fail_metric(&path, command.metric, &error);
@@ -1256,7 +1254,7 @@ fn run_quality_attempt(
     {
         Ok(child) => child,
         Err(error) => {
-            return QualityAttemptOutcome::SpawnFailed(format!("无法启动 ffmpeg：{error}"))
+            return QualityAttemptOutcome::SpawnFailed(format!("无法启动 ffmpeg：{error}"));
         }
     };
     let Some(stderr) = child.stderr.take() else {
@@ -1393,8 +1391,8 @@ fn last_stderr_error(stderr: &str) -> String {
 mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::tools::quality::QualityCandidate;
-    use ffmpegfreeui_rs_ui::pages::tools::quality::QualityCellState;
     use ffmpegfreeui_rs_ui::pages::tools::ToolsHost;
+    use ffmpegfreeui_rs_ui::pages::tools::quality::QualityCellState;
     use std::path::PathBuf;
 
     #[test]
@@ -1903,11 +1901,11 @@ exit 0
         // 等待子进程真正启动（最多 2s）。
         let mut pid = None;
         for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                if let Ok(value) = text.trim().parse::<u32>() {
-                    pid = Some(value);
-                    break;
-                }
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(value) = text.trim().parse::<u32>()
+            {
+                pid = Some(value);
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2405,10 +2403,10 @@ exit 0
     /// 等待假 ffprobe 写出 pid 文件并读取数字 pid。
     fn wait_pid_file(path: &Path) -> u32 {
         for _ in 0..250 {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    return pid;
-                }
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
             }
             std::thread::sleep(Duration::from_millis(10));
         }

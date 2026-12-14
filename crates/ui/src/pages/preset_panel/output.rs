@@ -214,10 +214,10 @@ fn suffix_menu_button(ui: &mut egui::Ui, current: &mut String) -> bool {
         }
     });
     #[cfg(test)]
-    if crate::layout_probe::is_enabled() {
-        if let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock() {
-            slot.push(("选择后缀", _menu_response.response.rect));
-        }
+    if crate::layout_probe::is_enabled()
+        && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
+    {
+        slot.push(("选择后缀", _menu_response.response.rect));
     }
     changed
 }
@@ -239,17 +239,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     state.preset.runtime_use_output_location = !state.preset.output_location.trim().is_empty();
 
     widgets::page_scroll(ui, "param-output", |ui| {
-        widgets::param_page_title(ui, "输出文件设置", "");
-
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "后缀和位置");
-            widgets::wrapped_label(
+            widgets::inline_title_description(
                 ui,
+                "后缀和位置",
                 "输出目录默认不会保存到预设中，需要额外打开保存开关",
-                theme.text_secondary,
-                theme.font_small,
             );
-            ui.add_space(4.0);
+            ui.add_space(2.0);
 
             // 3FUI `Panel1` 一行：选择后缀(100)→ 后缀(100)→ 输出模式（填满剩余）。
             multi_column_row(ui, |ui| {
@@ -270,10 +266,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     SUFFIX_FIELD_WIDTH,
                 );
                 #[cfg(test)]
-                if crate::layout_probe::is_enabled() {
-                    if let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock() {
-                        slot.push(("后缀", response.rect));
-                    }
+                if crate::layout_probe::is_enabled()
+                    && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
+                {
+                    slot.push(("后缀", response.rect));
                 }
                 if response.changed() {
                     changed = true;
@@ -295,17 +291,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     None,
                 );
                 #[cfg(test)]
-                if crate::layout_probe::is_enabled() {
-                    if let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock() {
-                        slot.push(("输出模式", response.response.rect));
-                    }
+                if crate::layout_probe::is_enabled()
+                    && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
+                {
+                    slot.push(("输出模式", response.response.rect));
                 }
-                if response.changed {
-                    if let Ok(value) = selected.parse::<i32>() {
-                        state.preset.output_file_param_usage =
-                            OutputFileParamUsage::from_i32(value);
-                        state.preset_modified = true;
-                    }
+                if response.changed
+                    && let Ok(value) = selected.parse::<i32>()
+                {
+                    state.preset.output_file_param_usage = OutputFileParamUsage::from_i32(value);
+                    state.preset_modified = true;
                 }
             });
 
@@ -320,10 +315,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         &mut state.preset.output_mp4_faststart,
                     );
                     #[cfg(test)]
-                    if crate::layout_probe::is_enabled() {
-                        if let Ok(mut slot) = TEST_MP4_CHECKBOX_RECT.lock() {
-                            *slot = Some(response.rect);
-                        }
+                    if crate::layout_probe::is_enabled()
+                        && let Ok(mut slot) = TEST_MP4_CHECKBOX_RECT.lock()
+                    {
+                        *slot = Some(response.rect);
                     }
                     if response.changed() {
                         state.preset_modified = true;
@@ -418,17 +413,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 },
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "命名方式");
-            widgets::wrapped_label(
+            super::inline_title_toned(
                 ui,
+                "命名方式",
                 "新手请保持附加时间戳的自动命名以避免重大损失！",
                 theme.error,
-                theme.font_small,
             );
-            ui.add_space(4.0);
+            ui.add_space(2.0);
 
             widgets::labeled_row(ui, RowLabel::new("自动命名方式"), |ui| {
                 let mut selected = state.preset.auto_naming_option.as_i32().to_string();
@@ -441,11 +435,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     NAMING_CONTROL_WIDTH,
                     None,
                 );
-                if response.changed {
-                    if let Ok(value) = selected.parse::<i32>() {
-                        state.preset.auto_naming_option = AutoNamingOption::from_i32(value);
-                        state.preset_modified = true;
-                    }
+                if response.changed
+                    && let Ok(value) = selected.parse::<i32>()
+                {
+                    state.preset.auto_naming_option = AutoNamingOption::from_i32(value);
+                    state.preset_modified = true;
                 }
             });
             widgets::labeled_row(ui, RowLabel::new("开头文本"), |ui| {
@@ -485,15 +479,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "文件时间");
-            widgets::wrapped_label(
+            widgets::inline_title_description(
                 ui,
+                "文件时间",
                 "这些功能在任务结束时由本程序处理，与 ffmpeg 无关",
-                theme.text_secondary,
-                theme.font_small,
             );
             ui.horizontal_wrapped(|ui| {
                 for (label, field) in [
@@ -576,7 +568,9 @@ mod tests {
         );
         assert_eq!(
             IMAGE_SUFFIXES,
-            [".png", ".jpg", ".jpeg", ".jxl", ".webp", ".avif", ".bmp", ".gif", ".ico"]
+            [
+                ".png", ".jpg", ".jpeg", ".jxl", ".webp", ".avif", ".bmp", ".gif", ".ico"
+            ]
         );
         // 3FUI 原菜单不含 m4v；后缀值带点（保存/命令都按 `.mp4` 比较）。
         let all: Vec<&str> = VIDEO_SUFFIXES

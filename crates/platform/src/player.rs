@@ -783,9 +783,10 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-ss", "12.5"]));
         assert!(args.windows(2).any(|pair| pair == ["-t", "10"]));
         assert!(args.windows(2).any(|pair| pair == ["-stream_loop", "-1"]));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-i", "/videos/输入 文件.mkv"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-i", "/videos/输入 文件.mkv"])
+        );
         let filter = args
             .windows(2)
             .find_map(|pair| (pair[0] == "-vf").then(|| pair[1].as_str()))

@@ -6,13 +6,12 @@
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileType, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE,
-    OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
-    AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-    STD_OUTPUT_HANDLE,
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    SetStdHandle,
 };
 
 /// 在 `main` 最开头调用：有父控制台时连接它并重开 CONOUT$；
@@ -33,15 +32,11 @@ pub fn prepare_stdio() {
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return;
         }
-        if !stdout_redirected {
-            if let Some(handle) = open_console_output() {
-                SetStdHandle(STD_OUTPUT_HANDLE, handle);
-            }
+        if !stdout_redirected && let Some(handle) = open_console_output() {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
         }
-        if !stderr_redirected {
-            if let Some(handle) = open_console_output() {
-                SetStdHandle(STD_ERROR_HANDLE, handle);
-            }
+        if !stderr_redirected && let Some(handle) = open_console_output() {
+            SetStdHandle(STD_ERROR_HANDLE, handle);
         }
     }
 }

@@ -98,30 +98,24 @@ impl CustomTab {
 
 /// 自定义参数页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
-    widgets::page_scroll(ui, "param-custom-args", |ui| {
-        seed_demo(state);
-        widgets::param_page_title(ui, "自定义参数", "");
-
-        let mut tab = load_tab(ui);
-        ui.horizontal(|ui| {
-            for candidate in CustomTab::ALL {
-                if ui
-                    .selectable_label(tab == candidate, candidate.label())
-                    .clicked()
-                {
-                    tab = candidate;
-                }
-            }
-        });
-        store_tab(ui, tab);
-        ui.add_space(10.0);
-
-        match tab {
+    seed_demo(state);
+    let mut tab = load_tab(ui);
+    let mut selected = CustomTab::ALL
+        .iter()
+        .position(|candidate| *candidate == tab)
+        .unwrap_or(0);
+    let labels = CustomTab::ALL.map(CustomTab::label);
+    if widgets::page_tab_bar(ui, "param-custom-args-tabs", &labels, &mut selected).changed() {
+        tab = CustomTab::ALL[selected.min(CustomTab::ALL.len() - 1)];
+    }
+    store_tab(ui, tab);
+    widgets::param_page_scroll(ui, "param-custom-args-body", |ui| {
+        super::tab_body_frame(ui, |ui| match tab {
             CustomTab::Help => help_tab(ui),
             CustomTab::Stream => stream_tab(state, ui),
             CustomTab::Positional => positional_tab(state, ui),
             CustomTab::Full => full_command_tab(state, ui),
-        }
+        });
     });
 }
 
@@ -131,35 +125,92 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
 fn help_tab(ui: &mut egui::Ui) {
     let theme = crate::theme::current(ui.ctx());
-    widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "通配字符串说明");
-        widgets::wrapped_label(ui, HELP_INTRO[0], theme.text, theme.font_small);
-        widgets::wrapped_label(ui, HELP_INTRO[1], theme.text, theme.font_small);
-        ui.add_space(6.0);
-        for line in HELP_CAUTION {
-            widgets::wrapped_label(ui, line, theme.warning, theme.font_small);
-        }
-        ui.add_space(6.0);
+    widgets::list_shell_frame(&theme)
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_space(8.0);
+            help_heading(ui, &theme, "通配字符串说明");
+            for line in HELP_INTRO {
+                widgets::wrapped_label(ui, line, theme.text, theme.font_body);
+            }
+            ui.add_space(10.0);
 
-        widgets::param_group_title(ui, "全部通配字符串");
-        for (placeholder, description) in PLACEHOLDERS {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(placeholder)
-                            .monospace()
+            // Markdown 引用/警示块：3px 红色左边条 + Caution 标题 + 说明。
+            let start = ui.cursor().min;
+            let block = ui.horizontal_top(|ui| {
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Caution")
                             .size(theme.font_body)
-                            .color(theme.text_strong),
-                    )
-                    .selectable(true),
-                );
-                widgets::wrapped_label(ui, description, theme.text_secondary, theme.font_small);
+                            .strong()
+                            .color(theme.error),
+                    );
+                    for line in HELP_CAUTION {
+                        widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_body);
+                    }
+                });
             });
-        }
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(start.x, start.y + 2.0),
+                egui::pos2(start.x + 3.0, block.response.rect.bottom() - 2.0),
+            );
+            ui.painter().rect_filled(
+                bar,
+                egui::CornerRadius::same(1),
+                egui::Color32::from_rgb(229, 83, 75),
+            );
+            ui.add_space(14.0);
 
-        widgets::param_group_title(ui, "其他");
-        widgets::wrapped_label(ui, HELP_OTHER, theme.text, theme.font_small);
-    });
+            help_heading(ui, &theme, "全部通配字符串");
+            for (placeholder, description) in PLACEHOLDERS {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(36, 36, 36))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(placeholder)
+                                    .monospace()
+                                    .size(theme.font_body)
+                                    .color(theme.text),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                ui.add_space(3.0);
+                widgets::wrapped_label(ui, description, theme.text, theme.font_body);
+                ui.add_space(5.0);
+            }
+
+            help_heading(ui, &theme, "其他");
+            widgets::wrapped_label(ui, HELP_OTHER, theme.text, theme.font_body);
+            ui.add_space(8.0);
+        });
+}
+
+fn help_heading(ui: &mut egui::Ui, theme: &crate::theme::Theme, text: &str) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size(24.0)
+                .strong()
+                .color(theme.text),
+        )
+        .selectable(false),
+    );
+    ui.add_space(5.0);
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        egui::Color32::from_rgba_unmultiplied(220, 220, 220, 40),
+    );
+    ui.add_space(8.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,15 +218,13 @@ fn help_tab(ui: &mut egui::Ui) {
 // ---------------------------------------------------------------------------
 
 fn stream_tab(state: &mut AppState, ui: &mut egui::Ui) {
-    let theme = state.theme;
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "视频流参数");
-        widgets::wrapped_label(
+        widgets::inline_title_description(
             ui,
+            "视频流参数",
             "如果要写滤镜请用滤镜排序功能，否则逻辑会冲突",
-            theme.text_secondary,
-            theme.font_small,
         );
+        ui.add_space(2.0);
         let mut changed = false;
         multiline_row(
             ui,
@@ -192,13 +241,12 @@ fn stream_tab(state: &mut AppState, ui: &mut egui::Ui) {
     ui.add_space(8.0);
 
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "音频流参数");
-        widgets::wrapped_label(
+        widgets::inline_title_description(
             ui,
+            "音频流参数",
             "如果要写滤镜请用滤镜排序功能，否则逻辑会冲突",
-            theme.text_secondary,
-            theme.font_small,
         );
+        ui.add_space(2.0);
         let mut changed = false;
         multiline_row(
             ui,
@@ -215,12 +263,10 @@ fn stream_tab(state: &mut AppState, ui: &mut egui::Ui) {
     ui.add_space(8.0);
 
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "字幕？");
-        widgets::wrapped_label(
+        widgets::inline_title_description(
             ui,
+            "字幕？",
             "请使用自带相关功能，或者使用在位置插入功能",
-            theme.text_secondary,
-            theme.font_small,
         );
     });
 }
@@ -235,8 +281,8 @@ fn multiline_row(
     changed: &mut bool,
 ) {
     let width = (ui.available_width() - 2.0).max(200.0);
-    let response = widgets::multiline_field(ui, id_salt, buffer, rows, width, placeholder);
-    if response.changed() {
+    let output = super::code_editor(ui, id_salt, buffer, rows, placeholder, Some(width));
+    if output.response.changed() {
         *changed = true;
     }
 }
@@ -281,27 +327,21 @@ const POSITIONAL_FIELDS: [PositionalField; 4] = [
 ];
 
 fn positional_tab(state: &mut AppState, ui: &mut egui::Ui) {
-    let theme = state.theme;
     for field in POSITIONAL_FIELDS {
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, field.title);
-            widgets::wrapped_label(
-                ui,
-                field.description,
-                theme.text_secondary,
-                theme.font_small,
-            );
+            widgets::inline_title_description(ui, field.title, field.description);
+            ui.add_space(2.0);
             let value = (field.value)(state);
             let width = (ui.available_width() - 2.0).max(200.0);
-            let response = widgets::multiline_field(
+            let output = super::code_editor(
                 ui,
                 ("custom-positional", field.title),
                 value,
                 3,
-                width,
                 "",
+                Some(width),
             );
-            if response.changed() {
+            if output.response.changed() {
                 state.preset_modified = true;
             }
         });
@@ -316,13 +356,12 @@ fn positional_tab(state: &mut AppState, ui: &mut egui::Ui) {
 fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
     let theme = state.theme;
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "完全自己写");
-        widgets::wrapped_label(
+        widgets::inline_title_description(
             ui,
-            "警告：使用此模式时，其他所有参数全都不生效！",
-            theme.error,
-            theme.font_body,
-        );
+            "完全自己写",
+            "使用此模式时，其他所有参数全都不生效！",
+        )
+        .on_hover_text("警告：其他所有参数都不会参与命令生成");
         widgets::wrapped_label(
             ui,
             "不要包含开头的 ffmpeg；用 <InputFile> 表示输入文件、<OutputFile> 表示输出文件；\
@@ -330,9 +369,8 @@ fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
             theme.text_secondary,
             theme.font_small,
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
-        let edit_id = egui::Id::unique(FULL_COMMAND_EDIT_ID);
         // 3FUI 顺序：说明 → 插入按钮行(Panel5)→ 大文本框(Dock=Fill)。
         // 「清空」是本实现补充的安全入口（上游没有）。
         let buttons = insert_placeholder_buttons(ui);
@@ -350,16 +388,16 @@ fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
 
-        let width = (ui.available_width() - 2.0).max(200.0);
-        let response = ui.add_sized(
-            egui::vec2(width, theme.control_height * 12.0),
-            egui::TextEdit::multiline(&mut state.preset.custom_full_command)
-                .id(edit_id)
-                .hint_text("如 -hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>")
-                .font(egui::TextStyle::Monospace)
-                .margin(egui::Margin::symmetric(8, 6)),
+        let output = super::code_editor(
+            ui,
+            (FULL_COMMAND_EDIT_ID, "full-command"),
+            &mut state.preset.custom_full_command,
+            12,
+            "如 -hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>",
+            None,
         );
-        if response.changed() {
+        let edit_id = output.response.id;
+        if output.response.changed() {
             state.preset_modified = true;
         }
         if let Some(text) = insert {
@@ -468,16 +506,16 @@ fn load_tab(ui: &egui::Ui) -> CustomTab {
         return tab;
     }
     // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
-    if std::env::var_os(DEMO_ENV).is_some() {
-        if let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB") {
-            let tab = match tab.trim().to_ascii_lowercase().as_str() {
-                "stream" => CustomTab::Stream,
-                "positional" => CustomTab::Positional,
-                "full" => CustomTab::Full,
-                _ => CustomTab::Help,
-            };
-            return tab;
-        }
+    if std::env::var_os(DEMO_ENV).is_some()
+        && let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB")
+    {
+        let tab = match tab.trim().to_ascii_lowercase().as_str() {
+            "stream" => CustomTab::Stream,
+            "positional" => CustomTab::Positional,
+            "full" => CustomTab::Full,
+            _ => CustomTab::Help,
+        };
+        return tab;
     }
     CustomTab::Help
 }
@@ -489,8 +527,8 @@ fn store_tab(ui: &egui::Ui, tab: CustomTab) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpegfreeui_rs_core::preset::overview::render_overview;
     use ffmpegfreeui_rs_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::preset::overview::render_overview;
 
     fn overview_text(preset: &PresetV6) -> String {
         render_overview(preset, true)

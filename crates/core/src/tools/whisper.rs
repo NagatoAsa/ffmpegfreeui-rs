@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::{path_arg, ToolCommand, ToolError, ToolProgram};
+use super::{ToolCommand, ToolError, ToolProgram, path_arg};
 
 /// Whisper 字幕语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,20 +275,22 @@ pub fn validate_whisper_options(options: &WhisperOptions) -> Result<(), ToolErro
             "Whisper 模型文件不存在".to_string(),
         ));
     }
-    if let Some(vad_model) = &options.vad_model {
-        if !path_arg(vad_model).trim().is_empty() && !vad_model.is_file() {
-            return Err(ToolError::InvalidArgument(
-                "VAD 模型文件不存在；不使用 VAD 可以留空".to_string(),
-            ));
-        }
+    if let Some(vad_model) = &options.vad_model
+        && !path_arg(vad_model).trim().is_empty()
+        && !vad_model.is_file()
+    {
+        return Err(ToolError::InvalidArgument(
+            "VAD 模型文件不存在；不使用 VAD 可以留空".to_string(),
+        ));
     }
     if path_arg(&options.destination).trim().is_empty() {
         return Err(ToolError::InvalidArgument("请设置输出文件".to_string()));
     }
-    if let Some(parent) = options.destination.parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(ToolError::InvalidArgument("输出目录不存在".to_string()));
-        }
+    if let Some(parent) = options.destination.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(ToolError::InvalidArgument("输出目录不存在".to_string()));
     }
     if path_arg(&options.input) == path_arg(&options.destination) {
         return Err(ToolError::InvalidArgument(
@@ -328,26 +330,29 @@ fn build_filter_string(options: &WhisperOptions, queue: u32, max_len: u32) -> St
             filter_single_quote(&path_arg(vad_model))
         ));
         // 3FUI：VAD 模型存在时固定写阈值/最短语音/最短静音三个子参数。
-        if let Some(threshold) = options.vad_threshold {
-            if threshold.is_finite() && (0.0..=1.0).contains(&threshold) {
-                filter.push_str(&format!(":vad_threshold={}", format_number(threshold)));
-            }
+        if let Some(threshold) = options.vad_threshold
+            && threshold.is_finite()
+            && (0.0..=1.0).contains(&threshold)
+        {
+            filter.push_str(&format!(":vad_threshold={}", format_number(threshold)));
         }
-        if let Some(duration) = options.vad_min_speech_duration {
-            if duration.is_finite() && (0.0..=5.0).contains(&duration) {
-                filter.push_str(&format!(
-                    ":vad_min_speech_duration={}",
-                    format_number(duration)
-                ));
-            }
+        if let Some(duration) = options.vad_min_speech_duration
+            && duration.is_finite()
+            && (0.0..=5.0).contains(&duration)
+        {
+            filter.push_str(&format!(
+                ":vad_min_speech_duration={}",
+                format_number(duration)
+            ));
         }
-        if let Some(duration) = options.vad_min_silence_duration {
-            if duration.is_finite() && (0.0..=5.0).contains(&duration) {
-                filter.push_str(&format!(
-                    ":vad_min_silence_duration={}",
-                    format_number(duration)
-                ));
-            }
+        if let Some(duration) = options.vad_min_silence_duration
+            && duration.is_finite()
+            && (0.0..=5.0).contains(&duration)
+        {
+            filter.push_str(&format!(
+                ":vad_min_silence_duration={}",
+                format_number(duration)
+            ));
         }
     }
     filter
@@ -378,10 +383,11 @@ pub fn srt_to_vtt(srt: &str) -> String {
         }
         // 第一个纯数字行是 SRT 序号，WebVTT 可省略。
         let mut lines = block_lines.iter().copied().peekable();
-        if let Some(first) = lines.peek() {
-            if first.trim().chars().all(|ch| ch.is_ascii_digit()) && !first.trim().is_empty() {
-                lines.next();
-            }
+        if let Some(first) = lines.peek()
+            && first.trim().chars().all(|ch| ch.is_ascii_digit())
+            && !first.trim().is_empty()
+        {
+            lines.next();
         }
         let mut body: Vec<String> = lines.map(|line| line.to_string()).collect();
         if let Some(timestamp) = body.first_mut() {
@@ -495,10 +501,12 @@ mod tests {
         options.max_len = 200; // 截断到 100
         options.gpu = WhisperGpu::Enabled { device: 2 };
         let command = build_whisper_command(&options, &whisper_caps()).unwrap();
-        assert!(command
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-map", "0:a:1"]));
+        assert!(
+            command
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["-map", "0:a:1"])
+        );
         let filter = &command.argv[command.argv.iter().position(|arg| arg == "-af").unwrap() + 1];
         assert!(filter.contains(":queue=60"));
         assert!(filter.contains(":max_len=100"));
@@ -580,10 +588,12 @@ mod tests {
         );
         options.model = model.clone();
         options.vad_model = Some(dir.join("missing-vad.bin"));
-        assert!(validate_whisper_options(&options)
-            .unwrap_err()
-            .to_string()
-            .contains("VAD 模型文件不存在"));
+        assert!(
+            validate_whisper_options(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("VAD 模型文件不存在")
+        );
         options.vad_model = None;
         options.destination = PathBuf::new();
         assert_eq!(

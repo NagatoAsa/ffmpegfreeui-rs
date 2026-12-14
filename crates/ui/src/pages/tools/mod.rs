@@ -31,7 +31,7 @@ use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
 
 use crate::events::UiCommand;
 use crate::pages::{sub_nav, sub_nav_panel};
-use crate::state::{AppState, ToolsPage, TOOLS_NAV};
+use crate::state::{AppState, TOOLS_NAV, ToolsPage};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -257,10 +257,10 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
 
     let page = state.tools_page;
     // 检查其他 VMAF 模型仅在质量评测页可见；切到其他工具页即中止后台验证（串行进程）。
-    if page != ToolsPage::Quality {
-        if let Some(host) = host() {
-            host.cancel_vmaf_model_check();
-        }
+    if page != ToolsPage::Quality
+        && let Some(host) = host()
+    {
+        host.cancel_vmaf_model_check();
     }
     let ctx = ui.ctx().clone();
     egui::Frame::NONE
@@ -272,7 +272,11 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
             if !host_installed() {
                 render_host_banner(ui, theme);
             }
-            widgets::page_scroll(ui, ("tools-content", page), |ui| match page {
+            // 工具页按原版 1200×700 的紧凑首屏排版；列表自己消耗剩余高度并滚动。
+            // 不再无条件套整页 ScrollArea，否则可用高度为无穷，Dock Fill 列表与底栏无法对齐，
+            // 还会让本来应完整可见的按钮/参数掉到首屏之外。
+            let _ = page;
+            match page {
                 ToolsPage::Concat => with_page_state(&ctx, "tools-concat", |page_state| {
                     concat::render(state, ui, page_state);
                 }),
@@ -291,7 +295,7 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
                 ToolsPage::Whisper => with_page_state(&ctx, "tools-whisper", |page_state| {
                     whisper::render(state, ui, page_state);
                 }),
-            });
+            }
         });
 }
 
@@ -337,11 +341,6 @@ pub(crate) fn inline_note(ui: &mut egui::Ui, text: impl Into<String>) -> egui::R
     )
 }
 
-/// 当前行剩余可见宽度（按滚动视口右边界裁剪，避免把滚动内容撑宽导致水平越界）。
-pub(crate) fn visible_width(ui: &egui::Ui) -> f32 {
-    (ui.clip_rect().right() - ui.cursor().left() - 2.0).max(120.0)
-}
-
 /// 3FUI 行容器：固定行高 + 行内间距 10（`JustEmptyControl` 10 宽）。
 pub(crate) fn tool_row_sized(
     ui: &mut egui::Ui,
@@ -358,11 +357,6 @@ pub(crate) fn tool_row_sized(
 /// 3FUI 42px 参数行（控件行）。
 pub(crate) fn tool_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     tool_row_sized(ui, 42.0, add_contents);
-}
-
-/// 3FUI 30px 标签行（`HtmlColorLabel` 行）。
-pub(crate) fn label_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    tool_row_sized(ui, 30.0, add_contents);
 }
 
 /// 固定宽高的行内单元格（`set_min_width` 保证列宽不被内容收缩）。
@@ -382,24 +376,19 @@ pub(crate) fn cell(
     );
 }
 
-/// 3FUI 工具栏按钮（`ModernButton`，固定宽 × 32）。
-pub(crate) fn tool_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
-    widgets::toolbar_button(ui, text, width)
+/// 3FUI 语义色工具按钮（Green/Blue/Red/Orange 仅改变文字色，灰底/圆角由公共原语统一）。
+pub(crate) fn tone_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    tone: widgets::ButtonTone,
+    width: f32,
+) -> egui::Response {
+    widgets::semantic_button(ui, text, tone, width)
 }
 
-/// 固定高度列表/表格滚动容器（3FUI `UltraDetailListView` / 多行框高度）。
-pub(crate) fn list_scroll<R>(
-    ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
-    height: f32,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    egui::ScrollArea::vertical()
-        .id_salt(id_salt)
-        .max_height(height)
-        .auto_shrink([false, false])
-        .show(ui, add_contents)
-        .inner
+/// 工具页标题与说明同一行，宽窗不换行；保留响应供附加信息图标 tooltip 使用。
+pub(crate) fn page_title(ui: &mut egui::Ui, title: &str, description: &str) -> egui::Response {
+    widgets::inline_title_description(ui, title, description)
 }
 
 /// 宿主未接线提示条。
@@ -504,8 +493,7 @@ pub fn editable_paths(
     if widgets::secondary_button(ui, "添加文件…")
         .on_hover_text("使用系统文件选择器添加一个或多个文件")
         .clicked()
-    {
-        if let Some(paths) = rfd::FileDialog::new()
+        && let Some(paths) = rfd::FileDialog::new()
             .set_title(label)
             .add_filter(
                 "媒体文件",
@@ -516,15 +504,14 @@ pub fn editable_paths(
             )
             .add_filter("所有文件", &["*"])
             .pick_files()
-        {
-            for path in paths {
-                let text = path.to_string_lossy().into_owned();
-                if !items.contains(&text) {
-                    items.push(text);
-                }
+    {
+        for path in paths {
+            let text = path.to_string_lossy().into_owned();
+            if !items.contains(&text) {
+                items.push(text);
             }
-            changed = true;
         }
+        changed = true;
     }
     if let Some(action) = outcome.action {
         match action {
@@ -738,8 +725,8 @@ pub fn line_chart(
 /// 测试用真实样本探测：优先 `FFMPEGFREEUI_RS_TEST_SAMPLE`，其次项目根 `test-media/sample.mkv`；
 /// 缺失 ffprobe 或样本时返回 `None`（测试跳过），不引入硬依赖。
 #[cfg(test)]
-pub(crate) fn test_sample_media(
-) -> Option<(std::path::PathBuf, ffmpegfreeui_rs_core::probe::MediaInfo)> {
+pub(crate) fn test_sample_media()
+-> Option<(std::path::PathBuf, ffmpegfreeui_rs_core::probe::MediaInfo)> {
     use std::process::Command;
 
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -928,5 +915,124 @@ mod tests {
         );
         assert_eq!(commands_text(&[command]), "ffmpeg -i in.mp4");
         assert_eq!(commands_text(&[]), "");
+    }
+
+    fn render_in_tool_box(
+        label: &str,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(750.0, 618.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(750.0, 618.0));
+                        draw(ui);
+                    },
+                );
+            });
+            rects.clear();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut rects);
+            }
+            output.textures_delta.clear();
+        }
+        let _ = label;
+        rects
+    }
+
+    #[test]
+    fn nonempty_status_and_error_messages_stay_inside_700p_tool_pages() {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+        let app = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-tools-msg-layout")),
+            Settings::default(),
+        );
+        let bottom_limit = 618.5;
+
+        // 合并：底部状态在 Fill 列表收缩后仍完整位于页内。
+        let mut concat_page = concat::ConcatPageState {
+            files: vec!["/videos/a.mp4".into(), "/videos/b.mp4".into()],
+            status: "已添加到编码队列".into(),
+            ..concat::ConcatPageState::default()
+        };
+        let rects = render_in_tool_box("concat", |ui| concat::render(&app, ui, &mut concat_page));
+        for needle in ["已添加到编码队列", "启动合并", "选择位置"] {
+            let (_, rect) = rects
+                .iter()
+                .find(|(text, _)| text == needle)
+                .unwrap_or_else(|| panic!("合并页缺少文本「{needle}」"));
+            assert!(
+                rect.bottom() <= bottom_limit,
+                "合并页「{needle}」越出下沿: {rect:?}"
+            );
+        }
+
+        // 混流：底栏后的非空 status + errors 同时保留可见，表格自动让出消息区。
+        let mut mux_page = mux::MuxPageState {
+            status: "已添加到编码队列".into(),
+            errors: vec!["测试错误：输出目录不存在".into()],
+            ..mux::MuxPageState::default()
+        };
+        let rects = render_in_tool_box("mux", |ui| mux::render(&app, ui, &mut mux_page));
+        for needle in [
+            "已添加到编码队列",
+            "错误：测试错误：输出目录不存在",
+            "启动混流",
+        ] {
+            let (_, rect) = rects
+                .iter()
+                .find(|(text, _)| text == needle)
+                .unwrap_or_else(|| panic!("混流页缺少文本「{needle}」"));
+            assert!(
+                rect.bottom() <= bottom_limit,
+                "混流页「{needle}」越出下沿: {rect:?}"
+            );
+        }
+
+        // 抽流：状态和警告在灰壳列表下方，而非被 Fill 列表推到视口外。
+        let mut extract_page = extract::ExtractPageState {
+            status: "已提取 2 个流".into(),
+            warnings: vec!["测试警告：跳过了一个不支持的流".into()],
+            ..extract::ExtractPageState::default()
+        };
+        let rects =
+            render_in_tool_box("extract", |ui| extract::render(&app, ui, &mut extract_page));
+        for needle in ["已提取 2 个流", "测试警告：跳过了一个不支持的流"] {
+            let (_, rect) = rects
+                .iter()
+                .find(|(text, _)| text == needle)
+                .unwrap_or_else(|| panic!("抽流页缺少文本「{needle}」"));
+            assert!(
+                rect.bottom() <= bottom_limit,
+                "抽流页「{needle}」越出下沿: {rect:?}"
+            );
+        }
+        assert!(extract::message_area_height("", &[]) == 0.0);
+        assert!(extract::message_area_height("已提取 2 个流", &["警告".into()]) >= 40.0);
     }
 }

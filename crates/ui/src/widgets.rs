@@ -6,7 +6,11 @@
 //! 主要入口：
 //! - 表单行：[`labeled_row`]、[`text_field`]、[`combo_field`]、[`checkbox_field`]、
 //!   [`switch_field`]、[`slider_field`]、[`multiline_field`]；
-//! - 表格：[`dyn_table`] / [`dyn_table_with_menu`]（基于 `egui_extras::TableBuilder`）；
+//! - 3FUI 公共原语：[`param_slider`]（参数滑块）、[`page_tab_bar`]（页内 Tab 条）、
+//!   [`inline_title_description`]（13pt 标题 + 10pt 说明）、[`list_shell_frame`] /
+//!   [`ListTableStyle`]、[`semantic_button`] / [`ButtonTone`]、[`list_checkbox`]；
+//! - 表格：[`dyn_table`] / [`dyn_table_with_menu`] / [`dyn_table_with_style`]
+//!   （基于 `egui_extras::TableBuilder`，3FUI 灰圆角壳）；
 //! - 列表：[`editable_list`]；
 //! - 中文排版：[`ellipsize`]、[`cjk_layout_job`]、[`wrapped_label`]；
 //! - 页面容器：[`page_scroll`]、[`card`]、[`section_title`]、[`page_header`]；
@@ -14,7 +18,7 @@
 //!   [`floating_tip`]；
 //! - 二级窗口：[`secondary_window`]（统一 Frame/标题样式 + 淡入/滑入入场）；
 //! - 按钮与标记：[`primary_button`]、[`secondary_button`]、[`danger_button`]、
-//!   [`toolbar_button`]、[`chip`]。
+//!   [`toolbar_button`]、[`semantic_button`]、[`chip`]。
 
 use std::collections::VecDeque;
 
@@ -46,6 +50,12 @@ pub const LABEL_WIDTH: f32 = 200.0;
 /// `item_spacing.x = 8`（`Theme::base` 两套调色板共用几何，故浅色/深色同值）。
 /// 只影响水平间距，不改变控件宽度、行高与文案。
 pub const FORM_LABEL_GAP: f32 = 8.0;
+
+/// 3FUI `ModernCheckBox.ItemSpacing`：复选框方框 → 文字间距 10px（深/浅一致）。
+///
+/// 与行标签间距 [`FORM_LABEL_GAP`] 分开：复选框按参考 Designer 保留 10px，
+/// 普通表单行标签仍沿用 8px，避免改变既有页面列宽。
+pub const CHECKBOX_TEXT_GAP: f32 = 10.0;
 
 /// 表单输入框内文字（含水印/提示）左内边距 token（8px）。
 ///
@@ -82,10 +92,13 @@ pub fn spinner(ui: &mut egui::Ui) -> egui::Response {
 }
 
 /// 颜色线性插值（t=0 → from，t=1 → to）。
+///
+/// `Color32` 内部按预乘通道存储；直接在预乘空间插值，避免把预乘通道当作
+/// unmultiplied 值再次预乘（会把半透明灰压暗、使导航选中色失去 3FUI 的 #606060/#585858）。
 fn blend_color(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-    egui::Color32::from_rgba_unmultiplied(
+    egui::Color32::from_rgba_premultiplied(
         mix(from.r(), to.r()),
         mix(from.g(), to.g()),
         mix(from.b(), to.b()),
@@ -131,25 +144,64 @@ fn overlay_entrance(ctx: &egui::Context, key: &'static str, signature: &str, dur
     (((now - start) as f32) / duration.max(0.001)).clamp(0.0, 1.0)
 }
 
-/// 输入框视觉（token：input bg/border/focus + placeholder）。
-fn apply_input_visuals(ui: &mut egui::Ui, theme: &Theme) {
-    let visuals = ui.visuals_mut();
-    visuals.extreme_bg_color = theme.input_bg;
-    visuals.text_edit_bg_color = Some(theme.input_bg);
-    visuals.weak_text_color = Some(theme.placeholder);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.input_border);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.input_border);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.input_border_focus);
+/// 3FUI 控件统一圆角 10（参数/工具下拉、输入、中性按钮）。
+fn control_radius(theme: &Theme) -> egui::CornerRadius {
+    egui::CornerRadius::same(theme.radius_lg)
 }
 
-/// 在输入框作用域内应用 token 视觉。
-fn input_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let theme = theme(ui);
-    ui.scope(|ui| {
-        apply_input_visuals(ui, &theme);
-        add(ui)
-    })
-    .inner
+/// 220 灰 α40/60/80 控件表面填充（深色为覆盖色，浅色为显式浅表面）。
+fn control_surface_color(theme: &Theme, hovered: bool, pressed: bool) -> egui::Color32 {
+    if pressed {
+        theme.control_surface_pressed
+    } else if hovered {
+        theme.control_surface_hover
+    } else {
+        theme.control_surface
+    }
+}
+
+/// 在当前 egui 作用域应用 3FUI 控件视觉（供原生 Button/ComboBox 与自定义控件共用）。
+fn apply_control_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    let radius = control_radius(theme);
+    let visuals = ui.visuals_mut();
+    let fg = egui::Stroke::new(1.0, theme.button_text);
+    let widgets = &mut visuals.widgets;
+    widgets.inactive.weak_bg_fill = theme.control_surface;
+    widgets.hovered.weak_bg_fill = theme.control_surface_hover;
+    widgets.active.weak_bg_fill = theme.control_surface_pressed;
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.bg_stroke = egui::Stroke::NONE;
+        widget.corner_radius = radius;
+        widget.fg_stroke = fg;
+        widget.expansion = 0.0;
+    }
+    widgets.open.weak_bg_fill = theme.control_surface_pressed;
+}
+
+/// 绘制 3FUI 控件表面：灰 α40（hover α60 / pressed α80）+ 可选 focus 白 α80 描边。
+fn paint_control_surface(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: egui::CornerRadius,
+    theme: &Theme,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+) {
+    painter.rect_filled(rect, radius, control_surface_color(theme, hovered, pressed));
+    if focused {
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, theme.focus_border),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// 下拉弹层项视觉（背景/边框由全局 window_fill/window_stroke 提供）。
@@ -373,7 +425,87 @@ pub fn labeled_row<'a>(
     row_response
 }
 
-/// 单行文本输入（高 30、圆角 6、占位水印）。
+/// 单行 3FUI 表面输入框：自绘灰 α40 底板 + 无框 `TextEdit` 文本层。
+///
+/// - 常态 220 灰 α40、hover α60、按下/聚焦 α80、无常态描边；
+/// - focus 时绘制 1px `focus_border`（深色白 α80 / 浅色蓝）；
+/// - 文本左内边距 `inset`，水印 `watermark`，正文 Silver/主题正文色。
+#[allow(clippy::too_many_arguments)]
+fn single_line_surface_input(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    buffer: &mut String,
+    placeholder: &str,
+    width: f32,
+    height: f32,
+    radius: egui::CornerRadius,
+    inset: i8,
+) -> egui::Response {
+    let theme = theme(ui);
+    let enabled = ui.is_enabled();
+    let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
+    let hovered = enabled && ui.rect_contains_pointer(planned);
+    let focused = enabled && ui.memory(|memory| memory.has_focus(id));
+    let pressed = enabled
+        && ui.input(|input| {
+            input.pointer.primary_down()
+                && input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pos| planned.contains(pos))
+        });
+    let (rect, outer_response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    paint_control_surface(&painter, rect, radius, &theme, hovered, pressed, focused);
+    let text_color = if enabled {
+        theme.text
+    } else {
+        theme.text_disabled
+    };
+    let inner = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().interact_size.y = height;
+                let visuals = ui.visuals_mut();
+                visuals.weak_text_color = Some(theme.watermark);
+                // 交由 TextEdit::text_color 控制正文、weak_text_color 控制水印；
+                // 全局 override_text_color 会把水印也压成正文 Silver。
+                visuals.override_text_color = None;
+                visuals.widgets.inactive.corner_radius = radius;
+                visuals.widgets.hovered.corner_radius = radius;
+                visuals.widgets.active.corner_radius = radius;
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+                ui.add_sized(
+                    egui::vec2(width, height),
+                    egui::TextEdit::singleline(buffer)
+                        .id(id)
+                        .hint_text(placeholder)
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(inset, 0)))
+                        .text_color(text_color)
+                        .align(egui::Align2::LEFT_CENTER),
+                )
+            },
+        )
+        .inner;
+    // 点击/键盘聚焦可能发生在本帧；在文本层之后补焦点描边，保证首帧即可见。
+    if enabled && ui.memory(|memory| memory.has_focus(id)) {
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, theme.focus_border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    inner.union(outer_response)
+}
+
+/// 单行文本输入（3FUI：高 32、圆角 10、灰 α40 表面、无常态边框、焦点白 α80）。
 pub fn text_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -386,15 +518,16 @@ pub fn text_field(
         .push_id(&id_salt, |ui| {
             // 小窗口下不让固定宽度把卡片撑出右边界。
             let width = width.min(ui.available_width()).max(48.0);
-            input_scope(ui, |ui| {
-                ui.add_sized(
-                    egui::vec2(width, theme.control_height),
-                    egui::TextEdit::singleline(buffer)
-                        .hint_text(placeholder)
-                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
-                        .align(egui::Align2::LEFT_CENTER),
-                )
-            })
+            single_line_surface_input(
+                ui,
+                ui.make_persistent_id("text-edit"),
+                buffer,
+                placeholder,
+                width,
+                theme.control_height_md,
+                control_radius(&theme),
+                FORM_TEXT_INSET,
+            )
         })
         .inner;
     #[cfg(test)]
@@ -438,20 +571,17 @@ pub fn path_field(
             let width = width.min(ui.available_width()).max(130.0);
             let button_width = 66.0;
             let text_width = (width - button_width - 6.0).max(60.0);
-            let text_response = input_scope(ui, |ui| {
-                ui.add_sized(
-                    egui::vec2(text_width, theme.control_height),
-                    egui::TextEdit::singleline(value)
-                        .hint_text(placeholder)
-                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
-                        .align(egui::Align2::LEFT_CENTER),
-                )
-            });
-            let button_response = ui
-                .add_sized(
-                    egui::vec2(button_width, theme.control_height),
-                    egui::Button::new("选择…"),
-                )
+            let text_response = single_line_surface_input(
+                ui,
+                ui.make_persistent_id("path-edit"),
+                value,
+                placeholder,
+                text_width,
+                theme.control_height_md,
+                control_radius(&theme),
+                FORM_TEXT_INSET,
+            );
+            let button_response = semantic_button(ui, "选择…", ButtonTone::Neutral, button_width)
                 .on_hover_text("使用系统文件选择器（仍可直接输入路径）");
             let mut changed = text_response.changed();
             if button_response.clicked() {
@@ -477,7 +607,7 @@ pub fn path_field(
     .inner
 }
 
-/// 搜索框（导航顶部/列表过滤；高 30、圆角 5、水印）。/// 搜索框（导航顶部/列表过滤；高 30、圆角 5、水印）。
+/// 搜索框（导航顶部/列表过滤；3FUI：高 30、圆角 5、灰 α40 表面、左内边距 10、无常态边框）。
 pub fn search_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -487,15 +617,17 @@ pub fn search_field(
 ) -> egui::Response {
     let theme = theme(ui);
     ui.push_id(id_salt, |ui| {
-        input_scope(ui, |ui| {
-            ui.add_sized(
-                egui::vec2(width, theme.control_height),
-                egui::TextEdit::singleline(buffer)
-                    .hint_text(placeholder)
-                    .margin(egui::Margin::symmetric(SEARCH_TEXT_INSET, 4))
-                    .align(egui::Align2::LEFT_CENTER),
-            )
-        })
+        let width = width.min(ui.available_width()).max(48.0);
+        single_line_surface_input(
+            ui,
+            ui.make_persistent_id("search-edit"),
+            buffer,
+            placeholder,
+            width,
+            theme.control_height,
+            egui::CornerRadius::same(theme.radius_search),
+            SEARCH_TEXT_INSET,
+        )
     })
     .inner
 }
@@ -514,11 +646,17 @@ pub fn combo_field(
     let response = ui
         .push_id(id_salt, |ui| {
             ui.scope(|ui| {
-                ui.spacing_mut().interact_size.y = theme.control_height;
+                apply_control_visuals(ui, &theme);
+                ui.spacing_mut().interact_size.y = theme.control_height_md;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
                 let width = width.min(ui.available_width()).max(80.0);
                 egui::ComboBox::from_id_salt("field")
                     .width(width)
-                    .selected_text(combo_display_text(selected))
+                    .selected_text(
+                        egui::RichText::new(combo_display_text(selected))
+                            .size(theme.font_body)
+                            .color(theme.text),
+                    )
                     .show_ui(ui, |ui| {
                         ui.set_min_width(width);
                         apply_popup_item_visuals(ui, &theme);
@@ -560,37 +698,65 @@ pub fn editable_combo(
 ) -> FieldResponse {
     let theme = theme(ui);
     let popup_id = ui.make_persistent_id(("editable-combo-popup", &id_salt));
+    let text_id = ui.make_persistent_id(("editable-combo-text", &id_salt));
     let mut changed = false;
     let width = width.min(ui.available_width()).max(120.0);
-    let arrow_width = 26.0;
-    let field_width = (width - arrow_width - 2.0).max(60.0);
-    // 统一底色 + 圆角：文本与箭头在同一控件框内（3FUI ModernComboBox 外观）。
-    let frame = egui::Frame::NONE
-        .fill(theme.input_bg)
-        .corner_radius(6)
-        .stroke(egui::Stroke::new(1.0, theme.border))
-        .inner_margin(egui::Margin::symmetric(1, 1))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.horizontal(|ui| {
-                apply_input_visuals(ui, &theme);
+    let height = theme.control_height_md;
+    let arrow_width = 28.0;
+    let field_width = (width - arrow_width).max(60.0);
+    let radius = control_radius(&theme);
+    let enabled = ui.is_enabled();
+    let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
+    let focused = enabled && ui.memory(|memory| memory.has_focus(text_id));
+    let hovered = enabled && ui.rect_contains_pointer(planned);
+    let pressed = enabled
+        && (focused
+            || ui.input(|input| {
+                input.pointer.primary_down()
+                    && input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|pos| planned.contains(pos))
+            }));
+    let (outer_rect, outer_response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    paint_control_surface(
+        &painter, outer_rect, radius, &theme, hovered, pressed, focused,
+    );
+    let text_color = if enabled {
+        theme.text
+    } else {
+        theme.text_disabled
+    };
+    let (text_response, arrow_response) = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(outer_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().interact_size.y = height;
+                let visuals = ui.visuals_mut();
+                visuals.weak_text_color = Some(theme.watermark);
+                visuals.override_text_color = None;
                 let text = ui.add_sized(
-                    egui::vec2(field_width, theme.control_height - 2.0),
+                    egui::vec2(field_width, height),
                     egui::TextEdit::singleline(value)
-                        .frame(egui::Frame::NONE)
+                        .id(text_id)
+                        .frame(
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(FORM_TEXT_INSET, 0)),
+                        )
                         .hint_text(water_text)
-                        .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 4))
+                        .text_color(text_color)
                         .align(egui::Align2::LEFT_CENTER),
                 );
                 let (rect, arrow) = ui.allocate_exact_size(
-                    egui::vec2(arrow_width, theme.control_height - 2.0),
+                    egui::vec2((width - field_width).max(1.0), height),
                     egui::Sense::click(),
                 );
                 if ui.is_rect_visible(rect) {
-                    let visuals = ui.style().interact(&arrow);
-                    if arrow.hovered() {
-                        ui.painter().rect_filled(rect, 5.0, theme.hover);
-                    }
                     let center = rect.center();
                     let size = egui::vec2(9.0, 5.0);
                     let points = vec![
@@ -600,15 +766,26 @@ pub fn editable_combo(
                     ];
                     ui.painter().add(egui::Shape::convex_polygon(
                         points,
-                        visuals.fg_stroke.color,
+                        if enabled {
+                            theme.text
+                        } else {
+                            theme.text_disabled
+                        },
                         egui::Stroke::NONE,
                     ));
                 }
                 (text, arrow)
-            })
-            .inner
-        });
-    let (text_response, arrow_response) = frame.inner;
+            },
+        )
+        .inner;
+    if enabled && !focused && ui.memory(|memory| memory.has_focus(text_id)) {
+        painter.rect_stroke(
+            outer_rect,
+            radius,
+            egui::Stroke::new(1.0, theme.focus_border),
+            egui::StrokeKind::Inside,
+        );
+    }
     let arrow_response = arrow_response
         .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
     let mut chosen: Option<String> = None;
@@ -642,12 +819,12 @@ pub fn editable_combo(
     } else if text_response.changed() {
         changed = true;
     }
-    let response = text_response.union(arrow_response);
+    let response = text_response.union(arrow_response).union(outer_response);
     #[cfg(test)]
     crate::layout_probe::record_response(
         crate::layout_probe::KIND_EDITABLE_COMBO,
         || format!("id={id_salt:?} 水印={water_text}"),
-        &response.union(frame.response),
+        &response,
         ui,
     );
     FieldResponse { changed, response }
@@ -672,15 +849,45 @@ pub fn checkbox_field(
     param_checkbox(ui, text, value)
 }
 
-/// 3FUI ModernCheckBox（16px 框体 / 32px 控件高）：
-/// 参数页/弹窗统一使用；token 依据 `ModernCheckBox.vb:537,548`（框 16、圆角 2）。
+/// 3FUI ModernCheckBox：22px 框体 / 圆角 5 / 32px 控件高 / 文字间距 10px。
 ///
-/// 说明：早期实现的 22px 框体在 3FUI 源码中不存在，
-/// 本实现按 token 文档结论统一为 16px；控件整体高度取 32，与原 `294×32` Designer 一致。
+/// 未选为 220 灰 α40（hover α60 / pressed α80）+ 1px `checkbox_border` 可辨轮廓
+/// （深 #A8A8A8 / 浅 #808080，叠 #181818/#363636 均 ≥3:1）；选中为 OliveDrab #6B8E23
+/// + 白色勾号（不再叠加轮廓）。禁用时框体、轮廓与勾号统一压暗。
 pub fn param_checkbox(
     ui: &mut egui::Ui,
     text: impl Into<egui::WidgetText>,
     value: &mut bool,
+) -> egui::Response {
+    let theme = theme(ui);
+    checkbox_with_metrics(
+        ui,
+        text,
+        value,
+        theme.checkbox_size,
+        theme.checkbox_radius,
+        CHECKBOX_TEXT_GAP,
+    )
+}
+
+/// 列表专用复选框：20px 框体 / 圆角 3 / 文字间距 10px（3FUI `抽流` 列表规格）。
+///
+/// 颜色与 [`param_checkbox`] 相同（灰 α40 未选 + 可辨轮廓 / OliveDrab 选中 + 白勾）。
+pub fn list_checkbox(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    value: &mut bool,
+) -> egui::Response {
+    checkbox_with_metrics(ui, text, value, 20.0, 3, CHECKBOX_TEXT_GAP)
+}
+
+fn checkbox_with_metrics(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    value: &mut bool,
+    size: f32,
+    radius: u8,
+    text_gap: f32,
 ) -> egui::Response {
     let theme = theme(ui);
     let enabled = ui.is_enabled();
@@ -693,16 +900,25 @@ pub fn param_checkbox(
         ui.available_width(),
         egui::TextStyle::Body,
     );
-    let size = theme.checkbox_size;
     let height = galley.size().y.max(theme.checkbox_control_height).max(size);
-    // 方框 → 文字：与行标签 → 控件同一 token（见 FORM_LABEL_GAP）。
-    let width = size + FORM_LABEL_GAP + galley.size().x;
+    let gap = if galley.size().x > 0.0 { text_gap } else { 0.0 };
+    let width = size + gap + galley.size().x;
     let (rect, mut response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if enabled && response.clicked() {
+    let mut toggled = enabled && response.clicked();
+    if enabled
+        && response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+    {
+        toggled = true;
+    }
+    if toggled {
+        if response.clicked() {
+            response.request_focus();
+        }
         *value = !*value;
         response.mark_changed();
     }
@@ -722,34 +938,57 @@ pub fn param_checkbox(
         enabled && response.hovered(),
         theme.animation_hover,
     );
-    let base = blend_color(theme.checkbox_bg, theme.checkbox_hover_bg, hover_t);
-    let fill = blend_color(base, theme.checkbox_bg_checked, check_t);
-    let radius = egui::CornerRadius::same(theme.checkbox_radius);
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let base = if pressed {
+        theme.checkbox_pressed_bg
+    } else {
+        blend_color(theme.checkbox_bg, theme.checkbox_hover_bg, hover_t)
+    };
+    let disabled_dim = if enabled { 1.0 } else { 0.55 };
+    let fill = blend_color(base, theme.checkbox_bg_checked, check_t).gamma_multiply(disabled_dim);
+    let radius = egui::CornerRadius::same(radius);
     ui.painter().rect_filled(box_rect, radius, fill);
-    ui.painter().rect_stroke(
-        box_rect,
-        radius,
-        egui::Stroke::new(1.0, theme.checkbox_border),
-        egui::StrokeKind::Inside,
-    );
+    let outline_progress = (1.0 - check_t).clamp(0.0, 1.0);
+    if outline_progress > 0.01 {
+        let outline = if enabled {
+            theme.checkbox_border
+        } else {
+            theme.checkbox_border.gamma_multiply(disabled_dim)
+        };
+        ui.painter().rect_stroke(
+            box_rect,
+            radius,
+            egui::Stroke::new(1.0, outline.gamma_multiply(outline_progress)),
+            egui::StrokeKind::Inside,
+        );
+    }
     if check_t > 0.0 {
-        let stroke = egui::Stroke::new(2.0, theme.checkbox_check.gamma_multiply(check_t));
+        let stroke = egui::Stroke::new(
+            2.2,
+            theme.checkbox_check.gamma_multiply(check_t * disabled_dim),
+        );
+        let check_left = box_rect.left() + size * 0.20;
+        let check_mid = box_rect.left() + size * 0.43;
+        let check_right = box_rect.right() - size * 0.20;
+        let check_mid_y = box_rect.center().y + size * 0.02;
+        let check_top_y = box_rect.top() + size * 0.24;
+        let check_bottom_y = box_rect.bottom() - size * 0.22;
         ui.painter().line_segment(
             [
-                egui::pos2(box_rect.left() + 3.5, box_rect.center().y),
-                egui::pos2(box_rect.center().x - 1.0, box_rect.bottom() - 4.0),
+                egui::pos2(check_left, check_mid_y),
+                egui::pos2(check_mid, check_bottom_y),
             ],
             stroke,
         );
         ui.painter().line_segment(
             [
-                egui::pos2(box_rect.center().x - 1.0, box_rect.bottom() - 4.0),
-                egui::pos2(box_rect.right() - 3.5, box_rect.top() + 4.0),
+                egui::pos2(check_mid, check_bottom_y),
+                egui::pos2(check_right, check_top_y),
             ],
             stroke,
         );
     }
-    let text_left = box_rect.right() + FORM_LABEL_GAP;
+    let text_left = box_rect.right() + gap;
     ui.painter().galley(
         egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -764,7 +1003,8 @@ pub fn param_checkbox(
     response
 }
 
-/// 开关（自绘胶囊轨道 + 圆形滑块；控件高 35、轨道 50×26、滑块边距 3）。
+/// BooleanSwitch（3FUI：55×32 胶囊轨道 + 24px 圆形滑块；关灰 α40、开 MediumSlateBlue、
+/// 轨道 2px `switch_border` 描边、knob #DCDCDC 且 padding 4 / 无旋钮描边）。
 ///
 /// 文字 → 轨道间距与行标签 → 控件同一 token（[`FORM_LABEL_GAP`]）。
 pub fn switch_field(
@@ -789,7 +1029,7 @@ pub fn switch_field(
         } else {
             label_text + FORM_LABEL_GAP
         };
-        let switch_size = egui::vec2(theme.switch_width, (theme.switch_height - 9.0).max(18.0));
+        let switch_size = egui::vec2(theme.switch_width, theme.switch_height);
         let total_width = label_width + switch_size.x;
         let (rect, mut response) = ui.allocate_exact_size(
             egui::vec2(total_width, theme.switch_height),
@@ -820,10 +1060,13 @@ pub fn switch_field(
         );
         let on_t = animated_bool(ui, response.id.with("on"), *value, theme.animation_button);
         let track_fill = blend_color(theme.switch_track_off, theme.switch_track_on, on_t);
-        ui.painter().rect_filled(
+        let track_radius = egui::CornerRadius::same((switch_size.y * 0.5) as u8);
+        ui.painter().rect_filled(track, track_radius, track_fill);
+        ui.painter().rect_stroke(
             track,
-            egui::CornerRadius::same((switch_size.y * 0.5) as u8),
-            track_fill,
+            track_radius,
+            egui::Stroke::new(2.0, theme.switch_border),
+            egui::StrokeKind::Inside,
         );
         let thumb_radius = (switch_size.y - theme.switch_thumb_margin * 2.0) * 0.5;
         let knob_off = track.left() + theme.switch_thumb_margin + thumb_radius;
@@ -833,12 +1076,6 @@ pub fn switch_field(
             egui::pos2(knob_x, track.center().y),
             thumb_radius,
             theme.switch_thumb,
-        );
-        // 浅色 OFF 态：近白滑块 + 1px #707070 边框，避免滑块/轨道 (#A9C0D5) 糊在一起。
-        ui.painter().circle_stroke(
-            egui::pos2(knob_x, track.center().y),
-            thumb_radius,
-            egui::Stroke::new(1.0, theme.checkbox_border),
         );
         #[cfg(test)]
         if !label.is_empty() {
@@ -895,6 +1132,429 @@ pub fn slider_field(
     })
     .inner
     .into()
+}
+
+/// 参数滑块语义色（3FUI `ExcellentTrackBar` 覆写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderTone {
+    /// IndianRed：VAD 阈值等危险/高阈值参数。
+    IndianRed,
+    /// OliveDrab：最短语音、最短静音、质量评测相关参数。
+    OliveDrab,
+    /// CornflowerBlue：一般阈值/默认音频调整参数。
+    CornflowerBlue,
+    /// MediumPurple：色彩管理相关参数。
+    MediumPurple,
+}
+
+impl SliderTone {
+    /// 全部语义色（演示/测试遍历用）。
+    pub const ALL: [Self; 4] = [
+        Self::IndianRed,
+        Self::OliveDrab,
+        Self::CornflowerBlue,
+        Self::MediumPurple,
+    ];
+
+    /// 当前主题下的滑块常态把手填充色（深/浅色均保证白字对比 ≥4.5:1）。
+    #[must_use]
+    pub fn color(self, theme: &Theme) -> egui::Color32 {
+        self.color_for_state(theme, SliderVisualState::Inactive)
+    }
+
+    /// 当前主题 + 交互状态下的把手填充色。
+    ///
+    /// 状态色从主题常态 token 派生：hover 混入 5% 白，pressed 混入 10% 黑；
+    /// 深/浅两套基础 token 均留出余量，使三种状态上白字都保持 ≥4.5:1。
+    #[must_use]
+    pub fn color_for_state(self, theme: &Theme, state: SliderVisualState) -> egui::Color32 {
+        let base = match self {
+            Self::IndianRed => theme.slider_tone_red,
+            Self::OliveDrab => theme.slider_tone_olive,
+            Self::CornflowerBlue => theme.slider_tone_blue,
+            Self::MediumPurple => theme.slider_tone_purple,
+        };
+        match state {
+            SliderVisualState::Inactive => base,
+            SliderVisualState::Hovered => blend_color(base, egui::Color32::WHITE, 0.05),
+            SliderVisualState::Pressed => blend_color(base, egui::Color32::BLACK, 0.10),
+        }
+    }
+}
+
+/// 彩色参数滑块的交互状态（用于语义把手填充色的对比度约束）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderVisualState {
+    /// 常态。
+    Inactive,
+    /// 指针悬停（基础色混 5% 白）。
+    Hovered,
+    /// 按下/拖动（基础色混 10% 黑）。
+    Pressed,
+}
+
+/// 参数滑块朝向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderOrientation {
+    /// 水平：min 在左、max 在右。
+    Horizontal,
+    /// 竖直（响度/色彩列）：max 在上、min 在下（3FUI ExcellentTrackBar 竖排）。
+    Vertical,
+}
+
+/// [`param_slider`] 的外观与几何选项。
+///
+/// 默认横向把手 38×28、圆角 4、显示 1 位小数；音频响度用
+/// [`Self::audio_loudness`]（竖排 42×30 把手、整数显示）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamSliderOptions {
+    /// 朝向。
+    pub orientation: SliderOrientation,
+    /// 语义色。
+    pub tone: SliderTone,
+    /// 控件期望宽度（横向为总宽；竖排为列宽，至少等于把手宽）。
+    pub width: f32,
+    /// 控件期望高度（竖排为总高；横向至少等于把手高）。
+    pub height: f32,
+    /// 把手宽。
+    pub thumb_width: f32,
+    /// 把手高。
+    pub thumb_height: f32,
+    /// 把手圆角。
+    pub thumb_radius: u8,
+    /// 把手值文本小数位。
+    pub decimals: usize,
+    /// 拖动/键盘步长。
+    pub step: f64,
+}
+
+impl ParamSliderOptions {
+    /// 水平参数滑块：默认把手 38×28、圆角 4、1 位小数、step 0.1、控件高 28。
+    #[must_use]
+    pub const fn horizontal(tone: SliderTone, width: f32) -> Self {
+        Self {
+            orientation: SliderOrientation::Horizontal,
+            tone,
+            width,
+            height: 28.0,
+            thumb_width: 38.0,
+            thumb_height: 28.0,
+            thumb_radius: 4,
+            decimals: 1,
+            step: 0.1,
+        }
+    }
+
+    /// 竖直参数滑块：默认把手 38×28、圆角 4、1 位小数、step 0.1。
+    #[must_use]
+    pub const fn vertical(tone: SliderTone, width: f32, height: f32) -> Self {
+        Self {
+            orientation: SliderOrientation::Vertical,
+            tone,
+            width,
+            height,
+            thumb_width: 38.0,
+            thumb_height: 28.0,
+            thumb_radius: 4,
+            decimals: 1,
+            step: 0.1,
+        }
+    }
+
+    /// 音频响度竖排滑块：42×30 把手、列宽 42、整数显示、step 1。
+    #[must_use]
+    pub const fn audio_loudness(tone: SliderTone, height: f32) -> Self {
+        Self {
+            orientation: SliderOrientation::Vertical,
+            tone,
+            width: 42.0,
+            height,
+            thumb_width: 42.0,
+            thumb_height: 30.0,
+            thumb_radius: 4,
+            decimals: 0,
+            step: 1.0,
+        }
+    }
+
+    /// 设置把手尺寸。
+    #[must_use]
+    pub const fn with_thumb_size(mut self, width: f32, height: f32) -> Self {
+        self.thumb_width = width;
+        self.thumb_height = height;
+        self
+    }
+
+    /// 设置显示小数位。
+    #[must_use]
+    pub const fn with_decimals(mut self, decimals: usize) -> Self {
+        self.decimals = decimals;
+        self
+    }
+
+    /// 设置键盘/拖动步长。
+    #[must_use]
+    pub const fn with_step(mut self, step: f64) -> Self {
+        self.step = step;
+        self
+    }
+}
+
+/// 格式化参数滑块把手内的值文本。
+fn format_param_slider_value(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return "--".to_owned();
+    }
+    let decimals = decimals.min(6);
+    let rounded = round_to_decimals(value, decimals);
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    format!("{rounded:.decimals$}")
+}
+
+fn slider_step(options: &ParamSliderOptions, lo: f64, hi: f64) -> f64 {
+    if options.step.is_finite() && options.step > 0.0 {
+        options.step
+    } else if hi > lo {
+        ((hi - lo) / 100.0).max(f64::EPSILON)
+    } else {
+        1.0
+    }
+}
+
+/// 3FUI 参数滑块公共原语（`ExcellentTrackBar` 等效外观 + 键盘/拖动交互）。
+///
+/// - 细轨高 `theme.slider_rail_height`（6px）、白 α120（浅色黑 α120）、无 trailing fill；
+/// - 把手为 `thumb_width × thumb_height`（默认 38×28，音频响度 42×30）圆角 4 的语义色块，
+///   居中白字显示格式化值（默认 1 位小数，可配置）；常态/悬停/按下使用
+///   [`SliderTone::color_for_state`] 的加深填充，深/浅主题白字均 ≥4.5:1；
+/// - 横向 min 在左 / max 在右；竖向 max 在上 / min 在下；点击轨道、按住拖动均更新数值；
+/// - 聚焦后 `←/↓` 减一步、`→/↑` 加一步、`PageUp/PageDown` ±10 步、`Home/End` 到端点；
+/// - 禁用态（父级 `ui.add_enabled_ui(false, ..)`）不响应且把手压暗；深浅主题均走显式 token。
+///
+/// 页面典型用法：
+/// - Whisper / 音量：`ParamSliderOptions::horizontal(SliderTone::CornflowerBlue, 150.0)`
+///   `.with_step(0.1).with_decimals(1)`；
+/// - 音频响度列：`ParamSliderOptions::audio_loudness(SliderTone::IndianRed, 140.0)`；
+/// - 色彩列：`ParamSliderOptions::vertical(SliderTone::MediumPurple, 42.0, 120.0)`。
+pub fn param_slider(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    options: ParamSliderOptions,
+) -> egui::Response {
+    let theme = theme(ui);
+    let enabled = ui.is_enabled();
+    let width = options.width.max(options.thumb_width).max(1.0);
+    let height = options.height.max(options.thumb_height).max(1.0);
+    let id = ui.make_persistent_id(("param-slider", &id_salt));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut response = ui.interact(rect, id, egui::Sense::click_and_drag());
+    let (start, end) = (*range.start(), *range.end());
+    let (lo, hi) = if start.is_finite() && end.is_finite() {
+        (start.min(end), start.max(end))
+    } else {
+        (0.0, 1.0)
+    };
+    let old_value = *value;
+    let step = slider_step(&options, lo, hi);
+    let precision = options.decimals.saturating_add(6).min(12);
+
+    let geometry = |value: f64| -> (egui::Rect, egui::Rect) {
+        let rail = theme.slider_rail_height.max(1.0);
+        let fraction = if hi > lo {
+            if value.is_finite() {
+                ((value.clamp(lo, hi) - lo) / (hi - lo)) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.5
+        };
+        match options.orientation {
+            SliderOrientation::Horizontal => {
+                let track_left = rect.left() + options.thumb_width * 0.5;
+                let track_right = rect.right() - options.thumb_width * 0.5;
+                let track_width = (track_right - track_left).max(1.0);
+                let track_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.center().y),
+                    egui::vec2(track_width, rail),
+                );
+                let center_x = track_left + fraction * track_width;
+                let thumb_rect = egui::Rect::from_center_size(
+                    egui::pos2(center_x, rect.center().y),
+                    egui::vec2(options.thumb_width, options.thumb_height),
+                );
+                (track_rect, thumb_rect)
+            }
+            SliderOrientation::Vertical => {
+                let track_top = rect.top() + options.thumb_height * 0.5;
+                let track_bottom = rect.bottom() - options.thumb_height * 0.5;
+                let track_height = (track_bottom - track_top).max(1.0);
+                let track_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.center().y),
+                    egui::vec2(rail, track_height),
+                );
+                // 竖向：高值在上（max 在上、min 在下）。
+                let center_y = track_bottom - fraction * track_height;
+                let thumb_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, center_y),
+                    egui::vec2(options.thumb_width, options.thumb_height),
+                );
+                (track_rect, thumb_rect)
+            }
+        }
+    };
+
+    if enabled && hi > lo {
+        let (_, pointer_track) = geometry(*value);
+        let pointer_track = match options.orientation {
+            SliderOrientation::Horizontal => {
+                let left = rect.left() + options.thumb_width * 0.5;
+                let right = rect.right() - options.thumb_width * 0.5;
+                egui::Rect::from_min_max(
+                    egui::pos2(left, pointer_track.center().y),
+                    egui::pos2(right, pointer_track.center().y),
+                )
+            }
+            SliderOrientation::Vertical => {
+                let top = rect.top() + options.thumb_height * 0.5;
+                let bottom = rect.bottom() - options.thumb_height * 0.5;
+                egui::Rect::from_min_max(
+                    egui::pos2(pointer_track.center().x, top),
+                    egui::pos2(pointer_track.center().x, bottom),
+                )
+            }
+        };
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let fraction = match options.orientation {
+                SliderOrientation::Horizontal => ((pointer.x - pointer_track.left())
+                    / pointer_track.width().max(1.0))
+                .clamp(0.0, 1.0),
+                SliderOrientation::Vertical => (1.0
+                    - (pointer.y - pointer_track.top()) / pointer_track.height().max(1.0))
+                .clamp(0.0, 1.0),
+            };
+            let raw = lo + f64::from(fraction) * (hi - lo);
+            let snapped = lo + ((raw - lo) / step).round() * step;
+            let next = round_to_decimals(snapped, precision).clamp(lo, hi);
+            *value = next;
+        }
+        if response.clicked() || response.drag_started() || response.is_pointer_button_down_on() {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            let mut steps = 0_i32;
+            let mut absolute: Option<f64> = None;
+            ui.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                {
+                    steps -= 1;
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                {
+                    steps += 1;
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                    steps -= 10;
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                    steps += 10;
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                    absolute = Some(lo);
+                }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                    absolute = Some(hi);
+                }
+            });
+            if let Some(target) = absolute {
+                *value = target;
+            } else if steps != 0 {
+                let base = if value.is_finite() { *value } else { lo };
+                *value = round_to_decimals(base + f64::from(steps) * step, precision).clamp(lo, hi);
+            }
+        }
+    }
+
+    let (track_rect, thumb_rect) = geometry(*value);
+    let rail = theme.slider_rail_height.max(1.0);
+    let painter = ui.painter();
+    if ui.is_rect_visible(rect) {
+        let track_color = if enabled {
+            theme.slider_track
+        } else {
+            theme.slider_track.gamma_multiply(0.6)
+        };
+        painter.rect_filled(
+            track_rect,
+            egui::CornerRadius::same((rail * 0.5).round() as u8),
+            track_color,
+        );
+        let state = if !enabled {
+            SliderVisualState::Inactive
+        } else if response.is_pointer_button_down_on() || response.dragged() {
+            SliderVisualState::Pressed
+        } else if response.hovered() {
+            SliderVisualState::Hovered
+        } else {
+            SliderVisualState::Inactive
+        };
+        let tone = options.tone.color_for_state(&theme, state);
+        let thumb_fill = if enabled {
+            tone
+        } else {
+            tone.gamma_multiply(0.45)
+        };
+        painter.rect_filled(
+            thumb_rect,
+            egui::CornerRadius::same(options.thumb_radius),
+            thumb_fill,
+        );
+        let value_text = format_param_slider_value(*value, options.decimals);
+        painter.text(
+            thumb_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            value_text.as_str(),
+            egui::FontId::proportional(theme.font_small),
+            if enabled {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_white_alpha(150)
+            },
+        );
+        if enabled && response.has_focus() {
+            painter.rect_stroke(
+                thumb_rect.expand(2.0),
+                egui::CornerRadius::same(options.thumb_radius.saturating_add(2)),
+                egui::Stroke::new(2.0, theme.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+    if (*value - old_value).abs() > f64::EPSILON {
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            enabled,
+            *value,
+            format_param_slider_value(*value, options.decimals),
+        )
+    });
+    response
 }
 
 /// 3FUI `ExcellentTrackBar` 参数规格：范围/默认值/小数位/步长。
@@ -1088,7 +1748,9 @@ pub fn param_slider_row(
     FieldResponse { response, changed }
 }
 
-/// 多行文本输入（等宽字体 + 中文换行）。
+/// 3FUI 多行编辑器：灰 α40 表面、圆角 10、无边框、四边内边距 10、等宽字体 + 中文换行。
+///
+/// 行号槽暂由页面需要时在外部组合（本原语保持文本缓冲/焦点行为与旧接口一致）。
 pub fn multiline_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -1099,17 +1761,65 @@ pub fn multiline_field(
 ) -> egui::Response {
     let theme = theme(ui);
     ui.push_id(id_salt, |ui| {
-        input_scope(ui, |ui| {
-            ui.add_sized(
-                egui::vec2(width, theme.control_height * rows as f32),
-                egui::TextEdit::multiline(buffer)
-                    .hint_text(placeholder)
-                    .desired_rows(rows)
-                    .desired_width(width)
-                    .font(egui::TextStyle::Monospace)
-                    .margin(egui::Margin::symmetric(FORM_TEXT_INSET, 6)),
+        let enabled = ui.is_enabled();
+        let id = ui.make_persistent_id("multiline-edit");
+        let height = theme.control_height_md * rows.max(1) as f32;
+        let width = width.min(ui.available_width()).max(48.0);
+        let radius = control_radius(&theme);
+        let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
+        let focused = enabled && ui.memory(|memory| memory.has_focus(id));
+        let hovered = enabled && ui.rect_contains_pointer(planned);
+        let pressed = enabled
+            && (focused
+                || ui.input(|input| {
+                    input.pointer.primary_down()
+                        && input
+                            .pointer
+                            .hover_pos()
+                            .is_some_and(|pos| planned.contains(pos))
+                }));
+        let (rect, outer_response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter().clone();
+        paint_control_surface(&painter, rect, radius, &theme, hovered, pressed, focused);
+        let text_color = if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        };
+        let inner = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.spacing_mut().interact_size.y = theme.control_height_md;
+                    let visuals = ui.visuals_mut();
+                    visuals.weak_text_color = Some(theme.watermark);
+                    visuals.override_text_color = None;
+                    ui.add_sized(
+                        egui::vec2(width, height),
+                        egui::TextEdit::multiline(buffer)
+                            .id(id)
+                            .hint_text(placeholder)
+                            .desired_rows(rows)
+                            .desired_width(width)
+                            .font(egui::TextStyle::Monospace)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(10)))
+                            .text_color(text_color),
+                    )
+                },
             )
-        })
+            .inner;
+        if enabled && !focused && ui.memory(|memory| memory.has_focus(id)) {
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(1.0, theme.focus_border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        inner.union(outer_response)
     })
     .inner
 }
@@ -1416,10 +2126,70 @@ impl TableOutcome {
     }
 }
 
-/// 动态数据表格（固定行高）。
+/// 通用灰圆角列表壳的 Frame：底 `list_surface`、圆角 10、无边框/外留白。
 ///
-/// - 列宽由 [`TableColumn`] 指定；表头高 40、透明底、2px 底部分隔线；
-/// - 支持选中行高亮(`selected`)、单击/双击行回调；
+/// 页面自定义列表（例如不是 `TableBuilder` 的工具列表）可直接
+/// `list_shell_frame(&theme).show(ui, |ui| ...)` 复用这层表面。
+pub fn list_shell_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.list_surface)
+        .corner_radius(theme.corner_lg())
+        .stroke(egui::Stroke::NONE)
+        .inner_margin(egui::Margin::ZERO)
+}
+
+/// 灰圆角列表表格样式：默认表头高 40（[`LIST_HEADER_HEIGHT`]），
+/// 比特率可视化等紧凑列表可用 [`ListTableStyle::compact`]（高 36）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListTableStyle {
+    /// 表头高度（非法/非正值回退 40）。
+    pub header_height: f32,
+}
+
+/// 标准列表表头高度 40。
+pub const LIST_HEADER_HEIGHT: f32 = 40.0;
+/// 紧凑列表表头高度 36（3FUI 比特率可视化）。
+pub const LIST_HEADER_HEIGHT_COMPACT: f32 = 36.0;
+
+impl Default for ListTableStyle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListTableStyle {
+    /// 标准 40px 表头。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            header_height: LIST_HEADER_HEIGHT,
+        }
+    }
+
+    /// 紧凑 36px 表头。
+    #[must_use]
+    pub const fn compact() -> Self {
+        Self {
+            header_height: LIST_HEADER_HEIGHT_COMPACT,
+        }
+    }
+
+    /// 自定义表头高度（非有限/非正值保持原值）。
+    #[must_use]
+    pub fn with_header_height(mut self, height: f32) -> Self {
+        if height.is_finite() && height > 0.0 {
+            self.header_height = height;
+        }
+        self
+    }
+}
+
+/// 动态数据表格（固定行高，3FUI 灰圆角列表壳，表头高 40）。
+///
+/// - 列宽由 [`TableColumn`] 指定；整表底 #363636、圆角 10、无边框/外留白；
+/// - 表头透明同底、Silver 正常字重、高 40、横/列 2px #505050 分隔线；
+/// - 行选中覆盖 220 灰 α40（叠 #363636 → #505050），无斑马纹；空态保留完整圆角壳；
+/// - 支持选中行高亮(`selected`)、单击/双击/键盘、表头列宽拖动、末列贴右；
 /// - 行内容由 `add_row(row_index, &mut table_row)` 用 `row.col(|ui| ...)` 填充。
 pub fn dyn_table<F>(
     ui: &mut egui::Ui,
@@ -1433,9 +2203,45 @@ pub fn dyn_table<F>(
 where
     F: FnMut(usize, &mut TableRow<'_, '_>),
 {
+    dyn_table_with_style(
+        ui,
+        id_salt,
+        columns,
+        row_count,
+        row_height,
+        selected,
+        ListTableStyle::default(),
+        add_row,
+    )
+}
+
+/// 可指定表头高度（[`ListTableStyle`]，如 36px 紧凑列表）的动态数据表格。
+/// 其余几何/交互与 [`dyn_table`] 相同。
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_table_with_style<F>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumn],
+    row_count: usize,
+    row_height: f32,
+    selected: Option<usize>,
+    style: ListTableStyle,
+    mut add_row: F,
+) -> TableOutcome
+where
+    F: FnMut(usize, &mut TableRow<'_, '_>),
+{
     let selected = selected.into_iter().collect();
-    dyn_table_multi(
-        ui, id_salt, columns, row_count, row_height, &selected, add_row,
+    dyn_table_impl(
+        ui,
+        id_salt,
+        columns,
+        row_count,
+        row_height,
+        &selected,
+        style,
+        &mut add_row,
+        None::<&mut dyn FnMut(&mut egui::Ui, usize)>,
     )
 }
 
@@ -1459,6 +2265,7 @@ where
         row_count,
         row_height,
         selected,
+        ListTableStyle::default(),
         &mut add_row,
         None::<&mut dyn FnMut(&mut egui::Ui, usize)>,
     )
@@ -1490,6 +2297,7 @@ where
         row_count,
         row_height,
         &selected,
+        ListTableStyle::default(),
         &mut add_row,
         Some(&mut on_context_menu),
     )
@@ -1503,22 +2311,76 @@ fn dyn_table_impl(
     row_count: usize,
     row_height: f32,
     selected: &std::collections::BTreeSet<usize>,
+    style: ListTableStyle,
     add_row: &mut dyn FnMut(usize, &mut TableRow<'_, '_>),
     on_context_menu: Option<&mut dyn FnMut(&mut egui::Ui, usize)>,
 ) -> TableOutcome {
     let theme = theme(ui);
+    #[cfg(test)]
+    dyn_table_probe::reset();
+    let header_height = if style.header_height.is_finite() && style.header_height > 0.0 {
+        style.header_height
+    } else {
+        theme.table_header_height
+    };
+    let ctx = ui.ctx().clone();
+    let layout_id = ui
+        .scope_id()
+        .with(("ffmpegfreeui-rs-dyn-table-layout", &id_salt));
+    let mut specs: Vec<crate::table_layout::ColumnSpec> = columns
+        .iter()
+        .map(|column| match column.width {
+            ColumnWidth::Fixed(width) => crate::table_layout::ColumnSpec::fixed(width),
+            ColumnWidth::Initial(width) => crate::table_layout::ColumnSpec::initial(width),
+            ColumnWidth::Remainder => crate::table_layout::ColumnSpec::remainder(),
+        })
+        .collect();
+    // 全部列都是固定宽时（如质量评测：文件 + 4 个指标），把余量交给首列文件，
+    // 指标列保持固定宽；其余表格由 Remainder 列吃余量。
+    if !specs.is_empty() && !specs.iter().any(|spec| spec.grow) {
+        specs[0].grow = true;
+    }
+    let preferred_widths: Vec<f32> = specs.iter().map(|spec| spec.preferred).collect();
+    let mut layout_state: crate::table_layout::ColumnLayoutState = ctx
+        .data(|data| data.get_temp(layout_id))
+        .unwrap_or_default();
     ui.scope(|ui| {
-        // 表格 token：文字/斑马底/选中/表头。选中色只在该表格作用域内覆盖，
-        // 不污染全局文本选中色(text_selection_bg)。
+        // 表格单元内的 Label 默认 inert：默认 selectable 会截走整行点击/拖动。
+        // TextEdit / ComboBox 等可编辑控件不受该开关影响。
+        ui.style_mut().interaction.selectable_labels = false;
+        // 3FUI 列表行/表头之间无额外垂直间隔；避免表头与表体之间多出全局 6px。
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // 3FUI 灰圆角列表壳 token：底 #363636、表头透明同底、选中覆盖灰 α40、
+        // 横/列分隔线 #505050。只在该表格作用域内覆盖，不污染全局文本选中色。
         let visuals = ui.visuals_mut();
         visuals.override_text_color = Some(theme.table_row_text);
-        visuals.faint_bg_color = theme.table_row_alt_bg;
-        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
-        visuals.selection.bg_fill = theme.table_row_selected;
+        visuals.faint_bg_color = egui::Color32::TRANSPARENT;
+        visuals.widgets.hovered.weak_bg_fill = theme.list_row_hover;
+        visuals.selection.bg_fill = theme.list_row_selected;
         // egui_extras 表格选中行用 `selection.stroke.color` 覆盖整行文字色；不能用 NONE。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
-        visuals.widgets.noninteractive.bg_fill = theme.table_header_bg;
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme.table_header_text);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme.text);
+
+        let outer_width = ui.available_rect_before_wrap().width().max(1.0);
+        // 与 TableBuilder::available_width 同源：vscroll(true) 固定扣除滚动条预留。
+        // 列宽、表头带、列竖线与拖动手柄只铺到真实内容右缘，不越过滚动条槽；
+        // 外层圆角灰壳仍铺满 outer_width，滚动条位于右侧占位槽内。
+        let content_width =
+            crate::table_layout::content_width(outer_width, ui.spacing().scroll.allocated_width())
+                .max(1.0);
+        let spacing_x = ui.spacing().item_spacing.x;
+        let header_origin = ui.cursor().min;
+        let shell_header_rect =
+            egui::Rect::from_min_size(header_origin, egui::vec2(outer_width, header_height));
+        let header_rect =
+            egui::Rect::from_min_size(header_origin, egui::vec2(content_width, header_height));
+        let column_widths =
+            layout_state.widths_for(&specs, &preferred_widths, content_width, spacing_x);
+        // 先占一个背景 Shape 槽位，待 TableBuilder 返回真实高度后再回填圆角灰壳，
+        // 这样背景必然在表格内容之下，同时空态也能覆盖完整区域。
+        let painter = ui.painter().clone();
+        let shell_background = painter.add(egui::Shape::Noop);
 
         let mut outcome = TableOutcome::default();
         // ---- 键盘（行内单元格可获得 Tab 焦点；箭头键在行间移动，不改变单元格焦点顺序） ----
@@ -1531,64 +2393,58 @@ fn dyn_table_impl(
         let mut focused_id: Option<egui::Id> = None;
         let mut visible: Option<(usize, usize)> = None;
         let mut scroll_to_row: Option<usize> = None;
-        let ctx = ui.ctx().clone();
         let page_rows = ((ui.available_height()
             / (row_height + ui.spacing().item_spacing.y).max(1.0))
         .floor() as usize)
             .max(1);
         // 先按上一帧的焦点行消费按键：必须在创建行之前消费，避免 egui 对焦点行的
         // Space/Enter 假点击（否则会先按单击语义改选择）。
-        if let (Some(row), Some(id)) = (kb.focused_row, kb.focused_id) {
-            if row < row_count && ctx.memory(|memory| memory.has_focus(id)) {
-                let modifiers = ui.input(|input| input.modifiers);
-                if !modifiers.any() {
-                    if let Some(action) = ui.input_mut(|input| consume_list_nav(input, page_rows)) {
-                        if let Some(target) = list_nav_target(row_count, Some(row), action) {
-                            outcome.keyboard_move = Some(target);
-                            kb.pending_focus = Some(target);
-                            let already_visible = kb
-                                .visible
-                                .is_some_and(|(first, last)| (first..=last).contains(&target));
-                            if !already_visible {
-                                scroll_to_row = Some(target);
-                            }
+        if let (Some(row), Some(id)) = (kb.focused_row, kb.focused_id)
+            && row < row_count
+            && ctx.memory(|memory| memory.has_focus(id))
+        {
+            let modifiers = ui.input(|input| input.modifiers);
+            if !modifiers.any() {
+                if let Some(action) = ui.input_mut(|input| consume_list_nav(input, page_rows)) {
+                    if let Some(target) = list_nav_target(row_count, Some(row), action) {
+                        outcome.keyboard_move = Some(target);
+                        kb.pending_focus = Some(target);
+                        let already_visible = kb
+                            .visible
+                            .is_some_and(|(first, last)| (first..=last).contains(&target));
+                        if !already_visible {
+                            scroll_to_row = Some(target);
                         }
-                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     }
-                    let enter = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    });
-                    let space = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-                    });
-                    if enter || space {
-                        // 主操作（与双击同义），同时把该行同步为选中行。
-                        outcome.activated = Some(row);
-                        outcome.keyboard_move = Some(row);
-                    }
-                    let menu = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
-                    });
-                    if menu {
-                        outcome.menu_requested = Some(row);
-                    }
-                } else if modifiers.shift
-                    && ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
-                    })
-                {
-                    // WinForms 标准：Shift+F10 打开上下文菜单。
+                    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                }
+                let enter = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let space = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                if enter || space {
+                    // 主操作（与双击同义），同时把该行同步为选中行。
+                    outcome.activated = Some(row);
+                    outcome.keyboard_move = Some(row);
+                }
+                let menu =
+                    ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
+                if menu {
                     outcome.menu_requested = Some(row);
                 }
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    // Esc 释放表格焦点（不形成键盘陷阱；下一次 Esc 交给页面清空选择）。
-                    if let Some(id) = kb.focused_id {
-                        ctx.memory_mut(|memory| memory.surrender_focus(id));
-                    }
-                    kb.focused_row = None;
-                    kb.focused_id = None;
+            } else if modifiers.shift
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+            {
+                // WinForms 标准：Shift+F10 打开上下文菜单。
+                outcome.menu_requested = Some(row);
+            }
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                // Esc 释放表格焦点（不形成键盘陷阱；下一次 Esc 交给页面清空选择）。
+                if let Some(id) = kb.focused_id {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
                 }
+                kb.focused_row = None;
+                kb.focused_id = None;
             }
         }
         let mut builder = TableBuilder::new(ui)
@@ -1596,7 +2452,7 @@ fn dyn_table_impl(
             // egui_extras 默认只 hover：不开启点击感应时 row.response.clicked 永远为 false，
             // 所有使用 dyn_table 的页面（准备文件、预设管理等）都无法选中行。
             .sense(egui::Sense::click_and_drag())
-            .striped(true)
+            .striped(false)
             .resizable(false)
             .vscroll(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -1605,40 +2461,36 @@ fn dyn_table_impl(
             // 键盘导航目标在上一帧可见区之外：先滚到该行，下一帧渲染后再聚焦。
             builder = builder.scroll_to_row(row, None);
         }
-        for column in columns {
-            builder = match column.width {
-                ColumnWidth::Fixed(width) => builder.column(Column::exact(width)),
-                ColumnWidth::Initial(width) => builder.column(Column::initial(width)),
-                ColumnWidth::Remainder => builder.column(Column::remainder()),
-            };
+        for width in &column_widths {
+            builder = builder.column(Column::exact(*width).clip(true));
         }
 
         let mut on_context_menu = on_context_menu;
-        let table = builder.header(theme.table_header_height, |mut header| {
+        let mut header_cells: Vec<egui::Rect> = Vec::with_capacity(columns.len());
+        let table = builder.header(header_height, |mut header| {
             for column in columns {
                 header.col(|ui| {
                     let rect = ui.max_rect();
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::ZERO, theme.table_header_bg);
-                    ui.add_space(2.0);
-                    let label = ui.add(egui::Label::new(
-                        egui::RichText::new(column.title)
-                            .size(theme.font_small)
-                            .color(theme.table_header_text),
-                    ));
+                    header_cells.push(rect);
+                    // 表头透明（灰壳在同一背景上透出）；仅文字 + 列竖线 + 底横线。
+                    // HeaderPadding 10（与页面列表文本内缩一致）。
+                    ui.add_space(10.0);
+                    let label = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(column.title)
+                                .size(theme.font_body)
+                                .color(theme.text),
+                        )
+                        .selectable(false),
+                    );
                     if let Some(tooltip) = column.tooltip {
                         label.on_hover_text(tooltip);
                     }
-                    ui.painter().hline(
-                        rect.x_range(),
-                        rect.bottom() - 1.0,
-                        egui::Stroke::new(2.0, theme.table_header_separator),
-                    );
                 });
             }
         });
 
-        let _ = table.body(|body| {
+        let body_output = table.body(|body| {
             body.rows(row_height, row_count, |mut row| {
                 let index = row.index();
                 row.set_selected(selected.contains(&index));
@@ -1686,6 +2538,47 @@ fn dyn_table_impl(
                 }
             });
         });
+        #[cfg(test)]
+        dyn_table_probe::record(body_output.inner_rect, body_output.content_size);
+        let shell_rect = shell_header_rect.union(body_output.inner_rect);
+        painter.set(
+            shell_background,
+            egui::Shape::rect_filled(shell_rect, theme.corner_lg(), theme.list_surface),
+        );
+        // 横/列分隔线按 3FUI 观测像素绘制为 2px #505050；竖线不伸到圆角区域，
+        // 底部横线左右各缩 10px，和 Designer 中列表的 HeaderBorder/Padding 对应。
+        let separator = theme.list_header_separator;
+        for (index, cell) in header_cells.iter().enumerate() {
+            let line_rect = if index + 1 == header_cells.len() {
+                egui::Rect::from_min_max(
+                    egui::pos2(cell.right() - 2.0, cell.top() + 4.0),
+                    egui::pos2(cell.right(), cell.bottom() - 4.0),
+                )
+            } else {
+                let x = cell.right() + spacing_x * 0.5;
+                egui::Rect::from_min_max(
+                    egui::pos2(x - 1.0, cell.top() + 4.0),
+                    egui::pos2(x + 1.0, cell.bottom() - 4.0),
+                )
+            };
+            painter.rect_filled(line_rect, egui::CornerRadius::ZERO, separator);
+        }
+        if !header_cells.is_empty() {
+            let bottom_line = egui::Rect::from_min_max(
+                egui::pos2(shell_rect.left() + 10.0, header_rect.bottom() - 2.0),
+                egui::pos2(shell_rect.right() - 10.0, header_rect.bottom()),
+            );
+            painter.rect_filled(bottom_line, egui::CornerRadius::ZERO, separator);
+        }
+        let _ = crate::table_layout::handle_header_resize(
+            ui,
+            layout_id,
+            &mut layout_state,
+            &specs,
+            header_rect,
+            spacing_x,
+        );
+        ctx.data_mut(|data| data.insert_temp(layout_id, layout_state.clone()));
 
         // 跨帧保存键盘状态：下一帧据此在创建行之前消费按键。
         kb.focused_row = focused_row;
@@ -1787,6 +2680,215 @@ pub fn wrapped_label(
 
 /// 信息图标直径（逻辑像素）。
 pub const INFO_ICON_SIZE: f32 = 14.0;
+
+/// 页内 Tab 条高度（3FUI `ModernTabControl.TabStripHeight=55`）。
+pub const PAGE_TAB_STRIP_HEIGHT: f32 = 55.0;
+/// 页内 Tab 项高（与导航项一致 32）。
+pub const PAGE_TAB_ITEM_HEIGHT: f32 = 32.0;
+/// 页内 Tab 文本左右 padding（3FUI Designer=20）。
+pub const PAGE_TAB_PADDING: f32 = 20.0;
+/// 页内 Tab 指示条高度（3FUI `IndicatorHeight=2`）。
+pub const PAGE_TAB_INDICATOR_HEIGHT: f32 = 2.0;
+/// 页内 Tab 指示条左右缩进（3FUI `IndicatorPadding=10`）。
+pub const PAGE_TAB_INDICATOR_INSET: f32 = 10.0;
+
+/// 固定页内 Tab 条（3FUI `ModernTabControl` 参数页内层签）：
+/// 条高 55、底 `#242424`（浅色显式浅底）、Tab 居中且文本左右 padding 20、高 32、圆角 6；
+/// 选中灰 α80 + 白字（浅色主题为深字）、hover 灰 α40；底部 2px `#1E90FF` 指示条左右缩 10。
+///
+/// `selected` 指向当前页；点击（或聚焦后 Enter/Space）切换并返回整条响应，切换时 `.changed()`。
+pub fn page_tab_bar(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    labels: &[&str],
+    selected: &mut usize,
+) -> egui::Response {
+    let theme = theme(ui);
+    let width = ui.available_width().max(1.0);
+    let (strip_rect, mut overall) = ui.allocate_exact_size(
+        egui::vec2(width, PAGE_TAB_STRIP_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter().clone();
+    painter.rect_filled(
+        strip_rect,
+        egui::CornerRadius::ZERO,
+        theme.tab_strip_bg_secondary,
+    );
+    if labels.is_empty() {
+        return overall;
+    }
+    if *selected >= labels.len() {
+        *selected = labels.len() - 1;
+    }
+    let font = egui::FontId::proportional(theme.font_body);
+    let galleys: Vec<_> = labels
+        .iter()
+        .map(|label| painter.layout_no_wrap((*label).to_owned(), font.clone(), theme.tab_text))
+        .collect();
+    let total_width: f32 = galleys
+        .iter()
+        .map(|galley| galley.size().x + PAGE_TAB_PADDING * 2.0)
+        .sum();
+    let mut x = if total_width <= strip_rect.width() {
+        strip_rect.center().x - total_width * 0.5
+    } else {
+        strip_rect.left()
+    };
+    let enabled = ui.is_enabled();
+    let mut changed = false;
+    for (index, galley) in galleys.iter().enumerate() {
+        let tab_width = galley.size().x + PAGE_TAB_PADDING * 2.0;
+        let tab_rect = egui::Rect::from_min_size(
+            egui::pos2(x, strip_rect.center().y - PAGE_TAB_ITEM_HEIGHT * 0.5),
+            egui::vec2(tab_width, PAGE_TAB_ITEM_HEIGHT),
+        );
+        x += tab_width;
+        let response = ui.interact(
+            tab_rect,
+            ui.make_persistent_id(("ffmpegfreeui-rs-page-tab", &id_salt, index)),
+            egui::Sense::click(),
+        );
+        let active = index == *selected;
+        let hovered = enabled && response.hovered() && !active;
+        let fill = if active {
+            theme.tab_item_selected_bg
+        } else if hovered {
+            theme.tab_item_hover_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if fill.a() > 0 {
+            painter.rect_filled(
+                tab_rect,
+                egui::CornerRadius::same(theme.tab_item_radius),
+                fill,
+            );
+        }
+        painter.galley(
+            egui::pos2(
+                tab_rect.center().x - galley.size().x * 0.5,
+                tab_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley.clone(),
+            if active {
+                theme.tab_text_selected
+            } else {
+                theme.tab_text
+            },
+        );
+        if active {
+            let inset = PAGE_TAB_INDICATOR_INSET.min((tab_rect.width() * 0.5 - 1.0).max(0.0));
+            let indicator = egui::Rect::from_min_max(
+                egui::pos2(
+                    tab_rect.left() + inset,
+                    tab_rect.bottom() - PAGE_TAB_INDICATOR_HEIGHT,
+                ),
+                egui::pos2(tab_rect.right() - inset, tab_rect.bottom()),
+            );
+            painter.rect_filled(indicator, egui::CornerRadius::same(1), theme.tab_indicator);
+        }
+        let keyboard_activate = enabled
+            && response.has_focus()
+            && ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            });
+        if enabled && (response.clicked() || keyboard_activate) && !active {
+            *selected = index;
+            changed = true;
+        }
+        overall = overall.union(response);
+    }
+    if changed {
+        overall.mark_changed();
+    }
+    overall
+}
+
+/// 内联标题 + 说明（3FUI `HtmlColorLabel` 标题写法）：13pt Silver 标题后接 10pt 说明
+/// （深色白 α120 / 浅色显式深灰）；宽窗同一行、说明紧跟标题，窄窗才把说明换到下一行并自动折行。
+///
+/// 返回整行响应；占用当前可用宽度，适合作为参数/工具分组的首行。
+pub fn inline_title_description(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+) -> egui::Response {
+    let theme = theme(ui);
+    let title_font = egui::FontId::proportional(theme.font_section);
+    let description_font = egui::FontId::proportional(theme.font_body);
+    let available = ui.available_width().max(1.0);
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), title_font, theme.text);
+    if description.is_empty() {
+        let height = title_galley.size().y;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
+        ui.painter().galley(
+            egui::pos2(rect.left(), rect.center().y - title_galley.size().y * 0.5),
+            title_galley,
+            theme.text,
+        );
+        return response;
+    }
+    let inline_gap = 10.0;
+    let one_line_description = ui.painter().layout_no_wrap(
+        description.to_owned(),
+        description_font.clone(),
+        theme.text_description,
+    );
+    let title_width = title_galley.size().x;
+    let fits_inline = title_width + inline_gap + one_line_description.size().x <= available + 0.01;
+    if fits_inline {
+        let height = title_galley.size().y.max(one_line_description.size().y);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.galley(
+            egui::pos2(rect.left(), rect.center().y - title_galley.size().y * 0.5),
+            title_galley,
+            theme.text,
+        );
+        painter.galley(
+            egui::pos2(
+                rect.left() + title_width + inline_gap,
+                rect.center().y - one_line_description.size().y * 0.5,
+            ),
+            one_line_description,
+            theme.text_description,
+        );
+        response
+    } else {
+        let wrapped_job = cjk_layout_job(
+            description.to_owned(),
+            description_font,
+            theme.text_description,
+            available,
+        );
+        let wrapped_description = ui.painter().layout_job(wrapped_job);
+        let line_gap = 2.0;
+        let height = title_galley.size().y + line_gap + wrapped_description.size().y;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.galley(
+            egui::pos2(rect.left(), rect.top()),
+            title_galley,
+            theme.text,
+        );
+        painter.galley(
+            egui::pos2(
+                rect.left(),
+                rect.top() + height - wrapped_description.size().y,
+            ),
+            wrapped_description,
+            theme.text_description,
+        );
+        response
+    }
+}
 
 /// 信息图标（ⓘ）：painter 绘制圆环 + ASCII `i`，悬停显示说明文本。
 ///
@@ -1974,41 +3076,119 @@ pub fn section_title(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Respon
     label
 }
 
-/// 一行工具栏按钮（固定宽度，高 32）。
-pub fn toolbar_button(ui: &mut egui::Ui, text: &str, min_width: f32) -> egui::Response {
+/// 3FUI 语义按钮文字色（按钮底色统一为灰 α40 表面，语义仅改变文字色）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonTone {
+    /// 默认中性：Silver（浅色深灰）。
+    Neutral,
+    /// 主操作/添加：YellowGreen（浅色深绿）。
+    Positive,
+    /// 移动/上移/下移：CornflowerBlue（浅色深蓝）。
+    Move,
+    /// 删除/移除：IndianRed（浅色深红）。
+    Danger,
+    /// 警告/需注意：Orange（浅色深橙）。
+    Warning,
+}
+
+impl ButtonTone {
+    /// 全部语义档位（演示/测试遍历用）。
+    pub const ALL: [Self; 5] = [
+        Self::Neutral,
+        Self::Positive,
+        Self::Move,
+        Self::Danger,
+        Self::Warning,
+    ];
+
+    /// 当前主题下的语义文字色。
+    #[must_use]
+    pub fn color(self, theme: &Theme) -> egui::Color32 {
+        match self {
+            Self::Neutral => theme.tone_neutral,
+            Self::Positive => theme.tone_positive,
+            Self::Move => theme.tone_move,
+            Self::Danger => theme.tone_danger,
+            Self::Warning => theme.tone_warning,
+        }
+    }
+}
+
+/// 3FUI 语义按钮：统一灰 α40/hover α60/pressed α80 表面、圆角 10、高 32、无边框，
+/// 仅文字色随 [`ButtonTone`] 变化。`min_width` 为最小宽度（0 表示按内容自适应）。
+pub fn semantic_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    tone: ButtonTone,
+    min_width: f32,
+) -> egui::Response {
     let theme = theme(ui);
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
+    let enabled = ui.is_enabled();
+    let text_color = if enabled {
+        tone.color(&theme)
+    } else {
+        theme.text_disabled
+    };
+    let radius = control_radius(&theme);
+    ui.scope(|ui| {
+        apply_control_visuals(ui, &theme);
+        // egui 0.37 的 Button 文本色取当前状态 WidgetVisuals.fg_stroke（不是 RichText.color），
+        // 语义色必须写入四个状态的 fg_stroke；全局 override_text_color 也需在本作用域放开。
+        ui.visuals_mut().override_text_color = None;
+        let text_stroke = egui::Stroke::new(1.0, text_color);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.fg_stroke = text_stroke;
+        widgets.hovered.fg_stroke = text_stroke;
+        widgets.active.fg_stroke = text_stroke;
+        widgets.open.fg_stroke = text_stroke;
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .size(theme.font_button)
+                    .color(text_color),
+            )
             .min_size(egui::vec2(min_width, theme.button_height))
-            .fill(theme.button_bg)
-            .corner_radius(theme.corner_sm()),
-    )
+            .corner_radius(radius)
+            .stroke(egui::Stroke::NONE),
+        )
+    })
+    .inner
+}
+
+/// 一行工具栏按钮（中性灰底、固定最小宽度、高 32、圆角 10）。
+pub fn toolbar_button(ui: &mut egui::Ui, text: &str, min_width: f32) -> egui::Response {
+    semantic_button(ui, text, ButtonTone::Neutral, min_width)
 }
 
 /// 主按钮（强调色填充）。
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let theme = theme(ui);
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .size(theme.font_button)
-                .color(theme.button_primary_text),
+    ui.scope(|ui| {
+        apply_control_visuals(ui, &theme);
+        ui.visuals_mut().override_text_color = None;
+        let text_stroke = egui::Stroke::new(1.0, theme.button_primary_text);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.fg_stroke = text_stroke;
+        widgets.hovered.fg_stroke = text_stroke;
+        widgets.active.fg_stroke = text_stroke;
+        widgets.open.fg_stroke = text_stroke;
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .size(theme.font_button)
+                    .color(theme.button_primary_text),
+            )
+            .min_size(egui::vec2(0.0, theme.button_height))
+            .fill(theme.button_primary_bg)
+            .corner_radius(control_radius(&theme)),
         )
-        .min_size(egui::vec2(0.0, theme.button_height))
-        .fill(theme.button_primary_bg)
-        .corner_radius(theme.corner_sm()),
-    )
+    })
+    .inner
 }
 
-/// 次按钮（白色低 alpha 填充）。
+/// 次按钮（3FUI 中性灰底、Silver 文字、圆角 10、无边框）。
 pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let theme = theme(ui);
-    let response = ui.add(
-        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
-            .min_size(egui::vec2(0.0, theme.button_height))
-            .fill(theme.button_bg)
-            .corner_radius(theme.corner_sm()),
-    );
+    let response = semantic_button(ui, text, ButtonTone::Neutral, 0.0);
     #[cfg(test)]
     crate::layout_probe::record_response(
         crate::layout_probe::KIND_SECONDARY_BUTTON,
@@ -2019,24 +3199,9 @@ pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-/// 危险按钮（红色调，用于删除/重置/退出）。
+/// 危险按钮（灰底 + IndianRed 文字，用于删除/重置/退出）。
 pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let theme = theme(ui);
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .size(theme.font_button)
-                .color(theme.button_danger_text),
-        )
-        .min_size(egui::vec2(0.0, theme.button_height))
-        .fill(egui::Color32::from_rgba_unmultiplied(
-            theme.danger.r(),
-            theme.danger.g(),
-            theme.danger.b(),
-            36,
-        ))
-        .corner_radius(theme.corner_sm()),
-    )
+    semantic_button(ui, text, ButtonTone::Danger, 0.0)
 }
 
 /// 圆角小标记（状态/占位页标签）。
@@ -2073,7 +3238,9 @@ pub fn combo_enum_field<T: Copy + PartialEq>(
     let response = ui
         .push_id(id_salt, |ui| {
             ui.scope(|ui| {
-                ui.spacing_mut().interact_size.y = theme.control_height;
+                apply_control_visuals(ui, &theme);
+                ui.spacing_mut().interact_size.y = theme.control_height_md;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
                 let selected = options
                     .iter()
                     .find(|(value, _)| value == current)
@@ -2081,7 +3248,11 @@ pub fn combo_enum_field<T: Copy + PartialEq>(
                     .unwrap_or_else(|| "（未知）".to_owned());
                 egui::ComboBox::from_id_salt("enum-field")
                     .width(width)
-                    .selected_text(selected)
+                    .selected_text(
+                        egui::RichText::new(selected)
+                            .size(theme.font_body)
+                            .color(theme.text),
+                    )
                     .show_ui(ui, |ui| {
                         ui.set_min_width(width);
                         apply_popup_item_visuals(ui, &theme);
@@ -2179,9 +3350,9 @@ pub fn nav_item(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response
     }
     if selected_t > 0.0 {
         let indicator = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 1.0, rect.top() + theme.tab_indicator_padding),
+            egui::pos2(rect.left(), rect.top() + theme.tab_indicator_padding),
             egui::pos2(
-                rect.left() + 1.0 + theme.tab_indicator_width,
+                rect.left() + theme.tab_indicator_width,
                 rect.bottom() - theme.tab_indicator_padding,
             ),
         );
@@ -3211,6 +4382,45 @@ pub(crate) mod form_metrics {
 }
 
 #[cfg(test)]
+mod dyn_table_probe {
+    use std::cell::RefCell;
+
+    use eframe::egui;
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Geometry {
+        pub(crate) body_inner_rect: Option<egui::Rect>,
+        pub(crate) content_size: Option<egui::Vec2>,
+    }
+
+    thread_local! {
+        static GEOMETRY: RefCell<Geometry> = const {
+            RefCell::new(Geometry {
+                body_inner_rect: None,
+                content_size: None,
+            })
+        };
+    }
+
+    pub(crate) fn reset() {
+        GEOMETRY.with(|slot| *slot.borrow_mut() = Geometry::default());
+    }
+
+    pub(crate) fn record(inner_rect: egui::Rect, content_size: egui::Vec2) {
+        GEOMETRY.with(|slot| {
+            *slot.borrow_mut() = Geometry {
+                body_inner_rect: Some(inner_rect),
+                content_size: Some(content_size),
+            };
+        });
+    }
+
+    pub(crate) fn take() -> Geometry {
+        GEOMETRY.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3227,6 +4437,38 @@ mod tests {
         // 越界 t 被夹取，不会产生异常颜色。
         assert_eq!(blend_color(from, to, -1.0), from);
         assert_eq!(blend_color(from, to, 2.0), to);
+    }
+
+    /// 源色的预乘通道必须是目标通道自身，不能被 unmultiplied 重建时再次预乘。
+    /// 同时锁定导航选中覆盖在 #303030/#242424 上的 3FUI 屏幕色（#606060/#585858）。
+    #[test]
+    fn blend_color_keeps_translucent_visual_color_through_alpha_fade() {
+        let target = egui::Color32::from_rgba_unmultiplied(200, 200, 200, 80);
+        let mid = blend_color(egui::Color32::TRANSPARENT, target, 0.5);
+        let [r, g, b, a] = mid.to_srgba_unmultiplied();
+        assert_eq!(a, 40, "半程 alpha 应为 40，实际 {a}");
+        for (channel, value) in [("r", r), ("g", g), ("b", b)] {
+            // 预乘通道取整后反算会有约 ±4 的量化误差，但不应跌到旧实现的 ~32。
+            assert!(
+                (196..=204).contains(&value),
+                "淡入半程 {channel} 应保持约 200（不能被二次预乘压暗），实际 {value}；mid={mid:?}"
+            );
+        }
+
+        let composite = |src: egui::Color32, dst: egui::Color32| -> u8 {
+            let keep = 1.0 - f32::from(src.a()) / 255.0;
+            (f32::from(src.r()) + f32::from(dst.r()) * keep).round() as u8
+        };
+        assert_eq!(
+            composite(target, egui::Color32::from_rgb(0x30, 0x30, 0x30)),
+            0x60
+        );
+        assert_eq!(
+            composite(target, egui::Color32::from_rgb(0x24, 0x24, 0x24)),
+            0x58
+        );
+        let selected = blend_color(egui::Color32::TRANSPARENT, target, 1.0);
+        assert_eq!(selected, target);
     }
 
     #[test]
@@ -3329,7 +4571,7 @@ mod tests {
         assert_eq!(stored, "0.00003");
         assert_eq!(spec.parse_or_default(&stored), spec.min);
         assert_eq!(spec.round(spec.min), 0.0); // UI 显示按小数位
-                                               // 范围边界格式化后仍可逆。
+        // 范围边界格式化后仍可逆。
         for value in [spec.min, 0.02, 0.5] {
             let text = spec.format(value);
             let parsed = spec.parse_or_default(&text);
@@ -3643,6 +4885,1891 @@ mod tests {
             walk(&clipped.shape, &mut texts);
         }
         texts
+    }
+
+    /// 收集本帧所有圆角矩形图元（顺序与绘制顺序一致）。
+    fn collect_rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    fn visit_shapes(output: &egui::FullOutput, visit: &mut impl FnMut(&egui::Shape)) {
+        fn walk(shape: &egui::Shape, visit: &mut impl FnMut(&egui::Shape)) {
+            visit(shape);
+            if let egui::Shape::Vec(shapes) = shape {
+                for shape in shapes {
+                    walk(shape, visit);
+                }
+            }
+        }
+        for clipped in &output.shapes {
+            walk(&clipped.shape, visit);
+        }
+    }
+
+    fn test_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+
+    fn test_contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        fn luminance(color: egui::Color32) -> f64 {
+            fn channel(value: u8) -> f64 {
+                let value = f64::from(value) / 255.0;
+                if value <= 0.040_45 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        let (lighter, darker) = {
+            let (a, b) = (luminance(a), luminance(b));
+            if a >= b { (a, b) } else { (b, a) }
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn neutral_buttons_use_3fui_grey_surface_radius_and_height() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let mut style_theme = theme;
+        style_theme.animations = false;
+        style_theme.apply(&ctx, 1.0);
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let first = secondary_button(ui, "普通按钮");
+            let second = toolbar_button(ui, "工具栏", 100.0);
+            assert!((first.rect.height() - 32.0).abs() < 0.5);
+            assert!((second.rect.height() - 32.0).abs() < 0.5);
+        });
+        let rects = collect_rect_shapes(&output);
+        let radius = egui::CornerRadius::same(theme.radius_lg);
+        let matched = rects
+            .iter()
+            .filter(|shape| {
+                shape.fill == theme.control_surface
+                    && shape.corner_radius == radius
+                    && shape.stroke == egui::Stroke::NONE
+                    && (shape.rect.height() - 32.0).abs() < 0.5
+            })
+            .count();
+        assert!(
+            matched >= 2,
+            "普通/工具栏按钮应使用 220 灰 α40 表面、圆角 10、无边框、高 32：{rects:?}"
+        );
+        let texts = collect_text_colors(&output);
+        for label in ["普通按钮", "工具栏"] {
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, color)| text == label && *color == theme.tone_neutral),
+                "中性按钮文字应为 Silver：{label} / {texts:?}"
+            );
+        }
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn text_and_search_fields_use_3fui_surface_geometry_and_focus_border() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut buffer = String::from("value");
+            let mut search = String::new();
+            let mut field_rect = egui::Rect::NOTHING;
+            let mut search_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                field_rect = text_field(ui, "surface-text", &mut buffer, "水印", 220.0).rect;
+                search_rect = search_field(ui, "surface-search", &mut search, "搜索", 180.0).rect;
+            });
+            let rects = collect_rect_shapes(&output);
+            let radius_lg = egui::CornerRadius::same(theme.radius_lg);
+            let radius_search = egui::CornerRadius::same(theme.radius_search);
+            assert!((field_rect.width() - 220.0).abs() <= 0.5);
+            assert!(
+                (field_rect.height() - 32.0).abs() <= 0.5,
+                "TextField 高应为 32：{field_rect:?}"
+            );
+            assert!(
+                (search_rect.height() - 30.0).abs() <= 0.5,
+                "搜索框高应为 30：{search_rect:?}"
+            );
+            assert!(
+                rects.iter().any(|shape| {
+                    (shape.rect.width() - 220.0).abs() <= 0.5
+                        && (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.fill == theme.control_surface
+                        && shape.corner_radius == radius_lg
+                        && shape.stroke == egui::Stroke::NONE
+                }),
+                "表单 TextField 应为灰 α40 表面、圆角 10、无常态边框：{rects:?}"
+            );
+            assert!(
+                rects.iter().any(|shape| {
+                    (shape.rect.width() - 180.0).abs() <= 0.5
+                        && (shape.rect.height() - 30.0).abs() <= 0.5
+                        && shape.fill == theme.control_surface
+                        && shape.corner_radius == radius_search
+                        && shape.stroke == egui::Stroke::NONE
+                }),
+                "搜索框应为灰 α40 表面、圆角 5、高 30、无常态边框：{rects:?}"
+            );
+
+            // 点击聚焦后，轮廓应为白 α80（浅色为蓝色焦点 token），且仍保持表面/圆角。
+            let pos = field_rect.center();
+            output.textures_delta.clear();
+            let _ = ctx.run_ui(
+                test_input(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ui| {
+                    let _ = text_field(ui, "surface-text", &mut buffer, "水印", 220.0);
+                    let _ = search_field(ui, "surface-search", &mut search, "搜索", 180.0);
+                },
+            );
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                let _ = text_field(ui, "surface-text", &mut buffer, "水印", 220.0);
+                let _ = search_field(ui, "surface-search", &mut search, "搜索", 180.0);
+            });
+            let focused_shapes = collect_rect_shapes(&output);
+            assert!(
+                focused_shapes.iter().any(|shape| {
+                    (shape.rect.width() - 220.0).abs() <= 0.5
+                        && (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.stroke.color == theme.focus_border
+                        && (shape.stroke.width - 1.0).abs() <= 0.01
+                }),
+                "聚焦 TextField 应绘制 1px 焦点描边（{}）：{focused_shapes:?}",
+                if theme.is_light() { "light" } else { "dark" }
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn nav_item_selected_tint_and_indicator_match_3fui_geometry() {
+        for (base, expected, label) in [
+            (
+                egui::Color32::from_rgb(0x30, 0x30, 0x30),
+                0x60_u8,
+                "一级 #303030",
+            ),
+            (
+                egui::Color32::from_rgb(0x24, 0x24, 0x24),
+                0x58_u8,
+                "二级 #242424",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut theme = Theme::dark();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let mut item_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                egui::Frame::NONE
+                    .fill(base)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(180.0);
+                        let response = nav_item(ui, "参数面板", true);
+                        item_rect = response.rect;
+                    });
+            });
+            output.textures_delta.clear();
+            let shapes = collect_rect_shapes(&output);
+            let selected = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.tab_item_selected_bg
+                        && shape.corner_radius == egui::CornerRadius::same(theme.tab_item_radius)
+                        && (shape.rect.width() - 180.0).abs() <= 0.5
+                })
+                .unwrap_or_else(|| panic!("{label} 未绘制导航选中底：{shapes:?}"));
+            let keep = 1.0 - f32::from(selected.fill.a()) / 255.0;
+            let composited =
+                (f32::from(selected.fill.r()) + f32::from(base.r()) * keep).round() as u8;
+            assert_eq!(
+                composited, expected,
+                "{label} 上 200 灰 α80 选中底应合成为 #{expected:02X}{expected:02X}{expected:02X}，实际 {composited:#04X}"
+            );
+            let indicator = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.tab_indicator && (shape.rect.width() - 3.0).abs() <= 0.25
+                })
+                .unwrap_or_else(|| panic!("{label} 未绘制 3px 指示条：{shapes:?}"));
+            assert!(
+                (indicator.rect.left() - item_rect.left()).abs() <= 0.25,
+                "{label} 指示条应贴导航项左缘：indicator={:?} item={item_rect:?}",
+                indicator.rect
+            );
+            assert!(
+                (indicator.rect.top() - (item_rect.top() + 6.0)).abs() <= 0.25
+                    && (indicator.rect.bottom() - (item_rect.bottom() - 6.0)).abs() <= 0.25,
+                "{label} 指示条上下应缩 6px：indicator={:?} item={item_rect:?}",
+                indicator.rect
+            );
+        }
+    }
+
+    #[test]
+    fn param_checkbox_uses_22px_radius5_box_with_unchecked_outline_and_white_check() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            for (checked, expected_fill) in [
+                (false, theme.checkbox_bg),
+                (true, theme.checkbox_bg_checked),
+            ] {
+                let mut value = checked;
+                let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                    let response = param_checkbox(ui, "启用", &mut value);
+                    assert!((response.rect.height() - 32.0).abs() <= 0.5);
+                });
+                let rects = collect_rect_shapes(&output);
+                let box_shape = rects
+                    .iter()
+                    .find(|shape| {
+                        (shape.rect.width() - 22.0).abs() <= 0.25
+                            && (shape.rect.height() - 22.0).abs() <= 0.25
+                            && shape.fill == expected_fill
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "checkbox 应绘制 22×22 的 {} 填充：{rects:?}",
+                            if checked {
+                                "OliveDrab 选中"
+                            } else {
+                                "灰 α40 未选"
+                            }
+                        )
+                    });
+                assert_eq!(
+                    box_shape.corner_radius,
+                    egui::CornerRadius::same(5),
+                    "checkbox 圆角应为 5"
+                );
+                assert_eq!(
+                    box_shape.stroke,
+                    egui::Stroke::NONE,
+                    "checkbox 的填充图元自身不带描边"
+                );
+                let outline = rects
+                    .iter()
+                    .find(|shape| shape.rect == box_shape.rect && shape.stroke.width > 0.0);
+                if checked {
+                    assert!(
+                        outline.is_none(),
+                        "选中态使用 OliveDrab 填充 + 白勾，不再叠加未选轮廓：{outline:?}"
+                    );
+                } else {
+                    let outline = outline.unwrap_or_else(|| {
+                        panic!("未选 checkbox 应叠加可辨轮廓以保证对比：{rects:?}")
+                    });
+                    assert_eq!(
+                        outline.corner_radius,
+                        egui::CornerRadius::same(5),
+                        "未选轮廓应沿用方框圆角 5"
+                    );
+                    assert_eq!(outline.stroke.color, theme.checkbox_border);
+                    assert!((outline.stroke.width - 1.0).abs() <= 0.01);
+                }
+                if checked {
+                    let mut check_lines = 0usize;
+                    visit_shapes(&output, &mut |shape| {
+                        if let egui::Shape::LineSegment { points, stroke } = shape
+                            && stroke.color == theme.checkbox_check
+                            && stroke.width >= 2.0
+                            && points.iter().all(|point| box_shape.rect.contains(*point))
+                        {
+                            check_lines += 1;
+                        }
+                    });
+                    assert_eq!(check_lines, 2, "选中 checkbox 应绘制白色两段勾号");
+                }
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn param_checkbox_unchecked_outline_hover_pressed_and_disabled_dimming() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let theme_name = if theme.is_light() { "light" } else { "dark" };
+            for (state, expected_fill) in [
+                ("inactive", theme.checkbox_bg),
+                ("hover", theme.checkbox_hover_bg),
+                ("pressed", theme.checkbox_pressed_bg),
+            ] {
+                let ctx = egui::Context::default();
+                let mut style_theme = theme;
+                style_theme.animations = false;
+                style_theme.apply(&ctx, 1.0);
+                let mut value = false;
+                let mut checkbox_rect = egui::Rect::NOTHING;
+                let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                    checkbox_rect = param_checkbox(ui, "启用", &mut value).rect;
+                });
+                output.textures_delta.clear();
+                if state != "inactive" {
+                    let center = checkbox_rect.center();
+                    let mut events = vec![egui::Event::PointerMoved(center)];
+                    if state == "pressed" {
+                        events.push(egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    output = ctx.run_ui(test_input(events), |ui| {
+                        let _ = param_checkbox(ui, "启用", &mut value);
+                    });
+                    output.textures_delta.clear();
+                }
+                let rects = collect_rect_shapes(&output);
+                let box_shape = rects
+                    .iter()
+                    .find(|shape| {
+                        (shape.rect.width() - 22.0).abs() <= 0.25
+                            && (shape.rect.height() - 22.0).abs() <= 0.25
+                            && shape.fill == expected_fill
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{theme_name}/{state} 未选 checkbox 应使用期望表面 {expected_fill:?}：{rects:?}"
+                        )
+                    });
+                let outline = rects
+                    .iter()
+                    .find(|shape| shape.rect == box_shape.rect && shape.stroke.width > 0.0)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name}/{state} 未选 checkbox 必须绘制可辨轮廓：{rects:?}")
+                    });
+                assert_eq!(outline.stroke.color, theme.checkbox_border);
+                assert!((outline.stroke.width - 1.0).abs() <= 0.01);
+            }
+
+            for checked in [false, true] {
+                let render = |enabled_ui: bool| {
+                    let ctx = egui::Context::default();
+                    let mut style_theme = theme;
+                    style_theme.animations = false;
+                    style_theme.apply(&ctx, 1.0);
+                    let mut value = checked;
+                    let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                        if enabled_ui {
+                            let response = param_checkbox(ui, "", &mut value);
+                            assert!(
+                                (response.rect.width() - 22.0).abs() <= 0.25,
+                                "无文字 checkbox 宽应只是 22px 方框：{:?}",
+                                response.rect
+                            );
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                let response = param_checkbox(ui, "", &mut value);
+                                assert!(
+                                    (response.rect.width() - 22.0).abs() <= 0.25,
+                                    "禁用的无文字 checkbox 仍为 22px 方框：{:?}",
+                                    response.rect
+                                );
+                            });
+                        }
+                    });
+                    let shapes = collect_rect_shapes(&output);
+                    let mut line_colors = Vec::new();
+                    visit_shapes(&output, &mut |shape| {
+                        if let egui::Shape::LineSegment { stroke, .. } = shape {
+                            line_colors.push(stroke.color);
+                        }
+                    });
+                    output.textures_delta.clear();
+                    let box_shape = shapes
+                        .into_iter()
+                        .find(|shape| {
+                            (shape.rect.width() - 22.0).abs() <= 0.25
+                                && (shape.rect.height() - 22.0).abs() <= 0.25
+                                && shape.fill.a() > 0
+                        })
+                        .expect("checkbox 应绘制 22×22 方框");
+                    (box_shape.fill, line_colors)
+                };
+                let (enabled_fill, enabled_lines) = render(true);
+                let (disabled_fill, disabled_lines) = render(false);
+                assert!(
+                    disabled_fill != enabled_fill,
+                    "{theme_name}/checked={checked} 禁用框填充应压暗（enabled={enabled_fill:?} disabled={disabled_fill:?}）"
+                );
+                assert!(
+                    disabled_fill.a() < enabled_fill.a()
+                        || disabled_fill.r() < enabled_fill.r()
+                        || disabled_fill.g() < enabled_fill.g(),
+                    "{theme_name}/checked={checked} 禁用框颜色/alpha 应更暗"
+                );
+                if checked {
+                    let enabled_check = enabled_lines.first().copied().expect("启用选中应绘制白勾");
+                    assert!(
+                        !disabled_lines.is_empty(),
+                        "{theme_name} 禁用选中仍应保留可见的压暗勾号"
+                    );
+                    assert!(
+                        disabled_lines.iter().all(|color| {
+                            color.a() < enabled_check.a()
+                                && color.r() <= enabled_check.r()
+                                && color.g() <= enabled_check.g()
+                        }),
+                        "{theme_name} 禁用白勾应压暗（enabled={enabled_lines:?} disabled={disabled_lines:?}）"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn param_checkbox_empty_label_keeps_tab_focus_and_space_toggle() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut value = false;
+        let mut checkbox_id = None;
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let response = param_checkbox(ui, "", &mut value);
+            checkbox_id = Some(response.id);
+            assert!((response.rect.width() - 22.0).abs() <= 0.25);
+        });
+        output.textures_delta.clear();
+        let checkbox_id = checkbox_id.expect("checkbox 应有稳定 id");
+        let mut output = ctx.run_ui(
+            test_input(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]),
+            |ui| {
+                let _ = param_checkbox(ui, "", &mut value);
+            },
+        );
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let response = param_checkbox(ui, "", &mut value);
+            assert!(
+                response.has_focus() || ctx.memory(|memory| memory.focused() == Some(checkbox_id)),
+                "Tab 应把焦点移到无文字 checkbox，focused={:?}",
+                ctx.memory(|memory| memory.focused())
+            );
+        });
+        output.textures_delta.clear();
+        let mut changed = false;
+        let mut response_after_space = None;
+        let mut output = ctx.run_ui(
+            test_input(vec![key_event(egui::Key::Space, egui::Modifiers::NONE)]),
+            |ui| {
+                let response = param_checkbox(ui, "", &mut value);
+                changed = response.changed();
+                response_after_space = Some(response);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(value, "聚焦 checkbox 后 Space 应勾选");
+        assert!(changed, "Space 切换应标记 changed");
+        assert!(
+            response_after_space.is_some_and(|response| {
+                response.has_focus() || ctx.memory(|memory| memory.focused() == Some(checkbox_id))
+            }),
+            "Space 切换后焦点应保持在 checkbox 上"
+        );
+    }
+
+    #[test]
+    fn switch_field_matches_3fui_55x32_pill_knob_and_on_off_colors() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (on, expected_fill, expected_knob_x_side) in [
+                (false, theme.switch_track_off, "left"),
+                (true, theme.switch_track_on, "right"),
+            ] {
+                let ctx = egui::Context::default();
+                let mut style_theme = theme;
+                style_theme.animations = false;
+                style_theme.apply(&ctx, 1.0);
+                let mut value = on;
+                let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                    let response = switch_field(ui, "bool-switch", &mut value, "启用");
+                    assert!((response.rect.height() - 32.0).abs() <= 0.5);
+                });
+                output.textures_delta.clear();
+                let rects = collect_rect_shapes(&output);
+                let track = rects
+                    .iter()
+                    .find(|shape| {
+                        (shape.rect.width() - 55.0).abs() <= 0.25
+                            && (shape.rect.height() - 32.0).abs() <= 0.25
+                            && shape.fill == expected_fill
+                    })
+                    .unwrap_or_else(|| panic!("switch 轨道应为 55×32 且填充期望色：{rects:?}"));
+                assert_eq!(
+                    track.corner_radius,
+                    egui::CornerRadius::same(16),
+                    "55×32 胶囊轨道应全圆角 16"
+                );
+                let stroked_track = rects.iter().find(|shape| {
+                    shape.rect == track.rect
+                        && (shape.stroke.width - 2.0).abs() <= 0.01
+                        && shape.stroke.color == theme.switch_border
+                });
+                assert!(
+                    stroked_track.is_some(),
+                    "switch 轨道应绘制 2px switch_border 描边：{rects:?}"
+                );
+                let mut knob = None;
+                visit_shapes(&output, &mut |shape| {
+                    if let egui::Shape::Circle(circle) = shape
+                        && (circle.radius - 12.0).abs() <= 0.25
+                        && circle.fill == theme.switch_thumb
+                    {
+                        knob = Some(*circle);
+                    }
+                });
+                let knob = knob.unwrap_or_else(|| panic!("switch 应绘制半径 12 的 #DCDCDC 滑块"));
+                assert_eq!(knob.stroke, egui::Stroke::NONE, "滑块不应有描边");
+                let expected_x = if expected_knob_x_side == "left" {
+                    track.rect.left() + 4.0 + 12.0
+                } else {
+                    track.rect.right() - 4.0 - 12.0
+                };
+                assert!(
+                    (knob.center.x - expected_x).abs() <= 0.5,
+                    "knob 应按 padding 4 靠{}：center={} expected={expected_x}",
+                    expected_knob_x_side,
+                    knob.center.x
+                );
+                assert!((knob.center.y - track.rect.center().y).abs() <= 0.5);
+            }
+        }
+    }
+
+    fn render_param_slider_frame(
+        ctx: &egui::Context,
+        value: &mut f64,
+        range: std::ops::RangeInclusive<f64>,
+        options: ParamSliderOptions,
+        events: Vec<egui::Event>,
+        request_focus: bool,
+    ) -> (
+        egui::Response,
+        Vec<egui::epaint::RectShape>,
+        Vec<(String, egui::Color32)>,
+    ) {
+        let mut response = None;
+        let mut output = ctx.run_ui(test_input(events), |ui| {
+            let r = param_slider(ui, "param-slider-test", value, range.clone(), options);
+            if request_focus {
+                r.request_focus();
+            }
+            response = Some(r);
+        });
+        let rects = collect_rect_shapes(&output);
+        let texts = collect_text_colors(&output);
+        output.textures_delta.clear();
+        (response.expect("param_slider 应返回响应"), rects, texts)
+    }
+
+    #[test]
+    fn param_slider_paints_thin_track_and_colored_38x28_thumb_with_value_text() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut value = 5.0;
+        let options = ParamSliderOptions::horizontal(SliderTone::OliveDrab, 160.0);
+        let (response, rects, texts) =
+            render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
+        let rect = response.rect;
+        assert!((rect.width() - 160.0).abs() <= 0.5);
+        assert!((rect.height() - 28.0).abs() <= 0.5);
+
+        let track = rects
+            .iter()
+            .find(|shape| {
+                (shape.rect.height() - 6.0).abs() <= 0.25 && shape.fill == theme.slider_track
+            })
+            .unwrap_or_else(|| panic!("应绘制 6px slider_track 细轨：{rects:?}"));
+        assert_eq!(track.corner_radius, egui::CornerRadius::same(3));
+        assert!(
+            (track.rect.width() - (rect.width() - 38.0)).abs() <= 0.5,
+            "轨道长度应为把手中心行程 122px：track={:?} widget={rect:?}",
+            track.rect
+        );
+        assert!((track.rect.center().y - rect.center().y).abs() <= 0.5);
+        assert!(
+            !rects.iter().any(|shape| {
+                shape.rect != track.rect
+                    && shape.rect != rect
+                    && shape.rect.height() <= 6.5
+                    && shape.fill == theme.slider_fill
+            }),
+            "不应绘制 trailing fill（slider_fill 透明）"
+        );
+
+        let thumb = rects
+            .iter()
+            .find(|shape| {
+                (shape.rect.width() - 38.0).abs() <= 0.25
+                    && (shape.rect.height() - 28.0).abs() <= 0.25
+                    && shape.fill == theme.slider_tone_olive
+            })
+            .unwrap_or_else(|| panic!("应绘制 38×28 OliveDrab 把手：{rects:?}"));
+        assert_eq!(thumb.corner_radius, egui::CornerRadius::same(4));
+        assert_eq!(thumb.stroke, egui::Stroke::NONE);
+        assert!(
+            (thumb.rect.center().x - rect.center().x).abs() <= 0.5,
+            "中点值 5.0 的把手应在轨道中心：thumb={:?} widget={rect:?}",
+            thumb.rect
+        );
+        assert_eq!(
+            theme.slider_tone_olive,
+            egui::Color32::from_rgb(0x56, 0x73, 0x1D)
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, color)| text == "5.0" && *color == egui::Color32::WHITE),
+            "把手内应显示 1 位小数白色值文本 5.0：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn param_slider_click_drag_and_keyboard_update_value_with_bounds() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut value = 5.0;
+        let options = ParamSliderOptions::horizontal(SliderTone::CornflowerBlue, 160.0);
+        let (response, _, _) =
+            render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
+        let rect = response.rect;
+        let y = rect.center().y;
+        let left = egui::pos2(rect.left(), y);
+        let right = egui::pos2(rect.right(), y);
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // 点击最左端 → 最小值。
+        let (response, _, _) = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![
+                egui::Event::PointerMoved(left),
+                press(left, true),
+                press(left, false),
+            ],
+            false,
+        );
+        assert!(response.changed());
+        assert!(
+            (value - 0.0).abs() <= 1e-9,
+            "click 左端应到 min，实际 {value}"
+        );
+
+        // 按住并拖到最右端 → 最大值；释放后保持。
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![egui::Event::PointerMoved(left), press(left, true)],
+            false,
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![egui::Event::PointerMoved(right)],
+            false,
+        );
+        assert!(
+            (value - 10.0).abs() <= 1e-9,
+            "拖到右端应到 max，实际 {value}"
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![press(right, false)],
+            false,
+        );
+        assert!(
+            (value - 10.0).abs() <= 1e-9,
+            "释放后值应保持 max，实际 {value}"
+        );
+
+        // 键盘：聚焦后 ←/→ 按 step=0.1 增减，Home/End 到端点，PageUp/PageDown 大步进 10 step。
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+            true,
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::Home, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!((value - 0.0).abs() <= 1e-9, "Home 应到 min，实际 {value}");
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(
+            (value - 0.1).abs() <= 1e-6,
+            "→ 应增加 step 0.1，实际 {value}"
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::PageUp, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(
+            (value - 1.1).abs() <= 1e-6,
+            "PageUp 应增加 10 step，实际 {value}"
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::End, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!((value - 10.0).abs() <= 1e-9, "End 应到 max，实际 {value}");
+    }
+
+    #[test]
+    fn param_slider_vertical_audio_loudness_uses_42x30_thumb_and_inverted_value_axis() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut value = -24.0;
+        let options = ParamSliderOptions::audio_loudness(SliderTone::IndianRed, 140.0);
+        let (response, rects, texts) =
+            render_param_slider_frame(&ctx, &mut value, -36.0..=-8.0, options, Vec::new(), false);
+        let rect = response.rect;
+        assert!(
+            (rect.width() - 42.0).abs() <= 0.5,
+            "音频响度把手宽 42：{rect:?}"
+        );
+        assert!((rect.height() - 140.0).abs() <= 0.5);
+        let track = rects
+            .iter()
+            .find(|shape| {
+                (shape.rect.width() - 6.0).abs() <= 0.25 && shape.fill == theme.slider_track
+            })
+            .unwrap_or_else(|| panic!("竖排应绘制 6px 细轨：{rects:?}"));
+        assert!((track.rect.height() - (140.0 - 30.0)).abs() <= 0.5);
+        assert_eq!(track.corner_radius, egui::CornerRadius::same(3));
+        assert!((track.rect.center().x - rect.center().x).abs() <= 0.5);
+        let thumb = rects
+            .iter()
+            .find(|shape| {
+                (shape.rect.width() - 42.0).abs() <= 0.25
+                    && (shape.rect.height() - 30.0).abs() <= 0.25
+                    && shape.fill == theme.slider_tone_red
+            })
+            .unwrap_or_else(|| panic!("应绘制 42×30 IndianRed 把手：{rects:?}"));
+        assert_eq!(
+            theme.slider_tone_red,
+            egui::Color32::from_rgb(0xA1, 0x3F, 0x3F)
+        );
+        assert_eq!(thumb.corner_radius, egui::CornerRadius::same(4));
+        assert!((thumb.rect.center().x - rect.center().x).abs() <= 0.5);
+        let fraction = (-24.0 - -36.0) / (-8.0 - -36.0);
+        let expected_y = rect.top() + 15.0 + (1.0 - fraction as f32) * 110.0;
+        assert!(
+            (thumb.rect.center().y - expected_y).abs() <= 0.5,
+            "竖排高值在上：thumb y={} expected={expected_y}",
+            thumb.rect.center().y
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, color)| text == "-24" && *color == egui::Color32::WHITE),
+            "音频响度把手显示整数 -24 白字：{texts:?}"
+        );
+
+        // 点击轨道顶端应到最大值（视觉上方），底端到最小值。
+        let top = egui::pos2(rect.center().x, rect.top());
+        let bottom = egui::pos2(rect.center().x, rect.bottom());
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            -36.0..=-8.0,
+            options,
+            vec![
+                egui::Event::PointerMoved(top),
+                press(top, true),
+                press(top, false),
+            ],
+            false,
+        );
+        assert!(
+            (value - -8.0).abs() <= 1e-9,
+            "竖排点击顶端应到 max -8，实际 {value}"
+        );
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            -36.0..=-8.0,
+            options,
+            vec![
+                egui::Event::PointerMoved(bottom),
+                press(bottom, true),
+                press(bottom, false),
+            ],
+            false,
+        );
+        assert!(
+            (value - -36.0).abs() <= 1e-9,
+            "竖排点击底端应到 min -36，实际 {value}"
+        );
+    }
+
+    #[test]
+    fn param_slider_focus_ring_disabled_state_and_light_tones() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (tone, token) in [
+                (SliderTone::IndianRed, theme.slider_tone_red),
+                (SliderTone::OliveDrab, theme.slider_tone_olive),
+                (SliderTone::CornflowerBlue, theme.slider_tone_blue),
+                (SliderTone::MediumPurple, theme.slider_tone_purple),
+            ] {
+                assert_eq!(tone.color(&theme), token);
+            }
+
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut value = 2.0;
+            let options = ParamSliderOptions::horizontal(SliderTone::MediumPurple, 130.0);
+            let _ =
+                render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), true);
+            let (response, rects, _) =
+                render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
+            assert!(response.has_focus(), "param_slider 应可获得键盘焦点");
+            assert!(
+                rects.iter().any(|shape| {
+                    (shape.stroke.width - 2.0).abs() <= 0.01 && shape.stroke.color == theme.accent
+                }),
+                "聚焦滑块应绘制 2px accent 焦点环：{rects:?}"
+            );
+
+            // 禁用：点击/键盘都不能改值，且把手与轨道被压暗。
+            let ctx = egui::Context::default();
+            style_theme.apply(&ctx, 1.0);
+            let mut value = 2.0;
+            let mut disabled_rects = Vec::new();
+            let mut disabled_response: Option<egui::Response> = None;
+            for frame in 0..3 {
+                let events = if frame == 1 {
+                    let rect = disabled_response.as_ref().expect("首帧应返回响应").rect;
+                    let pos = egui::pos2(rect.right(), rect.center().y);
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]
+                } else if frame == 2 {
+                    vec![key_event(egui::Key::End, egui::Modifiers::NONE)]
+                } else {
+                    Vec::new()
+                };
+                let mut output = ctx.run_ui(test_input(events), |ui| {
+                    ui.add_enabled_ui(false, |ui| {
+                        let r =
+                            param_slider(ui, "disabled-slider", &mut value, 0.0..=10.0, options);
+                        if frame >= 1 {
+                            r.request_focus();
+                        }
+                        disabled_response = Some(r);
+                    });
+                });
+                disabled_rects = collect_rect_shapes(&output);
+                output.textures_delta.clear();
+            }
+            assert!(
+                (value - 2.0).abs() <= 1e-9,
+                "禁用滑块点击/键盘不应改值，实际 {value}"
+            );
+            let enabled_thumb = tone_or(theme, SliderTone::MediumPurple);
+            let thumb = disabled_rects
+                .iter()
+                .find(|shape| (shape.rect.width() - 38.0).abs() <= 0.25)
+                .unwrap_or_else(|| panic!("禁用滑块仍应绘制 38×28 把手：{disabled_rects:?}"));
+            assert!(
+                thumb.fill != enabled_thumb && thumb.fill.r() < enabled_thumb.r(),
+                "禁用把手应被压暗（启用色 {enabled_thumb:?}，实际 {:?}）",
+                thumb.fill
+            );
+        }
+    }
+
+    #[test]
+    fn param_slider_is_reachable_with_tab_focus() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut value = 5.0;
+        let options = ParamSliderOptions::horizontal(SliderTone::CornflowerBlue, 160.0);
+        let (response, _, _) =
+            render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
+        let slider_id = response.id;
+        let _ = render_param_slider_frame(
+            &ctx,
+            &mut value,
+            0.0..=10.0,
+            options,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        let (response, _, _) =
+            render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
+        assert!(
+            response.has_focus() || ctx.memory(|memory| memory.focused() == Some(slider_id)),
+            "Tab 应能把焦点移到 param_slider（focused={:?}）",
+            ctx.memory(|memory| memory.focused())
+        );
+    }
+
+    #[test]
+    fn param_slider_semantic_fills_keep_white_text_contrast_across_themes_and_states() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let theme_name = if theme.is_light() { "light" } else { "dark" };
+            for tone in SliderTone::ALL {
+                let inactive = tone.color_for_state(&theme, SliderVisualState::Inactive);
+                let hovered = tone.color_for_state(&theme, SliderVisualState::Hovered);
+                let pressed = tone.color_for_state(&theme, SliderVisualState::Pressed);
+                assert_ne!(
+                    inactive, hovered,
+                    "{theme_name}/{tone:?} hover 色应与常态不同"
+                );
+                assert_ne!(
+                    hovered, pressed,
+                    "{theme_name}/{tone:?} pressed 色应与 hover 不同"
+                );
+                for (state, expected_fill, ptr_events) in [
+                    (SliderVisualState::Inactive, inactive, Vec::new()),
+                    (SliderVisualState::Hovered, hovered, Vec::new()),
+                    (SliderVisualState::Pressed, pressed, Vec::new()),
+                ] {
+                    let ctx = egui::Context::default();
+                    let mut style_theme = theme;
+                    style_theme.animations = false;
+                    style_theme.apply(&ctx, 1.0);
+                    let mut value = 5.0;
+                    let options = ParamSliderOptions::horizontal(tone, 160.0);
+                    let (response, first_rects, first_texts) = render_param_slider_frame(
+                        &ctx,
+                        &mut value,
+                        0.0..=10.0,
+                        options,
+                        Vec::new(),
+                        false,
+                    );
+                    let center = response.rect.center();
+                    let (rects, texts) = match state {
+                        SliderVisualState::Inactive => (first_rects, first_texts),
+                        SliderVisualState::Hovered => {
+                            let mut events = ptr_events;
+                            events.push(egui::Event::PointerMoved(center));
+                            let (_, rects, texts) = render_param_slider_frame(
+                                &ctx,
+                                &mut value,
+                                0.0..=10.0,
+                                options,
+                                events,
+                                false,
+                            );
+                            (rects, texts)
+                        }
+                        SliderVisualState::Pressed => {
+                            let mut events = ptr_events;
+                            events.push(egui::Event::PointerMoved(center));
+                            events.push(egui::Event::PointerButton {
+                                pos: center,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                            let (_, rects, texts) = render_param_slider_frame(
+                                &ctx,
+                                &mut value,
+                                0.0..=10.0,
+                                options,
+                                events,
+                                false,
+                            );
+                            (rects, texts)
+                        }
+                    };
+                    let thumb = rects
+                        .iter()
+                        .find(|shape| {
+                            (shape.rect.width() - 38.0).abs() <= 0.25
+                                && (shape.rect.height() - 28.0).abs() <= 0.25
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme_name}/{tone:?}/{state:?} 应绘制 38×28 把手：{rects:?}")
+                        });
+                    assert_eq!(
+                        thumb.fill, expected_fill,
+                        "{theme_name}/{tone:?}/{state:?} 把手填充应使用状态色"
+                    );
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|(text, color)| text == "5.0" && *color == egui::Color32::WHITE),
+                        "{theme_name}/{tone:?}/{state:?} 把手内应为白色值文本：{texts:?}"
+                    );
+                    let ratio = test_contrast_ratio(thumb.fill, egui::Color32::WHITE);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme_name}/{tone:?}/{state:?} 把手 {:?} 上白字对比度 {ratio:.2}:1 低于 4.5:1",
+                        thumb.fill
+                    );
+                }
+            }
+        }
+    }
+
+    fn tone_or(theme: Theme, tone: SliderTone) -> egui::Color32 {
+        tone.color(&theme)
+    }
+
+    #[test]
+    fn page_tab_bar_centers_55px_strip_with_selected_pill_and_bottom_indicator() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let labels = ["说明", "流参数", "位置插入", "完全自己写"];
+        let mut selected = 0usize;
+        let mut bar = None;
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            ui.set_max_width(600.0);
+            bar = Some(page_tab_bar(ui, "page-tabs-test", &labels, &mut selected));
+        });
+        let bar = bar.expect("page_tab_bar 应返回响应");
+        assert!(
+            (bar.rect.height() - 55.0).abs() <= 0.5,
+            "Tab 条高 55：{:?}",
+            bar.rect
+        );
+        let rects = collect_rect_shapes(&output);
+        let strip = rects
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.tab_strip_bg_secondary
+                    && (shape.rect.height() - 55.0).abs() <= 0.5
+            })
+            .unwrap_or_else(|| panic!("应绘制 #242424 的 55px Tab 条：{rects:?}"));
+        let pill = rects
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.tab_item_selected_bg
+                    && (shape.rect.height() - 32.0).abs() <= 0.5
+                    && shape.corner_radius == egui::CornerRadius::same(theme.tab_item_radius)
+            })
+            .unwrap_or_else(|| panic!("选中 tab 应为灰 α80、圆角 6、高 32：{rects:?}"));
+        assert!(
+            (pill.rect.center().y - strip.rect.center().y).abs() <= 0.5,
+            "Tab 应在 55px 条内垂直居中：pill={:?} strip={:?}",
+            pill.rect,
+            strip.rect
+        );
+        let text_rects = collect_text_rects(&output);
+        let first = text_rects
+            .iter()
+            .find(|(text, _)| text == labels[0])
+            .map(|(_, rect)| *rect)
+            .expect("应绘制第一个 Tab 文本");
+        assert!(
+            (first.left() - (pill.rect.left() + 20.0)).abs() <= 0.75
+                && (pill.rect.right() - (first.right() + 20.0)).abs() <= 0.75,
+            "tab 左右 padding 应为 20px：text={first:?} pill={:?}",
+            pill.rect
+        );
+        let last = text_rects
+            .iter()
+            .find(|(text, _)| text == labels[3])
+            .map(|(_, rect)| *rect)
+            .expect("应绘制最后一个 Tab 文本");
+        let group_left = first.left() - 20.0;
+        let group_right = last.right() + 20.0;
+        assert!(
+            ((group_left + group_right) * 0.5 - strip.rect.center().x).abs() <= 0.75,
+            "Tab 组应水平居中：left={group_left} right={group_right} strip={:?}",
+            strip.rect
+        );
+        let indicator = rects
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.tab_indicator && (shape.rect.height() - 2.0).abs() <= 0.25
+            })
+            .unwrap_or_else(|| panic!("选中 tab 底部应有 2px #1E90FF 指示条：{rects:?}"));
+        assert!(
+            (indicator.rect.left() - (pill.rect.left() + 10.0)).abs() <= 0.5
+                && (indicator.rect.right() - (pill.rect.right() - 10.0)).abs() <= 0.5,
+            "指示条左右应缩 10px：indicator={:?} pill={:?}",
+            indicator.rect,
+            pill.rect
+        );
+        assert!(
+            (indicator.rect.bottom() - pill.rect.bottom()).abs() <= 0.5,
+            "指示条应贴 tab 底缘：indicator={:?} pill={:?}",
+            indicator.rect,
+            pill.rect
+        );
+        let colors = collect_text_colors(&output);
+        assert!(
+            colors
+                .iter()
+                .any(|(text, color)| text == labels[0] && *color == theme.tab_text_selected),
+            "选中 tab 文字应为白色：{colors:?}"
+        );
+        assert!(
+            colors
+                .iter()
+                .any(|(text, color)| text == labels[1] && *color == theme.tab_text),
+            "未选 tab 文字应为 Silver：{colors:?}"
+        );
+        output.textures_delta.clear();
+
+        // 点击第二个 tab：选中态切换、返回响应标记 changed。
+        let second = text_rects
+            .iter()
+            .find(|(text, _)| text == labels[1])
+            .map(|(_, rect)| rect.center())
+            .expect("第二个 Tab 文本中心");
+        let mut output = ctx.run_ui(test_input(vec![egui::Event::PointerMoved(second)]), |ui| {
+            ui.set_max_width(600.0);
+            let _ = page_tab_bar(ui, "page-tabs-test", &labels, &mut selected);
+        });
+        let hover_shapes = collect_rect_shapes(&output);
+        output.textures_delta.clear();
+        assert!(
+            hover_shapes.iter().any(|shape| {
+                shape.fill == theme.tab_item_hover_bg
+                    && (shape.rect.height() - 32.0).abs() <= 0.5
+                    && shape.corner_radius == egui::CornerRadius::same(theme.tab_item_radius)
+            }),
+            "hover 未选 tab 应为 200 灰 α40 圆角 6：{hover_shapes:?}"
+        );
+        let mut changed_response = None;
+        let mut output = ctx.run_ui(
+            test_input(vec![
+                egui::Event::PointerMoved(second),
+                egui::Event::PointerButton {
+                    pos: second,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: second,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ui| {
+                ui.set_max_width(600.0);
+                changed_response = Some(page_tab_bar(ui, "page-tabs-test", &labels, &mut selected));
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(selected, 1, "点击第二个 Tab 应切换选中项");
+        assert!(
+            changed_response.is_some_and(|r| r.changed()),
+            "切换选中项时响应应标记 changed"
+        );
+    }
+
+    #[test]
+    fn inline_title_description_uses_13pt_silver_title_and_10pt_description_same_row_until_narrow()
+    {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let title = "通用设置";
+            let description =
+                "CRF 直接写比特率，VBR 通过对应参数名和值来实现，填写一侧会清空另一侧";
+            let mut wide_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                ui.set_max_width(760.0);
+                wide_rect = inline_title_description(ui, title, description).rect;
+            });
+            let rects = collect_text_rects(&output);
+            let colors = collect_text_colors(&output);
+            let title_rect = rects
+                .iter()
+                .find(|(text, _)| text == title)
+                .map(|(_, rect)| *rect)
+                .expect("应绘制标题");
+            let desc_rect = rects
+                .iter()
+                .find(|(text, _)| text.contains("CRF 直接写比特率"))
+                .map(|(_, rect)| *rect)
+                .expect("应绘制说明");
+            assert!(
+                (title_rect.center().y - desc_rect.center().y).abs() <= 2.0,
+                "宽窗标题与说明应尽量同一行：title={title_rect:?} desc={desc_rect:?}"
+            );
+            assert!(desc_rect.left() > title_rect.right(), "说明应紧接标题右侧");
+            assert!(
+                colors
+                    .iter()
+                    .any(|(text, color)| text == title && *color == theme.text),
+                "标题应为 Silver/正文色：{colors:?}"
+            );
+            assert!(
+                colors
+                    .iter()
+                    .any(|(text, color)| text.contains("CRF 直接写比特率")
+                        && *color == theme.text_description),
+                "说明应为白 α120/主题说明色：{colors:?}"
+            );
+            let mut title_size = None;
+            let mut desc_size = None;
+            visit_shapes(&output, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    let size = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.font_id.size);
+                    if text.galley.text() == title {
+                        title_size = size;
+                    } else if text.galley.text().contains("CRF 直接写比特率") {
+                        desc_size = size;
+                    }
+                }
+            });
+            assert_eq!(
+                title_size,
+                Some(theme.font_section),
+                "标题为 13pt（17.33px）"
+            );
+            assert_eq!(desc_size, Some(theme.font_body), "说明为 10pt（13.3px）");
+            output.textures_delta.clear();
+
+            let mut narrow_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                ui.set_max_width(150.0);
+                narrow_rect = inline_title_description(ui, title, description).rect;
+            });
+            let rects = collect_text_rects(&output);
+            let title_rect = rects
+                .iter()
+                .find(|(text, _)| text == title)
+                .map(|(_, rect)| *rect)
+                .expect("窄窗应绘制标题");
+            let desc_rect = rects
+                .iter()
+                .find(|(text, _)| text.starts_with("CRF"))
+                .map(|(_, rect)| *rect)
+                .expect("窄窗应绘制折行说明");
+            assert!(
+                narrow_rect.height() > wide_rect.height() + 10.0,
+                "窄窗才换行：wide={wide_rect:?} narrow={narrow_rect:?}"
+            );
+            assert!(
+                desc_rect.top() + 0.5 >= title_rect.bottom(),
+                "窄窗说明应换到标题下方：title={title_rect:?} desc={desc_rect:?}"
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn list_shell_frame_and_header_style_expose_3fui_tokens() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let frame = list_shell_frame(&theme);
+            assert_eq!(frame.fill, theme.list_surface);
+            assert_eq!(
+                frame.corner_radius,
+                egui::CornerRadius::same(theme.radius_lg)
+            );
+            assert_eq!(frame.stroke, egui::Stroke::NONE);
+            assert_eq!(frame.inner_margin, egui::Margin::ZERO);
+        }
+        assert_eq!(ListTableStyle::default().header_height, 40.0);
+        assert_eq!(ListTableStyle::compact().header_height, 36.0);
+    }
+
+    #[test]
+    fn dyn_table_paints_rounded_grey_shell_header_separators_selected_overlay_and_empty_state() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let columns = [
+            TableColumn::fixed("名称", 160.0),
+            TableColumn::fixed("状态", 120.0),
+            TableColumn::remainder("备注"),
+        ];
+        let render = |rows: usize, selected: Option<usize>, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(test_input(events), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(500.0, 260.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(500.0);
+                        ui.set_min_height(260.0);
+                        let outcome = dyn_table(
+                            ui,
+                            "list-shell-test",
+                            &columns,
+                            rows,
+                            40.0,
+                            selected,
+                            |index, row| {
+                                row.col(|ui| {
+                                    ui.label(format!("行{index}"));
+                                });
+                                row.col(|ui| {
+                                    ui.label("完成");
+                                });
+                                row.col(|ui| {
+                                    ui.label("备注");
+                                });
+                            },
+                        );
+                        assert!(outcome.keyboard_move.is_none());
+                    },
+                );
+            });
+            let shapes = collect_rect_shapes(&output);
+            let rects = collect_text_rects(&output);
+            let colors = collect_text_colors(&output);
+            output.textures_delta.clear();
+            (shapes, rects, colors)
+        };
+
+        // 空态：完整灰圆角壳（半径 10，底 #363636），表头透明同底、无旧 #1E1E1E 块。
+        let (shapes, _, _) = render(0, None, Vec::new());
+        let shell = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface
+                    && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                    && (shape.rect.width() - 500.0).abs() <= 1.5
+            })
+            .unwrap_or_else(|| {
+                panic!("dyn_table 应绘制 500 宽的 #363636 圆角 10 列表壳：{shapes:?}")
+            });
+        assert_eq!(
+            theme.list_surface,
+            egui::Color32::from_rgb(0x36, 0x36, 0x36)
+        );
+        assert!(
+            (shell.rect.height() - 260.0).abs() <= 2.5,
+            "空态列表壳应完整覆盖 500×260 区域（表头 + 空表体）：{:?}",
+            shell.rect
+        );
+        assert_eq!(shell.stroke, egui::Stroke::NONE, "列表壳无边框");
+        assert!(
+            !shapes.iter().any(|shape| {
+                shape.fill == theme.table_header_bg
+                    && shape.rect.width() > 10.0
+                    && shape.rect.bottom() <= shell.rect.top() + 46.0
+            }),
+            "表头不应再铺旧 #1E1E1E 不透明底：{shapes:?}"
+        );
+        let separators: Vec<_> = shapes
+            .iter()
+            .filter(|shape| shape.fill == theme.list_header_separator)
+            .collect();
+        assert_eq!(
+            theme.list_header_separator,
+            egui::Color32::from_rgb(0x50, 0x50, 0x50)
+        );
+        let vertical: Vec<_> = separators
+            .iter()
+            .filter(|shape| shape.rect.height() > shape.rect.width() && shape.rect.width() <= 2.5)
+            .collect();
+        let horizontal: Vec<_> = separators
+            .iter()
+            .filter(|shape| shape.rect.width() > shape.rect.height() && shape.rect.height() <= 2.5)
+            .collect();
+        assert_eq!(
+            vertical.len(),
+            3,
+            "3 列应有 3 条列竖线（含末列右线）：{separators:?}"
+        );
+        assert_eq!(horizontal.len(), 1, "表头底部应有 1 条横线：{separators:?}");
+        let header_line = horizontal[0];
+        assert!(
+            (header_line.rect.width() - (shell.rect.width() - 20.0)).abs() <= 1.5,
+            "底部横线左右缩 10px：line={:?} shell={:?}",
+            header_line.rect,
+            shell.rect
+        );
+        assert!(
+            (header_line.rect.bottom() - (shell.rect.top() + 40.0)).abs() <= 0.75,
+            "40px 表头底线应贴表头下缘：line={:?} shell={:?}",
+            header_line.rect,
+            shell.rect
+        );
+        for line in &vertical {
+            assert!(
+                (line.rect.top() - (shell.rect.top() + 4.0)).abs() <= 0.75
+                    && (line.rect.bottom() - (shell.rect.top() + 36.0)).abs() <= 0.75,
+                "列竖线在表头上下各缩 4px：line={:?} shell={:?}",
+                line.rect,
+                shell.rect
+            );
+        }
+
+        // 数据/选中态：选中行使用 220 灰 α40 覆盖（叠 #363636 → #505050），无斑马纹旧底色。
+        let (shapes, rects, colors) = render(2, Some(0), Vec::new());
+        let header_text = rects
+            .iter()
+            .find(|(text, _)| text == "名称")
+            .map(|(_, rect)| *rect)
+            .expect("应绘制表头文字");
+        assert!(
+            colors
+                .iter()
+                .any(|(text, color)| text == "名称" && *color == theme.text),
+            "表头文字应为 Silver 正常字重：{colors:?}"
+        );
+        assert!(
+            (header_text.center().y - (shell.rect.top() + 20.0)).abs() <= 1.5,
+            "40px 表头文字应垂直居中：text={header_text:?}"
+        );
+        let selected_cells: Vec<_> = shapes
+            .iter()
+            .filter(|shape| {
+                shape.fill == theme.list_row_selected && (shape.rect.height() - 40.0).abs() <= 1.0
+            })
+            .collect();
+        let selected_left = selected_cells
+            .iter()
+            .map(|shape| shape.rect.left())
+            .fold(f32::INFINITY, f32::min);
+        let selected_right = selected_cells
+            .iter()
+            .map(|shape| shape.rect.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let selected_top = selected_cells
+            .iter()
+            .map(|shape| shape.rect.top())
+            .fold(f32::INFINITY, f32::min);
+        let content_right = vertical
+            .iter()
+            .map(|line| line.rect.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            selected_left <= shell.rect.left() + 0.5
+                && selected_right >= content_right - 0.5
+                && selected_top >= shell.rect.top() + 39.0,
+            "选中行应以 list_row_selected（灰 α40）覆盖内容列整行且位于表头下方：left={selected_left} right={selected_right} content_right={content_right} top={selected_top} cells={selected_cells:?}"
+        );
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| shape.fill == theme.table_row_alt_bg),
+            "新灰列表不应保留旧斑马纹底色"
+        );
+
+        // 可参数表头高 36（比特率可视化）：表头底线与文字中心随之下移/上移。
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(500.0, 220.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(500.0);
+                    ui.set_min_height(220.0);
+                    let _ = dyn_table_with_style(
+                        ui,
+                        "list-shell-compact",
+                        &columns,
+                        0,
+                        40.0,
+                        None,
+                        ListTableStyle::compact(),
+                        |_, _| {},
+                    );
+                },
+            );
+        });
+        let shapes = collect_rect_shapes(&output);
+        let rects = collect_text_rects(&output);
+        output.textures_delta.clear();
+        let compact_shell = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface && (shape.rect.width() - 500.0).abs() <= 1.5
+            })
+            .map(|shape| shape.rect)
+            .expect("compact 表也应绘制列表壳");
+        let compact_header_text = rects
+            .iter()
+            .find(|(text, _)| text == "名称")
+            .map(|(_, rect)| *rect)
+            .expect("compact 表应绘制表头文字");
+        assert!(
+            (compact_header_text.center().y - (compact_shell.top() + 18.0)).abs() <= 1.5,
+            "36px 表头文字应垂直居中在 top+18：text={compact_header_text:?} shell={compact_shell:?}"
+        );
+        let compact_line = shapes
+            .iter()
+            .find(|shape| shape.fill == theme.list_header_separator && shape.rect.width() > 100.0)
+            .expect("compact 表应有表头底线");
+        assert!(
+            (compact_line.rect.bottom() - (compact_shell.top() + 36.0)).abs() <= 0.75,
+            "36px 表头底线应在 top+36：line={:?}",
+            compact_line.rect
+        );
+    }
+
+    #[test]
+    fn combo_fields_share_3fui_surface_height_radius_and_borderless_style() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut selected = "Alpha".to_owned();
+            let mut enum_value = 1u8;
+            let mut string_rect = egui::Rect::NOTHING;
+            let mut enum_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                let a = combo_field(
+                    ui,
+                    "combo-style",
+                    &mut selected,
+                    &["Alpha", "Beta"],
+                    200.0,
+                    None,
+                );
+                string_rect = a.response.rect;
+                let b = combo_enum_field(
+                    ui,
+                    "combo-enum-style",
+                    &mut enum_value,
+                    &[(0, "零"), (1, "一")],
+                    180.0,
+                    None,
+                );
+                enum_rect = b.response.rect;
+            });
+            output.textures_delta.clear();
+            assert!(
+                (string_rect.height() - 32.0).abs() <= 0.5,
+                "普通下拉高 32：{string_rect:?}"
+            );
+            assert!(
+                (enum_rect.height() - 32.0).abs() <= 0.5,
+                "枚举下拉高 32：{enum_rect:?}"
+            );
+            let shapes = collect_rect_shapes(&output);
+            for (width, label) in [(200.0, "combo_field"), (180.0, "combo_enum_field")] {
+                assert!(
+                    shapes.iter().any(|shape| {
+                        (shape.rect.width() - width).abs() <= 1.0
+                            && (shape.rect.height() - 32.0).abs() <= 0.5
+                            && shape.fill == theme.control_surface
+                            && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                            && shape.stroke == egui::Stroke::NONE
+                    }),
+                    "{label} 应为灰 α40 表面、高 32、圆角 10、无边框：{shapes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_buttons_keep_grey_surface_and_switch_tone_text_and_surface_states() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        for tone in ButtonTone::ALL {
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                let response = semantic_button(ui, "操作", tone, 100.0);
+                assert!((response.rect.width() - 100.0).abs() <= 1.0);
+                assert!((response.rect.height() - 32.0).abs() <= 0.5);
+            });
+            output.textures_delta.clear();
+            let shapes = collect_rect_shapes(&output);
+            assert!(
+                shapes.iter().any(|shape| {
+                    (shape.rect.width() - 100.0).abs() <= 1.0
+                        && (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.fill == theme.control_surface
+                        && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                        && shape.stroke == egui::Stroke::NONE
+                }),
+                "语义 {tone:?} 仍应使用中性灰底、圆角 10、无边框：{shapes:?}"
+            );
+            let colors = collect_text_colors(&output);
+            assert!(
+                colors
+                    .iter()
+                    .any(|(text, color)| text == "操作" && *color == tone.color(&theme)),
+                "语义 {tone:?} 文字色应为 {:?}：{colors:?}",
+                tone.color(&theme)
+            );
+        }
+        // hover α60 / pressed α80 实际由控件状态选择。
+        let mut button_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            button_rect = semantic_button(ui, "状态按钮", ButtonTone::Positive, 120.0).rect;
+        });
+        output.textures_delta.clear();
+        let center = button_rect.center();
+        let mut output = ctx.run_ui(test_input(vec![egui::Event::PointerMoved(center)]), |ui| {
+            let _ = semantic_button(ui, "状态按钮", ButtonTone::Positive, 120.0);
+        });
+        output.textures_delta.clear();
+        assert!(
+            collect_rect_shapes(&output).iter().any(|shape| {
+                shape.rect == button_rect && shape.fill == theme.control_surface_hover
+            }),
+            "按钮 hover 表面应为 220 灰 α60：{:?}",
+            collect_rect_shapes(&output)
+        );
+        let mut output = ctx.run_ui(
+            test_input(vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| {
+                let _ = semantic_button(ui, "状态按钮", ButtonTone::Positive, 120.0);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            collect_rect_shapes(&output).iter().any(|shape| {
+                shape.rect == button_rect && shape.fill == theme.control_surface_pressed
+            }),
+            "按钮 pressed 表面应为 220 灰 α80：{:?}",
+            collect_rect_shapes(&output)
+        );
+    }
+
+    #[test]
+    fn path_field_and_multiline_editor_use_3fui_surface_geometry_padding_and_watermark() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut path = String::new();
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let response = path_field(
+                ui,
+                "path-style",
+                &mut path,
+                "选择文件路径",
+                260.0,
+                PathPickMode::File,
+                "测试",
+            );
+            assert!((response.rect.height() - 32.0).abs() <= 0.5);
+        });
+        let shapes = collect_rect_shapes(&output);
+        let texts = collect_text_colors(&output);
+        assert!(
+            shapes
+                .iter()
+                .filter(|shape| {
+                    (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.fill == theme.control_surface
+                        && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                        && shape.stroke == egui::Stroke::NONE
+                })
+                .count()
+                >= 2,
+            "路径输入框与「选择…」按钮都应为灰 α40 / 圆角 10 / 高 32：{shapes:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, color)| text == "选择…" && *color == theme.tone_neutral),
+            "路径选择按钮应为中性 Silver 文字：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, color)| text == "选择文件路径" && *color == theme.watermark),
+            "路径输入水印应为白 α120：{texts:?}"
+        );
+        output.textures_delta.clear();
+
+        let mut multi = String::from("第一行\n第二行");
+        let mut multi_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            multi_rect = multiline_field(ui, "multi-style", &mut multi, 3, 360.0, "输入参数").rect;
+        });
+        let shapes = collect_rect_shapes(&output);
+        let rects = collect_text_rects(&output);
+        let colors = collect_text_colors(&output);
+        output.textures_delta.clear();
+        assert!((multi_rect.width() - 360.0).abs() <= 0.5);
+        assert!(
+            (multi_rect.height() - 96.0).abs() <= 0.5,
+            "3 行多行编辑高 32×3=96：{multi_rect:?}"
+        );
+        assert!(
+            shapes.iter().any(|shape| {
+                shape.rect == multi_rect
+                    && shape.fill == theme.control_surface
+                    && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                    && shape.stroke == egui::Stroke::NONE
+            }),
+            "多行编辑应为灰 α40 底、圆角 10、无边框：{shapes:?}"
+        );
+        let body = rects
+            .iter()
+            .find(|(text, _)| text.contains("第一行"))
+            .map(|(_, rect)| *rect)
+            .expect("多行编辑应绘制正文");
+        assert!(
+            body.left() - multi_rect.left() >= 9.5 && body.top() - multi_rect.top() >= 9.5,
+            "多行编辑四边 padding 应约 10px：text={body:?} rect={multi_rect:?}"
+        );
+        assert!(
+            colors
+                .iter()
+                .any(|(text, color)| text.contains("第一行") && *color == theme.text),
+            "多行正文应为 Silver/主题正文色：{colors:?}"
+        );
+
+        let mut empty = String::new();
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let _ = multiline_field(ui, "multi-hint", &mut empty, 2, 240.0, "输入参数水印");
+        });
+        let colors = collect_text_colors(&output);
+        output.textures_delta.clear();
+        assert!(
+            colors
+                .iter()
+                .any(|(text, color)| text == "输入参数水印" && *color == theme.watermark),
+            "多行编辑水印应为白 α120：{colors:?}"
+        );
+    }
+
+    #[test]
+    fn list_checkbox_uses_20px_radius3_box_and_checked_olive_with_white_check() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let mut checked = true;
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            let response = list_checkbox(ui, "列表项", &mut checked);
+            assert!((response.rect.height() - 32.0).abs() <= 0.5);
+        });
+        let rects = collect_rect_shapes(&output);
+        let box_shape = rects
+            .iter()
+            .find(|shape| {
+                (shape.rect.width() - 20.0).abs() <= 0.25
+                    && (shape.rect.height() - 20.0).abs() <= 0.25
+                    && shape.fill == theme.checkbox_bg_checked
+            })
+            .unwrap_or_else(|| panic!("列表复选框应为 20×20 OliveDrab：{rects:?}"));
+        assert_eq!(box_shape.corner_radius, egui::CornerRadius::same(3));
+        assert_eq!(box_shape.stroke, egui::Stroke::NONE);
+        let mut check_lines = 0;
+        visit_shapes(&output, &mut |shape| {
+            if let egui::Shape::LineSegment { stroke, .. } = shape
+                && stroke.color == theme.checkbox_check
+            {
+                check_lines += 1;
+            }
+        });
+        assert_eq!(check_lines, 2, "列表复选框也应有白色勾号");
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -4277,6 +7404,394 @@ mod tests {
         );
     }
 
+    /// 通用 dyn_table：点击每一列 Label 的真实文字中心必须选中行（Label inert，不截击）；
+    /// 最后有效列右缘贴可用内容右边界，无额外空白尾部。
+    #[test]
+    fn dyn_table_label_centers_select_rows_and_last_column_fills_width() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let columns = [
+            TableColumn::fixed("名称", 180.0),
+            TableColumn::fixed("状态", 120.0),
+            TableColumn::fixed("进度", 100.0),
+        ];
+        type LabelProbe = (usize, usize, egui::Rect, egui::Rect);
+        let labels: Rc<RefCell<Vec<LabelProbe>>> = Rc::new(RefCell::new(Vec::new()));
+        let table_top = Rc::new(Cell::new(0.0_f32));
+        let render = |events: Vec<egui::Event>| -> TableOutcome {
+            let mut outcome = TableOutcome::default();
+            let labels = Rc::clone(&labels);
+            let table_top_ref = Rc::clone(&table_top);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(500.0);
+                table_top_ref.set(ui.cursor().min.y);
+                labels.borrow_mut().clear();
+                let labels_ref = Rc::clone(&labels);
+                outcome = dyn_table(
+                    ui,
+                    "dyn-table-label-and-fill-test",
+                    &columns,
+                    2,
+                    30.0,
+                    None,
+                    move |index, row| {
+                        for col in 0..3 {
+                            row.col(|ui| {
+                                let cell_rect = ui.max_rect();
+                                let response =
+                                    ui.add(egui::Label::new(format!("行{index}列{col}")));
+                                labels_ref.borrow_mut().push((
+                                    index,
+                                    col,
+                                    cell_rect,
+                                    response.rect,
+                                ));
+                            });
+                        }
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            outcome
+        };
+        for _ in 0..3 {
+            let _ = render(Vec::new());
+        }
+        let label_snapshot = labels.borrow().clone();
+        assert_eq!(label_snapshot.len(), 6);
+        let mut current_cells: Vec<egui::Rect> = label_snapshot
+            .iter()
+            .filter(|(row, _, _, _)| *row == 0)
+            .map(|(_, _, cell_rect, _)| *cell_rect)
+            .collect();
+        current_cells.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let content_right = 500.0 - reserve;
+        assert!(
+            (current_cells[2].right() - content_right).abs() <= 0.5,
+            "最后有效列右缘 {:.2} 应贴实际内容右边界 {content_right:.2}（ui 宽 500 扣滚动条预留 {reserve:.2}，cells={current_cells:?}）",
+            current_cells[2].right()
+        );
+        for col in 0..3 {
+            let (_, _, _, rect) = label_snapshot
+                .iter()
+                .find(|(row, column, _, _)| *row == 1 && *column == col)
+                .copied()
+                .unwrap_or_else(|| panic!("缺少第 1 行第 {col} 列 Label 探针"));
+            let pos = rect.center();
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let outcome = render(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert_eq!(
+                outcome.clicked,
+                Some(1),
+                "点击第 {col} 列 Label 文字中心 {pos:?} 应选中第 1 行"
+            );
+            let _ = render(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        }
+    }
+
+    /// 通用 dyn_table：只有表头分隔线（内部 N-1 条）可拖，起拖后离开表头仍按总位移生效；
+    /// 表体拖动不改变列宽；相邻列一增一减、总宽恒等于内容宽。
+    #[test]
+    fn dyn_table_header_drag_resizes_only_from_header_and_keeps_total_width() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let content_width = 500.0 - reserve;
+        let columns = [
+            TableColumn::fixed("名称", 180.0),
+            TableColumn::fixed("状态", 120.0),
+            TableColumn::fixed("进度", 100.0),
+        ];
+        let cells: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+        let table_top = Rc::new(Cell::new(0.0_f32));
+        let render = |events: Vec<egui::Event>| -> TableOutcome {
+            let mut outcome = TableOutcome::default();
+            let cells = Rc::clone(&cells);
+            let table_top_ref = Rc::clone(&table_top);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(500.0);
+                table_top_ref.set(ui.cursor().min.y);
+                cells.borrow_mut().clear();
+                let cells_ref = Rc::clone(&cells);
+                outcome = dyn_table(
+                    ui,
+                    "dyn-table-header-drag-test",
+                    &columns,
+                    2,
+                    30.0,
+                    None,
+                    move |index, row| {
+                        for col in 0..3 {
+                            row.col(|ui| {
+                                cells_ref.borrow_mut().push(ui.max_rect());
+                                ui.add(
+                                    egui::Label::new(format!("行{index}列{col}")).selectable(false),
+                                );
+                            });
+                        }
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            outcome
+        };
+        let press = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            let _ = render(Vec::new());
+        }
+        let baseline: Vec<f32> = cells.borrow().iter().take(3).map(|r| r.width()).collect();
+        let boundary_x = cells.borrow()[0].right() + 4.0;
+        let top = table_top.get();
+        let header_y = top + theme.table_header_height * 0.5;
+        let body_y = cells.borrow()[0].center().y;
+        let total_before: f32 = baseline.iter().sum::<f32>() + 2.0 * 8.0;
+        assert!(
+            (total_before - content_width).abs() <= 0.5,
+            "初始总宽应=实际内容宽 {content_width:.2}（扣滚动条预留 {reserve:.2}）：{baseline:?}"
+        );
+
+        // 1) 表体同一 x：横向拖动 40px，不改变任何列宽。
+        let body_start = egui::pos2(boundary_x, body_y);
+        let body_end = egui::pos2(boundary_x + 40.0, body_y);
+        let _ = render(vec![
+            egui::Event::PointerMoved(body_start),
+            press(body_start),
+        ]);
+        let _ = render(vec![egui::Event::PointerMoved(body_end)]);
+        let _ = render(Vec::new());
+        let after_body: Vec<f32> = cells.borrow().iter().take(3).map(|r| r.width()).collect();
+        for (index, (before, after)) in baseline.iter().zip(after_body.iter()).enumerate() {
+            assert!(
+                (before - after).abs() <= 0.5,
+                "表体拖动不得改变第 {index} 列宽：{baseline:?} -> {after_body:?}"
+            );
+        }
+        let _ = render(vec![release(body_end)]);
+        let _ = render(Vec::new());
+
+        // 2) 表头起拖，随后移到表体高度并继续 +40px：仍生效，只调整相邻两列。
+        let header_start = egui::pos2(boundary_x, header_y);
+        let target = egui::pos2(boundary_x + 40.0, body_y + 10.0);
+        let _ = render(vec![
+            egui::Event::PointerMoved(header_start),
+            press(header_start),
+        ]);
+        let _ = render(vec![egui::Event::PointerMoved(target)]);
+        let _ = render(Vec::new());
+        let during: Vec<f32> = cells.borrow().iter().take(3).map(|r| r.width()).collect();
+        assert!(
+            (during[0] - (baseline[0] + 40.0)).abs() <= 1.0,
+            "表头拖动 40px 后首列应 {:.2}，实际 {:.2}",
+            baseline[0] + 40.0,
+            during[0]
+        );
+        assert!(
+            (during[1] - (baseline[1] - 40.0)).abs() <= 1.0,
+            "相邻第二列应吸收 -40px：期望 {:.2}，实际 {:.2}",
+            baseline[1] - 40.0,
+            during[1]
+        );
+        assert!(
+            (during[2] - baseline[2]).abs() <= 0.5,
+            "第三列不应变化：{during:?}"
+        );
+        let total_during: f32 = during.iter().sum::<f32>() + 2.0 * 8.0;
+        assert!(
+            (total_during - content_width).abs() <= 0.5,
+            "拖动中总宽必须恒等于实际内容宽 {content_width:.2}，实际 {total_during:.2}"
+        );
+        assert!(
+            (cells.borrow()[2].right() - content_width).abs() <= 0.5,
+            "拖动中最后有效列仍应贴实际内容右边界 {content_width:.2}：cells={:?}",
+            *cells.borrow()
+        );
+        let _ = render(vec![release(target)]);
+        let _ = render(Vec::new());
+        let final_widths: Vec<f32> = cells.borrow().iter().take(3).map(|r| r.width()).collect();
+        for (index, (during, final_width)) in during.iter().zip(final_widths.iter()).enumerate() {
+            assert!(
+                (during - final_width).abs() <= 0.5,
+                "释放后第 {index} 列宽应保持拖动结果：{during:?} -> {final_widths:?}"
+            );
+        }
+    }
+
+    /// 长列表真实溢出（出现纵向滚动条）时，通用 dyn_table 的最后有效列右缘
+    /// 必须止于 ScrollArea 的 inner_rect（滚动条槽起点），点击最后一列右缘仍选中该行。
+    #[test]
+    fn dyn_table_long_list_scrollbar_does_not_overlap_last_column_and_click_works() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let content_right = 500.0 - reserve;
+        let columns = [
+            TableColumn::fixed("名称", 180.0),
+            TableColumn::fixed("状态", 120.0),
+            TableColumn::fixed("进度", 100.0),
+        ];
+        type CellProbe = (usize, usize, egui::Rect);
+        let cells: Rc<RefCell<Vec<CellProbe>>> = Rc::new(RefCell::new(Vec::new()));
+        let render = |events: Vec<egui::Event>| -> (TableOutcome, dyn_table_probe::Geometry) {
+            let mut outcome = TableOutcome::default();
+            let cells = Rc::clone(&cells);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 360.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(500.0);
+                cells.borrow_mut().clear();
+                let cells_ref = Rc::clone(&cells);
+                outcome = dyn_table(
+                    ui,
+                    "dyn-table-long-list-scrollbar-test",
+                    &columns,
+                    40,
+                    30.0,
+                    None,
+                    move |index, row| {
+                        for col in 0..3 {
+                            row.col(|ui| {
+                                cells_ref.borrow_mut().push((index, col, ui.max_rect()));
+                                ui.add(
+                                    egui::Label::new(format!("长行{index}列{col}"))
+                                        .selectable(false),
+                                );
+                            });
+                        }
+                    },
+                );
+            });
+            let geometry = dyn_table_probe::take();
+            output.textures_delta.clear();
+            (outcome, geometry)
+        };
+        for _ in 0..30 {
+            let _ = render(Vec::new());
+        }
+        let (_, geometry) = render(Vec::new());
+        let inner = geometry
+            .body_inner_rect
+            .expect("应记录表体 ScrollAreaOutput.inner_rect");
+        let content_size = geometry.content_size.expect("应记录表体 content_size");
+        assert!(
+            content_size.y > inner.height() + 1.0,
+            "40 行长列表应真实纵向溢出（content_size={content_size:?}, inner={inner:?}）"
+        );
+        assert!(
+            inner.right() <= content_right + 0.5,
+            "表体内容右缘 {:.2} 不得超过扣除滚动条预留后的内容右边界 {content_right:.2}（reserve={reserve:.2}）",
+            inner.right()
+        );
+        let snapshot = cells.borrow().clone();
+        let last_cell = snapshot
+            .iter()
+            .find(|(row, col, _)| *row == 1 && *col == 2)
+            .map(|(_, _, rect)| *rect)
+            .expect("长列表首屏应包含第 1 行最后一列");
+        assert!(
+            last_cell.right() <= inner.right() + 0.5,
+            "长列表有滚动条时最后一列右缘 {:.2} 不得越过表体 inner_rect 右缘 {:.2} 覆盖滚动条（reserve={reserve:.2}）",
+            last_cell.right(),
+            inner.right()
+        );
+        assert!(
+            last_cell.right() <= content_right + 0.5,
+            "最后一列右缘 {:.2} 应止于实际内容右边界 {content_right:.2}",
+            last_cell.right()
+        );
+        let pos = egui::pos2(last_cell.right() - 2.0, last_cell.center().y);
+        let _ = render(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (outcome, _) = render(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(
+            outcome.clicked,
+            Some(1),
+            "长列表出现滚动条时点击最后一列右缘 {pos:?} 应仍选中第 1 行"
+        );
+    }
+
     #[test]
     fn selected_table_row_text_is_not_transparent() {
         // egui_extras 选中行用 `selection.stroke.color` 覆盖文字色；NONE 会让选中行文字消失。
@@ -4667,9 +8182,11 @@ mod tests {
         for _ in 0..14 {
             show_frame(&ctx, &mut first_open);
         }
-        assert!(first_open
-            .last()
-            .is_some_and(|opacity| (*opacity - 1.0).abs() < 1e-4));
+        assert!(
+            first_open
+                .last()
+                .is_some_and(|opacity| (*opacity - 1.0).abs() < 1e-4)
+        );
         // 关闭两帧（不渲染窗口），再打开：应重新播放入场。
         for _ in 0..2 {
             let mut output = ctx.run_ui(secondary_window_test_input(), |_ui| {});
@@ -4725,7 +8242,7 @@ mod tests {
 
     #[test]
     fn list_nav_target_moves_without_wrapping() {
-        use super::{list_nav_target, ListNavAction};
+        use super::{ListNavAction, list_nav_target};
         assert_eq!(list_nav_target(0, None, ListNavAction::Down), None);
         assert_eq!(list_nav_target(0, Some(3), ListNavAction::Home), None);
         // 无当前行：首行/末行语义。
@@ -5046,6 +8563,29 @@ mod tests {
     /// 间距断言容差（egui 布局取整为像素）。
     const GAP_TOLERANCE: f32 = 0.5;
 
+    /// 收集一帧中所有文本形状的文本 + 实际矩形（输入框内边距断言用）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut rects);
+        }
+        rects
+    }
+
     /// token 本身与主题默认 `item_spacing.x` 同值（浅色/深色一致）。
     #[test]
     fn form_spacing_tokens_follow_theme_spacing() {
@@ -5110,9 +8650,9 @@ mod tests {
         );
     }
 
-    /// 复选框「方框 → 文字」与开关「文字 → 轨道」用同一 token。
+    /// 复选框「方框 → 文字」按 3FUI 为 10px；开关「文字 → 轨道」沿用表单间距 token 8px。
     #[test]
-    fn checkbox_and_switch_text_gaps_match_token() {
+    fn checkbox_and_switch_text_gaps_match_3fui_tokens() {
         let ctx = egui::Context::default();
         let theme = Theme::dark();
         theme.apply(&ctx, 1.0);
@@ -5137,13 +8677,182 @@ mod tests {
                 .iter()
                 .find(|record| record.kind == kind)
                 .unwrap_or_else(|| panic!("未记录到 {kind}：{records:?}"));
+            let expected_gap = if kind == "checkbox" {
+                CHECKBOX_TEXT_GAP
+            } else {
+                FORM_LABEL_GAP
+            };
             assert!(
-                (record.gap() - FORM_LABEL_GAP).abs() <= GAP_TOLERANCE,
+                (record.gap() - expected_gap).abs() <= GAP_TOLERANCE,
                 "{kind}「{}」文字与控件间距应为 {}，实测 {}",
                 record.label,
-                FORM_LABEL_GAP,
+                expected_gap,
                 record.gap()
             );
+        }
+        assert_eq!(CHECKBOX_TEXT_GAP, 10.0);
+    }
+
+    /// 可编辑下拉框的空值水印与非空输入文字，距文本框外边界都至少 FORM_TEXT_INSET；
+    /// 深/浅主题使用同一几何。
+    #[test]
+    fn editable_combo_hint_and_value_keep_form_text_inset_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let theme_name = if theme.is_light() { "light" } else { "dark" };
+            for (case, initial, expected) in [
+                ("hint", String::new(), "输入提示"),
+                ("value", "preset-value".to_owned(), "preset-value"),
+            ] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, 1.0);
+                let mut buffer = initial;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 240.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _probe = crate::layout_probe::enable();
+                let mut output = ctx.run_ui(input, |ui| {
+                    let _ = editable_combo(
+                        ui,
+                        ("inset-probe", case),
+                        &mut buffer,
+                        &[],
+                        220.0,
+                        "输入提示",
+                    );
+                });
+                output.textures_delta.clear();
+                let records = crate::layout_probe::take();
+                let control = records
+                    .iter()
+                    .find(|record| record.kind == crate::layout_probe::KIND_EDITABLE_COMBO)
+                    .unwrap_or_else(|| {
+                        panic!("未记录到 {theme_name}/{case} 的 editable_combo：{records:?}")
+                    });
+                let painted = collect_text_rects(&output)
+                    .into_iter()
+                    .find(|(text, _)| text == expected)
+                    .unwrap_or_else(|| panic!("{theme_name}/{case} 未找到绘制文字「{expected}」"));
+                let inset = painted.1.left() - control.rect.left();
+                assert!(
+                    inset >= f32::from(FORM_TEXT_INSET) - GAP_TOLERANCE,
+                    "{theme_name}/{case} 的输入文字距外框左边仅 {inset}px，应至少 {}px（文字矩形 {:?}，控件矩形 {:?}）",
+                    FORM_TEXT_INSET,
+                    painted.1,
+                    control.rect
+                );
+            }
+        }
+    }
+
+    /// 可编辑下拉框的水印/输入文字必须与普通 `text_field` 从各自最外框左缘起精确同距；
+    /// 同时锁定外框总宽与内部交互区（含箭头）位置，防止靠改外框布局凑数。
+    #[test]
+    fn editable_combo_text_origin_matches_text_field_and_preserves_chrome_geometry() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let theme_name = if theme.is_light() { "light" } else { "dark" };
+            for (case, initial, expected) in [
+                ("hint", String::new(), "输入提示"),
+                ("value", "preset-value".to_owned(), "preset-value"),
+            ] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, 1.0);
+                let mut text_buffer = initial.clone();
+                let mut combo_buffer = initial;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 240.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _probe = crate::layout_probe::enable();
+                let mut combo_inner_rect = egui::Rect::NOTHING;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let _ = text_field(
+                        ui,
+                        ("parity-text", case),
+                        &mut text_buffer,
+                        "输入提示",
+                        220.0,
+                    );
+                    let combo = editable_combo(
+                        ui,
+                        ("parity-combo", case),
+                        &mut combo_buffer,
+                        &[],
+                        220.0,
+                        "输入提示",
+                    );
+                    combo_inner_rect = combo.response.rect;
+                });
+                output.textures_delta.clear();
+                let records = crate::layout_probe::take();
+                let text_control = records
+                    .iter()
+                    .find(|record| record.kind == crate::layout_probe::KIND_TEXT_FIELD)
+                    .unwrap_or_else(|| panic!("未记录到 {theme_name}/{case} 的 text_field"));
+                let combo_control = records
+                    .iter()
+                    .find(|record| record.kind == crate::layout_probe::KIND_EDITABLE_COMBO)
+                    .unwrap_or_else(|| panic!("未记录到 {theme_name}/{case} 的 editable_combo"));
+                let painted = collect_text_rects(&output);
+                let painted_in = |control: &crate::layout_probe::ControlRecord| {
+                    painted
+                        .iter()
+                        .find(|(text, rect)| {
+                            text == expected && control.rect.contains(rect.center())
+                        })
+                        .map(|(_, rect)| *rect)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{theme_name}/{case} 在控件 {:?} 内未找到文字「{expected}」",
+                                control.rect
+                            )
+                        })
+                };
+                let text_offset = painted_in(text_control).left() - text_control.rect.left();
+                let combo_offset = painted_in(combo_control).left() - combo_control.rect.left();
+                assert!(
+                    (text_offset - 8.0).abs() <= GAP_TOLERANCE,
+                    "{theme_name}/{case} 普通 text_field 左偏移应约 8px，实测 {text_offset}px"
+                );
+                assert!(
+                    (combo_offset - text_offset).abs() <= GAP_TOLERANCE,
+                    "{theme_name}/{case} editable_combo 左偏移 {combo_offset}px 应与 text_field 的 {text_offset}px 精确一致（容差 0.5px）"
+                );
+                assert!(
+                    (combo_control.rect.width() - 220.0).abs() <= GAP_TOLERANCE
+                        && (combo_control.rect.height() - 32.0).abs() <= GAP_TOLERANCE,
+                    "{theme_name}/{case} editable_combo 应为请求宽 220、高 32，实测 {:?}",
+                    combo_control.rect.width()
+                );
+                assert!(
+                    (combo_inner_rect.left() - combo_control.rect.left()).abs() <= GAP_TOLERANCE
+                        && (combo_inner_rect.right() - combo_control.rect.right()).abs()
+                            <= GAP_TOLERANCE
+                        && (combo_inner_rect.top() - combo_control.rect.top()).abs()
+                            <= GAP_TOLERANCE
+                        && (combo_inner_rect.bottom() - combo_control.rect.bottom()).abs()
+                            <= GAP_TOLERANCE,
+                    "{theme_name}/{case} 交互区应与 3FUI 灰底外框同矩形：外框 {:?}，交互区 {:?}",
+                    combo_control.rect,
+                    combo_inner_rect
+                );
+                let shapes = collect_rect_shapes(&output);
+                assert!(
+                    shapes.iter().any(|shape| {
+                        shape.rect == combo_control.rect
+                            && shape.fill == theme.control_surface
+                            && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                            && shape.stroke == egui::Stroke::NONE
+                    }),
+                    "{theme_name}/{case} editable_combo 应与普通输入/下拉同为灰 α40 表面、圆角 10、无常态边框：{shapes:?}"
+                );
+            }
         }
     }
 
@@ -5217,15 +8926,21 @@ mod tests {
             "页面「{page}」只记录到 {} 个表单间距（期望 ≥ {at_least}），探针接线可能失效：{records:?}",
             records.len()
         );
+        let expected_gap = |kind: &str| {
+            if kind == "checkbox" {
+                CHECKBOX_TEXT_GAP
+            } else {
+                FORM_LABEL_GAP
+            }
+        };
         let bad: Vec<&form_metrics::GapRecord> = records
             .iter()
-            .filter(|record| (record.gap() - FORM_LABEL_GAP).abs() > GAP_TOLERANCE)
+            .filter(|record| (record.gap() - expected_gap(record.kind)).abs() > GAP_TOLERANCE)
             .collect();
         assert!(
             bad.is_empty(),
-            "页面「{page}」有 {} 处间距 ≠ {}px：{:?}",
+            "页面「{page}」有 {} 处间距不符合 token（行标签/开关 8px、复选框 10px）：{:?}",
             bad.len(),
-            FORM_LABEL_GAP,
             bad
         );
     }

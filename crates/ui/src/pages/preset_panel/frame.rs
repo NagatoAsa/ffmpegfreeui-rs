@@ -168,24 +168,18 @@ fn owned(options: &[&str]) -> Vec<String> {
     options.iter().map(|value| (*value).to_owned()).collect()
 }
 
-/// 3FUI 说明文字的弱化显示（HCL_* HtmlColorLabel 的移植形态）。
-fn note(ui: &mut egui::Ui, theme: crate::theme::Theme, text: &str) {
-    widgets::wrapped_label(ui, text, theme.text_weak, theme.font_small);
-}
-
 /// 一个滤镜按钮组（3FUI `HCL_画面增强标题` / `HCL_画面内容标题` + 多行按钮）。
 fn filter_group(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    theme: crate::theme::Theme,
+    _theme: crate::theme::Theme,
     title: &str,
     subtitle: &str,
     button_rows: &[&[(&str, FilterDialogKind)]],
 ) {
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, title);
-        note(ui, theme, subtitle);
-        ui.add_space(4.0);
+        widgets::inline_title_description(ui, title, subtitle);
+        ui.add_space(0.0);
         for row in button_rows {
             multi_column_row(ui, |ui| {
                 for (label, kind) in *row {
@@ -254,8 +248,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     widgets::page_scroll(ui, "param-frame", |ui| {
         // ---- 分辨率（3FUI `Panel2` / `Panel9` / `Panel1` / `Panel4` 四行）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "分辨率");
-            note(ui, theme, "推荐在滤镜里单独缩放");
+            widgets::inline_title_description(ui, "分辨率", "推荐在滤镜里单独缩放");
 
             // 直接指定分辨率(150)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
@@ -278,7 +271,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "同时设置直接指定分辨率与滤镜缩放时，滤镜链可能重复缩放；批量任务通常二者只用一种。",
                 );
             });
-            ui.add_space(10.0);
+            ui.add_space(0.0);
 
             // 缩放滤镜(310)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
@@ -308,7 +301,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "宽度和高度可以只填一个，另一个按原视频比例自动缩放；不选滤镜时使用 CPU scale，scale_cuda 需要对应硬件与滤镜链支持。",
                 );
             });
-            ui.add_space(10.0);
+            ui.add_space(0.0);
 
             // 宽度 / 高度 / 算法三列同一行（各 150）。
             let filter_name = state.preset.video_resolution_auto_scale_filter.clone();
@@ -365,7 +358,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(0.0);
 
             // 画面裁剪交互(150)+ crop(150)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
@@ -387,12 +380,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 inline_note(ui, theme, "默认将裁剪的滤镜放在缩放之前");
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(4.0);
 
         // ---- 帧率（3FUI `Panel3`：指定帧率 150 → 强调帧率模式 310 同一行）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "帧率");
-            note(ui, theme, "收藏内容切勿抽帧！");
+            super::inline_title_toned(ui, "帧率", "收藏内容切勿抽帧！", theme.warning);
 
             multi_column_row(ui, |ui| {
                 inline_label(ui, theme, "指定帧率");
@@ -433,7 +425,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(0.0);
             // 插帧按钮行（3FUI 6.6.8 顺序：CPU 简易插帧 → NV FRUC 插帧 → 抽帧设置）。
             multi_column_row(ui, |ui| {
                 for (label, kind) in INTERP_BUTTONS {
@@ -443,7 +435,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(2.0);
 
         // ---- 滤镜按钮组（增强在前、内容在后）----
         filter_group(
@@ -454,7 +446,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             "专业需求请考虑行业软件或 AI 软件",
             &ENHANCE_BUTTON_ROWS,
         );
-        ui.add_space(10.0);
+        ui.add_space(2.0);
         filter_group(
             ui,
             state,
@@ -494,7 +486,9 @@ mod tests {
         // Designer:536-546，逐字（含首项空字符串）。
         assert_eq!(
             FRAME_RATE_OPTIONS,
-            &["", "15", "23.97", "24", "25", "30", "50", "59.94", "60", "90", "120"]
+            &[
+                "", "15", "23.97", "24", "25", "30", "50", "59.94", "60", "90", "120"
+            ]
         );
     }
 

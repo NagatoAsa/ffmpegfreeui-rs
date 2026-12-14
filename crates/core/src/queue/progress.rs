@@ -15,8 +15,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::preset::enums::EditMethod;
 use crate::preset::PresetV6;
+use crate::preset::enums::EditMethod;
 
 /// `time=` / `Duration:` 的 `H:MM:SS(.fff)` 形式（VB `TimePattern` / `DurationPattern`）。
 const TIME_CLOCK_PATTERN: &str = r"(?<value>\d+:[0-5]\d:[0-5]\d(?:\.\d+)?)";
@@ -253,10 +253,10 @@ impl ProgressParser {
     /// 设置媒体总时长提示（ffprobe 获取到时长后调用）。
     pub fn set_media_duration_hint(&mut self, hint: MediaDurationHint) {
         self.media_hint = hint;
-        if self.progress.total_seconds <= 0.0 {
-            if let Some(seconds) = hint.seconds() {
-                self.progress.total_seconds = seconds;
-            }
+        if self.progress.total_seconds <= 0.0
+            && let Some(seconds) = hint.seconds()
+        {
+            self.progress.total_seconds = seconds;
         }
     }
 
@@ -302,13 +302,12 @@ impl ProgressParser {
         }
 
         // 3) time= 当前时间。
-        if let Some(captures) = TIME_RE.captures(line) {
-            if let Some(value) = captures.name("value") {
-                if let Some(seconds) = parse_time_seconds(value.as_str()) {
-                    self.progress.current_seconds = seconds;
-                    recognized = true;
-                }
-            }
+        if let Some(captures) = TIME_RE.captures(line)
+            && let Some(value) = captures.name("value")
+            && let Some(seconds) = parse_time_seconds(value.as_str())
+        {
+            self.progress.current_seconds = seconds;
+            recognized = true;
         }
 
         self.update_percent();
@@ -327,33 +326,31 @@ impl ProgressParser {
         self.update_size_text();
 
         // 5) q= 质量。
-        if let Some(captures) = Q_RE.captures(line) {
-            if let Some(value) = captures.name("value") {
-                self.progress.quality = format_quality(value.as_str());
-                recognized = true;
-            }
+        if let Some(captures) = Q_RE.captures(line)
+            && let Some(value) = captures.name("value")
+        {
+            self.progress.quality = format_quality(value.as_str());
+            recognized = true;
         }
 
         // 6) bitrate=。
-        if let Some(captures) = BITRATE_RE.captures(line) {
-            if let Some(value) = captures
+        if let Some(captures) = BITRATE_RE.captures(line)
+            && let Some(value) = captures
                 .name("value")
                 .and_then(|m| m.as_str().parse::<f64>().ok())
-            {
-                self.set_bitrate(value);
-                recognized = true;
-            }
+        {
+            self.set_bitrate(value);
+            recognized = true;
         }
 
         // 7) speed= + ETA。
-        if let Some(captures) = SPEED_RE.captures(line) {
-            if let Some(value) = captures
+        if let Some(captures) = SPEED_RE.captures(line)
+            && let Some(value) = captures
                 .name("value")
                 .and_then(|m| m.as_str().parse::<f64>().ok())
-            {
-                self.set_speed(value);
-                recognized = true;
-            }
+        {
+            self.set_speed(value);
+            recognized = true;
         }
 
         recognized
@@ -387,18 +384,18 @@ impl ProgressParser {
             }
             // 注意：ffmpeg 历史的 out_time_ms 字段同样是微秒（与 VB 原实现一致）。
             "out_time_us" | "out_time_ms" => {
-                if let Ok(microseconds) = value.parse::<i64>() {
-                    if (0..=i64::MAX / 10).contains(&microseconds) {
-                        self.progress.current_seconds = microseconds as f64 / 1_000_000.0;
-                    }
+                if let Ok(microseconds) = value.parse::<i64>()
+                    && (0..=i64::MAX / 10).contains(&microseconds)
+                {
+                    self.progress.current_seconds = microseconds as f64 / 1_000_000.0;
                 }
                 true
             }
             "total_size" => {
-                if let Ok(bytes) = value.parse::<i64>() {
-                    if bytes >= 0 {
-                        self.progress.size_kb = (bytes / 1024) as u64;
-                    }
+                if let Ok(bytes) = value.parse::<i64>()
+                    && bytes >= 0
+                {
+                    self.progress.size_kb = (bytes / 1024) as u64;
                 }
                 true
             }

@@ -156,13 +156,17 @@ fn settings_from_3fui_json_migrates_font_and_alt_process_path() {
     assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
     assert_eq!(imported.settings.paths.ffmpeg, ffmpeg_path);
     assert_eq!(imported.settings.paths.work_dir, work_dir);
-    assert!(imported
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("图形DX抗锯齿")));
-    assert!(imported
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("窗口样式")));
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("图形DX抗锯齿"))
+    );
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("窗口样式"))
+    );
     assert!(Settings::from_3fui_settings_json("{ 坏 JSON").is_err());
 }

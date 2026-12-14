@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use crate::command::{generate_plan_with_options, GenerateOptions, GeneratedStage};
+use crate::command::{GenerateOptions, GeneratedStage, generate_plan_with_options};
 use crate::encoder::find_video_encoder;
 use crate::preset::{
     AttachmentOption, ChapterOption, ChapterSource, CommandStage, EditMethod, MetadataOption,
@@ -220,10 +220,12 @@ mod tests {
         assert!(!display.contains("-movflags +faststart"), "{display}");
         // argv 与 display 一致（执行用）。
         assert_eq!(stage.argv.first().map(String::as_str), Some("-nostdin"));
-        assert!(stage
-            .argv
-            .iter()
-            .any(|arg| arg == "testsrc2=size=1280x720:rate=30"));
+        assert!(
+            stage
+                .argv
+                .iter()
+                .any(|arg| arg == "testsrc2=size=1280x720:rate=30")
+        );
         assert_eq!(stage.argv.last().map(String::as_str), Some("-"));
     }
 

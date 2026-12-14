@@ -331,12 +331,12 @@ fn probe_commands_match_3fui_args() {
 // ---------------------------------------------------------------------------
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("FFMPEGFREEUI_RS_FFPROBE") {
-        if !override_path.trim().is_empty() {
-            let p = PathBuf::from(override_path);
-            if p.is_file() {
-                return Some(p);
-            }
+    if let Ok(override_path) = std::env::var("FFMPEGFREEUI_RS_FFPROBE")
+        && !override_path.trim().is_empty()
+    {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Some(p);
         }
     }
     let path_var = std::env::var_os("PATH")?;

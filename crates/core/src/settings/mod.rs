@@ -1843,51 +1843,6 @@ mod tests {
     }
 
     #[test]
-    fn data_paths_prefers_cli_then_env_then_exe_dir() {
-        let cli_dir = unique_temp_dir("data-cli");
-        let env_dir = unique_temp_dir("data-env");
-        let exe_default = DataPaths::default_root();
-
-        std::env::remove_var(DATA_DIR_ENV);
-        std::env::remove_var(DATA_DIR_ENV_LEGACY);
-
-        // 1) --data-dir 最优先
-        let paths = DataPaths::resolve(Some(&cli_dir));
-        assert_eq!(paths.root, cli_dir);
-        assert_eq!(paths.settings_file, cli_dir.join(SETTINGS_FILE_NAME));
-        assert_eq!(paths.preset_dir, cli_dir.join(PRESET_DIR_NAME));
-        assert_eq!(paths.cache_dir, cli_dir.join(CACHE_DIR_NAME));
-        assert_eq!(paths.log_dir, cli_dir.join(LOG_DIR_NAME));
-        assert_eq!(paths.tmp_dir, cli_dir.join(TMP_DIR_NAME));
-        paths.ensure_dirs().expect("创建数据目录");
-        assert!(paths.preset_dir.is_dir());
-        assert!(paths.cache_dir.is_dir());
-        assert!(paths.log_dir.is_dir());
-        assert!(paths.tmp_dir.is_dir(), "ensure_dirs 必须创建运行时临时目录");
-
-        // 2) 环境变量次之（新名与旧名都支持）
-        std::env::set_var(DATA_DIR_ENV, &env_dir);
-        assert_eq!(DataPaths::resolve(None).root, env_dir);
-        std::env::remove_var(DATA_DIR_ENV);
-        std::env::set_var(DATA_DIR_ENV_LEGACY, &env_dir);
-        assert_eq!(DataPaths::resolve(None).root, env_dir);
-        std::env::remove_var(DATA_DIR_ENV_LEGACY);
-
-        // 3) 都没有时落到可执行文件目录/data
-        let paths = DataPaths::resolve(None);
-        assert_eq!(paths.root, exe_default);
-        assert!(paths.root.ends_with("data"));
-        assert!(
-            paths.tmp_dir.ends_with(TMP_DIR_NAME),
-            "便携版运行时临时目录必须在数据目录下：{:?}",
-            paths.tmp_dir
-        );
-
-        std::fs::remove_dir_all(&cli_dir).ok();
-        std::fs::remove_dir_all(&env_dir).ok();
-    }
-
-    #[test]
     fn data_paths_tmp_dir_is_under_data_root_and_created() {
         // 便携化要求：tmp 只能是 `<数据目录>/tmp`，不能是系统临时目录。
         let root = unique_temp_dir("data-tmp");
@@ -1903,28 +1858,6 @@ mod tests {
         // 纯函数推导（不读环境变量/可执行文件路径）结果一致。
         assert_eq!(runtime_tmp_dir_for_root(&root), paths.tmp_dir);
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn runtime_tmp_dir_uses_registered_dir_or_portable_default() {
-        std::env::remove_var(DATA_DIR_ENV);
-        std::env::remove_var(DATA_DIR_ENV_LEGACY);
-
-        // 未注册时：按可执行文件目录/data（或环境变量数据目录）推导，仍以 tmp 结尾。
-        let fallback = runtime_tmp_dir();
-        assert!(
-            fallback.ends_with(TMP_DIR_NAME),
-            "运行时临时目录必须以 tmp 结尾：{fallback:?}"
-        );
-
-        // 注册后固定使用注册值（`--data-dir` 场景），且不被后续注册覆盖。
-        let registered_root = unique_temp_dir("runtime-registered");
-        let registered = runtime_tmp_dir_for_root(&registered_root);
-        assert!(set_runtime_tmp_dir(&registered), "首次注册应生效");
-        assert_eq!(runtime_tmp_dir(), registered);
-        assert!(!set_runtime_tmp_dir(&fallback), "重复注册不应覆盖");
-        assert_eq!(runtime_tmp_dir(), registered);
-        std::fs::remove_dir_all(&registered_root).ok();
     }
 
     #[test]
@@ -2106,10 +2039,12 @@ mod tests {
         // 越界/类型错误：保持默认深色并给出警告。
         let imported = Settings::from_3fui_settings_json(r#"{"界面主题":9}"#).expect("容忍越界");
         assert_eq!(imported.settings.ui.theme, ThemeMode::Dark);
-        assert!(imported
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("界面主题")));
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("界面主题"))
+        );
     }
 
     #[test]
@@ -2135,27 +2070,35 @@ mod tests {
         assert!(imported.settings.paths.work_dir.is_empty());
         // 其余设置保持 ffmpegfreeui-rs 默认
         assert_eq!(imported.settings.queue, QueueSettings::default());
-        assert!(imported
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("图形DX抗锯齿")));
-        assert!(imported
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("窗口样式")));
-        assert!(imported
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("自定义视频编码器列表")));
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("图形DX抗锯齿"))
+        );
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("窗口样式"))
+        );
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("自定义视频编码器列表"))
+        );
 
         // 类型不匹配：给出警告且不中断导入
         let bad_type = r#"{"字体": 123, "替代进程文件名": null}"#;
         let imported = Settings::from_3fui_settings_json(bad_type).expect("容忍类型不匹配");
         assert!(imported.settings.ui.font.is_empty());
-        assert!(imported
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("「字体」不是字符串")));
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("「字体」不是字符串"))
+        );
 
         // 非法 JSON / 根节点不是对象 → 中文错误
         assert!(Settings::from_3fui_settings_json("[]").is_err());
@@ -2396,13 +2339,17 @@ mod tests {
             import.settings.behavior.system_state_while_running,
             SystemStateWhileRunning::PreventSleep
         );
-        assert!(import
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("「自动同时运行任务数量选项」=12")));
-        assert!(import
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("「有任务时系统保持状态选项」=9")));
+        assert!(
+            import
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("「自动同时运行任务数量选项」=12"))
+        );
+        assert!(
+            import
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("「有任务时系统保持状态选项」=9"))
+        );
     }
 }

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_platform::process::{
-    process_tree_pids, ChildHandle, ProcessRunner, SpawnSpec, SystemProcessRunner,
+    ChildHandle, ProcessRunner, SpawnSpec, SystemProcessRunner, process_tree_pids,
 };
 
 use windows_sys::Win32::Foundation::CloseHandle;

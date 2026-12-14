@@ -8,15 +8,15 @@ use eframe::egui;
 
 use ffmpegfreeui_rs_core::command::generate_benchmark_stage;
 use ffmpegfreeui_rs_core::encoder::{
-    find_video_encoder, video_categories_of, video_encoders_in_category, EncoderKind,
-    ResolvedVideoEncoder, VideoEncoderData,
+    EncoderKind, ResolvedVideoEncoder, VideoEncoderData, find_video_encoder, video_categories_of,
+    video_encoders_in_category,
 };
 use ffmpegfreeui_rs_core::preset::VideoEncoderType;
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
 use crate::benchmark::{
-    format_bytes, format_bytes_resource, format_frame_details, format_percent_resource,
-    ConfigDisplay, RESOLUTIONS,
+    ConfigDisplay, RESOLUTIONS, format_bytes, format_bytes_resource, format_frame_details,
+    format_percent_resource,
 };
 use crate::events::{ErrorDialog, UiCommand};
 use crate::pages::preset_panel::video_encoder_available;
@@ -69,10 +69,10 @@ fn kind_of(encoder_type: VideoEncoderType) -> Option<EncoderKind> {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     #[cfg(test)]
-    if crate::layout_probe::is_enabled() {
-        if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
-            slot.clear();
-        }
+    if crate::layout_probe::is_enabled()
+        && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
+    {
+        slot.clear();
     }
 
     // 基准测试后台状态：异步配置加载（一次性）+ 每帧事件轮询 + 失败对话框。
@@ -88,17 +88,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     widgets::page_scroll(ui, "param-video-encoder", |ui| {
         // ---- 页头：标题 + 说明 + 编码器前缀图例 ----
-        let title = widgets::param_group_title(ui, "视频参数 | 编码器");
+        let title = widgets::inline_title_description(
+            ui,
+            "视频参数 | 编码器",
+            "选择视频/图片编码器及其预设、配置文件、场景优化等参数；本机 ffmpeg 不支持的编码器会置灰提示。",
+        );
         title.on_hover_text(
             "所谓「GPU 加速」实际是换用对应硬件编码器，并不是同一种编码器的加速模式；\
              每个编码器的速度、画质、体积与可用参数都不同，是否可用以本机 ffmpeg 为准。",
         );
-        widgets::wrapped_label(
-            ui,
-            "选择视频/图片编码器及其预设、配置文件、场景优化等参数；本机 ffmpeg 不支持的编码器会置灰提示。",
-            theme.text_secondary,
-            theme.font_small,
-        );
+        ui.add_space(2.0);
         render_encoder_legend(ui, &theme);
 
         // 3FUI 6.6.8 `Panel2`：媒体类型 → 编码标准 → 编码器三连下拉同处一行
@@ -143,10 +142,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     Some("视频：常规编码；图片：单帧图片编码器"),
                 );
                 #[cfg(test)]
-                if crate::layout_probe::is_enabled() {
-                    if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
-                        slot.push(("媒体类型", response.response.rect));
-                    }
+                if crate::layout_probe::is_enabled()
+                    && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
+                {
+                    slot.push(("媒体类型", response.response.rect));
                 }
                 if response.changed() {
                     state.preset_modified = true;
@@ -169,10 +168,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                             None,
                         );
                         #[cfg(test)]
-                        if crate::layout_probe::is_enabled() {
-                            if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
-                                slot.push(("编码标准", _response.response.rect));
-                            }
+                        if crate::layout_probe::is_enabled()
+                            && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
+                        {
+                            slot.push(("编码标准", _response.response.rect));
                         }
                     });
                 } else {
@@ -191,10 +190,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         Some("选择编码器分类"),
                     );
                     #[cfg(test)]
-                    if crate::layout_probe::is_enabled() {
-                        if let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock() {
-                            slot.push(("编码标准", response.response.rect));
-                        }
+                    if crate::layout_probe::is_enabled()
+                        && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
+                    {
+                        slot.push(("编码标准", response.response.rect));
                     }
                     if response.changed() {
                         state.preset.video_encoder_category = selected;
@@ -217,12 +216,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     codec_rect = Some(rect);
                 });
                 #[cfg(test)]
-                if crate::layout_probe::is_enabled() {
-                    if let (Ok(mut slot), Some(rect)) =
+                if crate::layout_probe::is_enabled()
+                    && let (Ok(mut slot), Some(rect)) =
                         (TEST_ENCODER_SELECTION_RECTS.lock(), codec_rect)
-                    {
-                        slot.push(("编码器", rect));
-                    }
+                {
+                    slot.push(("编码器", rect));
                 }
                 #[cfg(not(test))]
                 let _ = codec_rect;
@@ -262,7 +260,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 widgets::wrapped_label(ui, text, color, theme.font_small);
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // 解析当前编码器数据（内置数据库）。
         let encoder_data: Option<&'static VideoEncoderData> =
@@ -274,47 +272,45 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         // ---- 图片质量（仅图片编码器，先于通用设置）+ 通用设置 ----
         widgets::param_flat_card(ui, |ui| {
             // 编码器类型 = 图片且数据库图片质量参数名非空时才显示本面板。
-            if state.preset.video_encoder_type == VideoEncoderType::Image {
-                if let Some(data) = encoder_data {
-                    if let Some(picture_quality) = &data.picture_quality {
-                        if !picture_quality.arg.trim().is_empty() {
-                            widgets::param_group_title(ui, "图片质量");
-                            widgets::labeled_row(
-                                ui,
-                                RowLabel::new("图片编码器质量值")
-                                    .param(&picture_quality.arg)
-                                    .tooltip(&picture_quality.range_help),
-                                |ui| {
-                                    // 水印 = 数据库默认值（空则参数名，3FUI `更新图片质量输入`）。
-                                    let water = if picture_quality.default.is_empty() {
-                                        picture_quality.arg.trim()
-                                    } else {
-                                        picture_quality.default.as_str()
-                                    };
-                                    widgets::text_field(
-                                        ui,
-                                        "picture-quality",
-                                        &mut state.preset.video_encoder_image_quality,
-                                        water,
-                                        PICTURE_QUALITY_WIDTH,
-                                    );
-                                    // 输入框右侧常驻说明「参数名：值范围说明」。
-                                    ui.add_space(8.0);
-                                    widgets::wrapped_label(
-                                        ui,
-                                        format!(
-                                            "{}：{}",
-                                            picture_quality.arg.trim(),
-                                            picture_quality.range_help
-                                        ),
-                                        theme.text_secondary,
-                                        theme.font_small,
-                                    );
-                                },
-                            );
-                        }
-                    }
-                }
+            if state.preset.video_encoder_type == VideoEncoderType::Image
+                && let Some(data) = encoder_data
+                && let Some(picture_quality) = &data.picture_quality
+                && !picture_quality.arg.trim().is_empty()
+            {
+                widgets::param_group_title(ui, "图片质量");
+                widgets::labeled_row(
+                    ui,
+                    RowLabel::new("图片编码器质量值")
+                        .param(&picture_quality.arg)
+                        .tooltip(&picture_quality.range_help),
+                    |ui| {
+                        // 水印 = 数据库默认值（空则参数名，3FUI `更新图片质量输入`）。
+                        let water = if picture_quality.default.is_empty() {
+                            picture_quality.arg.trim()
+                        } else {
+                            picture_quality.default.as_str()
+                        };
+                        widgets::text_field(
+                            ui,
+                            "picture-quality",
+                            &mut state.preset.video_encoder_image_quality,
+                            water,
+                            PICTURE_QUALITY_WIDTH,
+                        );
+                        // 输入框右侧常驻说明「参数名：值范围说明」。
+                        ui.add_space(8.0);
+                        widgets::wrapped_label(
+                            ui,
+                            format!(
+                                "{}：{}",
+                                picture_quality.arg.trim(),
+                                picture_quality.range_help
+                            ),
+                            theme.text_secondary,
+                            theme.font_small,
+                        );
+                    },
+                );
             }
             widgets::param_group_title(ui, "通用设置");
             if let Some(data) = encoder_data {
@@ -357,7 +353,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 copy_line_hint(ui, state);
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 特定选项：GPU 编号 + 编码线程数同处一行(3FUI `Panel5`) ----
         widgets::param_flat_card(ui, |ui| {
@@ -595,11 +591,10 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
                     BENCHMARK_RESOLUTION_WIDTH,
                     None,
                 );
-                if response.changed() {
-                    if let Some(index) = RESOLUTIONS.iter().position(|item| item.label == selected)
-                    {
-                        state.benchmark.set_resolution_index(index);
-                    }
+                if response.changed()
+                    && let Some(index) = RESOLUTIONS.iter().position(|item| item.label == selected)
+                {
+                    state.benchmark.set_resolution_index(index);
                 }
                 ui.add_space(8.0);
                 ui.label(
@@ -635,15 +630,15 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
                 );
             }
         });
-        if let Some(reason) = &block_reason {
-            if !running {
-                widgets::wrapped_label(
-                    ui,
-                    format!("无法开始：{reason}"),
-                    theme.text_weak,
-                    theme.font_small,
-                );
-            }
+        if let Some(reason) = &block_reason
+            && !running
+        {
+            widgets::wrapped_label(
+                ui,
+                format!("无法开始：{reason}"),
+                theme.text_weak,
+                theme.font_small,
+            );
         }
 
         // 结果 / 评价 / 失败。
@@ -870,27 +865,41 @@ fn render_param_combo(
     };
     let mut items: Vec<&str> = vec![""];
     items.extend(params.values.iter().map(String::as_str));
-    widgets::labeled_row(
-        ui,
-        RowLabel::new(label)
-            .param(param)
-            .tooltip(&params.range_help),
-        |ui| {
-            let mut selected = value.clone();
-            let response = widgets::combo_field(
-                ui,
-                ("encoder-param", label),
-                &mut selected,
-                &items,
-                GENERAL_PARAM_WIDTH,
-                Some(&params.range_help),
-            );
-            if response.changed() {
-                *value = selected;
-                *modified = true;
-            }
-        },
-    );
+    let theme = crate::theme::current(ui.ctx());
+    let row = ui
+        .allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), theme.row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add(egui::Label::new(label))
+                    .on_hover_text(params.range_help.as_str());
+                ui.add_space(widgets::FORM_LABEL_GAP);
+                // 3FUI 参数名使用 Orange 语义色强调（不改变参数名本身）。
+                ui.label(
+                    egui::RichText::new(param)
+                        .size(theme.font_small)
+                        .color(theme.tone_warning),
+                )
+                .on_hover_text(params.range_help.as_str());
+                ui.add_space(widgets::FORM_LABEL_GAP);
+                let mut selected = value.clone();
+                let response = widgets::combo_field(
+                    ui,
+                    ("encoder-param", label),
+                    &mut selected,
+                    &items,
+                    GENERAL_PARAM_WIDTH,
+                    Some(&params.range_help),
+                );
+                if response.changed() {
+                    *value = selected;
+                    *modified = true;
+                }
+            },
+        )
+        .response;
+    let _ = row;
 }
 
 /// 类型变化后：分类无效时重置分类与编码器。

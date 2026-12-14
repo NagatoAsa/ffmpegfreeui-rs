@@ -376,13 +376,13 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
                 preset.video_sr_direct_panel = panel.clone();
             }
         }
-        if let Some((from, to)) = reorder {
-            if from < preset.video_sr_strategy_group.len() {
-                let item = preset.video_sr_strategy_group.remove(from);
-                let to = to.min(preset.video_sr_strategy_group.len());
-                preset.video_sr_strategy_group.insert(to, item);
-                selected = Some(to);
-            }
+        if let Some((from, to)) = reorder
+            && from < preset.video_sr_strategy_group.len()
+        {
+            let item = preset.video_sr_strategy_group.remove(from);
+            let to = to.min(preset.video_sr_strategy_group.len());
+            preset.video_sr_strategy_group.insert(to, item);
+            selected = Some(to);
         }
         match action {
             Some(0) => {
@@ -458,7 +458,7 @@ mod tests {
     fn layout_matches_3fui_control_order_and_widths() {
         // Designer：总开关 → 目标分辨率（宽/高 80 同排）→ 算法设置（3 列：160 表头/150 控件）
         // → 着色器 470 → 滤镜叠加策略（标题 → 读取/保存/移除/克隆 80×32 → 列表）。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_sr_direct_panel.target_width = "1920".to_owned();
         let summary = tests_support::summary(&tests_support::trace(

@@ -6,9 +6,9 @@
 use ffmpegfreeui_rs_core::preset::EditMethod;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::queue::progress::{
-    calculate_effective_total, calculate_eta_text, extract_duration_seconds, format_bitrate,
-    format_compact_time, format_efficiency, format_estimate_size, format_size, is_progress_line,
-    parse_time_seconds, ClipInfo, ClipMethod, MediaDurationHint, ProgressParser,
+    ClipInfo, ClipMethod, MediaDurationHint, ProgressParser, calculate_effective_total,
+    calculate_eta_text, extract_duration_seconds, format_bitrate, format_compact_time,
+    format_efficiency, format_estimate_size, format_size, is_progress_line, parse_time_seconds,
 };
 
 /// 老式 stderr stats 行（真实形状：`\r` 结尾、多空格、行尾空白）。
@@ -56,7 +56,9 @@ fn parses_legacy_stats_line() {
     // ffmpeg 进度行以 `\r` 结尾：解析器必须与 `\n` 一致地处理。
     let mut parser = ProgressParser::new();
     parser.set_media_duration_hint(MediaDurationHint::Seconds(120.0));
-    assert!(parser.parse_line("frame=  150 fps= 25 q=-1.0 size=  2048kB time=00:01:00.00 bitrate= 279.6kbits/s speed=2x\r"));
+    assert!(parser.parse_line(
+        "frame=  150 fps= 25 q=-1.0 size=  2048kB time=00:01:00.00 bitrate= 279.6kbits/s speed=2x\r"
+    ));
     assert_eq!(parser.progress().current_seconds, 60.0);
     assert_eq!(parser.progress().percent, 0.5);
     assert_eq!(parser.progress().percent_text, "50.0%");

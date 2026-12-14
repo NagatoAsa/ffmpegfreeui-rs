@@ -19,17 +19,17 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use ffmpegfreeui_rs_core::command::{generate_plan, CommandStage};
+use ffmpegfreeui_rs_core::command::{CommandStage, generate_plan};
+use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
 use ffmpegfreeui_rs_core::preset::io::{PresetError, PresetStore};
-use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::queue::{
-    format_process_name, EngineConfig, QueueCommand, QueueEngine, QueueEvent, RuntimeSettings,
-    TaskId, TaskState, TaskSummary,
+    EngineConfig, QueueCommand, QueueEngine, QueueEvent, RuntimeSettings, TaskId, TaskState,
+    TaskSummary, format_process_name,
 };
-use ffmpegfreeui_rs_core::settings::{DataPaths, Settings, QUEUE_REFRESH_INTERVAL_OPTIONS_MS};
+use ffmpegfreeui_rs_core::settings::{DataPaths, QUEUE_REFRESH_INTERVAL_OPTIONS_MS, Settings};
 use ffmpegfreeui_rs_platform::engine_adapter::{platform_planner, platform_runner};
-use ffmpegfreeui_rs_platform::ffmpeg::{resolve as resolve_ffmpeg, FfmpegPaths};
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegPaths, resolve as resolve_ffmpeg};
 use ffmpegfreeui_rs_platform::process::platform_process_control;
 
 use crate::bus::{AppBus, AppEvent, NoticeLevel};
@@ -285,10 +285,10 @@ impl QueueRuntime {
                         _ => {}
                     }
                     // 3FUI `检查全部完成提示`：按设置播放成功/错误提示音。
-                    if let QueueEvent::BatchCompleted { has_error } = &event {
-                        if sound_enabled.load(Ordering::Relaxed) {
-                            play_completion_sound(*has_error);
-                        }
+                    if let QueueEvent::BatchCompleted { has_error } = &event
+                        && sound_enabled.load(Ordering::Relaxed)
+                    {
+                        play_completion_sound(*has_error);
                     }
                     forward_bridge.apply_event(&event);
                     let _ = event_tx.send(AppEvent::Queue(event));
@@ -305,19 +305,21 @@ impl QueueRuntime {
         let consumer_switches = switches.clone();
         let command_consumer = std::thread::Builder::new()
             .name("ffmpegfreeui-rs-queue-commands".to_owned())
-            .spawn(move || loop {
-                crossbeam_channel::select! {
-                    recv(command_rx) -> message => match message {
-                        Ok(command) => handle_app_command(
-                            command,
-                            &consumer_queue_tx,
-                            &consumer_event_tx,
-                            &consumer_preset_store,
-                            &consumer_switches,
-                        ),
-                        Err(_) => break,
-                    },
-                    recv(stop_rx) -> _ => break,
+            .spawn(move || {
+                loop {
+                    crossbeam_channel::select! {
+                        recv(command_rx) -> message => match message {
+                            Ok(command) => handle_app_command(
+                                command,
+                                &consumer_queue_tx,
+                                &consumer_event_tx,
+                                &consumer_preset_store,
+                                &consumer_switches,
+                            ),
+                            Err(_) => break,
+                        },
+                        recv(stop_rx) -> _ => break,
+                    }
                 }
             })
             .expect("创建队列命令消费线程失败");
@@ -944,7 +946,7 @@ mod tests {
     use super::*;
     use crate::cli::parse_startup_args;
     use ffmpegfreeui_rs_core::queue::cache::PendingTaskCache;
-    use ffmpegfreeui_rs_core::queue::{cache, QueueEvent as CoreQueueEvent};
+    use ffmpegfreeui_rs_core::queue::{QueueEvent as CoreQueueEvent, cache};
     use ffmpegfreeui_rs_core::settings::Settings;
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1062,9 +1064,11 @@ mod tests {
         }
         // 内置预设可解析；未知预设报中文错误
         assert!(resolve_preset("RTX50 AV1", &store).is_ok());
-        assert!(resolve_preset("不存在的预设", &store)
-            .expect_err("未知预设应报错")
-            .contains("加载预设"));
+        assert!(
+            resolve_preset("不存在的预设", &store)
+                .expect_err("未知预设应报错")
+                .contains("加载预设")
+        );
         assert!(args.panel_patch().is_some());
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1126,10 +1130,12 @@ mod tests {
         let summary = queue.snapshot()[0].clone();
         assert_eq!(summary.state, TaskState::Pending);
         assert_eq!(queue.stats().pending, 1);
-        assert!(queue
-            .command_line_text(summary.id.as_str())
-            .expect("复制命令行")
-            .contains("-version"));
+        assert!(
+            queue
+                .command_line_text(summary.id.as_str())
+                .expect("复制命令行")
+                .contains("-version")
+        );
         // 退出：无运行任务 → wait 模式（引擎保存未处理缓存）。
         let shutdown = runtime.shutdown(false);
         assert!(!shutdown.timed_out, "等待引擎退出超时");

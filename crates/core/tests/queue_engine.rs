@@ -18,8 +18,8 @@ use common::{StdRunner, TempDir};
 use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
 use ffmpegfreeui_rs_core::queue::cache;
 use ffmpegfreeui_rs_core::queue::{
-    concurrency_limit, CommandPlan, EngineConfig, GeneratedStage, PlanProvider, QueueCommand,
-    QueueEngine, QueueEvent, Task, TaskId, TaskState, TaskSummary,
+    CommandPlan, EngineConfig, GeneratedStage, PlanProvider, QueueCommand, QueueEngine, QueueEvent,
+    Task, TaskId, TaskState, TaskSummary, concurrency_limit,
 };
 use ffmpegfreeui_rs_core::settings::DataPaths;
 
@@ -297,10 +297,12 @@ fn command_plan_types_convert_losslessly() {
     assert_eq!(mapped_probe.stage, CommandStage::ProbeDuration);
     // probe 阶段本身就是“获取时长”，needs_duration 必须为 false。
     assert!(!mapped_probe.needs_duration);
-    assert!(mapped_probe
-        .argv
-        .iter()
-        .any(|arg| arg.contains("format=duration")));
+    assert!(
+        mapped_probe
+            .argv
+            .iter()
+            .any(|arg| arg.contains("format=duration"))
+    );
     assert!(!mapped_probe.argv.iter().any(|arg| arg == "ffprobe"));
 }
 

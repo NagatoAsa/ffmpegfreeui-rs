@@ -72,10 +72,10 @@ fn recycle_bin_has_metadata_for(path: &std::path::Path) -> bool {
             let Ok(bytes) = std::fs::read(entry.path()) else {
                 continue;
             };
-            if let Some(original) = decode_recycle_metadata_path(&bytes) {
-                if original.to_lowercase() == expected {
-                    return true;
-                }
+            if let Some(original) = decode_recycle_metadata_path(&bytes)
+                && original.to_lowercase() == expected
+            {
+                return true;
             }
         }
     }

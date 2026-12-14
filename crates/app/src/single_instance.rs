@@ -20,8 +20,8 @@
 //! 单实例仅在 Unix（含 macOS）与 Windows 目标提供；其它目标不在本项目目标矩阵内。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -71,10 +71,10 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 /// 默认 socket 路径：`$FFMPEGFREEUI_RS_SOCKET_PATH` 覆盖，否则 `/tmp/ffmpegfreeui-rs-<uid>.sock`。
 #[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("FFMPEGFREEUI_RS_SOCKET_PATH") {
-        if !path.is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Some(path) = std::env::var_os("FFMPEGFREEUI_RS_SOCKET_PATH")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
     socket_path_for_uid(current_uid())
 }
@@ -96,12 +96,11 @@ pub fn socket_path_for_uid(uid: u32) -> PathBuf {
 pub fn current_uid() -> u32 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(uid) = rest.split_whitespace().next() {
-                    if let Ok(uid) = uid.parse::<u32>() {
-                        return uid;
-                    }
-                }
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(uid) = rest.split_whitespace().next()
+                && let Ok(uid) = uid.parse::<u32>()
+            {
+                return uid;
             }
         }
     }
@@ -216,10 +215,10 @@ impl SingleInstanceListener {
         let thread_stop = Arc::clone(&stop);
         #[cfg(unix)]
         let thread = {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             let listener = bind_unix_listener(&path)?;
             spawn_accept_thread(move || accept_loop(listener, sender, thread_stop))?

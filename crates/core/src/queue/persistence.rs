@@ -54,8 +54,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1946,9 +1946,11 @@ mod tests {
             .expect("按数据目录加载")
             .expect("文件存在");
         assert_eq!(loaded.tasks.len(), 1);
-        assert!(load_queue(&DataPaths::from_root(dir.path.join("missing")))
-            .expect("缺失目录加载应成功")
-            .is_none());
+        assert!(
+            load_queue(&DataPaths::from_root(dir.path.join("missing")))
+                .expect("缺失目录加载应成功")
+                .is_none()
+        );
     }
 
     // ---- 空队列 ----

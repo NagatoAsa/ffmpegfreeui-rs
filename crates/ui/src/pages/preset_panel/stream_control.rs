@@ -191,11 +191,9 @@ fn stream_map_row(
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-stream-control", |ui| {
-        widgets::param_page_title(ui, "流控制", "");
-
         // ---- 视频流（3FUI Panel5 + HCL_视频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "将 视频参数 应用于哪些文件和流（v）");
+            widgets::inline_title_description(ui, "将 视频参数 应用于哪些文件和流（v）", "");
             if stream_map_row(
                 ui,
                 "stream-video-map",
@@ -208,11 +206,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 state.preset_modified = true;
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 音频流（3FUI Panel1 + HCL_音频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "将 音频参数 应用于哪些文件和流（a）");
+            widgets::inline_title_description(ui, "将 音频参数 应用于哪些文件和流（a）", "");
             if stream_map_row(
                 ui,
                 "stream-audio-map",
@@ -225,11 +223,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 state.preset_modified = true;
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 字幕流（3FUI Panel2 行 + Panel3 格式说明 + Panel4 可视化选择器）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "使用哪些文件的哪些 字幕（s）");
+            widgets::inline_title_description(ui, "使用哪些文件的哪些 字幕（s）", "");
             let row_height = theme.row_height;
             let mut text = join_list(&state.preset.stream_subtitle_map);
             ui.allocate_ui_with_layout(
@@ -291,13 +289,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let button = egui::Button::new(
-                        egui::RichText::new("可视化流选择器").size(theme.font_button),
-                    )
-                    .min_size(egui::vec2(VISUAL_SELECTOR_WIDTH, VISUAL_SELECTOR_HEIGHT))
-                    .fill(theme.button_bg)
-                    .corner_radius(theme.corner_lg());
-                    if ui.add(button).clicked() {
+                    let _ = VISUAL_SELECTOR_HEIGHT;
+                    let button =
+                        widgets::toolbar_button(ui, "可视化流选择器", VISUAL_SELECTOR_WIDTH);
+                    if button.clicked() {
                         // 3FUI `ModernButton1_Click`：传入三个文本目标与文件索引 "0"，无初始文件。
                         let video = join_list(&state.preset.stream_video_map);
                         let audio = join_list(&state.preset.stream_audio_map);
@@ -316,16 +311,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 },
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 混流同名字幕（3FUI Panel6：4 个复选框同行 + 行尾 mp4 提示）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, "混流同名字幕");
+            widgets::inline_title_description(ui, "混流同名字幕", "");
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), theme.row_height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().item_spacing.x = widgets::CHECKBOX_TEXT_GAP;
                     for (label, field) in [
                         ("SRT", &mut state.preset.stream_auto_mux_srt),
                         ("ASS", &mut state.preset.stream_auto_mux_ass),
@@ -340,17 +335,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                             state.preset_modified = true;
                         }
                     }
-                    ui.add_space(8.0);
                     widgets::wrapped_label(ui, MP4_SUBTITLE_HINT, theme.error, theme.font_small);
                 },
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 元数据 / 章节 / 附件（3FUI Panel7：三个 150 宽下拉同行）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::wrapped_label(ui, KEEP_EXTRAS_HINT, theme.warning, theme.font_small);
-            widgets::param_group_title(ui, "元数据 # 章节 # 附件");
+            super::inline_title_toned(ui, "元数据 # 章节 # 附件", KEEP_EXTRAS_HINT, theme.warning);
             let row_height = theme.row_height;
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), row_height),
@@ -410,7 +403,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             );
             widgets::wrapped_label(ui, FIRST_INPUT_HINT, theme.text_secondary, theme.font_small);
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // ---- 底部 `-map` 原文说明（替代自造的「-map 警告」卡）----
         for line in MAP_FOOTNOTE_LINES {
@@ -435,9 +428,11 @@ mod tests {
     #[test]
     fn attachment_option_does_not_expose_clear() {
         assert_eq!(ATTACHMENT_OPTIONS.len(), 2);
-        assert!(ATTACHMENT_OPTIONS
-            .iter()
-            .all(|(option, _)| *option != AttachmentOption::Clear));
+        assert!(
+            ATTACHMENT_OPTIONS
+                .iter()
+                .all(|(option, _)| *option != AttachmentOption::Clear)
+        );
         assert_eq!(ATTACHMENT_OPTIONS[1].1, "保留附件");
     }
 
@@ -524,8 +519,28 @@ mod tests {
         texts
     }
 
-    /// 在给定内容宽度下渲染流控制页，返回最后一帧的文本几何。
-    fn render_stream_texts(content_width: f32) -> Vec<(String, egui::Rect)> {
+    /// 收集一帧中所有矩形形状（自绘复选框框体几何断言用）。
+    fn collect_rect_shapes(output: &egui::FullOutput) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.rect),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut rects);
+        }
+        rects
+    }
+
+    /// 在给定内容宽度下渲染流控制页，返回最后一帧的文本与矩形形状几何。
+    fn render_stream_geometry(content_width: f32) -> (Vec<(String, egui::Rect)>, Vec<egui::Rect>) {
         let mut state = AppState::new(
             DataPaths::from_root(
                 std::env::temp_dir().join(format!("ffmpegfreeui-rs-stream-layout-{content_width}")),
@@ -537,6 +552,7 @@ mod tests {
         crate::theme::install_fonts(&ctx, "");
         crate::theme::Theme::dark().apply(&ctx, 1.0);
         let mut texts = Vec::new();
+        let mut rects = Vec::new();
         for _ in 0..2 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -553,9 +569,15 @@ mod tests {
                 );
             });
             texts = collect_text_rects(&output);
+            rects = collect_rect_shapes(&output);
             output.textures_delta.clear();
         }
-        texts
+        (texts, rects)
+    }
+
+    /// 在给定内容宽度下渲染流控制页，返回最后一帧的文本几何。
+    fn render_stream_texts(content_width: f32) -> Vec<(String, egui::Rect)> {
+        render_stream_geometry(content_width).0
     }
 
     fn find_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
@@ -655,6 +677,50 @@ mod tests {
         );
     }
 
+    /// 混流同名字幕四个复选框使用 22px 框体与 CHECKBOX_TEXT_GAP=10 的相邻间距。
+    #[test]
+    fn auto_mux_checkboxes_keep_form_label_gap_between_adjacent_widgets() {
+        let (texts, rects) = render_stream_geometry(734.0);
+        let labels = ["SRT", "ASS", "SSA", "转为 mov_text"];
+        let label_rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| find_rect(&texts, label))
+            .collect();
+        let row_center_y = label_rects[0].center().y;
+        let theme = crate::theme::Theme::dark();
+        let box_size = theme.checkbox_size;
+        let mut boxes: Vec<egui::Rect> = rects
+            .into_iter()
+            .filter(|rect| {
+                (rect.width() - box_size).abs() <= 0.5
+                    && (rect.height() - box_size).abs() <= 0.5
+                    && (rect.center().y - row_center_y).abs() <= 2.0
+            })
+            .collect();
+        boxes.sort_by(|left, right| {
+            left.left()
+                .partial_cmp(&right.left())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        boxes.dedup_by(|left, right| {
+            (left.left() - right.left()).abs() <= 0.5 && (left.top() - right.top()).abs() <= 0.5
+        });
+        assert_eq!(
+            boxes.len(),
+            labels.len(),
+            "混流行应识别到 4 个 {box_size}×{box_size} 复选框框体：{boxes:?}"
+        );
+        for (index, (pair, label)) in boxes.windows(2).zip(label_rects.iter()).enumerate() {
+            let gap = pair[1].left() - label.right();
+            assert!(
+                gap >= widgets::CHECKBOX_TEXT_GAP - 0.5,
+                "混流复选框「{}」到下一个框的间距为 {gap}px，应至少 {}px（框体 {boxes:?}）",
+                labels[index],
+                widgets::CHECKBOX_TEXT_GAP
+            );
+        }
+    }
+
     /// 3FUI Panel7：元数据/章节/附件三个 150 宽下拉同行（顺序），首文件提示在其下一行。
     #[test]
     fn metadata_chapter_attachment_combos_share_row() {
@@ -686,7 +752,7 @@ mod tests {
     /// 关键控件宽度/顺序：三个流选择文本框 200 宽，纵向顺序 视频 → 音频 → 字幕。
     #[test]
     fn stream_map_inputs_match_designer_widths_and_order() {
-        use crate::layout_probe::{ProbeSession, KIND_TEXT_FIELD};
+        use crate::layout_probe::{KIND_TEXT_FIELD, ProbeSession};
         use crate::state::{Page, ParamPage};
 
         let session = ProbeSession::new(1.0);

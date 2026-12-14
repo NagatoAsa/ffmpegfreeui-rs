@@ -22,7 +22,7 @@ use super::enums::{
 };
 use super::{EditMethod, FilterIdentifier, FilterStreamType, PresetV6, QualityControlMode};
 use crate::command::filters::{
-    build_filter_item, subtitle_color_is_set, INPUT_PLACEHOLDER, OUTPUT_PLACEHOLDER,
+    INPUT_PLACEHOLDER, OUTPUT_PLACEHOLDER, build_filter_item, subtitle_color_is_set,
 };
 use crate::command::graph::subtitle_operation_codec;
 use crate::command::{display_plan, generate_plan};
@@ -1165,10 +1165,10 @@ fn audio_encoder_display_name(private_id: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    if let Some(audio) = find_audio_encoder(text) {
-        if !audio.display_name.is_empty() {
-            return audio.display_name.clone();
-        }
+    if let Some(audio) = find_audio_encoder(text)
+        && !audio.display_name.is_empty()
+    {
+        return audio.display_name.clone();
     }
     text.to_owned()
 }
@@ -1588,24 +1588,23 @@ fn push_av_container_warnings(lines: &mut Vec<OverviewLine>, preset: &PresetV6) 
             );
         }
     }
-    if let Some(audio) = find_audio_encoder(&preset.audio_encoder_id) {
-        if !audio.is_disabled {
-            if audio.is_copy {
-                push_line(
-                    lines,
-                    "警告：WebM 复制音频流要求源音频本身为 Opus 或 Vorbis，否则 FFmpeg 可能封装失败",
-                );
-            } else if !audio.command_name.is_empty()
-                && !caps.audio_encoder_allowed(&audio.command_name)
-            {
-                push_line(
-                    lines,
-                    format!(
-                        "警告：WebM 不支持音频编码器 {}，请选择 Opus 或 Vorbis 编码",
-                        first_command_word(&audio.command_name)
-                    ),
-                );
-            }
+    if let Some(audio) = find_audio_encoder(&preset.audio_encoder_id)
+        && !audio.is_disabled
+    {
+        if audio.is_copy {
+            push_line(
+                lines,
+                "警告：WebM 复制音频流要求源音频本身为 Opus 或 Vorbis，否则 FFmpeg 可能封装失败",
+            );
+        } else if !audio.command_name.is_empty() && !caps.audio_encoder_allowed(&audio.command_name)
+        {
+            push_line(
+                lines,
+                format!(
+                    "警告：WebM 不支持音频编码器 {}，请选择 Opus 或 Vorbis 编码",
+                    first_command_word(&audio.command_name)
+                ),
+            );
         }
     }
 }
@@ -1772,14 +1771,18 @@ mod tests {
         preset.output_container = ".mkv".to_owned();
         // 空的开头/替代/结尾文本行以 `：` 结尾 → 不输出。
         let lines = render_overview(&preset, true);
-        assert!(!lines
-            .iter()
-            .any(|line| line.text.contains("输出文件开头文本")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("输出文件开头文本"))
+        );
         // 完全自己写以外不应出现自造的危险提示。
         assert!(!lines.iter().any(|line| line.text.contains("【危险】")));
-        assert!(!lines
-            .iter()
-            .any(|line| line.text.contains("没有选择视频编码器")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("没有选择视频编码器"))
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use ffmpegfreeui_rs_core::probe::commands::media_info_args;
-use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
 use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
 use ffmpegfreeui_rs_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
 
@@ -133,13 +133,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         if candidate.is_file() {
             requested_path = Some(candidate);
         }
-    } else if page.worker.is_none() {
-        if let Some(candidate) = auto_path {
-            if candidate.is_file() && page.auto_loaded.as_deref() != Some(candidate.as_path()) {
-                page.auto_loaded = Some(candidate.clone());
-                requested_path = Some(candidate);
-            }
-        }
+    } else if page.worker.is_none()
+        && let Some(candidate) = auto_path
+        && candidate.is_file()
+        && page.auto_loaded.as_deref() != Some(candidate.as_path())
+    {
+        page.auto_loaded = Some(candidate.clone());
+        requested_path = Some(candidate);
     }
 
     // 2) 轮询后台结果。
@@ -160,19 +160,19 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     ));
                     page.error = None;
                     // 用完整 stdout 覆盖流式缓冲（确保与最终内容一致）。
-                    if let Some(live) = &page.live {
-                        if let Ok(mut lines) = live.lock() {
-                            *lines = outcome.raw.lines().map(str::to_owned).collect();
-                        }
+                    if let Some(live) = &page.live
+                        && let Ok(mut lines) = live.lock()
+                    {
+                        *lines = outcome.raw.lines().map(str::to_owned).collect();
                     }
                     page.result = Some(outcome);
                 }
                 Err(message) => {
                     state.error(format!("ffprobe 解析失败：{message}"));
-                    if let Some(live) = &page.live {
-                        if let Ok(mut lines) = live.lock() {
-                            lines.push(format!("[错误] {message}"));
-                        }
+                    if let Some(live) = &page.live
+                        && let Ok(mut lines) = live.lock()
+                    {
+                        lines.push(format!("[错误] {message}"));
                     }
                     page.error = Some(message);
                 }
@@ -218,8 +218,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let _ = output_box(ui, &lines, output_height, running, error.as_deref(), &theme);
 
     // 3) 文件选择（系统原生对话框；与 3FUI `OpenFileDialog` 等价）。
-    if pick_file {
-        if let Some(path) = rfd::FileDialog::new()
+    if pick_file
+        && let Some(path) = rfd::FileDialog::new()
             .add_filter(
                 "媒体文件",
                 &[
@@ -229,9 +229,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             )
             .add_filter("所有文件", &["*"])
             .pick_file()
-        {
-            requested_path = Some(path);
-        }
+    {
+        requested_path = Some(path);
     }
 
     if let Some(path) = requested_path {
@@ -646,19 +645,22 @@ mod tests {
         let theme = theme::Theme::dark();
         let job = json_highlight_job("    \"codec_name\": \"av1\",", &theme);
         assert!(job.sections.len() >= 3, "应有键/值/标点多个着色段");
-        assert!(job
-            .sections
-            .iter()
-            .any(|section| section.format.color == theme.completed));
-        assert!(job
-            .sections
-            .iter()
-            .any(|section| section.format.color == theme.success));
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.color == theme.completed)
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.color == theme.success)
+        );
         let job = json_highlight_job("  \"duration\": \"3.023000\",", &theme);
-        assert!(job
-            .sections
-            .iter()
-            .any(|section| section.format.color == theme.success));
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.color == theme.success)
+        );
         let empty = json_highlight_job("", &theme);
         assert!(empty.sections.is_empty());
     }

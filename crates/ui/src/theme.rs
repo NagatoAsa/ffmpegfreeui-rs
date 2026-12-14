@@ -111,12 +111,15 @@ pub struct Palette {
     pub checkbox_bg: egui::Color32,
     /// `checkbox_bg_checked`。
     pub checkbox_bg_checked: egui::Color32,
-    /// `checkbox_border`。
+    /// `checkbox_border`：未选复选框可辨轮廓（深 #A8A8A8 / 浅 #808080），深/浅均满足
+    /// 在 #181818 与 #363636 父表面上 ≥3:1 UI 对比。
     pub checkbox_border: egui::Color32,
     /// `checkbox_check`。
     pub checkbox_check: egui::Color32,
     /// `checkbox_hover_bg`。
     pub checkbox_hover_bg: egui::Color32,
+    /// `checkbox_pressed_bg`：未选复选框按下表面（深 220 灰 α80 / 浅 #B8C8D7）。
+    pub checkbox_pressed_bg: egui::Color32,
     /// `switch_track_on`。
     pub switch_track_on: egui::Color32,
     /// `switch_track_off`。
@@ -401,6 +404,47 @@ pub struct Palette {
     pub code_bg: egui::Color32,
     /// `faint_bg`。
     pub faint_bg: egui::Color32,
+    /// `control_surface`：3FUI 控件统一起始表面。深色为 220 灰 α40 覆盖色（叠 #181818 → #363636），
+    /// 浅色为显式浅表面（#ECF3FA）。
+    pub control_surface: egui::Color32,
+    /// `control_surface_hover`：控件悬停表面（深色 220 灰 α60 / 浅色 #DFEDF7）。
+    pub control_surface_hover: egui::Color32,
+    /// `control_surface_pressed`：控件按下/展开表面（深色 220 灰 α80 / 浅色 #D6DEE6）。
+    pub control_surface_pressed: egui::Color32,
+    /// `list_surface`：灰圆角列表壳底（深 #363636 / 浅 #ECF3FA）。
+    pub list_surface: egui::Color32,
+    /// `list_header_separator`：列表表头横/竖分隔线（深 #505050 / 浅 #707070）。
+    pub list_header_separator: egui::Color32,
+    /// `list_row_selected`：列表选中行覆盖（深 220 灰 α40 / 浅 #D6DEE6）。
+    pub list_row_selected: egui::Color32,
+    /// `list_row_hover`：列表行悬停覆盖（深 220 灰 α20 / 浅 #DFEDF7）。
+    pub list_row_hover: egui::Color32,
+    /// `focus_border`：输入焦点描边（深 白 α80 / 浅 #005FB8）。
+    pub focus_border: egui::Color32,
+    /// `watermark`：输入框水印（深 白 α120 / 浅 #484848）。
+    pub watermark: egui::Color32,
+    /// `text_description`：标题后的说明文字（深 白 α120 / 浅 #484848）。
+    pub text_description: egui::Color32,
+    /// `tone_neutral`：中性按钮文字（深 Silver / 浅 #373737）。
+    pub tone_neutral: egui::Color32,
+    /// `tone_positive`：主操作/添加（深 YellowGreen #9ACD32 / 浅 #006100）。
+    pub tone_positive: egui::Color32,
+    /// `tone_move`：移动/上移（深 CornflowerBlue #6495ED / 浅 #2E587D，按压表面亦 ≥4.5:1）。
+    pub tone_move: egui::Color32,
+    /// `tone_danger`：删除/移除（深 IndianRed #CD5C5C / 浅 #9E4040）。
+    pub tone_danger: egui::Color32,
+    /// `tone_warning`：警告（深 Orange #FFA500 / 浅 #804A00）。
+    pub tone_warning: egui::Color32,
+    /// `slider_tone_red`：滑块 IndianRed 深色把手（深 #A13F3F / 浅 #A64444，白字 ≥4.5:1）。
+    pub slider_tone_red: egui::Color32,
+    /// `slider_tone_olive`：滑块 OliveDrab 深色把手（深 #56731D / 浅 #58761E，白字 ≥4.5:1）。
+    pub slider_tone_olive: egui::Color32,
+    /// `slider_tone_blue`：滑块 CornflowerBlue 深色把手（深 #3A68A8 / 浅 #3E6FB0，白字 ≥4.5:1）。
+    pub slider_tone_blue: egui::Color32,
+    /// `slider_tone_purple`：滑块 MediumPurple 深色把手（深 #6B43B3 / 浅 #7048B8，白字 ≥4.5:1）。
+    pub slider_tone_purple: egui::Color32,
+    /// `switch_border`：BooleanSwitch 轨道 2px 边（深 白 α120 / 浅 深灰 α140）。
+    pub switch_border: egui::Color32,
 }
 
 /// 不透明颜色常量（静态调色板初始化用）。
@@ -430,13 +474,13 @@ pub static DARK: Palette = Palette {
     divider: c(80, 80, 80),
     text: c(192, 192, 192),
     text_strong: c(240, 240, 240),
-    text_secondary: c(138, 138, 138),
+    text_secondary: ca(255, 255, 255, 120),
     text_weak: c(106, 106, 106),
     text_disabled: c(128, 128, 128),
     text_inverse: c(255, 255, 255),
     link: c(86, 156, 214),
     line_number: c(140, 140, 140),
-    placeholder: c(128, 128, 128),
+    placeholder: ca(255, 255, 255, 120),
     widget_bg: ca(255, 255, 255, 40),
     widget_bg_hover: ca(255, 255, 255, 40),
     widget_bg_pressed: ca(255, 255, 255, 60),
@@ -458,13 +502,14 @@ pub static DARK: Palette = Palette {
     selected_text: c(255, 255, 255),
     text_selection_bg: ca(220, 220, 220, 40),
     selection_bg: c(86, 86, 86),
-    checkbox_bg: c(50, 50, 50),
-    checkbox_bg_checked: c(0, 120, 215),
-    checkbox_border: c(128, 128, 128),
+    checkbox_bg: ca(220, 220, 220, 40),
+    checkbox_bg_checked: c(107, 142, 35),
+    checkbox_border: c(168, 168, 168),
     checkbox_check: c(255, 255, 255),
-    checkbox_hover_bg: c(60, 60, 60),
-    switch_track_on: c(0, 120, 215),
-    switch_track_off: c(80, 80, 80),
+    checkbox_hover_bg: ca(220, 220, 220, 60),
+    checkbox_pressed_bg: ca(220, 220, 220, 80),
+    switch_track_on: c(123, 104, 238),
+    switch_track_off: ca(220, 220, 220, 40),
     switch_thumb: c(220, 220, 220),
     switch_uncertain: c(160, 80, 200),
     slider_track: ca(255, 255, 255, 120),
@@ -496,7 +541,7 @@ pub static DARK: Palette = Palette {
     // 3FUI Designer 覆盖 `TabItemSelectedBackColor = Color.FromArgb(80,200,200,200)`
     // （#50C8C8C8，深浅色主题一致）。
     tab_item_selected_bg: ca(200, 200, 200, 80),
-    tab_item_hover_bg: c(64, 64, 64),
+    tab_item_hover_bg: ca(200, 200, 200, 40),
     tab_text: c(192, 192, 192),
     tab_text_selected: c(255, 255, 255),
     tab_indicator: c(30, 144, 255),
@@ -593,9 +638,9 @@ pub static DARK: Palette = Palette {
     caption_inactive_text: c(169, 169, 169),
     nav_separator: ca(200, 200, 200, 80),
     image_dim: ca(0, 0, 0, 110),
-    input_border_focus: c(0, 95, 184),
-    input_bg: ca(8, 8, 8, 150),
-    input_border: c(128, 128, 128),
+    input_border_focus: ca(255, 255, 255, 80),
+    input_bg: ca(220, 220, 220, 40),
+    input_border: egui::Color32::TRANSPARENT,
     bg_translucent: ca(24, 24, 24, 48),
     panel_translucent: ca(36, 36, 36, 190),
     panel_sidebar_translucent: ca(48, 48, 48, 200),
@@ -606,6 +651,26 @@ pub static DARK: Palette = Palette {
     widget_border_soft: ca(255, 255, 255, 20),
     code_bg: ca(0, 0, 0, 90),
     faint_bg: ca(255, 255, 255, 6),
+    control_surface: ca(220, 220, 220, 40),
+    control_surface_hover: ca(220, 220, 220, 60),
+    control_surface_pressed: ca(220, 220, 220, 80),
+    list_surface: c(54, 54, 54),
+    list_header_separator: c(80, 80, 80),
+    list_row_selected: ca(220, 220, 220, 40),
+    list_row_hover: ca(220, 220, 220, 20),
+    focus_border: ca(255, 255, 255, 80),
+    watermark: ca(255, 255, 255, 120),
+    text_description: ca(255, 255, 255, 120),
+    tone_neutral: c(192, 192, 192),
+    tone_positive: c(154, 205, 50),
+    tone_move: c(100, 149, 237),
+    tone_danger: c(205, 92, 92),
+    tone_warning: c(255, 165, 0),
+    slider_tone_red: c(0xA1, 0x3F, 0x3F),
+    slider_tone_olive: c(0x56, 0x73, 0x1D),
+    slider_tone_blue: c(0x3A, 0x68, 0xA8),
+    slider_tone_purple: c(0x6B, 0x43, 0xB3),
+    switch_border: ca(255, 255, 255, 120),
 };
 
 /// 浅色调色板（浅色显式覆盖/推导值；来源 Palette token 表）。
@@ -653,14 +718,15 @@ pub static LIGHT: Palette = Palette {
     selected_text: c(30, 30, 30),
     text_selection_bg: ca(70, 150, 220, 100),
     selection_bg: c(214, 222, 230),
-    checkbox_bg: c(220, 234, 247),
-    checkbox_bg_checked: c(0, 120, 215),
-    checkbox_border: c(112, 112, 112),
+    checkbox_bg: c(214, 222, 230),
+    checkbox_bg_checked: c(107, 142, 35),
+    checkbox_border: c(128, 128, 128),
     checkbox_check: c(255, 255, 255),
-    checkbox_hover_bg: c(223, 237, 247),
-    switch_track_on: c(0, 120, 215),
-    switch_track_off: c(169, 192, 213),
-    switch_thumb: c(255, 255, 255),
+    checkbox_hover_bg: c(196, 209, 222),
+    checkbox_pressed_bg: c(184, 200, 215),
+    switch_track_on: c(123, 104, 238),
+    switch_track_off: c(94, 113, 132),
+    switch_thumb: c(220, 220, 220),
     switch_uncertain: c(160, 80, 200),
     slider_track: ca(0, 0, 0, 120),
     slider_fill: egui::Color32::TRANSPARENT,
@@ -789,8 +855,8 @@ pub static LIGHT: Palette = Palette {
     nav_separator: ca(72, 72, 72, 96),
     image_dim: ca(0, 0, 0, 40),
     input_border_focus: c(0, 95, 184),
-    input_bg: c(255, 255, 255),
-    input_border: c(200, 200, 200),
+    input_bg: c(236, 243, 250),
+    input_border: egui::Color32::TRANSPARENT,
     bg_translucent: ca(255, 255, 255, 242),
     panel_translucent: ca(236, 243, 250, 240),
     panel_sidebar_translucent: ca(220, 234, 247, 240),
@@ -801,6 +867,26 @@ pub static LIGHT: Palette = Palette {
     widget_border_soft: ca(48, 48, 48, 30),
     code_bg: c(244, 246, 248),
     faint_bg: ca(0, 0, 0, 15),
+    control_surface: c(236, 243, 250),
+    control_surface_hover: c(223, 237, 247),
+    control_surface_pressed: c(214, 222, 230),
+    list_surface: c(236, 243, 250),
+    list_header_separator: c(112, 112, 112),
+    list_row_selected: c(214, 222, 230),
+    list_row_hover: c(223, 237, 247),
+    focus_border: c(0, 95, 184),
+    watermark: c(72, 72, 72),
+    text_description: c(72, 72, 72),
+    tone_neutral: c(55, 55, 55),
+    tone_positive: c(0, 97, 0),
+    tone_move: c(0x2E, 0x58, 0x7D),
+    tone_danger: c(158, 64, 64),
+    tone_warning: c(128, 74, 0),
+    slider_tone_red: c(166, 68, 68),
+    slider_tone_olive: c(88, 118, 30),
+    slider_tone_blue: c(62, 111, 176),
+    slider_tone_purple: c(112, 72, 184),
+    switch_border: ca(55, 55, 55, 140),
 };
 
 /// ffmpegfreeui-rs 视觉主题：静态调色板 + 共享几何/字体/动画（全部 `Copy`）。
@@ -1009,12 +1095,12 @@ impl Theme {
             table_item_padding: 5.0,
             table_row_radius: 12,
             table_item_radius: 10.0,
-            checkbox_size: 16.0,
+            checkbox_size: 22.0,
             checkbox_control_height: 32.0,
-            checkbox_radius: 2,
-            switch_height: 35.0,
-            switch_width: 50.0,
-            switch_thumb_margin: 3.0,
+            checkbox_radius: 5,
+            switch_height: 32.0,
+            switch_width: 55.0,
+            switch_thumb_margin: 4.0,
             progress_height: 25.0,
             slider_height: 50.0,
             slider_rail_height: 6.0,
@@ -1292,14 +1378,14 @@ impl Theme {
         visuals.window_corner_radius = egui::CornerRadius::same(self.radius_dialog);
         // Tooltip radius 0；egui 弹层共用 menu_corner_radius（下拉也使用 0）。
         visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-        visuals.extreme_bg_color = self.scrollbar_track;
+        visuals.extreme_bg_color = self.control_surface;
         visuals.text_edit_bg_color = Some(self.input_bg);
         visuals.faint_bg_color = self.faint_bg;
         visuals.code_bg_color = self.code_bg;
         visuals.hyperlink_color = self.link;
         visuals.warn_fg_color = self.warning;
         visuals.error_fg_color = self.error;
-        visuals.weak_text_color = Some(self.text_weak);
+        visuals.weak_text_color = Some(self.watermark);
         visuals.selection.bg_fill = self.text_selection_bg;
         visuals.selection.stroke = egui::Stroke::new(1.0, self.accent);
         visuals.window_highlight_topmost = false;
@@ -1309,7 +1395,7 @@ impl Theme {
         visuals.window_shadow = epaint_shadow([0, 6], 18, 0, self.shadow_window);
         visuals.popup_shadow = epaint_shadow([0, 4], 14, 0, self.shadow_popup);
 
-        let radius = egui::CornerRadius::same(self.radius_md);
+        let radius = self.corner_lg();
         let widgets = &mut visuals.widgets;
         widgets.noninteractive = egui::style::WidgetVisuals {
             bg_fill: self.panel,
@@ -1322,26 +1408,26 @@ impl Theme {
         widgets.inactive = egui::style::WidgetVisuals {
             // 滚动条滑块 / 滑条轨道 / 默认复选框底（自绘控件另取 token）。
             bg_fill: self.scrollbar_thumb,
-            weak_bg_fill: self.button_bg,
-            bg_stroke: egui::Stroke::new(1.0, self.widget_border),
+            weak_bg_fill: self.control_surface,
+            bg_stroke: egui::Stroke::NONE,
             corner_radius: radius,
             fg_stroke: egui::Stroke::new(1.0, self.button_text),
             expansion: 0.0,
         };
         widgets.hovered = egui::style::WidgetVisuals {
             bg_fill: self.scrollbar_thumb_hover,
-            weak_bg_fill: self.button_bg_hover,
-            bg_stroke: egui::Stroke::new(1.0, self.button_border),
+            weak_bg_fill: self.control_surface_hover,
+            bg_stroke: egui::Stroke::NONE,
             corner_radius: radius,
-            fg_stroke: egui::Stroke::new(1.0, self.text_strong),
+            fg_stroke: egui::Stroke::new(1.0, self.button_text),
             expansion: 0.0,
         };
         widgets.active = egui::style::WidgetVisuals {
             bg_fill: self.slider_thumb,
-            weak_bg_fill: self.button_bg_pressed,
-            bg_stroke: egui::Stroke::new(1.0, self.input_border_focus),
+            weak_bg_fill: self.control_surface_pressed,
+            bg_stroke: egui::Stroke::NONE,
             corner_radius: radius,
-            fg_stroke: egui::Stroke::new(1.0, self.selected_text),
+            fg_stroke: egui::Stroke::new(1.0, self.button_text),
             expansion: 0.0,
         };
         widgets.open = widgets.active;
@@ -1898,6 +1984,135 @@ mod tests {
     }
 
     #[test]
+    fn dark_control_tokens_match_3fui_reference_spec() {
+        let theme = Theme::dark();
+        // 壳体：一级 #303030、二级 #242424、画布 #181818 均为不透明实色。
+        assert_eq!(
+            theme.bg_nav_primary,
+            egui::Color32::from_rgb(0x30, 0x30, 0x30)
+        );
+        assert_eq!(
+            theme.bg_nav_secondary,
+            egui::Color32::from_rgb(0x24, 0x24, 0x24)
+        );
+        assert_eq!(theme.bg, egui::Color32::from_rgb(0x18, 0x18, 0x18));
+        assert_eq!(theme.bg_nav_primary.a(), 255);
+        assert_eq!(theme.bg_nav_secondary.a(), 255);
+        assert_eq!(theme.bg.a(), 255);
+
+        // 灰表面：220 灰 α40/60/80（overlay token），普通输入无常态边框、focus 白 α80。
+        assert_eq!(
+            theme.input_bg,
+            egui::Color32::from_rgba_unmultiplied(220, 220, 220, 40)
+        );
+        assert_eq!(theme.input_border, egui::Color32::TRANSPARENT);
+        assert_eq!(
+            theme.input_border_focus,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 80)
+        );
+        assert_eq!(
+            theme.placeholder,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120)
+        );
+
+        // 导航 hover/selected：200 灰 α40/80，叠底后为 #606060 / #585858。
+        assert_eq!(
+            theme.tab_item_hover_bg,
+            egui::Color32::from_rgba_unmultiplied(200, 200, 200, 40)
+        );
+        assert_eq!(
+            theme.tab_item_selected_bg,
+            egui::Color32::from_rgba_unmultiplied(200, 200, 200, 80)
+        );
+        assert_eq!(
+            theme.tab_indicator,
+            egui::Color32::from_rgb(0x1E, 0x90, 0xFF)
+        );
+        assert_eq!(theme.tab_indicator_width, 3.0);
+        assert_eq!(theme.tab_indicator_padding, 6.0);
+
+        // Checkbox：22、圆角 5、未选灰 α40 + 可辨轮廓、hover α60、pressed α80、
+        // 选中 OliveDrab、白勾。
+        assert_eq!(theme.checkbox_size, 22.0);
+        assert_eq!(theme.checkbox_radius, 5);
+        assert_eq!(
+            theme.checkbox_bg,
+            egui::Color32::from_rgba_unmultiplied(220, 220, 220, 40)
+        );
+        assert_eq!(
+            theme.checkbox_bg_checked,
+            egui::Color32::from_rgb(0x6B, 0x8E, 0x23)
+        );
+        assert_eq!(theme.checkbox_check, egui::Color32::WHITE);
+        assert_eq!(
+            theme.checkbox_border,
+            egui::Color32::from_rgb(0xA8, 0xA8, 0xA8)
+        );
+        assert_eq!(
+            theme.checkbox_pressed_bg,
+            egui::Color32::from_rgba_unmultiplied(220, 220, 220, 80)
+        );
+
+        // BooleanSwitch：55×32、关灰 α40、开 MediumSlateBlue、knob #DCDCDC、padding 4。
+        assert_eq!((theme.switch_width, theme.switch_height), (55.0, 32.0));
+        assert_eq!(theme.switch_thumb_margin, 4.0);
+        assert_eq!(
+            theme.switch_track_off,
+            egui::Color32::from_rgba_unmultiplied(220, 220, 220, 40)
+        );
+        assert_eq!(
+            theme.switch_track_on,
+            egui::Color32::from_rgb(0x7B, 0x68, 0xEE)
+        );
+        assert_eq!(
+            theme.switch_thumb,
+            egui::Color32::from_rgb(0xDC, 0xDC, 0xDC)
+        );
+
+        // 滑块默认把手 38×28 圆角 4；轨道 6px 白 α120，无 trailing fill。
+        assert_eq!(
+            (theme.slider_thumb_width, theme.slider_thumb_height),
+            (38.0, 28.0)
+        );
+        assert_eq!(theme.slider_thumb_radius, 4);
+        assert_eq!(theme.slider_rail_height, 6.0);
+        assert_eq!(
+            theme.slider_track,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120)
+        );
+        assert_eq!(theme.slider_fill, egui::Color32::TRANSPARENT);
+        assert_eq!(
+            theme.slider_thumb_gamma,
+            egui::Color32::from_rgb(0x93, 0x70, 0xDB)
+        );
+        assert_eq!(
+            theme.slider_thumb_saturation,
+            egui::Color32::from_rgb(0x64, 0x95, 0xED)
+        );
+        assert_eq!(
+            theme.slider_thumb_contrast,
+            egui::Color32::from_rgb(0x6B, 0x8E, 0x23)
+        );
+        // 深色滑块把手改用白字 ≥4.5:1 的深色填充（悬停 +5% 白、按下 -10% 黑）。
+        assert_eq!(
+            theme.slider_tone_red,
+            egui::Color32::from_rgb(0xA1, 0x3F, 0x3F)
+        );
+        assert_eq!(
+            theme.slider_tone_olive,
+            egui::Color32::from_rgb(0x56, 0x73, 0x1D)
+        );
+        assert_eq!(
+            theme.slider_tone_blue,
+            egui::Color32::from_rgb(0x3A, 0x68, 0xA8)
+        );
+        assert_eq!(
+            theme.slider_tone_purple,
+            egui::Color32::from_rgb(0x6B, 0x43, 0xB3)
+        );
+    }
+
+    #[test]
     fn dark_palette_key_tokens_match_3fui_snapshot() {
         let theme = Theme::dark();
         assert_eq!(theme.bg, egui::Color32::from_rgb(0x18, 0x18, 0x18));
@@ -1909,8 +2124,9 @@ mod tests {
         assert_eq!(theme.accent, egui::Color32::from_rgb(0x1E, 0x90, 0xFF));
         assert_eq!(
             theme.input_bg,
-            egui::Color32::from_rgba_unmultiplied(8, 8, 8, 150)
+            egui::Color32::from_rgba_unmultiplied(220, 220, 220, 40)
         );
+        assert_eq!(theme.input_border, egui::Color32::TRANSPARENT);
         assert_eq!(theme.tooltip_bg, egui::Color32::from_rgb(0x32, 0x32, 0x32));
         assert_eq!(
             theme.modal_backdrop,
@@ -2012,7 +2228,7 @@ mod tests {
         assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::ZERO);
         assert!((style.interaction.tooltip_delay - 0.25).abs() < f32::EPSILON);
         assert_eq!(style.spacing.scroll.bar_width, 8.0);
-        assert_eq!(style.spacing.icon_width, 16.0);
+        assert_eq!(style.spacing.icon_width, 22.0);
         assert_eq!(style.visuals.panel_fill, egui::Color32::WHITE);
         assert_eq!(style.visuals.window_fill, theme.dropdown_bg);
     }
@@ -2078,13 +2294,24 @@ mod tests {
     fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
         let (lighter, darker) = {
             let (a, b) = (relative_luminance(a), relative_luminance(b));
-            if a >= b {
-                (a, b)
-            } else {
-                (b, a)
-            }
+            if a >= b { (a, b) } else { (b, a) }
         };
         (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// 按 egui 的预乘 sRGBA 覆盖规则把 `src` 叠到不透明 `dst` 上。
+    fn composite_over(src: egui::Color32, dst: egui::Color32) -> egui::Color32 {
+        let keep = 1.0 - f32::from(src.a()) / 255.0;
+        let mix = |s: u8, d: u8| {
+            (f32::from(s) + f32::from(d) * keep)
+                .clamp(0.0, 255.0)
+                .round() as u8
+        };
+        egui::Color32::from_rgb(
+            mix(src.r(), dst.r()),
+            mix(src.g(), dst.g()),
+            mix(src.b(), dst.b()),
+        )
     }
 
     #[test]
@@ -2120,19 +2347,39 @@ mod tests {
     #[test]
     fn light_switch_and_gauge_tracks_are_visible_on_white() {
         let theme = Theme::light();
-        // OFF 开关：轨道 #A9C0D5、滑块近白 + checkbox_border #707070 1px 描边。
+        // BooleanSwitch：深色轨道 + #DCDCDC 圆形滑块；轨道 2px 边改由 switch_border 提供；
+        // checkbox 未选轮廓使用可辨中灰 #808080。
         assert_eq!(
             theme.switch_track_off,
-            egui::Color32::from_rgb(0xA9, 0xC0, 0xD5)
+            egui::Color32::from_rgb(0x5E, 0x71, 0x84)
         );
-        assert_eq!(theme.switch_thumb, egui::Color32::WHITE);
+        assert_eq!(
+            theme.switch_track_on,
+            egui::Color32::from_rgb(0x7B, 0x68, 0xEE)
+        );
+        assert_eq!(
+            theme.switch_thumb,
+            egui::Color32::from_rgb(0xDC, 0xDC, 0xDC)
+        );
         assert_eq!(
             theme.checkbox_border,
-            egui::Color32::from_rgb(0x70, 0x70, 0x70)
+            egui::Color32::from_rgb(0x80, 0x80, 0x80)
         );
         assert!(
-            contrast_ratio(theme.switch_track_off, egui::Color32::WHITE) > 1.5,
-            "浅色 OFF 轨道在白底上不可辨"
+            contrast_ratio(theme.switch_track_off, egui::Color32::WHITE) >= 3.0,
+            "浅色 OFF 轨道在白底上应达到 3:1 UI 对比"
+        );
+        assert!(
+            contrast_ratio(theme.switch_track_on, egui::Color32::WHITE) >= 3.0,
+            "浅色 ON 轨道在白底上应达到 3:1 UI 对比"
+        );
+        assert!(
+            contrast_ratio(theme.switch_thumb, theme.switch_track_off) >= 3.0,
+            "浅色 OFF 滑块与轨道应可辨"
+        );
+        assert!(
+            contrast_ratio(theme.switch_thumb, theme.switch_track_on) >= 3.0,
+            "浅色 ON 滑块与轨道应可辨"
         );
         // 监控 gauge/内存空闲段专用轨道：不能复用 progress_track（浅色 #ECF3FA ≈ 1.12:1）。
         assert_ne!(theme.gauge_track, theme.progress_track);
@@ -2242,5 +2489,200 @@ mod tests {
         assert_eq!(style.spacing.tooltip_width, 300.0);
         assert_eq!(style.spacing.menu_margin, egui::Margin::same(10));
         assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::ZERO);
+    }
+
+    #[test]
+    fn control_surfaces_and_button_tones_are_explicit_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let name = if theme.is_light() { "light" } else { "dark" };
+            let mut style = egui::Style::default();
+            theme.apply_to_style(&mut style);
+            let widgets = &style.visuals.widgets;
+            let radius = egui::CornerRadius::same(theme.radius_lg);
+            assert_eq!(
+                widgets.inactive.weak_bg_fill, theme.control_surface,
+                "{name}"
+            );
+            assert_eq!(
+                widgets.hovered.weak_bg_fill, theme.control_surface_hover,
+                "{name}"
+            );
+            assert_eq!(
+                widgets.active.weak_bg_fill, theme.control_surface_pressed,
+                "{name}"
+            );
+            assert_eq!(
+                widgets.open.weak_bg_fill, theme.control_surface_pressed,
+                "{name}"
+            );
+            assert_eq!(widgets.inactive.corner_radius, radius, "{name}");
+            assert_eq!(widgets.hovered.corner_radius, radius, "{name}");
+            assert_eq!(widgets.active.corner_radius, radius, "{name}");
+            assert_eq!(widgets.inactive.bg_stroke, egui::Stroke::NONE, "{name}");
+            assert_eq!(widgets.hovered.bg_stroke, egui::Stroke::NONE, "{name}");
+            assert_eq!(widgets.active.bg_stroke, egui::Stroke::NONE, "{name}");
+            assert_eq!(
+                style.visuals.weak_text_color,
+                Some(theme.watermark),
+                "{name}"
+            );
+            assert_eq!(
+                style.visuals.text_edit_bg_color,
+                Some(theme.input_bg),
+                "{name}"
+            );
+        }
+
+        let dark = Theme::dark();
+        for (actual, expected, label) in [
+            (dark.tone_neutral, 0xC0C0C0, "neutral"),
+            (dark.tone_positive, 0x9ACD32, "positive"),
+            (dark.tone_move, 0x6495ED, "move"),
+            (dark.tone_danger, 0xCD5C5C, "danger"),
+            (dark.tone_warning, 0xFFA500, "warning"),
+        ] {
+            assert_eq!(
+                actual,
+                egui::Color32::from_rgb(
+                    (expected >> 16) as u8,
+                    ((expected >> 8) & 0xFF) as u8,
+                    (expected & 0xFF) as u8,
+                ),
+                "{label}"
+            );
+        }
+        let keep = 1.0 - f32::from(dark.control_surface.a()) / 255.0;
+        for channel in [
+            dark.control_surface.r(),
+            dark.control_surface.g(),
+            dark.control_surface.b(),
+        ] {
+            let composited = (f32::from(channel) + f32::from(dark.bg.r()) * keep).round() as u8;
+            // 220 灰 α40 叠 #181818 的理论值 54.75；预乘取整在 54/55 之间，对应 #363636/#373737。
+            assert!(
+                (0x36..=0x37).contains(&composited),
+                "深色控件表面叠画布应约 #363636，实际 {composited:#04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_controls_and_slider_tones_keep_text_readable() {
+        use crate::widgets::{SliderTone, SliderVisualState};
+
+        let light = Theme::light();
+        assert_ne!(light.control_surface, light.bg);
+        for (theme, theme_name) in [(Theme::dark(), "dark"), (Theme::light(), "light")] {
+            for tone in SliderTone::ALL {
+                for state in [
+                    SliderVisualState::Inactive,
+                    SliderVisualState::Hovered,
+                    SliderVisualState::Pressed,
+                ] {
+                    let fill = tone.color_for_state(&theme, state);
+                    let ratio = contrast_ratio(fill, egui::Color32::WHITE);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme_name}/{tone:?}/{state:?} 把手 {fill:?} 上白字对比度 {ratio:.2}:1 低于 4.5:1"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            light.tone_move,
+            egui::Color32::from_rgb(0x2E, 0x58, 0x7D),
+            "浅色 Move 文字须足够深以通过 pressed 对比"
+        );
+        for (tone, label) in [
+            (light.tone_neutral, "neutral"),
+            (light.tone_positive, "positive"),
+            (light.tone_move, "move"),
+            (light.tone_danger, "danger"),
+            (light.tone_warning, "warning"),
+        ] {
+            for (background, state) in [
+                (light.control_surface, "inactive"),
+                (light.control_surface_hover, "hover"),
+                (light.control_surface_pressed, "pressed"),
+            ] {
+                let ratio = contrast_ratio(tone, background);
+                assert!(
+                    ratio >= 4.5,
+                    "浅色按钮 {label}/{state} 文字对比度 {ratio:.2}:1 低于 4.5:1"
+                );
+            }
+        }
+        let desc_ratio = contrast_ratio(light.text_description, light.bg);
+        assert!(
+            desc_ratio >= 4.5,
+            "浅色说明文字对比度 {desc_ratio:.2}:1 低于 4.5:1"
+        );
+        for (background, label) in [
+            (light.list_surface, "列表壳"),
+            (light.list_row_selected, "列表选中行"),
+            (light.control_surface, "控件表面"),
+        ] {
+            let ratio = contrast_ratio(light.text, background);
+            assert!(
+                ratio >= 4.5,
+                "浅色正文在{label}上的对比度 {ratio:.2}:1 低于 4.5:1"
+            );
+        }
+        let dark = Theme::dark();
+        let keep = 1.0 - f32::from(dark.list_row_selected.a()) / 255.0;
+        let composited = (f32::from(dark.list_row_selected.r())
+            + f32::from(dark.list_surface.r()) * keep)
+            .round() as u8;
+        assert!(
+            (0x50..=0x51).contains(&composited),
+            "深色列表选中行 220 灰 α40 叠 #363636 应约 #505050，实际 {composited:#04X}"
+        );
+    }
+
+    #[test]
+    fn checkbox_unchecked_outline_and_checked_fill_are_distinguishable_on_both_surfaces() {
+        let parent_surfaces = [
+            (egui::Color32::from_rgb(0x18, 0x18, 0x18), "#181818"),
+            (egui::Color32::from_rgb(0x36, 0x36, 0x36), "#363636"),
+        ];
+        for (theme, theme_name) in [(Theme::dark(), "dark"), (Theme::light(), "light")] {
+            // 父表面 #181818/#363636 上，未选轮廓与选中填充均须达到 UI 组件 3:1 可辨对比。
+            for (parent, parent_name) in parent_surfaces {
+                let outline_ratio = contrast_ratio(theme.checkbox_border, parent);
+                assert!(
+                    outline_ratio >= 3.0,
+                    "{theme_name} 未选复选框轮廓 {:?} 在 {parent_name} 上对比 {outline_ratio:.2}:1 低于 3:1",
+                    theme.checkbox_border
+                );
+                let checked_ratio = contrast_ratio(theme.checkbox_bg_checked, parent);
+                assert!(
+                    checked_ratio >= 3.0,
+                    "{theme_name} 选中复选框 {:?} 在 {parent_name} 上对比 {checked_ratio:.2}:1 低于 3:1",
+                    theme.checkbox_bg_checked
+                );
+            }
+            // 主题自身画布/面板上同样可辨。
+            for (parent, parent_name) in [(theme.bg, "theme.bg"), (theme.panel, "theme.panel")] {
+                let outline_ratio = contrast_ratio(theme.checkbox_border, parent);
+                assert!(
+                    outline_ratio >= 3.0,
+                    "{theme_name} 未选轮廓在 {parent_name} 上对比 {outline_ratio:.2}:1 低于 3:1"
+                );
+            }
+            // 选中状态白勾与 OliveDrab 填充达到非文本 UI 3:1 对比。
+            let check_ratio = contrast_ratio(theme.checkbox_check, theme.checkbox_bg_checked);
+            assert!(
+                check_ratio >= 3.0,
+                "{theme_name} 白勾与选中填充对比 {check_ratio:.2}:1 低于 3:1"
+            );
+            // 三种未选表面状态必须互不相同（按实际叠加结果比较）。
+            let parent = egui::Color32::from_rgb(0x36, 0x36, 0x36);
+            let rest = composite_over(theme.checkbox_bg, parent);
+            let hover = composite_over(theme.checkbox_hover_bg, parent);
+            let pressed = composite_over(theme.checkbox_pressed_bg, parent);
+            assert_ne!(rest, hover, "{theme_name} 未选/悬停表面应可区分");
+            assert_ne!(hover, pressed, "{theme_name} 悬停/按下表面应可区分");
+            assert_ne!(rest, pressed, "{theme_name} 未选/按下表面应可区分");
+        }
     }
 }

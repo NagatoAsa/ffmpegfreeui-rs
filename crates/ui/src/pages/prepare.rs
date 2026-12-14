@@ -10,10 +10,11 @@ use egui_extras::{Column, TableBuilder};
 use crate::events::UiCommand;
 use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode, FilePickerOutcome};
 use crate::native_picker::{NativePickMode, NativePickOutcome, NativePicker};
-use crate::pages::queue::{bridge, QueueUiCommand};
+use crate::pages::queue::{QueueUiCommand, bridge};
 use crate::state::{
     AppState, Page, PlatformBackend, PrepareSort, PreparedFile, TaskSummary, TaskSummaryState,
 };
+use crate::table_layout::{ColumnLayoutState, ColumnSpec};
 use crate::theme::Theme;
 use crate::widgets;
 use ffmpegfreeui_rs_core::preset::PresetV6;
@@ -40,11 +41,8 @@ const TOOLBAR_HEIGHT: f32 = 40.0;
 const TOOLBAR_BUTTON_RADIUS: u8 = 8;
 /// 3FUI 排序下拉圆角（Designer `BorderRadius = 10`）。
 const SORT_COMBO_RADIUS: u8 = 10;
-/// 3FUI 表格控件左右内边距（Designer `Padding = New Padding(10, 0, 10, 10)`）。
+/// 3FUI 表格控件左侧内边距（Designer `Padding.Left = 10`；右侧不再保留额外滚动槽/边距）。
 const TABLE_SIDE_PADDING: f32 = 10.0;
-/// 3FUI 表格列宽计算预留的滚动条宽度（`调整列宽`：available - Padding - 30*scale）。
-/// 预留区留在表格右侧，形成截图里「大小」列后约 40px 的空白（10 右边距 + 30 滚动条）。
-const TABLE_SCROLLBAR_RESERVE: f32 = 30.0;
 /// 3FUI 底部提示区高度（表格下方：10px 间距 + 单行文字 + 页面底部余量）。
 const HINT_AREA_HEIGHT: f32 = 30.0;
 /// 3FUI 准备页底部提示（Designer `HtmlColorLabel1.Text`，2026-12-14 截图一致）。
@@ -62,7 +60,7 @@ const SEPARATOR_3FUI: egui::Color32 = egui::Color32::from_rgb(88, 88, 88);
 /// - 表左到首条分隔线 168px = 控件左内边距 10 + 文件名列 160 − 分隔线占 2；
 /// - 路径列吃掉剩余宽度（1200 截图下分隔线间距 574）；
 /// - 「大写后缀」可见 99 + 分隔线 2 = 101；「大小」可见 71 + 分隔线 2 = 73；
-/// - 列后另留 40px 空白（右内边距 10 + 滚动条预留 30，Designer `Padding` / `调整列宽`）。
+/// - 「大小」列及其表头右边框直接贴外框右边界，不预留 30px 滚动槽或尾部空白。
 ///
 /// 列宽随 3FUI 源码固定为文本测量结果（文件名下限 160 / 大写后缀 101 / 大小 73）。
 const COL_NAME_WIDTH: f32 = 160.0;
@@ -70,6 +68,8 @@ const COL_NAME_WIDTH: f32 = 160.0;
 const COL_EXT_WIDTH: f32 = 101.0;
 /// 「大小」列宽（含 2px 分隔线 = 可见 71）。
 const COL_SIZE_WIDTH: f32 = 73.0;
+/// 准备文件表格列布局状态在 egui 临时数据中的稳定键。
+const PREPARE_COLUMN_LAYOUT_KEY: &str = "ffmpegfreeui-rs-prepare-table-layout";
 
 /// 是否深色主题（3FUI 截图对照口径）。
 fn is_dark(theme: &Theme) -> bool {
@@ -213,6 +213,87 @@ mod cell_padding_probe {
     }
 }
 
+/// 测试探针：记录数据行的实际单元格/标签/行响应矩形与交互结果。
+#[cfg(test)]
+mod table_interaction_probe {
+    use std::cell::RefCell;
+
+    use super::PrepareTableOutcome;
+
+    #[derive(Debug, Clone)]
+    pub(super) struct CellProbe {
+        pub(super) row: usize,
+        pub(super) col: usize,
+        pub(super) cell_rect: egui::Rect,
+        pub(super) label_rect: egui::Rect,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct RowProbe {
+        pub(super) row: usize,
+        pub(super) response_id: egui::Id,
+        pub(super) rect: egui::Rect,
+        pub(super) clicked: bool,
+        pub(super) double_clicked: bool,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct Snapshot {
+        pub(super) cells: Vec<CellProbe>,
+        pub(super) rows: Vec<RowProbe>,
+        pub(super) viewport: Option<egui::Rect>,
+        pub(super) outcome: PrepareTableOutcome,
+    }
+
+    thread_local! {
+        static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default());
+    }
+
+    pub(super) fn reset() {
+        SNAPSHOT.with(|snapshot| *snapshot.borrow_mut() = Snapshot::default());
+    }
+
+    pub(super) fn record_cell(
+        row: usize,
+        col: usize,
+        cell_rect: egui::Rect,
+        label_rect: egui::Rect,
+    ) {
+        SNAPSHOT.with(|snapshot| {
+            snapshot.borrow_mut().cells.push(CellProbe {
+                row,
+                col,
+                cell_rect,
+                label_rect,
+            });
+        });
+    }
+
+    pub(super) fn record_row(row: usize, response: &egui::Response) {
+        SNAPSHOT.with(|snapshot| {
+            snapshot.borrow_mut().rows.push(RowProbe {
+                row,
+                response_id: response.id,
+                rect: response.rect,
+                clicked: response.clicked(),
+                double_clicked: response.double_clicked(),
+            });
+        });
+    }
+
+    pub(super) fn record_viewport(rect: egui::Rect) {
+        SNAPSHOT.with(|snapshot| snapshot.borrow_mut().viewport = Some(rect));
+    }
+
+    pub(super) fn record_outcome(outcome: PrepareTableOutcome) {
+        SNAPSHOT.with(|snapshot| snapshot.borrow_mut().outcome = outcome);
+    }
+
+    pub(super) fn take() -> Snapshot {
+        SNAPSHOT.with(|snapshot| std::mem::take(&mut *snapshot.borrow_mut()))
+    }
+}
+
 /// 准备文件表格交互结果（选中/双击/键盘导航）。
 #[derive(Debug, Clone, Copy, Default)]
 struct PrepareTableOutcome {
@@ -253,6 +334,43 @@ fn prepare_table(
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let ctx = ui.ctx().clone();
+        let specs = [
+            ColumnSpec {
+                preferred: COL_NAME_WIDTH,
+                min: 80.0,
+                max: f32::INFINITY,
+                grow: false,
+            },
+            ColumnSpec::growable(120.0, 120.0),
+            ColumnSpec {
+                preferred: COL_EXT_WIDTH,
+                min: 60.0,
+                max: f32::INFINITY,
+                grow: false,
+            },
+            ColumnSpec {
+                preferred: COL_SIZE_WIDTH,
+                min: 60.0,
+                max: f32::INFINITY,
+                grow: false,
+            },
+        ];
+        let preferred_widths = [COL_NAME_WIDTH, 120.0, COL_EXT_WIDTH, COL_SIZE_WIDTH];
+        // 与 TableBuilder::available_width 同源：vscroll(true) 固定扣除滚动条预留；
+        // 求解宽度、表头矩形与拖动手柄都以真实内容右缘为准，不覆盖滚动槽。
+        let content_width = crate::table_layout::content_width(
+            ui.available_rect_before_wrap().width(),
+            ui.spacing().scroll.allocated_width(),
+        )
+        .max(1.0);
+        let spacing_x = ui.spacing().item_spacing.x;
+        let header_origin = ui.cursor().min;
+        let layout_id = egui::Id::unique(PREPARE_COLUMN_LAYOUT_KEY);
+        let mut layout_state: ColumnLayoutState = ctx
+            .data(|data| data.get_temp(layout_id))
+            .unwrap_or_default();
+        let column_widths =
+            layout_state.widths_for(&specs, &preferred_widths, content_width, spacing_x);
         let kb_id = egui::Id::unique("ffmpegfreeui-rs-prepare-table-kb");
         let mut kb: widgets::TableKeyboardState = ctx
             .data(|data| data.get_temp::<widgets::TableKeyboardState>(kb_id))
@@ -263,48 +381,44 @@ fn prepare_table(
             .max(1);
         // 先按上一帧的焦点行消费按键：必须在创建行之前消费，避免 egui 对焦点行的
         // Space/Enter 假点击（否则会先按单击语义改选择）。
-        if let (Some(row), Some(id)) = (kb.focused_row, kb.focused_id) {
-            if row < files.len() && ctx.memory(|memory| memory.has_focus(id)) {
-                let modifiers = ui.input(|input| input.modifiers);
-                if !modifiers.any() {
-                    if let Some(action) =
-                        ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
-                    {
-                        if let Some(target) =
-                            widgets::list_nav_target(files.len(), Some(row), action)
-                        {
-                            outcome.keyboard_move = Some(target);
-                            kb.pending_focus = Some(target);
-                            let already_visible = kb
-                                .visible
-                                .is_some_and(|(first, last)| (first..=last).contains(&target));
-                            if !already_visible {
-                                scroll_to_row = Some(target);
-                            }
+        if let (Some(row), Some(id)) = (kb.focused_row, kb.focused_id)
+            && row < files.len()
+            && ctx.memory(|memory| memory.has_focus(id))
+        {
+            let modifiers = ui.input(|input| input.modifiers);
+            if !modifiers.any() {
+                if let Some(action) =
+                    ui.input_mut(|input| widgets::consume_list_nav(input, page_rows))
+                {
+                    if let Some(target) = widgets::list_nav_target(files.len(), Some(row), action) {
+                        outcome.keyboard_move = Some(target);
+                        kb.pending_focus = Some(target);
+                        let already_visible = kb
+                            .visible
+                            .is_some_and(|(first, last)| (first..=last).contains(&target));
+                        if !already_visible {
+                            scroll_to_row = Some(target);
                         }
-                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     }
-                    let enter = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    });
-                    let space = ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-                    });
-                    if enter || space {
-                        // 主操作（与双击同义），同时把该行同步为选中行。
-                        outcome.activated = Some(row);
-                        outcome.keyboard_move = Some(row);
+                    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                }
+                let enter = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let space = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                if enter || space {
+                    // 主操作（与双击同义），同时把该行同步为选中行。
+                    outcome.activated = Some(row);
+                    outcome.keyboard_move = Some(row);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    // Esc 释放表格焦点（不形成键盘陷阱；下一次 Esc 交给页面清空选择）。
+                    if let Some(id) = kb.focused_id {
+                        ctx.memory_mut(|memory| memory.surrender_focus(id));
                     }
-                    if ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    }) {
-                        // Esc 释放表格焦点（不形成键盘陷阱；下一次 Esc 交给页面清空选择）。
-                        if let Some(id) = kb.focused_id {
-                            ctx.memory_mut(|memory| memory.surrender_focus(id));
-                        }
-                        kb.focused_row = None;
-                        kb.focused_id = None;
-                    }
+                    kb.focused_row = None;
+                    kb.focused_id = None;
                 }
             }
         }
@@ -322,13 +436,8 @@ fn prepare_table(
             // 键盘导航目标在上一帧可见区之外：先滚到该行，下一帧渲染后再聚焦。
             builder = builder.scroll_to_row(row, None);
         }
-        for column in [
-            Column::initial(COL_NAME_WIDTH),
-            Column::remainder(),
-            Column::exact(COL_EXT_WIDTH),
-            Column::exact(COL_SIZE_WIDTH),
-        ] {
-            builder = builder.column(column);
+        for width in &column_widths {
+            builder = builder.column(Column::exact(*width).clip(true));
         }
 
         let table = builder.header(theme.table_header_height, |mut header| {
@@ -336,11 +445,14 @@ fn prepare_table(
                 header.col(|ui| {
                     let rect = ui.max_rect();
                     table_cell(ui, |ui| {
-                        ui.add(egui::Label::new(
-                            egui::RichText::new(title)
-                                .size(theme.font_body)
-                                .color(header_text_color(theme)),
-                        ));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .size(theme.font_body)
+                                    .color(header_text_color(theme)),
+                            )
+                            .selectable(false),
+                        );
                     });
                     // 3FUI：列间分隔线 2px，贴本列右缘（最右列也画右边界）。依据 1200×700 的
                     // 3FUI 截图实测：准备页列分隔线占 x=389–390/963–964、1064–1065/1137–1138。
@@ -353,7 +465,7 @@ fn prepare_table(
             }
         });
 
-        table.body(|body| {
+        let _body_output = table.body(|body| {
             body.rows(row_height, files.len(), |mut row| {
                 let index = row.index();
                 row.set_selected(selected == Some(index));
@@ -365,56 +477,94 @@ fn prepare_table(
                 let ext = file.ext_upper.clone();
                 let size = file.size_text();
                 row.col(|ui| {
+                    let _cell_rect = ui.max_rect();
                     table_cell(ui, |ui| {
-                        ui.add(
+                        let _label_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&name)
                                     .size(theme.font_body)
                                     .color(theme.table_row_text),
                             )
-                            .truncate(),
+                            .truncate()
+                            .selectable(false),
+                        );
+                        #[cfg(test)]
+                        table_interaction_probe::record_cell(
+                            index,
+                            0,
+                            _cell_rect,
+                            _label_response.rect,
                         );
                     });
                 });
                 row.col(|ui| {
+                    let _cell_rect = ui.max_rect();
                     table_cell(ui, |ui| {
-                        ui.add(
+                        let _label_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&path)
                                     .size(theme.font_body)
                                     .color(theme.table_row_text),
                             )
-                            .truncate(),
+                            .truncate()
+                            .selectable(false),
+                        );
+                        #[cfg(test)]
+                        table_interaction_probe::record_cell(
+                            index,
+                            1,
+                            _cell_rect,
+                            _label_response.rect,
                         );
                     });
                 });
                 row.col(|ui| {
+                    let _cell_rect = ui.max_rect();
                     table_cell(ui, |ui| {
-                        ui.add(
+                        let _label_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&ext)
                                     .size(theme.font_body)
                                     .color(theme.table_row_text),
                             )
-                            .truncate(),
+                            .truncate()
+                            .selectable(false),
+                        );
+                        #[cfg(test)]
+                        table_interaction_probe::record_cell(
+                            index,
+                            2,
+                            _cell_rect,
+                            _label_response.rect,
                         );
                     });
                 });
                 row.col(|ui| {
+                    let _cell_rect = ui.max_rect();
                     table_cell(ui, |ui| {
                         // 大小列固定 71px 可见宽度；本项目的 "700.0 MiB" 格式比 3FUI
                         // 的 "700M" 长，沿用 12px 字号避免数值被截断成省略号。
-                        ui.add(
+                        let _label_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&size)
                                     .size(theme.font_small)
                                     .color(theme.table_row_text),
                             )
-                            .truncate(),
+                            .truncate()
+                            .selectable(false),
+                        );
+                        #[cfg(test)]
+                        table_interaction_probe::record_cell(
+                            index,
+                            3,
+                            _cell_rect,
+                            _label_response.rect,
                         );
                     });
                 });
                 let response = row.response();
+                #[cfg(test)]
+                table_interaction_probe::record_row(index, &response);
                 // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
                 if response.clicked() || response.double_clicked() {
                     response.request_focus();
@@ -438,6 +588,21 @@ fn prepare_table(
                 }
             });
         });
+        #[cfg(test)]
+        table_interaction_probe::record_viewport(_body_output.inner_rect);
+        let header_rect = egui::Rect::from_min_size(
+            header_origin,
+            egui::vec2(content_width, theme.table_header_height),
+        );
+        let _ = crate::table_layout::handle_header_resize(
+            ui,
+            layout_id,
+            &mut layout_state,
+            &specs,
+            header_rect,
+            spacing_x,
+        );
+        ctx.data_mut(|data| data.insert_temp(layout_id, layout_state));
 
         // 3FUI 空列表只保留表头与空白表格体，不画自造的空状态提示。
 
@@ -453,6 +618,8 @@ fn prepare_table(
         }
         ctx.data_mut(|data| data.insert_temp(kb_id, kb));
     });
+    #[cfg(test)]
+    table_interaction_probe::record_outcome(outcome);
     outcome
 }
 
@@ -577,22 +744,18 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let table_height = (ui.available_height() - HINT_AREA_HEIGHT).max(theme.table_row_height * 4.0);
     let table_origin = ui.cursor().min;
     let table_width = ui.available_width();
+    let scroll_reserve = ui.spacing().scroll.allocated_width();
     let mut table_outcome = PrepareTableOutcome::default();
     egui::Frame::NONE
         .fill(surface(&theme))
         .corner_radius(egui::CornerRadius::same(theme.radius_lg))
         .show(ui, |ui| {
-            // 3FUI 表格 Padding=(10,0,10,10)；列宽计算另预留 30px 滚动条，
-            // 因此右缘总留白 40（截图里的「大小」列后空白）。
-            // egui_extras TableBuilder 自己会再为 vscroll 预留 scroll.allocated_width()
-            // （本主题 8+2=10px），所以这里只补差额：10 + 30 − 10 = 30px。
-            let egui_scroll_reserve = ui.spacing().scroll.allocated_width();
-            let right_margin =
-                (TABLE_SIDE_PADDING + TABLE_SCROLLBAR_RESERVE - egui_scroll_reserve).max(0.0);
+            // 左侧保留 10px 内边距；右侧不再额外预留 30px，TableBuilder 自身的真实
+            // 纵向滚动条预留由列宽求解扣除，「大小」列与表头边框止于实际内容右缘。
             egui::Frame::NONE
                 .inner_margin(egui::Margin {
                     left: TABLE_SIDE_PADDING as i8,
-                    right: right_margin as i8,
+                    right: 0,
                     top: 0,
                     bottom: 0,
                 })
@@ -607,11 +770,17 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     );
                 });
         });
-    // 3FUI 表头底部 2px 分隔线：相对表格控件左右各内缩 10px（实测 x=231..1168），
-    // 跨过右侧滚动条预留区，而不是只在四列范围内。
+    // 表头底部 2px 分隔线：从左侧 10px 内边距起，连续铺到真实内容右缘（不含滚动槽）。
     let separator_y = table_origin.y + theme.table_header_height - 1.0;
+    let content_right = table_origin.x
+        + TABLE_SIDE_PADDING
+        + crate::table_layout::content_width(
+            (table_width - TABLE_SIDE_PADDING).max(0.0),
+            scroll_reserve,
+        );
     ui.painter().hline(
-        (table_origin.x + TABLE_SIDE_PADDING)..=(table_origin.x + table_width - TABLE_SIDE_PADDING),
+        (table_origin.x + TABLE_SIDE_PADDING)
+            ..=content_right.max(table_origin.x + TABLE_SIDE_PADDING),
         separator_y,
         egui::Stroke::new(2.0, header_separator(&theme)),
     );
@@ -627,10 +796,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         opened = Some(index);
     }
     state.prepared_selected = new_selected;
-    if let Some(index) = opened {
-        if let Some(file) = state.prepared_files.get(index) {
-            state.info(format!("已选中：{}", file.path_display()));
-        }
+    if let Some(index) = opened
+        && let Some(file) = state.prepared_files.get(index)
+    {
+        state.info(format!("已选中：{}", file.path_display()));
     }
 
     // ---- 底部提示（3FUI Designer HtmlColorLabel1：表格下方一行，文字一致） ----
@@ -1090,14 +1259,13 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
     }
     // 默认预设未选择编码器时，演示改用本机可用的内置预设(SVT-AV1)并补 mkv 容器，
     // 让端到端验证里的任务能真正开始编码而不是因「未选择编码器」立即报错。
-    if state.preset.video_encoder_codec.is_empty() {
-        if let Some((_, mut preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
+    if state.preset.video_encoder_codec.is_empty()
+        && let Some((_, mut preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
             .into_iter()
             .find(|(name, _)| name.contains("SVT-AV1"))
-        {
-            preset.output_container = "mkv".to_owned();
-            state.preset = preset;
-        }
+    {
+        preset.output_container = "mkv".to_owned();
+        state.preset = preset;
     }
     sort_files(state);
     add_to_queue(state);
@@ -1106,6 +1274,232 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use table_interaction_probe::{CellProbe, RowProbe, Snapshot};
+
+    const TEST_FRAME_DT: f64 = 1.0 / 60.0;
+
+    fn test_prepared_files(count: usize) -> Vec<PreparedFile> {
+        (0..count)
+            .map(|index| PreparedFile {
+                path: PathBuf::from(format!("/videos/片段 {index:02}.mp4")),
+                name: format!("片段 {index:02}.mp4"),
+                ext_upper: "MP4".to_owned(),
+                size_bytes: 734_003_200 + index as u64,
+            })
+            .collect()
+    }
+
+    fn raw_input_at(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1184.0, 720.0),
+            )),
+            time: Some(time),
+            predicted_dt: TEST_FRAME_DT as f32,
+            focused: true,
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn primary_button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn arrow_down_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: Some(egui::Key::ArrowDown),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn wheel_down_event(delta_y: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    trait PrepareInputHarness {
+        fn frame(&mut self, events: Vec<egui::Event>) -> Snapshot;
+
+        fn warm(&mut self, frames: usize) -> Snapshot {
+            let mut snapshot = Snapshot::default();
+            for _ in 0..frames {
+                snapshot = self.frame(Vec::new());
+            }
+            snapshot
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) -> Snapshot {
+            let _ = self.frame(vec![egui::Event::PointerMoved(pos)]);
+            let _ = self.frame(vec![primary_button_event(pos, true)]);
+            self.frame(vec![primary_button_event(pos, false)])
+        }
+
+        fn double_click_at(&mut self, pos: egui::Pos2) -> Snapshot {
+            let _ = self.click_at(pos);
+            let _ = self.frame(vec![primary_button_event(pos, true)]);
+            self.frame(vec![primary_button_event(pos, false)])
+        }
+    }
+
+    struct TableHarness {
+        ctx: egui::Context,
+        theme: Theme,
+        files: Vec<PreparedFile>,
+        height: f32,
+        now: f64,
+    }
+
+    impl TableHarness {
+        fn new(files: Vec<PreparedFile>, height: f32) -> Self {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark();
+            theme.apply(&ctx, 1.0);
+            Self {
+                ctx,
+                theme,
+                files,
+                height,
+                now: 0.0,
+            }
+        }
+    }
+
+    impl PrepareInputHarness for TableHarness {
+        fn frame(&mut self, events: Vec<egui::Event>) -> Snapshot {
+            let input = raw_input_at(self.now, events);
+            self.now += TEST_FRAME_DT;
+            table_interaction_probe::reset();
+            let ctx = &self.ctx;
+            let theme = &self.theme;
+            let files = &self.files;
+            let height = self.height;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(960.0);
+                ui.set_max_height(height);
+                let _ = prepare_table(ui, theme, files, None, height);
+            });
+            output.textures_delta.clear();
+            table_interaction_probe::take()
+        }
+    }
+
+    struct RenderHarness {
+        ctx: egui::Context,
+        state: AppState,
+        now: f64,
+    }
+
+    impl RenderHarness {
+        fn new(files: Vec<PreparedFile>) -> Self {
+            let ctx = egui::Context::default();
+            let root = std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-prepare-interaction-{}",
+                std::process::id()
+            ));
+            let mut state = AppState::new(
+                ffmpegfreeui_rs_core::settings::DataPaths::from_root(root),
+                ffmpegfreeui_rs_core::settings::Settings::default(),
+            );
+            state.theme.apply(&ctx, 1.0);
+            state.prepared_files = files;
+            Self {
+                ctx,
+                state,
+                now: 0.0,
+            }
+        }
+    }
+
+    impl PrepareInputHarness for RenderHarness {
+        fn frame(&mut self, events: Vec<egui::Event>) -> Snapshot {
+            let input = raw_input_at(self.now, events);
+            self.now += TEST_FRAME_DT;
+            table_interaction_probe::reset();
+            let ctx = &self.ctx;
+            let state = &mut self.state;
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+            let mut output = ctx.run_ui(input, |ui| render(state, ui, &cmd_tx));
+            output.textures_delta.clear();
+            table_interaction_probe::take()
+        }
+    }
+
+    fn cell_at(snapshot: &Snapshot, row: usize, col: usize) -> CellProbe {
+        snapshot
+            .cells
+            .iter()
+            .find(|cell| cell.row == row && cell.col == col)
+            .cloned()
+            .unwrap_or_else(|| panic!("缺少第 {row} 行第 {col} 列探针：{snapshot:?}"))
+    }
+
+    fn row_at(snapshot: &Snapshot, row: usize) -> RowProbe {
+        snapshot
+            .rows
+            .iter()
+            .find(|probe| probe.row == row)
+            .cloned()
+            .unwrap_or_else(|| panic!("缺少第 {row} 行响应探针：{snapshot:?}"))
+    }
+
+    fn row_bounds(snapshot: &Snapshot, row: usize) -> egui::Rect {
+        let cells: Vec<CellProbe> = snapshot
+            .cells
+            .iter()
+            .filter(|cell| cell.row == row)
+            .cloned()
+            .collect();
+        assert_eq!(cells.len(), 4, "第 {row} 行应有四列：{cells:?}");
+        egui::Rect::from_min_max(cells[0].cell_rect.min, cells[3].cell_rect.max)
+    }
+
+    fn layout_signature(snapshot: &Snapshot) -> Vec<(usize, usize, i32, i32)> {
+        let mut signature: Vec<_> = snapshot
+            .cells
+            .iter()
+            .map(|cell| {
+                (
+                    cell.row,
+                    cell.col,
+                    (cell.cell_rect.top() * 100.0).round() as i32,
+                    (cell.cell_rect.left() * 100.0).round() as i32,
+                )
+            })
+            .collect();
+        signature.sort_unstable();
+        signature
+    }
+
+    fn assert_label_center_target(snapshot: &Snapshot, row: usize, col: usize) -> egui::Pos2 {
+        let cell = cell_at(snapshot, row, col);
+        let pos = cell.label_rect.center();
+        assert!(
+            cell.label_rect.width() > 1.0 && cell.label_rect.height() > 1.0,
+            "第 {col} 列标签应有真实可点击文字区域：{cell:?}"
+        );
+        assert!(cell.label_rect.contains(pos));
+        assert!(cell.cell_rect.contains(pos));
+        assert!(
+            pos.x > cell.cell_rect.left() + 6.0 && pos.x < cell.cell_rect.right() - 2.0,
+            "测试点必须落在文字区而非单元格左右留白：{cell:?}"
+        );
+        pos
+    }
 
     /// 系统原生选择器结果应用：文件去重追加、单选文件夹递归收集。
     #[test]
@@ -1302,8 +1696,120 @@ mod tests {
         }
     }
 
-    /// 3FUI 1200×700 准备页结构：工具条按钮顺序/宽度/间距、表格 10px 侧内边距、
-    /// 列分配（可见 168/auto/99/71 + 右侧 30px 滚动条预留）、底部提示逐字一致。
+    /// 表头内拖分隔线：相邻列一增一减、其余列与总宽不变；释放后「大小」列仍贴
+    /// TableBuilder 实际内容右缘（外框右缘扣除真实纵向滚动条预留），不覆盖滚动槽。
+    #[test]
+    fn prepare_header_drag_resizes_columns_and_last_column_ends_at_right_boundary() {
+        let mut harness = RenderHarness::new(test_prepared_files(4));
+        let reserve = harness
+            .ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let content_right = 1184.0 - reserve;
+        let base = harness.warm(4);
+        let before: Vec<egui::Rect> = (0..4).map(|col| cell_at(&base, 0, col).cell_rect).collect();
+        assert!(
+            (before[3].right() - content_right).abs() <= 1.0,
+            "「大小」列右缘 {:.2} 应贴实际内容右边界 {content_right:.2}（界面右缘 1184 扣滚动条预留 {reserve:.2}），不得覆盖滚动槽（before={before:?}）",
+            before[3].right()
+        );
+
+        let header_height = harness.state.theme.table_header_height;
+        let boundary_x = before[0].right();
+        let y = before[0].top() - header_height * 0.5;
+        let start = egui::pos2(boundary_x, y);
+        let target = egui::pos2(boundary_x + 32.0, y);
+        let _ = harness.frame(vec![egui::Event::PointerMoved(start)]);
+        let _ = harness.frame(vec![primary_button_event(start, true)]);
+        let _ = harness.frame(vec![egui::Event::PointerMoved(target)]);
+        let _ = harness.frame(vec![primary_button_event(target, false)]);
+        let after = harness.warm(2);
+        let widths: Vec<f32> = (0..4)
+            .map(|col| cell_at(&after, 0, col).cell_rect.width())
+            .collect();
+        assert!(
+            (widths[0] - (before[0].width() + 32.0)).abs() <= 1.0,
+            "表头拖动 32px 后文件名列应 {:.2}，实际 {:.2}（列宽={widths:?}）",
+            before[0].width() + 32.0,
+            widths[0]
+        );
+        assert!(
+            (widths[1] - (before[1].width() - 32.0)).abs() <= 1.0,
+            "相邻路径列应吸收 -32px：期望 {:.2}，实际 {:.2}",
+            before[1].width() - 32.0,
+            widths[1]
+        );
+        assert!(
+            (widths[2] - before[2].width()).abs() <= 0.5
+                && (widths[3] - before[3].width()).abs() <= 0.5,
+            "后缀/大小列不参与该边界拖动：{widths:?}"
+        );
+        let right_after: f32 = (0..4)
+            .map(|col| cell_at(&after, 0, col).cell_rect.width())
+            .sum();
+        let right_after = before[0].left() + right_after;
+        assert!(
+            (right_after - content_right).abs() <= 1.0,
+            "拖动后末列右缘 {right_after:.2} 仍应贴实际内容右边界 {content_right:.2}"
+        );
+    }
+
+    /// 长列表真实溢出（出现纵向滚动条）时，末列右缘不得越过表体 inner_rect 进入滚动条
+    /// 占位区；点击最后一列右缘仍应选中该行，不被滚动条截击。
+    #[test]
+    fn prepare_long_list_last_column_does_not_overlap_scrollbar_and_edge_click_selects() {
+        let mut harness = RenderHarness::new(test_prepared_files(40));
+        // 等纵向滚动条显示动画（show_bars_factor）走到 1，inner_rect 收缩到真实滚动槽宽。
+        let base = harness.warm(30);
+        let reserve = harness
+            .ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let content_right = 1184.0 - reserve;
+        let viewport = base.viewport.expect("应记录表体 inner_rect");
+        let max_visible_row = base
+            .cells
+            .iter()
+            .map(|cell| cell.row)
+            .max()
+            .expect("长列表应渲染可见行");
+        assert!(
+            max_visible_row < 39,
+            "40 个文件在 720 高窗口内应真实溢出并显示纵向滚动条（当前最大可见行 {max_visible_row}）"
+        );
+        assert!(
+            (viewport.right() - content_right).abs() <= 1.0,
+            "表体 inner_rect 右缘 {:.2} 应等于实际内容右边界 {content_right:.2}（预留 {reserve:.2}）",
+            viewport.right()
+        );
+        let last_cell = cell_at(&base, 1, 3);
+        assert!(
+            last_cell.cell_rect.right() <= viewport.right() + 0.5,
+            "长列表有滚动条时「大小」列右缘 {:.2} 不得越过表体内容右缘 {:.2} 或覆盖滚动条（reserve={reserve:.2}）",
+            last_cell.cell_rect.right(),
+            viewport.right()
+        );
+        let pos = egui::pos2(
+            last_cell.cell_rect.right() - 2.0,
+            last_cell.cell_rect.center().y,
+        );
+        let release = harness.click_at(pos);
+        assert_eq!(
+            release.outcome.clicked,
+            Some(1),
+            "长列表有滚动条时点击最后一列右缘 {pos:?} 应选中第 1 行：{:?}",
+            release.outcome
+        );
+        assert_eq!(harness.state.prepared_selected, Some(1));
+        assert!(row_at(&release, 1).clicked);
+    }
+
+    /// 3FUI 1200×700 准备页结构：工具条按钮顺序/宽度/间距、表格 10px 左侧内边距、
+    /// 列分配基准（160/弹性路径/101/73，末列贴右边界、无 30px 滚动槽预留），底部提示逐字一致。
     /// 页面内不再有任何「粘贴路径 / 手动输入路径 / 按路径添加」属主控件。
     #[test]
     fn prepare_page_matches_3fui_structure_and_copy() {
@@ -1321,7 +1827,6 @@ mod tests {
         assert_eq!(TOOLBAR_BUTTON_HEIGHT, 30.0);
         assert_eq!(TOOLBAR_HEIGHT, 40.0);
         assert_eq!(TABLE_SIDE_PADDING, 10.0);
-        assert_eq!(TABLE_SCROLLBAR_RESERVE, 30.0);
         assert_eq!(HINT_AREA_HEIGHT, 30.0);
         assert_eq!(TABLE_CELL_PADDING_X, 10);
         assert_eq!(TABLE_CELL_PADDING_RIGHT, 5);
@@ -1335,5 +1840,220 @@ mod tests {
             "可以直接把文件拖进编码队列来开始，如果文件很多或者有其他需求再用这个页面"
         );
         assert_eq!(TABLE_TITLES, ["文件名", "路径", "大写后缀", "大小"]);
+    }
+
+    #[test]
+    fn label_clicks_on_each_column_select_row_and_keep_keyboard_focus() {
+        for col in 0..4 {
+            let mut harness = RenderHarness::new(test_prepared_files(6));
+            let base = harness.warm(4);
+            let pos = assert_label_center_target(&base, 1, col);
+
+            let release = harness.click_at(pos);
+            assert_eq!(
+                release.outcome.clicked,
+                Some(1),
+                "点击第 {col} 列文字中心应选中第 1 行：{:?}",
+                release.outcome
+            );
+            assert_eq!(release.outcome.double_clicked, None);
+            assert_eq!(
+                harness.state.prepared_selected,
+                Some(1),
+                "第 {col} 列文字单击后 prepared_selected 应更新"
+            );
+            let probe = row_at(&release, 1);
+            assert!(probe.clicked, "第 {col} 列文字单击应命中行响应");
+            assert!(!probe.double_clicked);
+            assert_eq!(
+                harness.ctx.memory(|memory| memory.focused()),
+                Some(probe.response_id),
+                "第 {col} 列文字单击后焦点应落到行响应"
+            );
+
+            let moved = harness.frame(vec![arrow_down_event()]);
+            assert_eq!(
+                moved.outcome.keyboard_move,
+                Some(2),
+                "第 {col} 列文字单击后 ↓ 应移到下一行"
+            );
+            assert_eq!(moved.outcome.clicked, None);
+            assert_eq!(harness.state.prepared_selected, Some(2));
+        }
+    }
+
+    #[test]
+    fn label_double_clicks_on_each_column_activate_row() {
+        for col in 0..4 {
+            let mut harness = RenderHarness::new(test_prepared_files(4));
+            let base = harness.warm(4);
+            let pos = assert_label_center_target(&base, 1, col);
+
+            let release = harness.double_click_at(pos);
+            assert_eq!(
+                release.outcome.double_clicked,
+                Some(1),
+                "双击第 {col} 列文字中心应激活第 1 行：{:?}",
+                release.outcome
+            );
+            assert_eq!(
+                release.outcome.clicked, None,
+                "双击应走 double_clicked 分支"
+            );
+            assert_eq!(harness.state.prepared_selected, Some(1));
+            let probe = row_at(&release, 1);
+            assert!(probe.double_clicked);
+        }
+    }
+
+    #[test]
+    fn blank_cell_clicks_on_each_column_and_side_remain_selection_control() {
+        for col in 0..4 {
+            for (side, on_right) in [("左内边距", false), ("右内边距", true)] {
+                let mut harness = RenderHarness::new(test_prepared_files(4));
+                let base = harness.warm(4);
+                let cell = cell_at(&base, 1, col);
+                let x = if on_right {
+                    cell.cell_rect.right() - 2.0
+                } else {
+                    cell.cell_rect.left() + 2.0
+                };
+                let pos = egui::pos2(x, cell.cell_rect.center().y);
+                assert!(
+                    !cell.label_rect.contains(pos),
+                    "第 {col} 列{side}对照点应落在 Label 外：{cell:?}"
+                );
+
+                let release = harness.click_at(pos);
+                assert_eq!(
+                    release.outcome.clicked,
+                    Some(1),
+                    "第 {col} 列{side}留白应作为选中对照"
+                );
+                assert_eq!(release.outcome.double_clicked, None);
+                assert_eq!(harness.state.prepared_selected, Some(1));
+                assert!(row_at(&release, 1).clicked);
+            }
+        }
+    }
+
+    #[test]
+    fn row_boundaries_and_exact_shared_edge_select_expected_row() {
+        for (case_name, anchor_row, edge, offset, expected) in [
+            ("行 1 上边界内侧", 1usize, 0u8, 0.25f32, 1usize),
+            ("行 1 下边界内侧", 1, 1, -0.25, 1),
+            ("行 1 下边界外侧 0.25px", 1, 1, 0.25, 2),
+            ("行 1/2 精确共享边", 2, 0, 0.0, 2),
+        ] {
+            let mut harness = TableHarness::new(test_prepared_files(12), 240.0);
+            let base = harness.warm(4);
+            let union = row_bounds(&base, 1);
+            let response = row_at(&base, 1);
+            assert!(
+                (union.top() - response.rect.top()).abs() < 0.51
+                    && (union.bottom() - response.rect.bottom()).abs() < 0.51,
+                "行响应纵向范围应与四列一致：union={union:?} response={:?}",
+                response.rect
+            );
+
+            let bounds = row_bounds(&base, anchor_row);
+            let y = if edge == 0 {
+                bounds.top() + offset
+            } else {
+                bounds.bottom() + offset
+            };
+            let cell = cell_at(&base, 1, 0);
+            let pos = egui::pos2(cell.cell_rect.left() + 2.0, y);
+            assert!(!cell.label_rect.contains(pos));
+
+            let release = harness.click_at(pos);
+            assert_eq!(
+                release.outcome.clicked,
+                Some(expected),
+                "{case_name} 应选中第 {expected} 行：{:?}",
+                release.outcome
+            );
+            assert_eq!(release.outcome.double_clicked, None);
+            assert!(row_at(&release, expected).clicked);
+        }
+    }
+
+    #[test]
+    fn label_clicks_select_visible_rows_after_scrolling() {
+        let mut harness = TableHarness::new(test_prepared_files(40), 240.0);
+        let base = harness.warm(4);
+        let viewport = base.viewport.expect("应记录表体视口");
+        let first_before = base.cells.iter().map(|cell| cell.row).min().unwrap();
+        assert_eq!(first_before, 0);
+        let row_height = cell_at(&base, 1, 0).cell_rect.height();
+        assert!(row_height > 1.0);
+
+        let _ = harness.frame(vec![
+            egui::Event::PointerMoved(viewport.center()),
+            wheel_down_event(-row_height * 5.0),
+        ]);
+        let mut previous = None;
+        let mut settled = None;
+        for _ in 0..120 {
+            let snapshot = harness.frame(vec![egui::Event::PointerMoved(viewport.center())]);
+            let signature = layout_signature(&snapshot);
+            let first_row = snapshot
+                .cells
+                .iter()
+                .map(|cell| cell.row)
+                .min()
+                .unwrap_or(usize::MAX);
+            if first_row > 0 && previous.as_ref() == Some(&signature) {
+                settled = Some(snapshot);
+                break;
+            }
+            previous = Some(signature);
+        }
+        let settled = settled.expect("滚轮后表体应在新位置稳定");
+        let first_after = settled.cells.iter().map(|cell| cell.row).min().unwrap();
+        assert!(first_after > 0, "滚轮后首条可见行应下移");
+        let viewport = settled.viewport.expect("稳定帧应记录表体视口");
+        let mut full_rows: Vec<usize> = settled
+            .cells
+            .iter()
+            .filter(|cell| cell.col == 0)
+            .filter_map(|cell| {
+                let bounds = row_bounds(&settled, cell.row);
+                (bounds.top() >= viewport.top() + 1.0 && bounds.bottom() <= viewport.bottom() - 1.0)
+                    .then_some(cell.row)
+            })
+            .collect();
+        full_rows.sort_unstable();
+        full_rows.dedup();
+        let target = *full_rows
+            .get(full_rows.len() / 2)
+            .expect("滚动后应有完整可见行");
+        assert!(target > first_before);
+
+        for col in 0..4 {
+            let pos = assert_label_center_target(&settled, target, col);
+            let release = harness.click_at(pos);
+            assert_eq!(
+                release.outcome.clicked,
+                Some(target),
+                "滚动后点击第 {col} 列文字中心应选中当前可见第 {target} 行：{:?}",
+                release.outcome
+            );
+            assert_eq!(release.outcome.double_clicked, None);
+            assert!(row_at(&release, target).clicked);
+            for _ in 0..20 {
+                let _ = harness.frame(vec![egui::Event::PointerMoved(pos)]);
+            }
+        }
+
+        let blank_cell = cell_at(&settled, target, 0);
+        let blank = egui::pos2(
+            blank_cell.cell_rect.left() + 2.0,
+            blank_cell.cell_rect.center().y,
+        );
+        assert!(!blank_cell.label_rect.contains(blank));
+        let release = harness.click_at(blank);
+        assert_eq!(release.outcome.clicked, Some(target));
+        assert_eq!(release.outcome.double_clicked, None);
     }
 }

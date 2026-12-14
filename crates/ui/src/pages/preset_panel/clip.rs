@@ -62,11 +62,7 @@ const NOTE_DECODE: &str = "仅限快速响应的精简，其他模式无效";
 
 /// 渲染一段「标题 + 小号说明」（3FUI `HCL_*` 分组标题的等价形式）。
 fn group_heading(ui: &mut egui::Ui, title: &str, note: &str) {
-    let theme = crate::theme::current(ui.ctx());
-    let _ = widgets::param_group_title(ui, title);
-    if !note.is_empty() {
-        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
-    }
+    let _ = widgets::inline_title_description(ui, title, note);
 }
 
 /// 剪辑模式下拉：首项空字符串显示为空白行，未选择时显示 3FUI 水印文本。
@@ -117,12 +113,10 @@ fn clip_method_combo(ui: &mut egui::Ui, current: &mut EditMethod) -> bool {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-clip", |ui| {
-        widgets::param_page_title(ui, "剪辑区间", "");
-
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_CLIP_MODE, NOTE_CLIP_MODE);
-            widgets::wrapped_label(ui, NOTE_RECODE, theme.text_secondary, theme.font_small);
-            ui.add_space(6.0);
+            widgets::wrapped_label(ui, NOTE_RECODE, theme.running, theme.font_body);
+            ui.add_space(4.0);
             // 3FUI `Panel2`：42 高行内放 500 宽剪辑模式下拉。
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), theme.row_height),
@@ -134,12 +128,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 },
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_TIME_POINT, NOTE_TIME_FORMAT);
             widgets::wrapped_label(ui, NOTE_ONE_POINT, theme.text_secondary, theme.font_small);
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
                     ui.label("入点");
@@ -158,11 +152,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_DECODE, NOTE_DECODE);
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let options: Vec<String> = DECODE_SECONDS_OPTIONS
                 .iter()
                 .map(|value| (*value).to_owned())
@@ -248,7 +242,7 @@ mod tests {
     /// Panel1 的向前解码秒数下拉 100 宽；时间点两列在向前解码之上。
     #[test]
     fn clip_control_widths_and_row_alignment_match_designer() {
-        use crate::layout_probe::{ProbeSession, KIND_EDITABLE_COMBO, KIND_TEXT_FIELD};
+        use crate::layout_probe::{KIND_EDITABLE_COMBO, KIND_TEXT_FIELD, ProbeSession};
         use crate::state::{Page, ParamPage};
 
         let session = ProbeSession::new(1.0);

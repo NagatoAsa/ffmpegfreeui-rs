@@ -262,13 +262,13 @@ fn normalize_codec(codec_name: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    let head = value
+
+    value
         .split([' ', '(', ','])
         .next()
         .unwrap_or(value)
         .trim()
-        .to_ascii_lowercase();
-    head
+        .to_ascii_lowercase()
 }
 
 /// 视频编码器 → 推荐输出扩展名（VB 抽流 `流扩展名映射` 视频部分）。

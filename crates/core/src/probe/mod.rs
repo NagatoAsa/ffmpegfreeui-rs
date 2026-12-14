@@ -23,9 +23,9 @@ pub mod commands;
 pub mod streams;
 
 pub use streams::{
-    build_selection, format_audio_item, format_stream_item, format_subtitle_item,
-    format_video_item, parse_ffprobe_stream_output, parse_selection, StreamKind, StreamParseError,
-    StreamSelectorData,
+    StreamKind, StreamParseError, StreamSelectorData, build_selection, format_audio_item,
+    format_stream_item, format_subtitle_item, format_video_item, parse_ffprobe_stream_output,
+    parse_selection,
 };
 
 // ---------------------------------------------------------------------------

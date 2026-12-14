@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn layout_is_switch_then_wide_method_combo_then_four_sliders() {
         // Designer：总开关 → MCB_滤镜选择(Fill)→ 参数1..4（标签在上、滑块满宽）。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         switch_method(&mut preset, DebandMethod::DebandStandard);
         let summary = tests_support::summary(&tests_support::trace(

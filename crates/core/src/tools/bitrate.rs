@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::Path;
 
-use crate::probe::{parse_packets_compact, MediaInfo, PacketInfo};
+use crate::probe::{MediaInfo, PacketInfo, parse_packets_compact};
 
 use super::{ToolCommand, ToolError, ToolProgram};
 
@@ -385,10 +385,10 @@ pub fn default_selection(media: &MediaInfo) -> Vec<i32> {
     if let Some(video) = media.primary_video() {
         selected.push(video.index);
     }
-    if let Some(audio) = media.audio_streams().next() {
-        if !selected.contains(&audio.index) {
-            selected.push(audio.index);
-        }
+    if let Some(audio) = media.audio_streams().next()
+        && !selected.contains(&audio.index)
+    {
+        selected.push(audio.index);
     }
     selected
 }
@@ -649,11 +649,7 @@ fn packet_origin(
 }
 
 fn finite_or_zero(value: f64) -> f64 {
-    if value.is_finite() {
-        value
-    } else {
-        0.0
-    }
+    if value.is_finite() { value } else { 0.0 }
 }
 
 #[cfg(test)]

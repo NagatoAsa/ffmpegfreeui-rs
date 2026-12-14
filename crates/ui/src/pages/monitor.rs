@@ -24,8 +24,8 @@ use eframe::egui;
 
 use ffmpegfreeui_rs_platform::gpu::{EngineKind, EngineUsage};
 use ffmpegfreeui_rs_platform::monitor::{
-    detect_cpu_groups, detect_gpus, CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot,
-    SystemSample,
+    CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, SystemSample, detect_cpu_groups,
+    detect_gpus,
 };
 
 use crate::events::UiCommand;
@@ -44,8 +44,7 @@ const CPU_GROUP_ALL: &str = "全部核心";
 /// 本项目内置 GPU 数据源名称。
 const GPU_SOURCE_BUILTIN: &str = "内置监控";
 /// 内置 GPU 数据源说明（Windows 原生 / Linux 旧路径）。
-const GPU_SOURCE_BUILTIN_TOOLTIP: &str =
-    "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA NVML .so / AMD sysfs / Intel i915+xe fdinfo+rc6，无子进程）";
+const GPU_SOURCE_BUILTIN_TOOLTIP: &str = "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA NVML .so / AMD sysfs / Intel i915+xe fdinfo+rc6，无子进程）";
 /// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
 const SOURCE_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -651,23 +650,23 @@ fn draw_core_cell(
         egui::pos2(rect.max.x - 8.0, rect.max.y - 8.0),
     );
     painter.rect_filled(chart, egui::CornerRadius::same(3), theme.chart_bg);
-    if let Some(history) = history {
-        if history.len() >= 2 {
-            let points: Vec<egui::Pos2> = history
-                .iter()
-                .enumerate()
-                .map(|(point_index, value)| {
-                    let x = chart.min.x
-                        + chart.width() * point_index as f32 / (history.len().max(2) - 1) as f32;
-                    let y = chart.max.y - chart.height() * (*value as f32 / 100.0).clamp(0.0, 1.0);
-                    egui::pos2(x, y)
-                })
-                .collect();
-            painter.add(egui::Shape::line(
-                points,
-                egui::Stroke::new(1.2, color.gamma_multiply(0.9)),
-            ));
-        }
+    if let Some(history) = history
+        && history.len() >= 2
+    {
+        let points: Vec<egui::Pos2> = history
+            .iter()
+            .enumerate()
+            .map(|(point_index, value)| {
+                let x = chart.min.x
+                    + chart.width() * point_index as f32 / (history.len().max(2) - 1) as f32;
+                let y = chart.max.y - chart.height() * (*value as f32 / 100.0).clamp(0.0, 1.0);
+                egui::pos2(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.2, color.gamma_multiply(0.9)),
+        ));
     }
     if response.hovered() {
         painter.text(

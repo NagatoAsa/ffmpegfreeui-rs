@@ -91,11 +91,12 @@ pub fn save_window(root: &Path, size: (f32, f32), pos: Option<(f32, f32)>) -> st
     let mut map = load_raw(root).unwrap_or_default();
     map.insert("window_w".to_owned(), Value::from(f64::from(w)));
     map.insert("window_h".to_owned(), Value::from(f64::from(h)));
-    if let Some((x, y)) = pos {
-        if x.is_finite() && y.is_finite() {
-            map.insert("window_x".to_owned(), Value::from(f64::from(x)));
-            map.insert("window_y".to_owned(), Value::from(f64::from(y)));
-        }
+    if let Some((x, y)) = pos
+        && x.is_finite()
+        && y.is_finite()
+    {
+        map.insert("window_x".to_owned(), Value::from(f64::from(x)));
+        map.insert("window_y".to_owned(), Value::from(f64::from(y)));
     }
     write_object(root, &map)
 }

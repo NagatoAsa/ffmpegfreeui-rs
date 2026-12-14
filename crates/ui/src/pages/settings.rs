@@ -19,22 +19,22 @@
 //!
 //! 说明：主题模式三档（跟随系统/浅色/深色）。
 
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::settings::{
-    CustomVideoEncoder, FailedOutputDelete, LinuxBackend, PanelResetOnReturn, Settings,
-    SystemStateWhileRunning, TaskNameObfuscation, ThemeMode, WindowChromeMode,
+    CustomVideoEncoder, FailedOutputDelete, LinuxBackend, PanelResetOnReturn,
     QUEUE_LOG_KEEP_OPTIONS, QUEUE_PROGRESS_LOG_KEEP_OPTIONS, QUEUE_REFRESH_INTERVAL_OPTIONS_MS,
+    Settings, SystemStateWhileRunning, TaskNameObfuscation, ThemeMode, WindowChromeMode,
 };
 
 use crate::events::{NotificationLevel, UiCommand};
 use crate::pages::queue::QueueBridge;
 use crate::pages::{sub_nav, sub_nav_panel};
-use crate::state::{AppState, SettingsPage, SETTINGS_NAV};
-use crate::theme::{sanitize_scale, Theme};
+use crate::state::{AppState, SETTINGS_NAV, SettingsPage};
+use crate::theme::{Theme, sanitize_scale};
 use crate::widgets::{self, ListAction, RowLabel};
 
 /// 改动后自动保存的静默期（秒）。
@@ -2112,7 +2112,7 @@ mod tests {
     /// 全局字体 300、界面主题 300、性能调度文本 200/100、功能设定下拉 200、42 高行距。
     #[test]
     fn settings_control_widths_and_row_pitch_match_3fui_designer() {
-        use crate::layout_probe::{ProbeSession, KIND_LABELED_ROW, KIND_TEXT_FIELD};
+        use crate::layout_probe::{KIND_LABELED_ROW, KIND_TEXT_FIELD, ProbeSession};
         use crate::state::Page;
 
         let session = ProbeSession::new(1.0);
@@ -2371,10 +2371,10 @@ mod tests {
                     show(&mut state, ui, &cmd_tx);
                 });
                 output.textures_delta.clear();
-                if frame > 0 {
-                    if let Some(id) = ctx.memory(|memory| memory.focused()) {
-                        focused.insert(id);
-                    }
+                if frame > 0
+                    && let Some(id) = ctx.memory(|memory| memory.focused())
+                {
+                    focused.insert(id);
                 }
             }
             assert!(

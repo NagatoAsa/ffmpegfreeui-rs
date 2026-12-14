@@ -14,9 +14,9 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -481,12 +481,12 @@ impl ChildHandle {
         // 因此先清除该限制再关闭句柄，让子进程树在宿主退出后继续运行（断开态恢复的前提）；
         // 取消失败时保留泄漏句柄（退化为原行为：退出时子树被终止）。
         #[cfg(windows)]
-        if let Some(job) = self.job.take() {
-            if !win::detach_job(job) {
-                eprintln!(
-                    "[ffmpegfreeui-rs][警告] 解除 Job 的 KILL_ON_JOB_CLOSE 失败，宿主退出时子进程可能被终止"
-                );
-            }
+        if let Some(job) = self.job.take()
+            && !win::detach_job(job)
+        {
+            eprintln!(
+                "[ffmpegfreeui-rs][警告] 解除 Job 的 KILL_ON_JOB_CLOSE 失败，宿主退出时子进程可能被终止"
+            );
         }
         self.reader_stop.store(true, Ordering::SeqCst);
         for thread in [self.stdout_thread.take(), self.stderr_thread.take()]
@@ -1054,9 +1054,9 @@ where
 mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_AFFINITY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
@@ -1265,8 +1265,8 @@ mod win {
     ) -> Result<(), ffmpegfreeui_rs_core::queue::ProcessAffinityError> {
         use ffmpegfreeui_rs_core::queue::ProcessAffinityError;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, SetProcessAffinityMask, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SET_INFORMATION,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+            SetProcessAffinityMask,
         };
 
         // SAFETY: 标准 Win32 调用；句柄在函数内关闭，失败时用 errno 构造错误。
@@ -1438,7 +1438,7 @@ mod win {
 pub fn process_tree_pids(root: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
@@ -1494,7 +1494,7 @@ pub fn process_tree_pids(root: u32) -> Vec<u32> {
 fn process_thread_ids(pids: &[u32]) -> Option<Vec<u32>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
 
     // SAFETY: 标准 Toolhelp 快照调用；失败时没有可操作的线程。
@@ -1548,7 +1548,7 @@ fn process_exists(pid: u32) -> bool {
 fn terminate_single_process(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
 
     // SAFETY: 标准 Win32 调用；失败（进程已退出/无权限）时忽略。
@@ -1783,7 +1783,7 @@ where
                 applied,
                 rollback: Vec::new(),
                 note: None,
-            })
+            });
         }
         TreeStepOutcome::Failed(message) => {
             return Err(TreeOperationError {
@@ -1792,7 +1792,7 @@ where
                 applied,
                 rollback: Vec::new(),
                 note: None,
-            })
+            });
         }
     }
     let (desc_applied, descendants, stable) = stabilize_descendants(root, enumerate, &mut suspend);
@@ -2151,7 +2151,7 @@ fn windows_boot_time_ticks() -> Option<i64> {
 #[cfg(windows)]
 fn system_time_of_day_boot_ticks() -> Option<i64> {
     #[link(name = "ntdll")]
-    extern "system" {
+    unsafe extern "system" {
         fn NtQuerySystemInformation(
             system_information_class: u32,
             system_information: *mut core::ffi::c_void,
@@ -2463,8 +2463,8 @@ mod linux_affinity_tests {
 #[cfg(test)]
 mod tree_and_affinity_verdict_tests {
     use super::{
-        affinity_readback_verdict, classify_affinity_readback, stabilize_resume_tree,
-        stabilize_suspend_tree, AffinityReadbackState, TreeStepOutcome,
+        AffinityReadbackState, TreeStepOutcome, affinity_readback_verdict,
+        classify_affinity_readback, stabilize_resume_tree, stabilize_suspend_tree,
     };
     use std::cell::RefCell;
 

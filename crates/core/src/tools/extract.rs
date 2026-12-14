@@ -18,7 +18,7 @@ use std::path::Path;
 use crate::encoder::container;
 use crate::probe::{MediaInfo, StreamInfo};
 
-use super::{file_stem, path_arg, ToolCommand, ToolError, ToolProgram};
+use super::{ToolCommand, ToolError, ToolProgram, file_stem, path_arg};
 
 /// 抽流类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,10 +218,10 @@ pub fn suggest_attachment_extension(stream: &StreamInfo) -> String {
             }
         }
     }
-    if let Some(mimetype) = &stream.attachment_mimetype {
-        if let Some(extension) = container::attachment_ext_for_mime(mimetype) {
-            return extension.to_string();
-        }
+    if let Some(mimetype) = &stream.attachment_mimetype
+        && let Some(extension) = container::attachment_ext_for_mime(mimetype)
+    {
+        return extension.to_string();
     }
     "bin".to_string()
 }
@@ -231,20 +231,20 @@ pub fn suggest_attachment_extension(stream: &StreamInfo) -> String {
 /// 普通流：`源_类型短名{类型序号}_{编码器}.扩展名`，例如 `sample_a0_aac.aac`；
 /// 附件优先使用原文件名（无扩展名时补建议扩展名）。
 pub fn suggest_output_name(source: &Path, target: &ExtractTarget) -> String {
-    if target.kind() == ExtractKind::Attachment {
-        if let Some(filename) = &target.stream.attachment_filename {
-            let name = sanitize_file_name(
-                filename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(filename.as_str()),
-            );
-            if !name.is_empty() {
-                if std::path::Path::new(&name).extension().is_none() {
-                    return format!("{name}.{}", suggest_extension(&target.stream));
-                }
-                return name;
+    if target.kind() == ExtractKind::Attachment
+        && let Some(filename) = &target.stream.attachment_filename
+    {
+        let name = sanitize_file_name(
+            filename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(filename.as_str()),
+        );
+        if !name.is_empty() {
+            if std::path::Path::new(&name).extension().is_none() {
+                return format!("{name}.{}", suggest_extension(&target.stream));
             }
+            return name;
         }
     }
     let stem = sanitize_file_name(&file_stem(source));

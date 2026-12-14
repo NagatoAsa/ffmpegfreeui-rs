@@ -733,20 +733,22 @@ mod tests {
 
         // 与用户数据目录/截图互斥：给出明确中文错误
         let cli = parse(&["--self-test", "/tmp/self-test", "--data-dir", "/tmp/data"]);
-        assert!(cli
-            .self_test_directory()
-            .expect_err("应拒绝 --data-dir 冲突")
-            .contains("--data-dir"));
+        assert!(
+            cli.self_test_directory()
+                .expect_err("应拒绝 --data-dir 冲突")
+                .contains("--data-dir")
+        );
         let cli = parse(&[
             "--self-test",
             "/tmp/self-test",
             "--screenshot",
             "/tmp/a.png",
         ]);
-        assert!(cli
-            .self_test_directory()
-            .expect_err("应拒绝 --screenshot 冲突")
-            .contains("--screenshot"));
+        assert!(
+            cli.self_test_directory()
+                .expect_err("应拒绝 --screenshot 冲突")
+                .contains("--screenshot")
+        );
         // 未指定时 Ok(None)
         assert_eq!(parse(&[]).self_test_directory().expect("无自检"), None);
     }
@@ -1157,10 +1159,12 @@ mod tests {
     #[test]
     fn ffmpeg_path_overrides_validate_executable_paths() {
         // 未提供任何覆盖 → 全部 None（保持设置原值）。
-        assert!(parse(&[])
-            .ffmpeg_path_overrides()
-            .expect("无覆盖")
-            .is_empty());
+        assert!(
+            parse(&[])
+                .ffmpeg_path_overrides()
+                .expect("无覆盖")
+                .is_empty()
+        );
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

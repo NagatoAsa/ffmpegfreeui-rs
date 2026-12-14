@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use ffmpegfreeui_rs_core::queue::log::{
-    classify_line, highlight_spans, is_error_output, is_warning_output, ColorSpan, LineKind,
-    LogBuffer, LogCategory, LogMode, TokenKind,
+    ColorSpan, LineKind, LogBuffer, LogCategory, LogMode, TokenKind, classify_line,
+    highlight_spans, is_error_output, is_warning_output,
 };
 
 /// 判断某片段是否等于给定文本（辅助断言）。
@@ -93,10 +93,12 @@ fn truncation_keeps_nonprogress_entries() {
     // 9 条中上限 3：删除 4 条进度，剩 5 条系统消息（全部非进度，全部保留）。
     assert_eq!(buffer.len(), 5);
     assert_eq!(buffer.progress_count(), 0);
-    assert!(buffer
-        .entries
-        .iter()
-        .all(|entry| entry.category == LogCategory::System));
+    assert!(
+        buffer
+            .entries
+            .iter()
+            .all(|entry| entry.category == LogCategory::System)
+    );
     assert!(buffer.structure_version > structure_before);
     assert_eq!(
         buffer.entries.front().expect("有日志").text,
@@ -114,12 +116,14 @@ fn truncation_keeps_nonprogress_entries() {
     }
     assert_eq!(buffer.len(), 3);
     assert_eq!(buffer.progress_count(), 3);
-    assert!(buffer
-        .entries
-        .back()
-        .expect("有日志")
-        .text
-        .contains("frame= 4"));
+    assert!(
+        buffer
+            .entries
+            .back()
+            .expect("有日志")
+            .text
+            .contains("frame= 4")
+    );
     assert_eq!(buffer.structure_version, 2, "两次裁剪 → 结构版本 +2");
 }
 
@@ -185,10 +189,12 @@ fn snapshot_modes_filter_correctly() {
     // 当前阶段：最近一次追加所属阶段 = 二次编码 1/2。
     let current = buffer.snapshot(LogMode::CurrentStage);
     assert_eq!(current.entries.len(), 3);
-    assert!(current
-        .entries
-        .iter()
-        .all(|entry| entry.stage == "二次编码 1/2"));
+    assert!(
+        current
+            .entries
+            .iter()
+            .all(|entry| entry.stage == "二次编码 1/2")
+    );
 
     // 显式指定阶段：All 模式忽略阶段参数（与 3FUI 筛选逻辑一致）。
     assert_eq!(
@@ -217,13 +223,17 @@ fn snapshot_modes_filter_correctly() {
     let snapshot = buffer.snapshot(LogMode::All);
     assert_eq!(snapshot.version, buffer.version);
     assert_eq!(snapshot.structure_version, buffer.structure_version);
-    assert!(buffer
-        .text_for(LogMode::ErrorsOnly)
-        .contains("not supported"));
+    assert!(
+        buffer
+            .text_for(LogMode::ErrorsOnly)
+            .contains("not supported")
+    );
     assert!(!buffer.text_for(LogMode::NonProgress).contains("frame="));
-    assert!(buffer
-        .text_for(LogMode::NonProgress)
-        .contains("[ffmpegfreeui-rs] 任务开始"));
+    assert!(
+        buffer
+            .text_for(LogMode::NonProgress)
+            .contains("[ffmpegfreeui-rs] 任务开始")
+    );
 
     // 队列页底部日志行取最近一条非进度日志。
     assert_eq!(

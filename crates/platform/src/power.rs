@@ -218,7 +218,7 @@ fn start_inhibitor(_mode: PowerMode) -> Result<Option<Child>, String> {
 #[cfg(windows)]
 fn apply_windows(mode: PowerMode) -> Result<(), String> {
     use windows_sys::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
 
     let flags = match mode {
@@ -292,15 +292,21 @@ mod tests {
         let mut state = PowerState::new();
         let calls = Cell::new(0);
         let mut spawn = counting_spawner(&calls, Ok(()));
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
         assert_eq!(calls.get(), 1, "同一模式重复请求不得重复启动 inhibitor");
         assert_eq!(state.mode, PowerMode::PreventSleep);
         assert!(state.last_error.is_none());
@@ -311,12 +317,16 @@ mod tests {
         let mut state = PowerState::new();
         let calls = Cell::new(0);
         let mut spawn = counting_spawner(&calls, Ok(()));
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
-        assert!(state
-            .transition(PowerMode::PreventDisplaySleep, &mut spawn)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
+        assert!(
+            state
+                .transition(PowerMode::PreventDisplaySleep, &mut spawn)
+                .is_ok()
+        );
         assert_eq!(calls.get(), 2, "模式变化应重新启动 inhibitor");
         assert_eq!(state.mode, PowerMode::PreventDisplaySleep);
         // 回到默认：不启动新进程，状态清空。
@@ -336,16 +346,20 @@ mod tests {
         assert_eq!(first, Err("模拟失败".to_owned()));
         assert_eq!(calls.get(), 1);
         // 失败后保持降级：同模式重复请求不重试、不再报错（平台层幂等）。
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
         assert_eq!(calls.get(), 1, "启动失败后同模式不得重复尝试");
         assert_eq!(state.last_error.as_deref(), Some("模拟失败"));
         // 模式变化后允许重新尝试，并清除旧错误。
         let mut ok = counting_spawner(&calls, Ok(()));
-        assert!(state
-            .transition(PowerMode::PreventDisplaySleep, &mut ok)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventDisplaySleep, &mut ok)
+                .is_ok()
+        );
         assert_eq!(calls.get(), 2);
         assert!(state.last_error.is_none());
     }
@@ -364,9 +378,11 @@ mod tests {
                 .map(Some)
                 .map_err(|error| error.to_string())
         };
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut dying)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut dying)
+                .is_ok()
+        );
         assert_eq!(calls.get(), 1);
         // 等待子进程退出，再发同模式请求 → 应重新拉起。
         let mut respawned = false;
@@ -396,9 +412,11 @@ mod tests {
                 .map(Some)
                 .map_err(|error| error.to_string())
         };
-        assert!(state
-            .transition(PowerMode::PreventSleep, &mut spawn)
-            .is_ok());
+        assert!(
+            state
+                .transition(PowerMode::PreventSleep, &mut spawn)
+                .is_ok()
+        );
         let pid = state.child.as_ref().expect("应有 inhibitor 子进程").id();
         assert!(state.last_error.is_none());
         state.release();

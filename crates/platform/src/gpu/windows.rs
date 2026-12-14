@@ -18,22 +18,21 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY,
-    PDH_MORE_DATA,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
+use windows::core::PCWSTR;
 
 use super::nvml::Nvml;
 use super::{
-    process_engine_utilization, EngineKind, EngineUsage, GpuAdapterId, GpuAdapterInfo, GpuReading,
-    GpuVendor, Metric,
+    EngineKind, EngineUsage, GpuAdapterId, GpuAdapterInfo, GpuReading, GpuVendor, Metric,
+    process_engine_utilization,
 };
 
 // ---------------------------------------------------------------------------
@@ -877,10 +876,10 @@ fn build_reading(
             power_watts = Metric::Known(value);
         }
         // PDH 是利用率主口径；NVML 只在 PDH 拿不到时补位。
-        if !utilization.is_known() {
-            if let Some(value) = metrics.utilization_percent {
-                utilization = Metric::Known(value);
-            }
+        if !utilization.is_known()
+            && let Some(value) = metrics.utilization_percent
+        {
+            utilization = Metric::Known(value);
         }
         // NVIDIA 下 NVML 的 used/total 比 PDH 的 Dedicated Usage 更准，成功时优先。
         if let (Some(used), Some(total)) = (metrics.memory_used, metrics.memory_total) {

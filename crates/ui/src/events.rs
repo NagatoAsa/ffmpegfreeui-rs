@@ -822,9 +822,11 @@ mod tests {
             "任务",
             Some("-c:v:0 av1_qsv -global_quality:v:0 25\nInvalid argument"),
         );
-        assert!(!encoder_name_only
-            .message
-            .contains("硬件编码/解码器初始化失败"));
+        assert!(
+            !encoder_name_only
+                .message
+                .contains("硬件编码/解码器初始化失败")
+        );
     }
 
     #[test]

@@ -25,6 +25,9 @@ use ffmpegfreeui_rs_core::settings::LinuxBackend;
 use ffmpegfreeui_rs_platform::ffmpeg;
 use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
 use ffmpegfreeui_rs_platform::power::{self, PowerMode};
+#[cfg(target_os = "linux")]
+use ffmpegfreeui_rs_platform::window_env::LinuxWindowBackend;
+use ffmpegfreeui_rs_platform::window_env::{PreparedWindowBackend, prepare_window_backend};
 
 use crate::background::Background;
 use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
@@ -36,9 +39,6 @@ use crate::widgets;
 
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
 const WINDOW_CHROME_ENV: &str = "FFMPEGFREEUI_RS_WINDOW_CHROME";
-/// Linux 窗口后端环境变量（`auto` / `wayland` / `x11`，优先于设置；重启生效）。
-#[cfg(target_os = "linux")]
-const LINUX_BACKEND_ENV: &str = "FFMPEGFREEUI_RS_BACKEND";
 /// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
 const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
 /// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661。
@@ -99,6 +99,34 @@ pub fn run_app_with_session_options(
     fullscreen: bool,
     path_overrides: FfmpegPathOverrides,
 ) -> eframe::Result<()> {
+    let configured_backend = DataPaths::from_root(data_dir.clone())
+        .load_or_default()
+        .ui
+        .linux_backend;
+    let prepared_window_backend = prepare_window_backend(configured_backend);
+    run_app_with_prepared_session_options(
+        data_dir,
+        screenshot,
+        page,
+        fullscreen,
+        path_overrides,
+        prepared_window_backend,
+    )
+}
+
+/// 启动 UI（使用进程主线程在任何线程创建前已解析并准备好的窗口后端选择）。
+///
+/// `prepared_window_backend` 由 [`prepare_window_backend`] 在进程启动早期生成；
+/// 本函数只消费结果，不修改进程环境；Linux 的 X11 强制通过 eframe/winit 的
+/// `event_loop_builder` 调用 `with_x11()` 完成。
+pub fn run_app_with_prepared_session_options(
+    data_dir: PathBuf,
+    screenshot: Option<PathBuf>,
+    page: Option<String>,
+    fullscreen: bool,
+    path_overrides: FfmpegPathOverrides,
+    prepared_window_backend: PreparedWindowBackend,
+) -> eframe::Result<()> {
     // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按 3FUI 客户区 1184×661。
     let screenshot_mode = screenshot.is_some();
     let inner_size = if screenshot_mode {
@@ -114,41 +142,31 @@ pub fn run_app_with_session_options(
         DEFAULT_INNER_SIZE
     };
 
-    // 窗口装饰/后端必须在创建窗口前决定：读取设置 + 环境变量覆盖 + 会话类型探测。
     let paths = DataPaths::from_root(data_dir.clone());
     let startup_settings = paths.load_or_default();
-    // Linux 后端：Wayland 原生的 winit 0.30 后端不实现文件拖放；
-    // 选择 X11 时清掉 WAYLAND_DISPLAY，让 winit 走 XWayland（支持拖拽）。
-    //
-    // 非 Linux 平台没有 X11/Wayland 概念：后端探测与环境变量处理整段门控，
-    // 避免 Windows/macOS 启动日志谎报「后端=X11/XWayland」。
+    // Linux 后端决定已由 `prepare_window_backend` 在启动早期完成（只读环境，不改进程环境）；
+    // 这里只消费结果并保留原有诊断日志。非 Linux 平台不涉及后端探测，启动日志继续使用
+    // 各自平台标签，避免 Windows/macOS 谎报「X11/XWayland」。
     #[cfg(target_os = "linux")]
-    let backend_override = std::env::var(LINUX_BACKEND_ENV).ok();
+    let LinuxWindowBackend {
+        backend_override,
+        requested: requested_backend,
+        use_x11,
+        force_x11,
+        wayland,
+    } = prepared_window_backend.linux;
     #[cfg(target_os = "linux")]
-    let requested_backend = resolve_linux_backend(
-        startup_settings.ui.linux_backend,
-        backend_override.as_deref(),
-    );
-    #[cfg(target_os = "linux")]
-    let display_available = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
-    #[cfg(target_os = "linux")]
-    let use_x11 = requested_backend == LinuxBackend::X11 && display_available;
-    #[cfg(target_os = "linux")]
-    if requested_backend == LinuxBackend::X11 && !display_available {
+    if requested_backend == LinuxBackend::X11 && !use_x11 {
         eprintln!(
             "[ffmpegfreeui-rs][警告] 已选择 X11 后端，但当前会话没有 DISPLAY（XWayland），\
              回退到 Wayland 原生后端"
         );
     }
-    #[cfg(target_os = "linux")]
-    if use_x11 {
-        // 清掉 WAYLAND_DISPLAY：winit 用标准环境变量选择后端（DISPLAY 走 XWayland）。
-        std::env::remove_var("WAYLAND_DISPLAY");
-    }
-    #[cfg(target_os = "linux")]
-    let wayland = detect_wayland();
     #[cfg(not(target_os = "linux"))]
-    let wayland = false;
+    let wayland = {
+        let _ = prepared_window_backend;
+        false
+    };
     // 拖放能力提示（UI 用）：非 Linux 平台没有 X11/Wayland，固定走「支持拖放」分支。
     // 这里保留 `PlatformBackend::X11` 只作为「拖放可用」的既有语义，不再进入启动日志。
     let platform_backend = if wayland {
@@ -212,6 +230,17 @@ pub fn run_app_with_session_options(
         // 截图模式保持窗口位置由测试脚本控制（X11 下固定尺寸即可）。
         centered: launch.centered,
         renderer: eframe::Renderer::Wgpu,
+        // Linux 显式选择 X11 时直接让 winit 切换后端，而不是在多线程进程中移除
+        // WAYLAND_DISPLAY；其余后端保持 winit 的自动选择。
+        #[cfg(target_os = "linux")]
+        event_loop_builder: if force_x11 {
+            Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11 as _;
+                builder.with_x11();
+            }))
+        } else {
+            None
+        },
         ..Default::default()
     };
 
@@ -229,10 +258,10 @@ pub fn run_app_with_session_options(
             let mut state =
                 AppState::new(paths, startup_settings).with_ffmpeg_path_overrides(path_overrides);
             state.platform_backend = platform_backend;
-            if let Some(page_id) = page.as_deref() {
-                if !state.apply_page_id(page_id) {
-                    eprintln!("[ffmpegfreeui-rs][警告] 未知页面 id：{page_id}（回退到起始页面）");
-                }
+            if let Some(page_id) = page.as_deref()
+                && !state.apply_page_id(page_id)
+            {
+                eprintln!("[ffmpegfreeui-rs][警告] 未知页面 id：{page_id}（回退到起始页面）");
             }
             state.screenshot = screenshot.clone();
 
@@ -300,7 +329,7 @@ fn window_launch_mode(
 
 /// 解析窗口边框模式：返回是否使用系统装饰。
 ///
-/// `wayland` 由 [`detect_wayland`] 根据当前会话计算；`env_override` 是
+/// `wayland` 来自 [`prepare_window_backend`] 的启动探测结果；`env_override` 是
 /// `FFMPEGFREEUI_RS_WINDOW_CHROME` 的值（`auto` / `custom` / `system`，大小写与首尾空白容错）。
 /// 环境变量非法或为空时回退到设置中的 `mode`。
 fn resolve_window_chrome(
@@ -328,11 +357,7 @@ fn resolve_window_chrome(
 fn platform_backend_label(wayland: bool) -> &'static str {
     #[cfg(target_os = "linux")]
     {
-        if wayland {
-            "Wayland"
-        } else {
-            "X11"
-        }
+        if wayland { "Wayland" } else { "X11" }
     }
     #[cfg(windows)]
     {
@@ -344,34 +369,6 @@ fn platform_backend_label(wayland: bool) -> &'static str {
         let _ = wayland;
         "原生窗口"
     }
-}
-
-/// 解析 Linux 窗口后端：环境变量(`FFMPEGFREEUI_RS_BACKEND`)优先于设置。
-///
-/// `Auto` 保持当前会话默认（有 Wayland 用 Wayland，否则 X11）；`X11` 会让启动代码
-/// 清掉 `WAYLAND_DISPLAY` 以走 XWayland（用户反馈：Wayland 原生模式无法拖拽文件）。
-#[cfg(target_os = "linux")]
-fn resolve_linux_backend(mode: LinuxBackend, env_override: Option<&str>) -> LinuxBackend {
-    match env_override.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("x11") => LinuxBackend::X11,
-        Some(value) if value.eq_ignore_ascii_case("wayland") => LinuxBackend::Wayland,
-        Some(value) if value.eq_ignore_ascii_case("auto") => mode,
-        _ => mode,
-    }
-}
-
-/// 当前会话是否应视为 Wayland。
-///
-/// 条件：`WAYLAND_DISPLAY` 非空，且 `WINIT_UNIX_BACKEND` 未被显式设为 `x11`
-/// （兼容旧 winit 的 X11 强制约定）。注意 winit 0.30 的实际后端选择仍优先
-/// `WAYLAND_DISPLAY`，真机验证 X11 路径需 `env -u WAYLAND_DISPLAY`。
-#[cfg(target_os = "linux")]
-fn detect_wayland() -> bool {
-    let has_wayland_display =
-        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
-    let forced_x11 =
-        std::env::var("WINIT_UNIX_BACKEND").is_ok_and(|value| value.eq_ignore_ascii_case("x11"));
-    has_wayland_display && !forced_x11
 }
 
 /// 原子保存设置；失败时给出错误通知。返回是否保存成功。
@@ -628,10 +625,10 @@ impl QueueWatcher {
     /// 轮询队列快照（节流 500ms），对「运行中/暂停 → 完成/错误」的转变发通知。
     fn poll(&mut self, state: &mut AppState) {
         let now = std::time::Instant::now();
-        if let Some(last) = self.last_poll {
-            if now.duration_since(last) < std::time::Duration::from_millis(500) {
-                return;
-            }
+        if let Some(last) = self.last_poll
+            && now.duration_since(last) < std::time::Duration::from_millis(500)
+        {
+            return;
         }
         self.last_poll = Some(now);
         let Some(bridge) = crate::pages::queue::bridge() else {
@@ -904,23 +901,22 @@ impl FfmpegFreeuiRsApp {
 
         let mut state = state;
         // 截图模式：若当前是空预设，载入一个内置预设，保证参数页截图有真实内容。
-        if state.screenshot.is_some() && state.selected_preset_name.is_none() {
-            if let Some((name, preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
+        if state.screenshot.is_some()
+            && state.selected_preset_name.is_none()
+            && let Some((name, preset)) = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
                 .into_iter()
                 .find(|(name, _)| name.contains("SVT-AV1"))
-            {
-                state.preset = preset;
-                state.selected_preset_name = Some(name.to_owned());
-                state.preset_name_input = name.to_owned();
-            }
+        {
+            state.preset = preset;
+            state.selected_preset_name = Some(name.to_owned());
+            state.preset_name_input = name.to_owned();
         }
         // 截图模式的内置预设会覆盖启动页注入（如 filter-order-demo），这里按启动 id 重新注入一次演示数据。
-        if state.screenshot.is_some() {
-            if let Some(page_id) = startup_page.as_deref() {
-                if page_id.contains("demo") {
-                    let _ = state.apply_page_id(page_id);
-                }
-            }
+        if state.screenshot.is_some()
+            && let Some(page_id) = startup_page.as_deref()
+            && page_id.contains("demo")
+        {
+            let _ = state.apply_page_id(page_id);
         }
         state.capabilities_probing = true;
         let applied_scale = state.scale;
@@ -1291,10 +1287,10 @@ impl FfmpegFreeuiRsApp {
         #[cfg(target_os = "windows")]
         {
             use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = frame.window_handle() {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    ffmpegfreeui_rs_platform::window_drag::install(win32.hwnd.get());
-                }
+            if let Ok(handle) = frame.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                ffmpegfreeui_rs_platform::window_drag::install(win32.hwnd.get());
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -1452,11 +1448,7 @@ impl FfmpegFreeuiRsApp {
             .exact_size(theme.sidebar_width)
             .resizable(false)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.translucent_panel())
-                    .inner_margin(egui::Margin::same(10)),
-            )
+            .frame(sidebar_frame(&theme))
             .show(ui, |ui| {
                 // 3FUI：搜索框 180×30 @ (10,10)，然后 10px 间距后首项 y=50。
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1515,22 +1507,12 @@ impl FfmpegFreeuiRsApp {
     fn show_content(&mut self, ui: &mut egui::Ui) {
         let theme = self.state.theme;
         let padding = Self::page_content_padding(self.state.page);
-        let margin = if padding <= 0.0 {
-            egui::Margin::ZERO
-        } else {
-            egui::Margin::same(padding as i8)
-        };
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.bg_translucent)
-                    .inner_margin(margin),
-            )
+            .frame(content_frame(&theme, padding))
             .show(ui, |ui| {
                 crate::pages::render_page(self.state.page, &mut self.state, ui, &self.cmd_tx);
             });
-        // 页面根背景（半透明，让背景图透出）由 CentralPanel frame 负责。
-        let _ = theme;
+        // 深色画布为实色 #181818；浅色保留半透明画布 token，让既有背景图继续透出。
     }
 
     /// 截图/演示钩子与选择器浮窗：任务日志 / 查看参数 / 可视化媒体流选择器。
@@ -1577,31 +1559,29 @@ impl FfmpegFreeuiRsApp {
         }
 
         // Critical 错误模态（阻塞式，单「确定」）；文案由 app 事件逐字传入。
-        if let Some(dialog) = self.state.error_dialog.clone() {
-            if widgets::show_error_modal(ctx, &dialog).is_some() {
-                self.state.dismiss_error_dialog();
-            }
+        if let Some(dialog) = self.state.error_dialog.clone()
+            && widgets::show_error_modal(ctx, &dialog).is_some()
+        {
+            self.state.dismiss_error_dialog();
         }
 
         // 信息模态（`-test` 的「哔哔」；阻塞式，单「确定」）。
-        if let Some(dialog) = self.state.message_dialog.clone() {
-            if widgets::show_message_modal(ctx, &dialog).is_some() {
-                self.state.dismiss_message_dialog();
-            }
+        if let Some(dialog) = self.state.message_dialog.clone()
+            && widgets::show_message_modal(ctx, &dialog).is_some()
+        {
+            self.state.dismiss_message_dialog();
         }
 
         // 报错新手引导（3 个免打扰档 + 关闭）：错误/信息/确认模态优先，避免同时叠加多个模态。
         if self.state.error_dialog.is_none()
             && self.state.message_dialog.is_none()
             && self.state.confirm.is_none()
+            && let Some(guide) = self.state.notice_guide.clone()
+            && let Some(choice) = widgets::show_error_guide_modal(ctx, &guide)
         {
-            if let Some(guide) = self.state.notice_guide.clone() {
-                if let Some(choice) = widgets::show_error_guide_modal(ctx, &guide) {
-                    self.state.dismiss_error_guide();
-                    if apply_notice_guide_choice(&mut self.state, &guide.key, choice) {
-                        persist_settings(&mut self.state);
-                    }
-                }
+            self.state.dismiss_error_guide();
+            if apply_notice_guide_choice(&mut self.state, &guide.key, choice) {
+                persist_settings(&mut self.state);
             }
         }
 
@@ -1827,6 +1807,35 @@ impl eframe::App for FfmpegFreeuiRsApp {
 // ---------------------------------------------------------------------------
 // 标题栏辅助
 // ---------------------------------------------------------------------------
+
+/// 一级侧栏壳体：深色为 3FUI 实色 `bg_nav_primary`（#303030，不再透明叠成 #2B2B2B）；
+/// 浅色保留显式半透明面板 token，让既有浅色背景图仍可透出。
+fn sidebar_frame(theme: &crate::theme::Theme) -> egui::Frame {
+    let fill = if theme.is_light() {
+        theme.translucent_panel()
+    } else {
+        theme.bg_nav_primary
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// 页面画布壳体：深色为 3FUI 实色 `bg`（#181818）；浅色保留显式半透明画布 token，
+/// 不遮挡既有浅色背景图。`padding` 为页面内容总边距。
+fn content_frame(theme: &crate::theme::Theme, padding: f32) -> egui::Frame {
+    let margin = if padding <= 0.0 {
+        egui::Margin::ZERO
+    } else {
+        egui::Margin::same(padding as i8)
+    };
+    let fill = if theme.is_light() {
+        theme.bg_translucent
+    } else {
+        theme.bg
+    };
+    egui::Frame::NONE.fill(fill).inner_margin(margin)
+}
 
 /// 标题栏按钮动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2225,6 +2234,39 @@ mod tests {
         let color = theme.translucent_titlebar();
         assert_eq!(color, egui::Color32::from_rgb(0x30, 0x30, 0x30));
         assert_eq!(color.a(), 255, "标题栏底色必须不透明");
+    }
+
+    #[test]
+    fn shell_frames_use_solid_dark_tokens_and_keep_light_background_bleed() {
+        let dark = crate::theme::Theme::dark();
+        assert_eq!(
+            sidebar_frame(&dark).fill,
+            egui::Color32::from_rgb(0x30, 0x30, 0x30)
+        );
+        assert_eq!(
+            dark.bg_nav_secondary,
+            egui::Color32::from_rgb(0x24, 0x24, 0x24)
+        );
+        assert_eq!(
+            content_frame(&dark, 0.0).fill,
+            egui::Color32::from_rgb(0x18, 0x18, 0x18)
+        );
+        assert_eq!(sidebar_frame(&dark).fill.a(), 255, "深色一级栏必须实色");
+        assert_eq!(dark.bg_nav_secondary.a(), 255, "深色二级栏必须实色");
+        assert_eq!(content_frame(&dark, 20.0).fill.a(), 255, "深色画布必须实色");
+        assert_eq!(
+            content_frame(&dark, 20.0).inner_margin,
+            egui::Margin::same(20)
+        );
+        assert_eq!(content_frame(&dark, 0.0).inner_margin, egui::Margin::ZERO);
+
+        // 浅色背景图是既有功能：保留显式半透明面板/画布 token 透出，不套用深色实色。
+        let light = crate::theme::Theme::light();
+        assert_eq!(sidebar_frame(&light).fill, light.translucent_panel());
+        assert_eq!(content_frame(&light, 20.0).fill, light.bg_translucent);
+        assert!(sidebar_frame(&light).fill.a() < 255);
+        assert!(content_frame(&light, 20.0).fill.a() < 255);
+        assert_eq!(light.bg_nav_secondary.a(), 255);
     }
 
     #[test]
@@ -2992,7 +3034,7 @@ mod tests {
 
     #[test]
     fn settings_and_tools_nav_match_independent_scope() {
-        use crate::state::{NavEntry, SettingsPage, ToolsPage, SETTINGS_NAV, TOOLS_NAV};
+        use crate::state::{NavEntry, SETTINGS_NAV, SettingsPage, TOOLS_NAV, ToolsPage};
         // 设置导航只保留本项目的 4 页（关于页由主导航统一提供，不再重复）。
         let settings_titles: Vec<&str> = SETTINGS_NAV
             .iter()
@@ -3058,36 +3100,6 @@ mod tests {
             egui::Color32::from_rgb(0x70, 0x70, 0x70)
         );
         assert_eq!(titlebar_border_color(&light, false), light.window_border);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_backend_env_and_settings_resolve() {
-        use ffmpegfreeui_rs_core::settings::LinuxBackend;
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::Auto, None),
-            LinuxBackend::Auto
-        );
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::Wayland, None),
-            LinuxBackend::Wayland
-        );
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::Auto, Some("x11")),
-            LinuxBackend::X11
-        );
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::X11, Some("wayland")),
-            LinuxBackend::Wayland
-        );
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::Auto, Some(" X11 ")),
-            LinuxBackend::X11
-        );
-        assert_eq!(
-            resolve_linux_backend(LinuxBackend::Wayland, Some("bogus")),
-            LinuxBackend::Wayland
-        );
     }
 
     /// CLI 路径覆盖必须真正作用于 ffmpeg 解析（优先于设置路径），且不改设置本体。

@@ -23,8 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use super::normalize::normalize;
 use super::PresetV6;
+use super::normalize::normalize;
 
 /// 用户预设排序文件名（每行一个 `*.json` 文件名，大小写不敏感去重）。
 pub const PRESET_ORDER_FILE_NAME: &str = ".preset-order.txt";
@@ -426,10 +426,10 @@ impl PresetStore {
         }
         let content = cleaned.join("\n");
         let path = self.order_file();
-        if let Ok(existing) = std::fs::read(&path) {
-            if String::from_utf8_lossy(&existing) == content {
-                return Ok(());
-            }
+        if let Ok(existing) = std::fs::read(&path)
+            && String::from_utf8_lossy(&existing) == content
+        {
+            return Ok(());
         }
         write_atomic(&path, content.as_bytes()).map_err(|source| PresetError::Write {
             path: path.clone(),
@@ -593,7 +593,7 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, PresetError> {
             return Err(PresetError::Read {
                 path: dir.to_path_buf(),
                 source,
-            })
+            });
         }
     };
     let mut files = Vec::new();
@@ -798,10 +798,12 @@ mod tests {
         );
 
         // null 数组/对象归一为空
-        assert!(preset
-            .filter_order
-            .iter()
-            .any(|item| { item.filter_identifier == super::super::FilterIdentifier::Scale }));
+        assert!(
+            preset
+                .filter_order
+                .iter()
+                .any(|item| { item.filter_identifier == super::super::FilterIdentifier::Scale })
+        );
         assert!(preset.metadata_items.is_empty());
         assert!(preset.attachment_items.is_empty());
         assert!(preset.stream_video_map.is_empty());
@@ -928,10 +930,11 @@ mod tests {
         let rest = fallback.trim_start_matches("预设-");
         assert_eq!(rest.len(), 15, "yyyyMMdd-HHmmss 共 15 个字符");
         assert!(rest.as_bytes()[8] == b'-');
-        assert!(rest
-            .chars()
-            .enumerate()
-            .all(|(index, ch)| index == 8 || ch.is_ascii_digit()));
+        assert!(
+            rest.chars()
+                .enumerate()
+                .all(|(index, ch)| index == 8 || ch.is_ascii_digit())
+        );
         // 非法字符逐个替换为 _（与 3FUI 一致，不因全非法而回退）
         assert_eq!(safe_file_name("///"), "___");
     }

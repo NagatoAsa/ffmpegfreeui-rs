@@ -88,8 +88,8 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::probe::streams::{
-    format_stream_item, parse_ffprobe_stream_output, parse_selection, StreamKind,
-    StreamSelectorData,
+    StreamKind, StreamSelectorData, format_stream_item, parse_ffprobe_stream_output,
+    parse_selection,
 };
 
 use crate::events::UiCommand;
@@ -560,16 +560,16 @@ pub fn click_row_selection(
     let anchor = selection
         .anchor
         .filter(|anchor| row_position(data, *anchor).is_some());
-    if modifiers.shift {
-        if let Some(anchor) = anchor {
-            let range = row_range(data, anchor, row);
-            if modifiers.ctrl {
-                selection.rows.extend(range);
-            } else {
-                selection.rows = range.into_iter().collect();
-            }
-            return Some(row);
+    if modifiers.shift
+        && let Some(anchor) = anchor
+    {
+        let range = row_range(data, anchor, row);
+        if modifiers.ctrl {
+            selection.rows.extend(range);
+        } else {
+            selection.rows = range.into_iter().collect();
         }
+        return Some(row);
     }
     if modifiers.ctrl {
         if !selection.rows.remove(&row) {
@@ -617,11 +617,11 @@ pub fn apply_nav_selection(
     if ctrl_only {
         return Some(target);
     }
-    if modifiers.shift {
-        if let Some(anchor) = anchor {
-            selection.rows = row_range(data, anchor, target).into_iter().collect();
-            return Some(target);
-        }
+    if modifiers.shift
+        && let Some(anchor) = anchor
+    {
+        selection.rows = row_range(data, anchor, target).into_iter().collect();
+        return Some(target);
     }
     selection.rows.clear();
     selection.rows.insert(target);
@@ -1040,10 +1040,8 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
     if reset {
         selector.reset();
     }
-    if open_file {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            selector.start_file_with_anchor(path, cmd_tx, open_file_anchor);
-        }
+    if open_file && let Some(path) = rfd::FileDialog::new().pick_file() {
+        selector.start_file_with_anchor(path, cmd_tx, open_file_anchor);
     }
     if let Some(path) = dropped {
         selector.start_file(path, cmd_tx);
@@ -1229,21 +1227,21 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
     let pressed = ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
     if pressed {
         let pos = ui.input(|input| input.pointer.interact_pos());
-        if let Some(pos) = pos {
-            if viewport.contains(pos) && pos.x < viewport.right() - scrollbar_zone {
-                if let Some(layout) = rows.iter().find(|layout| layout.rect.contains(pos)) {
-                    // 行内 checkbox 属于勾选控件：按下不启动拖选（上游 checkbox 分支提前返回）。
-                    if !layout.checkbox_rect.contains(pos) {
-                        let modifiers = ui.input(|input| input.modifiers);
-                        drag = Some(DragSelectState {
-                            start: layout.row,
-                            press_pos: pos,
-                            additive: modifiers.ctrl || modifiers.command,
-                            base: selector.row_selection.rows.clone(),
-                            active: false,
-                        });
-                    }
-                }
+        if let Some(pos) = pos
+            && viewport.contains(pos)
+            && pos.x < viewport.right() - scrollbar_zone
+            && let Some(layout) = rows.iter().find(|layout| layout.rect.contains(pos))
+        {
+            // 行内 checkbox 属于勾选控件：按下不启动拖选（上游 checkbox 分支提前返回）。
+            if !layout.checkbox_rect.contains(pos) {
+                let modifiers = ui.input(|input| input.modifiers);
+                drag = Some(DragSelectState {
+                    start: layout.row,
+                    press_pos: pos,
+                    additive: modifiers.ctrl || modifiers.command,
+                    base: selector.row_selection.rows.clone(),
+                    active: false,
+                });
             }
         }
     }
@@ -1280,50 +1278,41 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
 
     // 鼠标单击（3FUI `处理点击选择`）：行体更新选择/当前行，行内 checkbox 只切换勾选，
     // 空区单击清空选中。使用全局指针事件按行矩形判定，避免整行 click 交互抢占 checkbox 单击。
-    if !released_drag {
-        if let Some(pos) = pointer_click_pos(ui) {
-            let modifiers = StreamRowModifiers::from_egui(ui.input(|input| input.modifiers));
-            if let Some(layout) = rows
-                .iter()
-                .find(|layout| layout.rect.contains(pos) && ui.rect_contains_pointer(layout.rect))
-            {
-                if !layout.checkbox_rect.contains(pos) {
-                    selector.current_row = click_row_selection(
-                        &data,
-                        &mut selector.row_selection,
-                        selector.current_row,
-                        layout.row,
-                        modifiers,
-                    );
-                }
-                // 3FUI checkbox 分支也会 `Focus`：点击行/checkbox 后键盘落到列表。
-                ui.ctx()
-                    .memory_mut(|memory| memory.request_focus(list_focus.id));
-            } else if is_blank_list_click(
-                viewport,
-                content_top,
-                content_bottom,
-                scrollbar_zone,
-                pos,
-            ) {
-                // 上游 `处理点击选择(hitRow < 0)`：空区单击清空选中；`_selectionAnchor` 保持不变。
-                selector.row_selection.rows.clear();
-                selector.current_row = None;
-                ui.ctx()
-                    .memory_mut(|memory| memory.request_focus(list_focus.id));
+    if !released_drag && let Some(pos) = pointer_click_pos(ui) {
+        let modifiers = StreamRowModifiers::from_egui(ui.input(|input| input.modifiers));
+        if let Some(layout) = rows
+            .iter()
+            .find(|layout| layout.rect.contains(pos) && ui.rect_contains_pointer(layout.rect))
+        {
+            if !layout.checkbox_rect.contains(pos) {
+                selector.current_row = click_row_selection(
+                    &data,
+                    &mut selector.row_selection,
+                    selector.current_row,
+                    layout.row,
+                    modifiers,
+                );
             }
+            // 3FUI checkbox 分支也会 `Focus`：点击行/checkbox 后键盘落到列表。
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(list_focus.id));
+        } else if is_blank_list_click(viewport, content_top, content_bottom, scrollbar_zone, pos) {
+            // 上游 `处理点击选择(hitRow < 0)`：空区单击清空选中；`_selectionAnchor` 保持不变。
+            selector.row_selection.rows.clear();
+            selector.current_row = None;
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(list_focus.id));
         }
     }
 
     // 双击整行切换勾选（3FUI `ItemDoubleClick`；拖选结束不触发）。
-    if !released_drag {
-        if let Some(pos) = pointer_double_click_pos(ui) {
-            if let Some(layout) = rows.iter().find(|layout| layout.rect.contains(pos)) {
-                // 仅当选择器窗口是该点最上层时才切换：避免错误弹窗/通知遮住列表时穿透双击。
-                if ui.rect_contains_pointer(layout.rect) {
-                    selector.toggle(layout.row.kind, layout.row.index);
-                }
-            }
+    if !released_drag
+        && let Some(pos) = pointer_double_click_pos(ui)
+        && let Some(layout) = rows.iter().find(|layout| layout.rect.contains(pos))
+    {
+        // 仅当选择器窗口是该点最上层时才切换：避免错误弹窗/通知遮住列表时穿透双击。
+        if ui.rect_contains_pointer(layout.rect) {
+            selector.toggle(layout.row.kind, layout.row.index);
         }
     }
 
@@ -1544,10 +1533,10 @@ fn handle_list_keys(
             action,
             mods,
         );
-        if let Some(target) = selector.current_row {
-            if let Some(layout) = rows.iter().find(|layout| layout.row == target) {
-                ui.scroll_to_rect(layout.rect, None);
-            }
+        if let Some(target) = selector.current_row
+            && let Some(layout) = rows.iter().find(|layout| layout.row == target)
+        {
+            ui.scroll_to_rect(layout.rect, None);
         }
         // 键已被列表消费：取消 egui 的空间焦点移动（防止焦点锁生效前方向键跳控件）。
         ui.ctx()
@@ -2214,15 +2203,17 @@ mod tests {
         assert_eq!(data.video.len(), 3);
         assert_eq!(data.audio.len(), 2);
         assert_eq!(data.subtitle.len(), 2);
-        assert!(data
-            .video
-            .iter()
-            .any(|stream| stream.title == "HDR 演示 2160p"));
+        assert!(
+            data.video
+                .iter()
+                .any(|stream| stream.title == "HDR 演示 2160p")
+        );
         assert!(data.audio.iter().any(|stream| stream.language == "chi"));
-        assert!(data
-            .subtitle
-            .iter()
-            .any(|stream| stream.title == "English SDH"));
+        assert!(
+            data.subtitle
+                .iter()
+                .any(|stream| stream.title == "English SDH")
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3787,10 +3778,12 @@ mod tests {
         assert!(state.stream_selector.checked.contains(StreamKind::Video, 0));
         assert!(state.stream_selector.checked.contains(StreamKind::Video, 1));
         assert!(state.stream_selector.checked.contains(StreamKind::Audio, 0));
-        assert!(state
-            .stream_selector
-            .checked
-            .contains(StreamKind::Subtitle, 0));
+        assert!(
+            state
+                .stream_selector
+                .checked
+                .contains(StreamKind::Subtitle, 0)
+        );
         assert_eq!(state.stream_selector.current_row, None);
         // 列表获得焦点后第一次 ↓ 落到首行并单选。
         run_show(

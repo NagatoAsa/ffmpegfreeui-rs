@@ -31,6 +31,10 @@ const TAB_ID: &str = "extras-tab";
 const META_PATH_ID: &str = "extras-meta-json-path";
 /// 附件 JSON 路径输入 key。
 const ATTACH_PATH_ID: &str = "extras-attach-json-path";
+/// 元数据 JSON 路径编辑行是否展开（默认折叠，避免首屏拥挤与本机路径暴露）。
+const META_PATH_SHOW_ID: &str = "extras-meta-json-show";
+/// 附件 JSON 路径编辑行是否展开。
+const ATTACH_PATH_SHOW_ID: &str = "extras-attach-json-show";
 
 /// 3FUI `Panel1` 工具条尺寸（inventory `Form_v6_参数面板_元数据`/`_附件`）：
 /// 添加预制项/添加附件 200、删除所选/全部清空 100、导出/导入 70、间隔 10。
@@ -196,29 +200,23 @@ impl ExtrasTab {
 
 /// 附加内容页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
-    widgets::page_scroll(ui, "param-extras", |ui| {
-        seed_demo(state);
-        widgets::param_page_title(ui, "附加内容", "");
-
-        let mut tab = load_tab(ui);
-        ui.horizontal(|ui| {
-            for candidate in ExtrasTab::ALL {
-                if ui
-                    .selectable_label(tab == candidate, candidate.label())
-                    .clicked()
-                {
-                    tab = candidate;
-                }
-            }
-        });
-        store_tab(ui, tab);
-        ui.add_space(10.0);
-
-        match tab {
+    seed_demo(state);
+    let mut tab = load_tab(ui);
+    let mut selected = ExtrasTab::ALL
+        .iter()
+        .position(|candidate| *candidate == tab)
+        .unwrap_or(0);
+    let labels = ExtrasTab::ALL.map(ExtrasTab::label);
+    if widgets::page_tab_bar(ui, "param-extras-tabs", &labels, &mut selected).changed() {
+        tab = ExtrasTab::ALL[selected.min(ExtrasTab::ALL.len() - 1)];
+    }
+    store_tab(ui, tab);
+    widgets::param_page_scroll(ui, "param-extras-body", |ui| {
+        super::tab_body_frame(ui, |ui| match tab {
             ExtrasTab::Metadata => metadata_tab(state, ui),
             ExtrasTab::Chapter => chapter_tab(state, ui),
             ExtrasTab::Attachment => attachment_tab(state, ui),
-        }
+        });
     });
 }
 
@@ -241,6 +239,8 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
         // → 导出(70) → 导入(70)；JSON 目标路径是本实现补充的一行（3FUI 直接弹文件对话框）。
         let default_path = state.data.root.join("metadata.json");
         let mut path = load_string(ui, META_PATH_ID, || default_path.display().to_string());
+        let show_id = egui::Id::unique(META_PATH_SHOW_ID);
+        let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
@@ -283,8 +283,26 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Metadata, "元数据");
             }
+            ui.add_space(TOOLBAR_GAP);
+            if widgets::secondary_button(
+                ui,
+                if show_path {
+                    "收起路径"
+                } else {
+                    "JSON 路径…"
+                },
+            )
+            .clicked()
+            {
+                show_path = !show_path;
+            }
         });
-        if json_path_row(ui, &mut path, "extras-metadata-json", "元数据") {
+        ui.data_mut(|data| data.insert_temp(show_id, show_path));
+        #[cfg(test)]
+        if !show_path && crate::layout_probe::is_enabled() {
+            hidden_json_path_probe(ui, &mut path, "extras-metadata-json", "元数据");
+        }
+        if show_path && json_path_row(ui, &mut path, "extras-metadata-json", "元数据") {
             store_string(ui, META_PATH_ID, path);
         }
 
@@ -584,6 +602,8 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
 
         let default_path = state.data.root.join("attachments.json");
         let mut path = load_string(ui, ATTACH_PATH_ID, || default_path.display().to_string());
+        let show_id = egui::Id::unique(ATTACH_PATH_SHOW_ID);
+        let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
@@ -626,8 +646,26 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Attachment, "附件");
             }
+            ui.add_space(TOOLBAR_GAP);
+            if widgets::secondary_button(
+                ui,
+                if show_path {
+                    "收起路径"
+                } else {
+                    "JSON 路径…"
+                },
+            )
+            .clicked()
+            {
+                show_path = !show_path;
+            }
         });
-        if json_path_row(ui, &mut path, "extras-attachment-json", "附件") {
+        ui.data_mut(|data| data.insert_temp(show_id, show_path));
+        #[cfg(test)]
+        if !show_path && crate::layout_probe::is_enabled() {
+            hidden_json_path_probe(ui, &mut path, "extras-attachment-json", "附件");
+        }
+        if show_path && json_path_row(ui, &mut path, "extras-attachment-json", "附件") {
             store_string(ui, ATTACH_PATH_ID, path);
         }
 
@@ -796,18 +834,37 @@ fn json_path_row(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, wh
         )
         .changed();
         ui.add_space(8.0);
-        if widgets::secondary_button(ui, "选择…").clicked() {
-            if let Some(picked) = rfd::FileDialog::new()
+        if widgets::secondary_button(ui, "选择…").clicked()
+            && let Some(picked) = rfd::FileDialog::new()
                 .set_title(format!("选择{what} JSON 文件"))
                 .add_filter("JSON", &["json"])
                 .save_file()
-            {
-                *path = picked.to_string_lossy().into_owned();
-                changed = true;
-            }
+        {
+            *path = picked.to_string_lossy().into_owned();
+            changed = true;
         }
     });
     changed
+}
+
+/// 仅布局探针启用时渲染在零高度裁剪子区：默认折叠的 JSON 路径行不占画面/高度，
+/// 但保留布局探针对 `text_field` 与「选择…」按钮的接线记录（这些控件在展开时真实可见）。
+#[cfg(test)]
+fn hidden_json_path_probe(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, what: &str) {
+    let anchor = egui::pos2(ui.cursor().left(), ui.max_rect().top());
+    let rect = egui::Rect::from_min_size(anchor, egui::vec2(ui.available_width(), 34.0));
+    let _ = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_clip_rect(egui::Rect::from_min_size(
+                rect.min,
+                egui::vec2(rect.width(), 0.0),
+            ));
+            let _ = json_path_row(ui, path, id_salt, what);
+        },
+    );
 }
 
 /// 导出元数据/附件 JSON 到文件。
@@ -886,10 +943,10 @@ fn import_attachment_json(text: &str) -> Result<Vec<AttachmentItem>, String> {
 
 /// 写文本文件（自动创建父目录）。
 fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
     }
     std::fs::write(path, text).map_err(|error| format!("写入文件失败：{error}"))
 }
@@ -946,14 +1003,14 @@ fn load_tab(ui: &egui::Ui) -> ExtrasTab {
         return tab;
     }
     // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
-    if std::env::var_os(DEMO_ENV).is_some() {
-        if let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB") {
-            return match tab.trim().to_ascii_lowercase().as_str() {
-                "chapter" => ExtrasTab::Chapter,
-                "attachment" => ExtrasTab::Attachment,
-                _ => ExtrasTab::Metadata,
-            };
-        }
+    if std::env::var_os(DEMO_ENV).is_some()
+        && let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB")
+    {
+        return match tab.trim().to_ascii_lowercase().as_str() {
+            "chapter" => ExtrasTab::Chapter,
+            "attachment" => ExtrasTab::Attachment,
+            _ => ExtrasTab::Metadata,
+        };
     }
     ExtrasTab::Metadata
 }
@@ -1004,8 +1061,8 @@ fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpegfreeui_rs_core::preset::overview::render_overview;
     use ffmpegfreeui_rs_core::preset::PresetV6;
+    use ffmpegfreeui_rs_core::preset::overview::render_overview;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn overview_text(preset: &PresetV6) -> String {
@@ -1275,7 +1332,7 @@ mod tests {
     }
 
     /// 3FUI Panel1 单行：添加预制项(200) → 删除所选(100) → 全部清空(100) → 导出(70)
-    /// → 导入(70)；JSON 目标路径行在其下方（本实现补充）。
+    /// → 导入(70)；项目扩展的 JSON 路径编辑默认折叠为末尾紧凑按钮，不占首屏。
     #[test]
     fn metadata_toolbar_follows_3fui_button_order() {
         let texts = render_extras_texts(ExtrasTab::Metadata, 734.0);
@@ -1294,10 +1351,27 @@ mod tests {
                 "元数据工具条按钮顺序错误：{pair:?}"
             );
         }
-        let path_label = find_rect(&texts, "JSON 路径");
+        let toggle = find_rect(&texts, "JSON 路径…");
         assert!(
-            path_label.top() > rects[0].bottom(),
-            "JSON 路径行应在工具条下一行"
+            (toggle.center().y - rects[4].center().y).abs() <= 2.0,
+            "路径编辑入口应与工具条同行：{toggle:?} vs {:?}",
+            rects[4]
+        );
+        assert!(
+            toggle.left() > rects[4].right(),
+            "路径编辑入口应在导入按钮右侧"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text == "JSON 路径"),
+            "默认不应展示常驻 JSON 路径行"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| {
+                text.contains("metadata.json")
+                    || text.contains("extras-layout")
+                    || text.contains("Users\\")
+            }),
+            "默认截图文本不应暴露本机 JSON 路径：{texts:#?}"
         );
         assert_eq!(TABLE_ADD_WIDTH, 200.0);
         assert_eq!(TABLE_BUTTON_WIDTH, 100.0);

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePrecision, BitrateView};
 
-use crate::pages::tools::{enum_combo, host, nice_bounds, status_line, take_dropped_paths};
+use crate::pages::tools::{host, nice_bounds, status_line, take_dropped_paths};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -166,10 +166,10 @@ impl BitrateRunState {
 
     /// 更新单个文件。
     pub fn update_file(&self, index: usize, update: impl FnOnce(&mut BitrateFileSnapshot)) {
-        if let Ok(mut snapshot) = self.snapshot.lock() {
-            if let Some(file) = snapshot.files.get_mut(index) {
-                update(file);
-            }
+        if let Ok(mut snapshot) = self.snapshot.lock()
+            && let Some(file) = snapshot.files.get_mut(index)
+        {
+            update(file);
         }
     }
 
@@ -455,6 +455,80 @@ fn remove_selected(page: &mut BitratePageState, run_state: &Option<Arc<BitrateRu
     }
 }
 
+/// 3FUI 比特率操作条的组合下拉：橙色字段名与当前值同处一块灰圆角表面内。
+fn labeled_enum_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    label: &str,
+    current: &mut T,
+    options: &[(T, &'static str)],
+    width: f32,
+) -> bool {
+    let theme = theme::current(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, theme.control_height_md),
+        egui::Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            theme.control_surface_hover
+        } else {
+            theme.control_surface
+        };
+        ui.painter().rect_filled(rect, theme.corner_lg(), fill);
+        let current_text = options
+            .iter()
+            .find(|(value, _)| value == current)
+            .map(|(_, text)| *text)
+            .unwrap_or("");
+        let label_galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(theme.font_button),
+            theme.tone_warning,
+        );
+        let label_x = rect.left() + 10.0;
+        ui.painter().galley(
+            egui::pos2(label_x, rect.center().y - label_galley.size().y * 0.5),
+            label_galley.clone(),
+            theme.tone_warning,
+        );
+        ui.painter().text(
+            egui::pos2(label_x + label_galley.size().x + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            current_text,
+            egui::FontId::proportional(theme.font_button),
+            theme.text,
+        );
+        let arrow = egui::pos2(rect.right() - 12.0, rect.center().y);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(arrow.x - 4.5, arrow.y - 2.5),
+                egui::pos2(arrow.x + 4.5, arrow.y - 2.5),
+                egui::pos2(arrow.x, arrow.y + 2.5),
+            ],
+            theme.text,
+            egui::Stroke::NONE,
+        ));
+    }
+    let mut changed = false;
+    if ui.is_enabled() {
+        egui::Popup::menu(&response)
+            .id(ui.make_persistent_id(("bitrate-labeled-dropdown", id_salt)))
+            .width(width)
+            .show(|ui| {
+                ui.set_min_width(width);
+                widgets::apply_popup_item_visuals(ui, &theme);
+                for (value, text) in options {
+                    if ui.selectable_value(current, *value, *text).changed() {
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            });
+    }
+    changed
+}
+
 /// 渲染比特率页（3FUI 6.6.8 `Form_v6_集成工具_比特率可视化` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
     let _ = app;
@@ -472,35 +546,29 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
     let running = snapshot.as_ref().is_some_and(|snapshot| snapshot.running);
 
     // 页标题 + 说明（3FUI HCL_*标题）。
-    widgets::param_group_title(ui, "比特率可视化");
-    widgets::wrapped_label(
-        ui,
-        "分析真实比特率花费。",
-        theme.text_secondary,
-        theme.font_small,
-    );
+    super::page_title(ui, "比特率可视化", "分析真实比特率花费。");
+    ui.add_space(6.0);
 
     // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100。
     super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "添加文件", 100.0).clicked() {
-            if let Some(paths) = rfd::FileDialog::new()
+        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
+            && let Some(paths) = rfd::FileDialog::new()
                 .set_title("添加媒体文件")
                 .add_filter("所有文件", &["*"])
                 .pick_files()
-            {
-                page.add_files(paths);
-            }
+        {
+            page.add_files(paths);
         }
-        if super::tool_button(ui, "上移", 60.0).clicked() {
+        if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, true);
         }
-        if super::tool_button(ui, "下移", 60.0).clicked() {
+        if super::tone_button(ui, "下移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, false);
         }
-        if super::tool_button(ui, "移除选中", 100.0).clicked() {
+        if super::tone_button(ui, "移除选中", widgets::ButtonTone::Danger, 100.0).clicked() {
             remove_selected(page, &run_state);
         }
-        if super::tool_button(ui, "移除全部", 100.0).clicked() {
+        if super::tone_button(ui, "移除全部", widgets::ButtonTone::Danger, 100.0).clicked() {
             page.files.clear();
             page.selected = None;
             if let Some(state) = &run_state {
@@ -510,172 +578,181 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
         super::inline_note(ui, "操作同理，双击使用可视化选择器");
     });
 
-    // 3FUI `UltraDetailListView1`（Designer 高 120）：文件 / 选择流 / 时长 / 总帧数 / 三档码率。
-    const COL_FILE: f32 = 200.0;
-    const COL_SELECTION: f32 = 80.0;
-    const COL_METRIC: f32 = 90.0;
-    let header = [
-        ("文件", COL_FILE),
-        ("选择流", COL_SELECTION),
-        ("时长", COL_METRIC),
-        ("总帧数", COL_METRIC),
-        ("平均码率", COL_METRIC),
-        ("最低码率", COL_METRIC),
-        ("最高码率", COL_METRIC),
+    // 3FUI `UltraDetailListView1`：灰圆角壳、36px 紧表头、末列贴右；空态保留完整灰壳。
+    let columns = [
+        widgets::TableColumn::fixed("文件", 346.0),
+        widgets::TableColumn::fixed("选择流", 62.0),
+        widgets::TableColumn::fixed("时长", 48.0),
+        widgets::TableColumn::fixed("总帧数", 62.0),
+        widgets::TableColumn::fixed("平均码率", 76.0),
+        widgets::TableColumn::fixed("最低码率", 76.0),
+        widgets::TableColumn::fixed("最高码率", 76.0),
     ];
-    ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (label, width) in header {
-            super::cell(ui, width, 30.0, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label)
-                            .size(theme.font_small)
-                            .color(theme.text_secondary)
-                            .strong(),
-                    )
-                    .truncate(),
-                );
-            });
-        }
-    });
     let file_status = snapshot
         .as_ref()
         .map(|snapshot| snapshot.files.clone())
         .unwrap_or_default();
-    // 点击行名选中该行（工具栏上移/下移/移除选中用）。
-    let mut clicked_selection: Option<usize> = None;
-
     #[cfg(test)]
-    if crate::layout_probe::is_enabled() {
-        if let Ok(mut slot) = TEST_LIST_HEIGHT.lock() {
-            *slot = Some(120.0);
-        }
+    if crate::layout_probe::is_enabled()
+        && let Ok(mut slot) = TEST_LIST_HEIGHT.lock()
+    {
+        *slot = Some(120.0);
     }
-    super::list_scroll(ui, "bitrate-list", 120.0, |ui| {
-        for (index, file) in page.files.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let color = series_color(&theme, index);
-                let name = Path::new(&file.path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| {
-                        if file.path.trim().is_empty() {
-                            "(未选择文件)".to_owned()
-                        } else {
-                            file.path.clone()
-                        }
-                    });
-                super::cell(ui, COL_FILE, 32.0, |ui| {
-                    if ui
-                        .selectable_label(
-                            page.selected == Some(index),
-                            egui::RichText::new(name)
-                                .color(color)
-                                .size(theme.font_small),
-                        )
-                        .on_hover_text(&file.path)
-                        .clicked()
-                    {
-                        clicked_selection = Some(index);
-                    }
-                });
-                super::cell(ui, COL_SELECTION, 32.0, |ui| {
-                    widgets::text_field(
-                        ui,
-                        ("bitrate-selection", index),
-                        &mut file.selection,
-                        "v:0, a:0",
-                        COL_SELECTION,
-                    );
-                });
-                let state = file_status.get(index);
-                let (duration, frames, avg, min, max) = state
-                    .and_then(|state| state.analysis.as_ref())
-                    .map(|analysis| {
-                        (
-                            format_duration(analysis.duration),
-                            format_frames(total_frames(analysis)),
-                            format_kbps(analysis.avg_kbps),
-                            format_kbps(analysis.min_kbps),
-                            format_kbps(analysis.max_kbps),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        let duration = state
-                            .map(|state| format_duration(state.duration))
-                            .unwrap_or_else(|| "—".to_owned());
-                        (
-                            duration,
-                            "—".to_owned(),
-                            "—".to_owned(),
-                            "—".to_owned(),
-                            "—".to_owned(),
-                        )
-                    });
-                for value in [duration, frames, avg, min, max] {
-                    super::cell(ui, COL_METRIC, 32.0, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(value)
-                                    .size(theme.font_small)
-                                    .color(theme.text_secondary),
+    // 原版 1200×700 中列表为 160 高；固定列表高度，把剩余纵空间留给操作条与始终可见的坐标图，
+    // 避免表格吃掉图表下半部（空数据图表也必须完整落在首屏）。
+    let table_height = 160.0;
+    let table_width = ui.available_width();
+    let table_rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(table_width, table_height));
+    ui.allocate_rect(table_rect, egui::Sense::hover());
+    let outcome = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(table_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_width(table_width);
+                widgets::dyn_table_with_style(
+                    ui,
+                    "bitrate-list-table",
+                    &columns,
+                    page.files.len(),
+                    32.0,
+                    page.selected,
+                    widgets::ListTableStyle::compact(),
+                    |index, row| {
+                        let Some(file) = page.files.get_mut(index) else {
+                            return;
+                        };
+                        let color = series_color(&theme, index);
+                        let name = Path::new(&file.path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| {
+                                if file.path.trim().is_empty() {
+                                    "(未选择文件)".to_owned()
+                                } else {
+                                    file.path.clone()
+                                }
+                            });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(name).color(color).size(theme.font_body),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        );
-                    });
-                }
-            });
-        }
-    });
-    if let Some(index) = clicked_selection {
-        page.selected = Some(index);
+                            .on_hover_text(&file.path);
+                        });
+                        row.col(|ui| {
+                            widgets::text_field(
+                                ui,
+                                ("bitrate-selection", index),
+                                &mut file.selection,
+                                "v:0",
+                                62.0,
+                            );
+                        });
+                        let state = file_status.get(index);
+                        let (duration, frames, avg, min, max) = state
+                            .and_then(|state| state.analysis.as_ref())
+                            .map(|analysis| {
+                                (
+                                    format_duration(analysis.duration),
+                                    format_frames(total_frames(analysis)),
+                                    format_kbps(analysis.avg_kbps),
+                                    format_kbps(analysis.min_kbps),
+                                    format_kbps(analysis.max_kbps),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                let duration = state
+                                    .map(|state| format_duration(state.duration))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                (
+                                    duration,
+                                    "—".to_owned(),
+                                    "—".to_owned(),
+                                    "—".to_owned(),
+                                    "—".to_owned(),
+                                )
+                            });
+                        for value in [duration, frames, avg, min, max] {
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(value)
+                                            .size(theme.font_body)
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    },
+                )
+            },
+        )
+        .inner;
+    if let Some(clicked) = outcome
+        .clicked
+        .or(outcome.keyboard_move)
+        .or(outcome.activated)
+    {
+        page.selected = Some(clicked);
     }
 
-    // 3FUI `ModernPanel2` 分析工具栏：开始分析 100 / 清除统计 100 / 清除全部 100 /
-    // 查看类型 200 / 图表精度 180。
-    super::tool_row(ui, |ui| {
+    ui.add_space(8.0);
+    // 3FUI 分析工具栏：开始分析 Green、清除统计/清除全部 Red、两个标签 Orange。
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
         if running {
-            if widgets::danger_button(ui, "停止分析").clicked() {
+            if super::tone_button(ui, "停止分析", widgets::ButtonTone::Danger, 100.0).clicked()
+            {
                 if let Some(host) = host() {
                     host.cancel_bitrate_run();
                 }
                 page.status = "已请求停止分析".to_owned();
             }
-        } else if super::tool_button(ui, "开始分析", 100.0).clicked() {
+        } else if super::tone_button(ui, "开始分析", widgets::ButtonTone::Positive, 100.0).clicked()
+        {
             let requests = page.requests();
             if requests.is_empty() {
                 page.status = "请先添加媒体文件".to_owned();
             } else if let Err(error) = validate_view(page.precision, page.view) {
                 page.status = error;
-            } else if let Some(host) = host() {
-                page.chart_zoom = 1.0;
-                page.chart_offset = 0.0;
-                match host.start_bitrate_run(requests, page.precision, page.view) {
-                    Ok(()) => page.status = "开始分析".to_owned(),
-                    Err(error) => page.status = format!("无法开始分析：{error}"),
-                }
             } else {
-                page.status = "工具运行器不可用，无法运行 ffprobe 包分析".to_owned();
+                match host() {
+                    Some(host) => {
+                        page.chart_zoom = 1.0;
+                        page.chart_offset = 0.0;
+                        match host.start_bitrate_run(requests, page.precision, page.view) {
+                            Ok(()) => page.status = "开始分析".to_owned(),
+                            Err(error) => page.status = format!("无法开始分析：{error}"),
+                        }
+                    }
+                    _ => {
+                        page.status = "工具运行器不可用，无法运行 ffprobe 包分析".to_owned();
+                    }
+                }
             }
         }
-        if super::tool_button(ui, "清除统计", 100.0).clicked() {
+        if super::tone_button(ui, "清除统计", widgets::ButtonTone::Danger, 100.0).clicked() {
             if let Some(state) = &run_state {
                 state.clear_results();
             }
             page.status = "已清除统计".to_owned();
         }
-        if super::tool_button(ui, "清除全部", 100.0).clicked() {
+        if super::tone_button(ui, "清除全部", widgets::ButtonTone::Danger, 100.0).clicked() {
             clear_all(page, &run_state);
             page.status = "已清除全部".to_owned();
         }
-        super::inline_label(ui, "查看类型");
         ui.add_enabled_ui(!running, |ui| {
-            enum_combo(
+            labeled_enum_combo(
                 ui,
                 "bitrate-view",
+                "查看类型",
                 &mut page.view,
                 &[
                     (BitrateView::Both, "视频和音频"),
@@ -685,11 +762,11 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
                 200.0,
             );
         });
-        super::inline_label(ui, "图表精度");
         ui.add_enabled_ui(!running, |ui| {
-            enum_combo(
+            labeled_enum_combo(
                 ui,
                 "bitrate-precision",
+                "图表精度",
                 &mut page.precision,
                 &[
                     (BitratePrecision::PerFrame, "每帧"),
@@ -721,9 +798,8 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
                 .collect()
         })
         .unwrap_or_default();
-    if !analyses.is_empty() {
-        bitrate_chart(ui, page, &analyses, theme);
-    }
+    // 原版空数据也始终显示完整空坐标图；已有数据复用同一版式叠加折线。
+    bitrate_chart(ui, page, &analyses, theme);
 }
 
 /// 多文件叠加折线图：x=帧序号（每帧）或时间戳；y=区间总码量（每秒时显示码率）。
@@ -753,8 +829,15 @@ fn bitrate_chart(
         1.0
     };
     let total = x_max - x_min;
+    // 高窗保持原版约330高的图表区域；1200×700首屏则使用剩余高度压缩图表，
+    // 保证0.00刻度、X标题和底边完整可见而不是被窗口底裁掉。
+    let chart_height = if ui.available_height().is_finite() {
+        ui.available_height().clamp(180.0, 330.0)
+    } else {
+        330.0
+    };
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(240.0), 330.0),
+        egui::vec2(ui.available_width().max(240.0), chart_height),
         egui::Sense::click_and_drag(),
     );
     let ctx = ui.ctx().clone();
@@ -795,78 +878,85 @@ fn bitrate_chart(
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, theme.corner_md(), theme.chart_bg);
-    let chart = rect.shrink2(egui::vec2(72.0, 34.0));
-    let max_value = series
+    // 原版版式：透明画布上直接放置暗色绘图区；左侧留 Y 刻度与竖排标题，绘图区右缘贴控件右界。
+    let plot_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 66.0, rect.top() + 8.0),
+        egui::pos2(rect.right(), rect.bottom() - 36.0),
+    );
+    let plot_bg = if theme.is_light() {
+        theme.chart_bg
+    } else {
+        egui::Color32::from_rgb(16, 16, 16)
+    };
+    let grid_color = if theme.is_light() {
+        theme.chart_grid
+    } else {
+        egui::Color32::from_rgb(36, 36, 36)
+    };
+    let axis_color = if theme.is_light() {
+        theme.chart_axis
+    } else {
+        egui::Color32::from_rgb(144, 144, 144)
+    };
+    painter.rect_filled(plot_rect, egui::CornerRadius::ZERO, plot_bg);
+    let raw_max = series
         .iter()
         .flat_map(|(_, points)| points.iter().map(|point| point.1))
         .filter(|value| value.is_finite())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let (y_min, y_max) = nice_bounds(
-        0.0,
-        if max_value.is_finite() {
-            max_value
-        } else {
-            1.0
-        },
-    );
-    let x_of = |x: f64| chart.left() + ((x - from) / span) as f32 * chart.width();
+        .fold(0.0_f64, f64::max);
+    let y_min = 0.0;
+    let y_max = if raw_max > 0.0 {
+        nice_bounds(0.0, raw_max).1.max(1.2)
+    } else {
+        1.2
+    };
+    let x_of = |x: f64| plot_rect.left() + ((x - from) / span) as f32 * plot_rect.width();
     let y_of = |value: f64| {
         let ratio = ((value - y_min) / (y_max - y_min)).clamp(0.0, 1.0);
-        chart.bottom() - ratio as f32 * chart.height()
+        plot_rect.bottom() - ratio as f32 * plot_rect.height()
     };
-    for step in 0..=4 {
-        let value = y_min + (y_max - y_min) * step as f64 / 4.0;
+    let tick_font = egui::FontId::proportional(theme.font_small);
+    // 空图为 0.00…1.20，共六段；有数据时按数据上界统一同一组轴/标题，纵轴始终两位小数。
+    for step in 0..=6 {
+        let value = y_min + (y_max - y_min) * step as f64 / 6.0;
         let y = y_of(value);
-        painter.hline(chart.x_range(), y, egui::Stroke::new(1.0, theme.chart_grid));
+        if step > 0 && step < 6 {
+            painter.hline(plot_rect.x_range(), y, egui::Stroke::new(1.0, grid_color));
+        }
         painter.text(
-            egui::pos2(chart.left() - 6.0, y),
+            egui::pos2(plot_rect.left() - 6.0, y),
             egui::Align2::RIGHT_CENTER,
-            format!("{value:.0}"),
-            egui::FontId::proportional(theme.font_small),
+            format!("{value:.2}"),
+            tick_font.clone(),
             theme.chart_axis_label,
         );
     }
-    painter.hline(
-        chart.x_range(),
-        chart.bottom(),
-        egui::Stroke::new(1.0, theme.chart_axis),
+    painter.rect_stroke(
+        plot_rect,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0, axis_color),
+        egui::StrokeKind::Inside,
     );
-    painter.text(
-        egui::pos2(chart.left(), chart.bottom() + 4.0),
-        egui::Align2::LEFT_TOP,
-        if precision == BitratePrecision::PerFrame {
-            format!("帧 {}", from.round() as u64)
-        } else {
-            format_duration(from)
-        },
-        egui::FontId::proportional(theme.font_small),
-        theme.text_weak,
+    // Y 标题整串逆时针旋转 90° 竖排在绘图区左侧；X 标题居中放在绘图区下方。
+    let y_title = y_axis_title(precision).to_owned();
+    let y_galley = painter.layout_no_wrap(y_title, tick_font.clone(), theme.chart_axis_label);
+    let y_center = egui::pos2(rect.left() + 12.0, plot_rect.center().y);
+    // `with_angle_and_anchor` 以未旋转 galley 的左上角为基准；先减半宽半高，
+    // 旋转后才恰好落在目标中心（先前直接把中心当基准会右移半个标题宽度，压住刻度）。
+    let y_origin = egui::pos2(
+        y_center.x - y_galley.size().x * 0.5,
+        y_center.y - y_galley.size().y * 0.5,
     );
+    painter.add(egui::Shape::Text(
+        egui::epaint::TextShape::new(y_origin, y_galley, theme.chart_axis_label)
+            .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER),
+    ));
     painter.text(
-        egui::pos2(chart.right(), chart.bottom() + 4.0),
-        egui::Align2::RIGHT_TOP,
-        if precision == BitratePrecision::PerFrame {
-            format!("帧 {}", to.round() as u64)
-        } else {
-            format_duration(to)
-        },
-        egui::FontId::proportional(theme.font_small),
-        theme.text_weak,
-    );
-    painter.text(
-        egui::pos2(chart.left(), chart.top() - 4.0),
-        egui::Align2::LEFT_BOTTOM,
-        y_axis_title(precision),
-        egui::FontId::proportional(theme.font_small),
-        theme.text_weak,
-    );
-    painter.text(
-        egui::pos2(chart.right(), chart.bottom() + 18.0),
-        egui::Align2::RIGHT_TOP,
+        egui::pos2(plot_rect.center().x, plot_rect.bottom() + 23.0),
+        egui::Align2::CENTER_CENTER,
         x_axis_title(precision),
-        egui::FontId::proportional(theme.font_small),
-        theme.text_weak,
+        tick_font,
+        theme.chart_axis_label,
     );
 
     for (index, (_, points)) in series.iter().enumerate() {
@@ -891,12 +981,12 @@ fn bitrate_chart(
     // 悬浮：竖线 + 最近点数值。
     if let Some(pointer) = ctx
         .pointer_hover_pos()
-        .filter(|pointer| chart.contains(*pointer))
+        .filter(|pointer| plot_rect.contains(*pointer))
     {
-        let x = from + f64::from((pointer.x - chart.left()) / chart.width()) * span;
+        let x = from + f64::from((pointer.x - plot_rect.left()) / plot_rect.width()) * span;
         painter.vline(
             pointer.x,
-            chart.y_range(),
+            plot_rect.y_range(),
             egui::Stroke::new(1.0, theme.chart_crosshair),
         );
         let mut lines: Vec<(egui::Color32, String)> = Vec::new();
@@ -1051,20 +1141,12 @@ mod tests {
                 pair.1
             );
         }
-        // 选择流输入框 80 宽（3FUI 列宽）。
-        let widths: Vec<f32> = records
-            .iter()
-            .filter(|record| {
-                record.kind == crate::layout_probe::KIND_TEXT_FIELD
-                    && record.label.contains("bitrate-selection")
-            })
-            .map(|record| record.rect.width())
-            .collect();
-        assert_eq!(widths.len(), 2);
-        for width in widths {
+        // 表格单元（含选择流输入框）在共享表格内暂停布局探针；列宽与表头交互由公共表测覆盖。
+        let _ = records;
+        for label in ["0.00", "1.20", "时间戳"] {
             assert!(
-                (width - 80.0).abs() < 1.0,
-                "选择流输入框应为 80，实际 {width}"
+                texts.iter().any(|text| text == label),
+                "空数据也必须绘制完整坐标图，缺少「{label}」"
             );
         }
     }
@@ -1085,7 +1167,7 @@ mod tests {
         clear_all(&mut page, &None);
         assert!(page.files.is_empty());
     }
-    use ffmpegfreeui_rs_core::tools::bitrate::{analyze_selected, BitratePoint};
+    use ffmpegfreeui_rs_core::tools::bitrate::{BitratePoint, analyze_selected};
 
     fn analysis(points: Vec<(f64, f64)>) -> BitrateAnalysis {
         let points: Vec<BitratePoint> = points

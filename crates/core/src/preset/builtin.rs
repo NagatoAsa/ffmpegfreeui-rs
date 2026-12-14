@@ -332,9 +332,10 @@ mod tests {
         let uhq = find("RTX50 AV1 UHQ 超压 V2");
         assert_eq!(uhq.video_encoder_tune, "uhq");
         assert_eq!(uhq.video_quality_value, "38");
-        assert!(uhq
-            .video_quality_advanced_params
-            .contains("-multipass fullres -lookahead_level 15"));
+        assert!(
+            uhq.video_quality_advanced_params
+                .contains("-multipass fullres -lookahead_level 15")
+        );
 
         let hierarchical = find("NV SDK 13.1 AV1 层次化B帧树");
         assert_eq!(hierarchical.video_encoder_tune, "hq");
@@ -355,9 +356,10 @@ mod tests {
         assert_eq!(svt.video_encoder_preset, "6");
         assert_eq!(svt.video_quality_control_mode, QualityControlMode::Crf);
         assert_eq!(svt.video_quality_value, "38");
-        assert!(svt
-            .video_quality_advanced_params
-            .starts_with("-svtav1-params tune=0:keyint=321"));
+        assert!(
+            svt.video_quality_advanced_params
+                .starts_with("-svtav1-params tune=0:keyint=321")
+        );
         assert_eq!(svt.color_pixel_format, "yuv420p10le");
 
         let x265 = find("x265 默认推荐最终压制方案");
@@ -423,19 +425,22 @@ mod tests {
 
         let ico = find("Windows 标准多尺寸 ICO 图标");
         assert_eq!(ico.output_container, ".ico");
-        assert!(ico
-            .custom_full_command
-            .starts_with("-hide_banner -y -i \"<InputFile>\""));
+        assert!(
+            ico.custom_full_command
+                .starts_with("-hide_banner -y -i \"<InputFile>\"")
+        );
         assert_eq!(ico.custom_full_command.matches("split=7").count(), 1);
-        assert!(ico
-            .custom_full_command
-            .contains("[0:v]split=7[s16][s24][s32][s48][s64][s128][s256]"));
+        assert!(
+            ico.custom_full_command
+                .contains("[0:v]split=7[s16][s24][s32][s48][s64][s128][s256]")
+        );
         assert!(ico.custom_full_command.contains("-c:v:6 png"));
         assert!(ico.custom_full_command.ends_with("\"<OutputFile>\""));
         // 「完全自己写」预设不参与滤镜排序规范化
-        assert!(!ico
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::Unset));
+        assert!(
+            !ico.filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::Unset)
+        );
     }
 }

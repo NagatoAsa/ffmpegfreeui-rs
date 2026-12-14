@@ -14,8 +14,8 @@
 use std::path::Path;
 
 use crate::encoder::{
-    capabilities, compatible_subtitle_codec, mime_for_attachment_with_kind, AttachmentMimeKind,
-    SubtitleCodecPolicy,
+    AttachmentMimeKind, SubtitleCodecPolicy, capabilities, compatible_subtitle_codec,
+    mime_for_attachment_with_kind,
 };
 use crate::preset::{
     AttachmentOption, AttachmentType, ChapterOption, ChapterSource, MetadataOption, PresetV6,
@@ -647,10 +647,12 @@ mod tests {
         preset.attachment_option = AttachmentOption::Clear;
         let extras = build_extras(&preset, "/videos/in.mp4", "/outputs/out.mkv", 1, 1);
         assert_eq!(extras.output_args.len(), 12);
-        assert!(!extras
-            .output_args
-            .iter()
-            .any(|arg| arg.contains("-map 0:t?")));
+        assert!(
+            !extras
+                .output_args
+                .iter()
+                .any(|arg| arg.contains("-map 0:t?"))
+        );
         assert!(!extras.explicit_map);
     }
 

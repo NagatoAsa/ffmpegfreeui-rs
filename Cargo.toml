@@ -1,10 +1,10 @@
 [workspace]
 members = ["crates/core", "crates/platform", "crates/ui", "crates/app"]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
-version = "0.10.5"
-edition = "2021"
+version = "0.10.6"
+edition = "2024"
 license = "MIT"
 authors = ["NagatoAsa"]
 description = "ffmpegfreeui-rs —— 使用 Rust 与 egui 构建的跨平台 FFmpeg 图形界面（简体中文）"
@@ -27,6 +27,8 @@ eframe = { version = "0.37", default-features = false, features = [
 egui = "0.37"
 egui_extras = { version = "0.37", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Linux 窗口后端强制选择：与 eframe/egui-winit 已锁定的 winit 版本一致，仅 UI 的 Linux 目标直接使用。
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
 
 # 纯 Rust 基础依赖（禁止需要 C 编译器 / pkg-config / CMake 的依赖）
 serde = { version = "1", features = ["derive"] }

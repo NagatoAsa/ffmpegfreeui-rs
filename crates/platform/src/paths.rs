@@ -414,8 +414,8 @@ pub fn group_items_by_parent<'a>(
 #[must_use]
 pub fn select_items_in_explorer(paths: &[PathBuf]) -> usize {
     use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
-        COINIT_DISABLE_OLE1DDE,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{
@@ -1052,11 +1052,11 @@ fn recycle_on_dedicated_sta_thread(path: &Path) -> RecycleOutcome {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::mpsc;
     use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, SHFILEOPSTRUCTW,
+        SHFileOperationW,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(30);
@@ -1364,7 +1364,7 @@ fn sid_slice_from_token_buffer(buffer: &[u8], header_len: usize) -> Option<&[u8]
 
 #[cfg(windows)]
 fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
 
     let mut size: u32 = 0;
     // SAFETY: 先取长度；buffer 为空且长度为 0 是文档允许的。
@@ -1409,11 +1409,7 @@ fn token_is_restricted(token: windows_sys::Win32::Foundation::HANDLE) -> Option<
             &mut size,
         )
     };
-    if ok == 0 {
-        None
-    } else {
-        Some(value != 0)
-    }
+    if ok == 0 { None } else { Some(value != 0) }
 }
 
 /// `TokenRestrictedSids = 11`（`TOKEN_GROUPS`：`DWORD GroupCount` + 数组）。
@@ -1510,7 +1506,7 @@ fn token_integrity_label(token: windows_sys::Win32::Foundation::HANDLE) -> &'sta
 #[cfg(windows)]
 fn apartment_label_current_thread() -> &'static str {
     use windows_sys::Win32::System::Com::{
-        CoGetApartmentType, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA,
+        APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, CoGetApartmentType,
     };
     let mut apartment_type = 0;
     let mut qualifier = 0;
@@ -1640,10 +1636,10 @@ fn recycle_metadata_matches_in(
         if !metadata.is_file() || metadata.len() > 64 * 1024 {
             continue;
         }
-        if let Ok(modified) = metadata.modified() {
-            if modified < not_before {
-                continue;
-            }
+        if let Ok(modified) = metadata.modified()
+            && modified < not_before
+        {
+            continue;
         }
         let Ok(bytes) = std::fs::read(entry.path()) else {
             continue;
@@ -1727,7 +1723,7 @@ fn query_recycle_bin(volume_root: &Path) -> Option<RecycleBinSnapshot> {
 #[cfg(windows)]
 fn query_recycle_bin_with_hr(volume_root: &Path) -> (Option<RecycleBinSnapshot>, Option<i32>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 
     let mut root = volume_root.as_os_str().encode_wide().collect::<Vec<u16>>();
     root.push(0);
@@ -1758,7 +1754,7 @@ fn query_recycle_bin_with_hr(volume_root: &Path) -> (Option<RecycleBinSnapshot>,
 #[cfg(windows)]
 fn current_user_sid() -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
@@ -2054,9 +2050,11 @@ mod tests {
         ];
         let gdbus = gdbus_show_items_argv(&uris);
         assert_eq!(gdbus[0], "call");
-        assert!(gdbus
-            .iter()
-            .any(|arg| arg == "org.freedesktop.FileManager1"));
+        assert!(
+            gdbus
+                .iter()
+                .any(|arg| arg == "org.freedesktop.FileManager1")
+        );
         let array = &gdbus[8];
         assert!(array.starts_with('[') && array.ends_with(']'));
         assert!(array.contains("file:///tmp/a.mkv"));
@@ -2064,9 +2062,11 @@ mod tests {
         assert_eq!(gdbus[9], "", "startup id 为空字符串");
 
         let dbus_send = dbus_send_show_items_argv(&uris);
-        assert!(dbus_send
-            .iter()
-            .any(|arg| arg == "--dest=org.freedesktop.FileManager1"));
+        assert!(
+            dbus_send
+                .iter()
+                .any(|arg| arg == "--dest=org.freedesktop.FileManager1")
+        );
         let array = dbus_send
             .iter()
             .find(|arg| arg.starts_with("array:string:"))
@@ -2139,16 +2139,50 @@ mod tests {
 
     /// 真实回退冒烟（手动运行）：把 PATH 临时换成只含假 `xdg-open` 的目录（无 gdbus/dbus-send/gio），
     /// 验证无 D-Bus/FileManager1 时 `reveal_many` 回退为按目录打开且不 panic。
+    /// 父测试不改写自身环境，只通过 `Command.env("PATH", ...)` 为隔离子进程设置初始 PATH。
     /// 运行：`--ignored reveal_many_real_fallback_without_launchers --nocapture`。
     #[test]
-    #[ignore = "改进程 PATH；手动运行验证无 D-Bus 回退"]
+    #[ignore = "手动运行验证无 D-Bus 回退（通过子进程隔离设置 PATH）"]
     fn reveal_many_real_fallback_without_launchers() {
-        struct PathGuard(String);
-        impl Drop for PathGuard {
-            fn drop(&mut self) {
-                std::env::set_var("PATH", &self.0);
+        const CHILD_ENV: &str = "FFMPEGFREEUI_RS_REVEAL_FALLBACK_CHILD";
+        const ROOT_ENV: &str = "FFMPEGFREEUI_RS_REVEAL_FALLBACK_ROOT";
+        const TEST_NAME: &str = "reveal_many_real_fallback_without_launchers";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root =
+                PathBuf::from(std::env::var_os(ROOT_ENV).expect("隔离子进程缺少临时目录路径"));
+            let first = root.join("输出 一.mkv");
+            let second = root.join("输出 二.mkv");
+            let marker = root.join("opened-dirs.txt");
+            let outcome = reveal_many(&[first, second]);
+            eprintln!("[real reveal_many fallback] {outcome:?}");
+            assert!(
+                !outcome.opened_dirs.is_empty(),
+                "无 gdbus/dbus-send 时应回退打开目录：{outcome:?}"
+            );
+            assert!(
+                outcome.selected.is_empty(),
+                "无 D-Bus 时不应有 ShowItems 选中"
+            );
+            // spawn_detached 是分离启动：等假 xdg-open 脚本落盘（≤2s）。
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut opened = String::new();
+            while std::time::Instant::now() < deadline {
+                opened = std::fs::read_to_string(&marker).unwrap_or_default();
+                if opened.contains("reveal-fallback") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(
+                opened.contains("reveal-fallback"),
+                "假 xdg-open 应收到目录参数，实际：{opened:?}"
+            );
+            return;
         }
+
+        use std::process::Command;
+
         let dir = TempDir::new("reveal-fallback");
         let first = dir.path().join("输出 一.mkv");
         let second = dir.path().join("输出 二.mkv");
@@ -2168,29 +2202,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        let _guard = PathGuard(old_path);
-        std::env::set_var("PATH", &bin);
-        let outcome = reveal_many(&[first, second]);
-        eprintln!("[real reveal_many fallback] {outcome:?}");
+        let exe = std::env::current_exe().expect("定位当前测试程序");
+        let output = Command::new(&exe)
+            .args([TEST_NAME, "--ignored", "--nocapture", "--test-threads=1"])
+            .env("PATH", &bin)
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, dir.path())
+            .output()
+            .expect("启动 reveal_many 回退隔离测试子进程");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !outcome.opened_dirs.is_empty(),
-            "无 gdbus/dbus-send 时应回退打开目录：{outcome:?}"
+            output.status.success(),
+            "reveal_many 回退隔离子进程失败\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            outcome.selected.is_empty(),
-            "无 D-Bus 时不应有 ShowItems 选中"
+            stdout.contains("1 passed; 0 failed"),
+            "reveal_many 回退隔离子进程未恰好执行 1 个目标用例\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        // spawn_detached 是分离启动：等假 xdg-open 脚本落盘（≤2s）。
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut opened = String::new();
-        while std::time::Instant::now() < deadline {
-            opened = std::fs::read_to_string(&marker).unwrap_or_default();
-            if opened.contains("reveal-fallback") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let opened = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(
             opened.contains("reveal-fallback"),
             "假 xdg-open 应收到目录参数，实际：{opened:?}"
@@ -2783,7 +2813,9 @@ mod tests {
                 .contains("未执行 shell")
         );
         // shell 报错。
-        assert!(recycle_cause_hint(&base(RecycleProof::None, 5, Some(true))).contains("返回错误码"));
+        assert!(
+            recycle_cause_hint(&base(RecycleProof::None, 5, Some(true))).contains("返回错误码")
+        );
         // 目录可写 + shell 返回 0 + 无条目 = shell 静默降级（实测形态）。
         let silently_degraded = recycle_cause_hint(&base(RecycleProof::None, 0, Some(true)));
         assert!(
@@ -2812,7 +2844,7 @@ mod tests {
     /// 超时与 panic 诊断：`recv_timeout` 的 Timeout 与 Disconnected（panic/提前退出）必须映射成不同原因。
     #[test]
     fn abort_mapping_distinguishes_timeout_and_disconnected() {
-        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
 
         let (tx, rx) = channel::<()>();
         let timeout = rx

@@ -412,21 +412,21 @@ pub fn vmaf_model_names(ffmpeg: &Path) -> Vec<String> {
     if ffmpeg.is_file() {
         files.push(ffmpeg.to_path_buf());
     }
-    if let Some(dir) = ffmpeg.parent() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let lower = name.to_ascii_lowercase();
-                let looks_like_library =
-                    lower.starts_with("libavfilter") || lower.starts_with("libvmaf");
-                let dynamic =
-                    lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib");
-                if looks_like_library && dynamic {
-                    files.push(path);
-                }
+    if let Some(dir) = ffmpeg.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let looks_like_library =
+                lower.starts_with("libavfilter") || lower.starts_with("libvmaf");
+            let dynamic =
+                lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib");
+            if looks_like_library && dynamic {
+                files.push(path);
             }
         }
     }
@@ -466,21 +466,19 @@ pub fn vmaf_hdr_models_supported(ffmpeg: &Path) -> bool {
     if ffmpeg.is_file() {
         files.push(ffmpeg.to_path_buf());
     }
-    if let Some(dir) = ffmpeg.parent() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let lower = name.to_ascii_lowercase();
-                if (lower.starts_with("libavfilter") || lower.starts_with("libvmaf"))
-                    && (lower.contains(".so")
-                        || lower.ends_with(".dll")
-                        || lower.ends_with(".dylib"))
-                {
-                    files.push(path);
-                }
+    if let Some(dir) = ffmpeg.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if (lower.starts_with("libavfilter") || lower.starts_with("libvmaf"))
+                && (lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib"))
+            {
+                files.push(path);
             }
         }
     }
@@ -492,10 +490,10 @@ pub fn vmaf_hdr_models_supported(ffmpeg: &Path) -> bool {
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FILE_SIZE {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.windows(needle.len()).any(|window| window == needle) {
-                return false;
-            }
+        if let Ok(bytes) = std::fs::read(&path)
+            && bytes.windows(needle.len()).any(|window| window == needle)
+        {
+            return false;
         }
     }
     true
@@ -537,14 +535,12 @@ fn scan_model_names(bytes: &[u8]) -> Vec<String> {
         {
             end += 1;
         }
-        if end > i + prefix_len {
-            if let Ok(candidate) = std::str::from_utf8(&bytes[i..end]) {
-                if let Some(model) = normalize_model_name(candidate) {
-                    if !found.iter().any(|m| m == &model) {
-                        found.push(model);
-                    }
-                }
-            }
+        if end > i + prefix_len
+            && let Ok(candidate) = std::str::from_utf8(&bytes[i..end])
+            && let Some(model) = normalize_model_name(candidate)
+            && !found.iter().any(|m| m == &model)
+        {
+            found.push(model);
         }
         i = end.max(i + 1);
     }
@@ -1100,7 +1096,7 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::test_support::{write_fake_exe, TempDir};
+    use super::test_support::{TempDir, write_fake_exe};
     use super::*;
 
     #[test]

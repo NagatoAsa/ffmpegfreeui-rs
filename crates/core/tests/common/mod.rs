@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use ffmpegfreeui_rs_core::queue::{
     ChildHandle, ExitInfo, LineEvent, ProcessError, ProcessRunner, SpawnSpec,
 };

@@ -1196,10 +1196,11 @@ mod tests {
         assert_eq!(resolve_audio_private_id("不存在的编码器"), None);
 
         let he = find_audio_encoder("aac.fdk.he").unwrap();
-        assert!(he
-            .legacy_aliases
-            .iter()
-            .any(|alias| alias == "libfdk_aac -profile:a aac_he"));
+        assert!(
+            he.legacy_aliases
+                .iter()
+                .any(|alias| alias == "libfdk_aac -profile:a aac_he")
+        );
 
         // 命令行片段：复制流 `-c:a copy`、禁用 `-an`、默认附加参数会真正输出。
         assert_eq!(
@@ -1252,7 +1253,10 @@ mod tests {
             .iter()
             .find(|param| param.arg == "-aac_coder")
             .unwrap();
-        assert_eq!(coder.help_text(), "-aac_coder nmr/twoloop/fast（编码算法：nmr=默认，twoloop=旧版质量优先，fast=旧版速度优先）");
+        assert_eq!(
+            coder.help_text(),
+            "-aac_coder nmr/twoloop/fast（编码算法：nmr=默认，twoloop=旧版质量优先，fast=旧版速度优先）"
+        );
         // 范围说明不含 0/1 时不补全。
         let iblock = find_audio_encoder("vorbis.libvorbis")
             .unwrap()
@@ -1371,10 +1375,12 @@ mod tests {
                 );
             }
             // 命令行编码器名也作为解析别名（VB 旧版命令索引的回退）。
-            assert!(encoder
-                .legacy_aliases
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&encoder.command_name)));
+            assert!(
+                encoder
+                    .legacy_aliases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&encoder.command_name))
+            );
         }
     }
 
@@ -1393,7 +1399,7 @@ mod tests {
 
         let mut errors: Vec<String> = Vec::new();
         macro_rules! check_eq {
-            ($left:expr, $right:expr, $($arg:tt)+) => {
+            ($left:expr_2021, $right:expr_2021, $($arg:tt)+) => {
                 if $left != $right {
                     errors.push(format!("{}：left={:?} right={:?}", format_args!($($arg)+), $left, $right));
                 }

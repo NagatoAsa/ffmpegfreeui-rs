@@ -70,8 +70,7 @@ const FONTS_DIR_TOOLTIP: &str =
     "要正确渲染 ass 中所使用的非常用字体，除了将字体文件安装到系统外，还可以手动指定文件夹";
 const SUBTITLE_FOLDER_TOOLTIP: &str = "字幕文件在其他地方吗？可在此指定文件夹";
 const SUBTITLE_NAME_TOOLTIP: &str = "字幕文件名不与视频同名？可在此指定多余字符 (不含后缀)";
-const CUSTOM_FILTER_WATER: &str =
-    "一旦写了这个，本页所有设置除了总开关之外全部失效，以这里的为准，这就像是自定义参数里完全自己写模式一样";
+const CUSTOM_FILTER_WATER: &str = "一旦写了这个，本页所有设置除了总开关之外全部失效，以这里的为准，这就像是自定义参数里完全自己写模式一样";
 
 fn is_enabled(preset: &PresetV6) -> bool {
     preset.subtitle_burn_filter != SubtitleBurnFilter::NotSelected
@@ -440,7 +439,7 @@ mod tests {
     #[test]
     fn layout_matches_3fui_four_columns_order_and_widths() {
         // Designer：总开关 → 四列内容（左 320 / 中 330 / 右 130 / 最右 Fill≈304）。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.subtitle_burn_filter = SubtitleBurnFilter::Subtitles;
         preset.subtitle_source = SubtitleSource::ExternalFile;

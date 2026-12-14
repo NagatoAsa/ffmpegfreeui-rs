@@ -30,12 +30,13 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::Com::{
-    CoGetApartmentType, CoInitializeEx, CoUninitialize, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA,
-    APTTYPE_STA, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+    APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoGetApartmentType, CoInitializeEx,
+    CoUninitialize,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FO_DELETE, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHQUERYRBINFO, SHQueryRecycleBinW,
 };
 
 /// 实机（真实回收站）用例开关：默认跳过，避免 CI/日常测试向真实回收站写条目。
@@ -233,7 +234,7 @@ fn recycle_bin_writable(path: &Path) -> bool {
 /// 进程令牌的用户 SID（`OpenProcessToken` + `GetTokenInformation(TokenUser)`）。
 fn current_user_sid() -> Option<String> {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token: HANDLE = std::ptr::null_mut();

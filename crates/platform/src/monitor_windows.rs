@@ -10,7 +10,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
@@ -39,7 +39,7 @@ struct SystemProcessorPerformanceInformation {
 }
 
 #[link(name = "ntdll")]
-extern "system" {
+unsafe extern "system" {
     fn NtQuerySystemInformation(
         system_information_class: u32,
         system_information: *mut c_void,
@@ -165,11 +165,7 @@ pub(super) fn cpu_model_name() -> Option<String> {
 pub(super) fn logical_core_count() -> usize {
     // SAFETY: 纯查询调用。
     let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
-    if count == 0 {
-        1
-    } else {
-        count
-    }
+    if count == 0 { 1 } else { count }
 }
 
 /// 指定路径所在卷的容量（`GetDiskFreeSpaceExW`）。
@@ -265,11 +261,7 @@ pub(super) fn page_size() -> u64 {
         GetSystemInfo(&mut info);
     }
     let size = info.dwPageSize as u64;
-    if size == 0 {
-        4096
-    } else {
-        size
-    }
+    if size == 0 { 4096 } else { size }
 }
 
 fn open_process(pid: u32) -> Option<HANDLE> {

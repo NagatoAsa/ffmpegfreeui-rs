@@ -29,7 +29,7 @@ use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::pages::{sub_nav, sub_nav_panel};
-use crate::state::{AppState, ParamPage, PARAM_NAV};
+use crate::state::{AppState, PARAM_NAV, ParamPage};
 use crate::widgets;
 
 /// 参数面板容器：二级导航 210px + 子页内容。
@@ -49,11 +49,220 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>)
         }
     });
 
+    let edge_to_edge_tabs = matches!(state.param_page, ParamPage::CustomArgs | ParamPage::Extras);
     egui::Frame::NONE
-        .inner_margin(egui::Margin::same(20))
+        .inner_margin(if edge_to_edge_tabs {
+            egui::Margin::ZERO
+        } else {
+            egui::Margin::same(20)
+        })
         .show(ui, |ui| {
             render_param_page(state, ui, cmd_tx);
         });
+}
+
+/// 参数页正文的内边距容器（页内固定 Tab 条的正文仍按 3FUI `ModernPanel1.Padding=20`）。
+pub(super) fn tab_body_frame<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 20,
+            right: 20,
+            top: 6,
+            bottom: 20,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// 标题 + 指定语义色的行内说明（如 Goldenrod 推荐、IndianRed 警告）。
+pub(super) fn inline_title_toned(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    color: egui::Color32,
+) -> egui::Response {
+    let theme = crate::theme::current(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .size(theme.font_section)
+                .color(theme.text),
+        );
+        if !description.is_empty() {
+            ui.add_space(2.0);
+            widgets::wrapped_label(ui, description, color, theme.font_body);
+        }
+    })
+    .response
+}
+
+/// 3FUI 语义色复选框（22px / 圆角5 / 无边框）：用于调色、响度列底部的参数启用勾选。
+pub(super) fn tone_checkbox(
+    ui: &mut egui::Ui,
+    text: &str,
+    value: &mut bool,
+    tone: egui::Color32,
+) -> egui::Response {
+    let theme = crate::theme::current(ui.ctx());
+    let enabled = ui.is_enabled();
+    let size = theme.checkbox_size;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(theme.font_body),
+        theme.text,
+    );
+    let gap = if galley.size().x > 0.0 {
+        widgets::CHECKBOX_TEXT_GAP
+    } else {
+        0.0
+    };
+    let width = size + gap + galley.size().x;
+    let height = galley.size().y.max(theme.checkbox_control_height).max(size);
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let mut toggled = enabled && response.clicked();
+    if enabled
+        && response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+    {
+        toggled = true;
+    }
+    if toggled {
+        if response.clicked() {
+            response.request_focus();
+        }
+        *value = !*value;
+        response.mark_changed();
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - size * 0.5),
+        egui::vec2(size, size),
+    );
+    let fill = if *value {
+        if enabled {
+            tone
+        } else {
+            // 禁用选中：框体（含无文字控件）明显压暗，与白勾的禁用态同步。
+            tone.gamma_multiply(0.35)
+        }
+    } else if !enabled {
+        theme.checkbox_bg.gamma_multiply(0.35)
+    } else if response.hovered() {
+        theme.checkbox_hover_bg
+    } else {
+        theme.checkbox_bg
+    };
+    let radius = egui::CornerRadius::same(theme.checkbox_radius);
+    ui.painter().rect_filled(box_rect, radius, fill);
+    if *value {
+        let check_alpha = if enabled { 1.0 } else { 0.35 };
+        let stroke = egui::Stroke::new(2.2, theme.checkbox_check.gamma_multiply(check_alpha));
+        ui.painter().line_segment(
+            [
+                egui::pos2(
+                    box_rect.left() + size * 0.20,
+                    box_rect.center().y + size * 0.02,
+                ),
+                egui::pos2(
+                    box_rect.left() + size * 0.43,
+                    box_rect.bottom() - size * 0.22,
+                ),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(
+                    box_rect.left() + size * 0.43,
+                    box_rect.bottom() - size * 0.22,
+                ),
+                egui::pos2(box_rect.right() - size * 0.20, box_rect.top() + size * 0.24),
+            ],
+            stroke,
+        );
+    }
+    let text_left = box_rect.right() + gap;
+    ui.painter().galley(
+        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        },
+    );
+    response
+}
+
+/// 灰底圆角多行编辑器（3FUI `ModernTextBox` 外观）：主体 `#363636`、左侧 `#505050` 行号槽。
+///
+/// 保留 `TextEditOutput` 的光标/选区与变更信息，供调用方继续按原逻辑读写值。
+pub(super) fn code_editor(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    rows: usize,
+    hint: &str,
+    width: Option<f32>,
+) -> egui::text_edit::TextEditOutput {
+    let theme = crate::theme::current(ui.ctx());
+    let full_width = width
+        .map(|value| value.min(ui.available_width()))
+        .unwrap_or(ui.available_width())
+        .max(120.0);
+    let editor_width = (full_width - 28.0 - 10.0 - 2.0).max(80.0);
+    let outer = widgets::list_shell_frame(&theme).show(ui, |ui| {
+        ui.set_width(full_width);
+        let editor_id = ui.make_persistent_id(("preset-panel-code-editor", &id_salt));
+        egui::TextEdit::multiline(text)
+            .id(editor_id)
+            .hint_text(hint)
+            .desired_rows(rows)
+            // 有限宽度：长参数文本在编辑区内部自动软换行，不产生横向滚动把行首推到行号槽下。
+            .desired_width(editor_width)
+            .font(egui::TextStyle::Monospace)
+            // TextEdit 的 `.margin()` 在显式 `.frame()` 时会被忽略；内边距必须放在 frame 上，
+            // 这样正文才真正从 18px 行号槽右侧起笔，并在有限宽度内换行。
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 28,
+                right: 10,
+                top: 8,
+                bottom: 8,
+            }))
+            .show(ui)
+    });
+    let output = outer.inner;
+    let rect = output.response.rect;
+    let gutter_width = 18.0;
+    let gutter =
+        egui::Rect::from_min_size(rect.left_top(), egui::vec2(gutter_width, rect.height()));
+    let radius = theme.corner_lg();
+    let painter = ui.painter();
+    painter.rect_filled(gutter, radius, theme.list_header_separator);
+    let line_height = (theme.font_mono + 4.0).max(17.0);
+    let line_count = text.lines().count().max(1);
+    for line in 0..line_count {
+        painter.text(
+            egui::pos2(
+                gutter.right() - 4.0,
+                rect.top() + 8.0 + line as f32 * line_height,
+            ),
+            egui::Align2::RIGHT_TOP,
+            format!("{}", line + 1),
+            egui::FontId::proportional(theme.font_small),
+            theme.text,
+        );
+    }
+    output
 }
 
 /// 子页路由。
@@ -427,6 +636,105 @@ mod tests {
             state.param_page,
             ParamPage::Overview,
             "参数面板默认选中参数总览（3FUI Designer 默认页）"
+        );
+    }
+
+    fn checkbox_rect_fill(output: &egui::FullOutput) -> Option<egui::Color32> {
+        fn walk(shape: &egui::Shape) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(walk),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| walk(&shape.shape))
+    }
+
+    #[test]
+    fn tone_checkbox_toggles_with_space_and_dims_disabled_box() {
+        let theme = crate::theme::Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(240.0, 80.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut value = false;
+        let mut id = None;
+        let mut rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(make_input(), |ui| {
+            let response = super::tone_checkbox(ui, "", &mut value, theme.slider_tone_red);
+            id = Some(response.id);
+            rect = response.rect;
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            rect.width(),
+            theme.checkbox_size,
+            "无文字时也应保留完整22px框体"
+        );
+        assert!(rect.height() >= theme.checkbox_size);
+        let id = id.expect("checkbox response id");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut raw = make_input();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut output = ctx.run_ui(raw, |ui| {
+            let _ = super::tone_checkbox(ui, "", &mut value, theme.slider_tone_red);
+        });
+        output.textures_delta.clear();
+        assert!(value, "聚焦后按 Space 应切换复选框");
+
+        let render_fill = |enabled: bool, checked: bool, text: &str| -> egui::Color32 {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let mut value = checked;
+            let mut output = ctx.run_ui(make_input(), |ui| {
+                if enabled {
+                    let _ = super::tone_checkbox(ui, text, &mut value, theme.slider_tone_red);
+                } else {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = super::tone_checkbox(ui, text, &mut value, theme.slider_tone_red);
+                    });
+                }
+            });
+            output.textures_delta.clear();
+            checkbox_rect_fill(&output).expect("复选框应绘制框体")
+        };
+        let enabled_unchecked = render_fill(true, false, "");
+        let disabled_unchecked = render_fill(false, false, "");
+        assert!(
+            disabled_unchecked.r() < enabled_unchecked.r()
+                && disabled_unchecked.a() < enabled_unchecked.a(),
+            "禁用未选框（无文字）应压暗：{:?} vs {:?}",
+            disabled_unchecked,
+            enabled_unchecked
+        );
+        let enabled_checked = render_fill(true, true, "");
+        let disabled_checked = render_fill(false, true, "");
+        assert!(
+            disabled_checked.r() < enabled_checked.r()
+                && disabled_checked.g() < enabled_checked.g()
+                && disabled_checked.a() < enabled_checked.a(),
+            "禁用已选框（无文字）的框体应压暗：{:?} vs {:?}",
+            disabled_checked,
+            enabled_checked
+        );
+        let enabled_text = render_fill(true, true, "亮度");
+        let disabled_text = render_fill(false, true, "亮度");
+        assert!(
+            disabled_text.r() < enabled_text.r(),
+            "禁用已选框（带文字）同样应压暗：{:?} vs {:?}",
+            disabled_text,
+            enabled_text
         );
     }
 }

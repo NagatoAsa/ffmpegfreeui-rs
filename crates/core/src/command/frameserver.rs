@@ -387,9 +387,11 @@ mod tests {
             format!("FFVideoSource(\"{}\")", input.to_string_lossy())
         );
         assert_eq!(scripts[1].path, dir.join("in.0123456789abcdef.vpy"));
-        assert!(scripts[1]
-            .content
-            .contains(&input.to_string_lossy().into_owned()));
+        assert!(
+            scripts[1]
+                .content
+                .contains(&input.to_string_lossy().into_owned())
+        );
         // 实际写出且为 UTF-8 无 BOM。
         let written = std::fs::read(&scripts[0].path).unwrap();
         assert_eq!(written, scripts[0].content.as_bytes());
@@ -446,9 +448,11 @@ mod tests {
         assert!(error.to_string().contains("AviSynth 脚本模板文件不存在"));
 
         let disabled = PresetV6::default();
-        assert!(generate_frameserver_scripts(&disabled, &input, "id", &dir)
-            .expect("未启用")
-            .is_empty());
+        assert!(
+            generate_frameserver_scripts(&disabled, &input, "id", &dir)
+                .expect("未启用")
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

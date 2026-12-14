@@ -17,7 +17,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::encoder::{find_audio_encoder, find_video_encoder, AudioEncoderData, VideoEncoderData};
+use crate::encoder::{AudioEncoderData, VideoEncoderData, find_audio_encoder, find_video_encoder};
 use crate::preset::{CommandStage, PresetV6, QualityControlMode};
 
 /// 规范 FFmpeg 参数名（VB `规范FFmpeg参数名`）：空→空，无前导 `-` 时补上。
@@ -766,32 +766,38 @@ mod tests {
         );
 
         // 未请求视频输出 / 复制流 / 禁用 → 不写质量控制参数。
-        assert!(quality_args(
-            &preset,
-            x264(),
-            CommandStage::NormalSingle,
-            &target(&["v:0"]),
-            false
-        )
-        .is_empty());
+        assert!(
+            quality_args(
+                &preset,
+                x264(),
+                CommandStage::NormalSingle,
+                &target(&["v:0"]),
+                false
+            )
+            .is_empty()
+        );
         let copy = find_builtin_video_encoder("copy").expect("内置 copy");
-        assert!(quality_args(
-            &preset,
-            copy,
-            CommandStage::NormalSingle,
-            &target(&["v:0"]),
-            true
-        )
-        .is_empty());
+        assert!(
+            quality_args(
+                &preset,
+                copy,
+                CommandStage::NormalSingle,
+                &target(&["v:0"]),
+                true
+            )
+            .is_empty()
+        );
         let disabled = find_builtin_video_encoder("-vn").expect("内置禁用");
-        assert!(quality_args(
-            &preset,
-            disabled,
-            CommandStage::NormalSingle,
-            &target(&["v:0"]),
-            true
-        )
-        .is_empty());
+        assert!(
+            quality_args(
+                &preset,
+                disabled,
+                CommandStage::NormalSingle,
+                &target(&["v:0"]),
+                true
+            )
+            .is_empty()
+        );
 
         // CQP + NVENC：自动补 -rc constqp，再写 -qp（模式回退默认名）。
         let nvenc = find_builtin_video_encoder("av1_nvenc").expect("内置 av1_nvenc");
@@ -868,14 +874,16 @@ mod tests {
             ]
         );
         preset.video_quality_control_mode = crate::preset::QualityControlMode::Cbr;
-        assert!(quality_args(
-            &preset,
-            nvenc,
-            CommandStage::NormalSingle,
-            &target(&["v:0"]),
-            true
-        )
-        .contains(&"-rc:v:0 cbr".to_owned()));
+        assert!(
+            quality_args(
+                &preset,
+                nvenc,
+                CommandStage::NormalSingle,
+                &target(&["v:0"]),
+                true
+            )
+            .contains(&"-rc:v:0 cbr".to_owned())
+        );
 
         // TPE + 基础码率：二压阶段不写质量参数，但 min/max/bufsize 仍按 3FUI 全写。
         preset.video_quality_control_mode = crate::preset::QualityControlMode::Tpe;
@@ -1278,9 +1286,11 @@ mod tests {
         );
         let token = path.rsplit('-').next().unwrap();
         assert_eq!(token.len(), 12, "sha256 前 6 字节 = 12 位 hex");
-        assert!(token
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+        assert!(
+            token
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        );
 
         let second = second_pass_args(
             &PresetV6::default(),
@@ -1293,20 +1303,24 @@ mod tests {
         assert_eq!(second[1], first[1]);
 
         // 非二压阶段不写 pass 参数。
-        assert!(second_pass_args(
-            &PresetV6::default(),
-            input,
-            output,
-            CommandStage::NormalSingle
-        )
-        .is_empty());
-        assert!(second_pass_args(
-            &PresetV6::default(),
-            input,
-            output,
-            CommandStage::ProbeDuration
-        )
-        .is_empty());
+        assert!(
+            second_pass_args(
+                &PresetV6::default(),
+                input,
+                output,
+                CommandStage::NormalSingle
+            )
+            .is_empty()
+        );
+        assert!(
+            second_pass_args(
+                &PresetV6::default(),
+                input,
+                output,
+                CommandStage::ProbeDuration
+            )
+            .is_empty()
+        );
 
         // 输入为占位符/空：passlog 落在当前目录的相对名字（无目录前缀）。
         let placeholder = second_pass_args(

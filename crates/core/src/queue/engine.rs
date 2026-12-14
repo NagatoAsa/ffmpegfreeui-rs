@@ -51,17 +51,17 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::preset::{CommandStage, PresetV6};
 use crate::queue::cache;
 use crate::queue::log::{LogBuffer, LogEntry};
 use crate::queue::progress::{
-    calculate_effective_total, extract_duration_seconds, format_size, ClipInfo, MediaDurationHint,
-    Progress, ProgressParser,
+    ClipInfo, MediaDurationHint, Progress, ProgressParser, calculate_effective_total,
+    extract_duration_seconds, format_size,
 };
-use crate::queue::{stage_display_name, ExecToken, Step, StepState, Task, TaskId, TaskState};
+use crate::queue::{ExecToken, Step, StepState, Task, TaskId, TaskState, stage_display_name};
 use crate::settings::{DataPaths, FailedOutputDelete, TaskNameObfuscation};
 
 /// 进度事件节流间隔（每任务 ≤10Hz）。
@@ -1876,10 +1876,10 @@ impl EngineState {
             QueueCommand::ApplyPreset { ids, preset } => {
                 let mut changed = false;
                 for id in ids {
-                    if let Some(index) = self.find_index(&id) {
-                        if self.tasks[index].apply_preset((*preset).clone()) {
-                            changed = true;
-                        }
+                    if let Some(index) = self.find_index(&id)
+                        && self.tasks[index].apply_preset((*preset).clone())
+                    {
+                        changed = true;
                     }
                 }
                 if changed {
@@ -2133,25 +2133,25 @@ impl EngineState {
     fn reset_tasks(&mut self, ids: &[TaskId]) {
         let mut changed = false;
         for id in ids {
-            if let Some(index) = self.find_index(id) {
-                if self.tasks[index].can_reset() {
-                    self.tasks[index].reset(false);
-                    // 3FUI 6.6.0 `重置`：`允许自动启动 = 允许自动启动 AndAlso 自动开始任务选项 = 0`
-                    // —— 重置后是否还允许自动启动受全局自动开始设置约束（引擎层持有该设置）。
-                    if !self.auto_start_enabled {
-                        self.tasks[index].allow_auto_start = false;
-                    }
-                    // 重置清空日志（结构版本 +1）：给日志窗口发送空的全量重建事件。
-                    let task = &self.tasks[index];
-                    let _ = self.event_tx.send(QueueEvent::TaskLog {
-                        id: task.id.clone(),
-                        entries: Vec::new(),
-                        version: task.log.version,
-                        structure_version: task.log.structure_version,
-                        reset: true,
-                    });
-                    changed = true;
+            if let Some(index) = self.find_index(id)
+                && self.tasks[index].can_reset()
+            {
+                self.tasks[index].reset(false);
+                // 3FUI 6.6.0 `重置`：`允许自动启动 = 允许自动启动 AndAlso 自动开始任务选项 = 0`
+                // —— 重置后是否还允许自动启动受全局自动开始设置约束（引擎层持有该设置）。
+                if !self.auto_start_enabled {
+                    self.tasks[index].allow_auto_start = false;
                 }
+                // 重置清空日志（结构版本 +1）：给日志窗口发送空的全量重建事件。
+                let task = &self.tasks[index];
+                let _ = self.event_tx.send(QueueEvent::TaskLog {
+                    id: task.id.clone(),
+                    entries: Vec::new(),
+                    version: task.log.version,
+                    structure_version: task.log.structure_version,
+                    reset: true,
+                });
+                changed = true;
             }
         }
         if changed {
@@ -2261,11 +2261,11 @@ impl EngineState {
             };
             // 不清理临时产物：断开进程（如二压 passlog）可能仍在写。
             runtime.cleanup.forget();
-            if let Some(mut child) = runtime.child.take() {
-                if !child.detach() {
-                    // 平台实现尚未 override：泄漏句柄以免 Drop 杀进程（进程组保持）。
-                    std::mem::forget(child);
-                }
+            if let Some(mut child) = runtime.child.take()
+                && !child.detach()
+            {
+                // 平台实现尚未 override：泄漏句柄以免 Drop 杀进程（进程组保持）。
+                std::mem::forget(child);
             }
         }
         self.shutdown = Some(ShutdownMode::Detach);
@@ -2436,15 +2436,14 @@ impl EngineState {
             // 3FUI 只在自动命名输出（计算输出位置时）创建输出目录；手动指定输出不创建。
             if self.tasks[index].output_auto_named
                 && !self.tasks[index].output.as_os_str().is_empty()
-            {
-                if let Err(error) = crate::command::output::create_output_directory(
+                && let Err(error) = crate::command::output::create_output_directory(
                     preset,
                     &self.tasks[index].input,
                     &self.tasks[index].output,
-                ) {
-                    self.fail_to_start(index, format!("创建输出目录失败：{error}"));
-                    return false;
-                }
+                )
+            {
+                self.fail_to_start(index, format!("创建输出目录失败：{error}"));
+                return false;
             }
         }
         // 3FUI `编码任务_v6.vb:810-826`：执行前按模板生成任务专属帧服务器脚本
@@ -2483,11 +2482,11 @@ impl EngineState {
 
         self.tasks[index].log.clear();
         self.tasks[index].steps = plan_stages.iter().map(stage_to_step).collect();
-        if self.tasks[index].command_line.is_some() {
-            if let Some(step) = self.tasks[index].steps.first_mut() {
-                // 3FUI 命令行任务步骤显示名为「命令行」（不是「编码」）。
-                step.display_name = "命令行".to_owned();
-            }
+        if self.tasks[index].command_line.is_some()
+            && let Some(step) = self.tasks[index].steps.first_mut()
+        {
+            // 3FUI 命令行任务步骤显示名为「命令行」（不是「编码」）。
+            step.display_name = "命令行".to_owned();
         }
         self.tasks[index].current_step = 0;
         self.tasks[index].progress = Progress::default();
@@ -2831,29 +2830,29 @@ impl EngineState {
             None => (CommandStage::NormalSingle, String::new()),
         };
         // 3FUI：stdout 全部进输出缓存；stderr 仅非 ffprobe 阶段进缓存。
-        if is_stdout || stage != CommandStage::ProbeDuration {
-            if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
-                step.push_output_line(text.clone());
-            }
+        if (is_stdout || stage != CommandStage::ProbeDuration)
+            && let Some(step) = self.tasks[index].steps.get_mut(step_index)
+        {
+            step.push_output_line(text.clone());
         }
         let recognized = runtime.parser.parse_line(&text);
         // 普通编码/命令行任务也可能从 stderr 的 Duration 行拿到媒体总时长（3FUI 兜底）：
         // 同步给进度解析器，否则百分比会一直为 0（Duration 行之前总时长未知）。
-        if self.tasks[index].media_duration.is_none() {
-            if let Some(seconds) = extract_duration_seconds(&text) {
-                self.tasks[index].media_duration = Some(seconds);
-                self.queue_dirty = true;
-                runtime
-                    .parser
-                    .set_media_duration_hint(MediaDurationHint::from_seconds(Some(seconds)));
-                let clip = self.tasks[index].preset.as_ref().map(ClipInfo::from_preset);
-                let total = calculate_effective_total(
-                    clip.as_ref(),
-                    Some(seconds),
-                    self.tasks[index].progress.total_seconds,
-                );
-                runtime.parser.set_effective_total(total);
-            }
+        if self.tasks[index].media_duration.is_none()
+            && let Some(seconds) = extract_duration_seconds(&text)
+        {
+            self.tasks[index].media_duration = Some(seconds);
+            self.queue_dirty = true;
+            runtime
+                .parser
+                .set_media_duration_hint(MediaDurationHint::from_seconds(Some(seconds)));
+            let clip = self.tasks[index].preset.as_ref().map(ClipInfo::from_preset);
+            let total = calculate_effective_total(
+                clip.as_ref(),
+                Some(seconds),
+                self.tasks[index].progress.total_seconds,
+            );
+            runtime.parser.set_effective_total(total);
         }
         if recognized {
             self.tasks[index].progress = runtime.parser.progress().clone();
@@ -3008,16 +3007,15 @@ impl EngineState {
         self.tasks[index].process_id = None;
         self.tasks[index].saved_process = None;
         self.tasks[index].disconnected = false;
-        if let Some(mut child) = runtime.child.take() {
-            if matches!(outcome, TaskOutcome::Failed | TaskOutcome::Stopped) {
-                if let Err(error) = child.terminate_tree(self.config.stop_grace) {
-                    self.tasks[index].log.append(
-                        &stage_name,
-                        format!("[ffmpegfreeui-rs] 终止进程树失败：{error}"),
-                        true,
-                    );
-                }
-            }
+        if let Some(mut child) = runtime.child.take()
+            && matches!(outcome, TaskOutcome::Failed | TaskOutcome::Stopped)
+            && let Err(error) = child.terminate_tree(self.config.stop_grace)
+        {
+            self.tasks[index].log.append(
+                &stage_name,
+                format!("[ffmpegfreeui-rs] 终止进程树失败：{error}"),
+                true,
+            );
         }
         let removed = runtime.cleanup.cleanup();
         if removed > 0 {
@@ -3043,17 +3041,15 @@ impl EngineState {
                 let preset = self.tasks[index].preset.clone();
                 let input = self.tasks[index].input.clone();
                 let output = self.tasks[index].output.clone();
-                if let Some(preset) = preset {
-                    if !output.as_os_str().is_empty() && output.is_file() {
-                        if let Err(error) =
-                            crate::command::output::apply_output_times(&preset, &input, &output)
-                        {
-                            self.tasks[index].log.append_system(
-                                "",
-                                format!("[ffmpegfreeui-rs] 保留文件时间失败：{error}"),
-                            );
-                        }
-                    }
+                if let Some(preset) = preset
+                    && !output.as_os_str().is_empty()
+                    && output.is_file()
+                    && let Err(error) =
+                        crate::command::output::apply_output_times(&preset, &input, &output)
+                {
+                    self.tasks[index]
+                        .log
+                        .append_system("", format!("[ffmpegfreeui-rs] 保留文件时间失败：{error}"));
                 }
             }
             TaskOutcome::Failed => {
@@ -3425,20 +3421,18 @@ impl EngineState {
         // 安全语义：终止返回错误且进程身份仍匹配（进程很可能仍在运行）时，不置
         // 「已停止」、不清理帧服务器脚本，保持断开态等待下次停止/轮询自然结束；
         // 否则会误删运行中进程正在使用的 `.avs/.vpy`（不删除仍被使用的文件）。
-        if let Err(error) = &signal_result {
-            if self.process_identity_matches(&process) {
-                self.tasks[index].log.append(
-                    &stage_name,
-                    format!(
-                        "[ffmpegfreeui-rs] 停止失败（进程仍在运行，保留帧服务器脚本）：{error}"
-                    ),
-                    true,
-                );
-                self.notify_updated(&id);
-                self.emit_task_log_snapshot(index);
-                self.mark_snapshot();
-                return;
-            }
+        if let Err(error) = &signal_result
+            && self.process_identity_matches(&process)
+        {
+            self.tasks[index].log.append(
+                &stage_name,
+                format!("[ffmpegfreeui-rs] 停止失败（进程仍在运行，保留帧服务器脚本）：{error}"),
+                true,
+            );
+            self.notify_updated(&id);
+            self.emit_task_log_snapshot(index);
+            self.mark_snapshot();
+            return;
         }
         // 3FUI `停止并报告是否停止执行`：先终止恢复进程，再记「正在停止任务」，手动停止置状态。
         self.tasks[index]
@@ -3446,10 +3440,10 @@ impl EngineState {
             .append_system(&stage_name, "[ffmpegfreeui-rs] 正在停止任务");
         self.tasks[index].request_stop();
         self.tasks[index].allow_auto_start = false;
-        if let Some(step) = self.tasks[index].current_step_mut() {
-            if step.state == StepState::Running {
-                step.state = StepState::Stopped;
-            }
+        if let Some(step) = self.tasks[index].current_step_mut()
+            && step.state == StepState::Running
+        {
+            step.state = StepState::Stopped;
         }
         self.tasks[index].clear_disconnected();
         self.cleanup_disconnected_frameserver_scripts(index);
@@ -3634,19 +3628,17 @@ impl EngineState {
         let was_executing = self.tasks[index].request_stop();
         // ：手动停止后关闭自动开始，避免被自动调度重新启动。
         self.tasks[index].allow_auto_start = false;
-        if let Some(step) = self.tasks[index].current_step_mut() {
-            if step.state == StepState::Running {
-                step.state = StepState::Stopped;
-            }
+        if let Some(step) = self.tasks[index].current_step_mut()
+            && step.state == StepState::Running
+        {
+            step.state = StepState::Stopped;
         }
         self.tasks[index]
             .log
             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
-        if was_executing {
-            if let Some(runtime) = self.running.remove(id) {
-                self.finalize_task(index, runtime, TaskOutcome::Stopped);
-                return;
-            }
+        if was_executing && let Some(runtime) = self.running.remove(id) {
+            self.finalize_task(index, runtime, TaskOutcome::Stopped);
+            return;
         }
         self.notify_updated(id);
         self.mark_snapshot();
@@ -3820,10 +3812,11 @@ fn signal_tree_with_grace(
 /// 解析 ffprobe 获取时长阶段的输出：首个可解析为 >0 的数值（3FUI `提取FFprobe时长`）。
 fn parse_probe_duration(output_cache: &[String]) -> Option<f64> {
     for line in output_cache {
-        if let Ok(value) = line.trim().parse::<f64>() {
-            if value.is_finite() && value > 0.0 {
-                return Some(value);
-            }
+        if let Ok(value) = line.trim().parse::<f64>()
+            && value.is_finite()
+            && value > 0.0
+        {
+            return Some(value);
         }
     }
     // 兜底：ffprobe 输出里带 `Duration: HH:MM:SS` 的情况。
@@ -3838,8 +3831,8 @@ fn parse_probe_duration(output_cache: &[String]) -> Option<f64> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::CommandExt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use crate::preset::CommandStage;
     use crate::queue::ExecToken;
@@ -4202,10 +4195,12 @@ mod tests {
         state.tasks = vec![completed, stopped];
         let ids: Vec<TaskId> = state.tasks.iter().map(|task| task.id.clone()).collect();
         state.reset_tasks(&ids);
-        assert!(state
-            .tasks
-            .iter()
-            .all(|task| task.state == TaskState::Pending));
+        assert!(
+            state
+                .tasks
+                .iter()
+                .all(|task| task.state == TaskState::Pending)
+        );
         assert!(
             state.tasks.iter().all(|task| !task.allow_auto_start),
             "全局自动开始关闭时，重置后允许自动启动必须为 false"
@@ -6521,9 +6516,11 @@ mod tests {
             task_log_events >= 3,
             "暂停/恢复/停止都应推 TaskLog，实际 {task_log_events}"
         );
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, QueueEvent::TaskUpdated(_))));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::TaskUpdated(_)))
+        );
     }
 
     #[test]
@@ -7173,7 +7170,7 @@ mod tests {
 
 #[cfg(test)]
 mod child_affinity_port_tests {
-    use super::{apply_child_affinity, format_affinity_cores, ChildHandle, ExitInfo, LineEvent};
+    use super::{ChildHandle, ExitInfo, LineEvent, apply_child_affinity, format_affinity_cores};
     use super::{ProcessAffinityError, ProcessError};
     use crossbeam_channel::Receiver;
     use std::sync::Mutex;
@@ -7289,7 +7286,7 @@ mod child_affinity_port_tests {
 
 #[cfg(test)]
 mod output_fallback_tests {
-    use super::{compute_output_path_with_video_fallback, DEFAULT_VIDEO_OUTPUT_CONTAINER};
+    use super::{DEFAULT_VIDEO_OUTPUT_CONTAINER, compute_output_path_with_video_fallback};
     use crate::preset::{AutoNamingOption, PresetV6, VideoEncoderType};
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -7357,7 +7354,7 @@ mod output_fallback_tests {
 
 #[cfg(test)]
 mod failed_output_cleanup_tests {
-    use super::{cleanup_failed_output_file, should_cleanup_failed_output, FailedOutputDelete};
+    use super::{FailedOutputDelete, cleanup_failed_output_file, should_cleanup_failed_output};
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
@@ -7514,10 +7511,12 @@ mod failed_output_cleanup_tests {
             "永久删除模式不得调用回收站"
         );
         assert_eq!(probes.remove_calls.borrow().len(), 1);
-        assert!(cleanup
-            .message
-            .expect("永久删除应写日志")
-            .contains("已永久删除"));
+        assert!(
+            cleanup
+                .message
+                .expect("永久删除应写日志")
+                .contains("已永久删除")
+        );
     }
 
     #[test]

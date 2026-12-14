@@ -17,3 +17,7 @@ serde_json = { workspace = true }
 
 # 系统原生文件/文件夹选择器（Linux 走 XDG Desktop Portal：KDE Dolphin/GNOME 等；Windows/macOS 原生）
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 强制走 winit EventLoopBuilderExtX11，不修改进程环境变量。
+winit = { workspace = true }

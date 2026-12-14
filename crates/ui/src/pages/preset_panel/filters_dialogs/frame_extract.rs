@@ -160,7 +160,7 @@ mod tests {
     fn layout_matches_3fui_two_columns_and_widths() {
         // Designer：左列（连续丢帧数量/连续相似要求/风险说明）在左，右列（帧丢弃判定 3 项）在右；
         // 输入框 100×32，高/低阈值可编辑下拉 150×32。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_mpdecimate_max = "16".to_owned();
         let summary = tests_support::summary(&tests_support::trace(

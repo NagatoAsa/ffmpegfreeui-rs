@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::probe::MediaInfo;
 
-use super::{path_arg, ToolCommand, ToolError, ToolProgram};
+use super::{ToolCommand, ToolError, ToolProgram, path_arg};
 
 /// 构造合并命令（清单文件由调用方提前写入）。
 ///
@@ -140,10 +140,11 @@ pub fn validate_concat_request(files: &[PathBuf], output: &Path) -> Result<(), T
     if path_arg(output).trim().is_empty() {
         return Err(ToolError::InvalidArgument("请设置输出目标文件".to_string()));
     }
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(ToolError::InvalidArgument("输出目录不存在".to_string()));
-        }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(ToolError::InvalidArgument("输出目录不存在".to_string()));
     }
     Ok(())
 }

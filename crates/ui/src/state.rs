@@ -1421,26 +1421,102 @@ pub fn quit_confirm_dialog(running_or_paused: usize) -> ConfirmDialog {
 pub fn demo_queue_log_data() -> QueueLogUi {
     let mut entries: Vec<QueueLogEntryUi> = Vec::new();
     let lines: &[(&str, QueueLogLevel, bool)] = &[
-        ("ffmpeg version 8.1.3 Copyright (c) 2000-2025 the FFmpeg developers", QueueLogLevel::System, false),
-        ("built with gcc 15.2.1 (GCC) 20250718", QueueLogLevel::System, false),
-        ("Input #0, matroska,webm, from '样例任务 01 —— 动画电影片段.mkv':", QueueLogLevel::Output, false),
-        ("  Duration: 00:42:17.28, start: 0.000000, bitrate: 2362 kb/s", QueueLogLevel::Output, false),
-        ("  Stream #0:0: Video: h264, yuv420p, 1920x1080, 23.98 fps", QueueLogLevel::Output, false),
-        ("  Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, fltp, 193 kb/s", QueueLogLevel::Output, false),
+        (
+            "ffmpeg version 8.1.3 Copyright (c) 2000-2025 the FFmpeg developers",
+            QueueLogLevel::System,
+            false,
+        ),
+        (
+            "built with gcc 15.2.1 (GCC) 20250718",
+            QueueLogLevel::System,
+            false,
+        ),
+        (
+            "Input #0, matroska,webm, from '样例任务 01 —— 动画电影片段.mkv':",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "  Duration: 00:42:17.28, start: 0.000000, bitrate: 2362 kb/s",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "  Stream #0:0: Video: h264, yuv420p, 1920x1080, 23.98 fps",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "  Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, fltp, 193 kb/s",
+            QueueLogLevel::Output,
+            false,
+        ),
         ("Stream mapping:", QueueLogLevel::Output, false),
-        ("  Stream #0:0 -> #0:0 (h264 (native) -> av1 (libsvtav1))", QueueLogLevel::Output, false),
-        ("  Stream #0:1 -> #0:1 (aac (native) -> aac (native))", QueueLogLevel::Output, false),
-        ("Output #0, matroska, to '样例任务 01 —— 动画电影片段.av1.mkv':", QueueLogLevel::Output, false),
-        ("[libsvtav1] Encoder params: tune=0, keyint=321, variance-boost=1", QueueLogLevel::Output, false),
-        ("frame=  120 fps= 24 q=32.0 size=    1024KiB time=00:00:05.00 bitrate=1677.7kbits/s speed=0.98x", QueueLogLevel::Progress, false),
-        ("frame=  480 fps= 25 q=31.0 size=    4096KiB time=00:00:20.00 bitrate=1677.7kbits/s speed=1.02x", QueueLogLevel::Progress, false),
-        ("[warning] Non-monotonic DTS in output stream 0:1; this may cause playback issues", QueueLogLevel::Output, false),
-        ("frame=  960 fps= 25 q=30.0 size=    8192KiB time=00:00:40.00 bitrate=1677.7kbits/s speed=1.01x", QueueLogLevel::Progress, false),
-        ("[libsvtav1] SVT-AV1 Encoder Lib v3.1.2", QueueLogLevel::Output, false),
-        ("frame= 1440 fps= 25 q=29.0 size=   12288KiB time=00:01:00.00 bitrate=1677.7kbits/s speed=1.00x", QueueLogLevel::Progress, false),
-        ("[error] Error while decoding stream #0:0: Invalid data found when processing input", QueueLogLevel::Error, true),
-        ("Conversion failed after retry; 任务已由调度器停止", QueueLogLevel::Error, true),
-        ("[system] 任务已停止（错误 1），输出文件已保留供排查", QueueLogLevel::System, false),
+        (
+            "  Stream #0:0 -> #0:0 (h264 (native) -> av1 (libsvtav1))",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "  Stream #0:1 -> #0:1 (aac (native) -> aac (native))",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "Output #0, matroska, to '样例任务 01 —— 动画电影片段.av1.mkv':",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "[libsvtav1] Encoder params: tune=0, keyint=321, variance-boost=1",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "frame=  120 fps= 24 q=32.0 size=    1024KiB time=00:00:05.00 bitrate=1677.7kbits/s speed=0.98x",
+            QueueLogLevel::Progress,
+            false,
+        ),
+        (
+            "frame=  480 fps= 25 q=31.0 size=    4096KiB time=00:00:20.00 bitrate=1677.7kbits/s speed=1.02x",
+            QueueLogLevel::Progress,
+            false,
+        ),
+        (
+            "[warning] Non-monotonic DTS in output stream 0:1; this may cause playback issues",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "frame=  960 fps= 25 q=30.0 size=    8192KiB time=00:00:40.00 bitrate=1677.7kbits/s speed=1.01x",
+            QueueLogLevel::Progress,
+            false,
+        ),
+        (
+            "[libsvtav1] SVT-AV1 Encoder Lib v3.1.2",
+            QueueLogLevel::Output,
+            false,
+        ),
+        (
+            "frame= 1440 fps= 25 q=29.0 size=   12288KiB time=00:01:00.00 bitrate=1677.7kbits/s speed=1.00x",
+            QueueLogLevel::Progress,
+            false,
+        ),
+        (
+            "[error] Error while decoding stream #0:0: Invalid data found when processing input",
+            QueueLogLevel::Error,
+            true,
+        ),
+        (
+            "Conversion failed after retry; 任务已由调度器停止",
+            QueueLogLevel::Error,
+            true,
+        ),
+        (
+            "[system] 任务已停止（错误 1），输出文件已保留供排查",
+            QueueLogLevel::System,
+            false,
+        ),
     ];
     for (index, (text, level, is_error)) in lines.iter().enumerate() {
         entries.push(QueueLogEntryUi {

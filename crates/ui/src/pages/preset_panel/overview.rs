@@ -14,9 +14,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::events::UiCommand;
-use crate::pages::preset_panel::{
-    copy_line, preset_command_preview, preset_overview_lines, PreviewLine,
-};
+use crate::pages::preset_panel::{PreviewLine, preset_command_preview, preset_overview_lines};
 use crate::state::AppState;
 use crate::widgets;
 
@@ -47,8 +45,8 @@ fn overview_left_width(available: f32) -> f32 {
     OVERVIEW_LEFT_WIDTH.min((available - OVERVIEW_RIGHT_MIN_WIDTH).max(240.0))
 }
 
-/// 参数总览页（3FUI `Form_v6_参数面板_参数总览`）：左 370 参数总览 / 右 392 命令行模板，
-/// 平铺分组标题 + 文本区 + 底部复制按钮；无卡片/页头。
+/// 参数总览页（3FUI `Form_v6_参数面板_参数总览`）：左 370 参数总览 / 右 392 命令行模板；
+/// 两栏各自是 `#363636` 圆角 10 只读面板（居中标题 → 带行号文本区 → 底部同宽复制按钮）。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     let lines = preset_overview_lines(&state.preset);
@@ -62,63 +60,132 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     // 参数总览是双栏全高页面：左右各占满内容高度，各自滚动；不再套外层垂直 ScrollArea，
     // 否则内层 ScrollArea 只能拿到 0 高度（旧 max_height(460) 被压缩成一小块）。
     let full_height = ui.available_height().max(240.0);
+    ui.spacing_mut().item_spacing.x = 0.0;
     ui.horizontal_top(|ui| {
         let left_width = overview_left_width(ui.available_width());
+        let left_pane_width = left_width + 20.0;
         ui.allocate_ui_with_layout(
-            egui::vec2(left_width, full_height),
+            egui::vec2(left_pane_width, full_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.set_min_height(full_height);
-                widgets::param_group_title(ui, "参数总览");
-                // 3FUI 顺序：标题 → 文本区(Fill)→ 底部复制按钮(Panel3 Dock=Bottom)。
-                let pane_height = (ui.available_height() - OVERVIEW_COPY_ROW_HEIGHT).max(120.0);
-                let scroll_output = egui::ScrollArea::vertical()
-                    .id_salt("overview-lines")
-                    .auto_shrink([false, false])
-                    .max_height(pane_height)
-                    .show(ui, |ui| render_overview_lines(ui, state, &lines));
-                #[cfg(test)]
-                record_test_scroll_output(&scroll_output);
-                #[cfg(not(test))]
-                let _ = &scroll_output;
-                ui.horizontal(|ui| {
-                    copy_line(ui, state, "参数总览", &overview_text);
-                });
+                overview_pane(
+                    ui,
+                    &theme,
+                    left_pane_width,
+                    full_height,
+                    "参数总览",
+                    |ui, body_height| {
+                        let scroll_output = egui::ScrollArea::vertical()
+                            .id_salt("overview-lines")
+                            .auto_shrink([false, false])
+                            .max_height(body_height)
+                            .show(ui, |ui| render_overview_lines(ui, state, &lines));
+                        #[cfg(test)]
+                        record_test_scroll_output(&scroll_output);
+                        #[cfg(not(test))]
+                        let _ = &scroll_output;
+                        pane_copy_button(ui, state, "复制参数总览", &overview_text);
+                    },
+                );
             },
         );
-        ui.add_space(16.0);
+        ui.add_space(10.0);
         let right_width = ui.available_width().max(240.0);
         ui.allocate_ui_with_layout(
             egui::vec2(right_width, full_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.set_min_height(full_height);
-                widgets::param_group_title(ui, "命令行模板");
-                // 3FUI 参数总览没有「实时刷新」chip，也没有自造占位符说明行。
-                let wrap_width = (ui.available_width() - 8.0).max(240.0);
-                let pane_height = (ui.available_height() - OVERVIEW_COPY_ROW_HEIGHT).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("command-preview")
-                    .auto_shrink([false, false])
-                    .max_height(pane_height)
-                    .show(ui, |ui| {
-                        let job = widgets::cjk_layout_job(
-                            command.clone(),
-                            egui::FontId::monospace(theme.font_mono),
-                            theme.text,
-                            wrap_width,
-                        );
-                        ui.add(egui::Label::new(job).selectable(true));
-                    });
-                ui.horizontal(|ui| {
-                    copy_line(ui, state, "命令行模板", &command);
-                });
+                overview_pane(
+                    ui,
+                    &theme,
+                    right_width,
+                    full_height,
+                    "命令行模板",
+                    |ui, body_height| {
+                        let wrap_width = (ui.available_width() - 8.0).max(160.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("command-preview")
+                            .auto_shrink([false, false])
+                            .max_height(body_height)
+                            .show(ui, |ui| {
+                                let job = widgets::cjk_layout_job(
+                                    command.clone(),
+                                    egui::FontId::monospace(theme.font_mono),
+                                    theme.text,
+                                    wrap_width,
+                                );
+                                ui.add(egui::Label::new(job).selectable(true));
+                            });
+                        pane_copy_button(ui, state, "复制命令行模板", &command);
+                    },
+                );
             },
         );
     });
 }
 
-/// 逐行渲染总览（vertical 布局 + CJK 自动换行；危险行红色）。
+/// 单个总览只读面板：`#363636` 圆角10、居中标题、带行号文本区、底部同宽复制按钮。
+fn overview_pane(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    width: f32,
+    full_height: f32,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let frame = widgets::list_shell_frame(theme).inner_margin(egui::Margin::same(10));
+    frame.show(ui, |ui| {
+        let inner_width = (width - 20.0).max(80.0);
+        let inner_height = (full_height - 20.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_width, inner_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(inner_height);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_width, 26.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(theme.font_section)
+                                .color(theme.text),
+                        );
+                    },
+                );
+                ui.add_space(4.0);
+                let body_height = (ui.available_height() - 35.0 - 8.0).max(80.0);
+                let _ = OVERVIEW_COPY_ROW_HEIGHT;
+                add_contents(ui, body_height);
+            },
+        );
+    });
+}
+
+/// 面板底部的同宽复制按钮（高35，文字居中，无尾随说明）。
+fn pane_copy_button(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: &str) {
+    ui.add_space(4.0);
+    let width = ui.available_width().max(80.0);
+    let button = ui.add_sized(
+        egui::vec2(width, 35.0),
+        egui::Button::new(
+            egui::RichText::new(label).size(crate::theme::current(ui.ctx()).font_button),
+        ),
+    );
+    #[cfg(test)]
+    crate::layout_probe::record_response(
+        crate::layout_probe::KIND_SECONDARY_BUTTON,
+        || label.to_owned(),
+        &button,
+        ui,
+    );
+    if button.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        state.info_at(button.rect, format!("已复制{label}到剪贴板"));
+    }
+}
+
+/// 逐行渲染总览（行号槽 + CJK 自动换行；危险行红色）。
 fn render_overview_lines(ui: &mut egui::Ui, state: &AppState, lines: &[PreviewLine]) {
     let theme = state.theme;
     if lines.is_empty() {
@@ -129,14 +196,24 @@ fn render_overview_lines(ui: &mut egui::Ui, state: &AppState, lines: &[PreviewLi
         );
         return;
     }
-    for line in lines {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (index, line) in lines.iter().enumerate() {
         let color = if line.danger { theme.error } else { theme.text };
-        widgets::wrapped_label(
-            ui,
-            format!("{} {}", if line.danger { "⚠" } else { "•" }, line.text),
-            color,
-            theme.font_body,
-        );
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(20.0, theme.font_body + 4.0),
+                egui::Layout::top_down(egui::Align::Max),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}", index + 1))
+                            .size(theme.font_small)
+                            .color(theme.text_secondary),
+                    );
+                },
+            );
+            ui.add_space(2.0);
+            widgets::wrapped_label(ui, line.text.clone(), color, theme.font_body);
+        });
         ui.add_space(2.0);
     }
 }
@@ -280,7 +357,7 @@ mod tests {
         // 复制按钮在文本区下方（不是紧贴标题）：复制文案的 y 必须大于正文首行。
         let body = rects
             .iter()
-            .find(|(text, _)| text.starts_with("• "))
+            .find(|(text, _)| text.starts_with("视频编码器："))
             .map(|(_, rect)| rect.center().y)
             .unwrap_or_else(|| panic!("参数总览应渲染正文行：{rects:#?}"));
         assert!(
@@ -292,7 +369,7 @@ mod tests {
 
     #[test]
     fn overview_left_pane_width_follows_3fui_370() {
-        // 3FUI 6.6.8：左侧文本区宽度 365（Panel1 370 - 内边距 5）；我方左栏 370 内填满。
+        // 3FUI 面板内容宽约 370；`#363636` 面板内 padding 10，滚动区左缘 x=10。
         let _guard = serial_guard();
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-overview-pane-width-{}",
@@ -310,8 +387,8 @@ mod tests {
             rect.width()
         );
         assert!(
-            rect.left().abs() < 2.0,
-            "左栏起始 x 应为 0，实际 {}",
+            (rect.left() - 10.0).abs() < 2.0,
+            "左栏滚动区应距面板左缘 10，实际 {}",
             rect.left()
         );
     }

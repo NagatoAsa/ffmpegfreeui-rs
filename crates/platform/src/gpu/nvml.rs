@@ -219,11 +219,7 @@ impl Nvml {
         // SAFETY: `get_count` 是 nvmlDeviceGetCount_v2 的准确签名；传入指向本栈上 u32
         // 的有效指针，驱动只会写入该变量。
         let result = unsafe { (self.get_count)(&mut count) };
-        if result == NVML_SUCCESS {
-            count
-        } else {
-            0
-        }
+        if result == NVML_SUCCESS { count } else { 0 }
     }
 
     /// PCI bus id（`00000000:01:00.0`），用于和 sysfs/适配器 PCI BDF 对齐。
@@ -435,9 +431,9 @@ mod platform {
     use std::mem::size_of;
     use std::path::PathBuf;
 
-    use windows::core::{PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{FreeLibrary, FARPROC, HMODULE};
+    use windows::Win32::Foundation::{FARPROC, FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{PCSTR, PCWSTR};
 
     /// 打开 NVML 动态库，返回可用于 `GetProcAddress`/`FreeLibrary` 的地址位。
     pub(super) fn load_library() -> Option<usize> {
@@ -634,19 +630,11 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::Nvml;
-
-    /// 串行化修改 `FFMPEGFREEUI_RS_NVML_PATH` 的测试，避免与其它 `Nvml::load` 并发。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// `load` 在有无 NVIDIA 驱动时都不 panic；有设备时检查指标自洽。
     #[test]
     fn load_is_safe_and_metrics_are_consistent() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(nvml) = Nvml::load() else {
             eprintln!("NVML 不可用（未安装 NVIDIA 驱动或 nvml 库不存在），跳过指标检查");
             return;
@@ -695,26 +683,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn broken_nvml_override_returns_none_without_panic() {
-        use std::ffi::OsString;
-        use std::path::{Path, PathBuf};
+        const CHILD_ENV: &str = "FFMPEGFREEUI_RS_NVML_TEST_CHILD";
+        const PATH_ENV: &str = "FFMPEGFREEUI_RS_NVML_PATH";
+        const TEST_NAME: &str = "broken_nvml_override_returns_none_without_panic";
 
-        /// 测试结束后恢复 `FFMPEGFREEUI_RS_NVML_PATH`，即使断言失败也不污染其它测试。
-        struct EnvGuard {
-            previous: Option<OsString>,
-        }
-
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.previous {
-                    Some(value) => std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", value),
-                    None => std::env::remove_var("FFMPEGFREEUI_RS_NVML_PATH"),
-                }
+        // 子进程由父测试通过 Command.env 设定初始 PATH_ENV，自身不改写进程环境。
+        if let Ok(mode) = std::env::var(CHILD_ENV) {
+            match mode.as_str() {
+                "broken" => assert!(
+                    Nvml::load().is_none(),
+                    "损坏的 NVML 库应降级为 None，不应 panic"
+                ),
+                "missing" => assert!(Nvml::load().is_none(), "缺失的 NVML 库应降级为 None"),
+                "relative" => assert!(Nvml::load().is_none(), "相对路径覆盖应被拒绝"),
+                "empty" => assert!(Nvml::load().is_none(), "空路径覆盖应降级为 None"),
+                other => panic!("未知 NVML 子进程模式：{other}"),
             }
+            return;
         }
 
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use std::path::Path;
+        use std::process::{Command, Output};
+
+        fn assert_child_passed(output: &Output, mode: &str) {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "NVML 子进程（{mode}）失败\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "NVML 子进程（{mode}）未恰好执行 1 个目标用例\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-nvml-{}-{}",
             std::process::id(),
@@ -726,34 +729,30 @@ mod tests {
         std::fs::create_dir_all(&root).expect("创建临时目录");
         let broken = root.join("libnvidia-ml.so.1");
         std::fs::write(&broken, b"not an ELF shared object").expect("写入坏库文件");
-
-        let _guard = EnvGuard {
-            previous: std::env::var_os("FFMPEGFREEUI_RS_NVML_PATH"),
-        };
-
-        // 1) 路径存在但不是有效动态库。
-        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", &broken);
-        assert!(
-            Nvml::load().is_none(),
-            "损坏的 NVML 库应降级为 None，不应 panic"
-        );
-
-        // 2) 路径不存在。
         let missing = root.join("missing.so");
-        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", &missing);
-        assert!(Nvml::load().is_none(), "缺失的 NVML 库应降级为 None");
-
-        // 3) 相对路径被拒绝（避免 LD_LIBRARY_PATH / cwd 搜索）。
-        std::env::set_var(
-            "FFMPEGFREEUI_RS_NVML_PATH",
-            Path::new("relative/libnvidia-ml.so.1"),
-        );
-        assert!(Nvml::load().is_none(), "相对路径覆盖应被拒绝");
-
-        // 4) 空值同样安全。
-        std::env::set_var("FFMPEGFREEUI_RS_NVML_PATH", PathBuf::new());
-        assert!(Nvml::load().is_none(), "空路径覆盖应降级为 None");
+        let exe = std::env::current_exe().expect("定位当前测试程序");
+        // 1) 损坏库；2) 不存在；3) 相对路径；4) 空值。每个分支都在独立子进程内执行，
+        // 环境变量只作为子进程的初始环境传入，父测试进程不调用 set_var/remove_var。
+        let cases = [
+            ("broken", broken.as_path()),
+            ("missing", missing.as_path()),
+            ("relative", Path::new("relative/libnvidia-ml.so.1")),
+            ("empty", Path::new("")),
+        ];
+        let mut outputs = Vec::new();
+        for (mode, path) in cases {
+            let output = Command::new(&exe)
+                .args([TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_ENV, mode)
+                .env(PATH_ENV, path)
+                .output()
+                .unwrap_or_else(|error| panic!("启动 NVML 子进程（{mode}）失败：{error}"));
+            outputs.push((mode, output));
+        }
 
         let _ = std::fs::remove_dir_all(root);
+        for (mode, output) in &outputs {
+            assert_child_passed(output, mode);
+        }
     }
 }

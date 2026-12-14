@@ -269,7 +269,7 @@ fn reset_filter_fields(preset: &mut PresetV6, identifier: FilterIdentifier) {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-filter-order", |ui| {
-        widgets::param_page_title(ui, "滤镜排序", HINT);
+        widgets::inline_title_description(ui, "滤镜排序", HINT);
 
         let mut selected: Option<usize> = ui
             .ctx()
@@ -292,21 +292,20 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 state.preset_modified = true;
                 selected = None;
             }
-            if toolbar.up.clicked() {
-                if let Some(index) = selected.filter(|index| *index > 0) {
-                    state.preset.filter_order.swap(index - 1, index);
-                    selected = Some(index - 1);
-                    state.preset_modified = true;
-                }
+            if toolbar.up.clicked()
+                && let Some(index) = selected.filter(|index| *index > 0)
+            {
+                state.preset.filter_order.swap(index - 1, index);
+                selected = Some(index - 1);
+                state.preset_modified = true;
             }
-            if toolbar.down.clicked() {
-                if let Some(index) =
+            if toolbar.down.clicked()
+                && let Some(index) =
                     selected.filter(|index| *index + 1 < state.preset.filter_order.len())
-                {
-                    state.preset.filter_order.swap(index, index + 1);
-                    selected = Some(index + 1);
-                    state.preset_modified = true;
-                }
+            {
+                state.preset.filter_order.swap(index, index + 1);
+                selected = Some(index + 1);
+                state.preset_modified = true;
             }
         });
         ui.add_space(10.0);
@@ -321,15 +320,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         let mut outcome = widgets::TableOutcome::default();
         widgets::param_flat_card(ui, |ui| {
             let total_rows = items.len();
-            if total_rows == 0 {
-                return;
-            }
             let columns = [
                 widgets::TableColumn::remainder("标识符"),
                 widgets::TableColumn::fixed("流类型", 90.0),
                 widgets::TableColumn::remainder("滤镜内容"),
             ];
-            let table_height = ((total_rows as f32 + 1.0) * 46.0).clamp(120.0, 420.0);
+            // 3FUI `UDLV_滤镜排序列表` Dock=Fill：空数据时也保留完整圆角灰壳和表头，
+            // 而不是缩成一条或整块消失。行数很多时由表格自己滚动。
+            let table_height = ui.available_height().max(140.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), table_height),
                 egui::Layout::top_down(egui::Align::Min),
@@ -425,14 +423,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         {
             selected = Some(index);
         }
-        if let Some(index) = outcome.double_clicked.or(outcome.activated) {
-            if let Some(item) = state.preset.filter_order.get(index) {
-                if is_directly_editable(item) {
-                    edit.instance_id = Some(item.instance_id.clone());
-                    let text_id = edit_text_id(&item.instance_id);
-                    ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
-                }
-            }
+        if let Some(index) = outcome.double_clicked.or(outcome.activated)
+            && let Some(item) = state.preset.filter_order.get(index)
+            && is_directly_editable(item)
+        {
+            edit.instance_id = Some(item.instance_id.clone());
+            let text_id = edit_text_id(&item.instance_id);
+            ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
         }
         ui.ctx().data_mut(|data| {
             data.insert_temp(selection_id(), selected);
@@ -538,10 +535,12 @@ mod tests {
         let mut preset = PresetV6::default();
         preset.video_denoise_method = DenoiseMethod::Hqdn3d;
         ffmpegfreeui_rs_core::preset::normalize::normalize(&mut preset);
-        assert!(preset
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::Denoise));
+        assert!(
+            preset
+                .filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::Denoise)
+        );
         let index = preset
             .filter_order
             .iter()
@@ -549,10 +548,12 @@ mod tests {
             .expect("降噪项");
         delete_selected(&mut preset, Some(index));
         ffmpegfreeui_rs_core::preset::normalize::normalize(&mut preset);
-        assert!(!preset
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::Denoise));
+        assert!(
+            !preset
+                .filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::Denoise)
+        );
     }
 
     #[test]

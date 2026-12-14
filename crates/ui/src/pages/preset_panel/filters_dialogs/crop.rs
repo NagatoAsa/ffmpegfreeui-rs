@@ -746,18 +746,18 @@ fn poll_preview_job(ctx: &egui::Context) {
     let result = ctx.data_mut(|data| {
         let jobs = data.get_temp_mut_or_default::<CropJobs>(jobs_id());
         let mut result = None;
-        if let Some(job) = jobs.job.as_ref() {
-            if let Ok(receiver) = job.lock() {
-                match receiver.try_recv() {
-                    Ok(outcome) => result = Some(outcome),
-                    Err(TryRecvError::Disconnected) => {
-                        result = Some(PreviewResult {
-                            source: PathBuf::new(),
-                            outcome: Err("预览线程意外退出".to_owned()),
-                        });
-                    }
-                    Err(TryRecvError::Empty) => {}
+        if let Some(job) = jobs.job.as_ref()
+            && let Ok(receiver) = job.lock()
+        {
+            match receiver.try_recv() {
+                Ok(outcome) => result = Some(outcome),
+                Err(TryRecvError::Disconnected) => {
+                    result = Some(PreviewResult {
+                        source: PathBuf::new(),
+                        outcome: Err("预览线程意外退出".to_owned()),
+                    });
                 }
+                Err(TryRecvError::Empty) => {}
             }
         }
         if result.is_some() {
@@ -984,15 +984,15 @@ fn apply_ratio_text(state: &mut CropState, preset: &mut PresetV6) {
         Ok(ratio) => {
             state.ratio_error = false;
             state.ratio = ratio;
-            if let Some(image) = state.image.clone() {
-                if let Some(selection) = state.selection {
-                    let mut adjusted =
-                        apply_ratio_to_selection(selection, ratio, image.width, image.height);
-                    if state.center {
-                        adjusted = center_crop_rect(adjusted, image.width, image.height);
-                    }
-                    set_selection(state, preset, adjusted);
+            if let Some(image) = state.image.clone()
+                && let Some(selection) = state.selection
+            {
+                let mut adjusted =
+                    apply_ratio_to_selection(selection, ratio, image.width, image.height);
+                if state.center {
+                    adjusted = center_crop_rect(adjusted, image.width, image.height);
                 }
+                set_selection(state, preset, adjusted);
             }
         }
         Err(()) => state.ratio_error = true,
@@ -1075,7 +1075,9 @@ fn operation_bar(
     let available = ui.available_width();
     let fixed_widths = 618.0;
     let gap = ((available - fixed_widths - 2.0) / 5.0).clamp(4.0, OPERATION_GAP);
-    ui.horizontal(|ui| {
+    // 最小窗口宽度下（22px 复选框 + 10px 文字间距）整行放不下时，
+    // horizontal_wrapped 会把末尾控件整体折到下一行，不裁切、不压缩控件宽度。
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if dialog_button(ui, "打开", 70.0).clicked() {
             open_picker(ctx);
@@ -1226,10 +1228,10 @@ fn ensure_texture(
     state: &mut CropState,
     image: &PreviewImage,
 ) -> egui::TextureHandle {
-    if let Some((generation, texture)) = &state.texture {
-        if *generation == image.generation {
-            return texture.clone();
-        }
+    if let Some((generation, texture)) = &state.texture
+        && *generation == image.generation
+    {
+        return texture.clone();
     }
     let pixels = egui::ColorImage::from_rgba_unmultiplied(
         [image.pixels_width as usize, image.pixels_height as usize],
@@ -1267,48 +1269,47 @@ fn interact_preview(
             });
         }
     }
-    if response.dragged_by(egui::PointerButton::Primary) {
-        if let (Some(drag), Some(pos)) = (state.drag, pointer) {
-            let (current_x, current_y) =
-                screen_to_image(image_rect, image.width, image.height, pos);
-            let selection = match (drag.mode, drag.original) {
-                (DragMode::Create, _) => selection_from_drag(
-                    drag.start,
-                    (current_x, current_y),
-                    image.width,
-                    image.height,
-                    state.ratio,
-                ),
-                (DragMode::Move, Some(original)) => move_crop_rect(
-                    original,
-                    current_x - drag.start.0,
-                    current_y - drag.start.1,
-                    image.width,
-                    image.height,
-                ),
-                (DragMode::Resize, Some(original)) => resize_crop_rect(
-                    original,
-                    current_x - drag.start.0,
-                    current_y - drag.start.1,
-                    image.width,
-                    image.height,
-                    state.ratio,
-                ),
-                (DragMode::Move | DragMode::Resize, None) => selection_from_drag(
-                    drag.start,
-                    (current_x, current_y),
-                    image.width,
-                    image.height,
-                    state.ratio,
-                ),
-            };
-            let selection = if state.center {
-                center_crop_rect(selection, image.width, image.height)
-            } else {
-                selection
-            };
-            set_selection(state, preset, selection);
-        }
+    if response.dragged_by(egui::PointerButton::Primary)
+        && let (Some(drag), Some(pos)) = (state.drag, pointer)
+    {
+        let (current_x, current_y) = screen_to_image(image_rect, image.width, image.height, pos);
+        let selection = match (drag.mode, drag.original) {
+            (DragMode::Create, _) => selection_from_drag(
+                drag.start,
+                (current_x, current_y),
+                image.width,
+                image.height,
+                state.ratio,
+            ),
+            (DragMode::Move, Some(original)) => move_crop_rect(
+                original,
+                current_x - drag.start.0,
+                current_y - drag.start.1,
+                image.width,
+                image.height,
+            ),
+            (DragMode::Resize, Some(original)) => resize_crop_rect(
+                original,
+                current_x - drag.start.0,
+                current_y - drag.start.1,
+                image.width,
+                image.height,
+                state.ratio,
+            ),
+            (DragMode::Move | DragMode::Resize, None) => selection_from_drag(
+                drag.start,
+                (current_x, current_y),
+                image.width,
+                image.height,
+                state.ratio,
+            ),
+        };
+        let selection = if state.center {
+            center_crop_rect(selection, image.width, image.height)
+        } else {
+            selection
+        };
+        set_selection(state, preset, selection);
     }
     if response.drag_stopped_by(egui::PointerButton::Primary) {
         state.drag = None;
@@ -1882,7 +1883,7 @@ mod tests {
     fn layout_matches_3fui_operation_bar_order_and_widths() {
         // Designer 面板_操作栏(Dock=Left)：MB_打开 70 → MB_完成 70 → MTB_裁剪参数 168 →
         // MCB_预览时间戳 150 → MCB_裁剪比例 100 → MCK_居中裁剪框；下方为预览区。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_resolution_crop_params = "1280:720:0:0".to_owned();
         let trace = tests_support::trace(FilterDialogKind::Crop, &mut preset, 772.0);

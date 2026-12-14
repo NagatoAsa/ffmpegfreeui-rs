@@ -18,9 +18,9 @@
 //! `滤镜标识符` 重新构造，两者逐字符一致。
 
 use super::{
-    new_instance_id, DebandMethod, DenoiseMethod, FilmGrainMethod, FilterIdentifier,
-    FilterOrderItem, FilterStreamType, FlipMirror, FlipRotation, PresetV6, QualityControlMode,
-    ScanMethod, SharpenMethod, SrPanel,
+    DebandMethod, DenoiseMethod, FilmGrainMethod, FilterIdentifier, FilterOrderItem,
+    FilterStreamType, FlipMirror, FlipRotation, PresetV6, QualityControlMode, ScanMethod,
+    SharpenMethod, SrPanel, new_instance_id,
 };
 
 /// 内置滤镜默认优先级（数值越小越靠前；视频 0..310，音频 1000..）。
@@ -517,10 +517,12 @@ mod tests {
             .push(video_item(FilterIdentifier::AudioResample));
         preset.audio_sample_rate = "48000".to_owned();
         normalize(&mut preset);
-        assert!(!preset
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::AudioResample));
+        assert!(
+            !preset
+                .filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::AudioResample)
+        );
 
         // 降噪等枚举开关启用后出现，预览片段非空
         preset.video_denoise_method = DenoiseMethod::Hqdn3d;
@@ -581,10 +583,12 @@ mod tests {
             ..FilterOrderItem::default()
         }];
         normalize(&mut preset);
-        assert!(preset
-            .filter_order
-            .iter()
-            .all(|item| item.instance_id.len() == 32));
+        assert!(
+            preset
+                .filter_order
+                .iter()
+                .all(|item| item.instance_id.len() == 32)
+        );
         let once = preset.clone();
         normalize(&mut preset);
         assert_eq!(preset, once, "normalize 应保持幂等");
@@ -594,10 +598,12 @@ mod tests {
             .filter_order
             .push(video_item(FilterIdentifier::Unknown(77)));
         normalize(&mut preset);
-        assert!(preset
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::Unknown(77)));
+        assert!(
+            preset
+                .filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::Unknown(77))
+        );
     }
 
     #[test]
@@ -634,10 +640,12 @@ mod tests {
         preset.color_process_mode = "仅写入元数据".to_owned();
         preset.color_primaries = "bt2020".to_owned();
         normalize(&mut preset);
-        assert!(!preset
-            .filter_order
-            .iter()
-            .any(|item| item.filter_identifier == FilterIdentifier::ColorConvert));
+        assert!(
+            !preset
+                .filter_order
+                .iter()
+                .any(|item| item.filter_identifier == FilterIdentifier::ColorConvert)
+        );
 
         preset.color_process_mode = "转换并写入元数据".to_owned();
         normalize(&mut preset);
@@ -647,9 +655,11 @@ mod tests {
             .find(|item| item.filter_identifier == FilterIdentifier::ColorConvert)
             .expect("色彩转换项");
         assert!(color.custom_filter_content.starts_with("libplacebo="));
-        assert!(color
-            .custom_filter_content
-            .contains("color_primaries=bt2020"));
+        assert!(
+            color
+                .custom_filter_content
+                .contains("color_primaries=bt2020")
+        );
 
         // auto 视为空：不启用色彩转换
         let mut auto_only = PresetV6::default();

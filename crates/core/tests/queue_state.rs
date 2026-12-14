@@ -8,7 +8,7 @@ use std::time::Duration;
 use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
 use ffmpegfreeui_rs_core::queue::progress::Progress;
 use ffmpegfreeui_rs_core::queue::{
-    stage_display_name, ExecToken, Step, StepState, Task, TaskId, TaskState, TaskTimer,
+    ExecToken, Step, StepState, Task, TaskId, TaskState, TaskTimer, stage_display_name,
 };
 
 fn new_task() -> Task {
@@ -407,11 +407,13 @@ fn step_stage_display_names_and_output_cache() {
     }
     assert_eq!(step.output_cache.len(), 1499);
     assert!(step.output_cache.last().expect("有输出").contains("2499"));
-    assert!(!step
-        .output_cache
-        .first()
-        .expect("有输出")
-        .contains("第 0 行"));
+    assert!(
+        !step
+            .output_cache
+            .first()
+            .expect("有输出")
+            .contains("第 0 行")
+    );
 
     // 当前步骤访问。
     let mut task = new_task();

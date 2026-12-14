@@ -121,6 +121,13 @@ fn main() -> ExitCode {
         }
     }
 
+    // 窗口后端决定在创建任何线程之前完成：此处进程仍只有主线程，下面的
+    // `acquire_single_instance` 在首实例绑定成功时会启动单实例 accept 线程，之后队列引擎、
+    // 事件日志/分发线程和 UI 后台线程才会陆续创建。解析只读环境、不修改进程环境；
+    // 结果传给 UI，Linux 的 X11 强制由创建事件循环时的 winit builder 完成。
+    let prepared_window_backend =
+        ffmpegfreeui_rs_platform::window_env::prepare_window_backend(settings.ui.linux_backend);
+
     // 会话级设置副本：CLI 路径覆盖优先，未覆盖项保持设置原值；原设置对象不被修改，
     // 因此在 UI 保存设置/退出兜底保存时不会把会话覆盖持久化到 Settings.json。
     let session_settings = settings_with_path_overrides(&settings, &path_overrides);
@@ -219,12 +226,13 @@ fn main() -> ExitCode {
     }
     // 启动 UI（既有 CLI/截图行为保持不变；新增 fullscreen 启动参数）。
     let data_root = paths.root.clone();
-    let result = ffmpegfreeui_rs_ui::run_app_with_session_options(
+    let result = ffmpegfreeui_rs_ui::run_app_with_prepared_session_options(
         data_root,
         cli.screenshot,
         cli.page.clone(),
         fullscreen,
         path_overrides,
+        prepared_window_backend,
     );
 
     // 系统休眠抑制兜底释放：UI 正常退出已在 `finish_quit` / `on_exit` 调用 shutdown；
@@ -257,10 +265,10 @@ fn main() -> ExitCode {
     }
     // 3FUI `其他初始化.vb:161 设置_v6.退出时保存设置`：UI 退出流程已保存设置；
     // main 只在设置文件缺失时兜底写回本次启动读到的设置，避免用旧内存副本覆盖 UI 的新设置。
-    if !paths.settings_file.is_file() {
-        if let Err(err) = paths.save_atomic(&settings) {
-            eprintln!("[ffmpegfreeui-rs][警告] 退出时保存设置失败：{err}");
-        }
+    if !paths.settings_file.is_file()
+        && let Err(err) = paths.save_atomic(&settings)
+    {
+        eprintln!("[ffmpegfreeui-rs][警告] 退出时保存设置失败：{err}");
     }
     // 3FUI `其他初始化.vb:163`：`If Form_v6_调试播放器.ffplayHandle <> IntPtr.Zero Then 停止`
     // （源码顺序在保存设置之后）：停止调试播放器进程组，避免退出后残留窗口。

@@ -164,21 +164,22 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             state.preset_modified = true;
         }
 
-        widgets::param_page_title(
+        widgets::inline_title_description(
             ui,
             "视频帧服务器",
             "这是高阶内容，如果你是新手，不要考虑这些",
         );
+        ui.add_space(2.0);
         widgets::param_flat_card(ui, |ui| {
             for line in FRAMESERVER_INTRO {
                 widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         for kind in ScriptKind::ALL {
             widgets::param_flat_card(ui, |ui| render_script_card(state, ui, kind, &app_dir));
-            ui.add_space(8.0);
+            ui.add_space(6.0);
         }
     });
 }

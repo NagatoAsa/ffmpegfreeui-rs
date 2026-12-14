@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn layout_matches_3fui_control_order_and_widths() {
         // Designer：总开关 → HCL_角度翻转(220) → HCL_镜像翻转(180)，无额外说明段落。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_flip_rotation = FlipRotation::Clockwise90;
         let trace = tests_support::trace(FilterDialogKind::Flip, &mut preset, 384.0);

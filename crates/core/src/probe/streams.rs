@@ -310,10 +310,10 @@ pub fn parse_selection(value: &str, file_index: &str, kind: StreamKind) -> (Hash
             all_selected = true;
             continue;
         }
-        if let Some(tail) = item.split(':').next_back() {
-            if let Ok(index) = tail.parse::<usize>() {
-                selected.insert(index);
-            }
+        if let Some(tail) = item.split(':').next_back()
+            && let Ok(index) = tail.parse::<usize>()
+        {
+            selected.insert(index);
         }
     }
     (selected, all_selected)
@@ -431,18 +431,17 @@ fn parse_video_stream(details: &str, language: &str) -> StreamInfo {
         if pixel_format_start_regex().is_match(part) {
             info.pixel_format = extract_parenthesized(part);
         }
-        if let Some(captures) = resolution_regex().captures(part) {
-            if info.resolution.is_empty() {
-                info.resolution = captures[1].to_owned();
-            }
+        if let Some(captures) = resolution_regex().captures(part)
+            && info.resolution.is_empty()
+        {
+            info.resolution = captures[1].to_owned();
         }
-        if let Some(captures) = fps_regex().captures(part) {
-            if let Ok(value) = captures[1].parse::<f64>() {
-                if value.is_finite() {
-                    // 3FUI：CInt(Math.Round（帧率值）)（.NET 默认银行家舍入）。
-                    info.fps = format!("{}fps", value.round_ties_even() as i64);
-                }
-            }
+        if let Some(captures) = fps_regex().captures(part)
+            && let Ok(value) = captures[1].parse::<f64>()
+            && value.is_finite()
+        {
+            // 3FUI：CInt(Math.Round（帧率值）)（.NET 默认银行家舍入）。
+            info.fps = format!("{}fps", value.round_ties_even() as i64);
         }
         if let Some(captures) = bitrate_regex().captures(part) {
             info.bitrate = format!("{}kbps", &captures[1]);

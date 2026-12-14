@@ -24,7 +24,7 @@ pub use benchmark::generate_benchmark_stage;
 
 use std::path::Path;
 
-use crate::command::args::{tokenize_windows, Placeholders};
+use crate::command::args::{Placeholders, tokenize_windows};
 use crate::command::encoders::{audio_codec_args, decode_args, second_pass_args, video_codec_args};
 use crate::command::extras::build_extras;
 use crate::command::filters::format_seconds;
@@ -631,27 +631,27 @@ fn generate_clip_parameters(
             let decode_back = crate::command::filters::parse_time_seconds_public(
                 preset.clip_decode_seconds.trim(),
             );
-            if let (Some(start_seconds), Some(decode_back)) = (start_seconds, decode_back) {
-                if decode_back > 0.0 {
-                    let input_seek = (start_seconds - decode_back).max(0.0);
-                    let output_start = start_seconds - input_seek;
-                    clip.input_before = format!("-ss {}", format_seconds(input_seek));
-                    let mut output_parts = vec![format!("-ss {}", format_seconds(output_start))];
-                    if !end.is_empty() {
-                        if let Some(end_seconds) =
-                            crate::command::filters::parse_time_seconds_public(&end)
-                        {
-                            output_parts.push(format!(
-                                "-to {}",
-                                format_seconds((end_seconds - input_seek).max(0.0))
-                            ));
-                        } else {
-                            output_parts.push(format!("-to {end}"));
-                        }
+            if let (Some(start_seconds), Some(decode_back)) = (start_seconds, decode_back)
+                && decode_back > 0.0
+            {
+                let input_seek = (start_seconds - decode_back).max(0.0);
+                let output_start = start_seconds - input_seek;
+                clip.input_before = format!("-ss {}", format_seconds(input_seek));
+                let mut output_parts = vec![format!("-ss {}", format_seconds(output_start))];
+                if !end.is_empty() {
+                    if let Some(end_seconds) =
+                        crate::command::filters::parse_time_seconds_public(&end)
+                    {
+                        output_parts.push(format!(
+                            "-to {}",
+                            format_seconds((end_seconds - input_seek).max(0.0))
+                        ));
+                    } else {
+                        output_parts.push(format!("-to {end}"));
                     }
-                    clip.output_before = output_parts.join(" ");
-                    return clip;
                 }
+                clip.output_before = output_parts.join(" ");
+                return clip;
             }
             clip.input_before = regular_clip(&start, &end);
         }
@@ -801,9 +801,11 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!(plan.stages[0].stage, CommandStage::ProbeDuration);
         assert_eq!(plan.stages[0].program, ProcessProgram::Ffprobe);
-        assert!(plan.stages[0]
-            .display
-            .starts_with("-v error -show_entries format=duration"));
+        assert!(
+            plan.stages[0]
+                .display
+                .starts_with("-v error -show_entries format=duration")
+        );
         // probe 阶段本身即“获取时长”，不应再要求外层提供时长。
         assert!(
             !plan.stages[0].needs_duration,

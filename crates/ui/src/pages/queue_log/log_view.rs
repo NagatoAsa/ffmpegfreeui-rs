@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 
 use eframe::egui;
 
-use super::{append_highlighted, LogLineView};
+use super::{LogLineView, append_highlighted};
 use crate::theme::Theme;
 
 /// 可见行 `LayoutJob` 缓存容量（约 2–3 屏；滚动时少量重建）。
@@ -285,10 +285,10 @@ impl RowLayoutCache {
             return job.clone();
         }
         let job = line_layout_job(line, theme, mono);
-        if self.jobs.len() >= ROW_CACHE_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.jobs.remove(&oldest);
-            }
+        if self.jobs.len() >= ROW_CACHE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.jobs.remove(&oldest);
         }
         self.order.push_back(index);
         self.jobs.insert(index, job.clone());
@@ -346,7 +346,7 @@ fn text_format(mono: &egui::FontId, color: egui::Color32) -> egui::TextFormat {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use ffmpegfreeui_rs_core::queue::log::{highlight_spans, TokenKind};
+    use ffmpegfreeui_rs_core::queue::log::{TokenKind, highlight_spans};
 
     use super::*;
     use crate::pages::queue_log::span_color;

@@ -6,8 +6,8 @@
 //! - 后半：构建 `-filter_complex`/`-map` 参数（视频/音频/字幕分支与滤镜图拼接）。
 
 use crate::command::filters::{
-    build_filter_item, normalized_color_range, normalized_color_value, trim_filter,
-    INPUT_PLACEHOLDER, OUTPUT_PLACEHOLDER,
+    INPUT_PLACEHOLDER, OUTPUT_PLACEHOLDER, build_filter_item, normalized_color_range,
+    normalized_color_value, trim_filter,
 };
 use crate::preset::normalize::normalize;
 use crate::preset::{FilterStreamType, PresetV6, QualityControlMode};
@@ -90,10 +90,8 @@ pub fn collect_chains_with_inputs(
         let no_audio_configuration = chain.audio_streams.is_empty()
             && chain.audio.is_empty()
             && working.audio_encoder_id.is_empty();
-        if !no_audio_configuration {
-            if let Some(fragment) = trim_filter(&working, true) {
-                chain.audio.insert(0, fragment);
-            }
+        if !no_audio_configuration && let Some(fragment) = trim_filter(&working, true) {
+            chain.audio.insert(0, fragment);
         }
     }
 
@@ -948,10 +946,11 @@ pub fn optional_input_stream_map(stream: &str) -> String {
 fn keep_mapped_output_selector(stream: &str, stream_type: &str) -> String {
     let value = stream.trim().trim_end_matches('?');
     let parts: Vec<&str> = value.split(':').filter(|part| !part.is_empty()).collect();
-    if parts.len() >= 2 && parts[parts.len() - 2].eq_ignore_ascii_case(stream_type) {
-        if let Ok(index) = parts[parts.len() - 1].parse::<i32>() {
-            return format!("{stream_type}:{index}");
-        }
+    if parts.len() >= 2
+        && parts[parts.len() - 2].eq_ignore_ascii_case(stream_type)
+        && let Ok(index) = parts[parts.len() - 1].parse::<i32>()
+    {
+        return format!("{stream_type}:{index}");
     }
     if parts.len() >= 2 && parts[parts.len() - 1].eq_ignore_ascii_case(stream_type) {
         return stream_type.to_owned();

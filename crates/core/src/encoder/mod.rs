@@ -13,20 +13,21 @@ pub mod container;
 pub mod video;
 
 pub use audio::{
-    audio_command_fragment, audio_encoders, audio_quality_arg_candidates, find_audio_encoder,
-    find_audio_encoder_by_display_name, resolve_audio_private_id, AudioEncoderData, AudioParam,
+    AudioEncoderData, AudioParam, audio_command_fragment, audio_encoders,
+    audio_quality_arg_candidates, find_audio_encoder, find_audio_encoder_by_display_name,
+    resolve_audio_private_id,
 };
 pub use container::{
-    attachment_ext_for_mime, audio_ext_for_codec, capabilities, compatible_subtitle_codec,
-    mime_for_attachment, mime_for_attachment_with_kind, mime_for_extension, normalize_extension,
-    subtitle_ext_for_codec, video_ext_for_codec, AttachmentMimeKind, ContainerCaps,
-    SubtitleCodecPolicy,
+    AttachmentMimeKind, ContainerCaps, SubtitleCodecPolicy, attachment_ext_for_mime,
+    audio_ext_for_codec, capabilities, compatible_subtitle_codec, mime_for_attachment,
+    mime_for_attachment_with_kind, mime_for_extension, normalize_extension, subtitle_ext_for_codec,
+    video_ext_for_codec,
 };
 pub use video::{
-    find_builtin_video_encoder, find_video_category, find_video_encoder, video_categories,
-    video_categories_of, video_encoders, video_encoders_in_category, video_quality_arg_candidates,
     EncoderDoc, EncoderKind, ParamList, PictureQuality, ResolvedVideoEncoder, SpecialParam,
-    VideoCategory, VideoEncoderData,
+    VideoCategory, VideoEncoderData, find_builtin_video_encoder, find_video_category,
+    find_video_encoder, video_categories, video_categories_of, video_encoders,
+    video_encoders_in_category, video_quality_arg_candidates,
 };
 
 #[cfg(test)]
@@ -35,10 +36,10 @@ mod tests {
     #[test]
     fn interfaces_contract_is_reexported() {
         use crate::encoder::{
-            audio_ext_for_codec, audio_quality_arg_candidates, capabilities, find_audio_encoder,
-            find_video_encoder, mime_for_attachment, subtitle_ext_for_codec, video_categories,
-            video_ext_for_codec, AudioEncoderData, ContainerCaps, EncoderKind, ParamList,
-            PictureQuality, SpecialParam, VideoCategory, VideoEncoderData,
+            AudioEncoderData, ContainerCaps, EncoderKind, ParamList, PictureQuality, SpecialParam,
+            VideoCategory, VideoEncoderData, audio_ext_for_codec, audio_quality_arg_candidates,
+            capabilities, find_audio_encoder, find_video_encoder, mime_for_attachment,
+            subtitle_ext_for_codec, video_categories, video_ext_for_codec,
         };
 
         let _: &[VideoEncoderData] = crate::encoder::video_encoders();

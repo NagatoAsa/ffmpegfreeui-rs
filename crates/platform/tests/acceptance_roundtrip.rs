@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ffmpegfreeui_rs_core::command::{display_plan, generate_plan, ProcessProgram};
+use ffmpegfreeui_rs_core::command::{ProcessProgram, display_plan, generate_plan};
 use ffmpegfreeui_rs_core::encoder::{
     audio_encoders, find_audio_encoder, find_video_encoder, normalize_extension,
     resolve_audio_private_id, video_encoders,
@@ -20,10 +20,10 @@ use ffmpegfreeui_rs_core::encoder::{
 use ffmpegfreeui_rs_core::preset::io::PresetIo;
 use ffmpegfreeui_rs_core::preset::normalize::normalize;
 use ffmpegfreeui_rs_core::preset::{
-    builtin::builtin_presets, AutoNamingOption, PresetV6, QualityControlMode, VideoEncoderType,
+    AutoNamingOption, PresetV6, QualityControlMode, VideoEncoderType, builtin::builtin_presets,
 };
 use ffmpegfreeui_rs_platform::ffmpeg::{
-    resolve as resolve_ffmpeg, FfmpegCapabilities, FfmpegPaths, PathSettings,
+    FfmpegCapabilities, FfmpegPaths, PathSettings, resolve as resolve_ffmpeg,
 };
 
 // ---------------------------------------------------------------------------
@@ -563,15 +563,15 @@ fn real_command_display_matches_execution() {
                 plan.stages.len(),
                 command_line
             );
-            if execution_error.is_none() {
-                if let Err(error) = run_pasted_command(&command_line) {
-                    eprintln!("[验收][缺陷候选] {label}：复制粘贴命令执行失败：{error}");
-                    execution_error = Some(format!(
-                        "{label} 阶段 {}/{} 失败：{error}\n命令：{command_line}",
-                        stage_index + 1,
-                        plan.stages.len()
-                    ));
-                }
+            if execution_error.is_none()
+                && let Err(error) = run_pasted_command(&command_line)
+            {
+                eprintln!("[验收][缺陷候选] {label}：复制粘贴命令执行失败：{error}");
+                execution_error = Some(format!(
+                    "{label} 阶段 {}/{} 失败：{error}\n命令：{command_line}",
+                    stage_index + 1,
+                    plan.stages.len()
+                ));
             }
             stage_display_count += 1;
         }

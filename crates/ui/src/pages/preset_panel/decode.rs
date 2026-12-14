@@ -58,11 +58,7 @@ pub(crate) static TEST_GPU_INDEX_BUTTON_RECT: std::sync::Mutex<Option<egui::Rect
 
 /// 3FUI `HCL_*` 分组标题（标题 + 小号说明）。
 fn group_heading(ui: &mut egui::Ui, title: &str, note: &str) {
-    let theme = crate::theme::current(ui.ctx());
-    let _ = widgets::param_group_title(ui, title);
-    if !note.is_empty() {
-        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
-    }
+    let _ = widgets::inline_title_description(ui, title, note);
 }
 
 /// 字符串候选转 `editable_combo` 需要的 `Vec<String>`。
@@ -74,12 +70,29 @@ fn combo_options(options: &[&str]) -> Vec<String> {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-decode", |ui| {
-        widgets::param_page_title(ui, "解码设置", "");
-
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_DECODER, NOTE_DECODER);
-            widgets::wrapped_label(ui, NOTE_HWACCEL, theme.text_secondary, theme.font_small);
-            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (text, color) in [
+                    ("不选 = ", theme.text_description),
+                    ("CPU", theme.error),
+                    ("，", theme.text_description),
+                    ("cuda = ", theme.text_description),
+                    ("NVIDIA", theme.running),
+                    ("，", theme.text_description),
+                    ("qsv = ", theme.text_description),
+                    ("Intel", theme.completed),
+                    ("，", theme.text_description),
+                    ("amf = ", theme.text_description),
+                    ("AMD", theme.error),
+                ] {
+                    ui.label(egui::RichText::new(text).size(theme.font_body).color(color));
+                }
+            })
+            .response
+            .on_hover_text(NOTE_HWACCEL);
+            ui.add_space(2.0);
             let hwaccel_options = combo_options(HWACCEL_OPTIONS);
             if widgets::editable_combo(
                 ui,
@@ -151,10 +164,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             ui.add_space(8.0);
             let gpu_button = widgets::toolbar_button(ui, BUTTON_GPU_INDEX, GPU_INDEX_BUTTON_WIDTH);
             #[cfg(test)]
-            if crate::layout_probe::is_enabled() {
-                if let Ok(mut slot) = TEST_GPU_INDEX_BUTTON_RECT.lock() {
-                    *slot = Some(gpu_button.rect);
-                }
+            if crate::layout_probe::is_enabled()
+                && let Ok(mut slot) = TEST_GPU_INDEX_BUTTON_RECT.lock()
+            {
+                *slot = Some(gpu_button.rect);
             }
             if gpu_button.clicked() {
                 let hwaccels = state

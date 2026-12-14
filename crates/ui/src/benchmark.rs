@@ -14,14 +14,14 @@
 //! 运行器在专用线程里跑，UI 通过 [`BenchmarkState::poll`] 非阻塞取事件。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
-use ffmpegfreeui_rs_platform::monitor::{detect_cpu_groups, Monitor};
+use ffmpegfreeui_rs_platform::monitor::{Monitor, detect_cpu_groups};
 use ffmpegfreeui_rs_platform::process::{
     ChildHandle, LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner,
 };

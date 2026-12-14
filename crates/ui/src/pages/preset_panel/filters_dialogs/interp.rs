@@ -267,7 +267,7 @@ mod tests {
     fn layout_matches_3fui_group_order_columns_and_widths() {
         // Designer：目标帧率 → 算法设置（3 列，160 表头 / 150 控件）→ 运动补偿模式 +
         // 可变块大小 → 识别设置（3 列，160 表头 / 150 控件）。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_interp_target_fps = "60".to_owned();
         let summary = tests_support::summary(&tests_support::trace(

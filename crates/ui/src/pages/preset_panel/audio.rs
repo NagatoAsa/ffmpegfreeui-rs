@@ -13,7 +13,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use ffmpegfreeui_rs_core::encoder::{
-    audio_encoders, audio_quality_arg_candidates, find_audio_encoder, AudioEncoderData, AudioParam,
+    AudioEncoderData, AudioParam, audio_encoders, audio_quality_arg_candidates, find_audio_encoder,
 };
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
@@ -370,12 +370,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     widgets::page_scroll(ui, "param-audio", |ui| {
-        widgets::param_page_title(ui, "音频参数", "");
-
         // ---- 音频编码器 ----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, TITLE_AUDIO_ENCODER);
-            ui.add_space(4.0);
+            widgets::inline_title_description(ui, TITLE_AUDIO_ENCODER, "");
+            ui.add_space(2.0);
             let current_id = state.preset.audio_encoder_id.clone();
             if let Some(new_id) = audio_encoder_combo(ui, state, &current_id) {
                 state.preset.audio_encoder_id = new_id;
@@ -385,22 +383,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(0.0);
 
         // ---- 质量（3FUI：比特率 + 两组质量参数名/值 常驻标签 + 互斥）----
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::param_group_title(ui, TITLE_QUALITY);
-                widgets::wrapped_label(ui, NOTE_QUALITY, theme.text_secondary, theme.font_small);
-            });
-            ui.horizontal_wrapped(|ui| {
-                widgets::wrapped_label(ui, NOTE_AUDIO_MUTEX, theme.text_secondary, theme.font_small);
-                widgets::info_icon(
-                    ui,
-                    "互斥规则：比特率（CBR）与质量参数（VBR）二选一。加载旧预设时保留双方原值，避免静默丢失；保存前请自行取舍。",
-                );
-            });
-            ui.add_space(4.0);
+            widgets::inline_title_description(ui, TITLE_QUALITY, NOTE_QUALITY)
+                .on_hover_text(NOTE_AUDIO_MUTEX);
+            ui.add_space(0.0);
             let bitrate_options: Vec<String> = AUDIO_BITRATE_OPTIONS
                 .iter()
                 .map(|value| (*value).to_owned())
@@ -436,7 +425,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset_modified = true;
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(0.0);
             // 质量参数候选：来自音频编码器数据库并集（3FUI 行为）。
             let quality_options: Vec<String> = audio_quality_arg_candidates();
             let mut quality_changed = false;
@@ -536,11 +525,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(0.0);
 
         // ---- 规格（3FUI：采样率 / 位深度 / 声道布局 + 行内说明）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::param_group_title(ui, TITLE_SPEC);
+            widgets::inline_title_description(ui, TITLE_SPEC, "");
             let mut changed = false;
             changed |= spec_row_editable(
                 ui,
@@ -579,15 +568,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 state.preset_modified = true;
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(0.0);
 
         // ---- 响度标准化（3FUI：三条竖排滑条 + 勾选 + 刻度）----
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::param_group_title(ui, TITLE_LOUDNESS);
-                widgets::wrapped_label(ui, NOTE_LOUDNESS, theme.text_secondary, theme.font_small);
-            });
-            ui.add_space(8.0);
+            widgets::inline_title_description(ui, TITLE_LOUDNESS, NOTE_LOUDNESS);
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 loudness_column(
@@ -600,8 +586,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     TARGET_MIN..=TARGET_MAX,
                     TARGET_DEFAULT,
                     0,
-                    " LUFS",
                     TARGET_TICKS,
+                    widgets::SliderTone::IndianRed,
                 );
                 ui.add_space(LOUDNESS_COLUMN_GAP);
                 loudness_column(
@@ -614,8 +600,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     RANGE_MIN..=RANGE_MAX,
                     RANGE_DEFAULT,
                     0,
-                    " LU",
                     RANGE_TICKS,
+                    widgets::SliderTone::OliveDrab,
                 );
                 ui.add_space(LOUDNESS_COLUMN_GAP);
                 loudness_column(
@@ -628,8 +614,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     PEAK_MIN..=PEAK_MAX,
                     PEAK_DEFAULT,
                     1,
-                    " dBTP",
                     PEAK_TICKS,
+                    widgets::SliderTone::CornflowerBlue,
                 );
             });
         });
@@ -754,38 +740,73 @@ fn loudness_column(
     range: std::ops::RangeInclusive<f64>,
     default: f64,
     decimals: usize,
-    unit: &str,
     ticks: &[(&str, f64)],
+    tone: widgets::SliderTone,
 ) {
-    const SLIDER_HEIGHT: f32 = 140.0;
+    const BODY_HEIGHT: f32 = 146.0;
+    const FOOTER_HEIGHT: f32 = 38.0;
+    const SLIDER_HEIGHT: f32 = BODY_HEIGHT - 20.0;
+    let body_fill = if theme.is_light() {
+        theme.card_elevated
+    } else {
+        egui::Color32::from_rgb(39, 39, 39)
+    };
     ui.allocate_ui_with_layout(
-        egui::vec2(width, 230.0),
-        egui::Layout::top_down(egui::Align::Center),
+        egui::vec2(width, BODY_HEIGHT + FOOTER_HEIGHT),
+        egui::Layout::top_down(egui::Align::Min),
         |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut value = parse_f64(value_text, default).clamp(*range.start(), *range.end());
-            ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    widgets::slider_visuals(ui, &theme);
-                    ui.spacing_mut().slider_width = SLIDER_HEIGHT;
-                    // 3FUI 的勾选只决定是否写入滤镜，不锁定滑条本身。
-                    let response = ui.add(
-                        egui::Slider::new(&mut value, range.clone())
-                            .vertical()
-                            .show_value(false),
+            egui::Frame::NONE
+                .fill(body_fill)
+                .corner_radius(egui::CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(width);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, BODY_HEIGHT),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add_space(10.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let content_width = 42.0 + 4.0 + 110.0;
+                                ui.add_space(((width - content_width) * 0.5).max(4.0));
+                                let options = widgets::ParamSliderOptions::audio_loudness(
+                                    tone,
+                                    SLIDER_HEIGHT,
+                                )
+                                .with_decimals(decimals)
+                                .with_step(if decimals == 0 { 1.0 } else { 0.1 });
+                                let response = widgets::param_slider(
+                                    ui,
+                                    ("audio-loudness", label),
+                                    &mut value,
+                                    range.clone(),
+                                    options,
+                                );
+                                if response.changed() {
+                                    *value_text = format_number(value, decimals);
+                                }
+                                ui.add_space(4.0);
+                                tick_labels(ui, &theme, ticks, SLIDER_HEIGHT);
+                            });
+                        },
                     );
-                    if response.changed() {
-                        *value_text = format_number(value, decimals);
-                    }
                 });
-                tick_labels(ui, theme, ticks, SLIDER_HEIGHT);
-            });
-            ui.label(
-                egui::RichText::new(format!("{}{unit}", format_number(value, decimals)))
-                    .size(theme.font_small)
-                    .color(theme.text),
-            );
-            // 3FUI：启用勾选在滑条下方(Dock=Bottom)。
-            widgets::param_checkbox(ui, label, enabled);
+            egui::Frame::NONE
+                .fill(theme.list_surface)
+                .corner_radius(egui::CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(width);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, FOOTER_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(10.0);
+                            super::tone_checkbox(ui, label, enabled, tone.color(&theme));
+                        },
+                    );
+                });
             if *enabled && value_text.trim().is_empty() {
                 *value_text = format_number(default, decimals);
             }
@@ -794,7 +815,7 @@ fn loudness_column(
 }
 
 /// 沿滑条高度均匀排布的刻度文字（对应 3FUI `ExcellentTrackBar.Labels`）。
-fn tick_labels(ui: &mut egui::Ui, theme: Theme, ticks: &[(&str, f64)], height: f32) {
+fn tick_labels(ui: &mut egui::Ui, theme: &Theme, ticks: &[(&str, f64)], height: f32) {
     let item_height = theme.font_small + 4.0;
     let gaps = (ticks.len().saturating_sub(1)).max(1) as f32;
     let gap = ((height - item_height * ticks.len() as f32) / gaps).max(1.0);
@@ -1235,7 +1256,7 @@ mod tests {
     /// 以及「比特率 → 质量 → 规格 → 响度」的纵向顺序；宽窗(1920)两组质量并排。
     #[test]
     fn audio_control_widths_and_order_match_designer() {
-        use crate::layout_probe::{ProbeSession, KIND_EDITABLE_COMBO, KIND_TEXT_FIELD};
+        use crate::layout_probe::{KIND_EDITABLE_COMBO, KIND_TEXT_FIELD, ProbeSession};
         use crate::state::{Page, ParamPage};
 
         let root = std::env::temp_dir().join(format!(

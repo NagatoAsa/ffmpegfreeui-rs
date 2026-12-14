@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ffmpegfreeui_rs_core::settings::PathSettings;
 use ffmpegfreeui_rs_platform::ffmpeg::{
-    parse_encoders_output, parse_filters_output, parse_formats_output, parse_hwaccels_output,
-    resolve, CapabilitiesCache, FfmpegCapabilities, FfmpegError, FfmpegVersion,
+    CapabilitiesCache, FfmpegCapabilities, FfmpegError, FfmpegVersion, parse_encoders_output,
+    parse_filters_output, parse_formats_output, parse_hwaccels_output, resolve,
 };
 
 // ---------------------------------------------------------------------------

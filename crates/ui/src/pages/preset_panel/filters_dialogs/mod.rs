@@ -307,10 +307,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         state.preset_modified = true;
     }
 
-    if close || !window_open {
-        if let Ok(mut guard) = dialog_state().lock() {
-            guard.open = None;
-        }
+    if (close || !window_open)
+        && let Ok(mut guard) = dialog_state().lock()
+    {
+        guard.open = None;
     }
 }
 
@@ -833,7 +833,7 @@ pub(crate) mod tests_support {
     use eframe::egui;
     use ffmpegfreeui_rs_core::preset::PresetV6;
 
-    use super::{probe, show_dialog_body, FilterDialogKind};
+    use super::{FilterDialogKind, probe, show_dialog_body};
 
     /// 渲染单个弹窗内容（不套窗口），返回布局探针记录。
     ///

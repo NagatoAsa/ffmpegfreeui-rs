@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::tools::mux::{
-    build_mux_command, default_stream_options, media_stream_tokens, validate_mux_inputs,
-    MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind,
+    MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind, build_mux_command,
+    default_stream_options, media_stream_tokens, validate_mux_inputs,
 };
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
@@ -145,7 +145,18 @@ fn remove_selected(page: &mut MuxPageState) {
     }
 }
 
-/// 渲染混流页（3FUI 6.6.8 `Form_v6_集成工具_混流` 结构）。
+/// 空态或越界索引均不允许绑定映射字段；渲染层据此显示禁用占位而不是丢弃临时输入。
+fn selected_file_index(page: &MuxPageState) -> Option<usize> {
+    page.selected
+        .filter(|_| stream_binding_enabled(page.selected, page.files.len()))
+}
+
+fn stream_binding_enabled(selected: Option<usize>, file_count: usize) -> bool {
+    selected.is_some_and(|index| index < file_count)
+}
+
+/// 渲染混流页（3FUI `Form_v6_集成工具_混流`）：灰圆角六列表格占主区；
+/// 表下三组映射控件即使空态也常驻；底栏同行。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
     let _ = app;
     let theme = theme::current(ui.ctx());
@@ -156,85 +167,85 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
         page.status = "已拖入文件".to_owned();
     }
 
-    // 页标题 + 说明（3FUI HCL_*标题）。
-    widgets::param_group_title(ui, "拆出各文件的指定流进行合成");
-    widgets::wrapped_label(
+    super::page_title(
         ui,
+        "拆出各文件的指定流进行合成",
         "如果你的需求不是这个，那么你可能需要的是合并。",
-        theme.text_secondary,
-        theme.font_small,
     );
+    ui.add_space(6.0);
 
-    // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100。
     super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "添加文件", 100.0).clicked() {
-            if let Some(paths) = rfd::FileDialog::new()
+        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
+            && let Some(paths) = rfd::FileDialog::new()
                 .set_title("添加要混流的文件")
                 .add_filter("所有文件", &["*"])
                 .pick_files()
-            {
-                page.add_files(paths);
-            }
+        {
+            page.add_files(paths);
         }
-        if super::tool_button(ui, "上移", 60.0).clicked() {
+        if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, true);
         }
-        if super::tool_button(ui, "下移", 60.0).clicked() {
+        if super::tone_button(ui, "下移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, false);
         }
-        if super::tool_button(ui, "移除选中", 100.0).clicked() {
+        if super::tone_button(ui, "移除选中", widgets::ButtonTone::Danger, 100.0).clicked() {
             remove_selected(page);
         }
-        if super::tool_button(ui, "移除全部", 100.0).clicked() {
+        if super::tone_button(ui, "移除全部", widgets::ButtonTone::Danger, 100.0).clicked() {
             page.files.clear();
             page.selected = None;
         }
         super::inline_note(ui, "操作同理，双击使用可视化选择器");
     });
 
-    // 3FUI `UltraDetailListView1`（6 列 300/80/80/80/80/80，Designer 高 375）。
-    const COL_FILE: f32 = 300.0;
-    const COL_STREAM: f32 = 80.0;
-    let mut probe = None;
-    let mut chapter_clicked = None;
-    let mut metadata_clicked = None;
+    let columns = [
+        widgets::TableColumn::fixed("文件", 300.0),
+        widgets::TableColumn::fixed("视频", 80.0),
+        widgets::TableColumn::fixed("音频", 80.0),
+        widgets::TableColumn::fixed("字幕", 80.0),
+        widgets::TableColumn::fixed("章节", 80.0),
+        widgets::TableColumn::fixed("元数据", 80.0),
+    ];
     #[cfg(test)]
-    if crate::layout_probe::is_enabled() {
-        if let Ok(mut slot) = TEST_LIST_HEIGHT.lock() {
-            *slot = Some(375.0);
-        }
+    if crate::layout_probe::is_enabled()
+        && let Ok(mut slot) = TEST_LIST_HEIGHT.lock()
+    {
+        *slot = Some(375.0);
     }
-    egui::ScrollArea::vertical()
-        .id_salt("mux-table-scroll")
-        .max_height(375.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("mux-table")
-                .striped(true)
-                .min_col_width(COL_STREAM)
-                .show(ui, |ui| {
-                    for (label, width) in [
-                        ("文件", COL_FILE),
-                        ("视频", COL_STREAM),
-                        ("音频", COL_STREAM),
-                        ("字幕", COL_STREAM),
-                        ("章节", COL_STREAM),
-                        ("元数据", COL_STREAM),
-                    ] {
-                        super::cell(ui, width, 30.0, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(label)
-                                        .size(theme.font_small)
-                                        .color(theme.text_secondary)
-                                        .strong(),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    }
-                    ui.end_row();
-                    for (index, file) in page.files.iter_mut().enumerate() {
+    // 为表下三行映射/默认控件、底栏和非空状态/错误消息预留高度；空态也保留完整灰壳。
+    let below_reserved = 3.0 * 42.0 + 42.0 + 12.0;
+    let message_lines =
+        usize::from(!page.status.is_empty()) + page.errors.len() + page.warnings.len();
+    let messages_reserved = if message_lines == 0 {
+        0.0
+    } else {
+        24.0 + message_lines as f32 * 24.0
+    };
+    let table_height = if ui.available_height().is_finite() {
+        (ui.available_height() - below_reserved - messages_reserved).clamp(110.0, 375.0)
+    } else {
+        375.0
+    };
+    let table_width = ui.available_width();
+    let outcome = ui
+        .allocate_ui_with_layout(
+            egui::vec2(table_width, table_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(table_width);
+                widgets::dyn_table_with_style(
+                    ui,
+                    "mux-table",
+                    &columns,
+                    page.files.len(),
+                    32.0,
+                    page.selected,
+                    widgets::ListTableStyle::new(),
+                    |index, row| {
+                        let Some(file) = page.files.get(index) else {
+                            return;
+                        };
                         let label = Path::new(&file.path)
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -245,146 +256,176 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                                     file.path.clone()
                                 }
                             });
-                        let is_selected = page.selected == Some(index);
-                        super::cell(ui, COL_FILE, 32.0, |ui| {
-                            let response = ui
-                                .selectable_label(
-                                    is_selected,
-                                    egui::RichText::new(label).size(theme.font_small),
-                                )
-                                .on_hover_text(format!(
-                                    "{}\n双击：用 ffprobe 探测并填入全部流（打开可视化流选择器）",
-                                    file.path
-                                ));
-                            if response.clicked() {
-                                page.selected = Some(index);
-                            }
-                            if response.double_clicked() {
-                                probe = Some(index);
-                            }
-                        });
-                        let mut gained_focus = false;
-                        for (kind, value) in [
-                            (MuxStreamKind::Video, &mut file.video),
-                            (MuxStreamKind::Audio, &mut file.audio),
-                            (MuxStreamKind::Subtitle, &mut file.subtitle),
+                        for value in [
+                            label,
+                            file.video.clone(),
+                            file.audio.clone(),
+                            file.subtitle.clone(),
+                            if file.chapters {
+                                "✓".to_owned()
+                            } else {
+                                String::new()
+                            },
+                            if file.metadata {
+                                "✓".to_owned()
+                            } else {
+                                String::new()
+                            },
                         ] {
-                            super::cell(ui, COL_STREAM, 32.0, |ui| {
-                                let response = widgets::text_field(
-                                    ui,
-                                    ("mux-streams", index, kind.short()),
-                                    value,
-                                    kind.label(),
-                                    COL_STREAM,
-                                );
-                                if response.gained_focus() {
-                                    gained_focus = true;
-                                }
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(value)
+                                            .size(theme.font_body)
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&file.path);
                             });
                         }
-                        if gained_focus {
-                            page.selected = Some(index);
-                        }
-                        for (is_metadata, checked) in
-                            [(false, &mut file.chapters), (true, &mut file.metadata)]
-                        {
-                            super::cell(ui, COL_STREAM, 32.0, |ui| {
-                                if widgets::param_checkbox(ui, "", checked).changed() {
-                                    if is_metadata {
-                                        metadata_clicked = Some(index);
-                                    } else {
-                                        chapter_clicked = Some(index);
-                                    }
-                                }
-                            });
-                        }
-                        ui.end_row();
-                    }
-                });
-            if page.files.is_empty() {
-                widgets::wrapped_label(
-                    ui,
-                    "还没有输入文件；点击「添加文件」或把文件拖到本页。",
-                    theme.text_weak,
-                    theme.font_small,
-                );
-            }
-        });
-    if let Some(index) = chapter_clicked {
-        let checked = page.files.get(index).is_some_and(|file| file.chapters);
-        for file in &mut page.files {
-            file.chapters = false;
-        }
-        if checked {
-            if let Some(file) = page.files.get_mut(index) {
-                file.chapters = true;
-            }
-        }
+                    },
+                )
+            },
+        )
+        .inner;
+    if let Some(clicked) = outcome
+        .clicked
+        .or(outcome.double_clicked)
+        .or(outcome.keyboard_move)
+        .or(outcome.activated)
+    {
+        page.selected = Some(clicked);
     }
-    if let Some(index) = metadata_clicked {
-        let checked = page.files.get(index).is_some_and(|file| file.metadata);
-        for file in &mut page.files {
-            file.metadata = false;
-        }
-        if checked {
-            if let Some(file) = page.files.get_mut(index) {
-                file.metadata = true;
-            }
-        }
-    }
-    if let Some(index) = probe {
-        probe_file(page, index);
-    }
+    let probe = outcome.double_clicked.or(outcome.activated);
 
-    // 3FUI `ModernPanel2` 设定默认流（120 + 三个 200 下拉，同一行）。
-    let inputs = build_inputs(&page.files).unwrap_or_default();
-    super::tool_row(ui, |ui| {
-        super::inline_label(ui, "设定默认流");
-        if page.files.is_empty() {
-            super::inline_note(
-                ui,
-                "添加文件并填写要映射的流后，可从已映射流中选择默认视频/音频/字幕轨。",
-            );
+    let selected_index = selected_file_index(page);
+    ui.add_space(4.0);
+
+    // 1) 先选中一个文件：有选中行才可编辑；空态/越界选中明确禁用并显示“先选中文件”，
+    // 不再把输入绑到临时变量后静默丢弃。
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        super::cell(ui, 120.0, 32.0, |ui| {
+            super::inline_label(ui, "先选中一个文件");
+        });
+        if let Some(index) = selected_index {
+            for (kind, placeholder) in [(0u8, "视频流"), (1u8, "音频流"), (2u8, "字幕流")]
+            {
+                let file = &mut page.files[index];
+                let (buffer, id) = match kind {
+                    0 => (&mut file.video, "mux-video-stream"),
+                    1 => (&mut file.audio, "mux-audio-stream"),
+                    _ => (&mut file.subtitle, "mux-subtitle-stream"),
+                };
+                widgets::text_field(ui, id, buffer, placeholder, 200.0);
+            }
         } else {
-            let video = default_stream_options(&inputs, MuxStreamKind::Video);
-            let audio = default_stream_options(&inputs, MuxStreamKind::Audio);
-            let subtitle = default_stream_options(&inputs, MuxStreamKind::Subtitle);
-            default_combo(
-                ui,
-                "mux-default-video",
-                "设定默认的视频轨",
-                &mut page.default_video,
-                &video,
-            );
-            default_combo(
-                ui,
-                "mux-default-audio",
-                "设定默认的音频轨",
-                &mut page.default_audio,
-                &audio,
-            );
-            default_combo(
-                ui,
-                "mux-default-subtitle",
-                "设定默认的字幕轨",
-                &mut page.default_subtitle,
-                &subtitle,
-            );
+            ui.add_enabled_ui(false, |ui| {
+                for kind in 0u8..3 {
+                    let mut empty = String::new();
+                    widgets::text_field(
+                        ui,
+                        ("mux-stream-needs-selection", kind),
+                        &mut empty,
+                        "先选中文件",
+                        200.0,
+                    );
+                }
+            });
         }
     });
 
-    // 3FUI `Panel2` 底部行：选择位置 110 → 输出目标文件 Fill → 启动混流 110。
-    super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "选择位置", 110.0).clicked() {
-            if let Some(path) = rfd::FileDialog::new()
+    // 2) 章节和元数据：两枚工具复选框，选中行互斥借用。
+    let mut chapters_changed = false;
+    let mut metadata_changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        super::cell(ui, 120.0, 32.0, |ui| {
+            super::inline_label(ui, "章节和元数据");
+        });
+        if let Some(index) = selected_index {
+            let file = &mut page.files[index];
+            chapters_changed =
+                widgets::param_checkbox(ui, "使用此文件的章节", &mut file.chapters).changed();
+            ui.add_space(10.0);
+            metadata_changed =
+                widgets::param_checkbox(ui, "使用此文件的元数据", &mut file.metadata).changed();
+        } else {
+            ui.add_enabled_ui(false, |ui| {
+                let mut checked = false;
+                let _ = widgets::param_checkbox(ui, "使用此文件的章节", &mut checked);
+                ui.add_space(10.0);
+                let _ = widgets::param_checkbox(ui, "使用此文件的元数据", &mut checked);
+            });
+        }
+    });
+    if let Some(index) = selected_index {
+        if chapters_changed && page.files[index].chapters {
+            for (other, file) in page.files.iter_mut().enumerate() {
+                if other != index {
+                    file.chapters = false;
+                }
+            }
+        }
+        if metadata_changed && page.files[index].metadata {
+            for (other, file) in page.files.iter_mut().enumerate() {
+                if other != index {
+                    file.metadata = false;
+                }
+            }
+        }
+    }
+
+    // 3) 设定默认流：三个 200 宽下拉始终显示，选项来自已映射流。
+    let inputs = build_inputs(&page.files).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        super::cell(ui, 120.0, 32.0, |ui| {
+            super::inline_label(ui, "设定默认流");
+        });
+        let video = default_stream_options(&inputs, MuxStreamKind::Video);
+        let audio = default_stream_options(&inputs, MuxStreamKind::Audio);
+        let subtitle = default_stream_options(&inputs, MuxStreamKind::Subtitle);
+        default_combo(
+            ui,
+            "mux-default-video",
+            "设定默认的视频轨",
+            &mut page.default_video,
+            &video,
+        );
+        default_combo(
+            ui,
+            "mux-default-audio",
+            "设定默认的音频轨",
+            &mut page.default_audio,
+            &audio,
+        );
+        default_combo(
+            ui,
+            "mux-default-subtitle",
+            "设定默认的字幕轨",
+            &mut page.default_subtitle,
+            &subtitle,
+        );
+    });
+
+    // 底栏同行：选择位置 110 → 输出 Fill → 启动混流 110。
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        if super::tone_button(ui, "选择位置", widgets::ButtonTone::Positive, 110.0).clicked()
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("选择输出位置")
                 .add_filter("所有文件", &["*"])
                 .save_file()
-            {
-                page.output = path.to_string_lossy().into_owned();
-            }
+        {
+            page.output = path.to_string_lossy().into_owned();
         }
-        let field_width = (super::visible_width(ui) - 120.0).max(160.0);
+        let field_width = (ui.available_width() - 120.0).max(120.0);
         widgets::text_field(
             ui,
             "mux-output",
@@ -392,7 +433,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             "输出目标文件路径",
             field_width,
         );
-        if super::tool_button(ui, "启动混流", 110.0).clicked() {
+        if super::tone_button(ui, "启动混流", widgets::ButtonTone::Positive, 110.0).clicked() {
             page.errors.clear();
             page.warnings.clear();
             let result = (|| -> Result<(), String> {
@@ -433,9 +474,11 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                 page.errors.push(error);
             }
         }
-        super::inline_note(ui, "混流只加入编码队列，不会自动开始（不参与自动调度）。");
     });
 
+    if let Some(index) = probe {
+        probe_file(page, index);
+    }
     status_line(ui, theme, &page.status);
     for error in &page.errors {
         widgets::wrapped_label(ui, format!("错误：{error}"), theme.error, theme.font_small);
@@ -564,6 +607,7 @@ mod tests {
             PathBuf::from("/videos/a.mkv"),
             PathBuf::from("/videos/b.mkv"),
         ]);
+        page.selected = Some(0);
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -621,21 +665,35 @@ mod tests {
         for header in ["视频", "音频", "字幕", "章节", "元数据"] {
             assert!((header_y(header) - header_y("文件")).abs() < 8.0);
         }
-        // 流索引输入框宽 80，与 3FUI 列宽一致。
+        // 表下三流索引输入框始终存在，固定 200×32，与 3FUI 原版下部编辑行一致。
         let widths: Vec<f32> = records
             .iter()
             .filter(|record| {
                 record.kind == crate::layout_probe::KIND_TEXT_FIELD
-                    && record.label.contains("mux-streams")
+                    && [
+                        "mux-video-stream",
+                        "mux-audio-stream",
+                        "mux-subtitle-stream",
+                    ]
+                    .iter()
+                    .any(|id| record.label.contains(id))
             })
             .map(|record| record.rect.width())
             .collect();
         assert!(!widths.is_empty(), "应记录流索引输入框");
         for width in widths {
             assert!(
-                (width - 80.0).abs() < 1.0,
-                "流索引输入框应为 80，实际 {width}"
+                (width - 200.0).abs() < 1.0,
+                "流索引输入框应为 200，实际 {width}"
             );
+        }
+        for text in [
+            "先选中一个文件",
+            "章节和元数据",
+            "使用此文件的章节",
+            "使用此文件的元数据",
+        ] {
+            assert!(labels.contains(&text), "空选中行也应常显「{text}」");
         }
         // 输出路径为 Fill。
         let output_width = records
@@ -665,6 +723,55 @@ mod tests {
         remove_selected(&mut page);
         assert_eq!(page.files.len(), 2);
         assert_eq!(page.selected, None);
+    }
+
+    #[test]
+    fn mux_stream_controls_are_disabled_until_a_valid_row_is_selected() {
+        assert!(!stream_binding_enabled(None, 0));
+        assert!(!stream_binding_enabled(Some(0), 0));
+        assert!(!stream_binding_enabled(Some(2), 2));
+        assert!(stream_binding_enabled(Some(1), 2));
+
+        let _probe = crate::layout_probe::enable();
+        let app = test_app();
+        let mut page = MuxPageState::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut records = Vec::new();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            texts = collect_text_rects(&output)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        let disabled_inputs = records
+            .iter()
+            .filter(|record| {
+                record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                    && record.label.contains("mux-stream-needs-selection")
+            })
+            .count();
+        assert_eq!(disabled_inputs, 3, "未选行时三条流输入应为独立禁用占位");
+        assert!(
+            records.iter().all(|record| {
+                !record.label.contains("mux-video-stream")
+                    && !record.label.contains("mux-audio-stream")
+                    && !record.label.contains("mux-subtitle-stream")
+            }),
+            "空态不能生成可编辑的临时绑定字段"
+        );
+        assert!(texts.iter().any(|text| text == "先选中文件"));
+        assert!(page.files.is_empty());
     }
 
     fn file(path: &str, video: &str, audio: &str, subtitle: &str) -> MuxFileUi {

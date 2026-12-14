@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::probe::{MediaInfo, StreamInfo};
 
-use super::{file_stem, path_arg, ToolCommand, ToolError, ToolProgram};
+use super::{ToolCommand, ToolError, ToolProgram, file_stem, path_arg};
 
 /// 默认 VMAF 模型（libvmaf 内置版本）。
 pub const DEFAULT_VMAF_MODEL: &str = "vmaf_v0.6.1";
@@ -711,10 +711,10 @@ pub fn parse_frame_rate_text(value: &str) -> f64 {
     if let Some((numerator, denominator)) = text.split_once('/') {
         let numerator = numerator.trim().parse::<f64>().ok();
         let denominator = denominator.trim().parse::<f64>().ok();
-        if let (Some(numerator), Some(denominator)) = (numerator, denominator) {
-            if denominator != 0.0 {
-                return numerator / denominator;
-            }
+        if let (Some(numerator), Some(denominator)) = (numerator, denominator)
+            && denominator != 0.0
+        {
+            return numerator / denominator;
         }
     }
     text.parse::<f64>().unwrap_or(0.0)
@@ -982,7 +982,7 @@ pub fn plan_jobs_with_vmaf_error(
         Some(_) => {
             return Err(ToolError::InvalidArgument(
                 "评测时长必须是正有限值".to_string(),
-            ))
+            ));
         }
         None => None,
     };
@@ -1037,15 +1037,15 @@ pub fn plan_jobs_with_vmaf_error(
             None
         };
         for metric in &job.metrics {
-            if *metric == QualityMetric::Vmaf {
-                if let Some(error) = &vmaf_prefailure {
-                    commands.push(QualityCommand::prefailed(
-                        *metric,
-                        candidate.path.clone(),
-                        error.clone(),
-                    ));
-                    continue;
-                }
+            if *metric == QualityMetric::Vmaf
+                && let Some(error) = &vmaf_prefailure
+            {
+                commands.push(QualityCommand::prefailed(
+                    *metric,
+                    candidate.path.clone(),
+                    error.clone(),
+                ));
+                continue;
             }
             let use_cuda = job.vmaf_cuda && *metric == QualityMetric::Vmaf;
             let stats_path = job
@@ -1912,10 +1912,10 @@ fn parse_vmaf_json(stats_text: &str, pool: VmafPool) -> QualityResult {
 
 /// 汇总值：有限则用 `preferred`，否则回退帧平均。
 fn summary_or_average(preferred: Option<f64>, frames: &[(u32, f64)]) -> Option<f64> {
-    if let Some(value) = preferred {
-        if value.is_finite() {
-            return Some(value);
-        }
+    if let Some(value) = preferred
+        && value.is_finite()
+    {
+        return Some(value);
     }
     if frames.is_empty() {
         return None;
@@ -2262,9 +2262,11 @@ mod tests {
         let items = build_vmaf_model_items(&names, false);
         assert!(items[0].is_auto);
         // float/bootstrap 分支不进入普通列表。
-        assert!(!items
-            .iter()
-            .any(|item| item.model.label.contains("float") || item.model.label.contains("_b_")));
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.model.label.contains("float") || item.model.label.contains("_b_"))
+        );
         let v1 = items
             .iter()
             .find(|item| item.model.label == "vmaf_v1.0.16_3d0h")
@@ -2386,12 +2388,16 @@ mod tests {
         ];
         let items = build_vmaf_model_items(&names, false);
         // 非 NEG 旧模型不进入主列表；neg 保留。
-        assert!(!items
-            .iter()
-            .any(|item| !item.is_auto && item.model.label == "vmaf_v0.6.1"));
-        assert!(items
-            .iter()
-            .any(|item| item.model.label == "vmaf_v0.6.1neg"));
+        assert!(
+            !items
+                .iter()
+                .any(|item| !item.is_auto && item.model.label == "vmaf_v0.6.1")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.model.label == "vmaf_v0.6.1neg")
+        );
         // 官方 HDR 目录项始终显示，但标记为运行库未检测到。
         for name in OFFICIAL_HDR_VMAF_MODELS {
             let item = items
@@ -2650,12 +2656,14 @@ mod tests {
             match command.metric {
                 QualityMetric::Psnr => {
                     assert!(graph.contains("[dist][ref]psnr=eof_action=endall:stats_file="));
-                    assert!(command
-                        .stats_path
-                        .as_ref()
-                        .unwrap()
-                        .to_string_lossy()
-                        .contains("psnr"));
+                    assert!(
+                        command
+                            .stats_path
+                            .as_ref()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains("psnr")
+                    );
                     assert!(command.vmaf_log_path.is_none());
                 }
                 QualityMetric::Ssim => assert!(graph.contains("[dist][ref]ssim=")),
@@ -2669,19 +2677,23 @@ mod tests {
                     // 参考与对比同为 320x240：不再缩放到模型 1920x1080。
                     assert!(!graph.contains("scale="), "{graph}");
                     assert!(!graph.contains("pad="), "{graph}");
-                    assert!(command
-                        .vmaf_log_path
-                        .as_ref()
-                        .unwrap()
-                        .to_string_lossy()
-                        .contains("vmaf"));
+                    assert!(
+                        command
+                            .vmaf_log_path
+                            .as_ref()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains("vmaf")
+                    );
                     assert!(command.stats_path.is_none());
                 }
             }
-            assert!(command
-                .command
-                .description()
-                .contains(command.metric.label()));
+            assert!(
+                command
+                    .command
+                    .description()
+                    .contains(command.metric.label())
+            );
             // 普通指标预生成软件回退命令：除硬解参数外与主命令一致。
             let fallback = command
                 .fallback
@@ -2835,9 +2847,11 @@ mod tests {
         job.start = 0.0;
         let command = plan_jobs(&job).expect("应规划成功").remove(0);
         let argv = &command.command.argv;
-        assert!(!argv
-            .iter()
-            .any(|arg| arg == "-copyts" || arg == "-ss" || arg == "-start_at_zero"));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "-copyts" || arg == "-ss" || arg == "-start_at_zero")
+        );
         assert_eq!(argv_index_after(&command, "-r").as_deref(), Some("25.00"));
         let graph = graph_of(&command);
         assert!(!graph.contains("trim="), "{graph}");
@@ -2978,11 +2992,13 @@ mod tests {
         let mut job = sample_job(vec![QualityMetric::Psnr]);
         job.duration = None;
         let commands = plan_jobs(&job).expect("应规划成功");
-        assert!(!commands[0]
-            .command
-            .argv
-            .iter()
-            .any(|arg| arg == "-frames:v"));
+        assert!(
+            !commands[0]
+                .command
+                .argv
+                .iter()
+                .any(|arg| arg == "-frames:v")
+        );
     }
 
     #[test]
@@ -3050,9 +3066,11 @@ mod tests {
             models[0].model_arg(),
             format!("version={DEFAULT_VMAF_MODEL}")
         );
-        assert!(models
-            .iter()
-            .any(|model| model.label == "vmaf_v1.0.16_3d0h_2160"));
+        assert!(
+            models
+                .iter()
+                .any(|model| model.label == "vmaf_v1.0.16_3d0h_2160")
+        );
     }
 
     #[test]

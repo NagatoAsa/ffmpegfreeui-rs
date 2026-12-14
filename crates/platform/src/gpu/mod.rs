@@ -218,9 +218,9 @@ mod nvml;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{enumerate_adapters, GpuSampler};
+pub use linux::{GpuSampler, enumerate_adapters};
 #[cfg(windows)]
-pub use windows::{enumerate_adapters, GpuSampler, ProcessGpuSampler};
+pub use windows::{GpuSampler, ProcessGpuSampler, enumerate_adapters};
 
 /// 按 pid 聚合一次 `\GPU Engine(*)` 采样（基准测试口径）。
 ///

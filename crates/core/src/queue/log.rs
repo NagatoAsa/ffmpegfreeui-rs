@@ -351,10 +351,10 @@ impl LogBuffer {
         // 进度日志 1s 节流；错误日志不节流（VB：If 类别 = 进度 AndAlso Not isError）。
         if category == LogCategory::Progress && !is_error {
             let now = Instant::now();
-            if let Some(last) = self.last_progress_at {
-                if now.duration_since(last) < self.progress_throttle {
-                    return;
-                }
+            if let Some(last) = self.last_progress_at
+                && now.duration_since(last) < self.progress_throttle
+            {
+                return;
             }
             self.last_progress_at = Some(now);
         }

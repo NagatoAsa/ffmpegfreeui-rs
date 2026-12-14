@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::probe::MediaInfo;
 
-use super::{path_arg, ToolCommand, ToolError, ToolProgram};
+use super::{ToolCommand, ToolError, ToolProgram, path_arg};
 
 /// 混流列类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -458,11 +458,12 @@ pub fn validate_mux_inputs(
         validation.errors.push("请设置输出目标文件".to_string());
         return validation;
     }
-    if let Some(parent) = Path::new(&output_text).parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            validation.errors.push("输出目录不存在".to_string());
-            return validation;
-        }
+    if let Some(parent) = Path::new(&output_text).parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        validation.errors.push("输出目录不存在".to_string());
+        return validation;
     }
     if mapped == 0 {
         validation
@@ -610,18 +611,24 @@ mod tests {
             &MuxDefaults::default(),
         )
         .unwrap();
-        assert!(command
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-map", "0:v:1?"]));
-        assert!(command
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-map", "0:a:0?"]));
-        assert!(command
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-map", "1:v:2?"]));
+        assert!(
+            command
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["-map", "0:v:1?"])
+        );
+        assert!(
+            command
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["-map", "0:a:0?"])
+        );
+        assert!(
+            command
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["-map", "1:v:2?"])
+        );
         assert!(!command.argv.iter().any(|arg| arg == "-map_chapters"));
     }
 
@@ -658,10 +665,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!command
-            .argv
-            .iter()
-            .any(|arg| arg.starts_with("-disposition")));
+        assert!(
+            !command
+                .argv
+                .iter()
+                .any(|arg| arg.starts_with("-disposition"))
+        );
     }
 
     #[test]
@@ -753,9 +762,11 @@ mod tests {
             &MuxDefaults::default(),
         )
         .unwrap();
-        assert!(command
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-map", "0:v:0?"]));
+        assert!(
+            command
+                .argv
+                .windows(2)
+                .any(|pair| pair == ["-map", "0:v:0?"])
+        );
     }
 }

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::engine_adapter::{platform_planner, platform_runner};
 use crate::ffmpeg::{self, FfmpegCapabilities, FfmpegPaths};
 use ffmpegfreeui_rs_core::preset::{PresetV6, QualityControlMode, VideoEncoderType};
-use ffmpegfreeui_rs_core::probe::{parse_media_info_json, MediaInfo};
+use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
 use ffmpegfreeui_rs_core::queue::{
     EngineConfig, QueueCommand, QueueEngine, QueueEvent, TaskId, TaskState, TaskSummary,
 };
@@ -38,7 +38,7 @@ use ffmpegfreeui_rs_core::tools::quality::{
     self, QualityCandidate, QualityJob, QualityMetric, VmafPool,
 };
 use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolProgram};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// 报告文件名（写入工作目录根）。
 const REPORT_FILE: &str = "self-test-report.json";
@@ -95,13 +95,13 @@ fn prepare_self_test_data_root(work_dir: &Path) -> Result<DataPaths, String> {
     let queue_file = ffmpegfreeui_rs_core::queue::queue_file_path(&data);
     let queue_backup = ffmpegfreeui_rs_core::queue::persistence::queue_backup_path(&queue_file);
     for path in [&queue_file, &queue_backup] {
-        if let Err(error) = std::fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!(
-                    "无法清理上次自检残留的队列文件 {}：{error}",
-                    path.display()
-                ));
-            }
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "无法清理上次自检残留的队列文件 {}：{error}",
+                path.display()
+            ));
         }
     }
     Ok(data)
@@ -460,10 +460,10 @@ impl SelfTest {
             if let Some(error) = section.get("error").and_then(Value::as_str) {
                 lines.push(format!("      原因：{error}"));
             }
-            if let Some(details) = section.get("details") {
-                if let Some(line) = summarize_section(key, details) {
-                    lines.push(format!("      {line}"));
-                }
+            if let Some(details) = section.get("details")
+                && let Some(line) = summarize_section(key, details)
+            {
+                lines.push(format!("      {line}"));
             }
         }
         lines.push(String::new());
@@ -734,53 +734,55 @@ impl SelfTest {
                         }
                     }
                 }
-            } else if !pause.resumed {
-                if let Some(task_id) = pause.task_id.clone() {
-                    let paused_task = latest.iter().find(|task| task.id == task_id);
-                    match paused_task.map(|task| task.state) {
-                        Some(TaskState::Paused) => {
-                            // 以「首次观测到 Paused」时的进度为基线（之前快照到 SIGSTOP 生效之间
-                            // 进度可能合法前进，不计入冻结判定）。
-                            if pause.paused_since.is_none() {
-                                pause.paused_since = Some(Instant::now());
-                                pause.percent_at_pause = progress_by_id
-                                    .get(&task_id)
-                                    .copied()
-                                    .or_else(|| paused_task.map(|task| task.progress.percent))
-                                    .unwrap_or(0.0);
-                                pause.samples.clear();
-                                continue;
-                            }
-                            let paused_since = pause.paused_since.unwrap_or_else(Instant::now);
-                            if paused_since.elapsed() >= Duration::from_millis(1000) {
-                                let paused_percent = progress_by_id
-                                    .get(&task_id)
-                                    .copied()
-                                    .or_else(|| paused_task.map(|task| task.progress.percent))
-                                    .unwrap_or(0.0);
-                                let tolerance = 1e-6;
-                                let frozen = paused_percent <= pause.percent_at_pause + tolerance
-                                    && pause.samples.iter().all(|sample| {
-                                        *sample <= pause.percent_at_pause + tolerance
-                                    });
-                                pause.paused_percent = Some(paused_percent);
-                                pause.paused_ms = Some(
-                                    u64::try_from(paused_since.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX),
-                                );
-                                pause.frozen = Some(frozen);
-                                pause.resumed = true;
-                                commands
-                                    .send(QueueCommand::Resume(vec![task_id]))
-                                    .map_err(|error| format!("发送 Resume 失败：{error}"))?;
-                            }
+            } else if !pause.resumed
+                && let Some(task_id) = pause.task_id.clone()
+            {
+                let paused_task = latest.iter().find(|task| task.id == task_id);
+                match paused_task.map(|task| task.state) {
+                    Some(TaskState::Paused) => {
+                        // 以「首次观测到 Paused」时的进度为基线（之前快照到 SIGSTOP 生效之间
+                        // 进度可能合法前进，不计入冻结判定）。
+                        if pause.paused_since.is_none() {
+                            pause.paused_since = Some(Instant::now());
+                            pause.percent_at_pause = progress_by_id
+                                .get(&task_id)
+                                .copied()
+                                .or_else(|| paused_task.map(|task| task.progress.percent))
+                                .unwrap_or(0.0);
+                            pause.samples.clear();
+                            continue;
                         }
-                        Some(TaskState::Completed | TaskState::Error | TaskState::Stopped) => {
-                            return Err("第 2 个任务在暂停验证完成前已结束（素材过短或编码过快）"
-                                .to_owned());
+                        let paused_since = pause.paused_since.unwrap_or_else(Instant::now);
+                        if paused_since.elapsed() >= Duration::from_millis(1000) {
+                            let paused_percent = progress_by_id
+                                .get(&task_id)
+                                .copied()
+                                .or_else(|| paused_task.map(|task| task.progress.percent))
+                                .unwrap_or(0.0);
+                            let tolerance = 1e-6;
+                            let frozen = paused_percent <= pause.percent_at_pause + tolerance
+                                && pause
+                                    .samples
+                                    .iter()
+                                    .all(|sample| *sample <= pause.percent_at_pause + tolerance);
+                            pause.paused_percent = Some(paused_percent);
+                            pause.paused_ms = Some(
+                                u64::try_from(paused_since.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            );
+                            pause.frozen = Some(frozen);
+                            pause.resumed = true;
+                            commands
+                                .send(QueueCommand::Resume(vec![task_id]))
+                                .map_err(|error| format!("发送 Resume 失败：{error}"))?;
                         }
-                        _ => {}
                     }
+                    Some(TaskState::Completed | TaskState::Error | TaskState::Stopped) => {
+                        return Err(
+                            "第 2 个任务在暂停验证完成前已结束（素材过短或编码过快）".to_owned()
+                        );
+                    }
+                    _ => {}
                 }
             }
 
@@ -1325,7 +1327,7 @@ fn summarize_section(key: &str, details: &Value) -> Option<String> {
 mod self_test_data_root_tests {
     use super::REPORT_FILE;
     use super::{
-        prepare_self_test_data_root, run_self_test, SELF_TEST_DATA_SUBDIR, SELF_TEST_OWNER_MARKER,
+        SELF_TEST_DATA_SUBDIR, SELF_TEST_OWNER_MARKER, prepare_self_test_data_root, run_self_test,
     };
     use ffmpegfreeui_rs_core::queue::{persistence::queue_backup_path, queue_file_path};
 

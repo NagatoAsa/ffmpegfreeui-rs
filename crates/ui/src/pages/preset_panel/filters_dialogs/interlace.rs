@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn layout_is_switch_then_full_width_combo() {
         // Designer：MCK_扫描方式总开关 → MCB_扫描方式（Fill 544×32），无分组标题/说明行。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_scan_method = ScanMethod::YadifFrameAutoSpatial;
         let trace = tests_support::trace(FilterDialogKind::Interlace, &mut preset, 584.0);

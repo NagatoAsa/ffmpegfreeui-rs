@@ -371,8 +371,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     widgets::page_scroll(ui, "param-quality", |ui| {
-        widgets::param_page_title(ui, "视频参数 | 质量", "");
-
         // ---- 全局质量控制 / 质量参数（3FUI HCL_全局质量控制 / HCL_质量 / Panel2）----
         widgets::param_flat_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -389,12 +387,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             let quality_note_top = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(label_small("CPU 编码首选 ", theme.text_secondary));
-                    widgets::chip(ui, "CRF", theme.text);
+                    ui.label(label_small("CRF", theme.text));
                     ui.label(label_small(
                         " 对应 -crf；GPU 编码首选 ",
                         theme.text_secondary,
                     ));
-                    widgets::chip(ui, "VBR", theme.text);
+                    ui.label(label_small("VBR", theme.text));
                 })
                 .response;
             quality_note_top.on_hover_text(TOOLTIP_QUALITY_NOTE);
@@ -614,14 +612,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             ui.add_space(4.0);
             let before_text = state.preset.video_quality_advanced_params.clone();
             let mut text = before_text.clone();
-            let output = egui::TextEdit::multiline(&mut text)
-                .id(editor_id)
-                .hint_text("如果要写滤镜，请用滤镜排序功能，现在强制使用滤镜图，单独写必报错")
-                // 3FUI `MTB_进阶质量控制参数` 高 260：按正文行高约 16 取 15 行 + 内边距。
-                .desired_rows(15)
-                .desired_width(f32::INFINITY)
-                .margin(egui::Margin::symmetric(10, 8))
-                .show(ui);
+            let output = super::code_editor(
+                ui,
+                editor_id,
+                &mut text,
+                15,
+                "如果要写滤镜，请用滤镜排序功能，现在强制使用滤镜图，单独写必报错",
+                None,
+            );
             if text != before_text {
                 state.preset.video_quality_advanced_params = text;
                 state.preset_modified = true;
@@ -634,7 +632,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     );
                 });
             }
-            apply_pending_advanced_cursor(ui.ctx(), editor_id);
+            apply_pending_advanced_cursor(ui.ctx(), output.response.id);
         });
     });
 }
@@ -744,9 +742,11 @@ mod tests {
             .filter(|entry| matches!(entry, AdvancedEntry::Item { .. }))
             .count();
         assert_eq!(items, 18, "3FUI 预制条目数量（3+5+6+4）");
-        assert!(ADVANCED_ENTRIES
-            .iter()
-            .any(|entry| matches!(entry, AdvancedEntry::Description("GOP 和帧类型"))));
+        assert!(
+            ADVANCED_ENTRIES
+                .iter()
+                .any(|entry| matches!(entry, AdvancedEntry::Description("GOP 和帧类型")))
+        );
         assert!(ADVANCED_ENTRIES.iter().any(|entry| matches!(
             entry,
             AdvancedEntry::Item {
@@ -1100,6 +1100,95 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == "ⓘ"),
             "信息图标不应再依赖 U+24D8 文本字形：{texts:#?}"
+        );
+    }
+
+    /// 默认预设的长进阶参数是单行文本：有限编辑宽内必须软换行，首行开头完整处于行号槽右侧。
+    #[test]
+    fn advanced_quality_editor_wraps_long_default_and_keeps_prefix_visible() {
+        let mut state = AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join("ffmpegfreeui-rs-quality-editor-wrap-test"),
+            ),
+            Settings::default(),
+        );
+        // 与默认预设/截图一致的长单行进阶参数（不依赖 AppState 的测试默认空串）。
+        let expected = "-svtav1-params tune=0:keyint=321:enable-variance-boost=1:variance-boost-strength=1:film-grain=5:sharpness=1:ac-bias=1:lp=4".to_owned();
+        state.preset.video_quality_advanced_params = expected.clone();
+        assert!(
+            expected.starts_with("-svtav1-params"),
+            "默认进阶参数应保留 -svtav1-params 开头：{expected:?}"
+        );
+        assert!(!expected.contains('\n'), "默认长参数应是单行软换行测试样本");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut found: Option<(egui::Pos2, egui::Vec2, usize, String)> = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(760.0, 900.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            found = None;
+            fn walk(
+                shape: &egui::Shape,
+                found: &mut Option<(egui::Pos2, egui::Vec2, usize, String)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("-svtav1-params") => {
+                        *found = Some((
+                            text.pos,
+                            text.galley.size(),
+                            text.galley.rows.len(),
+                            text.galley.text().to_owned(),
+                        ));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &output.shapes {
+                walk(&shape.shape, &mut found);
+            }
+            output.textures_delta.clear();
+        }
+        let (pos, size, rows, text) = found.expect("质量页应渲染默认长进阶参数文本");
+        assert_eq!(
+            text, expected,
+            "编辑器只能软换行，不能改写/清空默认预设长参数"
+        );
+        assert!(
+            rows >= 2,
+            "长参数应在有限编辑宽内软换行（实际 {rows} 行，文本宽 {}）",
+            size.x
+        );
+        assert!(
+            pos.x >= 28.0 - 0.5,
+            "正文应位于 18px 行号槽 + 10px 间距之后，实际文本起点 x={}",
+            pos.x
+        );
+        assert!(
+            pos.x + size.x <= 760.0 - 10.0 + 0.5,
+            "换行后的文本不应溢出有限编辑宽：x={} width={}",
+            pos.x,
+            size.x
+        );
+        assert!(
+            text.starts_with("-svtav1-params"),
+            "默认长参数开头不得被横向滚动裁掉：{text:?}"
         );
     }
 

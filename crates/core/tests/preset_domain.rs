@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
 use ffmpegfreeui_rs_core::preset::io::{PresetError, PresetIo, PresetStore};
 use ffmpegfreeui_rs_core::preset::normalize::normalize;
-use ffmpegfreeui_rs_core::preset::{PresetV6, PRESET_FIELD_KEYS};
+use ffmpegfreeui_rs_core::preset::{PRESET_FIELD_KEYS, PresetV6};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -62,9 +62,11 @@ fn preset_field_keys_cover_all_3fui_fields() {
         let persisted = key != "额外保存输出位置" && key != "运行时使用输出位置";
         assert_eq!(object.contains_key(key), persisted, "字段 {key}");
     }
-    assert!(!serde_json::to_string(&preset)
-        .expect("紧凑 JSON")
-        .contains("运行时使用输出位置"));
+    assert!(
+        !serde_json::to_string(&preset)
+            .expect("紧凑 JSON")
+            .contains("运行时使用输出位置")
+    );
 }
 
 #[test]
@@ -138,11 +140,13 @@ fn legacy_removed_encoder_choices_are_preserved_on_load() {
     // 数据层确实已移除无效候选（NVENC 严格 p7~p1；HEVC 增加 mv）。
     let hevc_nvenc = ffmpegfreeui_rs_core::encoder::find_video_encoder("hevc_nvenc");
     let hevc_data = hevc_nvenc.data();
-    assert!(!hevc_data
-        .preset
-        .values
-        .iter()
-        .any(|value| value == "lossless"));
+    assert!(
+        !hevc_data
+            .preset
+            .values
+            .iter()
+            .any(|value| value == "lossless")
+    );
     assert!(hevc_data.profile.values.iter().any(|value| value == "mv"));
 
     // 同类旧值：libsvtav1 profile high（SVT-AV1 只保留 main）。

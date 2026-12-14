@@ -206,10 +206,10 @@ impl FilePicker {
     /// 读取环境默认起始目录（当前工作目录，回退到 `$HOME`，再回退到根目录）。
     #[must_use]
     pub fn default_start_dir() -> PathBuf {
-        if let Ok(cwd) = std::env::current_dir() {
-            if cwd.is_dir() {
-                return cwd;
-            }
+        if let Ok(cwd) = std::env::current_dir()
+            && cwd.is_dir()
+        {
+            return cwd;
         }
         if let Some(home) = home_dir() {
             return home;
@@ -248,10 +248,10 @@ impl FilePicker {
             error,
             data_dir: None,
         };
-        if let Err(read_error) = picker.reload() {
-            if picker.error.is_none() {
-                picker.error = Some(read_error);
-            }
+        if let Err(read_error) = picker.reload()
+            && picker.error.is_none()
+        {
+            picker.error = Some(read_error);
         }
         picker
     }
@@ -701,6 +701,9 @@ impl FilePicker {
                     let entries = &self.entries;
                     let selected = &self.selected;
                     let modifiers = ctx.input(|input| input.modifiers);
+                    // 表格内 Label 默认 selectable 会截走整行点击/双击；仅在本表渲染期间关闭。
+                    let saved_style = ui.style().clone();
+                    ui.style_mut().interaction.selectable_labels = false;
                     let table = egui_extras::TableBuilder::new(ui)
                         .id_salt("ffmpegfreeui-rs-file-picker-table")
                         .striped(false)
@@ -819,6 +822,7 @@ impl FilePicker {
                                 }
                             });
                         });
+                    ui.set_style(saved_style);
                 }
 
                 if self.entries.is_empty() {
@@ -892,10 +896,8 @@ impl FilePicker {
                                 .color(theme.text_weak),
                         );
                     });
-                    if confirmed {
-                        if let Some(outcome) = self.confirm() {
-                            action = FilePickerAction::Confirmed(outcome);
-                        }
+                    if confirmed && let Some(outcome) = self.confirm() {
+                        action = FilePickerAction::Confirmed(outcome);
                     }
                 });
             });
@@ -908,10 +910,13 @@ impl FilePicker {
             let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
             if escape {
                 action = FilePickerAction::Cancelled;
-            } else if enter && !path_has_focus && !path_enter_pressed && self.confirm_enabled() {
-                if let Some(outcome) = self.confirm() {
-                    action = FilePickerAction::Confirmed(outcome);
-                }
+            } else if enter
+                && !path_has_focus
+                && !path_enter_pressed
+                && self.confirm_enabled()
+                && let Some(outcome) = self.confirm()
+            {
+                action = FilePickerAction::Confirmed(outcome);
             }
         }
         action
@@ -924,15 +929,15 @@ impl FilePicker {
             locations.push(("主目录", home));
         }
         locations.push(("根目录", PathBuf::from("/")));
-        if let Ok(cwd) = std::env::current_dir() {
-            if cwd.is_dir() {
-                locations.push(("当前工作目录", cwd));
-            }
+        if let Ok(cwd) = std::env::current_dir()
+            && cwd.is_dir()
+        {
+            locations.push(("当前工作目录", cwd));
         }
-        if let Some(data_dir) = self.data_dir.as_ref() {
-            if data_dir.is_dir() {
-                locations.push(("数据目录", data_dir.clone()));
-            }
+        if let Some(data_dir) = self.data_dir.as_ref()
+            && data_dir.is_dir()
+        {
+            locations.push(("数据目录", data_dir.clone()));
         }
         for label in ["/mnt", "/media"] {
             let path = PathBuf::from(label);
@@ -1382,13 +1387,95 @@ mod tests {
             "应显示不存在的错误：{:?}",
             picker.error()
         );
-        assert!(picker
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "keep.mkv"));
+        assert!(
+            picker
+                .entries()
+                .iter()
+                .any(|entry| entry.name == "keep.mkv")
+        );
 
         // 下一次成功跳转应清除错误。
         assert!(picker.navigate_to(&before));
         assert!(picker.error().is_none());
+    }
+
+    /// 内置选择器表格中的文件名字 Label 必须 inert：点击文字中心应选中该行，
+    /// 不得被默认 selectable Label 截成文本选择手势。
+    #[test]
+    fn table_label_click_selects_file_row_without_text_interception() {
+        fn run(
+            ctx: &egui::Context,
+            picker: &mut FilePicker,
+            theme: &Theme,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 760.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = picker.show(ui.ctx(), theme);
+            });
+            let mut texts = Vec::new();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+            texts
+        }
+
+        let tree = TempTree::new("table-click");
+        tree.file("pick_me.mkv", b"12345");
+        let mut picker = new_picker(FilePickerMode::OpenFiles, &tree);
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = run(&ctx, &mut picker, &theme, Vec::new());
+        }
+        let (_, origin, size) = texts
+            .iter()
+            .find(|(text, _, _)| text == "pick_me.mkv")
+            .cloned()
+            .expect("选择器表格应渲染文件名 Label");
+        let pos = origin + size * 0.5;
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(
+            &ctx,
+            &mut picker,
+            &theme,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        let _ = run(&ctx, &mut picker, &theme, vec![press(false)]);
+        assert_eq!(
+            picker.selected_count(),
+            1,
+            "点击文件名字 Label 中心应选中该行，实际选中：{:?}",
+            picker.selected_paths()
+        );
+        assert_eq!(picker.selected_paths(), vec![tree.root.join("pick_me.mkv")]);
     }
 }

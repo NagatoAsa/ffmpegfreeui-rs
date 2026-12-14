@@ -136,10 +136,10 @@ pub fn save_color_image(path: &Path, color_image: &egui::ColorImage) -> Result<(
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| "截图缓冲区尺寸与图像尺寸不匹配".to_string())?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("创建截图目录失败：{err}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建截图目录失败：{err}"))?;
     }
     buffer
         .save(path)

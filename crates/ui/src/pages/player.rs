@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use ffmpegfreeui_rs_platform::player::{
-    PlayerHandle, PlayerOptions, PlayerStatus, FRAME_BYTES, VIDEO_HEIGHT, VIDEO_WIDTH,
+    FRAME_BYTES, PlayerHandle, PlayerOptions, PlayerStatus, VIDEO_HEIGHT, VIDEO_WIDTH,
 };
 
 use crate::events::UiCommand;
@@ -619,17 +619,17 @@ fn seek_bar(
             if let Some(target) = target_at(response.interact_pointer_pos()).or(preview) {
                 action = SeekAction::Commit(target);
             }
-        } else if response.clicked() {
-            if let Some(target) = target_at(response.interact_pointer_pos()) {
-                action = SeekAction::Commit(target);
-            }
+        } else if response.clicked()
+            && let Some(target) = target_at(response.interact_pointer_pos())
+        {
+            action = SeekAction::Commit(target);
         }
         // 键盘：Tab 聚焦进度条后 ←/→/PageUp/PageDown/Home/End 跳转（鼠标拖动的键盘替代）。
         if response.has_focus() {
-            if let Some(key) = consume_seek_key(ui) {
-                if let Some(target) = keyboard_seek_target(shown, total, key) {
-                    action = SeekAction::Commit(target);
-                }
+            if let Some(key) = consume_seek_key(ui)
+                && let Some(target) = keyboard_seek_target(shown, total, key)
+            {
+                action = SeekAction::Commit(target);
             }
             // 键已被进度条消费：取消 egui 的空间焦点移动。
             ui.ctx()

@@ -19,7 +19,7 @@ use ffmpegfreeui_rs_core::tools::concat::{
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
 use crate::pages::tools::{
-    host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir, ExtraFile,
+    ExtraFile, host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir,
 };
 use crate::state::AppState;
 use crate::theme;
@@ -38,6 +38,14 @@ pub struct ConcatPageState {
     pub selected: Option<usize>,
     /// 状态文本。
     pub status: String,
+    /// 正在双击行内编辑的路径行（None = 只读展示）。
+    pub editing: Option<usize>,
+    /// 编辑缓冲；与 `files[editing]` 同步提交。
+    pub edit_buffer: String,
+    /// 行拖拽重排起点（跨帧保存到释放）。
+    pub drag_from: Option<usize>,
+    /// 次级“一致性校验”窗口的显隐。
+    pub consistency_open: bool,
 }
 
 /// 过滤空路径并转 `PathBuf`。
@@ -59,6 +67,8 @@ thread_local! {
 
 /// 3FUI `MB_上移` / `MB_下移`：移动当前选中行并保持选中。
 fn move_selected(page: &mut ConcatPageState, up: bool) {
+    page.editing = None;
+    page.edit_buffer.clear();
     let Some(index) = page.selected else {
         return;
     };
@@ -73,9 +83,67 @@ fn move_selected(page: &mut ConcatPageState, up: bool) {
 
 /// 3FUI `MB_移除选中`。
 fn remove_selected(page: &mut ConcatPageState) {
+    page.editing = None;
+    page.edit_buffer.clear();
     if let Some(index) = page.selected.filter(|index| *index < page.files.len()) {
         page.files.remove(index);
         page.selected = None;
+    }
+}
+
+/// 可选的一致性校验（项目扩展，主界面只保留紧凑次级入口；结果显示在独立窗口）。
+fn run_consistency_check(page: &mut ConcatPageState) {
+    page.problems.clear();
+    let paths = normalized_paths(&page.files);
+    if paths.len() < 2 {
+        page.problems.push("合并至少需要两个文件".to_owned());
+        page.status = "合并至少需要两个文件".to_owned();
+        return;
+    }
+    let Some(host) = host() else {
+        page.problems
+            .push("工具运行器不可用，暂时不能用 ffprobe 做一致性校验".to_owned());
+        page.status = "一致性校验未执行".to_owned();
+        return;
+    };
+    let mut infos = Vec::with_capacity(paths.len());
+    for path in &paths {
+        match host.probe_media(path) {
+            Ok(info) => infos.push(info),
+            Err(error) => {
+                page.problems = vec![format!("{}：{error}", path.display())];
+                page.status = "一致性校验发现问题".to_owned();
+                return;
+            }
+        }
+    }
+    page.problems = check_consistency(&infos);
+    page.status = if page.problems.is_empty() {
+        "一致性校验通过".to_owned()
+    } else {
+        "一致性校验发现问题".to_owned()
+    };
+}
+
+/// 行拖排/工具栏上移下移共用：把 from 行移动到 to，并保持选中移动项、退出编辑态。
+fn reorder_row(page: &mut ConcatPageState, from: usize, to: usize) -> bool {
+    if from == to || from >= page.files.len() || to >= page.files.len() {
+        return false;
+    }
+    let item = page.files.remove(from);
+    page.files.insert(to, item);
+    page.selected = Some(to);
+    page.editing = None;
+    page.edit_buffer.clear();
+    true
+}
+
+/// 提交行内路径编辑；保留精确用户输入（是否可用由启动合并时的校验决定）。
+fn commit_path_edit(page: &mut ConcatPageState, text: &str) {
+    if let Some(index) = page.editing
+        && let Some(slot) = page.files.get_mut(index)
+    {
+        *slot = text.to_owned();
     }
 }
 
@@ -94,85 +162,218 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
         page.status = "已拖入文件".to_owned();
     }
 
-    // 页标题 + 语义提示（3FUI HCL_*标题）。
-    widgets::param_group_title(ui, "多个文件按顺序头尾相接");
-    widgets::wrapped_label(
+    // 页标题 + 说明同行（3FUI 单个 HtmlColorLabel）。
+    super::page_title(
         ui,
+        "多个文件按顺序头尾相接",
         "如果你的需求不是这个，那么你可能需要的是混流。",
-        theme.text_secondary,
-        theme.font_small,
     );
+    ui.add_space(6.0);
 
     // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100 + 说明 Fill。
     super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "添加文件", 100.0).clicked() {
-            if let Some(paths) = rfd::FileDialog::new()
+        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
+            && let Some(paths) = rfd::FileDialog::new()
                 .set_title("添加要合并的文件")
                 .add_filter("所有文件", &["*"])
                 .pick_files()
-            {
-                for path in paths {
-                    let text = path.to_string_lossy().into_owned();
-                    if !page.files.contains(&text) {
-                        page.files.push(text);
-                    }
+        {
+            page.editing = None;
+            page.edit_buffer.clear();
+            for path in paths {
+                let text = path.to_string_lossy().into_owned();
+                if !page.files.contains(&text) {
+                    page.files.push(text);
                 }
             }
         }
-        if super::tool_button(ui, "上移", 60.0).clicked() {
+        if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, true);
         }
-        if super::tool_button(ui, "下移", 60.0).clicked() {
+        if super::tone_button(ui, "下移", widgets::ButtonTone::Move, 60.0).clicked() {
             move_selected(page, false);
         }
-        if super::tool_button(ui, "移除选中", 100.0).clicked() {
+        if super::tone_button(ui, "移除选中", widgets::ButtonTone::Danger, 100.0).clicked() {
             remove_selected(page);
         }
-        if super::tool_button(ui, "移除全部", 100.0).clicked() {
+        if super::tone_button(ui, "移除全部", widgets::ButtonTone::Danger, 100.0).clicked() {
             page.files.clear();
             page.selected = None;
+            page.editing = None;
+            page.edit_buffer.clear();
+            page.drag_from = None;
         }
         super::inline_note(ui, "偏左侧拖动排序，偏右侧框选");
+        if super::tone_button(ui, "一致性校验…", widgets::ButtonTone::Neutral, 116.0)
+            .on_hover_text(
+                "可选：用 ffprobe 检查各文件的编码/分辨率等是否适合直接拼接；结果在独立窗口显示",
+            )
+            .clicked()
+        {
+            page.consistency_open = true;
+            run_consistency_check(page);
+        }
     });
 
-    // 3FUI `UltraDetailListView1`（文件列表，Designer 高 466）。
-    let mut selected = page.selected;
+    // 3FUI `UltraDetailListView1`：灰圆角双列列表，占据标题/工具条/底栏/状态之外的高度。
+    // 双击一行在“完整路径”列原位编辑；按住行体拖动可重排；表头边界仍只用于调整列宽。
+    let bottom_reserved = 42.0 + 10.0;
+    let messages_reserved = if page.status.is_empty() { 0.0 } else { 32.0 };
+    let available_height = ui.available_height();
+    let table_height = if available_height.is_finite() {
+        (available_height - bottom_reserved - messages_reserved).clamp(100.0, 466.0)
+    } else {
+        466.0
+    };
+    let table_width = ui.available_width();
     #[cfg(test)]
-    TEST_LIST_HEIGHT.with(|slot| slot.set(Some(466.0)));
-    let action =
-        widgets::editable_list(ui, "concat-files", &mut page.files, &mut selected, 466.0).action;
-    page.selected = selected;
-    if let Some(action) = action {
-        match action {
-            widgets::ListAction::Select(index) => page.selected = Some(index),
-            widgets::ListAction::Remove(index) if index < page.files.len() => {
-                page.files.remove(index);
-                page.selected = None;
-            }
-            widgets::ListAction::MoveUp(index) if index > 0 => {
-                page.files.swap(index - 1, index);
-                page.selected = Some(index - 1);
-            }
-            widgets::ListAction::MoveDown(index) if index + 1 < page.files.len() => {
-                page.files.swap(index, index + 1);
-                page.selected = Some(index + 1);
-            }
-            _ => {}
+    if crate::layout_probe::is_enabled() {
+        TEST_LIST_HEIGHT.with(|slot| slot.set(Some(table_height)));
+    }
+    let columns = [
+        widgets::TableColumn::fixed("文件名", 190.0),
+        widgets::TableColumn::fixed("完整路径", 520.0),
+    ];
+    let files_snapshot = page.files.clone();
+    let editing = page.editing.filter(|index| *index < files_snapshot.len());
+    let mut edit_buffer = std::mem::take(&mut page.edit_buffer);
+    let mut edit_changed = false;
+    let mut edit_finished = false;
+    let mut drag_from = page.drag_from;
+    let mut drop_to = None;
+    let ctx = ui.ctx().clone();
+    let outcome = ui
+        .allocate_ui_with_layout(
+            egui::vec2(table_width, table_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(table_width);
+                widgets::dyn_table_with_style(
+                    ui,
+                    "concat-files-table",
+                    &columns,
+                    files_snapshot.len(),
+                    32.0,
+                    page.selected,
+                    widgets::ListTableStyle::new(),
+                    |index, row| {
+                        let Some(path) = files_snapshot.get(index) else {
+                            return;
+                        };
+                        let trimmed = path.trim_end_matches(['/', '\\']);
+                        let name = trimmed
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("(未选择文件)");
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(name)
+                                        .size(theme.font_body)
+                                        .color(theme.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path);
+                        });
+                        row.col(|ui| {
+                            if editing == Some(index) {
+                                let width = ui.available_width().max(80.0);
+                                let response = widgets::text_field(
+                                    ui,
+                                    "concat-edit-path",
+                                    &mut edit_buffer,
+                                    "完整路径",
+                                    width,
+                                );
+                                if response.changed() {
+                                    edit_changed = true;
+                                }
+                                if response.lost_focus() {
+                                    edit_finished = true;
+                                }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(path)
+                                            .size(theme.font_body)
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{path}\n双击可编辑路径；按住行体拖动可调整顺序"
+                                ));
+                            }
+                        });
+                        if editing.is_none() {
+                            let response = row.response();
+                            if response.drag_started() {
+                                drag_from = Some(index);
+                            }
+                            if drag_from.is_some()
+                                && response.hovered()
+                                && ctx.input(|input| input.pointer.any_released())
+                            {
+                                drop_to = Some(index);
+                            }
+                        }
+                    },
+                )
+            },
+        )
+        .inner;
+    let edited_text = edit_buffer.clone();
+    page.edit_buffer = edit_buffer;
+    if edit_changed {
+        commit_path_edit(page, &edited_text);
+    }
+    if edit_finished {
+        page.editing = None;
+        page.edit_buffer.clear();
+    }
+    if let Some(double_clicked) = outcome.double_clicked {
+        if let Some(path) = page.files.get(double_clicked) {
+            page.selected = Some(double_clicked);
+            page.editing = Some(double_clicked);
+            page.edit_buffer = path.clone();
+            drag_from = None;
+        }
+    } else if let Some(clicked) = outcome
+        .clicked
+        .or(outcome.keyboard_move)
+        .or(outcome.activated)
+    {
+        page.selected = Some(clicked);
+        if page.editing != Some(clicked) {
+            page.editing = None;
+            page.edit_buffer.clear();
         }
     }
+    if let (Some(from), Some(to)) = (drag_from, drop_to) {
+        let _ = reorder_row(page, from, to);
+        page.drag_from = None;
+    } else if drop_to.is_some() {
+        page.drag_from = None;
+    } else {
+        page.drag_from = drag_from;
+    }
+    ui.add_space(10.0);
 
-    // 3FUI `Panel2` 底部行：选择位置 100 → 输出目标文件 Fill(569) → 启动合并 100。
-    super::tool_row(ui, |ui| {
-        if super::tool_button(ui, "选择位置", 100.0).clicked() {
-            if let Some(path) = rfd::FileDialog::new()
+    // 3FUI `Panel2` 底栏同一行：选择位置 100 → 输出目标文件 Fill → 启动合并 100。
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.set_min_height(42.0);
+        if super::tone_button(ui, "选择位置", widgets::ButtonTone::Positive, 100.0).clicked()
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("选择输出位置")
                 .add_filter("所有文件", &["*"])
                 .save_file()
-            {
-                page.output = path.to_string_lossy().into_owned();
-            }
+        {
+            page.output = path.to_string_lossy().into_owned();
         }
-        let field_width = (super::visible_width(ui) - 110.0).max(160.0);
+        let field_width = (ui.available_width() - 110.0).max(120.0);
         widgets::text_field(
             ui,
             "concat-output",
@@ -180,7 +381,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
             "输出目标文件路径",
             field_width,
         );
-        if super::tool_button(ui, "启动合并", 100.0).clicked() {
+        if super::tone_button(ui, "启动合并", widgets::ButtonTone::Positive, 100.0).clicked() {
             page.problems.clear();
             let files = normalized_paths(&page.files);
             let output = PathBuf::from(page.output.trim());
@@ -216,49 +417,55 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
             }
         }
     });
+    status_line(ui, theme, &page.status);
 
-    // 3FUI 没有「一致性校验」按钮：本项是项目扩展（不阻断提交），单独一行并保留说明。
-    super::tool_row(ui, |ui| {
-        if widgets::secondary_button(ui, "一致性校验（可选）").clicked() {
-            let paths = normalized_paths(&page.files);
-            if paths.len() < 2 {
-                page.status = "合并至少需要两个文件".to_owned();
-            } else if let Some(host) = host() {
-                let mut infos = Vec::with_capacity(paths.len());
-                let mut failed = None;
-                for path in &paths {
-                    match host.probe_media(path) {
-                        Ok(info) => infos.push(info),
-                        Err(error) => {
-                            failed = Some(format!("{}：{error}", path.display()));
-                            break;
-                        }
+    // 可选校验功能的次级界面：仅用户点“一致性校验…”时出现，不占默认工具页布局。
+    if page.consistency_open {
+        let mut open = page.consistency_open;
+        egui::Window::new("一致性校验")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ui.ctx(), |ui| {
+                widgets::wrapped_label(
+                    ui,
+                    "可选检查（不阻断合并）：通过 ffprobe 比对输入文件的编码、分辨率、像素格式等参数。",
+                    theme.text_description,
+                    theme.font_body,
+                );
+                ui.add_space(8.0);
+                if widgets::semantic_button(
+                    ui,
+                    "重新校验",
+                    widgets::ButtonTone::Neutral,
+                    100.0,
+                )
+                .clicked()
+                {
+                    run_consistency_check(page);
+                }
+                ui.add_space(8.0);
+                if page.problems.is_empty() {
+                    widgets::wrapped_label(
+                        ui,
+                        "校验通过：未发现影响直接拼接的差异。",
+                        theme.tone_positive,
+                        theme.font_body,
+                    );
+                } else {
+                    for problem in &page.problems {
+                        widgets::wrapped_label(
+                            ui,
+                            format!("• {problem}"),
+                            theme.error,
+                            theme.font_body,
+                        );
                     }
                 }
-                page.problems = failed
-                    .map(|error| vec![error])
-                    .unwrap_or_else(|| check_consistency(&infos));
-                page.status = if page.problems.is_empty() {
-                    "一致性校验通过".to_owned()
-                } else {
-                    "一致性校验发现问题".to_owned()
-                };
-            } else {
-                page.status = "工具运行器不可用，无法用 ffprobe 做一致性校验".to_owned();
-            }
-        }
-        super::inline_note(ui, "合并只加入编码队列，不会自动开始（不参与自动调度）。");
-    });
-
-    if !page.problems.is_empty() {
-        super::flat_group(ui, |ui| {
-            widgets::section_title(ui, "一致性校验问题（可选提示，不阻断提交）");
-            for problem in &page.problems {
-                widgets::wrapped_label(ui, problem.clone(), theme.error, theme.font_small);
-            }
-        });
+            });
+        page.consistency_open = open;
     }
-    status_line(ui, theme, &page.status);
 }
 
 /// 清单路径展示文本（测试/提示用）。
@@ -412,6 +619,80 @@ mod tests {
             path.starts_with(data.tmp_dir.join("tools")),
             "清单路径应在 <data>/tmp/tools 下：{}",
             path.display()
+        );
+    }
+
+    #[test]
+    fn concat_optional_consistency_path_editing_and_row_reorder_are_preserved() {
+        let app = test_app();
+        let mut page = ConcatPageState {
+            files: vec!["/videos/a.mp4".to_owned(), "/videos/b.mp4".to_owned()],
+            selected: Some(0),
+            editing: Some(0),
+            edit_buffer: "/videos/a.mp4".to_owned(),
+            ..ConcatPageState::default()
+        };
+        // 次级入口在主界面可见，且不再恢复旧的整行扩展说明。
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        assert!(texts.iter().any(|text| text == "一致性校验…"));
+        assert!(!texts.iter().any(|text| text.contains("合并只加入编码队列")));
+        assert!(texts.iter().any(|text| text == "文件名"));
+
+        // 行内编辑提交到真实路径；允许暂时输入无效/空值，由提交校验给出反馈而非 UI 吞掉。
+        commit_path_edit(&mut page, "/videos/edited name.mkv");
+        assert_eq!(page.files[0], "/videos/edited name.mkv");
+        assert_eq!(page.selected, Some(0));
+        commit_path_edit(&mut page, "");
+        assert_eq!(page.files[0], "");
+
+        // 行拖动重排模型与工具栏操作同样改变真实顺序并保持选中移动行。
+        let mut reorder = ConcatPageState {
+            files: vec!["a".into(), "b".into(), "c".into()],
+            selected: Some(0),
+            ..ConcatPageState::default()
+        };
+        assert!(reorder_row(&mut reorder, 0, 2));
+        assert_eq!(reorder.files, vec!["b", "c", "a"]);
+        assert_eq!(reorder.selected, Some(2));
+        assert!(!reorder_row(&mut reorder, 2, 2));
+        assert!(!reorder_row(&mut reorder, 9, 0));
+
+        // 可选校验功能真实写回 problems/status（不足两个文件无需外部 ffprobe）。
+        let mut one = ConcatPageState {
+            files: vec!["/videos/only.mp4".into()],
+            ..ConcatPageState::default()
+        };
+        run_consistency_check(&mut one);
+        assert_eq!(one.problems, vec!["合并至少需要两个文件"]);
+        assert_eq!(one.status, "合并至少需要两个文件");
+        one.consistency_open = true;
+        let mut modal_texts = Vec::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut one));
+            modal_texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        // 次级校验窗口保持打开并实际展示功能结果；不同 egui 版本的标题栏可能位于单独图层，
+        // 因而以窗口内容“重新校验/结果文案”作为可见性断言。
+        assert!(one.consistency_open);
+        assert!(
+            modal_texts
+                .iter()
+                .any(|text| text.contains("合并至少需要两个文件")),
+            "校验结果应在次级窗口可见：{modal_texts:#?}"
         );
     }
 }

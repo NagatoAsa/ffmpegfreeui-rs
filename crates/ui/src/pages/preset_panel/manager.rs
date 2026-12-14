@@ -17,12 +17,12 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
+use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
 use ffmpegfreeui_rs_core::preset::io::PresetStore;
-use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
-use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines, PreviewLine};
+use crate::pages::preset_panel::{PreviewLine, preset_command_preview, preset_overview_lines};
 use crate::state::{AppState, PresetListEntry, PresetSource};
 use crate::theme::Theme;
 use crate::widgets;
@@ -253,7 +253,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let mut pending = load_pending(ui);
 
     widgets::page_scroll(ui, "param-manager", |ui| {
-        widgets::param_page_title(ui, "预设管理", PAGE_DESC);
+        widgets::inline_title_description(
+            ui,
+            "预设管理",
+            "先选择预设来源，双击列表加载，拖拽可排序，Delete 删除选中项",
+        )
+        .on_hover_text(PAGE_DESC);
 
         // ---- 工具条（3FUI `Panel1` 两行）----
         widgets::param_flat_card(ui, |ui| {
@@ -443,13 +448,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| list_column(ui, state, &store, theme, column_height),
             );
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(column_width, column_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
             );
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width().max(column_width), column_height),
                 egui::Layout::top_down(egui::Align::Min),
@@ -504,78 +509,81 @@ fn list_column(
     theme: Theme,
     height: f32,
 ) {
-    widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(
-            ui,
-            format!(
-                "{}预设（{}）",
-                source_label(state.preset_source),
-                state.preset_list.len()
-            ),
-        );
-        ui.add_space(4.0);
-        let can_drag = state.preset_source == PresetSource::User;
-        let list_height = (height - 70.0).max(200.0);
-        let mut drag = ui.data(|data| data.get_temp::<DragState>(drag_id()));
-        let mut drag_released = false;
-        egui::ScrollArea::vertical()
-            .id_salt("preset-list")
-            .auto_shrink([false, false])
-            .max_height(list_height)
-            .show(ui, |ui| {
-                let entries = state.preset_list.clone();
-                let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(entries.len());
-                for (index, entry) in entries.iter().enumerate() {
-                    let selected = state
-                        .selected_preset_name
-                        .as_deref()
-                        .is_some_and(|name| name == entry.name);
-                    let name_text =
-                        widgets::ellipsize(ui, &entry.name, ui.available_width() - 12.0, None);
-                    let mut button = egui::Button::selectable(
-                        selected,
-                        egui::RichText::new(name_text).size(theme.font_body),
-                    );
-                    if can_drag {
-                        button = button.sense(egui::Sense::click_and_drag());
-                    }
-                    let response = ui.add(button);
-                    let response = if entry.note.trim().is_empty() {
-                        response
-                    } else {
-                        response.on_hover_text(entry.note.trim())
-                    };
-                    row_rects.push(response.rect);
-                    if can_drag {
-                        if response.drag_started() {
-                            drag = Some(DragState {
-                                from: index,
-                                insert_at: index,
+    widgets::list_shell_frame(&theme)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - 20.0).max(160.0));
+            widgets::param_group_title(
+                ui,
+                format!(
+                    "{}预设（{}）",
+                    source_label(state.preset_source),
+                    state.preset_list.len()
+                ),
+            );
+            ui.add_space(4.0);
+            let can_drag = state.preset_source == PresetSource::User;
+            let list_height = (height - 92.0).max(180.0);
+            let mut drag = ui.data(|data| data.get_temp::<DragState>(drag_id()));
+            let mut drag_released = false;
+            egui::ScrollArea::vertical()
+                .id_salt("preset-list")
+                .auto_shrink([false, false])
+                .max_height(list_height)
+                .show(ui, |ui| {
+                    let entries = state.preset_list.clone();
+                    let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(entries.len());
+                    for (index, entry) in entries.iter().enumerate() {
+                        let selected = state
+                            .selected_preset_name
+                            .as_deref()
+                            .is_some_and(|name| name == entry.name);
+                        let name_text =
+                            widgets::ellipsize(ui, &entry.name, ui.available_width() - 12.0, None);
+                        let mut button = egui::Button::selectable(
+                            selected,
+                            egui::RichText::new(name_text).size(theme.font_body),
+                        );
+                        if can_drag {
+                            button = button.sense(egui::Sense::click_and_drag());
+                        }
+                        let response = ui.add(button);
+                        let response = if entry.note.trim().is_empty() {
+                            response
+                        } else {
+                            response.on_hover_text(entry.note.trim())
+                        };
+                        row_rects.push(response.rect);
+                        if can_drag {
+                            if response.drag_started() {
+                                drag = Some(DragState {
+                                    from: index,
+                                    insert_at: index,
+                                });
+                            }
+                            if response.drag_stopped() {
+                                drag_released = true;
+                            }
+                        }
+                        // Enter/Space 在焦点行上 = 选中 + 加载（等价双击）。egui 按钮对 Enter/Space
+                        // 的假点击只等价单击，所以这里显式补“加载”，与双击语义一致。
+                        let keyboard_activate = response.has_focus()
+                            && ui.input(|input| {
+                                input.key_pressed(egui::Key::Enter)
+                                    || input.key_pressed(egui::Key::Space)
                             });
+                        if response.double_clicked() || keyboard_activate {
+                            select_entry(ui, state, store, entry);
+                            load_preset(state, ui, store);
+                        } else if response.clicked() {
+                            select_entry(ui, state, store, entry);
                         }
-                        if response.drag_stopped() {
-                            drag_released = true;
-                        }
+                        ui.add_space(2.0);
                     }
-                    // Enter/Space 在焦点行上 = 选中 + 加载（等价双击）。egui 按钮对 Enter/Space
-                    // 的假点击只等价单击，所以这里显式补“加载”，与双击语义一致。
-                    let keyboard_activate = response.has_focus()
-                        && ui.input(|input| {
-                            input.key_pressed(egui::Key::Enter)
-                                || input.key_pressed(egui::Key::Space)
-                        });
-                    if response.double_clicked() || keyboard_activate {
-                        select_entry(ui, state, store, entry);
-                        load_preset(state, ui, store);
-                    } else if response.clicked() {
-                        select_entry(ui, state, store, entry);
-                    }
-                    ui.add_space(2.0);
-                }
 
-                // 拖拽落点指示与排序落盘（仅用户来源；顺序写入 `.preset-order.txt`）。
-                if can_drag {
-                    if let Some(mut active) = drag {
+                    // 拖拽落点指示与排序落盘（仅用户来源；顺序写入 `.preset-order.txt`）。
+                    if can_drag && let Some(mut active) = drag {
                         if let Some(pointer_y) = ui
                             .ctx()
                             .input(|input| input.pointer.interact_pos())
@@ -612,52 +620,53 @@ fn list_column(
                             drag = Some(active);
                         }
                     }
+                });
+            ui.data_mut(|data| match drag {
+                Some(active) => {
+                    data.insert_temp(drag_id(), active);
+                }
+                None => {
+                    data.remove_temp::<DragState>(drag_id());
                 }
             });
-        ui.data_mut(|data| match drag {
-            Some(active) => {
-                data.insert_temp(drag_id(), active);
-            }
-            None => {
-                data.remove_temp::<DragState>(drag_id());
-            }
-        });
 
-        // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项。
-        // 守卫收窄为「文本输入获得焦点」（名称/备注框等）：预设列表行自身持有键盘焦点时
-        // Delete/Alt+↑/↓ 仍然可用；拖拽中不响应。
-        let typing = ui.ctx().text_edit_focused();
-        if !typing && drag.is_none() && ui.input(|input| input.key_pressed(egui::Key::Delete)) {
-            if let Some(confirm) = request_delete(state) {
+            // 3FUI `MLB_预设列表.KeyDown`：Delete 删除选中项。
+            // 守卫收窄为「文本输入获得焦点」（名称/备注框等）：预设列表行自身持有键盘焦点时
+            // Delete/Alt+↑/↓ 仍然可用；拖拽中不响应。
+            let typing = ui.ctx().text_edit_focused();
+            if !typing
+                && drag.is_none()
+                && ui.input(|input| input.key_pressed(egui::Key::Delete))
+                && let Some(confirm) = request_delete(state)
+            {
                 store_pending(ui, Some(confirm));
             }
-        }
-        // 拖拽排序的键盘替代：用户来源下 Alt+↑/↓ 移动选中预设（写入同一排序文件）。
-        if can_drag && !typing && drag.is_none() {
-            let alt_up =
-                ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
-            let alt_down =
-                ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
-            if alt_up || alt_down {
-                ui.ctx()
-                    .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                let index = state.selected_preset_name.as_deref().and_then(|name| {
-                    state
-                        .preset_list
-                        .iter()
-                        .position(|entry| entry.name == name)
+            // 拖拽排序的键盘替代：用户来源下 Alt+↑/↓ 移动选中预设（写入同一排序文件）。
+            if can_drag && !typing && drag.is_none() {
+                let alt_up = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+                let alt_down = ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
                 });
-                if let Some(from) = index {
-                    if let Some(insert_at) =
-                        keyboard_reorder_insert_at(from, state.preset_list.len(), alt_up)
+                if alt_up || alt_down {
+                    ui.ctx()
+                        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    let index = state.selected_preset_name.as_deref().and_then(|name| {
+                        state
+                            .preset_list
+                            .iter()
+                            .position(|entry| entry.name == name)
+                    });
+                    if let Some(from) = index
+                        && let Some(insert_at) =
+                            keyboard_reorder_insert_at(from, state.preset_list.len(), alt_up)
                     {
                         let reordered = reordered_entries(&state.preset_list, from, insert_at);
                         commit_reorder(state, store, reordered);
                     }
                 }
             }
-        }
-    });
+        });
 }
 
 /// 参数总览只读预览栏。
@@ -667,32 +676,36 @@ fn overview_preview_card(
     theme: Theme,
     height: f32,
 ) {
-    widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "参数总览");
-        let Some(preview) = preview else {
-            widgets::wrapped_label(
-                ui,
-                "选择预设后显示参数总览",
-                theme.text_secondary,
-                theme.font_small,
-            );
-            return;
-        };
-        if let Some(error) = &preview.error {
-            widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("preset-overview-preview")
-            .auto_shrink([false, false])
-            .max_height((height - 52.0).max(160.0))
-            .show(ui, |ui| {
-                for line in &preview.lines {
-                    let color = if line.danger { theme.error } else { theme.text };
-                    widgets::wrapped_label(ui, line.text.clone(), color, theme.font_small);
-                }
-            });
-    });
+    widgets::list_shell_frame(&theme)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - 20.0).max(160.0));
+            widgets::param_group_title(ui, "参数总览");
+            let Some(preview) = preview else {
+                widgets::wrapped_label(
+                    ui,
+                    "选择预设后显示参数总览",
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+                return;
+            };
+            if let Some(error) = &preview.error {
+                widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("preset-overview-preview")
+                .auto_shrink([false, false])
+                .max_height((height - 74.0).max(140.0))
+                .show(ui, |ui| {
+                    for line in &preview.lines {
+                        let color = if line.danger { theme.error } else { theme.text };
+                        widgets::wrapped_label(ui, line.text.clone(), color, theme.font_small);
+                    }
+                });
+        });
 }
 
 /// 命令行预览只读栏。
@@ -702,36 +715,40 @@ fn command_preview_card(
     theme: Theme,
     height: f32,
 ) {
-    widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "命令行预览");
-        let Some(preview) = preview else {
-            widgets::wrapped_label(
-                ui,
-                "选择预设后显示命令行预览",
-                theme.text_secondary,
-                theme.font_small,
-            );
-            return;
-        };
-        if let Some(error) = &preview.error {
-            widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
-            return;
-        }
-        let wrap_width = (ui.available_width() - 8.0).max(240.0);
-        egui::ScrollArea::vertical()
-            .id_salt("preset-command-preview")
-            .auto_shrink([false, false])
-            .max_height((height - 52.0).max(160.0))
-            .show(ui, |ui| {
-                let job = widgets::cjk_layout_job(
-                    preview.command.clone(),
-                    egui::FontId::monospace(theme.font_mono),
-                    theme.text,
-                    wrap_width,
+    widgets::list_shell_frame(&theme)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - 20.0).max(160.0));
+            widgets::param_group_title(ui, "命令行预览");
+            let Some(preview) = preview else {
+                widgets::wrapped_label(
+                    ui,
+                    "选择预设后显示命令行预览",
+                    theme.text_secondary,
+                    theme.font_small,
                 );
-                ui.add(egui::Label::new(job).selectable(true));
-            });
-    });
+                return;
+            };
+            if let Some(error) = &preview.error {
+                widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+                return;
+            }
+            let wrap_width = (ui.available_width() - 8.0).max(240.0);
+            egui::ScrollArea::vertical()
+                .id_salt("preset-command-preview")
+                .auto_shrink([false, false])
+                .max_height((height - 74.0).max(140.0))
+                .show(ui, |ui| {
+                    let job = widgets::cjk_layout_job(
+                        preview.command.clone(),
+                        egui::FontId::monospace(theme.font_mono),
+                        theme.text,
+                        wrap_width,
+                    );
+                    ui.add(egui::Label::new(job).selectable(true));
+                });
+        });
 }
 
 /// 预览数据（选中预设的总览/命令行；不修改当前参数面板）。
@@ -843,16 +860,15 @@ fn refresh_list(state: &mut AppState, store: &PresetStore) {
     }
     state.preset_list = entries;
     // 3FUI 刷新列表后尽量保持原选中项；找不到则清空选择（不自动选中第一项）。
-    if let Some(selected) = state.selected_preset_name.clone() {
-        if !state
+    if let Some(selected) = state.selected_preset_name.clone()
+        && !state
             .preset_list
             .iter()
             .any(|entry| entry.name.eq_ignore_ascii_case(&selected))
-        {
-            state.selected_preset_name = None;
-            if state.preset_name_input == selected {
-                state.preset_name_input.clear();
-            }
+    {
+        state.selected_preset_name = None;
+        if state.preset_name_input == selected {
+            state.preset_name_input.clear();
         }
     }
 }
@@ -1633,10 +1649,12 @@ mod tests {
         render_manager_two_frames(&mut state);
         assert_eq!(state.preset_source, PresetSource::Builtin);
         assert!(!state.preset_list.is_empty(), "内置来源应有开发者内置预设");
-        assert!(state
-            .preset_list
-            .iter()
-            .all(|entry| entry.source == PresetSource::Builtin));
+        assert!(
+            state
+                .preset_list
+                .iter()
+                .all(|entry| entry.source == PresetSource::Builtin)
+        );
         assert!(state.selected_preset_name.is_none(), "首帧不自动选中");
         assert!(!can_overwrite(&state), "内置来源不可覆盖");
     }
@@ -1931,7 +1949,7 @@ mod tests {
     /// 备注行宽度预算：1184×661 最小窗口下备注框为 Fill(>400)，「变更备注」完整可见。
     #[test]
     fn note_row_keeps_remark_button_visible_at_min_window() {
-        use crate::layout_probe::{ProbeSession, KIND_SECONDARY_BUTTON, KIND_TEXT_FIELD};
+        use crate::layout_probe::{KIND_SECONDARY_BUTTON, KIND_TEXT_FIELD, ProbeSession};
         use crate::state::{Page, ParamPage};
 
         let mut state = test_state("note-probe");

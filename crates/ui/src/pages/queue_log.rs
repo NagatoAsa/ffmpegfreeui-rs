@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 mod log_view;
 
 use eframe::egui;
-use ffmpegfreeui_rs_core::queue::log::{highlight_spans, ColorSpan, TokenKind};
+use ffmpegfreeui_rs_core::queue::log::{ColorSpan, TokenKind, highlight_spans};
 
 use crate::pages::queue::{
-    QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, PERFORMANCE_NO_PROCESS,
-    PERFORMANCE_UNAVAILABLE,
+    PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueLogEntryUi, QueueLogLevel, QueueLogUi,
+    QueuePerformanceUi,
 };
 use crate::theme::Theme;
 use crate::widgets;
@@ -623,11 +623,10 @@ where
                 }
                 if let Some(index) = close {
                     let last = state.tabs.len() == 1;
-                    if let Some(task_id) = state.close_tab_at(index) {
-                        if !last {
+                    if let Some(task_id) = state.close_tab_at(index)
+                        && !last {
                             closed_tasks.push(task_id);
                         }
-                    }
                 }
             }
             ui.add_space(4.0);
@@ -1290,9 +1289,11 @@ mod tests {
         assert!(!path.exists());
         // 提示文案：空日志 / 写失败均为中文且带明确原因。
         assert_eq!(LogExportError::Empty.notice(), "当前视图没有可导出的日志");
-        assert!(LogExportError::Write("磁盘已满".to_owned())
-            .notice()
-            .starts_with("导出日志失败："));
+        assert!(
+            LogExportError::Write("磁盘已满".to_owned())
+                .notice()
+                .starts_with("导出日志失败：")
+        );
         // 写入不存在的目录：返回错误而不是 panic。
         let missing = dir.join("missing").join("x-日志.txt");
         assert!(matches!(
@@ -1409,9 +1410,11 @@ mod tests {
             egui::Color32::from_rgb(176, 158, 225)
         );
         let spans = highlight_spans("Stream #0:0: Video: h264, yuv420p, 1920x1080");
-        assert!(spans
-            .iter()
-            .any(|span| span.kind == TokenKind::StreamNumber));
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.kind == TokenKind::StreamNumber)
+        );
         assert!(spans.iter().any(|span| span.kind == TokenKind::StreamType));
         assert!(spans.iter().any(|span| span.kind == TokenKind::Format));
         // 错误整行优先。
@@ -1547,13 +1550,17 @@ mod tests {
         );
         // 无日志数据时，显示设置下展示 3FUI 原文「当前任务没有活动进程」。
         let empty_shown = render_window_texts(true, false);
-        assert!(empty_shown
-            .iter()
-            .any(|text| text.contains("当前任务没有活动进程")));
+        assert!(
+            empty_shown
+                .iter()
+                .any(|text| text.contains("当前任务没有活动进程"))
+        );
         let empty_hidden = render_window_texts(false, false);
-        assert!(!empty_hidden
-            .iter()
-            .any(|text| text.contains("当前任务没有活动进程")));
+        assert!(
+            !empty_hidden
+                .iter()
+                .any(|text| text.contains("当前任务没有活动进程"))
+        );
     }
 
     #[test]
@@ -1861,9 +1868,11 @@ mod tests {
         assert!(state.tabs[0].view.is_selection_frozen());
         let builds = state.tabs[0].view.selection_builds();
         assert!(texts.iter().any(|text| text == "old-1\nold-2"));
-        assert!(texts
-            .iter()
-            .any(|text| text == "已冻结选择时的日志；退出选择后更新"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "已冻结选择时的日志；退出选择后更新")
+        );
 
         // 冻结后日志追加 2 条（version 提升）：不重建 cached_lines / 整块 Job，不渲染新行。
         logs.insert(
@@ -1907,9 +1916,11 @@ mod tests {
         assert!(!state.tabs[0].view.is_selectable());
         assert!(!state.tabs[0].view.is_selection_frozen());
         assert!(texts.iter().any(|text| text == "new-2"));
-        assert!(!texts
-            .iter()
-            .any(|text| text == "已冻结选择时的日志；退出选择后更新"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "已冻结选择时的日志；退出选择后更新")
+        );
     }
 
     #[test]
@@ -2137,9 +2148,11 @@ mod tests {
         assert_eq!(state.tab_count(), 1);
         assert!(texts.iter().any(|text| text.contains("样例任务 01")));
         assert_eq!(texts.iter().filter(|text| text.as_str() == "×").count(), 1);
-        assert!(texts
-            .iter()
-            .any(|text| text.contains("ffmpeg version 8.1.3")));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("ffmpeg version 8.1.3"))
+        );
         assert!(texts.iter().any(|text| text.contains("CPU 187.5%")));
     }
 }

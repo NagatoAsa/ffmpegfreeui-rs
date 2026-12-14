@@ -438,11 +438,7 @@ pub fn page_size() -> u64 {
     {
         // SAFETY: sysconf(_SC_PAGESIZE) 无副作用，失败返回 -1。
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size > 0 {
-            size as u64
-        } else {
-            4096
-        }
+        if size > 0 { size as u64 } else { 4096 }
     }
     #[cfg(windows)]
     {
@@ -710,12 +706,10 @@ fn detect_backend(
     if let Some(device) = devices
         .iter()
         .find(|device| matches!(device.backend, GpuBackend::Nvidia { .. }))
+        && let GpuBackend::Nvidia { executable } = &device.backend
+        && nvidia_available(executable)
     {
-        if let GpuBackend::Nvidia { executable } = &device.backend {
-            if nvidia_available(executable) {
-                return device.backend.clone();
-            }
-        }
+        return device.backend.clone();
     }
     devices
         .iter()
@@ -933,10 +927,10 @@ pub fn read_pci_gpu_name(ids_path: &Path, vendor: u16, device: u16) -> Option<St
 
 /// 读取 GPU 驱动名（`i915` / `xe` / `amdgpu` / `nvidia`）；优先 `device/driver` 符号链接。
 pub(crate) fn read_intel_driver(card: &Path) -> Option<String> {
-    if let Ok(target) = std::fs::read_link(card.join("device/driver")) {
-        if let Some(name) = target.file_name().and_then(std::ffi::OsStr::to_str) {
-            return Some(name.to_ascii_lowercase());
-        }
+    if let Ok(target) = std::fs::read_link(card.join("device/driver"))
+        && let Some(name) = target.file_name().and_then(std::ffi::OsStr::to_str)
+    {
+        return Some(name.to_ascii_lowercase());
     }
     let uevent = std::fs::read_to_string(card.join("device/uevent")).ok()?;
     uevent.lines().find_map(|line| {
@@ -1217,14 +1211,14 @@ fn parse_drm_memory_value(value: &str) -> Option<u64> {
 
 /// 读取该卡在 uevent 中的 PCI 地址（`0000:00:02.0`）。
 pub(crate) fn read_intel_pci_slot(card: &Path) -> Option<String> {
-    if let Ok(uevent) = std::fs::read_to_string(card.join("device/uevent")) {
-        if let Some(slot) = uevent.lines().find_map(|line| {
+    if let Ok(uevent) = std::fs::read_to_string(card.join("device/uevent"))
+        && let Some(slot) = uevent.lines().find_map(|line| {
             line.strip_prefix("PCI_SLOT_NAME=")
                 .map(str::trim)
                 .filter(|slot| !slot.is_empty())
-        }) {
-            return Some(slot.to_ascii_lowercase());
-        }
+        })
+    {
+        return Some(slot.to_ascii_lowercase());
     }
     std::fs::canonicalize(card.join("device"))
         .ok()?
@@ -1303,10 +1297,10 @@ pub(crate) fn scan_drm_fdinfo_in(proc_root: &Path, pci_slot: Option<&str>) -> Dr
             let Some(parsed) = parse_fdinfo(&text) else {
                 continue;
             };
-            if let (Some(expected), Some(actual)) = (pci_slot, parsed.pci_slot.as_deref()) {
-                if !expected.eq_ignore_ascii_case(actual) {
-                    continue;
-                }
+            if let (Some(expected), Some(actual)) = (pci_slot, parsed.pci_slot.as_deref())
+                && !expected.eq_ignore_ascii_case(actual)
+            {
+                continue;
             }
             match parsed.client_id {
                 Some(client_id) => by_client.entry(client_id).or_default().merge(&parsed),
@@ -1353,10 +1347,11 @@ pub(crate) fn read_hwmon_power(card: &Path) -> Option<f64> {
             let Some(value) = read_trimmed(entry.path().join(file)) else {
                 continue;
             };
-            if let Ok(microwatts) = value.parse::<f64>() {
-                if microwatts.is_finite() && microwatts >= 0.0 {
-                    return Some(microwatts / 1_000_000.0);
-                }
+            if let Ok(microwatts) = value.parse::<f64>()
+                && microwatts.is_finite()
+                && microwatts >= 0.0
+            {
+                return Some(microwatts / 1_000_000.0);
             }
         }
     }
@@ -1670,10 +1665,10 @@ impl Monitor {
     /// 其它平台 [`gpu::ProcessGpuSampler::new`] 返回 `None`，即始终无样本 → N/A。
     /// 同一 `Monitor` 换 pid 时重建查询，避免把旧查询的基线算到新进程上。
     fn sample_process_gpu(&mut self, pid: u32) -> Option<f32> {
-        if let Some((sampled_pid, sampler)) = self.process_gpu.as_mut() {
-            if *sampled_pid == pid {
-                return sampler.sample();
-            }
+        if let Some((sampled_pid, sampler)) = self.process_gpu.as_mut()
+            && *sampled_pid == pid
+        {
+            return sampler.sample();
         }
         let mut sampler = gpu::ProcessGpuSampler::new(pid)?;
         let first = sampler.sample();
@@ -2039,12 +2034,16 @@ SReclaimable: 100 kB
 
         // pci.ids 缺失 → 明确回退，不编造型号。
         let fallback = detect_intel_cards_with_ids(&root, None);
-        assert!(fallback
-            .iter()
-            .all(|card| card.name.starts_with("Intel 显卡（")));
-        assert!(fallback
-            .iter()
-            .any(|card| card.name == "Intel 显卡（i915）"));
+        assert!(
+            fallback
+                .iter()
+                .all(|card| card.name.starts_with("Intel 显卡（"))
+        );
+        assert!(
+            fallback
+                .iter()
+                .any(|card| card.name == "Intel 显卡（i915）")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2159,10 +2158,12 @@ drm-memory-system: 1 KiB
         assert_eq!(busy(gpu::EngineKind::Compute), Some(7));
         assert_eq!(busy(gpu::EngineKind::Other), Some(42));
         // `drm-engine-capacity-*` 没有 ns 单位，不应被当成忙碌计数。
-        assert!(!parsed
-            .engines_busy_ns
-            .iter()
-            .any(|(kind, value)| *kind == gpu::EngineKind::Other && *value == 1));
+        assert!(
+            !parsed
+                .engines_busy_ns
+                .iter()
+                .any(|(kind, value)| *kind == gpu::EngineKind::Other && *value == 1)
+        );
         // 只有引擎行的 fdinfo 不满足旧显存 API 的语义。
         assert!(parse_fdinfo_gpu_memory("drm-engine-render: 1 ns\n").is_none());
     }
@@ -2196,9 +2197,11 @@ drm-memory-system: 1 KiB
 
         let filtered = scan_drm_fdinfo_in(&root, Some("0000:00:02.0"));
         assert_eq!(filtered.system_bytes, 3 * 1024 * 1024);
-        assert!(filtered
-            .engines_busy_ns
-            .contains(&(gpu::EngineKind::ThreeD, 150)));
+        assert!(
+            filtered
+                .engines_busy_ns
+                .contains(&(gpu::EngineKind::ThreeD, 150))
+        );
 
         let all = scan_drm_fdinfo_in(&root, None);
         assert_eq!(all.system_bytes, 7 * 1024 * 1024);

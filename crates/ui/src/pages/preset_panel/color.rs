@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use ffmpegfreeui_rs_core::encoder::{find_video_encoder, ResolvedVideoEncoder};
+use ffmpegfreeui_rs_core::encoder::{ResolvedVideoEncoder, find_video_encoder};
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{format_number, parse_f64};
@@ -231,10 +231,7 @@ const MATRIX_TOOLTIPS: &[(&str, &str)] = &[
 
 /// 色域逐项 tooltip(3FUI `.vb`:30-44)。
 const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
-    (
-        "auto",
-        "自动或沿用输入；当前生成命令时会视作不显式指定。",
-    ),
+    ("auto", "自动或沿用输入；当前生成命令时会视作不显式指定。"),
     (
         "bt709",
         "BT.709 原色，HD SDR 视频最常见，也常用于网络 SDR 输出。",
@@ -257,10 +254,7 @@ const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
     ),
     ("film", "胶片相关原色，主要用于历史或特殊素材。"),
     ("bt470m", "BT.470M 原色，旧 NTSC 1953 相关标准。"),
-    (
-        "bt470bg",
-        "BT.470BG 原色，旧 PAL/SECAM 625 行内容常见。",
-    ),
+    ("bt470bg", "BT.470BG 原色，旧 PAL/SECAM 625 行内容常见。"),
     (
         "smpte170m",
         "SMPTE 170M 原色，NTSC/BT.601 525 行 SD 视频常见。",
@@ -269,22 +263,13 @@ const PRIMARIES_TOOLTIPS: &[(&str, &str)] = &[
         "smpte240m",
         "SMPTE 240M 原色，早期 HDTV 标准，现代内容较少使用。",
     ),
-    (
-        "jedec-p22",
-        "JEDEC P22 荧光粉原色，旧 CRT/显示标准相关。",
-    ),
-    (
-        "ebu3213",
-        "EBU Tech 3213 原色，欧洲广播旧标准相关。",
-    ),
+    ("jedec-p22", "JEDEC P22 荧光粉原色，旧 CRT/显示标准相关。"),
+    ("ebu3213", "EBU Tech 3213 原色，欧洲广播旧标准相关。"),
 ];
 
 /// 传输特性逐项 tooltip(3FUI `.vb`:46-65)。
 const TRANSFER_TOOLTIPS: &[(&str, &str)] = &[
-    (
-        "auto",
-        "自动或沿用输入；当前生成命令时会视作不显式指定。",
-    ),
+    ("auto", "自动或沿用输入；当前生成命令时会视作不显式指定。"),
     ("bt709", "BT.709 SDR 传输特性，HD SDR 视频最常见。"),
     (
         "bt2020-10",
@@ -336,10 +321,7 @@ const TRANSFER_TOOLTIPS: &[(&str, &str)] = &[
         "gamma22",
         "固定 2.2 gamma，常见于显示和旧素材假设，但不是标准 HDR 曲线。",
     ),
-    (
-        "gamma28",
-        "固定 2.8 gamma，常见于旧 PAL/SECAM 相关假设。",
-    ),
+    ("gamma28", "固定 2.8 gamma，常见于旧 PAL/SECAM 相关假设。"),
     (
         "arib-std-b67",
         "ARIB STD-B67 HLG，广播 HDR 常用。通常搭配 bt2020、bt2020nc、tv 和 10-bit 像素格式。",
@@ -599,38 +581,6 @@ fn combo_row(
     changed
 }
 
-/// 一行「常驻行标签 + 下拉框 + 说明」（上游 `PrefixText` 语义）。
-///
-/// 只用于规格明确要求常驻前缀的 `选择滤镜` / `操作方式` 两行；说明文字不再重复标签名。
-#[allow(clippy::too_many_arguments)]
-fn labeled_combo_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    id_salt: &'static str,
-    value: &mut String,
-    options: &[&str],
-    tooltips: &[(&'static str, &'static str)],
-    water: &str,
-    note: &str,
-) -> bool {
-    let theme = crate::theme::current(ui.ctx());
-    let mut changed = false;
-    widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
-        changed = item_combo(
-            ui,
-            id_salt,
-            value,
-            options,
-            tooltips,
-            water,
-            COLOR_COMBO_WIDTH,
-        );
-        ui.add_space(widgets::FORM_LABEL_GAP);
-        widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
-    });
-    changed
-}
-
 /// 按可用性渲染一行色彩下拉；禁用时附“不可用原因”提示（只禁用、不清空值）。
 fn gated_combo_row(
     ui: &mut egui::Ui,
@@ -639,10 +589,8 @@ fn gated_combo_row(
     add_contents: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
     let response = ui.add_enabled_ui(enabled, add_contents);
-    if !enabled {
-        if let Some(reason) = reason {
-            response.response.on_disabled_hover_text(reason);
-        }
+    if !enabled && let Some(reason) = reason {
+        response.response.on_disabled_hover_text(reason);
     }
     response.inner
 }
@@ -667,23 +615,11 @@ fn encoder_pixel_formats(encoder: &str) -> Vec<String> {
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "param-color", |ui| {
-        widgets::param_page_title(ui, "视频参数 | 色彩管理", "");
-
         // ---- 像素格式（3FUI HCL_像素格式 + Panel2）----
         widgets::param_flat_card(ui, |ui| {
-            let heading = ui
-                .horizontal_wrapped(|ui| {
-                    widgets::param_group_title(ui, "像素格式");
-                    widgets::wrapped_label(
-                        ui,
-                        NOTE_PIXEL_FORMAT,
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                })
-                .response;
+            let heading = widgets::inline_title_description(ui, "像素格式", NOTE_PIXEL_FORMAT);
             heading.on_hover_text(TOOLTIP_PIXEL_FORMAT);
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let pixel_options = encoder_pixel_formats(&state.preset.video_encoder_codec);
             let preconvert_options: Vec<String> = PRECONVERT_PIXEL_FORMATS
                 .iter()
@@ -717,6 +653,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_min_width(FINAL_OUTPUT_LABEL_WIDTH);
+                            ui.add_space(widgets::FORM_LABEL_GAP);
                             ui.label(LABEL_FINAL_OUTPUT)
                                 .on_hover_text(TOOLTIP_FINAL_OUTPUT);
                         },
@@ -742,42 +679,49 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 色彩空间（3FUI HCL_色彩空间 + Panel1/3/4/5/6/7/8）----
         widgets::param_flat_card(ui, |ui| {
-            let heading = ui
-                .horizontal_wrapped(|ui| {
-                    widgets::param_group_title(ui, "色彩空间");
-                    widgets::wrapped_label(
-                        ui,
-                        NOTE_COLOR_SPACE,
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                })
-                .response;
+            let heading = widgets::inline_title_description(ui, "色彩空间", NOTE_COLOR_SPACE);
             heading.on_hover_text(TOOLTIP_COLOR_SPACE);
-            ui.add_space(6.0);
+            ui.add_space(2.0);
 
-            if labeled_combo_row(
-                ui,
-                LABEL_COLOR_FILTER,
-                "color-filter-choice",
-                &mut state.preset.color_filter_choice,
-                COLOR_FILTER_OPTIONS,
-                COLOR_FILTER_TOOLTIPS,
-                WATER_COLOR_FILTER,
-                "zscale 使用 CPU 兼容性好，libplacebo 使用 GPU 速度更快",
-            ) {
+            let mut filter_row_changed = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(LABEL_COLOR_FILTER).on_hover_text(
+                    "选择滤镜；zscale 使用 CPU 兼容性好，libplacebo 使用 GPU 速度更快",
+                );
+                ui.add_space(widgets::FORM_LABEL_GAP);
+                filter_row_changed |= item_combo(
+                    ui,
+                    "color-filter-choice",
+                    &mut state.preset.color_filter_choice,
+                    COLOR_FILTER_OPTIONS,
+                    COLOR_FILTER_TOOLTIPS,
+                    WATER_COLOR_FILTER,
+                    230.0,
+                );
+                ui.add_space(10.0);
+                ui.label(LABEL_PROCESS_MODE)
+                    .on_hover_text("对于标准的转换操作应该选择 写入元数据并转换");
+                ui.add_space(widgets::FORM_LABEL_GAP);
+                let gate_for_mode = ColorGate::from_filter(&state.preset.color_filter_choice);
+                ui.add_enabled_ui(gate_for_mode.color_params_enabled(), |ui| {
+                    filter_row_changed |= item_combo(
+                        ui,
+                        "color-process-mode",
+                        &mut state.preset.color_process_mode,
+                        PROCESS_MODES,
+                        PROCESS_MODE_TOOLTIPS,
+                        WATER_PROCESS_MODE,
+                        230.0,
+                    );
+                });
+            });
+            if filter_row_changed {
                 state.preset_modified = true;
             }
 
             // 色彩参数可用性 gating（只禁用、不清空已保存值；禁用原因常驻 + tooltip）。
             let gate = ColorGate::from_filter(&state.preset.color_filter_choice);
-            if let Some(reason) = gate.hint() {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::wrapped_label(ui, reason, theme.warning, theme.font_small);
-                    widgets::info_icon(ui, TOOLTIP_COLOR_GATE);
-                });
-                ui.add_space(2.0);
-            }
             let color_reason = gate.disabled_reason();
             if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
                 combo_row(
@@ -844,35 +788,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             }) {
                 state.preset_modified = true;
             }
-            if gated_combo_row(ui, gate.color_params_enabled(), color_reason, |ui| {
-                labeled_combo_row(
-                    ui,
-                    LABEL_PROCESS_MODE,
-                    "color-process-mode",
-                    &mut state.preset.color_process_mode,
-                    PROCESS_MODES,
-                    PROCESS_MODE_TOOLTIPS,
-                    WATER_PROCESS_MODE,
-                    "对于标准的转换操作应该选择 写入元数据并转换",
-                )
-            }) {
-                state.preset_modified = true;
-            }
         });
         ui.add_space(10.0);
 
         // ---- 简易调色（3FUI HCL_简易调色 + Panel9）----
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::param_group_title(ui, "简易调色");
-                widgets::wrapped_label(
-                    ui,
-                    NOTE_COLOR_ADJUST,
-                    theme.text_secondary,
-                    theme.font_small,
-                );
-            });
-            ui.add_space(6.0);
+            let heading = widgets::inline_title_description(ui, "简易调色", NOTE_COLOR_ADJUST);
+            heading.on_hover_text(TOOLTIP_COLOR_GATE);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = ADJUST_COLUMN_GAP;
                 color_adjust_column(
@@ -884,6 +807,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     BRIGHTNESS_MIN..=BRIGHTNESS_MAX,
                     BRIGHTNESS_DEFAULT,
                     BRIGHTNESS_TICKS,
+                    widgets::SliderTone::IndianRed,
                 );
                 color_adjust_column(
                     ui,
@@ -894,6 +818,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     CONTRAST_MIN..=CONTRAST_MAX,
                     CONTRAST_DEFAULT,
                     CONTRAST_TICKS,
+                    widgets::SliderTone::OliveDrab,
                 );
                 color_adjust_column(
                     ui,
@@ -904,6 +829,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     SATURATION_MIN..=SATURATION_MAX,
                     SATURATION_DEFAULT,
                     SATURATION_TICKS,
+                    widgets::SliderTone::CornflowerBlue,
                 );
                 color_adjust_column(
                     ui,
@@ -914,6 +840,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     GAMMA_MIN..=GAMMA_MAX,
                     GAMMA_DEFAULT,
                     GAMMA_TICKS,
+                    widgets::SliderTone::MediumPurple,
                 );
             });
         });
@@ -934,36 +861,73 @@ fn color_adjust_column(
     range: std::ops::RangeInclusive<f64>,
     default: f64,
     ticks: &[&str],
+    tone: widgets::SliderTone,
 ) {
-    const SLIDER_HEIGHT: f32 = 120.0;
+    const BODY_HEIGHT: f32 = 150.0;
+    const FOOTER_HEIGHT: f32 = 38.0;
+    const SLIDER_HEIGHT: f32 = BODY_HEIGHT - 20.0;
+    let body_fill = if theme.is_light() {
+        theme.card_elevated
+    } else {
+        egui::Color32::from_rgb(39, 39, 39)
+    };
     ui.allocate_ui_with_layout(
-        egui::vec2(ADJUST_COLUMN_WIDTH, 200.0),
-        egui::Layout::top_down(egui::Align::Center),
+        egui::vec2(ADJUST_COLUMN_WIDTH, BODY_HEIGHT + FOOTER_HEIGHT),
+        egui::Layout::top_down(egui::Align::Min),
         |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut value = parse_f64(value_text, default).clamp(*range.start(), *range.end());
-            ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    widgets::slider_visuals(ui, &theme);
-                    ui.spacing_mut().slider_width = SLIDER_HEIGHT;
-                    // 3FUI 的勾选只决定是否写入滤镜，不锁定滑条本身。
-                    let response = ui.add(
-                        egui::Slider::new(&mut value, range.clone())
-                            .vertical()
-                            .show_value(false),
+            egui::Frame::NONE
+                .fill(body_fill)
+                .corner_radius(egui::CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ADJUST_COLUMN_WIDTH);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ADJUST_COLUMN_WIDTH, BODY_HEIGHT),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add_space(10.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(6.0);
+                                let options = widgets::ParamSliderOptions::vertical(
+                                    tone,
+                                    38.0,
+                                    SLIDER_HEIGHT,
+                                )
+                                .with_decimals(2)
+                                .with_step(0.01);
+                                let response = widgets::param_slider(
+                                    ui,
+                                    ("color-adjust", label),
+                                    &mut value,
+                                    range.clone(),
+                                    options,
+                                );
+                                if response.changed() {
+                                    *value_text = format_number(value, 2);
+                                }
+                                ui.add_space(4.0);
+                                tick_labels(ui, &theme, ticks, SLIDER_HEIGHT);
+                            });
+                        },
                     );
-                    if response.changed() {
-                        *value_text = format_number(value, 2);
-                    }
                 });
-                tick_labels(ui, theme, ticks, SLIDER_HEIGHT);
-            });
-            ui.label(
-                egui::RichText::new(format_number(value, 2))
-                    .size(theme.font_small)
-                    .color(theme.text),
-            );
-            // 3FUI：启用勾选在滑条下方(Dock=Bottom)。
-            widgets::param_checkbox(ui, label, enabled);
+            egui::Frame::NONE
+                .fill(theme.list_surface)
+                .corner_radius(egui::CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ADJUST_COLUMN_WIDTH);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ADJUST_COLUMN_WIDTH, FOOTER_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(10.0);
+                            // 3FUI：启用勾选在滑条下方，勾选色跟随该列滑块的语义色。
+                            super::tone_checkbox(ui, label, enabled, tone.color(&theme));
+                        },
+                    );
+                });
             if *enabled && value_text.trim().is_empty() {
                 *value_text = format_number(default, 2);
             }
@@ -972,12 +936,12 @@ fn color_adjust_column(
 }
 
 /// 沿滑条高度均匀排布的刻度文字（对应 3FUI `ExcellentTrackBar.Labels`）。
-fn tick_labels(ui: &mut egui::Ui, theme: Theme, ticks: &[&str], height: f32) {
+fn tick_labels(ui: &mut egui::Ui, theme: &Theme, ticks: &[&str], height: f32) {
     let item_height = theme.font_small + 4.0;
     let gaps = (ticks.len().saturating_sub(1)).max(1) as f32;
     let gap = ((height - item_height * ticks.len() as f32) / gaps).max(1.0);
     ui.allocate_ui_with_layout(
-        egui::vec2(70.0, height),
+        egui::vec2(88.0, height),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1431,6 +1395,49 @@ mod tests {
         texts
     }
 
+    /// 渲染色彩页并在最后一帧收集文本矩形与 layout_probe 控件记录。
+    fn render_color_geometry(
+        content_width: f32,
+    ) -> (
+        Vec<(String, egui::Rect)>,
+        Vec<crate::layout_probe::ControlRecord>,
+    ) {
+        let _probe = crate::layout_probe::enable();
+        let mut state = AppState::new(
+            DataPaths::from_root(
+                std::env::temp_dir().join(format!("ffmpegfreeui-rs-color-inset-{content_width}")),
+            ),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut texts = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            crate::layout_probe::reset();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts = collect_text_rects(&output);
+            records = crate::layout_probe::take();
+            output.textures_delta.clear();
+        }
+        (texts, records)
+    }
+
     fn find_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
         texts
             .iter()
@@ -1462,6 +1469,41 @@ mod tests {
         assert_eq!(FINAL_OUTPUT_LABEL_WIDTH, 150.0);
     }
 
+    /// “最终输出”标签与前一可编辑下拉外框至少留 FORM_LABEL_GAP，且保持 150px 标签单元、
+    /// 第二个下拉的原列偏移不变。
+    #[test]
+    fn pixel_format_final_output_label_keeps_form_label_gap_and_alignment() {
+        let (texts, records) = render_color_geometry(734.0);
+        let find_combo = |needle: &str| -> &crate::layout_probe::ControlRecord {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_EDITABLE_COMBO
+                        && record.label.contains(needle)
+                })
+                .unwrap_or_else(|| panic!("缺少可编辑下拉 {needle}：{records:#?}"))
+        };
+        let first = find_combo("id=\"color-pixel-format\"");
+        let second = find_combo("id=\"color-pixel-format-preconvert\"");
+        let label = find_rect(&texts, LABEL_FINAL_OUTPUT);
+        let gap = label.left() - first.rect.right();
+        assert!(
+            gap >= widgets::FORM_LABEL_GAP - 0.5,
+            "“最终输出”标签距前一可编辑下拉外框仅 {gap}px，应至少 {}px（标签 {:?}，下拉 {:?}）",
+            widgets::FORM_LABEL_GAP,
+            label,
+            first.rect
+        );
+        let column_offset = second.rect.left() - first.rect.left();
+        // 3FUI 第二列起点期望精确 325px（175 下拉 + 150 标签占位）；
+        // 当前 editable_combo 外框紧贴控件宽度，不再额外加 2px 文本内缩。
+        let expected = COLOR_COMBO_WIDTH + FINAL_OUTPUT_LABEL_WIDTH;
+        assert!(
+            (column_offset - expected).abs() <= 1.5,
+            "第二个像素格式下拉应保持原列偏移 {expected}px，实际 {column_offset}px"
+        );
+    }
+
     /// 色彩空间 7 行顺序与 3FUI Designer 的 y 坐标一致（标签与下拉同行）。
     #[test]
     fn color_space_rows_keep_designer_top_down_order() {
@@ -1473,7 +1515,6 @@ mod tests {
             WATER_TRANSFER,
             WATER_RANGE,
             WATER_TONEMAP,
-            WATER_PROCESS_MODE,
         ];
         let rects: Vec<egui::Rect> = rows.iter().map(|water| find_rect(&texts, water)).collect();
         for pair in rects.windows(2) {
@@ -1482,26 +1523,31 @@ mod tests {
                 "色彩空间行顺序错误：{pair:?}"
             );
         }
-        // 矩阵/色域/传输/范围/色调映射 5 行共享同一列结构（下拉都在行首）；
-        // 选择滤镜 / 操作方式 两行有常驻标签列，下拉起点右移且两行一致。
+        // 矩阵/色域/传输/范围/色调映射 5 行共享同一列结构（下拉都在行首）。
         for pair in rects[1..6].windows(2) {
             assert!(
                 (pair[1].left() - pair[0].left()).abs() <= 1.5,
                 "色彩空间下拉列起点应一致：{pair:?}"
             );
         }
+        // 3FUI 首行：选择滤镜与操作方式两个下拉同排，操作方式在右侧。
+        let process = find_rect(&texts, WATER_PROCESS_MODE);
         assert!(
-            (rects[6].left() - rects[0].left()).abs() <= 1.5,
-            "选择滤镜/操作方式的常驻标签列宽应一致：{:?} / {:?}",
-            rects[0],
-            rects[6]
+            (process.center().y - rects[0].center().y).abs() <= 2.0,
+            "选择滤镜与操作方式应在同一行：{:?} / {process:?}",
+            rects[0]
+        );
+        assert!(
+            process.left() > rects[0].right() + 8.0,
+            "操作方式应在选择滤镜右侧：{:?} / {process:?}",
+            rects[0]
         );
         assert!(
             find_rect(&texts, LABEL_COLOR_FILTER).left() < rects[0].left(),
             "选择滤镜常驻标签应位于下拉左侧"
         );
         assert!(
-            find_rect(&texts, LABEL_PROCESS_MODE).left() < rects[6].left(),
+            find_rect(&texts, LABEL_PROCESS_MODE).left() < process.left(),
             "操作方式常驻标签应位于下拉左侧"
         );
     }

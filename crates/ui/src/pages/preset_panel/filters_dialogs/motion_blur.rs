@@ -106,7 +106,7 @@ mod tests {
     fn layout_matches_3fui_control_order_and_widths() {
         // Designer：总开关 → 连续混合帧数 100 → 每帧的权重 300 → 输出缩放系数 100 →
         // 处理哪些颜色平面 100（各字段标题/说明在输入框上方）。
-        use super::super::{tests_support, FilterDialogKind};
+        use super::super::{FilterDialogKind, tests_support};
         let mut preset = PresetV6::default();
         preset.video_tmix_frames = "3".to_owned();
         let trace = tests_support::trace(FilterDialogKind::MotionBlur, &mut preset, 584.0);

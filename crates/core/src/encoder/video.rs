@@ -427,10 +427,11 @@ impl VideoEncoderData {
                 names.push(&list.arg);
             }
         }
-        if let Some(picture) = &self.picture_quality {
-            if !picture.arg.is_empty() && !names.contains(&picture.arg.as_str()) {
-                names.push(&picture.arg);
-            }
+        if let Some(picture) = &self.picture_quality
+            && !picture.arg.is_empty()
+            && !names.contains(&picture.arg.as_str())
+        {
+            names.push(&picture.arg);
         }
         for param in self
             .special
@@ -3140,7 +3141,7 @@ mod tests {
 
         let mut errors: Vec<String> = Vec::new();
         macro_rules! check_eq {
-            ($left:expr, $right:expr, $($arg:tt)+) => {
+            ($left:expr_2021, $right:expr_2021, $($arg:tt)+) => {
                 if $left != $right {
                     errors.push(format!("{}：left={:?} right={:?}", format_args!($($arg)+), $left, $right));
                 }

@@ -2227,9 +2227,10 @@ mod tests {
         for _ in 0..1000 {
             let id = new_instance_id();
             assert_eq!(id.len(), 32, "实例 ID 应为 32 位十六进制");
-            assert!(id
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
             assert!(ids.insert(id), "实例 ID 不应重复");
         }
     }
