@@ -18,6 +18,8 @@ pub mod power;
 pub mod process;
 pub mod self_test;
 pub mod sound;
+#[cfg(windows)]
+pub mod window_drag;
 
 pub use engine_adapter::{
     map_command_stage, platform_planner, platform_runner, AdapterChildHandle, CorePlanProvider,

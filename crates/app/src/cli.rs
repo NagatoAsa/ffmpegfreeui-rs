@@ -2,7 +2,7 @@
 //!
 //! 解析分两层：
 //! 1. [`Cli::parse`]：识别 ffmpegfreeui-rs 自有选项（`--data-dir`/`--screenshot`/`--page`/
-//!    `--ffmpeg`/`--ffprobe`/`--ffplay`/`--help`/`--version`），其余参数原样收进
+//!    `--self-test`/`--ffmpeg`/`--ffprobe`/`--ffplay`/`--help`/`--version`），其余参数原样收进
 //!    [`Cli::startup_args`]；
 //! 2. [`parse_startup_args`]：把 3FUI 兼容启动参数翻译成 [`StartupArgs`]
 //!    （`-i`、`--preset-file`、`-ffmpeg`、`-test`、`fullscreen`、剪辑入出点）。
@@ -31,6 +31,8 @@ pub struct Cli {
     pub screenshot: Option<PathBuf>,
     /// `--self-test`：运行无窗口端到端自检（使用指定工作目录，不读写用户数据目录）。
     pub self_test: Option<PathBuf>,
+    /// `--self-test` 未给出目录（便携版不设默认工作目录：自检产物只写在调用方指定目录）。
+    self_test_without_value: bool,
     /// `--page`：启动时打开的页面 id。
     pub page: Option<String>,
     /// `--ffmpeg`：显式指定 ffmpeg 可执行文件。
@@ -55,7 +57,7 @@ impl Cli {
         S: Into<OsString>,
     {
         let mut cli = Self::default();
-        let mut args = args.into_iter().map(Into::into);
+        let mut args = args.into_iter().map(Into::into).peekable();
 
         while let Some(arg) = args.next() {
             let text = arg.to_string_lossy().into_owned();
@@ -76,8 +78,10 @@ impl Cli {
                     }
                 }
                 "--self-test" => {
-                    if let Some(value) = take_value(&mut args, inline_value) {
-                        cli.self_test = Some(PathBuf::from(value));
+                    match take_value(&mut args, inline_value) {
+                        Some(value) => cli.self_test = Some(PathBuf::from(value)),
+                        // 便携版：不提供默认工作目录，缺目录按用法错误处理（见 `self_test_directory`）。
+                        None => cli.self_test_without_value = true,
                     }
                 }
                 "--page" => {
@@ -114,7 +118,17 @@ impl Cli {
     ///
     /// 自检只使用指定目录、**不读写用户数据目录**；因此与 `--data-dir`/`--screenshot`
     /// 同时出现时给出明确的中文错误（而不是静默选择一个）。
+    ///
+    /// 便携版不提供默认工作目录（默认目录会落到系统临时目录，留下 `%TEMP%` 残留），
+    /// `--self-test` 必须显式给出目录；缺目录直接报用法错误。
     pub fn self_test_directory(&self) -> Result<Option<&Path>, String> {
+        if self.self_test_without_value {
+            return Err(
+                "--self-test 需要显式目录参数（例：--self-test <目录>）：便携版不设默认工作目录，\
+                 自检产物只写在指定目录下"
+                    .to_owned(),
+            );
+        }
         let Some(directory) = self.self_test.as_deref() else {
             return Ok(None);
         };
@@ -183,14 +197,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// 取选项值：优先内联 `--opt=value`，否则消费下一个参数。
+/// 取选项值：优先内联 `--opt=value`，否则消费下一个参数（下一个参数是另一个
+/// `--选项` 时视为缺值，避免把选项名当路径）。
 fn take_value<I: Iterator<Item = OsString>>(
-    args: &mut I,
+    args: &mut std::iter::Peekable<I>,
     inline_value: Option<&str>,
 ) -> Option<OsString> {
-    match inline_value {
-        Some(value) if !value.is_empty() => Some(OsString::from(value)),
-        _ => args.next(),
+    if let Some(value) = inline_value.filter(|value| !value.is_empty()) {
+        return Some(OsString::from(value));
+    }
+    match args.peek() {
+        Some(next) if !next.to_string_lossy().starts_with("--") => args.next(),
+        _ => None,
     }
 }
 
@@ -731,6 +749,24 @@ mod tests {
             .contains("--screenshot"));
         // 未指定时 Ok(None)
         assert_eq!(parse(&[]).self_test_directory().expect("无自检"), None);
+    }
+
+    /// 便携版：`--self-test` 必须显式给目录，缺目录不能被当成「未启用自检」而静默启动 GUI。
+    #[test]
+    fn self_test_requires_explicit_directory() {
+        let cli = parse(&["--self-test"]);
+        let message = cli.self_test_directory().expect_err("缺目录应报错");
+        assert!(message.contains("--self-test"), "{message}");
+        assert!(message.contains("目录"), "{message}");
+
+        // 内联空值同样视为缺目录。
+        let cli = parse(&["--self-test="]);
+        assert!(cli.self_test_directory().is_err());
+
+        // 下一个参数是另一个选项时不能把它当目录；该选项仍照常解析。
+        let cli = parse(&["--self-test", "--page", "queue"]);
+        assert!(cli.self_test_directory().is_err());
+        assert_eq!(cli.page.as_deref(), Some("queue"));
     }
 
     #[test]

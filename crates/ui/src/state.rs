@@ -896,10 +896,6 @@ pub struct AppState {
     pub prepared_selected: Option<usize>,
     /// 准备文件页排序方式。
     pub prepare_sort: PrepareSort,
-    /// 准备文件页「添加文件」路径输入。
-    pub prepare_path_input: String,
-    /// 准备文件页「添加文件夹」路径输入。
-    pub prepare_dir_input: String,
     /// 准备文件页的内置文件/文件夹选择器。
     pub file_picker: Option<crate::file_picker::FilePicker>,
     /// 系统原生文件选择器（rfd → XDG Portal / Windows / macOS；非阻塞轮询结果）。
@@ -986,8 +982,6 @@ impl AppState {
             prepared_files: Vec::new(),
             prepared_selected: None,
             prepare_sort: PrepareSort::ListAsc,
-            prepare_path_input: String::new(),
-            prepare_dir_input: String::new(),
             file_picker: None,
             native_picker: None,
             dropped_paths: Vec::new(),

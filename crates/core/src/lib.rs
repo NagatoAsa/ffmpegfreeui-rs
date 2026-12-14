@@ -8,6 +8,7 @@
 
 pub mod command;
 pub mod encoder;
+pub mod portable_temp;
 pub mod preset;
 pub mod probe;
 pub mod queue;

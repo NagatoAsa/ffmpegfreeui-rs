@@ -4,6 +4,14 @@
 //! `.log.mbtree` 前缀族）、concat 清单、VMAF/PSNR/SSIM 统计文件、临时图/字幕等。
 //! [`TempArtifacts`] 按「显式登记」清理，任务结束（含错误/ panic 展开）时 `Drop` 自动删除。
 //!
+//! ## 便携化：运行时临时文件只落 `<数据目录>/tmp`
+//!
+//! 便携版要求「运行时产生的文件全部在软件目录下」：本模块的默认临时目录由
+//! [`runtime_temp_dir`] 提供（`core::settings::runtime_tmp_dir()` = `<数据目录>/tmp`），
+//! **不再使用系统临时目录**（Windows `%TEMP%`、`/tmp`）。旧版本残留在系统临时目录里的
+//! `ffmpegfreeui-rs*` 条目由 [`purge_legacy_system_temp`] / 启动清理（`DataPaths::ensure_dirs`
+//! → `core::portable_temp::purge_at_startup`）删除。
+//!
 //! ## 队列引擎的清理边界（含 passlog 决策）
 //!
 //! - **帧服务器脚本**：core 队列引擎在任务开始时生成并登记到自己的 `TempCleanup`，
@@ -18,6 +26,32 @@
 //!   危险目标（记录到 [`CleanupReport::failed`]，绝不 panic）。
 
 use std::path::{Path, PathBuf};
+
+use ffmpegfreeui_rs_core::portable_temp::{self, TempPurgeReport};
+
+/// 运行时临时根目录：`<数据目录>/tmp`（便携化；绝不用系统临时目录）。
+///
+/// 取 `core::settings::runtime_tmp_dir()`：app 可用
+/// `core::settings::set_runtime_tmp_dir(paths.tmp_dir.clone())` 注入 `--data-dir` 结果；
+/// 未注入时按「可执行文件目录/data」推导。
+pub fn runtime_temp_dir() -> PathBuf {
+    ffmpegfreeui_rs_core::settings::runtime_tmp_dir()
+}
+
+/// 清理旧版本残留在**系统临时目录**里的 `ffmpegfreeui-rs*` 条目。
+///
+/// 只删除文件名以 `ffmpegfreeui-rs` 开头、且年龄超过
+/// `core::portable_temp::LEGACY_TEMP_MIN_AGE`（24h）的一级条目（目录递归删除的是本程序
+/// 自己的目录），其它用户文件一律不碰；刚写入的条目保留——升级后仍在运行的旧实例可能
+/// 还在用它们。**Unix socket 一律不删**：Linux 单实例锁
+/// `/tmp/ffmpegfreeui-rs-<uid>.sock` 与本前缀相同，删掉会导致双主实例。
+/// 失败只进报告，不 panic、不阻塞启动。
+///
+/// 通常不需要显式调用：`DataPaths::ensure_dirs()` 已通过
+/// `core::portable_temp::purge_at_startup` 在启动时执行一次（每进程一次）。
+pub fn purge_legacy_system_temp() -> TempPurgeReport {
+    portable_temp::purge_legacy_temp_in(&std::env::temp_dir())
+}
 
 /// 清理结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,7 +94,7 @@ impl TempArtifacts {
         Self::default()
     }
 
-    /// 新建并指定"临时文件默认创建目录"（通常为 `data_dir/temp` 或任务临时目录）。
+    /// 新建并指定"临时文件默认创建目录"（通常为 `data_dir/tmp` 或任务临时目录）。
     pub fn with_base_dir(base_dir: impl Into<PathBuf>) -> Self {
         Self {
             files: Vec::new(),
@@ -179,10 +213,8 @@ impl TempArtifacts {
     fn resolved_base_dir(&self) -> std::io::Result<PathBuf> {
         match &self.base_dir {
             Some(dir) => Ok(dir.clone()),
-            None => {
-                let dir = std::env::temp_dir().join("ffmpegfreeui-rs");
-                Ok(dir)
-            }
+            // 便携化：默认落在 `<数据目录>/tmp`，绝不回退到系统临时目录。
+            None => Ok(runtime_temp_dir()),
         }
     }
 }
@@ -374,5 +406,76 @@ mod tests {
         let mut report = CleanupReport::default();
         remove_path(Path::new("relative-name"), &mut report);
         assert!(report.has_failures());
+    }
+
+    /// 便携化：默认临时根必须是 `<数据目录>/tmp`，不能是系统临时目录。
+    #[test]
+    fn runtime_temp_dir_is_portable_data_tmp() {
+        let tmp = runtime_temp_dir();
+        assert_eq!(
+            tmp,
+            ffmpegfreeui_rs_core::settings::runtime_tmp_dir(),
+            "platform 默认临时根必须复用 core 的进程级入口"
+        );
+        assert!(tmp.ends_with("tmp"), "默认临时根应以 tmp 结尾：{tmp:?}");
+        assert_ne!(
+            tmp,
+            std::env::temp_dir(),
+            "默认临时根不得是系统临时目录：{tmp:?}"
+        );
+        // 没有环境变量覆盖时，默认根就是 `<可执行文件目录>/data/tmp`。
+        use ffmpegfreeui_rs_core::settings::{DATA_DIR_ENV, DATA_DIR_ENV_LEGACY};
+        if std::env::var_os(DATA_DIR_ENV).is_none()
+            && std::env::var_os(DATA_DIR_ENV_LEGACY).is_none()
+        {
+            assert_eq!(
+                tmp.parent().and_then(Path::file_name),
+                Some(std::ffi::OsStr::new("data")),
+                "默认临时根必须是数据目录下的 tmp：{tmp:?}"
+            );
+        }
+    }
+
+    /// 未显式指定 base_dir 时，`create_temp_*` 必须落在便携目录下（可注入数据根推导验证）。
+    #[test]
+    fn default_base_dir_matches_injected_data_root_tmp() {
+        let data_root = TempDir::new("cleanup-portable-root");
+        let expected = ffmpegfreeui_rs_core::settings::runtime_tmp_dir_for_root(data_root.path());
+        assert_eq!(expected, data_root.path().join("tmp"));
+        assert_ne!(
+            expected,
+            std::env::temp_dir(),
+            "由数据根推导的临时目录不得是系统临时目录本身"
+        );
+    }
+
+    /// 旧残留清理只删本程序前缀（平台侧入口委托 core 的纯函数），且带 24h 宽限期。
+    #[test]
+    fn legacy_system_temp_purge_only_touches_own_prefix() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new("cleanup-legacy");
+        let legacy = dir.path().join("ffmpegfreeui-rs-old.tmp");
+        std::fs::write(&legacy, b"x").unwrap();
+        let user = dir.path().join("user-file.tmp");
+        std::fs::write(&user, b"u").unwrap();
+
+        // 宽限期：刚写入的本程序前缀条目也不能删（可能是另一在跑实例的临时目录）。
+        let report = ffmpegfreeui_rs_core::portable_temp::purge_legacy_temp_in(dir.path());
+        assert_eq!(report.removed, 0, "宽限期内不得删除：{report:?}");
+        assert!(legacy.exists() && user.exists());
+
+        // 宽限期外：只删本程序前缀，用户文件保留。
+        let later = SystemTime::now()
+            + ffmpegfreeui_rs_core::portable_temp::LEGACY_TEMP_MIN_AGE
+            + Duration::from_secs(1);
+        let report = ffmpegfreeui_rs_core::portable_temp::purge_legacy_temp_in_at(
+            dir.path(),
+            ffmpegfreeui_rs_core::portable_temp::LEGACY_TEMP_MIN_AGE,
+            later,
+        );
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert!(!legacy.exists());
+        assert!(user.exists(), "非本程序前缀的文件不得删除");
     }
 }

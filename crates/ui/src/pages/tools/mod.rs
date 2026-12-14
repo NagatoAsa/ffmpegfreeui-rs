@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
+use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
 
@@ -58,6 +59,15 @@ pub struct ExtraFile {
     pub path: PathBuf,
     /// 文本内容(UTF-8)。
     pub contents: String,
+}
+
+/// 工具页运行时临时目录根：`<data>/tmp/tools`。
+///
+/// 便携版约定：运行期产生的中间文件（合并清单、质量评测 stats 等）一律落在数据目录的
+/// 运行时临时区（[`DataPaths::tmp_dir`]）下，不写系统 `%TEMP%`；该目录可随
+/// `<data>/tmp` 的过期清理一并回收（见 `core::portable_temp`）。
+pub(crate) fn tmp_dir(data: &DataPaths) -> PathBuf {
+    data.tmp_dir.join("tools")
 }
 
 /// 一次「加入编码队列」请求（3FUI 工具入队：任务名 + 输入/输出 + 命令 + 辅助文件）。
@@ -774,6 +784,15 @@ mod tests {
         assert_eq!(nice_bounds(f64::NAN, 1.0), (0.0, 1.0));
         assert_eq!(nice_bounds(5.0, 5.0), (4.5, 5.5));
         assert_eq!(nice_bounds(1.0, 9.0), (1.0, 9.0));
+    }
+
+    #[test]
+    fn tools_tmp_dir_is_under_data_root() {
+        let data = DataPaths::from_root("/data");
+        let dir = tmp_dir(&data);
+        assert_eq!(dir, data.tmp_dir.join("tools"));
+        assert!(dir.starts_with(&data.tmp_dir));
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("tools")));
     }
 
     #[test]

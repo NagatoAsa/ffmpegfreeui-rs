@@ -7,7 +7,7 @@
 //! 文件列表（按拼接顺序）→ 输出文件（初始为空）→「启动合并」：按 3FUI 校验
 //!（≥2 个文件、文件存在、输出非空、输出目录存在）后生成 GUID concat 清单并只加入
 //! 编码队列（不自动调度）。清单文件名 `ffmpeg_concat_demuxer_v6_<GUID>.txt`，
-//! 写在本程序数据目录（3FUI 为程序目录）。
+//! 写在本程序数据目录的运行时临时区 `<data>/tmp/tools`（3FUI 为程序目录；便携版不写系统 TEMP）。
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ use ffmpegfreeui_rs_core::tools::concat::{
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
 use crate::pages::tools::{
-    host, status_line, submit_queue_with_files, take_dropped_paths, ExtraFile,
+    host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir, ExtraFile,
 };
 use crate::state::AppState;
 use crate::theme;
@@ -190,7 +190,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                     .trim_start_matches("参数无效：")
                     .to_owned();
             } else {
-                let manifest = new_concat_manifest_path(&app.data.root, new_manifest_id());
+                let manifest = new_concat_manifest_path(&tmp_dir(&app.data), new_manifest_id());
                 let list_text = build_concat_list(&files);
                 match build_concat_command(&files, &output, &manifest) {
                     Ok(command) => {
@@ -401,5 +401,17 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(manifest_display(&path), expected);
+    }
+
+    /// 便携版：合并清单写在 `<data>/tmp/tools`，不写系统临时目录。
+    #[test]
+    fn concat_manifest_goes_to_data_tmp_tools() {
+        let data = DataPaths::from_root("/data");
+        let path = new_concat_manifest_path(&tmp_dir(&data), "0123456789abcdef0123456789abcdef");
+        assert!(
+            path.starts_with(data.tmp_dir.join("tools")),
+            "清单路径应在 <data>/tmp/tools 下：{}",
+            path.display()
+        );
     }
 }

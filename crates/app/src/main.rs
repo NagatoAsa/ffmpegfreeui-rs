@@ -105,6 +105,12 @@ fn main() -> ExitCode {
             paths.root.display()
         );
     }
+    // 便携版：把本次运行的实际数据目录登记给 core/platform 的运行时临时文件入口
+    // （core 的 `runtime_tmp_dir()`）。`--data-dir`/环境变量覆盖时必须与数据目录一致，
+    // 否则 core/platform 会退回 `<可执行文件目录>/data/tmp`；目录本身已由 `ensure_dirs` 创建。
+    if !ffmpegfreeui_rs_core::settings::set_runtime_tmp_dir(paths.tmp_dir.clone()) {
+        eprintln!("[ffmpegfreeui-rs][警告] 运行时临时目录已注册，跳过重复设置");
+    }
 
     // 首次运行写入默认设置文件；读取失败时回退默认值（不阻塞启动）。
     let settings = paths.load_or_default();

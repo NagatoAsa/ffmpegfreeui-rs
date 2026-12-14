@@ -470,8 +470,21 @@ pub struct QueuePageState {
     pub band: Option<BandSelect>,
     /// 上一帧 8 列表头单元格矩形（列宽拖动 / 单元格内边距回归测试用）。
     pub table_column_rects: Vec<egui::Rect>,
+    /// 上一帧实际渲染出的任务行矩形（整行：首列左缘到末列右缘，不含列间距；行高亮卡片/测试用）。
+    pub table_row_rects: Vec<egui::Rect>,
+    /// 上一帧鼠标悬停的任务 id（行高亮卡片由本页自绘，悬停态与 egui_extras 一样滞后一帧）。
+    hovered_task: Option<String>,
     /// 上一帧表格可用宽（列宽拖动后窗口变窄时用于重置列宽，见 [`render_table`]）。
     table_width: Option<f32>,
+    /// 上一帧实际渲染出的 8 列宽度（列宽持久化：变化 > 0.5px 时写入）。
+    last_column_widths: Option<[f32; 8]>,
+    /// 待落盘的 8 列宽度（指针松开后写入，避免拖动中逐帧写设置文件）。
+    pending_column_widths: Option<[f32; 8]>,
+    /// 数据目录根（`<数据目录>/ui-layout.json` 所在目录；由 [`render`] 每帧下发）。
+    ///
+    /// 为 `None` 时（直接调用 [`render_table`] 的测试/预览路径）列宽只在 egui 临时数据里
+    /// 保留，不落盘。
+    data_root: Option<PathBuf>,
 }
 
 /// 框选（rubber band）状态：在表格空白区按下主键拖动，选中与框选矩形相交的任务行。
@@ -1223,6 +1236,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
     let ctx = ui.ctx().clone();
     let theme = theme::current(&ctx);
     let mut page = take_page_state(&ctx);
+    // 列宽落盘位置：与窗口几何共用 `<数据目录>/ui-layout.json`（见 crate::ui_layout）。
+    page.data_root = Some(state.data.root.clone());
     let interval = snapshot_interval(&state.settings);
     let snapshot = obtain_snapshot(&mut page, state, interval);
     prune_selection(&mut page.selected, &snapshot.tasks);
@@ -1697,8 +1712,22 @@ pub const QUEUE_CELL_PADDING_RIGHT: f32 = 4.0;
 /// （见 `crate::pages::prepare`）。
 /// 本文件只负责队列页的表头带，具体绘制见 [`render_table`]。
 pub const QUEUE_HEADER_SEPARATOR_WIDTH: f32 = 2.0;
+/// 列间拖动参考线（egui_extras resize handle）相对**列右缘**的偏移 = 列间距的一半。
+///
+/// egui_extras `Table::body` 的 x 游标从 `列左缘 - item_spacing/2` 起算，每列推进
+/// `width + item_spacing` 后把 resize 手柄放在该 x 上，所以手柄（悬停时显示的竖线）
+/// 恒在 `列右缘 + item_spacing/2` = 两列间隙的正中。表头 2px 分隔线必须画在这个中心，
+/// 否则用户看到的「拖动手柄竖线」与「表头边框线」错位（用户问题 2）。
+///
+/// 旧实现把分隔线画在 `[cell.right() - 2, cell.right()]`（中心 = 右缘 - 1），
+/// 与参考线相差 `1 + item_spacing/2` = 5px。
+pub const QUEUE_HEADER_SEPARATOR_GAP_OFFSET: f32 = QUEUE_COLUMN_SPACING * 0.5;
 /// 框选启动阈值：指针离开起点超过该距离才进入框选（空白区单击不清空选择）。
 pub const QUEUE_BAND_MIN_DRAG: f32 = 3.0;
+/// 队列 8 列宽度在 egui 临时数据中的键（`ui-layout.json` 不可写时的会话内回退）。
+const QUEUE_COLUMN_WIDTHS_KEY: &str = "ffmpegfreeui-rs-queue-column-widths";
+/// 队列 8 列宽度在 `ui-layout.json` 里的键（与窗口几何共用布局文件，各写各的键）。
+const QUEUE_COLUMN_WIDTHS_LAYOUT_KEY: &str = "queue_column_widths";
 
 /// 单元格内容矩形：左右各留内边距（表头与数据行共用同一套内边距）。
 ///
@@ -1712,6 +1741,111 @@ pub fn cell_content_rect(cell: egui::Rect) -> egui::Rect {
         egui::pos2(left, cell.top()),
         egui::pos2(right, cell.bottom()),
     )
+}
+
+/// 列间表头分隔线矩形：**中心**落在 egui_extras 拖动参考线上（列间隙正中）。
+///
+/// `spacing` = `ui.spacing().item_spacing.x`（egui_extras 用的同一个值，通常 8）。
+/// 绘制顺序上这条线在表头背景带之上、`TableBuilder` 之下；参考线由 egui_extras 在
+/// 悬停/拖动时按 `hovered/active.bg_stroke` 画在同一 x 上，两者因此重合。
+#[must_use]
+pub fn header_separator_rect(cell: egui::Rect, spacing: f32) -> egui::Rect {
+    let center = cell.right() + spacing * 0.5;
+    let half = QUEUE_HEADER_SEPARATOR_WIDTH * 0.5;
+    egui::Rect::from_min_max(
+        egui::pos2(center - half, cell.top()),
+        egui::pos2(center + half, cell.bottom()),
+    )
+}
+
+/// 表格最右边界（末列右缘）的表头竖线矩形：贴着表格右缘内侧画。
+///
+/// 末列右缘不可拖（以窗口为界，见 [`render_table`] 的 `Column::resizable(false)`），
+/// 因此这里没有 egui_extras 参考线需要对齐，保留为表格右边框。
+#[must_use]
+pub fn header_trailing_edge_rect(cell: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(cell.right() - QUEUE_HEADER_SEPARATOR_WIDTH, cell.top()),
+        egui::pos2(cell.right(), cell.bottom()),
+    )
+}
+
+/// 两帧列宽是否有任一列变化超过 0.5px（持久化写入节流用）。
+#[must_use]
+pub fn column_widths_changed(previous: &[f32; 8], current: &[f32; 8]) -> bool {
+    previous
+        .iter()
+        .zip(current.iter())
+        .any(|(previous, current)| (previous - current).abs() > 0.5)
+}
+
+/// 从表头单元格矩形取 8 列实际宽度（不足 8 列时返回 `None`）。
+#[must_use]
+pub fn column_widths_from_rects(rects: &[egui::Rect]) -> Option<[f32; 8]> {
+    if rects.len() != 8 {
+        return None;
+    }
+    let mut widths = [0.0f32; 8];
+    for (width, rect) in widths.iter_mut().zip(rects.iter()) {
+        *width = rect.width();
+    }
+    Some(widths)
+}
+
+/// 读取已保存的 8 列宽度（用户第 4 项：列宽持久化）。
+///
+/// 优先读 `<数据目录>/ui-layout.json` 的 `queue_column_widths` 键（与窗口 size/pos 共用
+/// 同一个布局文件，见 [`crate::ui_layout`]）；文件缺失/损坏或键非法时回退 egui 临时数据
+/// （同一进程内切页不丢），两者都没有则返回 `None`（用自适应默认列宽）。
+#[must_use]
+pub fn queue_load_column_widths(
+    ctx: &egui::Context,
+    root: Option<&std::path::Path>,
+) -> Option<[f32; 8]> {
+    if let Some(root) = root {
+        if let Some(widths) = load_column_widths_from_layout(root) {
+            return Some(widths);
+        }
+    }
+    ctx.data(|data| data.get_temp::<[f32; 8]>(egui::Id::unique(QUEUE_COLUMN_WIDTHS_KEY)))
+}
+
+/// 从 `ui-layout.json` 解析 8 列宽度（长度/数值非法时返回 `None`）。
+fn load_column_widths_from_layout(root: &std::path::Path) -> Option<[f32; 8]> {
+    let map = crate::ui_layout::load_raw(root)?;
+    let values = map.get(QUEUE_COLUMN_WIDTHS_LAYOUT_KEY)?.as_array()?;
+    if values.len() != 8 {
+        return None;
+    }
+    let mut widths = [0.0f32; 8];
+    for (width, value) in widths.iter_mut().zip(values.iter()) {
+        let number = value.as_f64()?;
+        if !number.is_finite() || number <= 0.0 {
+            return None;
+        }
+        *width = number as f32;
+    }
+    Some(widths)
+}
+
+/// 保存 8 列宽度：写 `ui-layout.json`（原子替换、保留窗口几何等其它键），
+/// 同时写 egui 临时数据作为会话内回退（数据目录只读时列宽仍然有效）。
+pub fn queue_store_column_widths(
+    ctx: &egui::Context,
+    root: Option<&std::path::Path>,
+    widths: [f32; 8],
+) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(QUEUE_COLUMN_WIDTHS_KEY), widths));
+    if let Some(root) = root {
+        let value = serde_json::Value::Array(
+            widths
+                .iter()
+                .map(|width| serde_json::Value::from(f64::from(*width)))
+                .collect(),
+        );
+        // 写入失败（只读目录/磁盘满）不打断渲染：本会话内仍用临时数据里的列宽。
+        let _ = crate::ui_layout::save_raw(root, QUEUE_COLUMN_WIDTHS_LAYOUT_KEY, value);
+    }
 }
 
 /// 表头背景带的列矩形：优先复用上一帧的实际列矩形（拖动列宽后即本帧几何），
@@ -1801,6 +1935,50 @@ pub fn queue_column_widths(available_width: f32) -> [f32; 8] {
     widths
 }
 
+/// 按「已保存列宽」初始化 8 列宽度；`saved = None` 时与 [`queue_column_widths`] 完全一致
+/// （默认列宽 200/70/80/80/150/80/100/末列剩余 不变）。
+///
+/// 规则（末列宽度恒 = 其余列用剩的空间，与表格里 `Column::remainder()` 一致）：
+/// 1. 每列不低于「最小宽与自适应宽取小」（极窄窗下自适应宽已低于最小宽）；
+/// 2. 前 7 列总和不超出 `可用宽 - 7×列距 - 末列下限`，超出时按各列可压缩量等比压缩；
+/// 3. 末列 = 剩余空间，因此表格总宽恒等于可用宽（窗口变窄时不裁切第 8 列）；
+/// 4. 可用宽连各列下限都放不下时回退 [`queue_column_widths`] 的等比缩放。
+#[must_use]
+pub fn queue_column_widths_with_saved(available_width: f32, saved: Option<[f32; 8]>) -> [f32; 8] {
+    let Some(saved) = saved else {
+        return queue_column_widths(available_width);
+    };
+    let baseline = queue_column_widths(available_width);
+    let usable = (available_width - QUEUE_COLUMN_SPACING * 7.0).max(0.0);
+    let mut floors = [0.0f32; 8];
+    let mut total_floors = 0.0;
+    for index in 0..8 {
+        floors[index] = QUEUE_COLUMN_MIN_WIDTHS[index].min(baseline[index]);
+        total_floors += floors[index];
+    }
+    if usable <= 0.0 || usable < total_floors {
+        // 极窄窗：保存值没有意义，回退自适应等比缩放（保证不裁切）。
+        return baseline;
+    }
+    let mut widths = saved;
+    for (width, floor) in widths.iter_mut().zip(floors.iter()) {
+        *width = width.max(*floor);
+    }
+    // 前 7 列必须给末列留出下限空间（末列是 `Column::remainder()`，宽度由剩余空间决定）。
+    let leading: f32 = widths[..7].iter().sum();
+    let leading_floor: f32 = floors[..7].iter().sum();
+    let room = (usable - floors[7]).max(leading_floor);
+    if leading > room {
+        let compressible = (leading - leading_floor).max(f32::EPSILON);
+        let ratio = ((leading - room) / compressible).clamp(0.0, 1.0);
+        for index in 0..7 {
+            widths[index] -= (widths[index] - floors[index]) * ratio;
+        }
+    }
+    widths[7] = (usable - widths[..7].iter().sum::<f32>()).max(floors[7]);
+    widths
+}
+
 /// 8 列任务表格（动态行高、选择、内联编辑、双击、右键、拖动排序）。
 /// 队列行上下文菜单内容（右键菜单与 Shift+F10/菜单键共用，作用于「当前选中任务」）。
 fn queue_row_context_menu(
@@ -1869,6 +2047,10 @@ fn render_table(
     let mut name_buffer = std::mem::take(&mut page.name_buffer);
     let mut dragging = page.dragging.take();
     let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(snapshot.tasks.len());
+    // 本帧实际布局的行矩形（首列左缘→本帧末列右缘，整行高；不含 egui_extras 单元格响应
+    // 因内容溢出而外扩的宽度）：行高亮卡片几何与回归测试用（只含本帧渲染出的可见行）。
+    let mut layout_row_rects: Vec<egui::Rect> = Vec::with_capacity(snapshot.tasks.len());
+    let mut hovered_task_next: Option<String> = None;
     // ---- 键盘无障碍（表格焦点行）----
     // ↑/↓/Home/End/PageUp/PageDown 移动当前行并单选；Enter/Space/Delete 执行队列快捷键；
     // Alt+↑/↓ 移动选中任务（拖拽排序的键盘替代）；Shift+F10/菜单键 打开行菜单；Esc 释放焦点。
@@ -1995,12 +2177,12 @@ fn render_table(
         visuals.override_text_color = Some(theme.table_row_text);
         visuals.faint_bg_color = theme.table_row_alt_bg;
         visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
-        // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`（不是 `weak_bg_fill`）；
-        // 不覆盖会落到 egui 默认亮灰（实测 120,120,120），比选中行还亮。
-        visuals.widgets.hovered.bg_fill = theme.table_row_hover;
-        visuals.selection.bg_fill = theme.table_row_selected;
-        // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
-        visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
+        // 行高亮（选中/悬停）由本页自绘为 3FUI 式圆角浅色卡片（见 `paint_queue_row_highlight`）；
+        // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`，置透明关闭它外扩到列间隙的
+        // 整行矩形填充（不覆盖会落到 egui 默认亮灰 120,120,120，比选中行还亮）。
+        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
+        // 不再调用 `row.set_selected`：egui_extras 只画零圆角、外扩 3px 填满列间隙的整行
+        // 矩形（v0.10.4 做法，已按 3FUI 官方截图作废），其 `selection.*` 覆盖也不再需要。
         // 可拖动列宽时 egui_extras 在每个分隔线上画一条贯穿整表的竖线（取
         // `noninteractive.bg_stroke`）；这里静默常态线，只保留悬停/拖动时的强调线，
         // 列分隔线由表头自己画（3FUI：分隔线只在表头高度内）。
@@ -2009,9 +2191,14 @@ fn render_table(
         visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme.accent);
     }
     // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先扣除其占位。
-    let table_width = (ui.available_width() - theme.scrollbar_width).max(1.0);
+    // `table_area.right()` 是队列表格/界面右缘：表头背景带与底线一直铺到这里
+    // （含滚动条占位），不再在末列右缘与界面右缘之间露出页面底色。
+    let table_area = ui.available_rect_before_wrap();
+    let table_width = (table_area.width() - theme.scrollbar_width).max(1.0);
     let ui_spacing_x = ui.spacing().item_spacing.x;
-    let column_widths = queue_column_widths(table_width);
+    // 启动/窗口宽变化时用已保存的列宽初始化（默认值不变：无保存值时 = 自适应基准宽）。
+    let saved_widths = queue_load_column_widths(&ctx, page.data_root.as_deref());
+    let column_widths = queue_column_widths_with_saved(table_width, saved_widths);
     let width_changed = page
         .table_width
         .is_none_or(|width| (width - table_width).abs() > 0.5);
@@ -2034,9 +2221,14 @@ fn render_table(
         ui_spacing_x,
         theme.table_header_height,
     );
-    let band_right = band_cells
-        .last()
-        .map_or(band_left + table_width, |cell| cell.right());
+    // 表头背景带右缘 = 界面右缘（`table_area.right()`）。末列 `Column::remainder()` 的列
+    // 矩形止于滚动条占位之前（末列右缘），表头带/底线继续铺满滚动条占位到界面右缘，
+    // 与 3FUI 官方表头底线越过末列分隔线一致；底下的 `painter.hline(band.x_range(), ..)`
+    // 同步延伸，因此右侧不再露出 `theme.bg` 页面底色缝。
+    let band_right = table_area
+        .right()
+        .max(band_cells.last().map_or(f32::MIN, |cell| cell.right()))
+        .max(band_left);
     let band = egui::Rect::from_min_max(
         egui::pos2(band_left, band_top),
         egui::pos2(band_right, band_top + theme.table_header_height),
@@ -2044,11 +2236,14 @@ fn render_table(
     {
         let painter = ui.painter();
         painter.rect_filled(band, egui::CornerRadius::ZERO, theme.table_header_bg);
-        for cell in &band_cells {
-            let separator = egui::Rect::from_min_max(
-                egui::pos2(cell.right() - QUEUE_HEADER_SEPARATOR_WIDTH, band.top()),
-                egui::pos2(cell.right(), band.bottom()),
-            );
+        for (index, cell) in band_cells.iter().enumerate() {
+            // 列间 7 条分隔线画在「列间隙正中」= egui_extras 拖动参考线的 x，两者重合
+            // （[`header_separator_rect`]）；末列右缘是表格边界、不可拖，保留为右边框。
+            let separator = if index + 1 == band_cells.len() {
+                header_trailing_edge_rect(*cell)
+            } else {
+                header_separator_rect(*cell, ui_spacing_x)
+            };
             painter.rect_filled(
                 separator,
                 egui::CornerRadius::ZERO,
@@ -2066,14 +2261,17 @@ fn render_table(
     let mut column_rects: Vec<egui::Rect> = Vec::with_capacity(column_widths.len());
     let mut table = TableBuilder::new(ui)
         .id_salt("queue-task-table")
-        .sense(egui::Sense::click_and_drag())
+        // 单元格可点击/拖动但**不可聚焦**：焦点改由每行一个行级控件承载（整行键盘焦点环），
+        // 避免 8 列/行都成为 Tab 停靠点，也避免鼠标点击把焦点落到首列单元格上画蓝框。
+        .sense(egui::Sense::CLICK | egui::Sense::DRAG)
         .striped(false)
         .resizable(true)
         .vscroll(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .auto_shrink([false, false]);
     // 列宽在会话内可拖动（egui_extras 把拖动后的宽度存进表格状态）。窗口宽变化时
-    // 重置为自适应默认宽：否则拖动过的固定宽会让「窄窗不裁切」的自适应失效；
+    // 重置并重新按「已保存列宽 → 自适应」初始化：保存值会被压进新可用宽
+    // （[`queue_column_widths_with_saved`]），所以窄窗仍不裁切第 8 列；
     // 拖动本身不改变可用宽，所以不会打断正在进行的拖动。
     if width_changed {
         table.reset();
@@ -2083,12 +2281,23 @@ fn render_table(
         // `at_least` 取「自适应宽与最小宽的最小值」：极窄窗下自适应宽可能已低于
         // 最小宽，此时不能把列重新撑回去（否则会溢出错位）。
         let min_width = QUEUE_COLUMN_MIN_WIDTHS[index].min(*width);
-        table = table.column(
+        let is_last = index + 1 == column_widths.len();
+        let column = if is_last {
+            // 末列：吃掉其余列用剩的空间（`remainder`），因此表格右缘恒等于可用宽
+            // ——「以窗口为界」。末列右缘 = 表格右边界，不可拖：egui_extras 只在
+            // 每列**右缘**放 resize 手柄，末列 `resizable(false)` 正好禁掉最右边界；
+            // 最左边界（首列左缘）本就没有手柄（手柄从第一列右缘才开始），天然不可拖。
+            Column::remainder()
+                .at_least(min_width)
+                .clip(true)
+                .resizable(false)
+        } else {
             Column::initial(*width)
                 .at_least(min_width)
                 .clip(true)
-                .resizable(true),
-        );
+                .resizable(true)
+        };
+        table = table.column(column);
     }
     if let Some(row) = kb_scroll_to {
         // 键盘导航目标行不在上一帧可见区：先滚到该行，下一帧渲染后再聚焦。
@@ -2131,23 +2340,65 @@ fn render_table(
     });
 
     let mut body_rect: Option<egui::Rect> = None;
+    let mut body_viewport = egui::Rect::NOTHING;
     table.body(|body| {
-        // 表格主体在屏幕上的矩形（含行下方空白）：框选起点的命中范围。
-        body_rect = Some(body.max_rect());
+        // 表格主体可见区（含行下方空白）：框选起点的命中范围，也是自绘行高亮卡片的裁剪区。
+        body_viewport = body.max_rect();
+        body_rect = Some(body_viewport);
         body.heterogeneous_rows(heights.into_iter(), |mut row| {
             let index = row.index();
             let Some(task) = snapshot.tasks.get(index) else {
                 return;
             };
             let is_selected = selected.contains(&task.id);
-            row.set_selected(is_selected);
             let row_color = task.state.color(theme);
+            // 行级键盘焦点控件：整行一个可聚焦 id（单元格在 TableBuilder 里设为不可聚焦）。
+            // 鼠标点击不请求焦点（不画蓝框）；键盘 Tab/导航聚焦它，app 帧末的全局键盘
+            // 焦点环读到的 rect 即整行矩形，焦点环框住整行而不是某个列单元格。
+            let row_focus_id =
+                egui::Id::unique(("ffmpegfreeui-rs-queue-row-focus", task.id.as_str()));
+            let hovered = page.hovered_task.as_deref() == Some(task.id.as_str());
+            let mut row_focus: Option<egui::Response> = None;
 
             // 任务名称（可内联编辑；下方显示最新原始日志行）。
             //
             // 名称首行在「主行带」内垂直居中（与其它列同一条带），最新日志行画在
             // 名称文字下方新增的底部空间里：日志行不再决定名称首行的位置。
             row.col(|ui| {
+                let cell = ui.max_rect();
+                // 3FUI 官方选中行是带圆角的浅色块（不画内框/列框、不铺满列间隙）：
+                // 行矩形 = 首列左缘到本帧表头末列右缘（= 表格末列边界），纵向 = 整行矩形。
+                let row_rect = egui::Rect::from_min_max(
+                    egui::pos2(cell.left(), cell.top()),
+                    egui::pos2(
+                        column_rects
+                            .last()
+                            .map_or(cell.right(), |rect| rect.right()),
+                        cell.bottom(),
+                    ),
+                );
+                let highlight = if is_selected {
+                    Some(theme.table_row_selected)
+                } else if hovered {
+                    Some(theme.table_row_hover)
+                } else {
+                    None
+                };
+                if let Some(fill) = highlight {
+                    paint_queue_row_highlight(
+                        ui,
+                        row_rect,
+                        body_viewport,
+                        fill,
+                        theme.table_row_radius,
+                    );
+                }
+                layout_row_rects.push(row_rect);
+                row_focus = Some(ui.interact(
+                    row_rect,
+                    row_focus_id,
+                    egui::Sense::focusable_noninteractive(),
+                ));
                 let editing = name_editing.as_deref() == Some(task.id.as_str());
                 if editing {
                     let (name_bottom, lost_focus) = cell_main_line(theme, ui, |ui| {
@@ -2307,15 +2558,19 @@ fn render_table(
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
             let response = row.response();
             row_rects.push(response.rect);
-            // 键盘焦点：点击行后焦点落到该行；键盘导航目标行渲染后聚焦。
-            if response.clicked() || response.double_clicked() {
-                response.request_focus();
+            // 悬停态记录给下一帧自绘行高亮卡片用（与 egui_extras 的悬停判定同一滞后节奏）。
+            // 只覆盖命中的行：未被悬停的行不能把已命中的 id 清掉。
+            if response.hovered() {
+                hovered_task_next = Some(task.id.clone());
             }
+            // 键盘焦点只由键盘导航/Tab 建立（行级焦点控件）；鼠标单击/双击**不**请求焦点，
+            // 因此不会出现「鼠标点到的列被全局键盘焦点环描蓝框」的列级焦点框。
+            let row_focus = row_focus.expect("名称列应创建行级键盘焦点控件");
             if page.kb_pending_focus == Some(index) {
-                response.request_focus();
+                row_focus.request_focus();
                 page.kb_pending_focus = None;
             }
-            if response.has_focus() {
+            if row_focus.has_focus() {
                 kb_focused_row = Some(index);
                 kb_focused_id = ctx.memory(|memory| memory.focused());
             }
@@ -2460,12 +2715,57 @@ fn render_table(
         );
     }
     page.table_rect = Some(ui.max_rect());
+    // ---- 列宽持久化（用户第 4 项）----
+    //
+    // 取本帧**实际渲染**出的 8 列宽（表头单元格 rect），与上一帧比较：
+    // - 任一列变化 > 0.5px（用户拖动分隔线）→ 记为待落盘；
+    // - 指针松开后写一次（拖动中不逐帧写设置文件）；窗口宽变化帧（自适应/重置）
+    //   不落盘，避免把「窗口缩放后的自适应宽」误存成用户偏好。
+    if let Some(actual) = column_widths_from_rects(&column_rects) {
+        let changed = page
+            .last_column_widths
+            .is_none_or(|previous| column_widths_changed(&previous, &actual));
+        // 首帧与窗口宽变化帧只记录基准，不落盘：那时列宽来自自适应，不是用户偏好。
+        if changed && !width_changed && page.last_column_widths.is_some() {
+            page.pending_column_widths = Some(actual);
+        }
+        page.last_column_widths = Some(actual);
+    }
+    if !ui.input(|input| input.pointer.any_down()) {
+        if let Some(widths) = page.pending_column_widths.take() {
+            queue_store_column_widths(&ctx, page.data_root.as_deref(), widths);
+        }
+    }
     page.table_column_rects = column_rects;
+    page.table_row_rects = layout_row_rects;
+    page.hovered_task = hovered_task_next;
     page.selected = selected;
     page.anchor = anchor;
     page.name_editing = name_editing;
     page.name_buffer = name_buffer;
     page.dragging = dragging;
+}
+
+/// 自绘队列行高亮卡片（选中/悬停）：3FUI 官方行高亮是带圆角的浅色块（截图实测半径 12px），
+/// 不画内框/列框、不外扩填满列间隙。
+///
+/// 不用单元格 `ui.painter()`：egui_extras 把每个单元格的 painter clip 到单列，
+/// 跨列/跨间隙的填充会被裁掉。这里取整层 painter（与表格同层，形状按调用顺序叠放：在
+/// 名称列内容之前画，位于本行文字之下），再与表格主体可见区相交裁剪（滚出视口不画）。
+fn paint_queue_row_highlight(
+    ui: &egui::Ui,
+    row_rect: egui::Rect,
+    body_viewport: egui::Rect,
+    fill: egui::Color32,
+    radius: u8,
+) {
+    if !row_rect.is_positive() || !body_viewport.is_positive() {
+        return;
+    }
+    ui.ctx()
+        .layer_painter(ui.layer_id())
+        .with_clip_rect(body_viewport)
+        .rect_filled(row_rect, egui::CornerRadius::same(radius), fill);
 }
 
 /// 框选手势：表格空白区按下主键拖动 → 选中与框选矩形相交的行；Ctrl/Shift 追加。
@@ -3962,8 +4262,19 @@ mod tests {
         }
         assert!(clicked, "点击首行应选中任务 a");
         assert!(
+            ctx.memory(|memory| memory.focused()).is_none(),
+            "鼠标点击行只改变选择，不应把键盘焦点落到行/列（列级蓝框根因）"
+        );
+        // Tab 进入表格：焦点落到行级键盘焦点控件（整行一个停靠点），随后方向键生效。
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let _ = frame(&mut page, &mut pending, Vec::new());
+        assert!(
             ctx.memory(|memory| memory.focused().is_some()),
-            "点击行后表格应持有键盘焦点"
+            "Tab 应把键盘焦点交给队列表格（行级焦点控件）"
         );
         // ↓ → b；End → c；Home → a；PageDown → c。
         let _ = frame(
@@ -4644,6 +4955,99 @@ mod row_alignment_tests {
         ctx
     }
 
+    /// 键盘按键按下事件（`modifiers` 显式给出）。
+    fn keyboard_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Tab 键按下事件（键盘进入表格行级焦点控件的入口）。
+    fn tab_event() -> egui::Event {
+        keyboard_event(egui::Key::Tab, egui::Modifiers::NONE)
+    }
+
+    /// 一帧 headless 渲染并返回完整 [`Frame`]；帧末按真实 app 相同顺序调用
+    /// [`crate::widgets::paint_keyboard_focus_ring`]（全局 2px 强调色键盘焦点环）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame_with_ring(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> Frame {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut pending = Pending::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    render_table(ui, theme, snapshot, page, &mut pending, true);
+                });
+            crate::widgets::paint_keyboard_focus_ring(ui.ctx(), theme);
+        });
+        apply_textures(textures, &output.textures_delta);
+        output.textures_delta.clear();
+        let probes = text_probes(&output);
+        Frame {
+            ctx: ctx.clone(),
+            output,
+            probes,
+            textures: textures.clone(),
+            page: page.clone(),
+        }
+    }
+
+    /// 在像素缓冲的 `region` 内查找与 `color` 各通道差 ≤ `tolerance` 的像素包围盒
+    /// `(min_x, min_y, max_x, max_y)`；一个都没有时返回 `None`。
+    fn color_bounds(
+        pixels: &[[u8; 4]],
+        size: [usize; 2],
+        color: [u8; 3],
+        tolerance: u8,
+        region: egui::Rect,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let close = |pixel: [u8; 4]| {
+            [pixel[0], pixel[1], pixel[2]]
+                .iter()
+                .zip(color.iter())
+                .all(|(actual, expected)| actual.abs_diff(*expected) <= tolerance)
+        };
+        let x0 = region.min.x.floor().max(0.0) as usize;
+        let y0 = region.min.y.floor().max(0.0) as usize;
+        let x1 = (region.max.x.ceil() as usize).min(size[0]);
+        let y1 = (region.max.y.ceil() as usize).min(size[1]);
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if close(pixels[y * size[0] + x]) {
+                    bounds = Some(match bounds {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
     /// 表头单元格矩形（按列）。
     fn column_rects(page: &QueuePageState) -> &[egui::Rect] {
         &page.table_column_rects
@@ -4733,12 +5137,24 @@ mod row_alignment_tests {
                     (rects[index].right() - rects[index + 1].left()).abs() >= 6.0,
                     "{tag}：第 {index}/{index} 列间隙应存在（egui_extras 列间距 8px）"
                 );
-                let pixel = pixel_at(&pixels, size, gap_mid, y);
+                // 间隙左侧（紧贴列右缘、分隔线之外）仍是表头底色：背景带连续，
+                // 不会露出页面底色（旧实现整段间隙是表头底色；R1 回归点保持不变）。
+                let gap_edge = (rects[index].right() + 1.0).floor();
                 assert_rgb_near(
-                    pixel,
+                    pixel_at(&pixels, size, gap_edge, y),
                     header_bg,
                     &format!(
-                        "{tag}：第 {index}/{} 列间隙（x={gap_mid}, y={y}）应为表头底色 {header_bg:?}（被单元格 clip 裁掉就会是页面底色 {page_bg:?}）",
+                        "{tag}：第 {index}/{} 列间隙靠列侧（x={gap_edge}, y={y}）应为表头底色 {header_bg:?}（被单元格 clip 裁掉就会是页面底色 {page_bg:?}）",
+                        index + 1
+                    ),
+                );
+                // 间隙正中 = 表头分隔线：与 egui_extras 拖动参考线（hover 竖线）同一 x
+                // —— 用户问题 2 的「拖动线与表头边框线对齐」由本断言守住。
+                assert_rgb_near(
+                    pixel_at(&pixels, size, gap_mid, y),
+                    separator,
+                    &format!(
+                        "{tag}：第 {index}/{} 列间隙正中（x={gap_mid}, y={y}）应为分隔线色 {separator:?}（分隔线必须画在拖动参考线中心）",
                         index + 1
                     ),
                 );
@@ -4953,8 +5369,12 @@ mod row_alignment_tests {
             .collect();
         let expected = queue_column_widths(wide.x - 16.0 - theme.scrollbar_width);
         for (index, (width, expected)) in default_widths.iter().zip(expected.iter()).enumerate() {
+            // 末列是 `Column::remainder()`：egui_extras 用自身 `available_width` 取整后分配
+            // 剩余宽（`Sizing::to_lengths` 会 floor），与 `queue_column_widths` 的估算最多
+            // 差 2px；前 7 列仍是精确 initial 宽（容差 1px）。
+            let tolerance = if index == 7 { 2.5 } else { 1.0 };
             assert!(
-                (width - expected).abs() <= 1.0,
+                (width - expected).abs() <= tolerance,
                 "第 {index} 列默认宽 {width:.2} 与自适应结果 {expected:.2} 不一致（默认列宽回归）"
             );
         }
@@ -4979,8 +5399,10 @@ mod row_alignment_tests {
         for (index, (width, expected)) in
             narrow_widths.iter().zip(narrow_expected.iter()).enumerate()
         {
+            // 末列 remainder 同宽屏说明（取整后最多差 2px）。
+            let tolerance = if index == 7 { 2.5 } else { 1.0 };
             assert!(
-                (width - expected).abs() <= 1.0,
+                (width - expected).abs() <= tolerance,
                 "窄窗第 {index} 列宽 {width:.2} 应为自适应结果 {expected:.2}"
             );
         }
@@ -5046,62 +5468,809 @@ mod row_alignment_tests {
         );
     }
 
-    /// 选中/悬停/未选中三态：整行纯色（零圆角）、铺满表格宽度。
+    /// 一帧 headless 渲染并返回平台输出里的鼠标光标图标。
     ///
-    /// R3/R4：期望颜色写**字面量**（深色选中 `#363636` = 54,54,54；悬停 46,46,46；
-    /// 页面底 24,24,24），不引用 `theme.table_row_selected/hover` —— 把 token 改回
-    /// 80/60 时本测试必须失败。
-    #[test]
-    fn queue_row_selection_three_states_are_solid_full_width() {
-        const SELECTED: [u8; 3] = [54, 54, 54];
-        const HOVER: [u8; 3] = [46, 46, 46];
-        const PAGE_BG: [u8; 3] = [24, 24, 24];
-        let theme = Theme::dark();
-        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
-        let frame = render_scenario(
-            &theme,
-            &scenario_snapshot(),
-            scenario_selection(),
-            Some(egui::pos2(600.0, 75.0)),
-            None,
+    /// egui_extras 只在 hover 到列分隔线手柄时 `set_cursor_icon(ResizeColumn)`，
+    /// 因此可以用它**实测**拖动参考线的 x 与命中半径（不靠读实现常量）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame_cursor(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::CursorIcon {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut pending = Pending::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    render_table(ui, theme, snapshot, page, &mut pending, true);
+                });
+        });
+        apply_textures(textures, &output.textures_delta);
+        output.textures_delta.clear();
+        output.platform_output.cursor_icon
+    }
+
+    /// 指针按下 → 移动 → 释放（模拟一次列宽拖动），结束后多跑两帧让布局稳定。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_drag(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
+        harness_frame(
+            ctx,
+            theme,
+            snapshot,
+            page,
+            textures,
             size,
+            vec![
+                egui::Event::PointerMoved(from),
+                pointer_press(from, egui::Modifiers::NONE),
+            ],
         );
-        // token 与字面量对齐（防主题漂移，但断言本身不依赖 token）。
-        assert_eq!(rgb(theme.table_row_selected), SELECTED, "深色选中底色");
-        assert_eq!(rgb(theme.table_row_hover), HOVER, "深色悬停底色");
-        let pixels = rasterize(&frame, [size.x as usize, size.y as usize], theme.bg);
-        let sample = |x: f32, y: f32| pixel_at(&pixels, [size.x as usize, size.y as usize], x, y);
-        let running = probe(&frame.probes, NAME_RUNNING);
-        let pending = probe(&frame.probes, NAME_PENDING);
-        let done = probe(&frame.probes, NAME_DONE);
-        // 选中行：行内左右两端、靠上位置都是同一个纯色（非圆角卡片）。
-        let selected_px = sample(1150.0, running.top - 4.0);
-        assert_eq!(
-            selected_px, SELECTED,
-            "选中行应为纯色整行高亮：{selected_px:?}"
+        harness_frame(
+            ctx,
+            theme,
+            snapshot,
+            page,
+            textures,
+            size,
+            vec![egui::Event::PointerMoved(to)],
         );
-        assert_eq!(
-            sample(5.0, running.top - 4.0),
-            SELECTED,
-            "选中行高亮必须铺满整表宽度（左缘 5px 处同色，非圆角）"
+        harness_frame(
+            ctx,
+            theme,
+            snapshot,
+            page,
+            textures,
+            size,
+            vec![pointer_release(to)],
         );
-        assert_eq!(
-            sample(5.0, running.top - 14.0),
-            SELECTED,
-            "选中行高亮必须覆盖行顶部（非圆角卡片）"
+        for _ in 0..2 {
+            harness_frame(ctx, theme, snapshot, page, textures, size, Vec::new());
+        }
+    }
+
+    /// 用户问题 2：egui_extras 的拖动参考线必须落在表头 2px 分隔线中心（实测光标命中区间），
+    /// 且只有 7 条列间边界可拖：表头左缘（首列左）与表格右缘（末列右）不可拖。
+    #[test]
+    fn queue_header_drag_line_aligns_with_separator_and_edges_are_locked() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let rects = column_rects(&page).to_vec();
+        assert_eq!(rects.len(), 8, "队列表格应有 8 列");
+        let y = rects[0].center().y;
+        // egui 命中区 = 2px 分隔线外扩 `interaction.resize_grab_radius_side`（默认 3px）：
+        // 中心 ±(1 + 3) = ±4px 内仍命中，因而「离开手柄」的探针取 手柄半径 + 1.5 = 4.5px
+        // （留 0.5px 取整余量，不依赖 egui 的默认值改动）。
+        let grab_radius = ctx
+            .style_of(egui::Theme::Dark)
+            .interaction
+            .resize_grab_radius_side;
+        let outside_grab = grab_radius + 1.5;
+        let mut cursor_at = |page: &mut QueuePageState, pos: egui::Pos2| {
+            harness_frame_cursor(
+                &ctx,
+                &theme,
+                &snapshot,
+                page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(pos)],
+            )
+        };
+        for index in 0..7 {
+            let separator = header_separator_rect(rects[index], QUEUE_COLUMN_SPACING);
+            let center = separator.center().x;
+            let gap_mid = (rects[index].right() + rects[index + 1].left()) * 0.5;
+            assert!(
+                (center - gap_mid).abs() <= 0.01,
+                "第 {index} 条分隔线中心 {center:.2} 应等于列间隙中点 {gap_mid:.2}"
+            );
+            assert_eq!(
+                cursor_at(&mut page, egui::pos2(center, y)),
+                egui::CursorIcon::ResizeColumn,
+                "第 {index} 条列间分隔线中心必须可拖（参考线在此）"
+            );
+            // 手柄内（中心偏右 2.5px）仍命中；超出「2px 分隔线 + 3px 抓取半径」后不再命中
+            // → 参考线中心与分隔线中心偏差 < 0.5px（用户要求「降到 1px 内」）。
+            assert_eq!(
+                cursor_at(&mut page, egui::pos2(center + 2.5, y)),
+                egui::CursorIcon::ResizeColumn,
+                "第 {index} 条参考线中心偏右 2.5px 应仍在拖动手柄内"
+            );
+            assert_ne!(
+                cursor_at(&mut page, egui::pos2(center + outside_grab, y)),
+                egui::CursorIcon::ResizeColumn,
+                "第 {index} 条参考线中心偏右 {outside_grab}px 应已离开手柄（中心偏差 < 1px）"
+            );
+        }
+        assert_ne!(
+            cursor_at(&mut page, egui::pos2(rects[0].left() + 1.0, y)),
+            egui::CursorIcon::ResizeColumn,
+            "表头左缘（最左边界）不可拖：egui_extras 手柄只从首列右缘开始"
         );
-        // 悬停行：队列 token 字面量 46,46,46，不是 egui 默认亮灰（120,120,120）。
-        assert_eq!(
-            sample(1150.0, pending.top - 4.0),
-            HOVER,
-            "悬停行应为 46,46,46"
+        assert_ne!(
+            cursor_at(&mut page, egui::pos2(rects[7].right() - 1.0, y)),
+            egui::CursorIcon::ResizeColumn,
+            "末列右缘（最右边界）不可拖：末列 resizable(false)"
         );
-        // 未选中行：页面底色。
-        assert_eq!(
-            sample(1150.0, done.top - 4.0),
-            PAGE_BG,
-            "未选中行不应有高亮底色"
+    }
+
+    /// 用户问题 2 续：拖动表头左缘/末列右缘不改变任何列宽；拖动列间分隔线生效
+    /// （实测「首末边界禁拖、7 条列间可拖」）。
+    #[test]
+    fn queue_only_inner_column_separators_are_draggable() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let baseline: Vec<f32> = column_rects(&page).iter().map(|r| r.width()).collect();
+        let widths_now = |page: &QueuePageState| -> Vec<f32> {
+            column_rects(page).iter().map(|rect| rect.width()).collect()
+        };
+        let y = column_rects(&page)[0].center().y;
+        // 最左边界：从表头左缘向右拖 40px，列宽必须全部不变。
+        let left_edge = egui::pos2(column_rects(&page)[0].left() + 1.0, y);
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            left_edge,
+            left_edge + egui::vec2(40.0, 0.0),
         );
+        let after_left = widths_now(&page);
+        for index in 0..8 {
+            assert!(
+                (after_left[index] - baseline[index]).abs() <= 0.5,
+                "拖动表头左缘不得改变第 {index} 列宽（最左边界不可拖）：{baseline:?} -> {after_left:?}"
+            );
+        }
+        // 最右边界：从末列右缘向左拖 40px，列宽必须全部不变。
+        let rects = column_rects(&page).to_vec();
+        let right_edge = egui::pos2(rects[7].right() - 1.0, y);
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            right_edge,
+            right_edge - egui::vec2(40.0, 0.0),
+        );
+        let after_right = widths_now(&page);
+        for index in 0..8 {
+            assert!(
+                (after_right[index] - baseline[index]).abs() <= 1.0,
+                "拖动末列右缘不得改变第 {index} 列宽（最右边界不可拖）：{baseline:?} -> {after_right:?}"
+            );
+        }
+        // 列间：第 1 条分隔线右拖 40px → 首列变宽（7 条列间边界仍可拖）。
+        let rects = column_rects(&page).to_vec();
+        let separator = header_separator_rect(rects[0], QUEUE_COLUMN_SPACING).center();
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            egui::pos2(separator.x, y),
+            egui::pos2(separator.x + 40.0, y),
+        );
+        let after_inner = widths_now(&page);
+        assert!(
+            (after_inner[0] - (baseline[0] + 40.0)).abs() <= 2.0,
+            "拖动第 1 条列间分隔线 40px 后首列宽应为 {:.2}，实际 {:.2}",
+            baseline[0] + 40.0,
+            after_inner[0]
+        );
+    }
+
+    /// 用户第 4 项：列宽落盘到 `<数据目录>/ui-layout.json`，重启（新 ctx/新页面状态）后
+    /// 用保存值初始化列表头列宽。
+    #[test]
+    fn queue_column_widths_persist_to_layout_and_seed_initial() {
+        let theme = Theme::dark();
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-widths-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            data_root: Some(root.clone()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        for _ in 0..2 {
+            harness_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let rects = column_rects(&page).to_vec();
+        let y = rects[0].center().y;
+        let separator = header_separator_rect(rects[0], QUEUE_COLUMN_SPACING).center();
+        harness_drag(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            egui::pos2(separator.x, y),
+            egui::pos2(separator.x + 40.0, y),
+        );
+        let dragged = column_widths_from_rects(column_rects(&page)).expect("8 列");
+        let saved =
+            queue_load_column_widths(&ctx, Some(&root)).expect("拖动后应写入 ui-layout.json");
+        assert!(
+            (saved[0] - dragged[0]).abs() <= 1.0,
+            "保存的首列宽 {:.2} 应等于拖动后实际宽 {:.2}",
+            saved[0],
+            dragged[0]
+        );
+        // 「重启」：新 Context + 新页面状态（内存态全空）→ 只能用布局文件里的列宽。
+        let restarted = harness_context(&theme);
+        let mut page = QueuePageState {
+            data_root: Some(root.clone()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        for _ in 0..2 {
+            harness_frame(
+                &restarted,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+        }
+        let restored = column_widths_from_rects(column_rects(&page)).expect("8 列");
+        assert!(
+            (restored[0] - saved[0]).abs() <= 1.5,
+            "重启后首列宽 {:.2} 应恢复为保存值 {:.2}（列宽持久化未生效）",
+            restored[0],
+            saved[0]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 行高亮形态对齐 3FUI 官方截图：选中/悬停 = 带圆角的浅色卡片（不是整行矩形）。
+    ///
+    /// 3FUI 截图（1200×700，深色）像素采样：页面底 `#181818`（24,24,24）、第一行选中高亮
+    /// 填充 `#363636`（54,54,54）、行高 46px、圆角半径按覆盖率拟合 ≈12px；高亮 x=211..1170
+    /// 与表头底线起点/末列右缘对齐，**不**外扩填满列间隙（旧 v0.10.4「整行纯色」口径作废）。
+    /// 期望色写**字面量**（不引用 token），token 漂移时本测试必须失败；深/浅两主题都断言。
+    #[test]
+    fn queue_row_highlight_matches_3fui_rounded_card() {
+        const DARK_SELECTED: [u8; 3] = [54, 54, 54];
+        const DARK_HOVER: [u8; 3] = [46, 46, 46];
+        const DARK_PAGE_BG: [u8; 3] = [24, 24, 24];
+        const LIGHT_SELECTED: [u8; 3] = [214, 222, 230];
+        const LIGHT_HOVER: [u8; 3] = [223, 237, 247];
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let dims = [size.x as usize, size.y as usize];
+        let light = Theme::light();
+        let light_page_bg = rgb(light.bg);
+        for (tag, theme, selected_rgb, hover_rgb, page_bg) in [
+            (
+                "dark",
+                Theme::dark(),
+                DARK_SELECTED,
+                DARK_HOVER,
+                DARK_PAGE_BG,
+            ),
+            ("light", light, LIGHT_SELECTED, LIGHT_HOVER, light_page_bg),
+        ] {
+            assert_eq!(
+                rgb(theme.table_row_selected),
+                selected_rgb,
+                "{tag}：选中卡片底色 token（3FUI 实测选中 = 54,54,54）"
+            );
+            assert_eq!(
+                rgb(theme.table_row_hover),
+                hover_rgb,
+                "{tag}：悬停卡片底色 token"
+            );
+            assert_eq!(
+                theme.table_row_radius, 12,
+                "{tag}：3FUI 截图拟合圆角半径 ≈12px"
+            );
+            let frame = render_scenario(
+                &theme,
+                &scenario_snapshot(),
+                scenario_selection(),
+                Some(egui::pos2(600.0, 75.0)),
+                None,
+                size,
+            );
+            let rows = frame.page.table_row_rects.clone();
+            assert_eq!(rows.len(), 4, "{tag}：应记录 4 条任务行矩形");
+            let pixels = rasterize(&frame, dims, theme.bg);
+            let sample = |x: f32, y: f32| pixel_at(&pixels, dims, x, y);
+            // 行 0 = pending（悬停），行 1/2 = running/paused（选中），行 3 = done（未选中）。
+            for index in [1usize, 2] {
+                let row = rows[index];
+                let mid_y = row.center().y;
+                // 整行卡片：行内上/左/右（避开圆角与文字）都是选中填充色。
+                // 像素容差 ±1：软件光栅化/顶点取整会让纯色填充出现 53 vs 54 的抖动
+                // （旧截图里的 53 也是同一来源）。
+                assert_rgb_near(
+                    sample(row.center().x, row.top() + 2.0),
+                    selected_rgb,
+                    &format!("{tag}：选中行 {index} 顶部应为卡片填充色（整行卡片，不是文字底色）"),
+                );
+                assert_rgb_near(
+                    sample(row.left() + 1.0, mid_y),
+                    selected_rgb,
+                    &format!("{tag}：选中行 {index} 左缘（直边）应为卡片填充色"),
+                );
+                assert_rgb_near(
+                    sample(row.right() - 2.0, mid_y),
+                    selected_rgb,
+                    &format!("{tag}：选中行 {index} 右缘应铺到末列右边界"),
+                );
+                // 圆角：左上角 (left+1, top+1) 在圆角外 → 页面底色；(left+8, top+8) 在圆角内 → 填充色。
+                assert_rgb_near(
+                    sample(row.left() + 1.0, row.top() + 1.0),
+                    page_bg,
+                    &format!("{tag}：选中行 {index} 左上角必须在圆角外（圆角卡片，不是矩形）"),
+                );
+                assert_rgb_near(
+                    sample(row.left() + 8.0, row.top() + 6.0),
+                    selected_rgb,
+                    &format!("{tag}：选中行 {index} 圆角内侧应为卡片填充色"),
+                );
+                // 旧 v0.10.4 的整行矩形会在表格左缘外侧 3px（x=5）以及列间隙处也铺满：
+                // 行左缘以外（CentralPanel 内边距区）必须是页面底色，不得外扩。
+                assert_rgb_near(
+                    sample(5.0, mid_y),
+                    page_bg,
+                    &format!("{tag}：选中行 {index} 不得外扩到行矩形之外（x=5 应为页面底色）"),
+                );
+                // 列间隙（列 0/列 1 之间 8px 间隙正中）在行内也是卡片填充色（自绘整行，无列框），
+                // 但行间 6px 间隙必须是页面底色（不桥接相邻选中行）。
+                let gap_mid_x = ((frame.page.table_column_rects[0].right()
+                    + frame.page.table_column_rects[1].left())
+                    * 0.5)
+                    .floor();
+                // 采样点在行顶部文字带之外（row.top()+3），避免与任意列文字的 AA 像素混淆。
+                assert_rgb_near(
+                    sample(gap_mid_x, row.top() + 3.0),
+                    selected_rgb,
+                    &format!("{tag}：选中行 {index} 列间隙处应为卡片填充色（无列框/无间隙）"),
+                );
+            }
+            let gap_y = ((rows[1].bottom() + rows[2].top()) * 0.5).floor();
+            assert_rgb_near(
+                sample(rows[1].center().x, gap_y),
+                page_bg,
+                &format!("{tag}：相邻选中行之间应露出页面底色（行高亮不铺满行间隙）"),
+            );
+            // 悬停行（行 0，未选中）：同样是圆角卡片，底色 = 悬停 token。
+            let hover_row = rows[0];
+            assert_rgb_near(
+                sample(hover_row.center().x, hover_row.top() + 2.0),
+                hover_rgb,
+                &format!("{tag}：悬停行顶部应为悬停卡片填充色"),
+            );
+            assert_rgb_near(
+                sample(hover_row.left() + 1.0, hover_row.center().y),
+                hover_rgb,
+                &format!("{tag}：悬停行左缘（直边）应为悬停卡片填充色"),
+            );
+            assert_rgb_near(
+                sample(hover_row.left() + 1.0, hover_row.top() + 1.0),
+                page_bg,
+                &format!("{tag}：悬停行左上角必须在圆角外"),
+            );
+            let gap_hover_y = ((rows[0].bottom() + rows[1].top()) * 0.5).floor();
+            assert_rgb_near(
+                sample(hover_row.center().x, gap_hover_y),
+                page_bg,
+                &format!("{tag}：悬停行下方行间隙应为页面底色（不外扩）"),
+            );
+            // 未选中行：无卡片底色。
+            assert_rgb_near(
+                sample(rows[3].right() - 8.0, rows[3].center().y),
+                page_bg,
+                &format!("{tag}：未选中行不应有高亮底色"),
+            );
+            // 不画内框、不画列框、不画焦点框：整帧不得出现强调色描边像素
+            // （egui_extras 选中行/列描边、自绘边框都会用 `theme.accent`）。
+            let accent = rgb(theme.accent);
+            assert_eq!(
+                color_bounds(
+                    &pixels,
+                    dims,
+                    accent,
+                    6,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                ),
+                None,
+                "{tag}：行高亮卡片不得带任何强调色内框/列框/焦点框（accent={accent:?}）"
+            );
+        }
+    }
+
+    /// 表头背景带与 2px 底线必须一直铺到表格/界面右缘（含滚动条占位）：
+    /// 末列右缘（表头单元格右缘）与界面右缘之间不得再露出页面底色（用户反馈 C）。
+    #[test]
+    fn queue_header_band_and_bottom_line_extend_to_right_edge() {
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let dims = [size.x as usize, size.y as usize];
+        // CentralPanel 内边距 8px → 界面右缘内最后一列像素 x = 1280 - 8 - 1 = 1271。
+        let edge_x = size.x - 8.0 - 1.0;
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let frame = render_scenario(
+                &theme,
+                &scenario_snapshot(),
+                HashSet::new(),
+                None,
+                None,
+                size,
+            );
+            let rects = column_rects(&frame.page).to_vec();
+            assert_eq!(rects.len(), 8, "{tag}：队列表格应有 8 列");
+            let pixels = rasterize(&frame, dims, theme.bg);
+            let header_bg = rgb(theme.table_header_bg);
+            let separator = rgb(theme.table_header_separator);
+            let page_bg = rgb(theme.bg);
+            let y_mid = ((rects[0].top() + rects[0].bottom()) * 0.5).floor();
+            let y_line = (rects[0].bottom() - 1.0).floor();
+            let last_right = rects[7].right();
+            assert!(
+                edge_x > last_right + 1.0,
+                "{tag}：末列右缘 {last_right:.1} 与界面右缘之间应有滚动条占位可验证（edge={edge_x}）"
+            );
+            for x in [
+                (last_right + 1.0).floor(),
+                (last_right + 4.0).floor(),
+                edge_x,
+            ] {
+                assert_rgb_near(
+                    pixel_at(&pixels, dims, x, y_mid),
+                    header_bg,
+                    &format!(
+                        "{tag}：表头背景带应铺到界面右缘（x={x} 处应为表头底色 {header_bg:?}，不得露页面底色 {page_bg:?}）"
+                    ),
+                );
+                assert_rgb_near(
+                    pixel_at(&pixels, dims, x, y_line),
+                    separator,
+                    &format!("{tag}：表头底线应铺到界面右缘（x={x} 处应为分隔线色 {separator:?}）"),
+                );
+            }
+            // 界外（画幅边缘）与表头带下方仍应是页面底色：确认采样位置正确。
+            assert_rgb_near(
+                pixel_at(&pixels, dims, edge_x, (rects[0].bottom() + 2.0).floor()),
+                page_bg,
+                &format!("{tag}：表头带下方应为页面底色"),
+            );
+        }
+    }
+
+    /// 鼠标单击行内列：只选中行，不请求键盘焦点、不画列级/行级蓝框；
+    /// 键盘导航（Tab 聚焦行级控件 + ↓）仍可用，且焦点环框住整行。
+    #[test]
+    fn queue_mouse_click_has_no_focus_ring_and_keyboard_navigation_keeps_ring() {
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let dims = [size.x as usize, size.y as usize];
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = harness_context(&theme);
+            let snapshot = scenario_snapshot();
+            let mut page = QueuePageState::default();
+            let mut textures = HashMap::new();
+            for _ in 0..3 {
+                let _ = harness_frame_with_ring(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut textures,
+                    size,
+                    Vec::new(),
+                );
+            }
+            let cols = column_rects(&page).to_vec();
+            assert_eq!(cols.len(), 8, "{tag}：队列表格应有 8 列");
+            // 单击第一行（pending）第 3 列「进度」：选中 pending，焦点不落到任何控件。
+            let click = egui::pos2(cols[2].center().x, cols[0].bottom() + 6.0 + 20.0);
+            let clicked_frame = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    pointer_press(click, egui::Modifiers::NONE),
+                    pointer_release(click),
+                ],
+            );
+            assert_eq!(
+                page.selected,
+                set(&["pending"]),
+                "{tag}：点击第一行「进度」列应选中 pending 行"
+            );
+            // 选择结果在下一帧才画成卡片（与旧 egui_extras 选中填充同一节奏）；再渲染一帧
+            // （指针仍停在点击处）作为「点击后」的稳定画面，蓝框/卡片都在这一帧检查。
+            let clicked_settled = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+            assert!(
+                ctx.memory(|memory| memory.focused()).is_none(),
+                "{tag}：鼠标点击行不得请求键盘焦点（否则帧末全局焦点环会画出列级蓝框）"
+            );
+            let accent = rgb(theme.accent);
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            // 点击发生的那一帧（修前蓝框就在这一帧被帧末全局焦点环画出）与下一帧都不能有强调色。
+            let click_pixels = rasterize(&clicked_frame, dims, theme.bg);
+            assert_eq!(
+                color_bounds(&click_pixels, dims, accent, 6, whole),
+                None,
+                "{tag}：鼠标点击帧不得出现强调色焦点框/列框（accent={accent:?}）"
+            );
+            let pixels = rasterize(&clicked_settled, dims, theme.bg);
+            assert_eq!(
+                color_bounds(&pixels, dims, accent, 6, whole),
+                None,
+                "{tag}：鼠标点击后整帧不得出现强调色焦点框/列框（accent={accent:?}）"
+            );
+            // 选中卡片本身仍要渲染（避免“没蓝框只是没渲染”的假绿）。
+            let rows = page.table_row_rects.clone();
+            assert_eq!(rows.len(), 4, "{tag}：应记录 4 条任务行矩形");
+            assert_rgb_near(
+                pixel_at(&pixels, dims, rows[0].right() - 8.0, rows[0].center().y),
+                rgb(theme.table_row_selected),
+                &format!("{tag}：点击选中的行应显示 3FUI 式圆角选中卡片"),
+            );
+            // 键盘导航入口：Tab 聚焦行级控件（整行 rect），不是单列单元格。
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![tab_event()],
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+            let focused = ctx.memory(|memory| memory.focused());
+            assert!(
+                focused.is_some(),
+                "{tag}：Tab 应把键盘焦点交给表格的行级焦点控件"
+            );
+            let rows_after_tab = page.table_row_rects.clone();
+            let focus_rect = focused
+                .and_then(|id| ctx.read_response(id))
+                .map(|response| response.rect);
+            let row0 = rows_after_tab[0];
+            assert!(
+                focus_rect.is_some_and(|rect| {
+                    (rect.left() - row0.left()).abs() <= 0.5
+                        && (rect.right() - row0.right()).abs() <= 0.5
+                        && (rect.top() - row0.top()).abs() <= 0.5
+                        && (rect.bottom() - row0.bottom()).abs() <= 0.5
+                }),
+                "{tag}：键盘焦点控件应覆盖整行 {row0:?}（实际 {focus_rect:?}），不是单列单元格"
+            );
+            // ↓：选中移到下一行（running），焦点环（帧末绘制）框住整行 running。
+            let moved = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![keyboard_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running"]),
+                "{tag}：键盘 ↓ 应单选下一行（running）"
+            );
+            let rows_after_move = page.table_row_rects.clone();
+            let focus_row = rows_after_move[1];
+            let pixels = rasterize(&moved, dims, theme.bg);
+            let bounds = color_bounds(&pixels, dims, accent, 6, whole)
+                .unwrap_or_else(|| panic!("{tag}：键盘导航时焦点环必须可见（accent={accent:?}）"));
+            let (min_x, min_y, max_x, max_y) = bounds;
+            assert!(
+                (min_x as f32) >= focus_row.left() - 3.0
+                    && (min_x as f32) <= focus_row.left()
+                    && (max_x as f32) >= focus_row.right()
+                    && (max_x as f32) <= focus_row.right() + 3.0,
+                "{tag}：焦点环应框住整行左右边界 {focus_row:?}，实际 accent 包围盒 x={min_x}..{max_x}"
+            );
+            assert!(
+                (min_y as f32) >= focus_row.top() - 3.0
+                    && (min_y as f32) <= focus_row.top()
+                    && (max_y as f32) >= focus_row.bottom()
+                    && (max_y as f32) <= focus_row.bottom() + 3.0,
+                "{tag}：焦点环应框住整行上下边界 {focus_row:?}，实际 accent 包围盒 y={min_y}..{max_y}"
+            );
+            assert!(
+                (max_x - min_x + 1) as f32 >= focus_row.width(),
+                "{tag}：键盘焦点环应覆盖整行宽度（行级焦点环，不是列级）"
+            );
+        }
+    }
+
+    /// 修前/修后截图：`FFMPEGFREEUI_RS_QUEUE_UI_PNG=<前缀>`（如 `artifacts/ui-2/before`）。
+    ///
+    /// 输出 `<前缀>-<theme>-selected.png`（选中两行 + 悬停未选中行）、
+    /// `<前缀>-<theme>-click-progress-col.png`（鼠标点击「进度」列后的真实帧，含帧末全局焦点环）、
+    /// `<前缀>-<theme>-keyboard-focus.png`（Tab + ↓ 键盘导航后的行级焦点环）。
+    #[test]
+    fn queue_row_highlight_screenshot() {
+        let Some(prefix) = std::env::var_os(UI_PNG_ENV) else {
+            return;
+        };
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let snapshot = scenario_snapshot();
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let frame = render_scenario(
+                &theme,
+                &snapshot,
+                scenario_selection(),
+                Some(egui::pos2(600.0, 75.0)),
+                None,
+                size,
+            );
+            write_scenario_png(&frame, &prefix, tag, "selected", theme.bg);
+            let ctx = harness_context(&theme);
+            let mut page = QueuePageState::default();
+            let mut textures = HashMap::new();
+            for _ in 0..3 {
+                let _ = harness_frame_with_ring(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut textures,
+                    size,
+                    Vec::new(),
+                );
+            }
+            let cols = column_rects(&page).to_vec();
+            let click = egui::pos2(cols[2].center().x, cols[0].bottom() + 6.0 + 20.0);
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    pointer_press(click, egui::Modifiers::NONE),
+                    pointer_release(click),
+                ],
+            );
+            let clicked_settled = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+            write_scenario_png(
+                &clicked_settled,
+                &prefix,
+                tag,
+                "click-progress-col",
+                theme.bg,
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![tab_event()],
+            );
+            let _ = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+            );
+            let focused = harness_frame_with_ring(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![keyboard_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            );
+            write_scenario_png(&focused, &prefix, tag, "keyboard-focus", theme.bg);
+        }
     }
 
     /// 框选纯逻辑：与框选矩形相交的行并入集合，Ctrl/Shift 基础选择保留；

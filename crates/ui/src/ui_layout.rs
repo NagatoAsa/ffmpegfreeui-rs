@@ -1,0 +1,193 @@
+//! 窗口几何持久化（`<数据目录>/ui-layout.json`，默认即 `data/ui-layout.json`）。
+//!
+//! 只做「JSON 文件 ↔ 值」两件事：不依赖 egui 上下文，便于单测；窗口尺寸/位置由
+//! [`crate::app`] 在主窗口首帧下发、变化时落盘。
+//!
+//! 字段：`window_w` / `window_h` / `window_x` / `window_y`（逻辑像素，与 egui point 一致）。
+//! 其余字段（如队列表格列宽）用 [`load_raw`] / [`save_raw`] 复用同一文件，
+//! 保持「一个布局文件、各模块各写各的键」的语义，互不覆盖。
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+/// 布局文件名（相对数据目录根 → `data/ui-layout.json`）。
+const LAYOUT_FILE_NAME: &str = "ui-layout.json";
+/// 尺寸下限（逻辑像素）：低于此值的记录视为脏数据，避免窗口被压成 0×0。
+const MIN_WINDOW_W: f32 = 320.0;
+/// 高度下限（逻辑像素）。
+const MIN_WINDOW_H: f32 = 240.0;
+
+/// 布局文件全路径（`root` 是数据目录根，例如 `data/`）。
+#[must_use]
+pub fn layout_path(root: &Path) -> PathBuf {
+    root.join(LAYOUT_FILE_NAME)
+}
+
+/// 窗口几何（逻辑像素）：`x/y` 为装饰窗口左上角的屏幕坐标。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowLayout {
+    /// 客户区宽度（`ViewportCommand::InnerSize` 语义）。
+    pub w: f32,
+    /// 客户区高度。
+    pub h: f32,
+    /// 外框左上角屏幕 x。
+    pub x: f32,
+    /// 外框左上角屏幕 y。
+    pub y: f32,
+}
+
+impl WindowLayout {
+    /// 尺寸是否可用（非零且达到最小值）；`x/y` 允许为负（多显示器左侧屏）。
+    #[must_use]
+    pub fn has_usable_size(&self) -> bool {
+        self.w >= MIN_WINDOW_W && self.h >= MIN_WINDOW_H
+    }
+}
+
+/// 读取整个布局对象；文件缺失/损坏/非对象时返回 `None`（调用方按默认值处理）。
+#[must_use]
+pub fn load_raw(root: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(layout_path(root)).ok()?;
+    match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// 把单个键写入布局文件（保留其它键）；用于列宽等后续布局字段复用。
+///
+/// 失败原因（目录不可写/磁盘满）由调用方决定是否提示，本函数不 panic。
+pub fn save_raw(root: &Path, key: &str, value: Value) -> std::io::Result<()> {
+    let mut map = load_raw(root).unwrap_or_default();
+    map.insert(key.to_owned(), value);
+    write_object(root, &map)
+}
+
+/// 读取窗口几何；文件缺失、字段缺失或数值不可用时返回 `None`。
+#[must_use]
+pub fn load(root: &Path) -> Option<WindowLayout> {
+    let map = load_raw(root)?;
+    let layout = WindowLayout {
+        w: map.get("window_w")?.as_f64()? as f32,
+        h: map.get("window_h")?.as_f64()? as f32,
+        x: map.get("window_x")?.as_f64()? as f32,
+        y: map.get("window_y")?.as_f64()? as f32,
+    };
+    let finite = [layout.w, layout.h, layout.x, layout.y]
+        .iter()
+        .all(|value| value.is_finite());
+    (finite && layout.has_usable_size()).then_some(layout)
+}
+
+/// 写窗口尺寸（必填）与位置（可选：拿不到外框位置时只更新尺寸）。
+///
+/// 与 [`load_raw`] 合并写回：不覆盖同一文件里的其它布局键。
+pub fn save_window(root: &Path, size: (f32, f32), pos: Option<(f32, f32)>) -> std::io::Result<()> {
+    let (w, h) = size;
+    if !w.is_finite() || !h.is_finite() || w < MIN_WINDOW_W || h < MIN_WINDOW_H {
+        return Ok(());
+    }
+    let mut map = load_raw(root).unwrap_or_default();
+    map.insert("window_w".to_owned(), Value::from(f64::from(w)));
+    map.insert("window_h".to_owned(), Value::from(f64::from(h)));
+    if let Some((x, y)) = pos {
+        if x.is_finite() && y.is_finite() {
+            map.insert("window_x".to_owned(), Value::from(f64::from(x)));
+            map.insert("window_y".to_owned(), Value::from(f64::from(y)));
+        }
+    }
+    write_object(root, &map)
+}
+
+/// 原子写布局对象：先写 `ui-layout.json.tmp` 再改名替换，避免半截 JSON。
+fn write_object(root: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
+    let path = layout_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text =
+        serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text.as_bytes())?;
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // 改名失败时清理临时文件，避免残留（原文件保持不变）。
+            let _ = std::fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个用例独立临时目录（进程内唯一，避免并发测试互相覆盖）。
+    fn temp_root(tag: &str) -> PathBuf {
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "ffmpegfreeui-rs-ui-layout-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn missing_file_loads_as_none() {
+        let root = temp_root("missing");
+        assert!(load(&root).is_none());
+        assert!(load_raw(&root).is_none());
+    }
+
+    #[test]
+    fn save_window_roundtrips_size_and_position() {
+        let root = temp_root("roundtrip");
+        save_window(&root, (1184.0, 661.0), Some((120.0, 80.0))).expect("写入成功");
+        let layout = load(&root).expect("回读成功");
+        assert!((layout.w - 1184.0).abs() < f32::EPSILON);
+        assert!((layout.h - 661.0).abs() < f32::EPSILON);
+        assert!((layout.x - 120.0).abs() < f32::EPSILON);
+        assert!((layout.y - 80.0).abs() < f32::EPSILON);
+        // 只更新尺寸时位置保持上次写入值。
+        save_window(&root, (1280.0, 720.0), None).expect("写入成功");
+        let layout = load(&root).expect("回读成功");
+        assert!((layout.w - 1280.0).abs() < f32::EPSILON);
+        assert!((layout.x - 120.0).abs() < f32::EPSILON);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_file_and_tiny_size_are_ignored() {
+        let root = temp_root("corrupt");
+        std::fs::create_dir_all(&root).expect("创建目录");
+        std::fs::write(layout_path(&root), b"{ not json").expect("写脏数据");
+        assert!(load(&root).is_none(), "损坏文件必须降级为默认布局");
+        assert!(load_raw(&root).is_none());
+        // 脏数据不阻止后续写入（覆盖成合法对象）。
+        save_window(&root, (1184.0, 661.0), Some((0.0, 0.0))).expect("写入成功");
+        assert!(load(&root).is_some());
+        // 过小尺寸被拒绝，不污染已有记录。
+        save_window(&root, (10.0, 10.0), None).expect("忽略过小尺寸");
+        let layout = load(&root).expect("回读成功");
+        assert!((layout.w - 1184.0).abs() < f32::EPSILON);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_raw_preserves_other_layout_keys() {
+        let root = temp_root("raw");
+        save_window(&root, (1184.0, 661.0), Some((10.0, 20.0))).expect("写入成功");
+        save_raw(&root, "queue_name_column_width", Value::from(320.0)).expect("写入成功");
+        let map = load_raw(&root).expect("回读成功");
+        assert_eq!(
+            map.get("queue_name_column_width").and_then(Value::as_f64),
+            Some(320.0)
+        );
+        assert!(map.contains_key("window_w"), "列宽写入不得清掉窗口字段");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

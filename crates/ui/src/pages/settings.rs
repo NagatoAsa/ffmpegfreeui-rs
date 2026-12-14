@@ -48,11 +48,11 @@ const SETTINGS_ROW_HEIGHT: f32 = 42.0;
 const SETTINGS_COMBO_WIDTH: f32 = 200.0;
 /// 3FUI 界面显示页下拉宽：`MCB_全局字体`/`MCB_界面主题` 300。
 const SETTINGS_WIDE_COMBO_WIDTH: f32 = 300.0;
-/// FreeFUI 附加下拉宽（窗口边框/后端；3FUI 无对应项）。
+/// 本软件附加下拉宽（窗口边框/后端；3FUI 无对应项）。
 const SETTINGS_WINDOW_COMBO_WIDTH: f32 = 340.0;
 /// 3FUI `MCB_全局字体` 宽 300（`Form_v6_设置_界面显示.Designer.vb:112`）。
 const SETTINGS_FONT_WIDTH: f32 = 300.0;
-/// FreeFUI 附加单行文本宽（自定义编码器字段）。
+/// 本软件附加单行文本宽（自定义编码器字段）。
 const SETTINGS_TEXT_WIDTH: f32 = 420.0;
 /// 高级页自定义编码器列表最大高度（3FUI 无高级页；本实现固定基线，避免随窗口漂移）。
 const CUSTOM_ENCODER_LIST_MAX_HEIGHT: f32 = 360.0;
@@ -103,7 +103,7 @@ const PROGRESS_LOG_KEEP_OPTIONS: [(usize, &str); 4] = [
 const SHOW_HIDE_OPTIONS: [(bool, &str); 2] = [(true, "显示"), (false, "隐藏")];
 
 /// 3FUI `是否自动开始任务` 二态（`Form_v6_设置_功能设定.Designer.vb:582-583`），
-/// 索引 0 = 自动开始任务（默认）。FreeFUI 的设置模型是 `queue.auto_start: bool`。
+/// 索引 0 = 自动开始任务（默认）。本软件的设置模型是 `queue.auto_start: bool`。
 const AUTO_START_OPTIONS: [(bool, &str); 2] = [(true, "自动开始任务"), (false, "手动开始任务")];
 
 /// 3FUI `任务失败自动删除输出文件` 三态（`Form_v6_设置_功能设定.Designer.vb:175-177`）：
@@ -330,7 +330,7 @@ fn row_path_fill(
     changed
 }
 
-/// 单行开关设置（FreeFUI 附加项）。
+/// 单行开关设置（本软件附加项）。
 fn row_switch(
     ui: &mut egui::Ui,
     label: &str,
@@ -585,7 +585,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
 
     // 3FUI `Form_v6_设置_界面显示`（Designer y 序）：
     // 全局字体（y20 标题 + Panel2 combo 300）→ 界面主题(y85 + Panel3 combo 300)
-    // → 窗口圆角（y170 + Panel4 combo 200；FreeFUI 设置模型无该字段，见D-）。
+    // → 窗口圆角（y170 + Panel4 combo 200；本软件设置模型无该字段，见D-）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "全局字体");
         setting_note(
@@ -613,7 +613,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         if font_changed {
             crate::theme::install_fonts(ui.ctx(), &state.settings.ui.font);
         }
-        // 界面语言：FreeFUI 固定 zh-CN（3FUI 界面语言由安装包决定，无该设置项）。
+        // 界面语言：本软件固定 zh-CN（3FUI 界面语言由安装包决定，无该设置项）。
         widgets::labeled_row(
             ui,
             RowLabel::new("界面语言")
@@ -627,7 +627,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
 
     flat_group(ui, |ui| {
         // 3FUI `HCL_界面主题` y85：标题 + 说明；Panel3 y128：300 宽下拉在行首。
-        // 行尾补一个「主题模式」短标签（FreeFUI 的字段名，保持设置页字段可读）。
+        // 行尾补一个「主题模式」短标签（本软件的字段名，保持设置页字段可读）。
         widgets::section_title(ui, "界面主题");
         setting_note(ui, "选择应用使用的浅色模式或深色模式配色，也可跟随系统设置");
         let mut mode = state.settings.ui.theme;
@@ -655,7 +655,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         }
     });
 
-    // FreeFUI 附加：缩放 / 动画 / 标题栏 / 窗口边框与后端（3FUI 界面显示页没有这些项；
+    // 本软件附加：缩放 / 动画 / 标题栏 / 窗口边框与后端（3FUI 界面显示页没有这些项；
     // 其中「窗口圆角」因核心设置模型没有字段而无法在本任务实现，见 D-）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "窗口与缩放");
@@ -747,7 +747,7 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         widgets::wrapped_label(
             ui,
             "Wayland 原生模式不支持「从文件管理器拖拽文件到窗口」（winit 0.30 的后端限制），\
-             可用准备文件页的「浏览文件…/浏览文件夹…/粘贴路径」，或选择 X11 后端后重启以启用拖拽。\
+             可用准备文件页的「浏览文件…/浏览文件夹…」，或选择 X11 后端后重启以启用拖拽。\
              也可用环境变量 FFMPEGFREEUI_RS_BACKEND=x11|wayland|auto 覆盖；后端修改需重启后生效。",
             state.theme.text_weak,
             state.theme.font_small,
@@ -770,7 +770,7 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
     // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：
     // 设置工作目录（HCL y20 + Panel2 y41：输入 Fill + 浏览）→ 11 个行为下拉
     // （y93/135/177/219/261/303/345/387/429/471/513，combo x=0 + HCL 说明 x=200）。
-    // FreeFUI 的 ffmpeg 路径/能力探测/关闭行为为附加分组，放在 3FUI 行之后(D-)。
+    // 本软件的 ffmpeg 路径/能力探测/关闭行为为附加分组，放在 3FUI 行之后(D-)。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "设置工作目录");
         changed |= row_path_fill(
@@ -870,7 +870,7 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
             &LOG_KEEP_OPTIONS,
             SETTINGS_COMBO_WIDTH,
         );
-        // FreeFUI 6.6.2 追加项：每个任务的进度日志保留条数（默认关闭）。
+        // 3FUI 6.6.2 追加项：每个任务的进度日志保留条数（默认关闭）。
         changed |= row_combo_inline(
             ui,
             "每个编码任务的进度日志保留条数",
@@ -893,7 +893,7 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         );
     });
 
-    // FreeFUI 附加：ffmpeg 可执行文件路径（3FUI 设置在安装/环境层面，功能设定页无此分组）。
+    // 本软件附加：ffmpeg 可执行文件路径（3FUI 设置在安装/环境层面，功能设定页无此分组）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "ffmpeg 可执行文件");
         changed |= row_path(
@@ -948,13 +948,13 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         });
     });
 
-    // 诊断信息放最后（FreeFUI 附加；3FUI 功能设定页没有能力探测区）。
+    // 诊断信息放最后（本软件附加；3FUI 功能设定页没有能力探测区）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "ffmpeg 能力探测");
         render_capabilities(state, ui);
     });
 
-    // FreeFUI 附加：关闭行为说明（3FUI 关闭流程在 FormMain 中，设置页没有该项）。
+    // 本软件附加：关闭行为说明（3FUI 关闭流程在 FormMain 中，设置页没有该项）。
     flat_group(ui, |ui| {
         widgets::labeled_row(
             ui,
@@ -1651,7 +1651,7 @@ mod tests {
         // 3FUI `Form_v6_设置_功能设定.Designer.vb` 的 Panel y 坐标：
         // 工作目录 41 → 系统状态 93 → 提示音 135 → 自动开始 177 → 自动重置 219
         // → 名称混淆 261 → 独立参数面板 303 → 失败删除 345 → 最新日志 387 → 日志保留 429
-        // → 性能计数器 471。FreeFUI 的进度日志（6.6.2 追加）插在日志保留之后。
+        // → 性能计数器 471。本软件的进度日志（对应 3FUI 6.6.2 追加项）插在日志保留之后。
         let positions = render_settings_positions(SettingsPage::Behavior, |_| {});
         let y = |needle: &str| {
             positions
@@ -2119,7 +2119,7 @@ mod tests {
         let mut state = test_state("probe-geometry");
         state.page = Page::Settings;
 
-        // ---- 界面显示：全局字体 300 → 界面主题 300 → FreeFUI 附加行 ----
+        // ---- 界面显示：全局字体 300 → 界面主题 300 → 本软件附加行 ----
         state.settings_page = SettingsPage::Interface;
         let records = session.render(&mut state, 1184.0, 661.0);
         let find = |kind: &str, needle: &str| -> &crate::layout_probe::ControlRecord {
@@ -2144,7 +2144,7 @@ mod tests {
         let scaling = find(KIND_LABELED_ROW, "UI 缩放").rect;
         assert!(
             theme.top() < scaling.top(),
-            "3FUI 的全局字体/界面主题行应位于 FreeFUI 附加缩放行之前"
+            "3FUI 的全局字体/界面主题行应位于本软件附加缩放行之前"
         );
 
         // ---- 性能调度：处理器核心 200 + 100 同行，两个下拉 200 ----

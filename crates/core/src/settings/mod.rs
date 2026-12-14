@@ -1,7 +1,8 @@
 //! 设置模型与便携数据目录约定。
 //!
 //! 数据目录采用便携模式，默认位于可执行文件同目录下的 `data/`：
-//! `Settings.json`、`Preset_v6/`、`Cache/`、`Logs/`。
+//! `Settings.json`、`Preset_v6/`、`Cache/`、`Logs/`、`tmp/`。
+//! 其中 `tmp/` 是**运行时临时文件**的唯一去处（便携化：不写系统临时目录）。
 //! 优先级：`--data-dir` > 环境变量 `FFMPEGFREEUI_RS_DATA_DIR`（兼容旧名 `FFMPEG_GUI_DATA_DIR`）
 //! > 可执行文件目录/`data`。
 //!
@@ -11,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,6 +29,8 @@ pub const PRESET_DIR_NAME: &str = "Preset_v6";
 pub const CACHE_DIR_NAME: &str = "Cache";
 /// 日志子目录名。
 pub const LOG_DIR_NAME: &str = "Logs";
+/// 运行时临时子目录名（便携化：所有运行时临时文件都落在 `<数据目录>/tmp`）。
+pub const TMP_DIR_NAME: &str = "tmp";
 /// 数据目录环境变量（优先于默认的可执行文件目录/data）。
 pub const DATA_DIR_ENV: &str = "FFMPEGFREEUI_RS_DATA_DIR";
 /// 设计文档 中使用过的旧环境变量名（仅为兼容保留，优先级更低）。
@@ -1147,6 +1151,8 @@ pub struct DataPaths {
     pub cache_dir: PathBuf,
     /// 日志目录（`Logs/`）。
     pub log_dir: PathBuf,
+    /// 运行时临时目录（`tmp/`）：便携化后所有运行时临时文件都在这里，不再写系统 TEMP。
+    pub tmp_dir: PathBuf,
 }
 
 impl DataPaths {
@@ -1170,6 +1176,7 @@ impl DataPaths {
             preset_dir: root.join(PRESET_DIR_NAME),
             cache_dir: root.join(CACHE_DIR_NAME),
             log_dir: root.join(LOG_DIR_NAME),
+            tmp_dir: runtime_tmp_dir_for_root(&root),
             root,
         }
     }
@@ -1182,14 +1189,25 @@ impl DataPaths {
             .unwrap_or_else(|| PathBuf::from("data"))
     }
 
-    /// 创建数据目录及其子目录。
+    /// 创建数据目录及其子目录（含运行时临时目录 `tmp/`）。
+    ///
+    /// 首次调用还会执行一次便携化启动清理：删除旧版本残留在系统临时目录里的
+    /// `ffmpegfreeui-rs*` 条目，以及 `<数据目录>/tmp` 里过期的孤儿临时文件
+    /// （见 [`crate::portable_temp::purge_at_startup`]；每进程一次，失败不影响启动）。
     pub fn ensure_dirs(&self) -> Result<(), SettingsError> {
-        for dir in [&self.root, &self.preset_dir, &self.cache_dir, &self.log_dir] {
+        for dir in [
+            &self.root,
+            &self.preset_dir,
+            &self.cache_dir,
+            &self.log_dir,
+            &self.tmp_dir,
+        ] {
             std::fs::create_dir_all(dir).map_err(|source| SettingsError::CreateDir {
                 path: dir.clone(),
                 source,
             })?;
         }
+        crate::portable_temp::purge_at_startup(&self.root, &self.tmp_dir);
         Ok(())
     }
 
@@ -1227,6 +1245,33 @@ impl DataPaths {
             path: self.settings_file.clone(),
             source,
         })
+    }
+}
+
+/// 进程级运行时临时目录覆盖（app 启动时用 `--data-dir` 解析结果注入）。
+static RUNTIME_TMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 由数据根推导运行时临时目录（纯函数：不读环境变量/可执行文件路径，便于单测）。
+pub fn runtime_tmp_dir_for_root(root: impl Into<PathBuf>) -> PathBuf {
+    root.into().join(TMP_DIR_NAME)
+}
+
+/// 注册进程级运行时临时目录（通常为 `DataPaths::tmp_dir`）；只有首次调用生效。
+///
+/// 用于 `--data-dir` 指定数据目录的场景：core/platform 的运行时临时文件通过
+/// [`runtime_tmp_dir`] 读取该值，保证与数据目录一致。返回是否注册成功。
+pub fn set_runtime_tmp_dir(dir: impl Into<PathBuf>) -> bool {
+    RUNTIME_TMP_DIR.set(dir.into()).is_ok()
+}
+
+/// 进程级运行时临时目录：已注册值优先；否则按 `DataPaths::resolve(None)` 推导。
+///
+/// 默认结果是 `<可执行文件目录>/data/tmp`——便携版所有运行时临时文件都必须落在这里，
+/// 不得使用 [`std::env::temp_dir`]（系统 TEMP 是旧版残留来源，启动时会被清理）。
+pub fn runtime_tmp_dir() -> PathBuf {
+    match RUNTIME_TMP_DIR.get() {
+        Some(dir) => dir.clone(),
+        None => runtime_tmp_dir_for_root(DataPaths::resolve(None).root),
     }
 }
 
@@ -1813,10 +1858,12 @@ mod tests {
         assert_eq!(paths.preset_dir, cli_dir.join(PRESET_DIR_NAME));
         assert_eq!(paths.cache_dir, cli_dir.join(CACHE_DIR_NAME));
         assert_eq!(paths.log_dir, cli_dir.join(LOG_DIR_NAME));
+        assert_eq!(paths.tmp_dir, cli_dir.join(TMP_DIR_NAME));
         paths.ensure_dirs().expect("创建数据目录");
         assert!(paths.preset_dir.is_dir());
         assert!(paths.cache_dir.is_dir());
         assert!(paths.log_dir.is_dir());
+        assert!(paths.tmp_dir.is_dir(), "ensure_dirs 必须创建运行时临时目录");
 
         // 2) 环境变量次之（新名与旧名都支持）
         std::env::set_var(DATA_DIR_ENV, &env_dir);
@@ -1830,9 +1877,54 @@ mod tests {
         let paths = DataPaths::resolve(None);
         assert_eq!(paths.root, exe_default);
         assert!(paths.root.ends_with("data"));
+        assert!(
+            paths.tmp_dir.ends_with(TMP_DIR_NAME),
+            "便携版运行时临时目录必须在数据目录下：{:?}",
+            paths.tmp_dir
+        );
 
         std::fs::remove_dir_all(&cli_dir).ok();
         std::fs::remove_dir_all(&env_dir).ok();
+    }
+
+    #[test]
+    fn data_paths_tmp_dir_is_under_data_root_and_created() {
+        // 便携化要求：tmp 只能是 `<数据目录>/tmp`，不能是系统临时目录。
+        let root = unique_temp_dir("data-tmp");
+        let paths = DataPaths::from_root(&root);
+        assert_eq!(paths.tmp_dir, root.join(TMP_DIR_NAME));
+        assert_eq!(paths.tmp_dir.parent(), Some(root.as_path()));
+        paths.ensure_dirs().expect("创建数据目录");
+        assert!(
+            paths.tmp_dir.is_dir(),
+            "ensure_dirs 必须创建运行时临时目录 tmp/"
+        );
+
+        // 纯函数推导（不读环境变量/可执行文件路径）结果一致。
+        assert_eq!(runtime_tmp_dir_for_root(&root), paths.tmp_dir);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn runtime_tmp_dir_uses_registered_dir_or_portable_default() {
+        std::env::remove_var(DATA_DIR_ENV);
+        std::env::remove_var(DATA_DIR_ENV_LEGACY);
+
+        // 未注册时：按可执行文件目录/data（或环境变量数据目录）推导，仍以 tmp 结尾。
+        let fallback = runtime_tmp_dir();
+        assert!(
+            fallback.ends_with(TMP_DIR_NAME),
+            "运行时临时目录必须以 tmp 结尾：{fallback:?}"
+        );
+
+        // 注册后固定使用注册值（`--data-dir` 场景），且不被后续注册覆盖。
+        let registered_root = unique_temp_dir("runtime-registered");
+        let registered = runtime_tmp_dir_for_root(&registered_root);
+        assert!(set_runtime_tmp_dir(&registered), "首次注册应生效");
+        assert_eq!(runtime_tmp_dir(), registered);
+        assert!(!set_runtime_tmp_dir(&fallback), "重复注册不应覆盖");
+        assert_eq!(runtime_tmp_dir(), registered);
+        std::fs::remove_dir_all(&registered_root).ok();
     }
 
     #[test]

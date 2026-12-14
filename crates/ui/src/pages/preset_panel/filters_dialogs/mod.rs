@@ -255,6 +255,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
 
     let before = state.preset.clone();
     let session_ffmpeg = session_ffmpeg_path(state);
+    // 便携版：裁剪预览截帧临时目录（`<data>/tmp/crop-preview`，不写系统 TEMP）。
+    let crop_preview_tmp = state.data.tmp_dir.join("crop-preview");
     let mut window_open = true;
     let mut close = false;
 
@@ -280,6 +282,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                     &mut state.preset,
                     &mut close,
                     session_ffmpeg.as_deref(),
+                    &crop_preview_tmp,
                 );
             });
         // 画面区域选择窗口的「完成」在 3FUI 操作栏内（面板_操作栏 Dock=Left），
@@ -490,6 +493,7 @@ fn show_dialog_body(
     preset: &mut PresetV6,
     close: &mut bool,
     session_ffmpeg: Option<&Path>,
+    crop_preview_tmp: &Path,
 ) {
     match kind {
         FilterDialogKind::FrameExtract => frame_extract::show(ui, preset),
@@ -504,7 +508,7 @@ fn show_dialog_body(
         FilterDialogKind::Interlace => interlace::show(ui, preset),
         FilterDialogKind::Flip => flip::show(ui, preset),
         FilterDialogKind::BurnSubtitles => burn_subtitles::show(ui, preset),
-        FilterDialogKind::Crop => crop::show(ui, preset, close, session_ffmpeg),
+        FilterDialogKind::Crop => crop::show(ui, preset, close, session_ffmpeg, crop_preview_tmp),
     }
 }
 
@@ -840,6 +844,8 @@ pub(crate) mod tests_support {
         width: f32,
     ) -> Vec<probe::Entry> {
         let _guard = probe::enable();
+        // 测试辅助（非运行时）：裁剪预览临时目录用系统临时目录即可。
+        let crop_tmp = std::env::temp_dir().join("ffmpegfreeui-rs-dialog-trace-crop");
         let ctx = egui::Context::default();
         crate::theme::Theme::dark().apply(&ctx, 1.0);
         let raw = egui::RawInput {
@@ -853,7 +859,7 @@ pub(crate) mod tests_support {
         let mut output = ctx.run_ui(raw, |ui| {
             ui.set_width(width);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_dialog_body(kind, ui, preset, &mut close, None);
+                show_dialog_body(kind, ui, preset, &mut close, None, &crop_tmp);
             });
         });
         let entries = probe::take();
@@ -1046,10 +1052,12 @@ mod tests {
             egui::pos2(0.0, 0.0),
             egui::vec2(1200.0, 900.0),
         ));
+        // 测试辅助（非运行时）：裁剪预览临时目录用系统临时目录即可。
+        let crop_tmp = std::env::temp_dir().join("ffmpegfreeui-rs-dialog-headless-crop");
         let mut close = false;
         let mut output = ctx.run_ui(raw, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_dialog_body(kind, ui, preset, &mut close, None);
+                show_dialog_body(kind, ui, preset, &mut close, None, &crop_tmp);
             });
         });
         output.textures_delta.clear();

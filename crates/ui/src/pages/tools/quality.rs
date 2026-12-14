@@ -13,13 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::quality::{
     build_vmaf_model_items, is_hdr_transfer, metric_failure_text, parse_time_seconds,
     parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model, QualityCandidate,
     QualityCommand, QualityJob, QualityMetric, QualityResult, VmafModel, VmafModelItem, VmafPool,
 };
 
-use crate::pages::tools::{host, take_dropped_paths};
+use crate::pages::tools::{host, take_dropped_paths, tmp_dir};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -2362,6 +2363,15 @@ fn prepare_vmaf_model(
     }
 }
 
+/// 质量评测中间产物（stats/JSON）目录：`<data>/tmp/tools/quality/run-<run_id>`。
+///
+/// 便携版：运行时临时文件统一落在数据目录的运行时临时区（[`DataPaths::tmp_dir`]），
+/// 不写系统 `%TEMP%`。stats 是中间产物（core 解析后结果写入 `QualityPage.json`），
+/// 目录可随 `<data>/tmp` 的过期清理一并回收。
+fn quality_stats_dir(data: &DataPaths, run_id: u128) -> PathBuf {
+    tmp_dir(data).join("quality").join(format!("run-{run_id}"))
+}
+
 /// 开始一轮评测：验证、探测媒体、AUTO 模型、规划命令、提交宿主。
 fn start_quality_run(
     app: &AppState,
@@ -2469,11 +2479,7 @@ fn start_quality_run(
             note.push_str(&extra);
         }
         page.model_note = note.clone();
-        let stats_dir = app
-            .data
-            .cache_dir
-            .join("tools-quality")
-            .join(format!("run-{}", now_millis()));
+        let stats_dir = quality_stats_dir(&app.data, now_millis());
         std::fs::create_dir_all(&stats_dir)
             .map_err(|error| format!("无法创建质量评测临时目录：{error}"))?;
         let job = QualityJob {
@@ -3014,6 +3020,19 @@ mod tests {
             ),
             Settings::default(),
         )
+    }
+
+    /// 便携版：质量评测 stats 目录在 `<data>/tmp/tools`，不写系统临时目录。
+    #[test]
+    fn quality_stats_dir_is_under_data_tmp_tools() {
+        let data = DataPaths::from_root("/data");
+        let dir = quality_stats_dir(&data, 42);
+        assert!(
+            dir.starts_with(data.tmp_dir.join("tools")),
+            "stats 目录应在 <data>/tmp/tools 下：{}",
+            dir.display()
+        );
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("run-42")));
     }
 
     fn collect_texts(output: &egui::FullOutput) -> Vec<String> {

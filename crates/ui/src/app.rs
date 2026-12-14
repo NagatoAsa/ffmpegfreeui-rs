@@ -28,8 +28,10 @@ use ffmpegfreeui_rs_platform::power::{self, PowerMode};
 
 use crate::background::Background;
 use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
+use crate::pages::queue::QueueUiCommand;
 use crate::screenshot::ScreenshotHarness;
 use crate::state::{AppState, FfmpegPathOverrides, NavEntry, PlatformBackend, PreparedFile};
+use crate::ui_layout::{self, WindowLayout};
 use crate::widgets;
 
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
@@ -477,6 +479,16 @@ struct FfmpegFreeuiRsApp {
     stream_selector_demo_env_warned: bool,
     /// `close_requested` 去重门（logic/ui 两条路径共用）。
     close_gate: CloseRequestGate,
+    /// 启动时读取的窗口几何（`data/ui-layout.json`）：首帧下发一次后置 `None`。
+    layout_restore: Option<WindowLayout>,
+    /// 最近一次落盘的窗口几何（1px 阈值去抖，避免每帧写盘）。
+    layout_saved: Option<WindowLayout>,
+    /// 最近一次窗口几何落盘时间（拖动/缩放过程中限制写盘频率）。
+    layout_saved_at: Option<std::time::Instant>,
+    /// 窗口几何落盘失败是否已提示（只提示一次，避免每帧刷 stderr）。
+    layout_save_failed: bool,
+    /// 是否已尝试安装原生拖放钩子（Windows UIPI；只做一次）。
+    native_drop_installed: bool,
 }
 
 /// 任务失败时把最近若干行日志写到 stderr（journald/终端可回看；UI 日志窗口仍保留全量）。
@@ -912,6 +924,8 @@ impl FfmpegFreeuiRsApp {
         }
         state.capabilities_probing = true;
         let applied_scale = state.scale;
+        // 窗口尺寸/位置持久化：启动时只读一次，首帧下发（截图模式不下发，见 apply_window_layout）。
+        let layout_restore = ui_layout::load(&state.data.root);
         Self {
             state,
             background,
@@ -930,6 +944,11 @@ impl FfmpegFreeuiRsApp {
             stream_selector_demo_allowed,
             stream_selector_demo_env_warned: false,
             close_gate: CloseRequestGate::default(),
+            layout_restore,
+            layout_saved: layout_restore,
+            layout_saved_at: None,
+            layout_save_failed: false,
+            native_drop_installed: false,
         }
     }
 
@@ -1105,20 +1124,39 @@ impl FfmpegFreeuiRsApp {
         }
     }
 
-    /// 处理拖入窗口的文件：追加到「准备文件」列表（页面使用）。
+    /// 处理拖入窗口的文件：按当前页面分流。
+    ///
+    /// - `Page::Queue`：直接把文件加入编码队列并开始（复用准备页「加入编码队列」的
+    ///   [`QueueUiCommand::AddPresetFiles`]；引擎在队列空闲时会立即调度新任务），
+    ///   **不**写入「准备文件」、也**不**弹「已加入准备文件」提示（提示由适配层给出
+    ///   「已添加 N 个任务」）；
+    /// - 其它页面：追加到「准备文件」列表（原行为）。
     ///
     /// 可视化媒体流选择器打开时，拖放归选择器消费（3FUI 选择器绑定窗体/控件拖放）。
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         if self.state.stream_selector.open {
             return;
         }
-        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        if dropped.is_empty() {
+        let mut paths: Vec<PathBuf> = ctx
+            .input(|input| input.raw.dropped_files.clone())
+            .into_iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        // Windows 管理员（High 完整性级别）模式：Explorer 的 WM_DROPFILES 由平台层钩子
+        // 转存到进程内队列（winit 的 OLE 拖放通道被 UIPI 拦截），这里与 raw 事件合并处理。
+        #[cfg(target_os = "windows")]
+        paths.extend(ffmpegfreeui_rs_platform::window_drag::take_dropped_paths());
+        if paths.is_empty() {
+            return;
+        }
+        if self.state.page == crate::state::Page::Queue && self.drop_into_queue(&paths) {
+            // 队列页已直接入队：清掉本帧 raw 拖放事件，避免队列页表格自身的拖放处理
+            // （只在指针位于表格上时触发）再入队一次。
+            ctx.input_mut(|input| input.raw.dropped_files.clear());
             return;
         }
         let mut added = 0usize;
-        for file in dropped {
-            let path = file.path().to_path_buf();
+        for path in paths {
             if self
                 .state
                 .prepared_files
@@ -1143,6 +1181,123 @@ impl FfmpegFreeuiRsApp {
                 ),
             );
         }
+    }
+
+    /// 队列页拖放：用当前参数面板预设直接建任务（= 开始），返回是否已交给队列。
+    ///
+    /// 队列桥未接线（截图/演示环境）时返回 `false`，调用方回退到「准备文件」路径，
+    /// 保证文件不会因为页面处于队列页而丢失。
+    fn drop_into_queue(&mut self, paths: &[PathBuf]) -> bool {
+        let Some(bridge) = crate::pages::queue::bridge() else {
+            return false;
+        };
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        match serde_json::to_string(&self.state.preset) {
+            Ok(preset_json) => bridge.send(QueueUiCommand::AddPresetFiles { paths, preset_json }),
+            // 预设无法序列化时降级为「仅路径」命令（适配层会提示失败原因）。
+            Err(_) => bridge.send(QueueUiCommand::AddFiles { paths }),
+        }
+        true
+    }
+
+    /// 首帧把上次退出时的窗口尺寸/位置下发给 winit（只下发一次，之后尊重用户拖动）。
+    ///
+    /// 截图模式（尺寸由验收矩阵/`FFMPEGFREEUI_RS_SCREENSHOT_SIZE` 决定）与启动即最大化
+    /// 时不覆盖当前几何，避免污染截图基线或覆盖 `--fullscreen` 启动参数。
+    fn apply_window_layout(&mut self, ctx: &egui::Context) {
+        let Some(layout) = self.layout_restore.take() else {
+            return;
+        };
+        if self.state.screenshot.is_some() {
+            return;
+        }
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        if maximized {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            layout.w, layout.h,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+            layout.x, layout.y,
+        )));
+    }
+
+    /// 窗口尺寸/位置变化超过 1px 时落盘 `data/ui-layout.json`（节流 500ms，拖动不刷盘）。
+    ///
+    /// 最小化/被平台隐藏的帧拿不到 `inner_rect`，直接跳过，避免把 0×0 写进布局文件。
+    fn persist_window_layout(&mut self, ctx: &egui::Context) {
+        let (inner, outer) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.inner_rect, viewport.outer_rect)
+        });
+        let Some(inner) = inner else {
+            return;
+        };
+        if !inner.width().is_finite() || !inner.height().is_finite() {
+            return;
+        }
+        let (w, h) = (inner.width(), inner.height());
+        let pos = outer.map(|rect| (rect.min.x, rect.min.y));
+        let current = WindowLayout {
+            w,
+            h,
+            x: pos.map_or(0.0, |(x, _)| x),
+            y: pos.map_or(0.0, |(_, y)| y),
+        };
+        if let Some(saved) = self.layout_saved {
+            let same_size = (saved.w - current.w).abs() < 1.0 && (saved.h - current.h).abs() < 1.0;
+            let same_pos =
+                pos.is_none_or(|(x, y)| (saved.x - x).abs() < 1.0 && (saved.y - y).abs() < 1.0);
+            if same_size && same_pos {
+                return;
+            }
+        }
+        let now = std::time::Instant::now();
+        if self
+            .layout_saved_at
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+        {
+            return;
+        }
+        match ui_layout::save_window(&self.state.data.root, (w, h), pos) {
+            Ok(()) => {
+                self.layout_saved = Some(current);
+                self.layout_saved_at = Some(now);
+            }
+            Err(error) => {
+                if !self.layout_save_failed {
+                    self.layout_save_failed = true;
+                    eprintln!("[ffmpegfreeui-rs][窗口] 保存 ui-layout.json 失败：{error}");
+                }
+            }
+        }
+    }
+
+    /// 主窗口创建后安装 Windows 原生拖放钩子：UIPI 放行 + `WM_DROPFILES` 接收。
+    ///
+    /// UI crate 内 `#![forbid(unsafe_code)]`，Win32 调用放在平台层
+    /// [`ffmpegfreeui_rs_platform::window_drag`]；这里只用安全 API 取 HWND
+    /// （`eframe::Frame` 实现 `HasWindowHandle`，wgpu 后端已由工作区默认特性启用）。
+    fn install_native_drop_hook(&mut self, frame: &eframe::Frame) {
+        if self.native_drop_installed {
+            return;
+        }
+        self.native_drop_installed = true;
+        #[cfg(target_os = "windows")]
+        {
+            use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    ffmpegfreeui_rs_platform::window_drag::install(win32.hwnd.get());
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
     }
 
     /// 应用主题（启动/设置变化/系统主题变化后调用）。
@@ -1597,7 +1752,7 @@ impl eframe::App for FfmpegFreeuiRsApp {
         power::shutdown();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         // 截图模式：首帧把光标停在窗口角落，避免鼠标悬停 tooltip 混入验收截图。
@@ -1608,6 +1763,10 @@ impl eframe::App for FfmpegFreeuiRsApp {
 
         // 先处理窗口关闭请求（取消关闭 + 退出确认），再渲染本帧。
         self.handle_close_request(&ctx);
+
+        // 首帧：恢复上次退出时的窗口尺寸/位置，并安装 Windows 原生拖放钩子（UIPI）。
+        self.apply_window_layout(&ctx);
+        self.install_native_drop_hook(frame);
 
         // 缩放/动画/主题模式/系统主题变化时重新解析并应用主题。
         let desired = crate::theme::Theme::for_mode_ctx(&ctx, self.state.settings.ui.theme);
@@ -1650,6 +1809,9 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // 键盘焦点可见：egui 默认不绘制键盘焦点框，这里在所有浮层之后为当前焦点控件补一个
         // 2px 强调色焦点环（Foreground 层、不参与交互、不抢焦点）。
         crate::widgets::paint_keyboard_focus_ring(&ctx, &self.state.theme);
+
+        // 窗口尺寸/位置持久化：变化超过 1px 才写盘（节流 500ms）。
+        self.persist_window_layout(&ctx);
 
         // 截图模式：渲染稳定后截图并退出；普通模式周期性重绘以接收监控事件。
         if self.screenshot.is_active() {

@@ -21,6 +21,7 @@ pub mod pages;
 pub mod screenshot;
 pub mod state;
 pub mod theme;
+pub mod ui_layout;
 pub mod widgets;
 
 pub use app::{run_app, run_app_with_options, run_app_with_page, run_app_with_session_options};

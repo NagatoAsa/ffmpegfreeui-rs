@@ -844,6 +844,10 @@ pub struct Theme {
     pub table_row_height: f32,
     /// 表格分组行高 40。
     pub table_group_height: f32,
+    /// `table_row_radius`：队列行高亮圆角（选中/悬停卡片）。
+    /// 3FUI 官方截图（1200×700，深色）第一行选中高亮实测：填充 `#363636`，行高 46px，
+    /// 圆角半径按像素覆盖率拟合 ≈ 12px；浅色主题沿用同一几何。
+    pub table_row_radius: u8,
     /// 表格单元格 padding 5。
     pub table_item_padding: f32,
     /// 表格项圆角 10。
@@ -1003,6 +1007,7 @@ impl Theme {
             table_row_height: 40.0,
             table_group_height: 40.0,
             table_item_padding: 5.0,
+            table_row_radius: 12,
             table_item_radius: 10.0,
             checkbox_size: 16.0,
             checkbox_control_height: 32.0,

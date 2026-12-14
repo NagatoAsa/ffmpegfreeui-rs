@@ -427,12 +427,13 @@ struct PreviewTempFile {
 }
 
 impl PreviewTempFile {
-    fn new() -> Self {
+    /// 在 `dir`（便携版为 `<data>/tmp/crop-preview`）中建临时 PNG 路径；目录不存在时先创建。
+    fn new(dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        Self {
-            path: std::env::temp_dir()
-                .join(format!("{TEMP_PREFIX}{}-{id}.png", std::process::id())),
-        }
+        Ok(Self {
+            path: dir.join(format!("{TEMP_PREFIX}{}-{id}.png", std::process::id())),
+        })
     }
 
     fn path(&self) -> &Path {
@@ -451,6 +452,7 @@ fn load_preview(
     source: &Path,
     timestamp: Option<&str>,
     ffmpeg: &Path,
+    temp_dir: &Path,
 ) -> Result<PreviewImage, String> {
     if !source.is_file() {
         return Err(format!("文件不存在：{}", source.display()));
@@ -458,7 +460,8 @@ fn load_preview(
     if let Ok(dynamic) = image::open(source) {
         return Ok(build_preview(dynamic, false));
     }
-    let temp = PreviewTempFile::new();
+    let temp = PreviewTempFile::new(temp_dir)
+        .map_err(|error| format!("无法创建预览临时目录 {}：{error}", temp_dir.display()))?;
     extract_frame(ffmpeg, source, timestamp, temp.path())?;
     let dynamic = image::open(temp.path()).map_err(|error| format!("无法加载预览图像：{error}"))?;
     Ok(build_preview(dynamic, true))
@@ -629,10 +632,10 @@ fn is_image_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 列出临时目录中的预览临时文件（测试断言“不残留”）。
+/// 列出指定临时目录中的预览临时文件（测试断言“不残留”）。
 #[cfg(test)]
-fn temp_preview_files() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+fn temp_preview_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
@@ -685,6 +688,10 @@ struct CropState {
     preview_rect: egui::Rect,
     preview_id: Option<egui::Id>,
     apply_text_pending: bool,
+    /// 预览截帧临时目录（`<data>/tmp/crop-preview`，由 [`show`] 每帧写入）。
+    ///
+    /// 便携版：运行时临时文件只写数据目录，不写系统 `%TEMP%`；预览线程据此建临时 PNG。
+    preview_tmp_dir: PathBuf,
 }
 
 impl Default for CropState {
@@ -706,6 +713,7 @@ impl Default for CropState {
             preview_rect: egui::Rect::NOTHING,
             preview_id: None,
             apply_text_pending: false,
+            preview_tmp_dir: PathBuf::new(),
         }
     }
 }
@@ -884,11 +892,18 @@ fn start_preview(
         || source.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    {
+    let preview_tmp_dir = {
         let mut state = load_state(ctx);
         state.status = Some(format!("正在提取预览：{display}"));
         state.error = None;
+        let dir = state.preview_tmp_dir.clone();
         save_state(ctx, state);
+        dir
+    };
+    // 便携版：预览截帧写 `<data>/tmp/crop-preview`；目录未初始化说明弹窗未经 `show` 正常入口。
+    if preview_tmp_dir.as_os_str().is_empty() {
+        set_error(ctx, "预览临时目录不可用（数据目录未初始化）".to_owned());
+        return;
     }
     let thread_source = source.clone();
     let thread_ctx = ctx.clone();
@@ -897,7 +912,12 @@ fn start_preview(
     let spawn = std::thread::Builder::new()
         .name("ffmpegfreeui-rs-crop-preview".to_owned())
         .spawn(move || {
-            let outcome = load_preview(&thread_source, timestamp.as_deref(), &ffmpeg);
+            let outcome = load_preview(
+                &thread_source,
+                timestamp.as_deref(),
+                &ffmpeg,
+                &preview_tmp_dir,
+            );
             let _ = sender.send(PreviewResult {
                 source: thread_source,
                 outcome,
@@ -998,13 +1018,23 @@ fn apply_center(state: &mut CropState, preset: &mut PresetV6) {
 ///
 /// `session_ffmpeg`：`AppState` 的会话级 ffmpeg 路径（已含 `--ffmpeg`/`--data-dir`/设置解析；
 /// 无会话结果时由 [`preview_ffmpeg`] 回退环境变量/PATH）。
+/// `preview_tmp_dir`：预览截帧临时目录（便携版为 `<data>/tmp/crop-preview`，不写系统 TEMP）。
 pub fn show(
     ui: &mut egui::Ui,
     preset: &mut PresetV6,
     close: &mut bool,
     session_ffmpeg: Option<&Path>,
+    preview_tmp_dir: &Path,
 ) {
     let ctx = ui.ctx().clone();
+    // 先落临时目录：拖放/选择器可能在下方立即启动预览线程，线程从页面状态取目录。
+    {
+        let mut state = load_state(&ctx);
+        if state.preview_tmp_dir.as_path() != preview_tmp_dir {
+            state.preview_tmp_dir = preview_tmp_dir.to_path_buf();
+            save_state(&ctx, state);
+        }
+    }
     poll_preview_job(&ctx);
     if let Some(outcome) = poll_picker(&ctx) {
         handle_picker_outcome(&ctx, outcome, session_ffmpeg);
@@ -1491,6 +1521,20 @@ mod tests {
         render_frame_with_ffmpeg(ctx, preset, input, None);
     }
 
+    /// 测试用裁剪预览临时目录（测试代码允许用系统临时目录；生产路径走 `<data>/tmp`）。
+    fn test_crop_tmp_dir() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-crop-ui-tmp-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("创建测试预览临时目录失败");
+            dir
+        })
+        .clone()
+    }
+
     fn render_frame_with_ffmpeg(
         ctx: &egui::Context,
         preset: &mut PresetV6,
@@ -1498,9 +1542,10 @@ mod tests {
         session_ffmpeg: Option<&Path>,
     ) {
         let mut close = false;
+        let preview_tmp = test_crop_tmp_dir();
         let mut output = ctx.run_ui(input, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show(ui, preset, &mut close, session_ffmpeg);
+                show(ui, preset, &mut close, session_ffmpeg, &preview_tmp);
             });
         });
         output.textures_delta.clear();
@@ -2015,20 +2060,29 @@ mod tests {
             .expect("启动 ffmpeg 失败");
         assert!(status.success(), "应生成测试视频");
 
-        let before = temp_preview_files();
-        let preview = load_preview(&video, Some("0"), &ffmpeg).expect("应截取一帧");
+        let crop_tmp = test_crop_tmp_dir();
+        let before = temp_preview_files(&crop_tmp);
+        let preview = load_preview(&video, Some("0"), &ffmpeg, &crop_tmp).expect("应截取一帧");
         assert_eq!((preview.width, preview.height), (320, 240));
         assert!(preview.via_ffmpeg);
-        assert_eq!(temp_preview_files(), before, "预览临时文件应在使用后删除");
+        assert_eq!(
+            temp_preview_files(&crop_tmp),
+            before,
+            "预览临时文件应在使用后删除"
+        );
 
         let still = dir.join("still.png");
         image::RgbaImage::from_pixel(16, 12, image::Rgba([1, 2, 3, 255]))
             .save(&still)
             .expect("写入图片失败");
-        let direct = load_preview(&still, Some("10"), &ffmpeg).expect("应直接加载图片");
+        let direct = load_preview(&still, Some("10"), &ffmpeg, &crop_tmp).expect("应直接加载图片");
         assert_eq!((direct.width, direct.height), (16, 12));
         assert!(!direct.via_ffmpeg);
-        assert_eq!(temp_preview_files(), before, "图片预览不应产生临时文件");
+        assert_eq!(
+            temp_preview_files(&crop_tmp),
+            before,
+            "图片预览不应产生临时文件"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2080,12 +2134,25 @@ mod tests {
     #[test]
     fn preview_temp_file_is_removed_on_drop() {
         let _guard = lock_temp_tests();
-        let temp = PreviewTempFile::new();
+        let temp = PreviewTempFile::new(&test_crop_tmp_dir()).expect("创建预览临时文件");
         let path = temp.path().to_path_buf();
         std::fs::write(&path, b"temp").expect("写入临时文件失败");
         assert!(path.is_file());
         drop(temp);
         assert!(!path.exists(), "临时预览文件应在守卫释放后删除");
+    }
+
+    /// 便携版：预览临时文件只写在调用方给的目录（生产为 `<data>/tmp/crop-preview`）。
+    #[test]
+    fn preview_temp_file_lives_in_given_directory() {
+        let dir = test_crop_tmp_dir().join("crop-preview-given");
+        let temp = PreviewTempFile::new(&dir).expect("创建预览临时文件");
+        assert!(
+            temp.path().starts_with(&dir),
+            "预览临时文件应在给定目录下：{}",
+            temp.path().display()
+        );
+        drop(temp);
     }
 
     #[test]

@@ -1044,6 +1044,11 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// 自动清理的临时目录（不引入 tempfile 依赖）。
+    ///
+    /// **测试专用**（`#[cfg(test)] mod test_support`，仅被本 crate 的单元测试使用）：
+    /// 因此这里允许用系统临时目录（`std::env::temp_dir()`），不作为便携化对象。
+    /// 运行时临时文件一律走 `crate::cleanup::runtime_temp_dir()`（= `<数据目录>/tmp`，
+    /// 见 `ffmpegfreeui_rs_core::settings::runtime_tmp_dir`）。
     pub(crate) struct TempDir {
         path: PathBuf,
     }
