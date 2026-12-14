@@ -1137,6 +1137,7 @@ impl FfmpegFreeuiRsApp {
         if self.state.stream_selector.open {
             return;
         }
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut paths: Vec<PathBuf> = ctx
             .input(|input| input.raw.dropped_files.clone())
             .into_iter()
