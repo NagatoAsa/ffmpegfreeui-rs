@@ -50,6 +50,18 @@ const NAME_ROW_MIN_WIDTH: f32 = 160.0;
 const NAME_ROW_GAP: f32 = 16.0;
 /// 宽度预算的安全余量（文字 galley 的亚像素取整）。
 const NAME_ROW_SAFETY: f32 = 4.0;
+/// 预设管理滚动内容右侧安全留白（逻辑像素，给面板边界/滚动条槽留呼吸空间）。
+const MANAGER_RIGHT_INSET: f32 = 16.0;
+/// 极窄视口下保证仍有可读内容宽度的最小阈值；不足时自动收缩右留白。
+const MANAGER_MIN_READABLE_WIDTH: f32 = 160.0;
+/// 主区三栏间距（逻辑像素；水平布局已清零 item_spacing，不会重复叠加）。
+const MANAGER_COLUMN_GAP: f32 = 10.0;
+/// 三栏并排的最小栏宽；低于三栏最小总宽时回退为纵向堆叠。
+const MANAGER_MIN_COLUMN_WIDTH: f32 = 180.0;
+
+fn manager_right_inset(available_width: f32) -> f32 {
+    MANAGER_RIGHT_INSET.min((available_width - MANAGER_MIN_READABLE_WIDTH).max(0.0))
+}
 
 /// 3FUI `MCB_预设来源` 三项文案(Designer:418-420)。
 #[must_use]
@@ -253,6 +265,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let mut pending = load_pending(ui);
 
     widgets::page_scroll(ui, "param-manager", |ui| {
+        let viewport = ui.available_size();
+        let inset = manager_right_inset(viewport.x);
+        let content_width = (viewport.x - inset).max(1.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_width, viewport.y.max(1.0)),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(content_width);
+                ui.set_max_width(content_width);
         widgets::inline_title_description(
             ui,
             "预设管理",
@@ -440,50 +461,110 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 主区三栏：预设列表 | 参数总览（只读） | 命令行预览（只读）----
         let available = ui.available_size();
-        let column_width = ((available.x - 24.0) / 3.0).max(220.0);
         let column_height = (available.y - 110.0).max(300.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(column_width, column_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| list_column(ui, state, &store, theme, column_height),
-            );
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(column_width, column_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
-            );
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width().max(column_width), column_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
-            );
-        });
+        let total_gap = MANAGER_COLUMN_GAP * 2.0;
+        let three_columns =
+            available.x >= 3.0 * MANAGER_MIN_COLUMN_WIDTH + total_gap;
+        if three_columns {
+            // 三栏等宽等高；间距只由 MANAGER_COLUMN_GAP 提供（清零父级 item_spacing，
+            // 避免 add_space + 默认 item_spacing 双重叠加把第三栏顶出右界）。
+            let column_width = ((available.x - total_gap) / 3.0).max(1.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| list_column(ui, state, &store, theme, column_height),
+                );
+                ui.add_space(MANAGER_COLUMN_GAP);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
+                );
+                ui.add_space(MANAGER_COLUMN_GAP);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
+                );
+            });
+        } else {
+            // 窄窗口无法容纳三栏时纵向堆叠，各栏占满可用宽并保留相同内容高度。
+            let column_width = ui.available_width().max(1.0);
+            ui.vertical(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| list_column(ui, state, &store, theme, column_height),
+                );
+                ui.add_space(MANAGER_COLUMN_GAP);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
+                );
+                ui.add_space(MANAGER_COLUMN_GAP);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(column_width, column_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
+                );
+            });
+        }
         ui.add_space(10.0);
 
         // ---- 底部行：预设备注（Fill，单行水印）+ 变更备注(3FUI Panel4)----
         widgets::param_flat_card(ui, |ui| {
             let builtin = state.preset_source == PresetSource::Builtin;
             let row_height = theme.row_height;
-            let note_width = (ui.available_width() - 108.0).clamp(160.0, 1200.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    // 内置来源下备注只读（3FUI `更新操作可用状态`）；水印语义见 WATER_NOTE。
+            let row_width = ui.available_width();
+            let gap = 10.0;
+            let note_button_width = button_width_for(ui, "变更备注", theme.font_button);
+            let min_field_width = 120.0;
+            if row_width >= min_field_width + gap + note_button_width {
+                let note_width = (row_width - gap - note_button_width).clamp(120.0, 1200.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_width, row_height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        // 内置来源下备注只读（3FUI `更新操作可用状态`）；水印语义见 WATER_NOTE。
+                        ui.add_enabled_ui(!builtin, |ui| {
+                            widgets::text_field(
+                                ui,
+                                "preset-note",
+                                &mut state.preset.preset_note,
+                                WATER_NOTE,
+                                note_width,
+                            );
+                        });
+                        ui.add_space(gap);
+                        let note = ui
+                            .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
+                            .inner;
+                        let note = button_tooltip(
+                            note,
+                            "把备注写回选中的用户/社区预设文件",
+                            "内置预设只读：切换到“用户自定义”后可修改备注",
+                        );
+                        if note.clicked() {
+                            update_note(state, ui, &store);
+                        }
+                    },
+                );
+            } else {
+                ui.vertical(|ui| {
                     ui.add_enabled_ui(!builtin, |ui| {
                         widgets::text_field(
                             ui,
                             "preset-note",
                             &mut state.preset.preset_note,
                             WATER_NOTE,
-                            note_width,
+                            row_width.max(48.0),
                         );
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     let note = ui
                         .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
                         .inner;
@@ -495,9 +576,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     if note.clicked() {
                         update_note(state, ui, &store);
                     }
-                },
-            );
+                });
+            }
         });
+            },
+        );
     });
 }
 
@@ -734,7 +817,7 @@ fn command_preview_card(
                 widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
                 return;
             }
-            let wrap_width = (ui.available_width() - 8.0).max(240.0);
+            let wrap_width = (ui.available_width() - 8.0).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt("preset-command-preview")
                 .auto_shrink([false, false])
@@ -2259,5 +2342,210 @@ mod tests {
         let content =
             std::fs::read_to_string(store.order_file()).expect("应写入 .preset-order.txt");
         assert_eq!(content.trim(), "乙.json\n甲.json");
+    }
+
+    fn render_manager_shell(
+        theme: Theme,
+        width: f32,
+        height: f32,
+        tag: &str,
+        configure: impl FnOnce(&mut AppState),
+    ) -> egui::FullOutput {
+        use crate::state::{Page, ParamPage};
+        let mut state = test_state(&format!("shell-{tag}-{width}-{height}"));
+        state.page = Page::ParameterPanel;
+        state.param_page = ParamPage::Manager;
+        state.theme = theme;
+        configure(&mut state);
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        let mut output = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                egui::Panel::top("manager-test-titlebar")
+                    .exact_size(42.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::Panel::left("manager-test-sidebar")
+                    .exact_size(200.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::ZERO))
+                    .show(ui, |ui| {
+                        crate::pages::render_page(state.page, &mut state, ui, &cmd_tx);
+                    });
+            });
+            frame.textures_delta.clear();
+            output = Some(frame);
+        }
+        output.expect("manager shell should render two frames")
+    }
+
+    #[derive(Default)]
+    struct ManagerRightGeometry {
+        content_right: f32,
+        card_rects: Vec<egui::Rect>,
+    }
+
+    fn manager_right_geometry(
+        output: &egui::FullOutput,
+        theme: &Theme,
+        width: f32,
+    ) -> ManagerRightGeometry {
+        fn walk(shape: &egui::Shape, theme: &Theme, width: f32, out: &mut ManagerRightGeometry) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    if rect.left() >= 410.0 && rect.top() >= 42.0 {
+                        out.content_right = out.content_right.max(rect.right());
+                    }
+                }
+                egui::Shape::Rect(rect_shape) => {
+                    let rect = rect_shape.rect;
+                    let fill = rect_shape.fill;
+                    if fill.a() == 0 {
+                        return;
+                    }
+                    let is_scrollbar = rect.width() <= theme.scrollbar_width + 2.0
+                        && rect.height() >= 20.0
+                        && rect.left() >= width - 20.0 - theme.scrollbar_width - 12.0;
+                    if is_scrollbar {
+                        return;
+                    }
+                    if rect.left() >= 410.0 && rect.top() >= 42.0 {
+                        out.content_right = out.content_right.max(rect.right());
+                    }
+                    if fill == theme.list_surface
+                        && rect.left() >= 420.0
+                        && rect.width() > 120.0
+                        && rect.height() > 150.0
+                    {
+                        out.card_rects.push(rect);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, theme, width, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = ManagerRightGeometry::default();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, theme, width, &mut out);
+        }
+        out
+    }
+
+    /// 回归（用户追加）：预设管理内容右侧保留 16px 安全区；宽窗三栏等宽等高且
+    /// 不再因间距重复叠加顶出右界；按钮/空态/预览内容都留在右安全区内；窄窗纵向堆叠。
+    #[test]
+    fn manager_content_keeps_right_safe_gutter_and_equal_columns() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (width, height) in [(1200.0_f32, 700.0_f32), (1184.0, 661.0)] {
+                let output = render_manager_shell(theme, width, height, "empty", |_| {});
+                let geometry = manager_right_geometry(&output, &theme, width);
+                let limit = width - 20.0 - MANAGER_RIGHT_INSET;
+                assert!(
+                    geometry.content_right <= limit + 0.75,
+                    "预设管理内容右缘 {} 应距面板右界至少 {MANAGER_RIGHT_INSET}px（上限 {limit}，{width}×{height} light={}）",
+                    geometry.content_right,
+                    theme.is_light()
+                );
+                assert_eq!(
+                    geometry.card_rects.len(),
+                    3,
+                    "空用户来源应渲染三栏壳（{width}×{height} light={}）：{:?}",
+                    theme.is_light(),
+                    geometry.card_rects
+                );
+                let cards = &geometry.card_rects;
+                for card in cards {
+                    assert!((card.top() - cards[0].top()).abs() <= 1.0, "三栏应顶部对齐");
+                    assert!(
+                        (card.width() - cards[0].width()).abs() <= 1.0,
+                        "三栏应等宽：{:?}",
+                        cards
+                    );
+                    assert!(
+                        (card.height() - cards[0].height()).abs() <= 1.0,
+                        "三栏应等高：{:?}",
+                        cards
+                    );
+                    assert!(card.right() <= limit + 0.75, "栏体超出右安全区：{card:?}");
+                }
+                assert!(cards[0].left() < cards[1].left() && cards[1].left() < cards[2].left());
+                for button in ["保存新预设", "重置整个面板", "变更名称", "变更备注"]
+                {
+                    let texts = collect_text_rects(&output);
+                    let (_, rect) = texts
+                        .iter()
+                        .find(|(text, _)| text == button)
+                        .unwrap_or_else(|| panic!("缺少按钮「{button}」"));
+                    assert!(
+                        rect.right() <= limit + 0.75,
+                        "按钮「{button}」超出右安全区：{rect:?}"
+                    );
+                }
+            }
+        }
+
+        // 窄窗：三栏无法并排时纵向堆叠，宽度收缩且所有内容仍留在右安全区内。
+        let narrow_width = 1024.0;
+        let narrow = render_manager_shell(Theme::dark(), narrow_width, 640.0, "narrow", |_| {});
+        let geometry = manager_right_geometry(&narrow, &Theme::dark(), narrow_width);
+        let limit = narrow_width - 20.0 - MANAGER_RIGHT_INSET;
+        assert!(
+            geometry.content_right <= limit + 0.75,
+            "窄窗内容右缘 {} 超出安全区上限 {limit}；栏={:?}",
+            geometry.content_right,
+            geometry.card_rects
+        );
+        assert!(
+            geometry.card_rects.len() >= 2,
+            "窄窗至少应渲染前两栏纵向堆叠：{:?}",
+            geometry.card_rects
+        );
+        for pair in geometry.card_rects.windows(2) {
+            assert!(
+                pair[1].top() > pair[0].top(),
+                "窄窗三栏应纵向堆叠：{:?}",
+                geometry.card_rects
+            );
+            assert!((pair[1].width() - pair[0].width()).abs() <= 1.0);
+        }
+        assert_eq!(manager_right_inset(160.0), 0.0);
+
+        // 有列表与预览内容（内置来源 + 选中首项）时，三栏内部文本/命令也守右安全区。
+        let first_builtin = builtin_entries(1)
+            .into_iter()
+            .next()
+            .expect("应有内置预设")
+            .name;
+        let populated = render_manager_shell(Theme::dark(), 1200.0, 700.0, "preview", |state| {
+            state.preset_source = PresetSource::Builtin;
+            state.preset_list_dirty = true;
+            state.selected_preset_name = Some(first_builtin);
+        });
+        let geometry = manager_right_geometry(&populated, &Theme::dark(), 1200.0);
+        assert!(
+            geometry.content_right <= 1200.0 - 20.0 - MANAGER_RIGHT_INSET + 0.75,
+            "预览内容超出右安全区：{}",
+            geometry.content_right
+        );
+        assert_eq!(geometry.card_rects.len(), 3, "{:?}", geometry.card_rects);
     }
 }

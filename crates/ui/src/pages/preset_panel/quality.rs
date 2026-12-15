@@ -81,6 +81,14 @@ const QUALITY_WHEEL_STEP_POINTS: f32 = 50.0;
 const QUALITY_WHEEL_STEP_EPSILON: f32 = 0.002;
 /// 质量值微调上限（质量参数为非负整数刻度）。
 const QUALITY_WHEEL_MAX: i64 = 10_000_000;
+/// 质量页滚动内容到滚动条槽之间的安全留白（逻辑像素）。
+const QUALITY_RIGHT_INSET: f32 = 16.0;
+/// 极窄视口下保证仍有可读内容宽度的最小阈值；不足时自动收缩右留白。
+const QUALITY_MIN_READABLE_WIDTH: f32 = 160.0;
+
+fn quality_right_inset(available_width: f32) -> f32 {
+    QUALITY_RIGHT_INSET.min((available_width - QUALITY_MIN_READABLE_WIDTH).max(0.0))
+}
 
 /// 控制方式 ⓘ 说明（新语义）：编码器 rc 支持与二次编码限制。
 const TOOLTIP_QUALITY_MODE: &str = "只有编码器支持对应的码率控制方式时，命令里才会出现相应质量参数。二次编码（TPE）仅支持 x264 / x265 / aom-av1，其他编码器请使用恒定质量类方式。";
@@ -345,324 +353,337 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     widgets::page_scroll(ui, "param-quality", |ui| {
-        // ---- 全局质量控制 / 质量参数（3FUI HCL_全局质量控制 / HCL_质量 / Panel2）----
-        widgets::param_flat_card(ui, |ui| {
-            inline_text::heading_toned(
-                ui,
-                "全局质量控制",
-                QUALITY_HEADING_NOTE,
-                inline_text::named(&theme, NamedAccent::Goldenrod),
-            );
-            ui.add_space(4.0);
-            // 质量说明（CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
-            let quality_note = inline_text::rich_line(
-                ui,
-                vec![
-                    Piece::body("CPU 编码首选 ", theme.text_secondary, &theme),
-                    Piece::body(
-                        "CRF",
-                        inline_text::named(&theme, NamedAccent::Gainsboro),
-                        &theme,
-                    ),
-                    Piece::body(" 对应 ", theme.text_secondary, &theme),
-                    Piece::code("-crf", theme.text_secondary, &theme),
-                    Piece::body("；GPU 编码首选 ", theme.text_secondary, &theme),
-                    Piece::body(
-                        "VBR",
-                        inline_text::named(&theme, NamedAccent::Gainsboro),
-                        &theme,
-                    ),
-                    Piece::body("\n", theme.text_secondary, &theme),
-                    Piece::body(
-                        "NVIDIA",
-                        inline_text::named(&theme, NamedAccent::YellowGreen),
-                        &theme,
-                    ),
-                    Piece::body(" 使用专属 ", theme.text_secondary, &theme),
-                    Piece::code("-cq", theme.text_secondary, &theme),
-                    Piece::body("；", theme.text_secondary, &theme),
-                    Piece::body(
-                        "Intel",
-                        inline_text::named(&theme, NamedAccent::CornflowerBlue),
-                        &theme,
-                    ),
-                    Piece::body(" 使用 ", theme.text_secondary, &theme),
-                    Piece::code("-global_quality", theme.text_secondary, &theme),
-                    Piece::body("；", theme.text_secondary, &theme),
-                    Piece::body(
-                        "AMD",
-                        inline_text::named(&theme, NamedAccent::IndianRed),
-                        &theme,
-                    ),
-                    Piece::body(" CQP 使用进阶 ", theme.text_secondary, &theme),
-                    Piece::code("-qp_i", theme.text_secondary, &theme),
-                    Piece::body(" / ", theme.text_secondary, &theme),
-                    Piece::code("-qp_p", theme.text_secondary, &theme),
-                ],
-            );
-            quality_note.on_hover_text(TOOLTIP_QUALITY_NOTE);
-            widgets::info_icon(ui, TOOLTIP_QUALITY_NOTE);
-            ui.add_space(6.0);
-
-            // 3FUI `ModernComboBox.PrefixText`：控制方式 / 质量参数名是控件内
-            // Orange 前缀，不再用外部灰色标签占用额外宽度。
-            let current_mode = mode_index(state.preset.video_quality_control_mode);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
-                let mut selected_label = QUALITY_MODE_LABELS[current_mode].to_owned();
-                if prefixed_field::prefixed_select(
-                    ui,
-                    "quality-mode",
-                    LABEL_QUALITY_MODE,
-                    inline_text::named(&theme, NamedAccent::Orange),
-                    &mut selected_label,
-                    &QUALITY_MODE_LABELS,
-                    350.0,
-                    Some(QUALITY_MODE_WATER),
-                )
-                .changed()
-                    && let Some(selected_mode) = QUALITY_MODE_LABELS
-                        .iter()
-                        .position(|label| *label == selected_label)
-                {
-                    let mode = mode_from_index(selected_mode);
-                    state.preset.video_quality_control_mode = mode;
-                    apply_quality_mode(state, mode, amf);
-                    state.preset_modified = true;
-                    state.info(format!(
-                        "质量控制方式：{}",
-                        QUALITY_MODE_LABELS[selected_mode]
-                    ));
-                }
-                widgets::info_icon(ui, TOOLTIP_QUALITY_MODE);
-            });
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
-                // 质量参数名（≤240）→ 质量值(100)→ ⓘ 同一行；窄窗口按可用宽度
-                // 收缩参数名/质量值，避免卡片内容溢出。
-                let available = ui.available_width();
-                let value_label_width = 44.0;
-                let icon_width = 22.0;
-                let spacing = widgets::FORM_LABEL_GAP;
-                let gaps = spacing * 3.0;
-                let value_width =
-                    100.0_f32.min((available - value_label_width - icon_width - gaps).max(60.0));
-                let param_width = 240.0_f32.min(
-                    (available - value_label_width - value_width - icon_width - gaps).max(120.0),
-                );
-                let mut display = video_param_display(&state.preset.video_quality_param_name);
-                let options: Vec<String> = VIDEO_QUALITY_PARAM_OPTIONS
-                    .iter()
-                    .map(|value| (*value).to_owned())
-                    .collect();
-                if prefixed_field::prefixed_editable(
-                    ui,
-                    "video-quality-param-name",
-                    LABEL_QUALITY_PARAM,
-                    inline_text::named(&theme, NamedAccent::Orange),
-                    &mut display,
-                    &options,
-                    param_width,
-                    QUALITY_PARAM_WATER,
-                )
-                .changed()
-                {
-                    state.preset.video_quality_param_name = video_param_store(&display);
-                    state.preset_modified = true;
-                }
-                ui.label(
-                    egui::RichText::new(LABEL_QUALITY_VALUE)
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                let value_response = widgets::text_field(
-                    ui,
-                    "video-quality-value",
-                    &mut state.preset.video_quality_value,
-                    QUALITY_VALUE_WATER,
-                    value_width,
-                );
-                if quality_value_wheel(
-                    ui,
-                    &value_response,
-                    &mut state.preset.video_quality_value,
-                    "video-quality-value",
-                ) {
-                    state.preset_modified = true;
-                }
-                widgets::info_icon(ui, TOOLTIP_QUALITY_VALUE);
-            });
-        });
-        ui.add_space(10.0);
-
-        // ---- 比特率（结构不变；说明文案中性化）----
-        widgets::param_flat_card(ui, |ui| {
-            let bitrate_note = inline_text::heading_toned(
-                ui,
-                "比特率",
-                BITRATE_HEADING_NOTE,
-                theme.text_description,
-            );
-            bitrate_note.on_hover_text(TOOLTIP_BITRATE);
-            inline_text::rich_line(
-                ui,
-                vec![
-                    Piece::body("注意带上单位，推荐使用 ", theme.text_secondary, &theme),
-                    Piece::body(
-                        "k",
-                        inline_text::named(&theme, NamedAccent::Gainsboro),
-                        &theme,
-                    ),
-                    Piece::body(
-                        "（kbps），例如 5000k，其他还有 ",
-                        theme.text_secondary,
-                        &theme,
-                    ),
-                    Piece::body(
-                        "M",
-                        inline_text::named(&theme, NamedAccent::Gainsboro),
-                        &theme,
-                    ),
-                    Piece::body("（mbps，可能要大写）", theme.text_secondary, &theme),
-                ],
-            );
-            ui.add_space(4.0);
-            // 3FUI `Panel4`（标签行，列宽 130/130/130/120）与 `Panel1`（输入行，输入框 120，
-            // 列位 0/130/260/390）两行四列对齐；不用四个「标签左、输入右」的整行。
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.set_min_height(30.0);
-                for (label, _param, width) in BITRATE_COLUMNS {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 30.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(width);
-                            let response = ui.add(egui::Label::new(label).truncate());
-                            if label == "基础比特率" {
-                                response.on_hover_text(TOOLTIP_BASE_BITRATE);
-                            }
-                        },
+        let viewport = ui.available_size();
+        let inset = quality_right_inset(viewport.x);
+        let content_width = (viewport.x - inset).max(1.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_width, viewport.y.max(1.0)),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(content_width);
+                ui.set_max_width(content_width);
+                // ---- 全局质量控制 / 质量参数（3FUI HCL_全局质量控制 / HCL_质量 / Panel2）----
+                widgets::param_flat_card(ui, |ui| {
+                    inline_text::heading_toned(
+                        ui,
+                        "全局质量控制",
+                        QUALITY_HEADING_NOTE,
+                        inline_text::named(&theme, NamedAccent::Goldenrod),
                     );
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.set_min_height(theme.row_height);
-                for (label, param, width) in BITRATE_COLUMNS {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, theme.row_height),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(width);
-                            let field = match label {
-                                "基础比特率" => &mut state.preset.video_bitrate_base,
-                                "最低比特率" => &mut state.preset.video_bitrate_min,
-                                "最高比特率" => &mut state.preset.video_bitrate_max,
-                                _ => &mut state.preset.video_bitrate_buffer,
-                            };
-                            widgets::text_field(
-                                ui,
-                                ("bitrate-field", label),
-                                field,
-                                param,
-                                BITRATE_INPUT_WIDTH,
+                    ui.add_space(4.0);
+                    // 质量说明（CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
+                    let quality_note = inline_text::rich_line(
+                        ui,
+                        vec![
+                            Piece::body("CPU 编码首选 ", theme.text_secondary, &theme),
+                            Piece::body(
+                                "CRF",
+                                inline_text::named(&theme, NamedAccent::Gainsboro),
+                                &theme,
+                            ),
+                            Piece::body(" 对应 ", theme.text_secondary, &theme),
+                            Piece::code("-crf", theme.text_secondary, &theme),
+                            Piece::body("；GPU 编码首选 ", theme.text_secondary, &theme),
+                            Piece::body(
+                                "VBR",
+                                inline_text::named(&theme, NamedAccent::Gainsboro),
+                                &theme,
+                            ),
+                            Piece::body("\n", theme.text_secondary, &theme),
+                            Piece::body(
+                                "NVIDIA",
+                                inline_text::named(&theme, NamedAccent::YellowGreen),
+                                &theme,
+                            ),
+                            Piece::body(" 使用专属 ", theme.text_secondary, &theme),
+                            Piece::code("-cq", theme.text_secondary, &theme),
+                            Piece::body("；", theme.text_secondary, &theme),
+                            Piece::body(
+                                "Intel",
+                                inline_text::named(&theme, NamedAccent::CornflowerBlue),
+                                &theme,
+                            ),
+                            Piece::body(" 使用 ", theme.text_secondary, &theme),
+                            Piece::code("-global_quality", theme.text_secondary, &theme),
+                            Piece::body("；", theme.text_secondary, &theme),
+                            Piece::body(
+                                "AMD",
+                                inline_text::named(&theme, NamedAccent::IndianRed),
+                                &theme,
+                            ),
+                            Piece::body(" CQP 使用进阶 ", theme.text_secondary, &theme),
+                            Piece::code("-qp_i", theme.text_secondary, &theme),
+                            Piece::body(" / ", theme.text_secondary, &theme),
+                            Piece::code("-qp_p", theme.text_secondary, &theme),
+                        ],
+                    );
+                    quality_note.on_hover_text(TOOLTIP_QUALITY_NOTE);
+                    widgets::info_icon(ui, TOOLTIP_QUALITY_NOTE);
+                    ui.add_space(6.0);
+
+                    // 3FUI `ModernComboBox.PrefixText`：控制方式 / 质量参数名是控件内
+                    // Orange 前缀，不再用外部灰色标签占用额外宽度。
+                    let current_mode = mode_index(state.preset.video_quality_control_mode);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+                        let mut selected_label = QUALITY_MODE_LABELS[current_mode].to_owned();
+                        if prefixed_field::prefixed_select(
+                            ui,
+                            "quality-mode",
+                            LABEL_QUALITY_MODE,
+                            inline_text::named(&theme, NamedAccent::Orange),
+                            &mut selected_label,
+                            &QUALITY_MODE_LABELS,
+                            350.0,
+                            Some(QUALITY_MODE_WATER),
+                        )
+                        .changed()
+                            && let Some(selected_mode) = QUALITY_MODE_LABELS
+                                .iter()
+                                .position(|label| *label == selected_label)
+                        {
+                            let mode = mode_from_index(selected_mode);
+                            state.preset.video_quality_control_mode = mode;
+                            apply_quality_mode(state, mode, amf);
+                            state.preset_modified = true;
+                            state.info(format!(
+                                "质量控制方式：{}",
+                                QUALITY_MODE_LABELS[selected_mode]
+                            ));
+                        }
+                        widgets::info_icon(ui, TOOLTIP_QUALITY_MODE);
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+                        // 质量参数名（≤240）→ 质量值(100)→ ⓘ 同一行；窄窗口按可用宽度
+                        // 收缩参数名/质量值，避免卡片内容溢出。
+                        let available = ui.available_width();
+                        let value_label_width = 44.0;
+                        let icon_width = 22.0;
+                        let spacing = widgets::FORM_LABEL_GAP;
+                        let gaps = spacing * 3.0;
+                        let value_width = 100.0_f32
+                            .min((available - value_label_width - icon_width - gaps).max(60.0));
+                        let param_width = 240.0_f32.min(
+                            (available - value_label_width - value_width - icon_width - gaps)
+                                .max(120.0),
+                        );
+                        let mut display =
+                            video_param_display(&state.preset.video_quality_param_name);
+                        let options: Vec<String> = VIDEO_QUALITY_PARAM_OPTIONS
+                            .iter()
+                            .map(|value| (*value).to_owned())
+                            .collect();
+                        if prefixed_field::prefixed_editable(
+                            ui,
+                            "video-quality-param-name",
+                            LABEL_QUALITY_PARAM,
+                            inline_text::named(&theme, NamedAccent::Orange),
+                            &mut display,
+                            &options,
+                            param_width,
+                            QUALITY_PARAM_WATER,
+                        )
+                        .changed()
+                        {
+                            state.preset.video_quality_param_name = video_param_store(&display);
+                            state.preset_modified = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(LABEL_QUALITY_VALUE)
+                                .size(theme.font_small)
+                                .color(theme.text_secondary),
+                        );
+                        let value_response = widgets::text_field(
+                            ui,
+                            "video-quality-value",
+                            &mut state.preset.video_quality_value,
+                            QUALITY_VALUE_WATER,
+                            value_width,
+                        );
+                        if quality_value_wheel(
+                            ui,
+                            &value_response,
+                            &mut state.preset.video_quality_value,
+                            "video-quality-value",
+                        ) {
+                            state.preset_modified = true;
+                        }
+                        widgets::info_icon(ui, TOOLTIP_QUALITY_VALUE);
+                    });
+                });
+                ui.add_space(10.0);
+
+                // ---- 比特率（结构不变；说明文案中性化）----
+                widgets::param_flat_card(ui, |ui| {
+                    let bitrate_note = inline_text::heading_toned(
+                        ui,
+                        "比特率",
+                        BITRATE_HEADING_NOTE,
+                        theme.text_description,
+                    );
+                    bitrate_note.on_hover_text(TOOLTIP_BITRATE);
+                    inline_text::rich_line(
+                        ui,
+                        vec![
+                            Piece::body("注意带上单位，推荐使用 ", theme.text_secondary, &theme),
+                            Piece::body(
+                                "k",
+                                inline_text::named(&theme, NamedAccent::Gainsboro),
+                                &theme,
+                            ),
+                            Piece::body(
+                                "（kbps），例如 5000k，其他还有 ",
+                                theme.text_secondary,
+                                &theme,
+                            ),
+                            Piece::body(
+                                "M",
+                                inline_text::named(&theme, NamedAccent::Gainsboro),
+                                &theme,
+                            ),
+                            Piece::body("（mbps，可能要大写）", theme.text_secondary, &theme),
+                        ],
+                    );
+                    ui.add_space(4.0);
+                    // 3FUI `Panel4`（标签行，列宽 130/130/130/120）与 `Panel1`（输入行，输入框 120，
+                    // 列位 0/130/260/390）两行四列对齐；不用四个「标签左、输入右」的整行。
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.set_min_height(30.0);
+                        for (label, _param, width) in BITRATE_COLUMNS {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, 30.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(width);
+                                    let response = ui.add(egui::Label::new(label).truncate());
+                                    if label == "基础比特率" {
+                                        response.on_hover_text(TOOLTIP_BASE_BITRATE);
+                                    }
+                                },
                             );
-                        },
-                    );
-                }
-            });
-        });
-        ui.add_space(10.0);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.set_min_height(theme.row_height);
+                        for (label, param, width) in BITRATE_COLUMNS {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, theme.row_height),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(width);
+                                    let field = match label {
+                                        "基础比特率" => &mut state.preset.video_bitrate_base,
+                                        "最低比特率" => &mut state.preset.video_bitrate_min,
+                                        "最高比特率" => &mut state.preset.video_bitrate_max,
+                                        _ => &mut state.preset.video_bitrate_buffer,
+                                    };
+                                    widgets::text_field(
+                                        ui,
+                                        ("bitrate-field", label),
+                                        field,
+                                        param,
+                                        BITRATE_INPUT_WIDTH,
+                                    );
+                                },
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
 
-        // ---- 进阶质量控制（结构不变；预制条目按参数语义保留）----
-        widgets::param_flat_card(ui, |ui| {
-            inline_text::heading_toned(
-                ui,
-                "进阶质量控制",
-                ADVANCED_HEADING_NOTE,
-                theme.text_description,
-            );
-            ui.add_space(4.0);
-            let editor_id = egui::Id::unique("video-quality-advanced-editor");
-            let mut pending_insert: Option<&'static str> = None;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
-                ui.menu_button("插入预制条目", |ui| {
-                    ui.set_min_width(360.0);
-                    for entry in ADVANCED_ENTRIES {
-                        match entry {
-                            AdvancedEntry::Description(text) => {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Label::new(
-                                        egui::RichText::new(*text)
-                                            .size(theme.font_small)
-                                            .color(theme.text_weak),
-                                    ),
-                                );
-                            }
-                            AdvancedEntry::Separator => {
-                                ui.separator();
-                            }
-                            AdvancedEntry::Item { label, insert } => {
-                                if ui.button(*label).clicked() {
-                                    pending_insert = Some(*insert);
-                                    ui.close();
+                // ---- 进阶质量控制（结构不变；预制条目按参数语义保留）----
+                widgets::param_flat_card(ui, |ui| {
+                    inline_text::heading_toned(
+                        ui,
+                        "进阶质量控制",
+                        ADVANCED_HEADING_NOTE,
+                        theme.text_description,
+                    );
+                    ui.add_space(4.0);
+                    let editor_id = egui::Id::unique("video-quality-advanced-editor");
+                    let mut pending_insert: Option<&'static str> = None;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+                        ui.menu_button("插入预制条目", |ui| {
+                            ui.set_min_width(360.0);
+                            for entry in ADVANCED_ENTRIES {
+                                match entry {
+                                    AdvancedEntry::Description(text) => {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Label::new(
+                                                egui::RichText::new(*text)
+                                                    .size(theme.font_small)
+                                                    .color(theme.text_weak),
+                                            ),
+                                        );
+                                    }
+                                    AdvancedEntry::Separator => {
+                                        ui.separator();
+                                    }
+                                    AdvancedEntry::Item { label, insert } => {
+                                        if ui.button(*label).clicked() {
+                                            pending_insert = Some(*insert);
+                                            ui.close();
+                                        }
+                                    }
                                 }
                             }
-                        }
+                        });
+                        inline_text::rich_line(
+                            ui,
+                            vec![
+                                Piece::body("可自由安排换行，注意", theme.text_secondary, &theme),
+                                Piece::body(
+                                    "参数和值之间",
+                                    inline_text::named(&theme, NamedAccent::MediumPurple),
+                                    &theme,
+                                ),
+                                Piece::body("以及", theme.text_secondary, &theme),
+                                Piece::body(
+                                    "参数与参数之间",
+                                    inline_text::named(&theme, NamedAccent::MediumPurple),
+                                    &theme,
+                                ),
+                                Piece::body("的空格即可", theme.text_secondary, &theme),
+                            ],
+                        );
+                    });
+                    // 在光标处插入（3FUI 行为）；没有光标记录时追加到末尾。
+                    if let Some(insert) = pending_insert {
+                        insert_advanced_param(ui.ctx(), state, editor_id, insert);
                     }
-                });
-                inline_text::rich_line(
-                    ui,
-                    vec![
-                        Piece::body("可自由安排换行，注意", theme.text_secondary, &theme),
-                        Piece::body(
-                            "参数和值之间",
-                            inline_text::named(&theme, NamedAccent::MediumPurple),
-                            &theme,
-                        ),
-                        Piece::body("以及", theme.text_secondary, &theme),
-                        Piece::body(
-                            "参数与参数之间",
-                            inline_text::named(&theme, NamedAccent::MediumPurple),
-                            &theme,
-                        ),
-                        Piece::body("的空格即可", theme.text_secondary, &theme),
-                    ],
-                );
-            });
-            // 在光标处插入（3FUI 行为）；没有光标记录时追加到末尾。
-            if let Some(insert) = pending_insert {
-                insert_advanced_param(ui.ctx(), state, editor_id, insert);
-            }
-            ui.add_space(4.0);
-            let before_text = state.preset.video_quality_advanced_params.clone();
-            let mut text = before_text.clone();
-            let output = super::code_editor(
-                ui,
-                editor_id,
-                &mut text,
-                15,
-                "如果要写滤镜，请用滤镜排序功能，现在强制使用滤镜图，单独写必报错",
-                None,
-            );
-            if text != before_text {
-                state.preset.video_quality_advanced_params = text;
-                state.preset_modified = true;
-            }
-            if let Some(range) = output.cursor_range {
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::unique("video-quality-advanced-cursor"),
-                        range.primary.index,
+                    ui.add_space(4.0);
+                    let before_text = state.preset.video_quality_advanced_params.clone();
+                    let mut text = before_text.clone();
+                    let output = super::code_editor(
+                        ui,
+                        editor_id,
+                        &mut text,
+                        15,
+                        "如果要写滤镜，请用滤镜排序功能，现在强制使用滤镜图，单独写必报错",
+                        None,
                     );
+                    if text != before_text {
+                        state.preset.video_quality_advanced_params = text;
+                        state.preset_modified = true;
+                    }
+                    if let Some(range) = output.cursor_range {
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::unique("video-quality-advanced-cursor"),
+                                range.primary.index,
+                            );
+                        });
+                    }
+                    apply_pending_advanced_cursor(ui.ctx(), output.response.id);
                 });
-            }
-            apply_pending_advanced_cursor(ui.ctx(), output.response.id);
-        });
+            },
+        );
     });
 }
 
@@ -1460,6 +1481,159 @@ mod tests {
                 row_left.abs() <= 0.5,
                 "换行后各行应保持左轴对齐，实际 {row_left}"
             );
+        }
+    }
+
+    fn render_quality_shell(
+        theme: crate::theme::Theme,
+        width: f32,
+        height: f32,
+    ) -> egui::FullOutput {
+        use crate::state::{Page, ParamPage};
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-quality-shell-{}-{width}-{height}-{}",
+                std::process::id(),
+                theme.is_light()
+            ))),
+            Settings::default(),
+        );
+        state.page = Page::ParameterPanel;
+        state.param_page = ParamPage::Quality;
+        state.theme = theme;
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        let mut output = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                egui::Panel::top("quality-test-titlebar")
+                    .exact_size(42.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::Panel::left("quality-test-sidebar")
+                    .exact_size(200.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::ZERO))
+                    .show(ui, |ui| {
+                        crate::pages::render_page(state.page, &mut state, ui, &cmd_tx);
+                    });
+            });
+            frame.textures_delta.clear();
+            output = Some(frame);
+        }
+        output.expect("quality shell should render two frames")
+    }
+
+    #[derive(Default)]
+    struct QualityRightGeometry {
+        /// 内容（文本 + 非滚动条矩形）最右边缘。
+        content_right: f32,
+        /// 主滚动条槽内检测到的轨道/滑块矩形。
+        scrollbar_rects: Vec<egui::Rect>,
+    }
+
+    fn quality_right_geometry(
+        output: &egui::FullOutput,
+        theme: &crate::theme::Theme,
+        window_width: f32,
+    ) -> QualityRightGeometry {
+        fn walk(
+            shape: &egui::Shape,
+            theme: &crate::theme::Theme,
+            window_width: f32,
+            out: &mut QualityRightGeometry,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    if rect.left() >= 410.0 && rect.top() >= 42.0 {
+                        out.content_right = out.content_right.max(rect.right());
+                    }
+                }
+                egui::Shape::Rect(rect_shape) => {
+                    let rect = rect_shape.rect;
+                    if rect_shape.fill.a() == 0 {
+                        return;
+                    }
+                    let in_slot = rect.left() >= window_width - 20.0 - theme.scrollbar_width - 5.0
+                        && rect.width() <= theme.scrollbar_width + 1.0
+                        && rect.height() >= 20.0;
+                    if in_slot {
+                        out.scrollbar_rects.push(rect);
+                    } else if rect.left() >= 410.0 && rect.top() >= 42.0 {
+                        out.content_right = out.content_right.max(rect.right());
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, theme, window_width, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = QualityRightGeometry::default();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, theme, window_width, &mut out);
+        }
+        out
+    }
+
+    /// 回归（用户追加）：质量页滚动内容与右侧滚动条槽之间保留稳定的 16px 安全区；
+    /// 最小窗口及更窄窗口不得横向越界/裁切，长参数编辑器随可用宽度收缩。
+    #[test]
+    fn quality_content_keeps_right_gutter_before_scrollbar_slot() {
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            for (width, height) in [(1200.0_f32, 700.0_f32), (1184.0, 661.0), (850.0, 600.0)] {
+                let output = render_quality_shell(theme, width, height);
+                let geometry = quality_right_geometry(&output, &theme, width);
+                let scrollbar_left = geometry
+                    .scrollbar_rects
+                    .iter()
+                    .map(|rect| rect.left())
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    scrollbar_left.is_finite(),
+                    "质量页长内容应出现主滚动条槽（{width}×{height} light={}）：{:?}",
+                    theme.is_light(),
+                    geometry.scrollbar_rects
+                );
+                let gap = scrollbar_left - geometry.content_right;
+                assert!(
+                    gap >= QUALITY_RIGHT_INSET - 1.0,
+                    "质量页内容右缘 {} 应与滚动条槽左缘 {} 保持约 {QUALITY_RIGHT_INSET}px 间距（{width}×{height} light={}，实际 {gap:.2}）",
+                    geometry.content_right,
+                    scrollbar_left,
+                    theme.is_light()
+                );
+                // 内容还必须留在实际面板右界减安全区内（20px 外框；滚动条槽由
+                // egui 的可用视口宽另行扣除）。
+                assert!(
+                    geometry.content_right <= width - 20.0 - QUALITY_RIGHT_INSET + 1.0,
+                    "质量页内容越出右安全区（{width}×{height} light={}）：{}",
+                    theme.is_light(),
+                    geometry.content_right
+                );
+                assert_eq!(
+                    quality_right_inset(160.0),
+                    0.0,
+                    "极窄视口应回退 0 右留白，避免挤坏控件"
+                );
+                assert_eq!(quality_right_inset(400.0), QUALITY_RIGHT_INSET);
+            }
         }
     }
 }
