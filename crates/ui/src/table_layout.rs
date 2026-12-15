@@ -11,6 +11,7 @@
 //!   继续拖动，主键释放时结束并回传一次 `committed`；不绘制任何辅助线或填充。
 
 use eframe::egui;
+use std::path::{Path, PathBuf};
 
 /// 列分隔线手柄的横向命中半宽（逻辑像素）：边界左右各 4px。
 pub const COLUMN_RESIZE_HIT_HALF_WIDTH: f32 = 4.0;
@@ -505,6 +506,139 @@ pub fn handle_header_resize(
     outcome
 }
 
+// ---------------------------------------------------------------------------
+// 列宽持久化（各表格共用）
+// ---------------------------------------------------------------------------
+
+/// 表格列宽在 `ui-layout.json` 中的键前缀。
+///
+/// 队列表格继续使用历史键 `queue_column_widths`（8 列定长数组，向后兼容）；
+/// 其它表格统一使用「前缀 + 64 位稳定指纹」，每个表格独立一个键，互不覆盖，
+/// 也不限制列数或类型（不是 8 列硬约束）。
+pub const TABLE_WIDTHS_LAYOUT_KEY_PREFIX: &str = "table_column_widths:";
+
+/// 数据目录根在 egui Context 临时数据里的键（由 app / 页面每帧下发）。
+fn table_widths_root_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-table-widths-data-root")
+}
+
+/// 会话内列宽回退在 egui Context 临时数据里的键（按布局键隔离）。
+fn table_widths_session_id(layout_key: &str) -> egui::Id {
+    egui::Id::unique(("ffmpegfreeui-rs-table-column-widths", layout_key))
+}
+
+/// 由稳定表格标识生成 `ui-layout.json` 键（FNV-1a 64 位，跨进程/重启稳定）。
+///
+/// 输入应是调用方稳定的表标识（`dyn_table` 使用 `id_salt` 的 Debug 文本，
+/// 页内局部表使用固定字符串）。不同表得到不同键；键中不含空格/引号等字符。
+#[must_use]
+pub fn table_widths_layout_key(table_key: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in table_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{TABLE_WIDTHS_LAYOUT_KEY_PREFIX}{hash:016x}")
+}
+
+/// 下发列宽落盘的数据目录根（`ui-layout.json` 所在目录）。
+///
+/// 只写入 egui Context 临时数据，不触发任何磁盘写入；`None` 表示仅会话内保存。
+pub fn set_persisted_table_root(ctx: &egui::Context, root: Option<&Path>) {
+    ctx.data_mut(|data| {
+        data.insert_temp(table_widths_root_id(), root.map(Path::to_path_buf));
+    });
+}
+
+/// 读取当前 Context 的列宽数据目录根（未下发时为 `None`）。
+#[must_use]
+pub fn persisted_table_root(ctx: &egui::Context) -> Option<PathBuf> {
+    ctx.data(|data| data.get_temp::<Option<PathBuf>>(table_widths_root_id()))
+        .flatten()
+}
+
+fn widths_are_valid(widths: &[f32], column_count: usize) -> bool {
+    column_count > 0
+        && widths.len() == column_count
+        && widths.iter().all(|width| width.is_finite() && *width > 0.0)
+}
+
+/// 读取已保存列宽：优先会话内最新值（写盘失败时仍生效），其次 `ui-layout.json`。
+///
+/// 键缺失、JSON 非法、长度与当前表格列数不符或出现非正/非有限数值时返回 `None`，
+/// 由调用方退回该表默认列宽。不会因读取而写盘。
+#[must_use]
+pub fn load_table_widths(
+    ctx: &egui::Context,
+    root: Option<&Path>,
+    layout_key: &str,
+    column_count: usize,
+) -> Option<Vec<f32>> {
+    if column_count == 0 {
+        return None;
+    }
+    if let Some(session) =
+        ctx.data(|data| data.get_temp::<Vec<f32>>(table_widths_session_id(layout_key)))
+        && widths_are_valid(&session, column_count)
+    {
+        return Some(session);
+    }
+    let root = root?;
+    let map = crate::ui_layout::load_raw(root)?;
+    let values = map.get(layout_key)?.as_array()?;
+    if values.len() != column_count {
+        return None;
+    }
+    let mut widths = Vec::with_capacity(column_count);
+    for value in values {
+        let number = value.as_f64()?;
+        if !number.is_finite() || number <= 0.0 {
+            return None;
+        }
+        let width = number as f32;
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        widths.push(width);
+    }
+    if !widths_are_valid(&widths, column_count) {
+        return None;
+    }
+    // 首次从磁盘读到的值写入会话缓存：之后同表每帧只读 Context 临时数据，不重复读盘。
+    ctx.data_mut(|data| {
+        data.insert_temp(table_widths_session_id(layout_key), widths.clone());
+    });
+    Some(widths)
+}
+
+/// 提交一次表头拖动结果：先写会话内回退，再写 `ui-layout.json` 的独立键。
+///
+/// 写盘失败（只读目录/磁盘满/目标不可创建/已有布局损坏或不可读）静默保留会话内列宽，
+/// 不打断渲染；已有布局不可安全合并时保留原文件字节不变。正常布局由
+/// [`crate::ui_layout::save_raw`] 合并写回，不覆盖窗口几何、队列键或其它表键。
+pub fn store_table_widths(
+    ctx: &egui::Context,
+    root: Option<&Path>,
+    layout_key: &str,
+    widths: &[f32],
+) {
+    if !widths_are_valid(widths, widths.len()) {
+        return;
+    }
+    ctx.data_mut(|data| {
+        data.insert_temp(table_widths_session_id(layout_key), widths.to_vec());
+    });
+    if let Some(root) = root {
+        let value = serde_json::Value::Array(
+            widths
+                .iter()
+                .map(|width| serde_json::Value::from(f64::from(*width)))
+                .collect(),
+        );
+        let _ = crate::ui_layout::save_raw(root, layout_key, value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +880,239 @@ mod tests {
         assert_eq!(kept, vec![230.0, 70.0, 100.0]);
         let restored = state.widths_for_preferred(&specs, &[220.0, 80.0, 100.0], 500.0, 0.0);
         assert_eq!(restored, vec![220.0, 80.0, 200.0]);
+    }
+
+    fn persistence_temp_root(tag: &str) -> PathBuf {
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "ffmpegfreeui-rs-table-widths-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn table_widths_keys_are_stable_isolated_and_preserve_other_layout_keys() {
+        let key_a = table_widths_layout_key("quality-table");
+        let key_b = table_widths_layout_key("concat-files-table");
+        assert_eq!(key_a, table_widths_layout_key("quality-table"));
+        assert_ne!(key_a, key_b);
+        assert!(key_a.starts_with(TABLE_WIDTHS_LAYOUT_KEY_PREFIX));
+        assert!(
+            key_a
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':')
+        );
+        assert_ne!(key_a, "queue_column_widths");
+
+        let root = persistence_temp_root("isolation");
+        crate::ui_layout::save_window(&root, (1200.0, 700.0), Some((10.0, 20.0)))
+            .expect("写窗口几何");
+        let queue = serde_json::json!([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        crate::ui_layout::save_raw(&root, "queue_column_widths", queue.clone()).expect("写队列键");
+        crate::ui_layout::save_raw(&root, "unrelated_key", serde_json::json!({"keep": true}))
+            .expect("写无关键");
+
+        let ctx_a = egui::Context::default();
+        let ctx_b = egui::Context::default();
+        store_table_widths(&ctx_a, Some(&root), &key_a, &[140.0, 220.0, 180.0]);
+        store_table_widths(&ctx_b, Some(&root), &key_b, &[90.0, 110.0]);
+
+        let map = crate::ui_layout::load_raw(&root).expect("布局文件应可读");
+        assert!(map.contains_key("window_w"), "写表列宽不得清掉窗口字段");
+        assert_eq!(map.get("queue_column_widths"), Some(&queue));
+        assert_eq!(
+            map.get("unrelated_key"),
+            Some(&serde_json::json!({"keep": true}))
+        );
+        assert_eq!(
+            load_table_widths(&ctx_a, Some(&root), &key_a, 3),
+            Some(vec![140.0, 220.0, 180.0])
+        );
+        assert_eq!(
+            load_table_widths(&ctx_b, Some(&root), &key_b, 2),
+            Some(vec![90.0, 110.0])
+        );
+        // 列数不匹配、会话缺失且键不存在时都不串值。
+        let fresh = egui::Context::default();
+        assert_eq!(load_table_widths(&fresh, Some(&root), &key_a, 2), None);
+        assert_eq!(
+            load_table_widths(&fresh, Some(&root), &table_widths_layout_key("other"), 3),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn table_widths_keep_session_fallback_when_disk_is_unwritable() {
+        let root = persistence_temp_root("readonly-blocker");
+        std::fs::create_dir_all(&root).expect("建立父目录");
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, b"file blocks create_dir_all").expect("写阻塞文件");
+        let ctx = egui::Context::default();
+        set_persisted_table_root(&ctx, Some(&blocker));
+        assert_eq!(
+            persisted_table_root(&ctx).as_deref(),
+            Some(blocker.as_path())
+        );
+
+        let key = table_widths_layout_key("prepare-files");
+        store_table_widths(&ctx, Some(&blocker), &key, &[190.0, 300.0, 90.0, 70.0]);
+        assert!(
+            crate::ui_layout::load_raw(&blocker).is_none(),
+            "阻塞路径上不应出现可读布局文件"
+        );
+        assert_eq!(
+            load_table_widths(&ctx, Some(&blocker), &key, 4),
+            Some(vec![190.0, 300.0, 90.0, 70.0]),
+            "写盘失败后同一 Context 仍应读到拖动提交的会话内列宽"
+        );
+        // 新 Context 无法从不可写路径恢复，退回默认（由调用方处理）。
+        let fresh = egui::Context::default();
+        assert_eq!(load_table_widths(&fresh, Some(&blocker), &key, 4), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_layout_bytes_survive_table_drag_commit_with_session_fallback() {
+        fn header_frame(
+            ctx: &egui::Context,
+            state: &mut ColumnLayoutState,
+            specs: &[ColumnSpec],
+            header_rect: egui::Rect,
+            events: Vec<egui::Event>,
+        ) -> HeaderResizeOutcome {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut outcome = HeaderResizeOutcome::default();
+            let mut output = ctx.run_ui(input, |ui| {
+                outcome = handle_header_resize(
+                    ui,
+                    egui::Id::unique("corrupt-layout-drag-header"),
+                    state,
+                    specs,
+                    header_rect,
+                    0.0,
+                );
+            });
+            output.textures_delta.clear();
+            outcome
+        }
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let specs = [ColumnSpec::fixed(140.0), ColumnSpec::fixed(160.0)];
+        let preferred = [140.0, 160.0];
+        let header_rect =
+            egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(300.0, 30.0));
+        let key = table_widths_layout_key("corrupt-layout-drag");
+
+        for (tag, original) in [
+            ("invalid-json", &b"{ not json"[..]),
+            ("non-object", &b"[]"[..]),
+            ("invalid-utf8", &[0xff, 0xfe, 0xfd][..]),
+        ] {
+            let root = persistence_temp_root(tag);
+            std::fs::create_dir_all(&root).expect("建立布局目录");
+            let path = crate::ui_layout::layout_path(&root);
+            std::fs::write(&path, original).expect("写入损坏布局");
+            let ctx = egui::Context::default();
+            let mut state = ColumnLayoutState::default();
+            let widths = state.widths_for(&specs, &preferred, 300.0, 0.0);
+            let boundary_x = boundary_positions(header_rect.left(), &widths, 0.0)[0];
+            let start = egui::pos2(boundary_x, header_rect.center().y);
+            let target = egui::pos2(boundary_x + 40.0, header_rect.center().y);
+
+            for _ in 0..2 {
+                let _ = header_frame(&ctx, &mut state, &specs, header_rect, Vec::new());
+            }
+            let pressed = header_frame(
+                &ctx,
+                &mut state,
+                &specs,
+                header_rect,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+            );
+            assert!(pressed.committed.is_none(), "{tag}：按下时不得提交");
+            let dragging = header_frame(
+                &ctx,
+                &mut state,
+                &specs,
+                header_rect,
+                vec![egui::Event::PointerMoved(target)],
+            );
+            assert!(dragging.active, "{tag}：拖动中应为 active");
+            assert!(state.is_dragging(), "{tag}：移动指针后应进入拖动状态");
+            assert!(dragging.committed.is_none(), "{tag}：未释放不得提交");
+            let released = header_frame(
+                &ctx,
+                &mut state,
+                &specs,
+                header_rect,
+                vec![button(target, false)],
+            );
+            let dragged = released.committed.expect("释放主键应提交一次拖动后的列宽");
+            assert!((dragged[0] - 180.0).abs() <= 0.01, "{tag}：{dragged:?}");
+            assert!((dragged[1] - 120.0).abs() <= 0.01, "{tag}：{dragged:?}");
+
+            store_table_widths(&ctx, Some(&root), &key, &dragged);
+            assert_eq!(
+                std::fs::read(&path).expect("读取原损坏文件"),
+                original,
+                "{tag}：拖表提交后损坏布局必须逐字节不变"
+            );
+            assert_eq!(
+                load_table_widths(&ctx, Some(&root), &key, 2),
+                Some(dragged.clone()),
+                "{tag}：同一 Context 应保留拖动提交的会话内列宽"
+            );
+            let fresh = egui::Context::default();
+            assert_eq!(
+                load_table_widths(&fresh, Some(&root), &key, 2),
+                None,
+                "{tag}：新 Context 不应从损坏布局恢复列宽，应退回默认"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("再次读取原损坏文件"),
+                original,
+                "{tag}：读取不得改写原布局"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn table_widths_reject_invalid_disk_values() {
+        let root = persistence_temp_root("invalid");
+        std::fs::create_dir_all(&root).expect("建立目录");
+        let ctx = egui::Context::default();
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!([120.0]),
+            serde_json::json!([120.0, 0.0]),
+            serde_json::json!([120.0, -3.0]),
+            serde_json::json!([120.0, "wide"]),
+            serde_json::json!({"a": 1}),
+        ] {
+            crate::ui_layout::save_raw(&root, "table_column_widths:bad", bad)
+                .expect("写入非法测试值");
+            assert_eq!(
+                load_table_widths(&ctx, Some(&root), "table_column_widths:bad", 2),
+                None,
+                "非法列宽必须被拒绝并退回默认"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

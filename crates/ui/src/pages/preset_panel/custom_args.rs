@@ -19,6 +19,8 @@ use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::widgets;
 
+use super::inline_text::{self, HEADING_NOTE_GAP, NamedAccent, Piece};
+
 /// 调试演示数据开关（与其它参数页一致）。
 const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
 /// 子页状态 key。
@@ -31,6 +33,71 @@ const FULL_COMMAND_EDIT_ID: &str = "custom-args-full-command-edit";
 const INSERT_BUTTON_WIDTH: f32 = 200.0;
 /// 插入按钮间隔(3FUI `JustEmptyControl1.Size.Width = 11`)。
 const INSERT_BUTTON_GAP: f32 = 11.0;
+
+/// 参数面板 Markdown 阅读区共用的行内代码圆角（约 3）。
+pub(super) const MD_INLINE_CODE_RADIUS: u8 = 3;
+/// 行内代码左右内边距（3FUI Designer / LakeUI 行为规格：约 5）。
+pub(super) const MD_INLINE_CODE_PAD_X: i8 = 5;
+/// 行内代码上下内边距（约 3）。
+pub(super) const MD_INLINE_CODE_PAD_Y: i8 = 3;
+/// 围栏代码块圆角。
+pub(super) const MD_CODE_BLOCK_RADIUS: u8 = 4;
+/// 围栏代码块左右内边距（约 7）。
+pub(super) const MD_CODE_BLOCK_PAD_X: i8 = 7;
+/// 围栏代码块上下内边距（约 5）。
+pub(super) const MD_CODE_BLOCK_PAD_Y: i8 = 5;
+/// H2 约 16pt（10pt × 1.6，按本主题 10pt≈13.3 逻辑像素换算为约 21.3）。
+pub(super) const MD_H2_SIZE: f32 = 21.3;
+/// H3 比正文大一档，仍保持克制的层级（约 12pt）。
+pub(super) const MD_H3_SIZE: f32 = 16.0;
+
+/// 自定义参数说明与章节教程共用的 Markdown 角色色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MarkdownStyle {
+    /// 正文（深色 Silver / 浅色主题正文）。
+    pub(super) body: egui::Color32,
+    /// `**粗体**` 与表头的强调色（egui 的 strong 语义为更醒目的前景色）。
+    pub(super) strong: egui::Color32,
+    /// 行内代码前景：深色为鲑橙 RGB(206,145,120)，浅色为可读的深暖棕。
+    pub(super) inline_code_fg: egui::Color32,
+    /// 行内代码底：深色为不透明 #242424，浅色为柔和暖灰。
+    pub(super) inline_code_bg: egui::Color32,
+    /// `[!CAUTION]` 标题与左侧竖条。
+    pub(super) caution: egui::Color32,
+    /// 引用/警示正文。
+    pub(super) quote: egui::Color32,
+    /// 围栏代码块前景（等宽 Silver / 浅色深灰）。
+    pub(super) code_block_fg: egui::Color32,
+    /// 围栏代码块底（深色近似 #363636 上叠 RGBA(0,0,0,120) 的 #1D1D1D）。
+    pub(super) code_block_bg: egui::Color32,
+}
+
+/// 按当前主题选择 Markdown 语义色；浅色保留相同角色并保证正文对比度。
+pub(super) fn markdown_style(theme: &crate::theme::Theme) -> MarkdownStyle {
+    if theme.is_light() {
+        MarkdownStyle {
+            body: theme.text,
+            strong: egui::Color32::from_rgb(25, 29, 34),
+            inline_code_fg: egui::Color32::from_rgb(158, 82, 49),
+            inline_code_bg: egui::Color32::from_rgb(243, 237, 232),
+            caution: egui::Color32::from_rgb(180, 54, 46),
+            quote: egui::Color32::from_rgb(74, 80, 86),
+            code_block_fg: egui::Color32::from_rgb(42, 45, 48),
+            code_block_bg: egui::Color32::from_rgb(232, 237, 242),
+        }
+    } else {
+        MarkdownStyle {
+            body: theme.text,
+            strong: theme.text_strong,
+            inline_code_fg: egui::Color32::from_rgb(206, 145, 120),
+            inline_code_bg: egui::Color32::from_rgb(36, 36, 36),
+            caution: egui::Color32::from_rgb(229, 83, 75),
+            quote: egui::Color32::from_rgb(160, 160, 160),
+            code_block_fg: egui::Color32::from_rgb(192, 192, 192),
+            code_block_bg: egui::Color32::from_rgb(29, 29, 29),
+        }
+    }
+}
 
 /// 通配字符串（占位符, 说明）；命令生成时按输入/输出文件替换。
 /// 说明逐字取自 `Form_v6_参数面板_自定义参数说明.vb:14-20`。
@@ -125,6 +192,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
 fn help_tab(ui: &mut egui::Ui) {
     let theme = crate::theme::current(ui.ctx());
+    let style = markdown_style(&theme);
     widgets::list_shell_frame(&theme)
         .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
@@ -132,7 +200,7 @@ fn help_tab(ui: &mut egui::Ui) {
             ui.add_space(8.0);
             help_heading(ui, &theme, "通配字符串说明");
             for line in HELP_INTRO {
-                widgets::wrapped_label(ui, line, theme.text, theme.font_body);
+                widgets::wrapped_label(ui, line, style.body, theme.font_body);
             }
             ui.add_space(10.0);
 
@@ -145,10 +213,10 @@ fn help_tab(ui: &mut egui::Ui) {
                         egui::RichText::new("Caution")
                             .size(theme.font_body)
                             .strong()
-                            .color(theme.error),
+                            .color(style.caution),
                     );
                     for line in HELP_CAUTION {
-                        widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_body);
+                        widgets::wrapped_label(ui, line, style.quote, theme.font_body);
                     }
                 });
             });
@@ -156,49 +224,60 @@ fn help_tab(ui: &mut egui::Ui) {
                 egui::pos2(start.x, start.y + 2.0),
                 egui::pos2(start.x + 3.0, block.response.rect.bottom() - 2.0),
             );
-            ui.painter().rect_filled(
-                bar,
-                egui::CornerRadius::same(1),
-                egui::Color32::from_rgb(229, 83, 75),
-            );
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(1), style.caution);
             ui.add_space(14.0);
 
             help_heading(ui, &theme, "全部通配字符串");
             for (placeholder, description) in PLACEHOLDERS {
                 ui.add_space(4.0);
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(36, 36, 36))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(placeholder)
-                                    .monospace()
-                                    .size(theme.font_body)
-                                    .color(theme.text),
-                            )
-                            .selectable(true),
-                        );
-                    });
+                inline_code_pill(ui, &theme, &style, placeholder);
                 ui.add_space(3.0);
-                widgets::wrapped_label(ui, description, theme.text, theme.font_body);
+                widgets::wrapped_label(ui, description, style.body, theme.font_body);
                 ui.add_space(5.0);
             }
 
             help_heading(ui, &theme, "其他");
-            widgets::wrapped_label(ui, HELP_OTHER, theme.text, theme.font_body);
+            widgets::wrapped_label(ui, HELP_OTHER, style.body, theme.font_body);
             ui.add_space(8.0);
         });
 }
 
+/// 行内代码药丸：普通正文字体 + 鲑橙字 + 不透明深底 + 小圆角与 5/3 内边距。
+fn inline_code_pill(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    style: &MarkdownStyle,
+    text: &str,
+) -> egui::Response {
+    egui::Frame::NONE
+        .fill(style.inline_code_bg)
+        .corner_radius(egui::CornerRadius::same(MD_INLINE_CODE_RADIUS))
+        .inner_margin(egui::Margin::symmetric(
+            MD_INLINE_CODE_PAD_X,
+            MD_INLINE_CODE_PAD_Y,
+        ))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .font(egui::FontId::proportional(theme.font_body))
+                        .color(style.inline_code_fg),
+                )
+                .selectable(true),
+            )
+        })
+        .inner
+}
+
 fn help_heading(ui: &mut egui::Ui, theme: &crate::theme::Theme, text: &str) {
+    let style = markdown_style(theme);
     ui.add(
         egui::Label::new(
             egui::RichText::new(text)
-                .size(24.0)
+                .size(MD_H2_SIZE)
                 .strong()
-                .color(theme.text),
+                .color(style.body),
         )
         .selectable(false),
     );
@@ -355,19 +434,38 @@ fn positional_tab(state: &mut AppState, ui: &mut egui::Ui) {
 
 fn full_command_tab(state: &mut AppState, ui: &mut egui::Ui) {
     let theme = state.theme;
+    let warning_color = inline_text::named(&theme, NamedAccent::IndianRed);
+    let placeholder_color = inline_text::named(&theme, NamedAccent::YellowGreen);
     widgets::param_flat_card(ui, |ui| {
-        widgets::inline_title_description(
+        inline_text::rich_line(
             ui,
-            "完全自己写",
-            "使用此模式时，其他所有参数全都不生效！",
+            vec![
+                Piece::heading("完全自己写", theme.text, &theme),
+                Piece::body(
+                    "使用此模式时，其他所有参数全都不生效！",
+                    warning_color,
+                    &theme,
+                )
+                .with_gap(HEADING_NOTE_GAP),
+            ],
         )
         .on_hover_text("警告：其他所有参数都不会参与命令生成");
-        widgets::wrapped_label(
+        inline_text::rich_line(
             ui,
-            "不要包含开头的 ffmpeg；用 <InputFile> 表示输入文件、<OutputFile> 表示输出文件；\
-             不会自动写引号，注意区分大小写，可直接用下方按钮在光标处插入。",
-            theme.text_secondary,
-            theme.font_small,
+            vec![
+                Piece::body("不要包含开头的 ffmpeg；用 ", theme.text_secondary, &theme)
+                    .with_size(theme.font_small),
+                Piece::body("<InputFile>", placeholder_color, &theme).with_size(theme.font_small),
+                Piece::body(" 表示输入文件、", theme.text_secondary, &theme)
+                    .with_size(theme.font_small),
+                Piece::body("<OutputFile>", placeholder_color, &theme).with_size(theme.font_small),
+                Piece::body(
+                    " 表示输出文件；不会自动写引号，注意区分大小写，可直接用下方按钮在光标处插入。",
+                    theme.text_secondary,
+                    &theme,
+                )
+                .with_size(theme.font_small),
+            ],
         );
         ui.add_space(4.0);
 
@@ -747,5 +845,417 @@ mod tests {
             "清空应在插入按钮之后"
         );
         assert_eq!(INSERT_BUTTON_GAP, 11.0);
+    }
+
+    fn collect_text_shapes(output: &egui::FullOutput, out: &mut Vec<egui::epaint::TextShape>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(&clipped.shape, out);
+        }
+    }
+
+    fn collect_rect_shapes(output: &egui::FullOutput, out: &mut Vec<egui::epaint::RectShape>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(&clipped.shape, out);
+        }
+    }
+
+    fn render_help_for_audit(
+        dark: bool,
+    ) -> (Vec<egui::epaint::TextShape>, Vec<egui::epaint::RectShape>) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        if dark {
+            crate::theme::Theme::dark().apply(&ctx, 1.0);
+        } else {
+            crate::theme::Theme::light().apply(&ctx, 1.0);
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(920.0, 2200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(920.0, 2200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    help_tab,
+                );
+            });
+            texts.clear();
+            rects.clear();
+            collect_text_shapes(&output, &mut texts);
+            collect_rect_shapes(&output, &mut rects);
+            output.textures_delta.clear();
+        }
+        (texts, rects)
+    }
+
+    #[test]
+    fn help_markdown_inline_code_uses_proportional_salmon_small_rounded_pill() {
+        let (texts, rects) = render_help_for_audit(true);
+        let code = texts
+            .iter()
+            .find(|text| text.galley.text() == "<InputFile>")
+            .expect("应渲染 <InputFile> 行内代码");
+        let format = &code.galley.job.sections[0].format;
+        assert_eq!(format.font_id.family, egui::FontFamily::Proportional);
+        assert!((format.font_id.size - crate::theme::Theme::dark().font_body).abs() < 0.01);
+        assert_eq!(format.color, egui::Color32::from_rgb(206, 145, 120));
+
+        let center = code.pos + code.galley.size() * 0.5;
+        let pill = rects
+            .iter()
+            .filter(|rect| {
+                rect.fill == egui::Color32::from_rgb(36, 36, 36)
+                    && rect.rect.expand(1.0).contains(center)
+            })
+            .min_by(|a, b| {
+                (a.rect.width() * a.rect.height())
+                    .partial_cmp(&(b.rect.width() * b.rect.height()))
+                    .expect("有限面积")
+            })
+            .expect("行内代码应有 #242424 不透明底");
+        assert_eq!(pill.fill.a(), 255);
+        assert_eq!(pill.corner_radius, egui::CornerRadius::same(3));
+        let left = code.pos.x - pill.rect.left();
+        let right = pill.rect.right() - (code.pos.x + code.galley.size().x);
+        let top = code.pos.y - pill.rect.top();
+        let bottom = pill.rect.bottom() - (code.pos.y + code.galley.size().y);
+        assert!((left - 5.0).abs() <= 1.0, "左内边距 {left}");
+        assert!((right - 5.0).abs() <= 1.0, "右内边距 {right}");
+        assert!((top - 3.0).abs() <= 1.0, "上内边距 {top}");
+        assert!((bottom - 3.0).abs() <= 1.0, "下内边距 {bottom}");
+    }
+
+    #[test]
+    fn help_markdown_caution_and_headings_match_3fui_tones_and_scale() {
+        let (texts, rects) = render_help_for_audit(true);
+        let caution = texts
+            .iter()
+            .find(|text| text.galley.text() == "Caution")
+            .expect("Caution 标题");
+        let caution_format = &caution.galley.job.sections[0].format;
+        assert_eq!(caution_format.color, egui::Color32::from_rgb(229, 83, 75));
+        assert!((caution_format.font_id.size - crate::theme::Theme::dark().font_body).abs() < 0.01);
+        let quote = texts
+            .iter()
+            .find(|text| text.galley.text() == "所有换行都不会生效")
+            .expect("引用正文");
+        assert_eq!(
+            quote.galley.job.sections[0].format.color,
+            egui::Color32::from_rgb(160, 160, 160)
+        );
+        assert!(
+            rects.iter().any(|rect| {
+                rect.fill == egui::Color32::from_rgb(229, 83, 75)
+                    && (rect.rect.width() - 3.0).abs() <= 0.1
+                    && rect.rect.height() > 20.0
+            }),
+            "引用左侧应有 3px Caution 色竖条"
+        );
+        let heading = texts
+            .iter()
+            .find(|text| text.galley.text() == "通配字符串说明")
+            .expect("H2 标题");
+        let heading_format = &heading.galley.job.sections[0].format;
+        assert!(
+            (heading_format.font_id.size - 21.3).abs() <= 0.2,
+            "H2 应约 21.3 逻辑像素（16pt），实际 {}",
+            heading_format.font_id.size
+        );
+        assert_eq!(heading_format.color, crate::theme::Theme::dark().text);
+        let body = texts
+            .iter()
+            .find(|text| text.galley.text().starts_with("界面交互提供的需求有限"))
+            .expect("正文");
+        assert_eq!(
+            body.galley.job.sections[0].format.color,
+            crate::theme::Theme::dark().text
+        );
+    }
+
+    #[test]
+    fn help_markdown_light_theme_uses_readable_inline_code_variant() {
+        let (texts, rects) = render_help_for_audit(false);
+        let light = crate::theme::Theme::light();
+        let style = markdown_style(&light);
+        assert_ne!(style.inline_code_bg, egui::Color32::from_rgb(36, 36, 36));
+        assert_eq!(style.inline_code_bg.a(), 255);
+        let code = texts
+            .iter()
+            .find(|text| text.galley.text() == "<InputFile>")
+            .expect("浅色主题应渲染 <InputFile>");
+        let format = &code.galley.job.sections[0].format;
+        assert_eq!(format.font_id.family, egui::FontFamily::Proportional);
+        assert_eq!(format.color, style.inline_code_fg);
+        let center = code.pos + code.galley.size() * 0.5;
+        let pill = rects
+            .iter()
+            .filter(|rect| {
+                rect.fill == style.inline_code_bg && rect.rect.expand(1.0).contains(center)
+            })
+            .min_by(|a, b| {
+                (a.rect.width() * a.rect.height())
+                    .partial_cmp(&(b.rect.width() * b.rect.height()))
+                    .expect("有限面积")
+            })
+            .expect("浅色主题应保留行内代码底");
+        assert_eq!(pill.corner_radius, egui::CornerRadius::same(3));
+
+        let linear = |value: u8| {
+            let channel = f32::from(value) / 255.0;
+            if channel <= 0.03928 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = |color: egui::Color32| {
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        };
+        let fg = luminance(style.inline_code_fg);
+        let bg = luminance(style.inline_code_bg);
+        let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+        assert!(ratio >= 4.5, "浅色行内代码对比度不足：{ratio:.2}");
+    }
+
+    fn render_full_command_page_for_audit(
+        theme: crate::theme::Theme,
+        width: f32,
+    ) -> Vec<egui::epaint::TextShape> {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-full-command-audit-{width}-{}",
+                theme.is_light()
+            ))),
+            Settings::default(),
+        );
+        state.theme = theme;
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique(TAB_ID), CustomTab::Full);
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 1400.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 1400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            texts.clear();
+            collect_text_shapes(&output, &mut texts);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    fn shape_sections(
+        text: &egui::epaint::TextShape,
+    ) -> Vec<(&str, &egui::epaint::text::TextFormat, f32)> {
+        use egui::epaint::text::ByteRangeExt;
+        let job = &text.galley.job;
+        job.sections
+            .iter()
+            .map(|section| {
+                (
+                    &job.text[section.byte_range.as_usize()],
+                    &section.format,
+                    section.leading_space,
+                )
+            })
+            .collect()
+    }
+
+    fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
+        let linear = |value: u8| {
+            let channel = f32::from(value) / 255.0;
+            if channel <= 0.03928 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = |color: egui::Color32| {
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        };
+        let fg = luminance(foreground);
+        let bg = luminance(background);
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    }
+
+    #[test]
+    fn full_command_heading_warning_uses_indian_red_inline_and_wraps_cleanly() {
+        const TITLE: &str = "完全自己写";
+        const WARNING: &str = "使用此模式时，其他所有参数全都不生效！";
+        const HEADING: &str = "完全自己写使用此模式时，其他所有参数全都不生效！";
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let texts = render_full_command_page_for_audit(theme, 920.0);
+            let heading = texts
+                .iter()
+                .find(|text| text.galley.text() == HEADING)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "完全自己写页应渲染标题+警告富文本（浅色={}）：{:?}",
+                        theme.is_light(),
+                        texts
+                            .iter()
+                            .map(|text| text.galley.text().to_owned())
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let sections = shape_sections(heading);
+            assert_eq!(sections.len(), 2);
+            assert_eq!(sections[0].0, TITLE);
+            assert_eq!(sections[1].0, WARNING);
+            assert_eq!(sections[0].1.color, theme.text);
+            let indian_red = super::super::inline_text::named(
+                &theme,
+                super::super::inline_text::NamedAccent::IndianRed,
+            );
+            assert_eq!(sections[1].1.color, indian_red);
+            assert_eq!(
+                sections[1].1.color,
+                if theme.is_light() {
+                    egui::Color32::from_rgb(163, 58, 58)
+                } else {
+                    egui::Color32::from_rgb(205, 92, 92)
+                }
+            );
+            assert!((sections[0].1.font_id.size - theme.font_section).abs() < 0.01);
+            assert!((sections[1].1.font_id.size - theme.font_body).abs() < 0.01);
+            assert!((sections[1].2 - super::super::inline_text::HEADING_NOTE_GAP).abs() < 0.01);
+            let warning_contrast = contrast_ratio(indian_red, theme.bg);
+            assert!(
+                warning_contrast >= if theme.is_light() { 4.5 } else { 3.0 },
+                "{}主题警告对比度不足：{warning_contrast:.2}",
+                if theme.is_light() { "浅色" } else { "深色" }
+            );
+            assert_eq!(heading.galley.rows.len(), 1, "宽窗应标题与警告同行");
+            let row = &heading.galley.rows[0];
+            let title_chars = TITLE.chars().count();
+            let title_last = &row.glyphs[title_chars - 1];
+            let warning_first = &row.glyphs[title_chars];
+            assert_eq!(warning_first.chr, '使');
+            assert!(
+                warning_first.pos.x - title_last.max_x()
+                    >= super::super::inline_text::HEADING_NOTE_GAP - 1.0,
+                "标题与警告之间应保留 10px 间隔"
+            );
+
+            let narrow = render_full_command_page_for_audit(theme, 320.0);
+            let wrapped = narrow
+                .iter()
+                .find(|text| text.galley.text() == HEADING)
+                .expect("窄窗应完整保留标题+警告");
+            assert!(wrapped.galley.rows.len() >= 2, "窄窗应合理换行");
+            assert!(!wrapped.galley.elided, "窄窗不得省略警告文本");
+            let joined: String = wrapped.galley.rows.iter().map(|row| row.text()).collect();
+            assert_eq!(joined, HEADING);
+            assert!(
+                wrapped.galley.rows.iter().all(|row| row.pos.x.abs() <= 0.5),
+                "换行后各行应共用左轴：{:?}",
+                wrapped
+                    .galley
+                    .rows
+                    .iter()
+                    .map(|row| row.pos.x)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn full_command_note_highlights_placeholders_yellow_green_and_rest_gray() {
+        const NOTE: &str = "不要包含开头的 ffmpeg；用 <InputFile> 表示输入文件、<OutputFile> 表示输出文件；不会自动写引号，注意区分大小写，可直接用下方按钮在光标处插入。";
+        let expected_texts = [
+            "不要包含开头的 ffmpeg；用 ",
+            "<InputFile>",
+            " 表示输入文件、",
+            "<OutputFile>",
+            " 表示输出文件；不会自动写引号，注意区分大小写，可直接用下方按钮在光标处插入。",
+        ];
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let texts = render_full_command_page_for_audit(theme, 920.0);
+            let note = texts
+                .iter()
+                .find(|text| text.galley.text() == NOTE)
+                .expect("应渲染完整基线说明");
+            let sections = shape_sections(note);
+            let yellow_green = super::super::inline_text::named(
+                &theme,
+                super::super::inline_text::NamedAccent::YellowGreen,
+            );
+            assert_eq!(
+                sections
+                    .iter()
+                    .map(|(text, _, _)| *text)
+                    .collect::<Vec<_>>(),
+                expected_texts
+            );
+            for (index, (_, format, _)) in sections.iter().enumerate() {
+                assert!((format.font_id.size - theme.font_small).abs() < 0.01);
+                assert_eq!(format.font_id.family, egui::FontFamily::Proportional);
+                if matches!(index, 1 | 3) {
+                    assert_eq!(format.color, yellow_green);
+                    assert_eq!(
+                        format.color,
+                        if theme.is_light() {
+                            egui::Color32::from_rgb(63, 107, 0)
+                        } else {
+                            egui::Color32::from_rgb(154, 205, 50)
+                        }
+                    );
+                } else {
+                    assert_eq!(format.color, theme.text_secondary);
+                }
+            }
+            let placeholder_contrast = contrast_ratio(yellow_green, theme.bg);
+            assert!(
+                placeholder_contrast >= 4.5,
+                "{}主题占位符对比度不足：{placeholder_contrast:.2}",
+                if theme.is_light() { "浅色" } else { "深色" }
+            );
+        }
     }
 }

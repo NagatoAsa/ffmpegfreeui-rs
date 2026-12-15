@@ -13,9 +13,11 @@ pub mod filter_order;
 pub mod filters_dialogs;
 pub mod frame;
 pub mod frame_server;
+mod inline_text;
 pub mod manager;
 pub mod output;
 pub mod overview;
+mod prefixed_field;
 pub mod quality;
 pub mod stream_control;
 pub mod stream_selector;
@@ -87,19 +89,7 @@ pub(super) fn inline_title_toned(
     description: &str,
     color: egui::Color32,
 ) -> egui::Response {
-    let theme = crate::theme::current(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .size(theme.font_section)
-                .color(theme.text),
-        );
-        if !description.is_empty() {
-            ui.add_space(2.0);
-            widgets::wrapped_label(ui, description, color, theme.font_body);
-        }
-    })
-    .response
+    inline_text::heading_toned(ui, title, description, color)
 }
 
 /// 3FUI 语义色复选框（22px / 圆角5 / 无边框）：用于调色、响度列底部的参数启用勾选。

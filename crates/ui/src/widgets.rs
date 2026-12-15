@@ -352,6 +352,19 @@ pub fn labeled_row<'a>(
     label: impl Into<RowLabel<'a>>,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
+    labeled_row_with_label_color(ui, label, None, add_contents)
+}
+
+/// 与 [`labeled_row`] 相同的列宽/行高/FORM_LABEL_GAP 布局，可指定标签文字颜色。
+///
+/// 用于 3FUI `ModernComboBox.PrefixForeColor`（如输出目录 Orange、子文件夹起始点
+/// CornflowerBlue）这类语义色前缀；`label_color = None` 时与 `labeled_row` 完全一致。
+pub fn labeled_row_with_label_color<'a>(
+    ui: &mut egui::Ui,
+    label: impl Into<RowLabel<'a>>,
+    label_color: Option<egui::Color32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let label = label.into();
     let theme = theme(ui);
     let row_height = theme.row_height;
@@ -369,7 +382,11 @@ pub fn labeled_row<'a>(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = inner_spacing_x;
-                    ui.add(egui::Label::new(label.text).truncate());
+                    let label_text = match label_color {
+                        Some(color) => egui::RichText::new(label.text).color(color).into(),
+                        None => egui::WidgetText::from(label.text),
+                    };
+                    ui.add(egui::Label::new(label_text).truncate());
                     if let Some(param) = label.param {
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(
@@ -1535,7 +1552,7 @@ pub fn param_slider(
                 egui::Color32::from_white_alpha(150)
             },
         );
-        if enabled && response.has_focus() {
+        if enabled && response.has_focus() && keyboard_focus_visible(ui.ctx()) {
             painter.rect_stroke(
                 thumb_rect.expand(2.0),
                 egui::CornerRadius::same(options.thumb_radius.saturating_add(2)),
@@ -2009,11 +2026,87 @@ pub struct TableKeyboardState {
     pub visible: Option<(usize, usize)>,
 }
 
+/// 最近一次改变焦点呈现方式的输入设备（只用来决定「是否画键盘焦点环」，不影响控件持有焦点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusInputModality {
+    /// 初始值、以及最近一次是鼠标按下/触摸：不画辅助焦点环（避免点击后的蓝色辅助框）。
+    Pointer,
+    /// 最近一次是键盘按键（Tab/方向键/Enter/Space 等）：保留键盘焦点可见性。
+    Keyboard,
+}
+
+fn focus_input_modality_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-focus-input-modality")
+}
+
+/// 当前是否应以「键盘焦点可见」方式绘制强调色焦点环。
+///
+/// egui 的 `Response::has_focus` 只表示控件持有键盘焦点，不区分焦点来自鼠标点击还是键盘。
+/// 本项目自绘的 2px 强调色焦点环因此在鼠标点击后也出现，成为用户看到的蓝色辅助框。
+/// 这里按输入事件顺序记录最近一次输入模态：
+/// - 指针按下（`PointerButton { pressed: true }`）→ `Pointer`，隐藏辅助焦点环；
+/// - 任意按键按下（`Key { pressed: true }`，含 Tab/方向键/Enter/Space）→ `Keyboard`，显示焦点环。
+///
+/// 模态保存在 Context 临时数据中（不写盘），任意控件/页面都可在同帧调用，无需额外初始化；
+/// 控件仍照常通过 `request_focus`/`has_focus` 接收键盘操作，文本输入框的编辑焦点描边、
+/// 文本选区、列表选中高亮等语义状态不受影响。
+#[must_use]
+pub fn keyboard_focus_visible(ctx: &egui::Context) -> bool {
+    // 必须读原始事件：控件（滑块/表格）会在当帧 consume_key，把事件从 `input.events`
+    // 中移除；若在控件绘制后再查 events，就会漏掉键盘输入而误判为鼠标模态。
+    let events = ctx.input(|input| input.raw.events.clone());
+    ctx.data_mut(|data| {
+        let mut modality = data
+            .get_temp::<FocusInputModality>(focus_input_modality_id())
+            .unwrap_or(FocusInputModality::Pointer);
+        for event in &events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.command
+                    && matches!(
+                        key,
+                        egui::Key::Tab
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight
+                            | egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::Home
+                            | egui::Key::End
+                            | egui::Key::PageUp
+                            | egui::Key::PageDown
+                            | egui::Key::Enter
+                            | egui::Key::Space
+                    ) =>
+                {
+                    modality = FocusInputModality::Keyboard;
+                }
+                egui::Event::PointerButton { pressed: true, .. } => {
+                    modality = FocusInputModality::Pointer;
+                }
+                _ => {}
+            }
+        }
+        data.insert_temp(focus_input_modality_id(), modality);
+        modality == FocusInputModality::Keyboard
+    })
+}
+
 /// 应用帧末尾给当前键盘焦点控件描边（egui 默认不绘制焦点框；本项目自绘 2px 强调色焦点环）。
 ///
 /// 只对“本帧实际渲染”的焦点控件生效（`read_response` 找不到时跳过），因此滚动后不可见的
 /// 控件不会在错误位置留下焦点框。焦点环画在 Foreground 层，不参与交互、不抢焦点。
+/// 只有最近输入来自键盘时才绘制（见 [`keyboard_focus_visible`]）；鼠标点击后不出现蓝色辅助框，
+/// 键盘 Tab/方向键导航时仍完整保留可见焦点环。
 pub fn paint_keyboard_focus_ring(ctx: &egui::Context, theme: &Theme) {
+    if !keyboard_focus_visible(ctx) {
+        return;
+    }
     let Some(id) = ctx.memory(|memory| memory.focused()) else {
         return;
     };
@@ -2340,7 +2433,18 @@ fn dyn_table_impl(
     if !specs.is_empty() && !specs.iter().any(|spec| spec.grow) {
         specs[0].grow = true;
     }
-    let preferred_widths: Vec<f32> = specs.iter().map(|spec| spec.preferred).collect();
+    // 每个通用表格按稳定的 `id_salt` 文本拥有独立持久化键（不同表不串值）；
+    // 数据目录根由 app / 页面下发，未下发时只做会话内保存。
+    let widths_layout_key = crate::table_layout::table_widths_layout_key(&format!("{id_salt:?}"));
+    let widths_root = crate::table_layout::persisted_table_root(&ctx);
+    let default_preferred_widths: Vec<f32> = specs.iter().map(|spec| spec.preferred).collect();
+    let preferred_widths = crate::table_layout::load_table_widths(
+        &ctx,
+        widths_root.as_deref(),
+        &widths_layout_key,
+        specs.len(),
+    )
+    .unwrap_or(default_preferred_widths);
     let mut layout_state: crate::table_layout::ColumnLayoutState = ctx
         .data(|data| data.get_temp(layout_id))
         .unwrap_or_default();
@@ -2570,7 +2674,7 @@ fn dyn_table_impl(
             );
             painter.rect_filled(bottom_line, egui::CornerRadius::ZERO, separator);
         }
-        let _ = crate::table_layout::handle_header_resize(
+        let resize = crate::table_layout::handle_header_resize(
             ui,
             layout_id,
             &mut layout_state,
@@ -2578,6 +2682,15 @@ fn dyn_table_impl(
             header_rect,
             spacing_x,
         );
+        // 只在表头拖动释放提交后落盘；窗口缩放/首帧自适应只重排，不写布局。
+        if let Some(committed) = resize.committed {
+            crate::table_layout::store_table_widths(
+                &ctx,
+                widths_root.as_deref(),
+                &widths_layout_key,
+                &committed,
+            );
+        }
         ctx.data_mut(|data| data.insert_temp(layout_id, layout_state.clone()));
 
         // 跨帧保存键盘状态：下一帧据此在创建行之前消费按键。
@@ -3418,8 +3531,12 @@ const NOTIFICATION_BODY_WIDTH: f32 = NOTIFICATION_MAX_WIDTH
     - NOTIFICATION_ICON_GAP;
 /// 锚点与卡片间距(ExFloatingTip `:52`)。
 const NOTIFICATION_ANCHOR_GAP: f32 = 8.0;
-/// 默认（无锚点）定位的顶部留白：3FUI 自绘标题栏 42 + 间距。
-const NOTIFICATION_DEFAULT_TOP: f32 = 42.0;
+/// 自绘标题栏高度（逻辑像素）；无锚点通知从标题栏下边缘再留出清晰间距。
+const NOTIFICATION_TITLEBAR_HEIGHT: f32 = 42.0;
+/// 无锚点通知顶部与标题栏下边缘之间的间距（与锚定通知的控件间距同值）。
+const NOTIFICATION_TOP_GAP: f32 = NOTIFICATION_ANCHOR_GAP;
+/// 默认（无锚点）定位的顶部位置：标题栏 42 + 8px 间距 = 50。
+const NOTIFICATION_DEFAULT_TOP: f32 = NOTIFICATION_TITLEBAR_HEIGHT + NOTIFICATION_TOP_GAP;
 /// 「不再提示」按钮宽度。
 const NOTIFICATION_SUPPRESS_BUTTON_WIDTH: f32 = 64.0;
 /// 「不再提示」按钮高度。
@@ -3521,7 +3638,8 @@ fn notification_layout(
 
 /// ExFloatingTip 定位：有锚点时优先贴控件上方，空间不足翻到下方；水平居中并 clamp 到窗口。
 ///
-/// 无锚点（app 级事件，如 ffmpeg 探测完成）默认右上角、标题栏下方（白名单：3FUI 均锚定控件）。
+/// 无锚点（app 级事件，如 ffmpeg 探测完成）默认右上角、标题栏下方再留 8px 间距。
+/// 有锚点通知仍贴控件上方（空间不足翻转下方），不受无锚点顶部间距影响。
 #[must_use]
 pub fn notification_position(
     anchor: Option<egui::Rect>,
@@ -3544,9 +3662,12 @@ pub fn notification_position(
         let x = (anchor.center().x - size.x * 0.5).clamp(screen.left() + margin, max_x);
         return egui::pos2(x, y);
     }
+    let min_y = screen.top() + margin;
+    let max_y = (screen.bottom() - size.y - margin).max(min_y);
+    let y = (screen.top() + NOTIFICATION_DEFAULT_TOP).clamp(min_y, max_y);
     egui::pos2(
         (screen.right() - size.x - 16.0).max(screen.left() + margin),
-        screen.top() + NOTIFICATION_DEFAULT_TOP,
+        y,
     )
 }
 
@@ -3575,6 +3696,46 @@ pub fn stack_anchored_notification(
     egui::pos2(position.x, position.y.max(top_limit))
 }
 
+/// 无锚点通知从右上角向下堆叠：默认起点为标题栏下边缘 + 8px，卡片间留 8px；
+/// 有界迭代；若剩余高度放不下当前卡片（会越底缘或与已放卡片重叠）返回 `None`，
+/// 调用方据此隐藏放不下的后续通知，而不是把它们叠在同一底部位置。
+#[must_use]
+pub fn stack_default_notification(
+    base: egui::Pos2,
+    size: egui::Vec2,
+    placed: &[egui::Rect],
+    screen: egui::Rect,
+) -> Option<egui::Pos2> {
+    const MAX_ITERATIONS: usize = 32;
+    let margin = 8.0;
+    let min_y = screen.top() + margin;
+    if size.y > (screen.height() - margin * 2.0).max(0.0) {
+        return None;
+    }
+    let max_y = (screen.bottom() - size.y - margin).max(min_y);
+    let mut position = egui::pos2(base.x, base.y.clamp(min_y, max_y));
+    for _ in 0..MAX_ITERATIONS {
+        let candidate = egui::Rect::from_min_size(position, size);
+        if !placed.iter().any(|existing| existing.intersects(candidate)) {
+            return Some(position);
+        }
+        let next_y = position.y + size.y + NOTIFICATION_ANCHOR_GAP;
+        if next_y > max_y + 0.01 {
+            return None;
+        }
+        position.y = next_y;
+    }
+    None
+}
+
+/// 将通知 y 夹在窗口上下各 8px 安全边距内（入场 slide 之后也必须调用）。
+fn clamp_notification_y(y: f32, size: egui::Vec2, screen: egui::Rect) -> f32 {
+    let margin = 8.0;
+    let min_y = screen.top() + margin;
+    let max_y = (screen.bottom() - size.y - margin).max(min_y);
+    y.clamp(min_y, max_y)
+}
+
 /// 绘制通知浮层（ExFloatingTip：锚定触发控件；无锚点默认右上角标题栏下方）。
 pub fn show_notifications(
     ctx: &egui::Context,
@@ -3596,6 +3757,7 @@ pub fn show_notifications(
     // 用户点「不再提示」的 key；点击后关闭该通知并交回调用方持久化。
     let mut suppressed_key: Option<String> = None;
     let mut default_y = screen.top() + NOTIFICATION_DEFAULT_TOP;
+    let mut default_stack: Vec<egui::Rect> = Vec::new();
     let mut anchors_stack: Vec<egui::Rect> = Vec::new();
 
     for (index, notification) in notifications.iter().enumerate() {
@@ -3604,19 +3766,35 @@ pub fn show_notifications(
             continue;
         }
         let appear = (notification.created_at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-        let slide = 12.0 * (1.0 - appear);
+        // 无锚点堆栈不做下移 slide（淡入由 opacity 负责）：入场帧也保持 8px 间距与边界。
+        // 锚定通知保留原有 slide，并在下方统一按窗口安全边距 clamp，避免动画越出底缘。
+        let slide = if notification.anchor.is_some() {
+            12.0 * (1.0 - appear)
+        } else {
+            0.0
+        };
         let layout = notification_layout(ctx, &theme, notification);
         let mut position = notification_position(notification.anchor, layout.size, screen);
         if notification.anchor.is_none() {
-            // 无锚点通知在右上角向下堆叠，避免互相遮挡。
-            position.y = default_y;
-            default_y += layout.size.y + NOTIFICATION_ANCHOR_GAP;
+            // 无锚点通知在右上角向下堆叠；放不下的后续通知不绘制，避免重叠/越界。
+            let Some(stacked) = stack_default_notification(
+                egui::pos2(position.x, default_y),
+                layout.size,
+                &default_stack,
+                screen,
+            ) else {
+                continue;
+            };
+            position = stacked;
+            default_stack.push(egui::Rect::from_min_size(position, layout.size));
+            default_y = position.y + layout.size.y + NOTIFICATION_ANCHOR_GAP;
         } else {
             // 同一锚点的多条通知向上错开（有界迭代，窗口顶部一次 clamp）。
             position = stack_anchored_notification(position, layout.size, &anchors_stack, screen);
             anchors_stack.push(egui::Rect::from_min_size(position, layout.size));
         }
-        position.y += slide;
+        // 入场 slide 下移最多 12px；必须在动画之后再按窗口安全边距 clamp，避免超底缘。
+        position.y = clamp_notification_y(position.y + slide, layout.size, screen);
         let accent = notification.level.color(&theme);
         let icon_color = egui::Color32::from_rgba_unmultiplied(
             accent.r(),
@@ -5813,8 +5991,14 @@ mod tests {
             style_theme.apply(&ctx, 1.0);
             let mut value = 2.0;
             let options = ParamSliderOptions::horizontal(SliderTone::MediumPurple, 130.0);
-            let _ =
-                render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), true);
+            let _ = render_param_slider_frame(
+                &ctx,
+                &mut value,
+                0.0..=10.0,
+                options,
+                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                false,
+            );
             let (response, rects, _) =
                 render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
             assert!(response.has_focus(), "param_slider 应可获得键盘焦点");
@@ -6815,10 +6999,212 @@ mod tests {
             pos.x + size.x <= screen.right() - 8.0 + 0.5,
             "应 clamp 到窗口内：{pos:?}"
         );
-        // 无锚点：默认右上角标题栏下方。
+        // 无锚点：默认右上角，标题栏下边缘再留 8px 间距（不再紧贴标题栏）。
         let pos = notification_position(None, size, screen);
-        assert_eq!(pos.y, 42.0);
+        assert_eq!(pos.y, 42.0 + 8.0);
+        assert!(
+            (pos.y - 42.0).abs() >= 8.0 - 0.01,
+            "应在标题栏下留出清晰间距"
+        );
         assert!((pos.x - (1000.0 - 300.0 - 16.0)).abs() < 0.5);
+    }
+
+    /// 用户第 3 项：无锚点通知的顶部相对标题栏下边缘留出 8px；锚定通知几何不变；
+    /// 多条向下堆叠保持 8px 间距并在短窗口底部 clamp，不越界。
+    #[test]
+    fn notification_default_top_gap_and_downward_stack_stay_on_screen() {
+        assert_eq!(NOTIFICATION_TITLEBAR_HEIGHT, 42.0);
+        assert_eq!(NOTIFICATION_TOP_GAP, 8.0);
+        assert_eq!(NOTIFICATION_DEFAULT_TOP, 50.0);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(1000.0, 700.0));
+        let size = egui::vec2(300.0, 64.0);
+        let top = notification_position(None, size, screen);
+        assert!(
+            (top.y - (screen.top() + NOTIFICATION_TITLEBAR_HEIGHT + NOTIFICATION_TOP_GAP)).abs()
+                < 0.01,
+            "无锚点通知应在标题栏(42)下方再留 8px：{top:?}"
+        );
+        assert!(
+            top.y - (screen.top() + NOTIFICATION_TITLEBAR_HEIGHT) >= 8.0 - 0.01,
+            "首条通知不得紧贴标题栏下边缘"
+        );
+        // 有锚点通知仍贴锚点上方 8px，不受默认顶部间距影响。
+        let anchor = egui::Rect::from_min_size(egui::pos2(400.0, 360.0), egui::vec2(120.0, 32.0));
+        let anchored = notification_position(Some(anchor), size, screen);
+        assert!((anchored.y - (anchor.top() - 8.0 - size.y)).abs() < 0.01);
+
+        // 多条无锚点通知在正常窗口内：首条 top=150（含 screen.top=100），卡片间恰好 8px。
+        let mut placed = Vec::new();
+        let mut y = top.y;
+        for index in 0..2 {
+            let pos = stack_default_notification(egui::pos2(top.x, y), size, &placed, screen)
+                .expect("正常窗口应能放下前两条通知");
+            assert!((pos.y - (top.y + index as f32 * (size.y + 8.0))).abs() < 0.01);
+            placed.push(egui::Rect::from_min_size(pos, size));
+            y = pos.y + size.y + 8.0;
+        }
+        assert_eq!(placed[1].top() - placed[0].bottom(), 8.0);
+
+        // 短窗口堆叠很多条：放得下的卡片保持在窗口上下 8px 边距内且互不重叠；
+        // 放不下的后续卡片返回 None（隐藏），不再叠在同一 max_y 上。
+        let short = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(480.0, 230.0));
+        let short_top = notification_position(None, size, short);
+        assert!(short_top.y + size.y <= short.bottom() - 8.0 + 0.01);
+        let mut placed = Vec::new();
+        let mut y = short_top.y;
+        let mut visible = 0usize;
+        for _ in 0..8 {
+            let Some(pos) =
+                stack_default_notification(egui::pos2(short_top.x, y), size, &placed, short)
+            else {
+                break;
+            };
+            assert!(
+                pos.y >= short.top() + 8.0 - 0.01,
+                "不得越出窗口顶部：{pos:?}"
+            );
+            assert!(
+                pos.y + size.y <= short.bottom() - 8.0 + 0.01,
+                "堆叠不得越出窗口底部：{pos:?}"
+            );
+            assert!(pos.x >= short.left() + 8.0 && pos.x + size.x <= short.right() - 8.0 + 0.01);
+            let rect = egui::Rect::from_min_size(pos, size);
+            assert!(
+                placed.iter().all(|existing| !existing.intersects(rect)),
+                "堆叠卡片不得重叠：{placed:?} + {rect:?}"
+            );
+            placed.push(rect);
+            y = pos.y + size.y + 8.0;
+            visible += 1;
+        }
+        assert!(
+            (1..8).contains(&visible),
+            "短窗口只应显示能放下的前几张：{visible}"
+        );
+        assert!(
+            stack_default_notification(egui::pos2(short_top.x, y), size, &placed, short).is_none(),
+            "无剩余容量时后续通知必须返回 None"
+        );
+        // 极矮窗口：position 仍夹在可见区（y 不低于顶部 margin，不出现负坐标/越界）。
+        let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 30.0), egui::vec2(320.0, 100.0));
+        let tiny_size = egui::vec2(300.0, 54.0);
+        let tiny_pos = notification_position(None, tiny_size, tiny);
+        assert!(tiny_pos.y >= tiny.top() + 8.0 - 0.01);
+        assert!(tiny_pos.y + tiny_size.y <= tiny.bottom() - 8.0 + 0.01);
+    }
+
+    /// 低容量窗口：只绘制放得下的通知，后续卡片不重叠在同一底位；入场帧同样
+    /// 保持 8px 间隔、首卡 50 位置与底部 8px 安全边距。
+    #[test]
+    fn notification_low_height_stack_hides_overflow_and_keeps_entry_spacing() {
+        fn collect_cards(output: &egui::FullOutput) -> Vec<egui::Rect> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.blur_width == 0.0
+                            && (rect.rect.width() - NOTIFICATION_MAX_WIDTH).abs() < 0.5 =>
+                    {
+                        out.push(rect.rect);
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut cards = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut cards);
+            }
+            cards
+        }
+
+        let (ctx, theme) = notification_test_ctx();
+        let sample =
+            crate::events::Notification::new(crate::events::NotificationLevel::Info, "低高度通知");
+        let card_height = notification_layout(&ctx, &theme, &sample).size.y;
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(640.0, 50.0 + 2.0 * card_height + 8.0 + 8.0),
+        );
+        let make_notification = |settled: bool| {
+            let mut notification = crate::events::Notification::new(
+                crate::events::NotificationLevel::Info,
+                "低高度窗口中的通知卡片",
+            );
+            if settled {
+                notification.created_at =
+                    std::time::Instant::now() - std::time::Duration::from_secs(1);
+            }
+            notification.ttl = std::time::Duration::from_secs(60);
+            notification.fade = std::time::Duration::from_millis(400);
+            notification
+        };
+        let run = |notifications: &mut VecDeque<crate::events::Notification>| -> Vec<egui::Rect> {
+            let mut cards = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        let _ = show_notifications(ui.ctx(), notifications);
+                    },
+                );
+                cards = collect_cards(&output);
+                output.textures_delta.clear();
+            }
+            cards
+        };
+
+        // 该高度恰好容纳两张卡片；第 3/4 张必须隐藏而不是叠在同一 max_y。
+        let mut notifications: VecDeque<_> = (0..4).map(|_| make_notification(true)).collect();
+        let cards = run(&mut notifications);
+        assert_eq!(cards.len(), 2, "低容量窗口只应可见 2 张通知：{cards:?}");
+        assert!(
+            (cards[0].top() - (screen.top() + 50.0)).abs() < 0.5,
+            "首卡仍应在标题栏下 50：{cards:?}"
+        );
+        for pair in cards.windows(2) {
+            let gap = pair[1].top() - pair[0].bottom();
+            assert!(
+                (gap - 8.0).abs() < 0.5,
+                "通知卡片间应保持 8px 间距，实际 {gap:.2}：{cards:?}"
+            );
+            assert!(!pair[0].intersects(pair[1]));
+        }
+        for card in &cards {
+            assert!(card.top() >= screen.top() + NOTIFICATION_TITLEBAR_HEIGHT + 8.0 - 0.5);
+            assert!(
+                card.bottom() <= screen.bottom() - 8.0 + 0.5,
+                "卡片不得越过底部 8px 安全区：{card:?} / {screen:?}"
+            );
+        }
+
+        // 入场帧（刚创建、slide 值最大）也满足相同边界与 8px 间隔（不会因动画越界/互相盖住）。
+        let mut fresh: VecDeque<_> = (0..4).map(|_| make_notification(false)).collect();
+        let entry_cards = run(&mut fresh);
+        assert_eq!(entry_cards.len(), 2, "入场帧可见卡数同样受容量限制");
+        for pair in entry_cards.windows(2) {
+            let gap = pair[1].top() - pair[0].bottom();
+            assert!(
+                gap >= 8.0 - 0.5,
+                "入场帧卡片也不得重叠/少于 8px 间隔：{entry_cards:?}"
+            );
+        }
+        for card in &entry_cards {
+            assert!(
+                card.top() >= screen.top() + NOTIFICATION_TITLEBAR_HEIGHT + 8.0 - 0.5,
+                "入场帧不得进入标题栏+8 间距以内：{card:?}"
+            );
+            assert!(
+                card.bottom() <= screen.bottom() - 8.0 + 0.5,
+                "入场帧不得超底缘安全区：{card:?} / {screen:?}"
+            );
+        }
     }
 
     #[test]
@@ -7673,6 +8059,231 @@ mod tests {
         }
     }
 
+    /// 用户第 1 项：通用 `dyn_table` 表头拖动仅在释放时落盘；重启（新 Context）恢复；
+    /// 不同 `id_salt` 的表键隔离不串值，写入不覆盖窗口/队列/已有布局键；列数随各表定义。
+    #[test]
+    fn dyn_table_header_drag_persists_widths_per_table_and_restores_on_restart() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        fn render_table_cells(
+            ctx: &egui::Context,
+            salt: &'static str,
+            columns: &[TableColumn],
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::Rect> {
+            let cells: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+            let cells_ref = Rc::clone(&cells);
+            let column_count = columns.len();
+            let mut output = ctx.run_ui(test_input(events), |ui| {
+                ui.set_max_width(520.0);
+                cells.borrow_mut().clear();
+                let cells_for_table = Rc::clone(&cells_ref);
+                let _ = dyn_table(ui, salt, columns, 1, 30.0, None, move |_, row| {
+                    for _ in 0..column_count {
+                        row.col(|ui| {
+                            cells_for_table.borrow_mut().push(ui.max_rect());
+                            ui.add(egui::Label::new("单元格").selectable(false));
+                        });
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            cells.borrow().clone()
+        }
+        let widths =
+            |cells: &[egui::Rect]| -> Vec<f32> { cells.iter().map(egui::Rect::width).collect() };
+        let parse_widths = |value: &serde_json::Value| -> Vec<f32> {
+            value
+                .as_array()
+                .expect("列宽应为 JSON 数组")
+                .iter()
+                .map(|value| value.as_f64().expect("列宽应为数值") as f32)
+                .collect()
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-dyn-table-widths-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::ui_layout::save_window(&root, (1200.0, 700.0), Some((20.0, 30.0)))
+            .expect("写窗口几何");
+        let queue = serde_json::json!([80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0]);
+        crate::ui_layout::save_raw(&root, "queue_column_widths", queue.clone()).expect("写队列键");
+        crate::ui_layout::save_raw(
+            &root,
+            "table_column_widths:existing",
+            serde_json::json!({"keep": true}),
+        )
+        .expect("写已有布局键");
+
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        crate::table_layout::set_persisted_table_root(&ctx, Some(&root));
+        let spacing_x = ctx.style_of(egui::Theme::Dark).spacing.item_spacing.x;
+        let header_height = theme.table_header_height;
+        let columns = [
+            TableColumn::fixed("名称", 180.0),
+            TableColumn::fixed("状态", 120.0),
+            TableColumn::remainder("进度"),
+        ];
+        let salt_a = "dyn-persist-table-a";
+        let salt_b = "dyn-persist-table-b";
+        let key_a = crate::table_layout::table_widths_layout_key(&format!("{salt_a:?}"));
+        let key_b = crate::table_layout::table_widths_layout_key(&format!("{salt_b:?}"));
+        let press = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let mut cells_a = Vec::new();
+        for _ in 0..3 {
+            cells_a = render_table_cells(&ctx, salt_a, &columns, Vec::new());
+        }
+        let baseline_a = widths(&cells_a);
+        assert_eq!(baseline_a.len(), 3, "通用表列数由调用方定义，不是 8 列定长");
+        let boundary_a = cells_a[0].right() + spacing_x * 0.5;
+        let header_y = cells_a[0].top() - header_height * 0.5;
+        let start = egui::pos2(boundary_a, header_y);
+        let target = egui::pos2(boundary_a + 48.0, header_y);
+        let _ = render_table_cells(
+            &ctx,
+            salt_a,
+            &columns,
+            vec![egui::Event::PointerMoved(start), press(start)],
+        );
+        let _ = render_table_cells(
+            &ctx,
+            salt_a,
+            &columns,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        let during_cells = render_table_cells(&ctx, salt_a, &columns, Vec::new());
+        let during = widths(&during_cells);
+        assert!(
+            (during[0] - (baseline_a[0] + 48.0)).abs() <= 1.0
+                && (during[1] - (baseline_a[1] - 48.0)).abs() <= 1.0
+                && (during[2] - baseline_a[2]).abs() <= 0.5,
+            "拖动中应只调整相邻两列：before={baseline_a:?} during={during:?}"
+        );
+        assert!(
+            crate::ui_layout::load_raw(&root)
+                .is_some_and(|map| !map.contains_key(&key_a) && !map.contains_key(&key_b)),
+            "指针未释放时不得写入任何表列宽键"
+        );
+        let _ = render_table_cells(&ctx, salt_a, &columns, vec![release(target)]);
+        let after_cells = render_table_cells(&ctx, salt_a, &columns, Vec::new());
+        let saved_a = widths(&after_cells);
+        let map_after_a = crate::ui_layout::load_raw(&root).expect("布局文件应可读");
+        assert!(map_after_a.contains_key("window_w"), "窗口几何须保留");
+        assert_eq!(map_after_a.get("queue_column_widths"), Some(&queue));
+        assert_eq!(
+            map_after_a.get("table_column_widths:existing"),
+            Some(&serde_json::json!({"keep": true}))
+        );
+        let stored_a = map_after_a
+            .get(&key_a)
+            .map(&parse_widths)
+            .expect("释放后应写入表 A 的独立键");
+        assert_eq!(stored_a.len(), 3);
+        for (index, (stored, actual)) in stored_a.iter().zip(saved_a.iter()).enumerate() {
+            assert!(
+                (stored - actual).abs() <= 0.5,
+                "表 A 第 {index} 列落盘宽 {stored:.2} 应等于拖动后实际宽 {actual:.2}"
+            );
+        }
+        assert!(
+            !map_after_a.contains_key(&key_b),
+            "拖表 A 不应创建/污染表 B 的键"
+        );
+
+        // 同一 Context 中渲染表 B：默认布局不受表 A 保存值影响。
+        let mut cells_b = Vec::new();
+        for _ in 0..3 {
+            cells_b = render_table_cells(&ctx, salt_b, &columns, Vec::new());
+        }
+        let baseline_b = widths(&cells_b);
+        for (index, (a, b)) in baseline_a.iter().zip(baseline_b.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1.0,
+                "表 B 第 {index} 列不应套用表 A 的拖动宽：A={baseline_a:?} B={baseline_b:?}"
+            );
+        }
+        // 拖表 B 的第二条内部分隔线（第 2/3 列），验证两表各自键独立更新。
+        let boundary_b = cells_b[1].right() + spacing_x * 0.5;
+        let start_b = egui::pos2(boundary_b, header_y);
+        let target_b = egui::pos2(boundary_b - 30.0, header_y);
+        let _ = render_table_cells(
+            &ctx,
+            salt_b,
+            &columns,
+            vec![egui::Event::PointerMoved(start_b), press(start_b)],
+        );
+        let _ = render_table_cells(
+            &ctx,
+            salt_b,
+            &columns,
+            vec![egui::Event::PointerMoved(target_b)],
+        );
+        let _ = render_table_cells(&ctx, salt_b, &columns, vec![release(target_b)]);
+        let final_b_cells = render_table_cells(&ctx, salt_b, &columns, Vec::new());
+        let saved_b = widths(&final_b_cells);
+        let map_after_b = crate::ui_layout::load_raw(&root).expect("布局文件应可读");
+        let stored_a_after_b = map_after_b
+            .get(&key_a)
+            .map(&parse_widths)
+            .expect("表 A 键应保留");
+        assert_eq!(stored_a_after_b, stored_a, "拖表 B 不得改写表 A 的列宽");
+        let stored_b = map_after_b
+            .get(&key_b)
+            .map(&parse_widths)
+            .expect("表 B 应写入自己的键");
+        assert_eq!(stored_b.len(), 3);
+        for (index, (stored, actual)) in stored_b.iter().zip(saved_b.iter()).enumerate() {
+            assert!(
+                (stored - actual).abs() <= 0.5,
+                "表 B 第 {index} 列落盘宽 {stored:.2} 应等于实际宽 {actual:.2}"
+            );
+        }
+
+        // 「重启」：全新 Context（内存态全空）+ 同一数据目录 → 各表从各自键恢复。
+        let restarted = egui::Context::default();
+        theme.apply(&restarted, 1.0);
+        crate::table_layout::set_persisted_table_root(&restarted, Some(&root));
+        let mut restored_a_cells = Vec::new();
+        let mut restored_b_cells = Vec::new();
+        for _ in 0..3 {
+            restored_a_cells = render_table_cells(&restarted, salt_a, &columns, Vec::new());
+            restored_b_cells = render_table_cells(&restarted, salt_b, &columns, Vec::new());
+        }
+        let restored_a = widths(&restored_a_cells);
+        let restored_b = widths(&restored_b_cells);
+        for (index, (restored, expected)) in restored_a.iter().zip(saved_a.iter()).enumerate() {
+            assert!(
+                (restored - expected).abs() <= 1.5,
+                "重启后表 A 第 {index} 列 {restored:.2} 应恢复为 {expected:.2}（restored={restored_a:?}）"
+            );
+        }
+        for (index, (restored, expected)) in restored_b.iter().zip(saved_b.iter()).enumerate() {
+            assert!(
+                (restored - expected).abs() <= 1.5,
+                "重启后表 B 第 {index} 列 {restored:.2} 应恢复为 {expected:.2}（restored={restored_b:?}）"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 长列表真实溢出（出现纵向滚动条）时，通用 dyn_table 的最后有效列右缘
     /// 必须止于 ScrollArea 的 inner_rect（滚动条槽起点），点击最后一列右缘仍选中该行。
     #[test]
@@ -8419,6 +9030,365 @@ mod tests {
         assert_eq!(outcome.keyboard_move, None);
     }
 
+    /// 统计一帧中的 2px+ 强调色描边矩形（全局键盘焦点环 / 滑块焦点环）。
+    fn count_accent_ring_shapes(output: &egui::FullOutput, theme: &Theme) -> usize {
+        let mut count = 0;
+        visit_shapes(output, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.stroke.color == theme.accent
+                && rect.stroke.width >= 1.5
+            {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// 用户第 8 项：鼠标点击按钮/复选框/参数滑块后，即使控件持有焦点也不画强调色辅助框；
+    /// 键盘操作后焦点环恢复可见，再点鼠标又隐藏（深/浅主题都覆盖）。
+    #[test]
+    fn mouse_clicks_hide_focus_rings_while_keyboard_keeps_them() {
+        let click_events = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for theme in [Theme::dark(), Theme::light()] {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut checked = false;
+            let mut value = 2.0_f64;
+            let rects = Rc::new(RefCell::new((
+                egui::Rect::NOTHING,
+                egui::Rect::NOTHING,
+                egui::Rect::NOTHING,
+            )));
+            let mut ring_counts = Vec::new();
+            let mut keyboard_visible = false;
+            let mut focused_flags = Vec::new();
+            let run = |events: Vec<egui::Event>,
+                       checked: &mut bool,
+                       value: &mut f64,
+                       ring_counts: &mut Vec<usize>,
+                       keyboard_visible: &mut bool,
+                       focused_flags: &mut Vec<bool>| {
+                let mut output = ctx.run_ui(test_input(events), |ui| {
+                    let button = secondary_button(ui, "鼠标按钮");
+                    let checkbox = param_checkbox(ui, "鼠标复选框", checked);
+                    let slider = param_slider(
+                        ui,
+                        "mouse-focus-slider",
+                        value,
+                        0.0..=10.0,
+                        ParamSliderOptions::horizontal(SliderTone::MediumPurple, 140.0),
+                    );
+                    *rects.borrow_mut() = (button.rect, checkbox.rect, slider.rect);
+                    focused_flags.push(checkbox.has_focus());
+                    focused_flags.push(slider.has_focus());
+                    *keyboard_visible = super::keyboard_focus_visible(ui.ctx());
+                    super::paint_keyboard_focus_ring(ui.ctx(), &theme);
+                });
+                ring_counts.push(count_accent_ring_shapes(&output, &theme));
+                output.textures_delta.clear();
+            };
+            run(
+                Vec::new(),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+
+            // 1) 点击复选框：切换值并持有焦点，但鼠标模态下不得出现强调色框。
+            let (_, checkbox_rect, _) = *rects.borrow();
+            focused_flags.clear();
+            ring_counts.clear();
+            run(
+                click_events(checkbox_rect.center()),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(checked, "点击复选框应切换值");
+            assert!(
+                focused_flags.first().copied().unwrap_or(false),
+                "点击后复选框仍持有键盘焦点（仅隐藏鼠标触发的辅助框）"
+            );
+            assert!(!keyboard_visible, "鼠标点击后应处于指针模态");
+            assert_eq!(ring_counts[0], 0, "点击复选框不得绘制蓝色焦点框");
+
+            // 2) 点击滑块：request_focus 仍发生（可继续用方向键），但无蓝色焦点环。
+            let (_, _, slider_rect) = *rects.borrow();
+            focused_flags.clear();
+            ring_counts.clear();
+            let slider_press = egui::pos2(
+                slider_rect.left() + slider_rect.width() * 0.7,
+                slider_rect.center().y,
+            );
+            run(
+                click_events(slider_press),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(value > 2.0, "点击滑块应更新数值，实际 {value}");
+            assert!(
+                focused_flags.get(1).copied().unwrap_or(false),
+                "点击滑块仍应持有焦点以支持方向键"
+            );
+            assert_eq!(ring_counts[0], 0, "点击滑块不得绘制蓝色焦点环");
+
+            // 3) 点击普通按钮：同样不出现强调色框。
+            let (button_rect, _, _) = *rects.borrow();
+            ring_counts.clear();
+            run(
+                click_events(button_rect.center()),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert_eq!(ring_counts[0], 0, "点击普通按钮不得出现蓝色辅助框");
+            // 重新把焦点放回滑块，随后用键盘方向键。
+            run(
+                click_events(slider_press),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            let before_key = value;
+            ring_counts.clear();
+            run(
+                vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(keyboard_visible, "方向键后应切回键盘模态");
+            assert!(value < before_key, "方向键应仍能调整滑块数值");
+            assert!(
+                ring_counts[0] >= 1,
+                "键盘聚焦滑块必须保留 2px 强调色焦点环（主题 {}）",
+                if theme.is_light() { "light" } else { "dark" }
+            );
+
+            // 4) 键盘聚焦后再点击滑块：环立即消失，焦点/键盘操作能力不被破坏。
+            ring_counts.clear();
+            focused_flags.clear();
+            run(
+                click_events(slider_press),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(
+                focused_flags.get(1).copied().unwrap_or(false),
+                "从键盘切回鼠标后滑块仍持有焦点"
+            );
+            assert_eq!(ring_counts[0], 0, "键盘焦点后点击应恢复为无辅助框");
+
+            // 5) 鼠标点击后的快捷键/普通按键不得把控件重新当成键盘焦点来画蓝环：
+            // Ctrl+Z、Esc、F5、普通字母、Ctrl+Tab 均不迁移焦点呈现模态；连续两帧都无环。
+            for (label, key, modifiers) in [
+                ("Ctrl+Z", egui::Key::Z, egui::Modifiers::CTRL),
+                ("Esc", egui::Key::Escape, egui::Modifiers::NONE),
+                ("F5", egui::Key::F5, egui::Modifiers::NONE),
+                ("普通字母 A", egui::Key::A, egui::Modifiers::NONE),
+                ("Ctrl+Tab", egui::Key::Tab, egui::Modifiers::CTRL),
+            ] {
+                ring_counts.clear();
+                run(
+                    vec![key_event(key, modifiers)],
+                    &mut checked,
+                    &mut value,
+                    &mut ring_counts,
+                    &mut keyboard_visible,
+                    &mut focused_flags,
+                );
+                run(
+                    Vec::new(),
+                    &mut checked,
+                    &mut value,
+                    &mut ring_counts,
+                    &mut keyboard_visible,
+                    &mut focused_flags,
+                );
+                assert!(
+                    !keyboard_visible,
+                    "{label} 之后的稳定帧不应处于键盘焦点模态"
+                );
+                assert!(
+                    ring_counts.iter().all(|&count| count == 0),
+                    "{label}（鼠标焦点后）不得绘制 accent 焦点环，连续两帧计数={ring_counts:?}"
+                );
+            }
+
+            // 6) 真正的焦点导航/操作键恢复焦点环：先方向键操作滑块，再 Tab 导航。
+            run(
+                click_events(slider_press),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            let before_arrow = value;
+            ring_counts.clear();
+            run(
+                vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(keyboard_visible, "纯方向键应切回键盘焦点模态");
+            assert!(value < before_arrow, "方向键仍应能调整滑块");
+            assert!(ring_counts[0] >= 1, "方向键后应恢复可见焦点环");
+
+            ring_counts.clear();
+            run(
+                click_events(slider_press),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert_eq!(ring_counts[0], 0, "再次点击后应隐藏焦点环");
+            ring_counts.clear();
+            run(
+                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            // Tab 的目标控件在下一帧才按新焦点位置重新绘制，稳定帧必须出现焦点环。
+            run(
+                Vec::new(),
+                &mut checked,
+                &mut value,
+                &mut ring_counts,
+                &mut keyboard_visible,
+                &mut focused_flags,
+            );
+            assert!(keyboard_visible, "Tab 应切回键盘焦点模态");
+            assert!(
+                ring_counts.iter().any(|&count| count >= 1),
+                "Tab 导航后应恢复可见焦点环，实际计数={ring_counts:?}"
+            );
+        }
+    }
+
+    /// 通用表格行：鼠标点击行仍可选中/持有焦点但不画强调色焦点框；键盘方向键导航保留焦点框。
+    #[test]
+    fn dyn_table_mouse_click_hides_accent_ring_but_keyboard_navigation_keeps_it() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let columns = [
+            TableColumn::fixed("列一", 160.0),
+            TableColumn::remainder("列二"),
+        ];
+        let rows: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+        let run = |events: Vec<egui::Event>| -> (usize, Option<usize>, Option<usize>) {
+            let mut outcome = TableOutcome::default();
+            let rows_ref = Rc::clone(&rows);
+            rows.borrow_mut().clear();
+            let mut output = ctx.run_ui(test_input(events), |ui| {
+                ui.set_max_width(480.0);
+                let rows_for_table = Rc::clone(&rows_ref);
+                outcome = dyn_table(
+                    ui,
+                    "dyn-focus-ring-table",
+                    &columns,
+                    4,
+                    30.0,
+                    Some(1),
+                    move |index, row| {
+                        for col in 0..2 {
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(format!("行{index}列{col}")).selectable(false),
+                                );
+                            });
+                        }
+                        rows_for_table.borrow_mut().push(row.response().rect);
+                    },
+                );
+                super::paint_keyboard_focus_ring(ui.ctx(), &theme);
+            });
+            let rings = count_accent_ring_shapes(&output, &theme);
+            output.textures_delta.clear();
+            (rings, outcome.clicked, outcome.keyboard_move)
+        };
+        // 布局稳定（首帧 sizing pass）。
+        let _ = run(Vec::new());
+        let _ = run(Vec::new());
+        let row_rect = rows.borrow()[1];
+        let pos = row_rect.center();
+        let (rings, clicked, _) = run(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(rings, 0, "点击表格行后不得出现蓝色焦点框");
+        assert_eq!(clicked, Some(1));
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "点击后行仍持有焦点（方向键可继续导航）"
+        );
+        let (_, _, moved) = run(vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert_eq!(moved, Some(2), "方向键应继续在行间移动");
+        let _ = run(Vec::new());
+        let (rings, _, _) = run(Vec::new());
+        assert!(rings >= 1, "键盘导航后必须保留行级强调色焦点框");
+    }
+
     /// 全局焦点环：焦点控件外 2px 强调色描边（只绘制、不抢焦点）。
     #[test]
     fn keyboard_focus_ring_is_painted_around_focused_widget() {
@@ -8426,13 +9396,16 @@ mod tests {
         let theme = Theme::dark();
         theme.apply(&ctx, 1.0);
         let mut button_rect = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(keyboard_test_input(Vec::new()), |ui| {
-            let response = super::secondary_button(ui, "焦点按钮");
-            response.request_focus();
-            button_rect = response.rect;
-            assert!(response.has_focus());
-            super::paint_keyboard_focus_ring(ui.ctx(), &theme);
-        });
+        let mut output = ctx.run_ui(
+            keyboard_test_input(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]),
+            |ui| {
+                let response = super::secondary_button(ui, "焦点按钮");
+                response.request_focus();
+                button_rect = response.rect;
+                assert!(response.has_focus());
+                super::paint_keyboard_focus_ring(ui.ctx(), &theme);
+            },
+        );
         output.textures_delta.clear();
         let ring_rect = button_rect.expand(2.0);
         let mut found = false;
@@ -9023,11 +9996,12 @@ mod tests {
                     .count();
                 seen.extend(records.into_iter().map(|record| record.label));
             }
-            // 质量页必须出现带参数名注解的行；音频页必须出现常驻短标签行
-            // （`inline_label`，修复前 4px 就是这一批）。
+            // labeled_row 行（如输出页「开头文本」）仍必须被记录；质量页与输出目录改用控件内
+            // 彩色 Prefix 后不再产生 labeled_row，改由质量页自身单测覆盖前缀样式。
+            // 音频页必须继续出现常驻短标签行（`inline_label`）。
             assert!(
-                seen.iter().any(|label| label.contains("质量控制方式")),
-                "参数面板应记录到「质量控制方式」行：{seen:?}"
+                seen.iter().any(|label| label.contains("开头文本")),
+                "参数面板应记录到「开头文本」labeled_row 行：{seen:?}"
             );
             assert!(
                 inline_rows > 0,

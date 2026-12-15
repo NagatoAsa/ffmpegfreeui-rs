@@ -502,19 +502,21 @@ mod tests {
         );
     }
 
-    /// 敏感度证明 2：把真实参数页放进「低于支持下限」的窄视口（800×661）后，
+    /// 敏感度证明 2：把真实参数页放进「低于支持下限且小于控件固有宽度」的窄视口后，
     /// 同一套 harness/断言必须能报出越界——证明这类回归会被拦截，
     /// 而不是只在人造 UI 上有效。该尺寸低于 `MIN_INNER_SIZE`，不作为回归基线。
+    /// 注：800×661 下质量页/输出页已改为控件内收窄与省略，不再越界（另有矩阵测试
+    /// 守住最小窗口不变量）；这里用 420×661 证明探针在真实页面上仍有检出能力。
     #[test]
     fn probe_reports_real_page_overflow_below_min_window_width() {
         let session = ProbeSession::new(1.0);
         let mut state = param_page_state("below-min", ParamPage::Quality);
-        let (width, height) = (800.0, 661.0);
+        let (width, height) = (420.0, 661.0);
         let records = session.render(&mut state, width, height);
         let violations = horizontal_overflow(&records);
         assert!(
             !violations.is_empty(),
-            "{width}×{height}（低于最小窗口 1184）下质量页应出现水平越界，\
+            "{width}×{height}（远低于最小窗口 1184，且小于质量页控件固有宽度）下质量页应出现水平越界，\
              否则说明探针/断言已失效"
         );
         let report = overflow_report("quality（低于最小窗口）", (width, height), 1.0, &violations);

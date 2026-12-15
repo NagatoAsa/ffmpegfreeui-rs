@@ -11,6 +11,7 @@ use eframe::egui;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
+use crate::theme::Theme;
 use crate::widgets;
 
 /// `-hwaccel` 候选（3FUI `MCB_硬件加速解码方式.Items`，Designer:347-356，逐字且顺序一致）。
@@ -51,6 +52,184 @@ const HWACCEL_THREADS_WIDTH: f32 = 100.0;
 /// 3FUI `MCB_硬件解码输出格式` / `MCB_硬件解码设备参数名` / `MTB_硬件解码设备参数值` 宽 220。
 const HWACCEL_DETAIL_WIDTH: f32 = 220.0;
 
+/// 命名高亮色（深色为 3FUI 原值，浅色为同色相可读变体）。
+const ORANGE_DARK: egui::Color32 = egui::Color32::from_rgb(255, 165, 0);
+const ORANGE_LIGHT: egui::Color32 = egui::Color32::from_rgb(154, 79, 0);
+const CORNFLOWER_BLUE_DARK: egui::Color32 = egui::Color32::from_rgb(100, 149, 237);
+const CORNFLOWER_BLUE_LIGHT: egui::Color32 = egui::Color32::from_rgb(36, 87, 166);
+const YELLOW_GREEN_DARK: egui::Color32 = egui::Color32::from_rgb(154, 205, 50);
+const YELLOW_GREEN_LIGHT: egui::Color32 = egui::Color32::from_rgb(63, 107, 0);
+const MEDIUM_PURPLE_DARK: egui::Color32 = egui::Color32::from_rgb(147, 112, 219);
+const MEDIUM_PURPLE_LIGHT: egui::Color32 = egui::Color32::from_rgb(103, 64, 176);
+const INDIAN_RED_DARK: egui::Color32 = egui::Color32::from_rgb(205, 92, 92);
+const INDIAN_RED_LIGHT: egui::Color32 = egui::Color32::from_rgb(163, 58, 58);
+
+fn named_orange(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        ORANGE_LIGHT
+    } else {
+        ORANGE_DARK
+    }
+}
+
+fn named_cornflower_blue(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        CORNFLOWER_BLUE_LIGHT
+    } else {
+        CORNFLOWER_BLUE_DARK
+    }
+}
+
+fn named_yellow_green(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        YELLOW_GREEN_LIGHT
+    } else {
+        YELLOW_GREEN_DARK
+    }
+}
+
+fn named_medium_purple(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        MEDIUM_PURPLE_LIGHT
+    } else {
+        MEDIUM_PURPLE_DARK
+    }
+}
+
+fn named_indian_red(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        INDIAN_RED_LIGHT
+    } else {
+        INDIAN_RED_DARK
+    }
+}
+
+/// Silver：深色为 #C0C0C0；浅色沿用正文主色，保证可读。
+fn named_silver(theme: &Theme) -> egui::Color32 {
+    theme.text
+}
+
+/// 构造支持 CJK 自动换行的多色 `LayoutJob`（不依赖 UI 上下文，便于测试实际 runs）。
+fn rich_text_job(
+    spans: &[(&str, egui::Color32)],
+    font_size: f32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(font_size);
+    for (text, color) in spans {
+        if text.is_empty() {
+            continue;
+        }
+        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), *color));
+    }
+    job.wrap.max_width = wrap_width.max(1.0);
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+fn show_wrapped_job(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
+    ui.add(egui::Label::new(job).wrap())
+}
+
+/// 解码器标题后的中性说明拆成普通提示 + Orange 警告/后续说明。
+fn decoder_note_parts() -> (&'static str, &'static str) {
+    let boundary = NOTE_DECODER
+        .find('；')
+        .map_or(NOTE_DECODER.len(), |index| index + '；'.len_utf8());
+    NOTE_DECODER.split_at(boundary)
+}
+
+/// 解码器分组标题 + 富文本说明（同一 LayoutJob，共用基线并保留 CJK 换行）。
+fn decoder_heading_job(theme: &Theme, wrap_width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        TITLE_DECODER,
+        0.0,
+        egui::TextFormat::simple(
+            egui::FontId::proportional(theme.font_section),
+            named_silver(theme),
+        ),
+    );
+    let (calm, warning) = decoder_note_parts();
+    job.append(
+        calm,
+        10.0,
+        egui::TextFormat::simple(
+            egui::FontId::proportional(theme.font_body),
+            theme.text_secondary,
+        ),
+    );
+    if !warning.is_empty() {
+        job.append(
+            warning,
+            0.0,
+            egui::TextFormat::simple(
+                egui::FontId::proportional(theme.font_body),
+                named_orange(theme),
+            ),
+        );
+    }
+    job.wrap.max_width = wrap_width.max(1.0);
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+/// 硬件加速图例：使用原版命名色（CPU MediumPurple / NVIDIA YellowGreen /
+/// Intel CornflowerBlue / AMD IndianRed），其余为正文灰。
+fn legend_spans(theme: &Theme) -> [(&'static str, egui::Color32); 11] {
+    let gray = theme.text_description;
+    [
+        ("不选 = ", gray),
+        ("CPU", named_medium_purple(theme)),
+        ("，", gray),
+        ("cuda = ", gray),
+        ("NVIDIA", named_yellow_green(theme)),
+        ("，", gray),
+        ("qsv = ", gray),
+        ("Intel", named_cornflower_blue(theme)),
+        ("，", gray),
+        ("amf = ", gray),
+        ("AMD", named_indian_red(theme)),
+    ]
+}
+
+/// 解码数据格式提示：I卡解码 CornflowerBlue / N卡编码 YellowGreen /
+/// GPU 专属流程 Silver，其余正文灰。
+fn output_format_hint_spans(theme: &Theme) -> Vec<(&'static str, egui::Color32)> {
+    let gray = theme.text_secondary;
+    let accents = [
+        ("I卡解码", named_cornflower_blue(theme)),
+        ("N卡编码", named_yellow_green(theme)),
+        ("GPU 专属流程", named_silver(theme)),
+    ];
+    let mut spans = Vec::with_capacity(6);
+    let mut rest = NOTE_OUTPUT_FORMAT_HINT;
+    for (needle, color) in accents {
+        if let Some((before, after)) = rest.split_once(needle) {
+            if !before.is_empty() {
+                spans.push((before, gray));
+            }
+            spans.push((needle, color));
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push((rest, gray));
+    }
+    spans
+}
+
+fn output_format_hint_job(theme: &Theme, wrap_width: f32) -> egui::text::LayoutJob {
+    rich_text_job(
+        &output_format_hint_spans(theme),
+        theme.font_small,
+        wrap_width,
+    )
+}
+
 /// 测试用：显卡索引按钮矩形（宽度断言）。
 #[cfg(test)]
 pub(crate) static TEST_GPU_INDEX_BUTTON_RECT: std::sync::Mutex<Option<egui::Rect>> =
@@ -71,22 +250,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let theme = state.theme;
     widgets::page_scroll(ui, "param-decode", |ui| {
         widgets::param_flat_card(ui, |ui| {
-            group_heading(ui, TITLE_DECODER, NOTE_DECODER);
+            let decoder_width = ui.available_width().max(1.0);
+            let decoder_job = decoder_heading_job(&theme, decoder_width);
+            show_wrapped_job(ui, decoder_job);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                for (text, color) in [
-                    ("不选 = ", theme.text_description),
-                    ("CPU", theme.error),
-                    ("，", theme.text_description),
-                    ("cuda = ", theme.text_description),
-                    ("NVIDIA", theme.running),
-                    ("，", theme.text_description),
-                    ("qsv = ", theme.text_description),
-                    ("Intel", theme.completed),
-                    ("，", theme.text_description),
-                    ("amf = ", theme.text_description),
-                    ("AMD", theme.error),
-                ] {
+                for (text, color) in legend_spans(&theme) {
                     ui.label(egui::RichText::new(text).size(theme.font_body).color(color));
                 }
             })
@@ -117,12 +286,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             );
 
             group_heading(ui, TITLE_OUTPUT_FORMAT, NOTE_OUTPUT_FORMAT);
-            widgets::wrapped_label(
-                ui,
-                NOTE_OUTPUT_FORMAT_HINT,
-                theme.text_secondary,
-                theme.font_small,
-            );
+            let hint_width = ui.available_width().max(1.0);
+            let hint_job = output_format_hint_job(&theme, hint_width);
+            show_wrapped_job(ui, hint_job);
             ui.add_space(4.0);
             let output_format_options = combo_options(HWACCEL_OUTPUT_FORMATS);
             if widgets::editable_combo(
@@ -248,6 +414,216 @@ mod tests {
         assert_eq!(TITLE_HW_DEVICE, "硬件加速解码设备");
         assert_eq!(NOTE_HW_DEVICE, "如果安装了多张同品牌显卡可以指定卡");
         assert_eq!(BUTTON_GPU_INDEX, "查看当前系统的显卡索引");
+    }
+
+    fn section_texts(job: &egui::text::LayoutJob) -> Vec<&str> {
+        job.sections
+            .iter()
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect()
+    }
+
+    fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: egui::Color32) -> f32 {
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        let a = luminance(foreground);
+        let b = luminance(background);
+        let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn decoder_heading_keeps_neutral_copy_and_orange_warning_layer() {
+        for (theme, orange, silver) in [
+            (
+                Theme::dark(),
+                egui::Color32::from_rgb(255, 165, 0),
+                egui::Color32::from_rgb(192, 192, 192),
+            ),
+            (
+                Theme::light(),
+                egui::Color32::from_rgb(154, 79, 0),
+                Theme::light().text,
+            ),
+        ] {
+            let job = decoder_heading_job(&theme, 560.0);
+            assert_eq!(job.text, format!("{TITLE_DECODER}{NOTE_DECODER}"));
+            assert_eq!(
+                section_texts(&job),
+                vec![
+                    TITLE_DECODER,
+                    "不确定用途时保持默认即可；",
+                    "随意选择可能导致无法运行，请先确认本机 ffmpeg 与该硬件组合受支持",
+                ]
+            );
+            let calm =
+                &job.text[job.sections[1].byte_range.start.0..job.sections[1].byte_range.end.0];
+            let warning =
+                &job.text[job.sections[2].byte_range.start.0..job.sections[2].byte_range.end.0];
+            assert_eq!(format!("{calm}{warning}"), NOTE_DECODER);
+
+            assert_eq!(job.sections[0].leading_space, 0.0);
+            assert_eq!(job.sections[0].format.color, silver);
+            assert_eq!(
+                job.sections[0].format.font_id,
+                egui::FontId::proportional(theme.font_section)
+            );
+            assert_eq!(job.sections[1].leading_space, 10.0);
+            assert_eq!(job.sections[1].format.color, theme.text_secondary);
+            assert_eq!(job.sections[2].leading_space, 0.0);
+            assert_eq!(job.sections[2].format.color, orange);
+            assert_eq!(named_orange(&theme), orange);
+            assert_ne!(named_orange(&theme), theme.warning);
+            for section in &job.sections[1..] {
+                assert_eq!(
+                    section.format.font_id,
+                    egui::FontId::proportional(theme.font_body)
+                );
+            }
+            assert_eq!(job.wrap.max_width, 560.0);
+            assert!(!job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+        }
+        assert_eq!(
+            named_orange(&Theme::dark()),
+            egui::Color32::from_rgb(255, 165, 0)
+        );
+        assert_eq!(
+            named_silver(&Theme::dark()),
+            egui::Color32::from_rgb(192, 192, 192)
+        );
+    }
+
+    #[test]
+    fn output_format_hint_highlights_only_exact_phrases() {
+        for (theme, blue, green) in [
+            (
+                Theme::dark(),
+                egui::Color32::from_rgb(100, 149, 237),
+                egui::Color32::from_rgb(154, 205, 50),
+            ),
+            (
+                Theme::light(),
+                egui::Color32::from_rgb(36, 87, 166),
+                egui::Color32::from_rgb(63, 107, 0),
+            ),
+        ] {
+            let job = output_format_hint_job(&theme, 300.0);
+            assert_eq!(job.text, NOTE_OUTPUT_FORMAT_HINT);
+            assert_eq!(
+                section_texts(&job),
+                vec![
+                    "比如 ",
+                    "I卡解码",
+                    " + ",
+                    "N卡编码",
+                    " 这样的情况，或者是 ",
+                    "GPU 专属流程",
+                ]
+            );
+            let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+            assert_eq!(
+                colors,
+                vec![
+                    theme.text_secondary,
+                    blue,
+                    theme.text_secondary,
+                    green,
+                    theme.text_secondary,
+                    named_silver(&theme),
+                ]
+            );
+            for section in &job.sections {
+                assert_eq!(
+                    section.format.font_id,
+                    egui::FontId::proportional(theme.font_small)
+                );
+                assert_eq!(section.leading_space, 0.0);
+            }
+            assert_eq!(job.wrap.max_width, 300.0);
+            assert!(!job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+        }
+        assert_eq!(
+            named_cornflower_blue(&Theme::dark()),
+            egui::Color32::from_rgb(100, 149, 237)
+        );
+        assert_eq!(
+            named_yellow_green(&Theme::dark()),
+            egui::Color32::from_rgb(154, 205, 50)
+        );
+    }
+
+    #[test]
+    fn hardware_legend_uses_named_color_roles() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let spans = legend_spans(&theme);
+            assert_eq!(
+                spans.map(|(text, _)| text),
+                [
+                    "不选 = ",
+                    "CPU",
+                    "，",
+                    "cuda = ",
+                    "NVIDIA",
+                    "，",
+                    "qsv = ",
+                    "Intel",
+                    "，",
+                    "amf = ",
+                    "AMD",
+                ]
+            );
+            assert_eq!(spans[1].1, named_medium_purple(&theme));
+            assert_eq!(spans[4].1, named_yellow_green(&theme));
+            assert_eq!(spans[7].1, named_cornflower_blue(&theme));
+            assert_eq!(spans[10].1, named_indian_red(&theme));
+            for index in [0, 2, 3, 5, 6, 8, 9] {
+                assert_eq!(spans[index].1, theme.text_description);
+            }
+        }
+        assert_eq!(
+            named_medium_purple(&Theme::dark()),
+            egui::Color32::from_rgb(147, 112, 219)
+        );
+        assert_eq!(
+            named_indian_red(&Theme::dark()),
+            egui::Color32::from_rgb(205, 92, 92)
+        );
+    }
+
+    #[test]
+    fn light_named_highlights_keep_readable_contrast() {
+        let theme = Theme::light();
+        for (name, color) in [
+            ("Orange", named_orange(&theme)),
+            ("CornflowerBlue", named_cornflower_blue(&theme)),
+            ("YellowGreen", named_yellow_green(&theme)),
+            ("MediumPurple", named_medium_purple(&theme)),
+            ("IndianRed", named_indian_red(&theme)),
+            ("Silver", named_silver(&theme)),
+        ] {
+            for (surface, background) in [
+                ("bg", theme.bg),
+                ("panel", theme.panel),
+                ("card", theme.card),
+            ] {
+                let ratio = contrast_ratio(color, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} on {surface} 对比度 {ratio:.2} 低于 4.5"
+                );
+            }
+        }
     }
 
     /// 收集一帧中文本及其矩形（结构/行断言用）。
@@ -393,7 +769,7 @@ mod tests {
         let pos = |needle: &str| -> usize {
             texts
                 .iter()
-                .position(|text| *text == needle)
+                .position(|text| text.starts_with(needle))
                 .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
         };
         let order = [

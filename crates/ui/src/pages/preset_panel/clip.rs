@@ -11,6 +11,7 @@ use ffmpegfreeui_rs_core::preset::EditMethod;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
+use crate::theme::Theme;
 use crate::widgets;
 
 /// 剪辑模式下拉候选（3FUI `MCB_剪辑模式.Items`，Designer:287-293，逐字一致）。
@@ -59,6 +60,93 @@ const NOTE_TIME_FORMAT: &str = "时间格式：时:分:秒.毫秒";
 const NOTE_ONE_POINT: &str = "可以 只写一个 来表示 从指定时间到末尾 或 从开头到指定时间";
 const TITLE_DECODE: &str = "向前解码";
 const NOTE_DECODE: &str = "仅限快速响应的精简，其他模式无效";
+
+/// 命名高亮色（深色为 3FUI 原值，浅色为同色相可读变体）。
+const YELLOW_GREEN_DARK: egui::Color32 = egui::Color32::from_rgb(154, 205, 50);
+const YELLOW_GREEN_LIGHT: egui::Color32 = egui::Color32::from_rgb(63, 107, 0);
+const GAINSBORO_DARK: egui::Color32 = egui::Color32::from_rgb(220, 220, 220);
+const GAINSBORO_LIGHT: egui::Color32 = egui::Color32::from_rgb(31, 35, 40);
+
+fn named_yellow_green(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        YELLOW_GREEN_LIGHT
+    } else {
+        YELLOW_GREEN_DARK
+    }
+}
+
+fn named_gainsboro(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        GAINSBORO_LIGHT
+    } else {
+        GAINSBORO_DARK
+    }
+}
+
+/// 重编码提示中需要单独着色的唯一短语。
+const RECODE_HIGHLIGHT: &str = "必须重编码才能精确到帧";
+/// 时间说明中需要单独着色的三个短语。
+const TIME_HIGHLIGHTS: [&str; 3] = ["只写一个", "从指定时间到末尾", "从开头到指定时间"];
+
+/// 构造支持 CJK 自动换行的多色 `LayoutJob`（不依赖 UI 上下文，便于测试实际 runs）。
+fn rich_text_job(
+    spans: &[(&str, egui::Color32)],
+    font_size: f32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(font_size);
+    for (text, color) in spans {
+        if text.is_empty() {
+            continue;
+        }
+        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), *color));
+    }
+    job.wrap.max_width = wrap_width.max(1.0);
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+fn show_wrapped_job(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
+    ui.add(egui::Label::new(job).wrap())
+}
+
+/// 重编码提示：仅“必须重编码才能精确到帧”为 YellowGreen，其余正文灰。
+fn recode_note_job(theme: &Theme, wrap_width: f32) -> egui::text::LayoutJob {
+    let gray = theme.text_secondary;
+    let accent = named_yellow_green(theme);
+    let mut spans = Vec::with_capacity(3);
+    if let Some((before, after)) = NOTE_RECODE.split_once(RECODE_HIGHLIGHT) {
+        spans.push((before, gray));
+        spans.push((RECODE_HIGHLIGHT, accent));
+        spans.push((after, gray));
+    } else {
+        spans.push((NOTE_RECODE, gray));
+    }
+    rich_text_job(&spans, theme.font_body, wrap_width)
+}
+
+/// 时间说明：仅三个时间写法为 Gainsboro，其余正文灰。
+fn time_note_job(theme: &Theme, wrap_width: f32) -> egui::text::LayoutJob {
+    let gray = theme.text_secondary;
+    let accent = named_gainsboro(theme);
+    let mut spans = Vec::with_capacity(6);
+    let mut rest = NOTE_ONE_POINT;
+    for needle in TIME_HIGHLIGHTS {
+        if let Some((before, after)) = rest.split_once(needle) {
+            if !before.is_empty() {
+                spans.push((before, gray));
+            }
+            spans.push((needle, accent));
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push((rest, gray));
+    }
+    rich_text_job(&spans, theme.font_small, wrap_width)
+}
 
 /// 渲染一段「标题 + 小号说明」（3FUI `HCL_*` 分组标题的等价形式）。
 fn group_heading(ui: &mut egui::Ui, title: &str, note: &str) {
@@ -115,7 +203,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     widgets::page_scroll(ui, "param-clip", |ui| {
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_CLIP_MODE, NOTE_CLIP_MODE);
-            widgets::wrapped_label(ui, NOTE_RECODE, theme.running, theme.font_body);
+            let recode_width = ui.available_width().max(1.0);
+            let recode_job = recode_note_job(&theme, recode_width);
+            show_wrapped_job(ui, recode_job);
             ui.add_space(4.0);
             // 3FUI `Panel2`：42 高行内放 500 宽剪辑模式下拉。
             ui.allocate_ui_with_layout(
@@ -132,7 +222,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         widgets::param_flat_card(ui, |ui| {
             group_heading(ui, TITLE_TIME_POINT, NOTE_TIME_FORMAT);
-            widgets::wrapped_label(ui, NOTE_ONE_POINT, theme.text_secondary, theme.font_small);
+            let time_width = ui.available_width().max(1.0);
+            let time_job = time_note_job(&theme, time_width);
+            show_wrapped_job(ui, time_job);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
@@ -236,6 +328,142 @@ mod tests {
         );
         assert_eq!(TITLE_DECODE, "向前解码");
         assert_eq!(NOTE_DECODE, "仅限快速响应的精简，其他模式无效");
+    }
+
+    fn section_texts(job: &egui::text::LayoutJob) -> Vec<&str> {
+        job.sections
+            .iter()
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect()
+    }
+
+    fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: egui::Color32) -> f32 {
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        let a = luminance(foreground);
+        let b = luminance(background);
+        let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn recode_note_highlights_only_exact_phrase() {
+        for (theme, accent) in [
+            (Theme::dark(), egui::Color32::from_rgb(154, 205, 50)),
+            (Theme::light(), egui::Color32::from_rgb(63, 107, 0)),
+        ] {
+            let job = recode_note_job(&theme, 300.0);
+            assert_eq!(job.text, NOTE_RECODE);
+            assert_eq!(
+                section_texts(&job),
+                vec![
+                    "所有模式 ",
+                    "必须重编码才能精确到帧",
+                    "，ffmpeg 复制流只能取关键帧",
+                ]
+            );
+            let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+            assert_eq!(
+                colors,
+                vec![theme.text_secondary, accent, theme.text_secondary]
+            );
+            for section in &job.sections {
+                assert_eq!(
+                    section.format.font_id,
+                    egui::FontId::proportional(theme.font_body)
+                );
+                assert_eq!(section.leading_space, 0.0);
+            }
+            assert_eq!(job.wrap.max_width, 300.0);
+            assert!(!job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+        }
+        assert_eq!(
+            named_yellow_green(&Theme::dark()),
+            egui::Color32::from_rgb(154, 205, 50)
+        );
+        assert_ne!(named_yellow_green(&Theme::light()), Theme::light().running);
+    }
+
+    #[test]
+    fn time_note_highlights_only_three_time_phrases() {
+        for (theme, accent) in [
+            (Theme::dark(), egui::Color32::from_rgb(220, 220, 220)),
+            (Theme::light(), egui::Color32::from_rgb(31, 35, 40)),
+        ] {
+            let job = time_note_job(&theme, 260.0);
+            assert_eq!(job.text, NOTE_ONE_POINT);
+            assert_eq!(
+                section_texts(&job),
+                vec![
+                    "可以 ",
+                    "只写一个",
+                    " 来表示 ",
+                    "从指定时间到末尾",
+                    " 或 ",
+                    "从开头到指定时间",
+                ]
+            );
+            let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+            assert_eq!(
+                colors,
+                vec![
+                    theme.text_secondary,
+                    accent,
+                    theme.text_secondary,
+                    accent,
+                    theme.text_secondary,
+                    accent,
+                ]
+            );
+            for section in &job.sections {
+                assert_eq!(
+                    section.format.font_id,
+                    egui::FontId::proportional(theme.font_small)
+                );
+            }
+            assert_eq!(job.wrap.max_width, 260.0);
+            assert!(!job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+        }
+        assert_eq!(
+            named_gainsboro(&Theme::dark()),
+            egui::Color32::from_rgb(220, 220, 220)
+        );
+        assert_ne!(
+            named_gainsboro(&Theme::light()),
+            Theme::light().text_secondary
+        );
+    }
+
+    #[test]
+    fn light_named_highlights_keep_readable_contrast() {
+        let theme = Theme::light();
+        for (name, color) in [
+            ("YellowGreen", named_yellow_green(&theme)),
+            ("Gainsboro", named_gainsboro(&theme)),
+        ] {
+            for (surface, background) in [
+                ("bg", theme.bg),
+                ("panel", theme.panel),
+                ("card", theme.card),
+            ] {
+                let ratio = contrast_ratio(color, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} on {surface} 对比度 {ratio:.2} 低于 4.5"
+                );
+            }
+        }
     }
 
     /// 关键控件顺序/宽度：3FUI Panel5/Panel3 的入点/出点为并排两列（各 150 宽、间隔 10），

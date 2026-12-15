@@ -24,6 +24,7 @@ use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
+use crate::theme::Theme;
 use crate::widgets;
 
 /// AviSynth 脚本目录（相对程序目录）。
@@ -43,6 +44,101 @@ const FRAMESERVER_INTRO: [&str; 5] = [
     "本程序通过替换输入文件和脚本模板来向使用这些工具提供便利",
     "框架软件的文件请自行下载并与 ffmpeg 放在一起",
 ];
+
+/// 简介首行中被单独着色的两个术语。
+const INTRO_FRAMEWORK_TERM: &str = "视频脚本处理框架";
+const INTRO_PREPROCESSOR_TERM: &str = "预处理软件";
+
+/// 命名高亮色（深色为 3FUI 原值，浅色为同色相可读变体）。
+const MEDIUM_PURPLE_DARK: egui::Color32 = egui::Color32::from_rgb(147, 112, 219);
+const MEDIUM_PURPLE_LIGHT: egui::Color32 = egui::Color32::from_rgb(103, 64, 176);
+const GRAY_DARK: egui::Color32 = egui::Color32::from_rgb(128, 128, 128);
+const GRAY_LIGHT: egui::Color32 = egui::Color32::from_rgb(91, 96, 102);
+
+fn named_medium_purple(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        MEDIUM_PURPLE_LIGHT
+    } else {
+        MEDIUM_PURPLE_DARK
+    }
+}
+
+fn named_gray(theme: &Theme) -> egui::Color32 {
+    if theme.is_light() {
+        GRAY_LIGHT
+    } else {
+        GRAY_DARK
+    }
+}
+
+/// Silver：深色为 #C0C0C0；浅色沿用正文主色，保证可读。
+fn named_silver(theme: &Theme) -> egui::Color32 {
+    theme.text
+}
+
+/// 构造支持 CJK 自动换行的多色 `LayoutJob`（不依赖 UI 上下文，便于测试实际 runs）。
+fn rich_text_job(
+    spans: &[(&str, egui::Color32)],
+    font_size: f32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(font_size);
+    for (text, color) in spans {
+        if text.is_empty() {
+            continue;
+        }
+        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), *color));
+    }
+    job.wrap.max_width = wrap_width.max(1.0);
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+fn show_wrapped_job(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
+    ui.add(egui::Label::new(job).wrap())
+}
+
+/// 简介第 `index` 行：首行仅两个术语 MediumPurple，其余为正文灰；其余行整行正文灰。
+fn intro_line_job(theme: &Theme, index: usize, wrap_width: f32) -> egui::text::LayoutJob {
+    let gray = theme.text_secondary;
+    let Some(line) = FRAMESERVER_INTRO.get(index).copied() else {
+        return rich_text_job(&[], theme.font_small, wrap_width);
+    };
+    if index == 0
+        && let Some((before_first, rest)) = line.split_once(INTRO_FRAMEWORK_TERM)
+        && let Some((between, after_second)) = rest.split_once(INTRO_PREPROCESSOR_TERM)
+    {
+        let accent = named_medium_purple(theme);
+        let mut spans = vec![
+            (before_first, gray),
+            (INTRO_FRAMEWORK_TERM, accent),
+            (between, gray),
+            (INTRO_PREPROCESSOR_TERM, accent),
+        ];
+        if !after_second.is_empty() {
+            spans.push((after_second, gray));
+        }
+        return rich_text_job(&spans, theme.font_small, wrap_width);
+    }
+    rich_text_job(&[(line, gray)], theme.font_small, wrap_width)
+}
+
+/// AviSynth / VapourSynth 标题：Silver 13pt（96dpi 约 17.33px）。
+fn script_heading_job(title: &str, theme: &Theme) -> egui::text::LayoutJob {
+    let size = theme.font_section.max(widgets::PARAM_GROUP_TITLE_SIZE);
+    egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        egui::FontId::proportional(size),
+        named_silver(theme),
+    )
+}
+
+/// AviSynth / VapourSynth 两行说明：Gray，支持 CJK 自动换行。
+fn script_description_job(theme: &Theme, line: &str, wrap_width: f32) -> egui::text::LayoutJob {
+    rich_text_job(&[(line, named_gray(theme))], theme.font_small, wrap_width)
+}
 
 /// 帧服务器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,8 +267,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         );
         ui.add_space(2.0);
         widgets::param_flat_card(ui, |ui| {
-            for line in FRAMESERVER_INTRO {
-                widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
+            for index in 0..FRAMESERVER_INTRO.len() {
+                let width = ui.available_width().max(1.0);
+                let job = intro_line_job(&theme, index, width);
+                show_wrapped_job(ui, job);
             }
         });
         ui.add_space(6.0);
@@ -187,9 +285,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 /// 单个帧服务器的卡片：无文字开关 + 两行说明 + 可编辑脚本下拉。
 fn render_script_card(state: &mut AppState, ui: &mut egui::Ui, kind: ScriptKind, app_dir: &Path) {
     let theme = state.theme;
-    widgets::param_group_title(ui, kind.label());
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(script_heading_job(kind.label(), &theme)));
+    ui.add_space(4.0);
     for line in kind.description_lines() {
-        widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
+        let width = ui.available_width().max(1.0);
+        let job = script_description_job(&theme, line, width);
+        show_wrapped_job(ui, job);
     }
     ui.add_space(4.0);
 
@@ -486,6 +588,174 @@ mod tests {
         assert_eq!(FRAMESERVER_INTRO.len(), 5);
         assert!(FRAMESERVER_INTRO[0].contains("视频脚本处理框架"));
         assert!(FRAMESERVER_INTRO[4].contains("与 ffmpeg 放在一起"));
+    }
+
+    fn section_texts(job: &egui::text::LayoutJob) -> Vec<&str> {
+        job.sections
+            .iter()
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect()
+    }
+
+    fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: egui::Color32) -> f32 {
+            0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+        }
+        let a = luminance(foreground);
+        let b = luminance(background);
+        let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn intro_first_line_highlights_only_two_terms() {
+        for (theme, purple) in [
+            (Theme::dark(), egui::Color32::from_rgb(147, 112, 219)),
+            (Theme::light(), egui::Color32::from_rgb(103, 64, 176)),
+        ] {
+            let job = intro_line_job(&theme, 0, 360.0);
+            assert_eq!(job.text, FRAMESERVER_INTRO[0]);
+            assert_eq!(
+                section_texts(&job),
+                vec!["又称为 ", "视频脚本处理框架", "，或称为 ", "预处理软件"]
+            );
+            let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+            assert_eq!(
+                colors,
+                vec![theme.text_secondary, purple, theme.text_secondary, purple]
+            );
+            for section in &job.sections {
+                assert_eq!(
+                    section.format.font_id,
+                    egui::FontId::proportional(theme.font_small)
+                );
+                assert_eq!(section.leading_space, 0.0);
+            }
+            assert_eq!(job.wrap.max_width, 360.0);
+            assert!(!job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+        }
+        assert_eq!(
+            named_medium_purple(&Theme::dark()),
+            egui::Color32::from_rgb(147, 112, 219)
+        );
+        assert_ne!(
+            named_medium_purple(&Theme::dark()),
+            Theme::dark().text_secondary
+        );
+    }
+
+    #[test]
+    fn intro_other_lines_stay_single_body_gray() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (index, line) in FRAMESERVER_INTRO.iter().enumerate().skip(1) {
+                let job = intro_line_job(&theme, index, 240.0);
+                assert_eq!(job.text, *line);
+                assert_eq!(section_texts(&job), vec![*line]);
+                assert_eq!(job.sections.len(), 1);
+                assert_eq!(job.sections[0].format.color, theme.text_secondary);
+                assert_eq!(
+                    job.sections[0].format.font_id,
+                    egui::FontId::proportional(theme.font_small)
+                );
+                assert_eq!(job.wrap.max_width, 240.0);
+                assert!(!job.wrap.break_anywhere);
+                assert_eq!(job.wrap.max_rows, usize::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn script_headings_are_silver_13pt() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for kind in ScriptKind::ALL {
+                let job = script_heading_job(kind.label(), &theme);
+                assert_eq!(job.text, kind.label());
+                assert_eq!(job.sections.len(), 1);
+                let format = &job.sections[0].format;
+                assert_eq!(format.color, named_silver(&theme));
+                assert_eq!(format.color, theme.text);
+                assert_eq!(
+                    format.font_id,
+                    egui::FontId::proportional(
+                        theme.font_section.max(widgets::PARAM_GROUP_TITLE_SIZE)
+                    )
+                );
+                let pt_96dpi = 13.0 * 96.0 / 72.0;
+                assert!(
+                    (format.font_id.size - pt_96dpi).abs() <= 0.05,
+                    "{} 标题字号应为 13pt≈{pt_96dpi:.2}px，实际 {}px",
+                    kind.label(),
+                    format.font_id.size
+                );
+            }
+        }
+        assert_eq!(
+            named_silver(&Theme::dark()),
+            egui::Color32::from_rgb(192, 192, 192)
+        );
+    }
+
+    #[test]
+    fn script_descriptions_use_gray_role_in_both_themes() {
+        assert_eq!(
+            named_gray(&Theme::dark()),
+            egui::Color32::from_rgb(128, 128, 128)
+        );
+        assert_eq!(
+            named_gray(&Theme::light()),
+            egui::Color32::from_rgb(91, 96, 102)
+        );
+        for theme in [Theme::dark(), Theme::light()] {
+            assert_ne!(named_gray(&theme), theme.text_secondary);
+            for kind in ScriptKind::ALL {
+                for line in kind.description_lines() {
+                    assert!(!line.is_empty());
+                    let job = script_description_job(&theme, line, 260.0);
+                    assert_eq!(job.text, line);
+                    assert_eq!(section_texts(&job), vec![line]);
+                    assert_eq!(job.sections.len(), 1);
+                    assert_eq!(job.sections[0].format.color, named_gray(&theme));
+                    assert_eq!(
+                        job.sections[0].format.font_id,
+                        egui::FontId::proportional(theme.font_small)
+                    );
+                    assert_eq!(job.wrap.max_width, 260.0);
+                    assert!(!job.wrap.break_anywhere);
+                    assert_eq!(job.wrap.max_rows, usize::MAX);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_named_highlights_keep_readable_contrast() {
+        let theme = Theme::light();
+        for (name, color) in [
+            ("MediumPurple", named_medium_purple(&theme)),
+            ("Gray", named_gray(&theme)),
+            ("Silver", named_silver(&theme)),
+        ] {
+            for (surface, background) in [
+                ("bg", theme.bg),
+                ("panel", theme.panel),
+                ("card", theme.card),
+            ] {
+                let ratio = contrast_ratio(color, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} on {surface} 对比度 {ratio:.2} 低于 4.5"
+                );
+            }
+        }
     }
 
     #[test]

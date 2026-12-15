@@ -25,14 +25,19 @@ use crate::theme::Theme;
 use crate::widgets;
 use crate::widgets::RowLabel;
 
-/// CPU 名称展示色（上游 MediumPurple 语义）。
-const COLOR_CPU_NAME: egui::Color32 = egui::Color32::from_rgb(147, 112, 219);
-/// NVIDIA 展示色（YellowGreen 语义）。
-const COLOR_NVIDIA: egui::Color32 = egui::Color32::from_rgb(154, 205, 50);
-/// AMD 展示色（IndianRed 语义）。
-const COLOR_AMD: egui::Color32 = egui::Color32::from_rgb(205, 92, 92);
-/// Intel 展示色（CornflowerBlue 语义）。
-const COLOR_INTEL: egui::Color32 = egui::Color32::from_rgb(100, 149, 237);
+use super::inline_text::{self, NamedAccent, Piece};
+use super::prefixed_field;
+
+/// 视频编码器页右侧额外安全留白（与参数面板外框 20px 共同构成右缘呼吸空间）。
+const VIDEO_ENCODER_RIGHT_GUTTER: f32 = 16.0;
+/// 极窄内容宽度下取消额外留白，避免挤坏最小可用控件。
+const VIDEO_ENCODER_MIN_GUTTER_WIDTH: f32 = 336.0;
+/// 通用设置三行的右侧说明（3FUI `HCL_编码预设/配置文件/场景优化`）。
+const PRESET_NOTE: &str = "控制压缩度和速度，往上越慢，往下越快";
+const PROFILE_NOTE: &str = "控制要支持怎样的技术规格和功能，一般不用指定";
+const TUNE_NOTE: &str = "例如 CPU 编码的颗粒保留或是 GPU 编码的特调模式";
+/// 基准测试分组标题说明。
+const BENCHMARK_NOTE: &str = "使用 testsrc2 合成画面并应用当前全部视频编码参数运行 10 秒；输出直接丢弃，不会写入文件。首个进度到达后开始计时。";
 
 /// 编码器选择行：3FUI 6.6.8 `Panel2` 三个下拉同处一行（180 / 200 / 200，间距 10）。
 const ENCODER_TYPE_WIDTH: f32 = 180.0;
@@ -87,6 +92,12 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     widgets::page_scroll(ui, "param-video-encoder", |ui| {
+        let gutter = video_encoder_right_gutter(ui.available_width());
+        let content_width = (ui.available_width() - gutter).max(1.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
         // ---- 页头：标题 + 说明 + 编码器前缀图例 ----
         let title = widgets::inline_title_description(
             ui,
@@ -124,23 +135,32 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         let selected_tooltip = encoder_doc_tooltip(&state.preset.video_encoder_codec);
         let mut missing_note: Option<&'static str> = None;
         widgets::param_flat_card(ui, |ui| {
-            multi_column_row(ui, |ui| {
+            let mut render_selection_fields = |ui: &mut egui::Ui| {
                 // ---- 媒体类型 ----
-                inline_label(ui, "媒体类型").on_hover_text("视频：常规编码；图片：单帧图片编码器");
                 // 6.6.8：媒体类型首项为空（3FUI 下拉不显示「未选择」）。
-                let options = [
-                    (VideoEncoderType::NotSelected, ""),
-                    (VideoEncoderType::Video, "视频"),
-                    (VideoEncoderType::Image, "图片"),
-                ];
-                let response = widgets::combo_enum_field(
+                let media_labels = ["", "视频", "图片"];
+                let mut media_selected = match state.preset.video_encoder_type {
+                    VideoEncoderType::Video => "视频",
+                    VideoEncoderType::Image => "图片",
+                    _ => "",
+                }
+                .to_owned();
+                let field = prefixed_field::prefixed_select(
                     ui,
                     "encoder-type",
-                    &mut state.preset.video_encoder_type,
-                    &options,
+                    "媒体类型",
+                    inline_text::named(&theme, NamedAccent::Orange),
+                    &mut media_selected,
+                    &media_labels,
                     ENCODER_TYPE_WIDTH,
-                    Some("视频：常规编码；图片：单帧图片编码器"),
+                    None,
                 );
+                let response = widgets::FieldResponse {
+                    response: field
+                        .response
+                        .on_hover_text("视频：常规编码；图片：单帧图片编码器"),
+                    changed: field.changed,
+                };
                 #[cfg(test)]
                 if crate::layout_probe::is_enabled()
                     && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
@@ -148,20 +168,25 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     slot.push(("媒体类型", response.response.rect));
                 }
                 if response.changed() {
+                    state.preset.video_encoder_type = match media_selected.as_str() {
+                        "视频" => VideoEncoderType::Video,
+                        "图片" => VideoEncoderType::Image,
+                        _ => VideoEncoderType::NotSelected,
+                    };
                     state.preset_modified = true;
                     reset_category_and_codec(state);
                 }
 
                 // ---- 编码标准（编码器分类） ----
-                inline_label(ui, "编码标准")
-                    .on_hover_text("按编码器系列分组（如 H.264 / AV1 / ProRes）");
                 if categories.is_empty() {
                     missing_note = Some("请先选择媒体类型");
                     ui.add_enabled_ui(false, |ui| {
                         let mut empty = String::new();
-                        let _response = widgets::combo_field(
+                        let _response = prefixed_field::prefixed_select(
                             ui,
                             "encoder-category",
+                            "编码标准",
+                            inline_text::named(&theme, NamedAccent::Orange),
                             &mut empty,
                             &[],
                             ENCODER_CATEGORY_WIDTH,
@@ -181,14 +206,22 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         selected = categories[0].clone();
                         state.preset.video_encoder_category = selected.clone();
                     }
-                    let response = widgets::combo_field(
+                    let field = prefixed_field::prefixed_select(
                         ui,
                         "encoder-category",
+                        "编码标准",
+                        inline_text::named(&theme, NamedAccent::Orange),
                         &mut selected,
                         &items,
                         ENCODER_CATEGORY_WIDTH,
-                        Some("选择编码器分类"),
+                        None,
                     );
+                    let response = widgets::FieldResponse {
+                        response: field
+                            .response
+                            .on_hover_text("按编码器系列分组（如 H.264 / AV1 / ProRes）"),
+                        changed: field.changed,
+                    };
                     #[cfg(test)]
                     if crate::layout_probe::is_enabled()
                         && let Ok(mut slot) = TEST_ENCODER_SELECTION_RECTS.lock()
@@ -203,18 +236,25 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
 
                 // ---- 具体编码器 ----
-                inline_label(ui, "编码器").on_hover_text(&selected_tooltip);
                 if encoder_names.is_empty() && missing_note.is_none() {
                     missing_note = Some("当前编码标准没有可用编码器");
                 }
                 let mut codec_selected: Option<String> = None;
                 let mut codec_rect: Option<egui::Rect> = None;
-                ui.add_enabled_ui(!encoder_names.is_empty(), |ui| {
-                    let (selected, rect) =
-                        encoder_codec_combo(ui, state, &encoder_names, ENCODER_CODEC_WIDTH);
-                    codec_selected = selected;
-                    codec_rect = Some(rect);
-                });
+                let codec_response = ui
+                    .add_enabled_ui(!encoder_names.is_empty(), |ui| {
+                        let (selected, response) = encoder_codec_combo(
+                            ui,
+                            state,
+                            &encoder_names,
+                            ENCODER_CODEC_WIDTH,
+                        );
+                        codec_selected = selected;
+                        codec_rect = Some(response.rect);
+                        response
+                    })
+                    .inner;
+                codec_response.on_hover_text(&selected_tooltip);
                 #[cfg(test)]
                 if crate::layout_probe::is_enabled()
                     && let (Ok(mut slot), Some(rect)) =
@@ -228,7 +268,18 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.video_encoder_codec = selected;
                     state.preset_modified = true;
                 }
-            });
+            };
+            if ui.available_width()
+                >= ENCODER_TYPE_WIDTH
+                    + widgets::FORM_LABEL_GAP
+                    + ENCODER_CATEGORY_WIDTH
+                    + widgets::FORM_LABEL_GAP
+                    + ENCODER_CODEC_WIDTH
+            {
+                multi_column_row(ui, |ui| render_selection_fields(ui));
+            } else {
+                ui.vertical(|ui| render_selection_fields(ui));
+            }
             if let Some(note) = missing_note {
                 widgets::wrapped_label(ui, note, theme.text_secondary, theme.font_small);
             }
@@ -359,28 +410,42 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         widgets::param_flat_card(ui, |ui| {
             widgets::param_group_title(ui, "特定选项");
             multi_column_row(ui, |ui| {
-                inline_label(ui, "GPU 编号（NVIDIA）").on_hover_text(
+                prefixed_field::prefixed_text_field(
+                    ui,
+                    "encoder-gpu",
+                    "-gpu",
+                    inline_text::named(&theme, NamedAccent::YellowGreen),
+                    &mut state.preset.video_encoder_gpu,
+                    "",
+                    GPU_FIELD_WIDTH,
+                );
+                ui.label(
+                    egui::RichText::new("NVIDIA GPU 索引")
+                        .size(theme.font_small)
+                        .color(theme.text),
+                )
+                .on_hover_text(
                     "NVIDIA GPU 索引；与任务管理器/NVIDIA 工具显示的编号可能不同。\
                      仅适用于「CPU 解码 + NVENC 编码」的组合；全 NVIDIA CUDA 链路不需要该参数，\
                      硬件在解码页指定。",
                 );
-                widgets::text_field(
-                    ui,
-                    "encoder-gpu",
-                    &mut state.preset.video_encoder_gpu,
-                    "-gpu",
-                    GPU_FIELD_WIDTH,
-                );
-                inline_label(ui, "编码线程数").on_hover_text(
-                    "CPU 编码线程数；不保证生效：编码器有自己的线程策略，\
-                     多数硬件编码器会忽略该参数。",
-                );
-                widgets::text_field(
+                prefixed_field::prefixed_text_field(
                     ui,
                     "encoder-threads",
-                    &mut state.preset.video_encoder_threads,
                     "-threads",
+                    inline_text::named(&theme, NamedAccent::MediumPurple),
+                    &mut state.preset.video_encoder_threads,
+                    "",
                     THREADS_FIELD_WIDTH,
+                );
+                ui.label(
+                    egui::RichText::new("CPU 编码线程数")
+                        .size(theme.font_small)
+                        .color(theme.text),
+                )
+                .on_hover_text(
+                    "CPU 编码线程数；不保证生效：编码器有自己的线程策略，\
+                     多数硬件编码器会忽略该参数。",
                 );
             });
         });
@@ -388,19 +453,20 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 基准测试 ----
         render_benchmark_card(state, ui);
+            },
+        );
     });
 
     render_benchmark_confirm(state, ui);
 }
 
-/// 3FUI 参数行内的常驻短标签（`PrefixText` 语义，小号弱化色）。
-fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let theme = crate::theme::current(ui.ctx());
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_secondary),
-    )
+/// 视频编码器页右侧留白：内容充足时保留 16px，极窄窗口回退为 0。
+fn video_encoder_right_gutter(available_width: f32) -> f32 {
+    if available_width > VIDEO_ENCODER_MIN_GUTTER_WIDTH {
+        VIDEO_ENCODER_RIGHT_GUTTER
+    } else {
+        0.0
+    }
 }
 
 /// 3FUI 42px 参数行：行内并排多列（间距 10；窄窗自动换行，不撑出视口）。
@@ -420,19 +486,39 @@ fn encoder_codec_combo(
     state: &AppState,
     encoder_names: &[String],
     width: f32,
-) -> (Option<String>, egui::Rect) {
+) -> (Option<String>, egui::Response) {
     let theme = crate::theme::current(ui.ctx());
+    let width = width.min(ui.available_width()).max(80.0);
+    let enabled = ui.is_enabled();
     let mut selected = state.preset.video_encoder_codec.clone();
     let mut changed = false;
     let response = ui
         .push_id("encoder-codec", |ui| {
             ui.scope(|ui| {
-                ui.spacing_mut().interact_size.y = theme.control_height;
-                let selected_text = if selected.is_empty() {
+                prefixed_field::apply_combo_visuals(ui, &theme);
+                let display = if selected.is_empty() {
                     "（空）".to_owned()
                 } else {
                     selected.clone()
                 };
+                let prefix_color = if enabled {
+                    inline_text::named(&theme, NamedAccent::Orange)
+                } else {
+                    theme.text_disabled
+                };
+                let selected_text = prefixed_field::prefixed_job(
+                    &theme,
+                    "编码器",
+                    prefix_color,
+                    display.as_str(),
+                    if enabled {
+                        theme.text
+                    } else {
+                        theme.text_disabled
+                    },
+                    None,
+                    width,
+                );
                 egui::ComboBox::from_id_salt("codec")
                     .width(width)
                     .selected_text(selected_text)
@@ -460,7 +546,6 @@ fn encoder_codec_combo(
                         }
                     })
                     .response
-                    .rect
             })
             .inner
         })
@@ -470,27 +555,40 @@ fn encoder_codec_combo(
 
 /// 编码器前缀图例（lib=CPU、nvenc=NVIDIA、qsv=Intel、amf=AMD）。
 fn render_encoder_legend(ui: &mut egui::Ui, theme: &Theme) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            egui::RichText::new("编码器前缀：")
-                .size(theme.font_small)
-                .color(theme.text_secondary),
-        );
-        for (prefix, vendor, color) in [
-            ("lib=", "CPU", theme.text_secondary),
-            ("nvenc=", "NVIDIA", COLOR_NVIDIA),
-            ("qsv=", "Intel", COLOR_INTEL),
-            ("amf=", "AMD", COLOR_AMD),
-        ] {
-            ui.label(
-                egui::RichText::new(format!("{prefix}{vendor}"))
-                    .size(theme.font_small)
-                    .monospace()
-                    .color(color),
-            );
-            ui.add_space(6.0);
-        }
-    });
+    let size = theme.font_small;
+    inline_text::rich_line(
+        ui,
+        vec![
+            Piece::body("编码器前缀：lib = ", theme.text_secondary, theme).with_size(size),
+            Piece::body(
+                "CPU",
+                inline_text::named(theme, NamedAccent::MediumPurple),
+                theme,
+            )
+            .with_size(size),
+            Piece::body("，nvenc = ", theme.text_secondary, theme).with_size(size),
+            Piece::body(
+                "NVIDIA",
+                inline_text::named(theme, NamedAccent::YellowGreen),
+                theme,
+            )
+            .with_size(size),
+            Piece::body("，qsv = ", theme.text_secondary, theme).with_size(size),
+            Piece::body(
+                "Intel",
+                inline_text::named(theme, NamedAccent::CornflowerBlue),
+                theme,
+            )
+            .with_size(size),
+            Piece::body("，amf = ", theme.text_secondary, theme).with_size(size),
+            Piece::body(
+                "AMD",
+                inline_text::named(theme, NamedAccent::IndianRed),
+                theme,
+            )
+            .with_size(size),
+        ],
+    );
     ui.add_space(4.0);
 }
 
@@ -562,14 +660,7 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
     let confirm_pending = state.benchmark.pending_confirm();
 
     widgets::param_flat_card(ui, |ui| {
-        widgets::param_group_title(ui, "基准测试");
-        widgets::wrapped_label(
-            ui,
-            "使用 testsrc2 合成画面并应用当前全部视频编码参数运行 10 秒；输出直接丢弃，不会写入文件。\
-             首个进度到达后开始计时。",
-            theme.text_secondary,
-            theme.font_small,
-        );
+        inline_text::heading_toned(ui, "基准测试", BENCHMARK_NOTE, theme.text_description);
         ui.add_space(4.0);
 
         // 当前配置显示（CPU → 内存 → 各 GPU；异步加载，失败保持“无”）。
@@ -577,34 +668,38 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
         ui.add_space(2.0);
 
         // 测试分辨率。
-        widgets::labeled_row(
-            ui,
-            RowLabel::new("测试分辨率").tooltip("合成源 testsrc2 的尺寸；默认 1080P"),
-            |ui| {
-                let labels: Vec<&str> = RESOLUTIONS.iter().map(|item| item.label).collect();
-                let mut selected = resolution.label.to_owned();
-                let response = widgets::combo_field(
-                    ui,
-                    "benchmark-resolution",
-                    &mut selected,
-                    &labels,
-                    BENCHMARK_RESOLUTION_WIDTH,
-                    None,
-                );
-                if response.changed()
-                    && let Some(index) = RESOLUTIONS.iter().position(|item| item.label == selected)
-                {
-                    state.benchmark.set_resolution_index(index);
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("{}×{}", resolution.width, resolution.height))
-                        .size(theme.font_small)
-                        .monospace()
-                        .color(theme.text_weak),
-                );
-            },
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+            let labels: Vec<&str> = RESOLUTIONS.iter().map(|item| item.label).collect();
+            let mut selected = resolution.label.to_owned();
+            let field = prefixed_field::prefixed_select(
+                ui,
+                "benchmark-resolution",
+                "测试分辨率",
+                inline_text::named(&theme, NamedAccent::Violet),
+                &mut selected,
+                &labels,
+                BENCHMARK_RESOLUTION_WIDTH,
+                None,
+            );
+            let response = widgets::FieldResponse {
+                response: field
+                    .response
+                    .on_hover_text("合成源 testsrc2 的尺寸；默认 1080P"),
+                changed: field.changed,
+            };
+            if response.changed()
+                && let Some(index) = RESOLUTIONS.iter().position(|item| item.label == selected)
+            {
+                state.benchmark.set_resolution_index(index);
+            }
+            ui.label(
+                egui::RichText::new(format!("{}×{}", resolution.width, resolution.height))
+                    .size(theme.font_small)
+                    .monospace()
+                    .color(theme.text_weak),
+            );
+        });
 
         // 开始 / 停止 + 运行状态。
         ui.horizontal(|ui| {
@@ -710,7 +805,10 @@ fn render_current_config(ui: &mut egui::Ui, theme: &Theme, config: Option<&Confi
         );
         let mut parts: Vec<(String, egui::Color32)> = Vec::new();
         if let Some(cpu) = &config.cpu {
-            parts.push((cpu.clone(), COLOR_CPU_NAME));
+            parts.push((
+                cpu.clone(),
+                inline_text::named(theme, NamedAccent::MediumPurple),
+            ));
         }
         if config.memory_bytes > 0 {
             parts.push((format_bytes(config.memory_bytes), theme.text));
@@ -738,9 +836,9 @@ fn render_current_config(ui: &mut egui::Ui, theme: &Theme, config: Option<&Confi
 /// GPU 厂商展示色。
 fn gpu_vendor_color(vendor: GpuVendor, theme: &Theme) -> egui::Color32 {
     match vendor {
-        GpuVendor::Nvidia => COLOR_NVIDIA,
-        GpuVendor::Amd => COLOR_AMD,
-        GpuVendor::Intel => COLOR_INTEL,
+        GpuVendor::Nvidia => inline_text::named(theme, NamedAccent::YellowGreen),
+        GpuVendor::Amd => inline_text::named(theme, NamedAccent::IndianRed),
+        GpuVendor::Intel => inline_text::named(theme, NamedAccent::CornflowerBlue),
         GpuVendor::Other => theme.text,
     }
 }
@@ -866,40 +964,72 @@ fn render_param_combo(
     let mut items: Vec<&str> = vec![""];
     items.extend(params.values.iter().map(String::as_str));
     let theme = crate::theme::current(ui.ctx());
-    let row = ui
-        .allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), theme.row_height),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add(egui::Label::new(label))
-                    .on_hover_text(params.range_help.as_str());
-                ui.add_space(widgets::FORM_LABEL_GAP);
-                // 3FUI 参数名使用 Orange 语义色强调（不改变参数名本身）。
-                ui.label(
-                    egui::RichText::new(param)
-                        .size(theme.font_small)
-                        .color(theme.tone_warning),
-                )
-                .on_hover_text(params.range_help.as_str());
-                ui.add_space(widgets::FORM_LABEL_GAP);
-                let mut selected = value.clone();
-                let response = widgets::combo_field(
-                    ui,
-                    ("encoder-param", label),
-                    &mut selected,
-                    &items,
-                    GENERAL_PARAM_WIDTH,
-                    Some(&params.range_help),
-                );
-                if response.changed() {
-                    *value = selected;
-                    *modified = true;
-                }
-            },
-        )
-        .response;
-    let _ = row;
+    let note = match label {
+        "编码预设" => PRESET_NOTE,
+        "配置文件" => PROFILE_NOTE,
+        "场景优化" => TUNE_NOTE,
+        _ => "",
+    };
+    let mut selected = value.clone();
+    let mut pieces = vec![Piece::body(label, theme.text, &theme).with_size(theme.font_small)];
+    if !note.is_empty() {
+        pieces.push(
+            Piece::body(note, theme.text_secondary, &theme)
+                .with_size(theme.font_small)
+                .with_gap(10.0),
+        );
+    }
+    let available = ui.available_width();
+    if available >= GENERAL_PARAM_WIDTH + widgets::FORM_LABEL_GAP + 140.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+            ui.set_min_height(theme.row_height);
+            let field = prefixed_field::prefixed_select(
+                ui,
+                ("encoder-param", label),
+                param,
+                inline_text::named(&theme, NamedAccent::Orange),
+                &mut selected,
+                &items,
+                GENERAL_PARAM_WIDTH,
+                None,
+            );
+            let response = widgets::FieldResponse {
+                response: field.response.on_hover_text(params.range_help.as_str()),
+                changed: field.changed,
+            };
+            if response.changed() {
+                *value = selected.clone();
+                *modified = true;
+            }
+            let hint = inline_text::rich_line(ui, pieces);
+            hint.on_hover_text(params.range_help.as_str());
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+            let field = prefixed_field::prefixed_select(
+                ui,
+                ("encoder-param", label),
+                param,
+                inline_text::named(&theme, NamedAccent::Orange),
+                &mut selected,
+                &items,
+                GENERAL_PARAM_WIDTH,
+                None,
+            );
+            let response = widgets::FieldResponse {
+                response: field.response.on_hover_text(params.range_help.as_str()),
+                changed: field.changed,
+            };
+            if response.changed() {
+                *value = selected;
+                *modified = true;
+            }
+        });
+        let hint = inline_text::rich_line(ui, pieces);
+        hint.on_hover_text(params.range_help.as_str());
+    }
 }
 
 /// 类型变化后：分类无效时重置分类与编码器。
@@ -989,7 +1119,9 @@ mod tests {
             "停止",
         ] {
             assert!(
-                texts.iter().any(|text| text == expected),
+                texts
+                    .iter()
+                    .any(|text| text == expected || text.starts_with(expected)),
                 "页面缺少关键文本「{expected}」：{texts:?}"
             );
         }
@@ -1142,8 +1274,8 @@ mod tests {
                     )
                 })
         };
-        let gpu = field(&records, "水印=-gpu");
-        let threads = field(&records, "水印=-threads");
+        let gpu = field(&records, "encoder-gpu");
+        let threads = field(&records, "encoder-threads");
         assert!((gpu.width() - GPU_FIELD_WIDTH).abs() < 1.0);
         assert!((threads.width() - THREADS_FIELD_WIDTH).abs() < 1.0);
         assert!(
@@ -1257,13 +1389,17 @@ mod tests {
         let texts = render_image_encoder_texts();
         for label in ["编码预设", "配置文件", "场景优化"] {
             assert!(
-                texts.iter().any(|text| text == label),
+                texts
+                    .iter()
+                    .any(|text| text == label || text.starts_with(label)),
                 "通用设置应保留「{label}」行：{texts:#?}"
             );
         }
         for param in ["-preset", "-profile", "-tune"] {
             assert!(
-                texts.iter().any(|text| text == param),
+                texts
+                    .iter()
+                    .any(|text| text.trim() == param || text.starts_with(param)),
                 "行标签应显示前缀「{param}」：{texts:#?}"
             );
         }
@@ -1305,5 +1441,88 @@ mod tests {
         assert!(reason.contains("复制流"), "{reason}");
         state.preset.video_encoder_codec = "libx264".to_owned();
         assert!(benchmark_start_block(&state).is_none());
+    }
+
+    fn render_video_encoder_extent(content_width: f32) -> (f32, Vec<(String, egui::Rect)>) {
+        let mut state = encoder_page_state(VideoEncoderType::Video, "H.264/AVC", "libx264");
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut max_right = 0.0_f32;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1800.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1800.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            fn visit(
+                shape: &egui::Shape,
+                max_right: &mut f32,
+                texts: &mut Vec<(String, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        *max_right = max_right.max(rect.right());
+                        texts.push((text.galley.text().to_owned(), rect));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            visit(shape, max_right, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            max_right = 0.0;
+            texts.clear();
+            for clipped in &output.shapes {
+                visit(&clipped.shape, &mut max_right, &mut texts);
+            }
+            output.textures_delta.clear();
+        }
+        (max_right, texts)
+    }
+
+    /// 回归（用户反馈）：视频编码器页内容需与右侧边缘保留额外留白；
+    /// 中等与宽内容宽度都缩进 16px，极窄宽度放弃留白避免挤坏控件。
+    #[test]
+    fn video_encoder_keeps_right_edge_gutter_and_safe_narrow_layout() {
+        for width in [944.0_f32, 734.0] {
+            let (max_right, texts) = render_video_encoder_extent(width);
+            assert!(
+                max_right <= width - 16.0 + 0.75,
+                "内容右缘 {max_right} 应至少距视口右缘 16px（内容宽 {width}）"
+            );
+            assert!(
+                texts.iter().any(|(text, _)| text.contains("基准测试")),
+                "缩进后仍应完整渲染基准测试说明"
+            );
+        }
+        let narrow_width = 300.0;
+        let (max_right, texts) = render_video_encoder_extent(narrow_width);
+        let offenders: Vec<_> = texts
+            .iter()
+            .filter(|(_, rect)| rect.right() > narrow_width + 0.75)
+            .collect();
+        assert!(
+            max_right <= narrow_width + 0.75,
+            "极窄视口不应因额外留白而溢出：max_right={max_right} width={narrow_width} offenders={offenders:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.contains("媒体类型")),
+            "窄窗仍应保留核心控件标签"
+        );
     }
 }

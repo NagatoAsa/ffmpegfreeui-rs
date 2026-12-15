@@ -21,7 +21,10 @@ use ffmpegfreeui_rs_core::preset::{
 
 use crate::events::UiCommand;
 use crate::state::AppState;
+use crate::theme::Theme;
 use crate::widgets;
+
+use super::inline_text::{self, NamedAccent, Piece};
 
 /// 字幕流操作选项（`Form_v6_参数面板_流控制.Designer.vb:543-548`，首项空）。
 pub const SUBTITLE_OPERATION_OPTIONS: [(SubtitleOperation, &str); 6] = [
@@ -68,18 +71,143 @@ pub const MP4_SUBTITLE_HINT: &str = "mp4 仅支持 mov_text 字幕";
 /// 首个输入文件提示(Designer:150)。
 pub const FIRST_INPUT_HINT: &str = "这些功能仅应用于首个 -i 的文件";
 /// 保留附加内容提示(Designer:289)。
-pub const KEEP_EXTRAS_HINT: &str = "这些功能强制使用 -map，因为无法在一般情况下处理这些需求\n\
-就像 最下方所说的 一样，注意对其他类的流使用 -map，也就是 填写上面的文本框";
+pub const KEEP_EXTRAS_HINT: &str = "这些功能强制使用 -map，因为无法在一般情况下处理这些需求\n就像最下方所说的一样，注意对其他类的流使用 -map，也就是填写上面的文本框";
 
 /// 流控制底部 `-map` 说明（`Form_v6_参数面板_流控制.resx` 的
-/// `HCL_流控制底部说明.Text`，逐行保留原文）。
+/// `HCL_流控制底部说明.Text`；清理中文强调词两侧因 HTML 片段产生的多余空格）。
 pub const MAP_FOOTNOTE_LINES: [&str; 5] = [
-    "ffmpeg 的 -map 参数具有很高的优先级，当使用其指定流参数时 其他类型的流也必须带上 -map",
-    "否则 ffmpeg 可能会 丢弃流，ffmpeg 默认的逻辑是视频和音频分别只保留一个",
+    "ffmpeg 的 -map 参数具有很高的优先级，当使用其指定流参数时其他类型的流也必须带上 -map",
+    "否则 ffmpeg 可能会丢弃流，ffmpeg 默认的逻辑是视频和音频分别只保留一个",
     "必须指定了具体的流才可以使用“然后保留其他流”，否则会发生意外情况",
     "当同时指定流和保留其他流时，可能有部分参数与该逻辑不兼容",
     "处理多轨媒体时需要注意，尽量使用滤镜实现其他需求",
 ];
+
+fn small(text: &str, color: egui::Color32, theme: &Theme) -> Piece {
+    Piece::body(text, color, theme).with_size(theme.font_small)
+}
+
+fn video_format_pieces(theme: &Theme) -> Vec<Piece> {
+    let gainsboro = inline_text::named(theme, NamedAccent::Gainsboro);
+    let blue = inline_text::named(theme, NamedAccent::CornflowerBlue);
+    vec![
+        small("格式：", theme.text_secondary, theme),
+        small("文件索引", gainsboro, theme),
+        small(":", theme.text_secondary, theme),
+        small("v", blue, theme),
+        small(":", theme.text_secondary, theme),
+        small("流索引", gainsboro, theme),
+        small(
+            "\n例如：0:v 表示第一个文件的全部视频流",
+            theme.text_secondary,
+            theme,
+        ),
+    ]
+}
+
+fn audio_format_pieces(theme: &Theme) -> Vec<Piece> {
+    let gainsboro = inline_text::named(theme, NamedAccent::Gainsboro);
+    let green = inline_text::named(theme, NamedAccent::MediumSeaGreen);
+    vec![
+        small("格式：", theme.text_secondary, theme),
+        small("文件索引", gainsboro, theme),
+        small(":", theme.text_secondary, theme),
+        small("a", green, theme),
+        small(":", theme.text_secondary, theme),
+        small("流索引", gainsboro, theme),
+        small(
+            "\n例如：0:a 表示第一个文件的全部音频流",
+            theme.text_secondary,
+            theme,
+        ),
+    ]
+}
+
+fn subtitle_format_pieces(theme: &Theme) -> Vec<Piece> {
+    let gainsboro = inline_text::named(theme, NamedAccent::Gainsboro);
+    let purple = inline_text::named(theme, NamedAccent::MediumPurple);
+    vec![
+        small("格式：", theme.text_secondary, theme),
+        small("文件索引", gainsboro, theme),
+        small(":", theme.text_secondary, theme),
+        small("s", purple, theme),
+        small(":", theme.text_secondary, theme),
+        small("流索引", gainsboro, theme),
+        small(
+            "，例如：0:s 表示第一个文件的全部字幕流",
+            theme.text_secondary,
+            theme,
+        ),
+    ]
+}
+
+fn keep_extras_pieces(theme: &Theme) -> Vec<Piece> {
+    let yellow_green = inline_text::named(theme, NamedAccent::YellowGreen);
+    let indian_red = inline_text::named(theme, NamedAccent::IndianRed);
+    vec![
+        small("这些功能强制使用 ", theme.text_secondary, theme),
+        Piece::code("-map", yellow_green, theme),
+        small(
+            "，因为无法在一般情况下处理这些需求\n就像",
+            theme.text_secondary,
+            theme,
+        ),
+        small("最下方所说的", yellow_green, theme),
+        small("一样，注意对其他类的流使用 ", theme.text_secondary, theme),
+        Piece::code("-map", yellow_green, theme),
+        small("，也就是", theme.text_secondary, theme),
+        small("填写上面的文本框", indian_red, theme),
+    ]
+}
+
+fn mp4_hint_pieces(theme: &Theme) -> Vec<Piece> {
+    let yellow_green = inline_text::named(theme, NamedAccent::YellowGreen);
+    let indian_red = inline_text::named(theme, NamedAccent::IndianRed);
+    vec![
+        small("mp4", yellow_green, theme),
+        small(" 仅支持 ", theme.text_secondary, theme),
+        Piece::code("mov_text", indian_red, theme),
+        small(" 字幕", theme.text_secondary, theme),
+    ]
+}
+
+fn visual_hint_pieces(theme: &Theme) -> Vec<Piece> {
+    let gainsboro = inline_text::named(theme, NamedAccent::Gainsboro);
+    vec![
+        small("推荐使用 ", theme.text_secondary, theme),
+        small("可视化选择器", gainsboro, theme),
+        small(" 来快速填写上面三个文本框", theme.text_secondary, theme),
+    ]
+}
+
+fn footnote_pieces(index: usize, theme: &Theme) -> Vec<Piece> {
+    let yellow_green = inline_text::named(theme, NamedAccent::YellowGreen);
+    let indian_red = inline_text::named(theme, NamedAccent::IndianRed);
+    match index {
+        0 => vec![
+            small("ffmpeg 的 ", theme.text_secondary, theme),
+            Piece::code("-map", yellow_green, theme),
+            small(" 参数具有", theme.text_secondary, theme),
+            small("很高的优先级", indian_red, theme),
+            small("，当使用其指定流参数时", theme.text_secondary, theme),
+            small("其他类型的流也必须带上 -map", yellow_green, theme),
+        ],
+        1 => vec![
+            small("否则 ffmpeg 可能会", theme.text_secondary, theme),
+            small("丢弃流", indian_red, theme),
+            small(
+                "，ffmpeg 默认的逻辑是视频和音频分别只保留一个",
+                theme.text_secondary,
+                theme,
+            ),
+        ],
+        other => vec![small(
+            MAP_FOOTNOTE_LINES[other],
+            theme.text_secondary,
+            theme,
+        )],
+    }
+}
 
 /// 把 `Vec<String>` 规整为逗号分隔文本（去空、去重、保序）。
 fn join_list(list: &[String]) -> String {
@@ -157,11 +285,43 @@ fn stream_map_row(
     let row_height = theme.row_height;
     let mut changed = false;
     let mut text = join_list(list);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), row_height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+    let pieces = if hint == VIDEO_FORMAT_HINT {
+        video_format_pieces(&theme)
+    } else {
+        audio_format_pieces(&theme)
+    };
+    let inline_hint = ui.available_width() >= STREAM_MAP_WIDTH + ROW_GAP + keep_width + 8.0 + 160.0;
+    if inline_hint {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if widgets::text_field(
+                    ui,
+                    id_salt,
+                    &mut text,
+                    STREAM_SELECTION_WATER,
+                    STREAM_MAP_WIDTH,
+                )
+                .changed()
+                {
+                    *list = split_list(&text);
+                    changed = true;
+                }
+                ui.add_space(ROW_GAP);
+                fixed_cell(ui, keep_width, row_height, |ui| {
+                    if widgets::param_checkbox(ui, keep_label, keep).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(8.0);
+                inline_text::rich_line(ui, pieces);
+            },
+        );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = ROW_GAP;
             if widgets::text_field(
                 ui,
                 id_salt,
@@ -174,16 +334,12 @@ fn stream_map_row(
                 *list = split_list(&text);
                 changed = true;
             }
-            ui.add_space(ROW_GAP);
-            fixed_cell(ui, keep_width, row_height, |ui| {
-                if widgets::param_checkbox(ui, keep_label, keep).changed() {
-                    changed = true;
-                }
-            });
-            ui.add_space(8.0);
-            widgets::wrapped_label(ui, hint, theme.text_secondary, theme.font_small);
-        },
-    );
+            if widgets::param_checkbox(ui, keep_label, keep).changed() {
+                changed = true;
+            }
+        });
+        inline_text::rich_line(ui, pieces);
+    }
     changed
 }
 
@@ -193,7 +349,18 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     widgets::page_scroll(ui, "param-stream-control", |ui| {
         // ---- 视频流（3FUI Panel5 + HCL_视频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::inline_title_description(ui, "将 视频参数 应用于哪些文件和流（v）", "");
+            inline_text::rich_line(
+                ui,
+                vec![
+                    Piece::heading("将 ", theme.text, &theme),
+                    Piece::heading(
+                        "视频参数",
+                        inline_text::named(&theme, NamedAccent::CornflowerBlue),
+                        &theme,
+                    ),
+                    Piece::heading(" 应用于哪些文件和流（v）", theme.text, &theme),
+                ],
+            );
             if stream_map_row(
                 ui,
                 "stream-video-map",
@@ -210,7 +377,18 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 音频流（3FUI Panel1 + HCL_音频流选择说明）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::inline_title_description(ui, "将 音频参数 应用于哪些文件和流（a）", "");
+            inline_text::rich_line(
+                ui,
+                vec![
+                    Piece::heading("将 ", theme.text, &theme),
+                    Piece::heading(
+                        "音频参数",
+                        inline_text::named(&theme, NamedAccent::MediumSeaGreen),
+                        &theme,
+                    ),
+                    Piece::heading(" 应用于哪些文件和流（a）", theme.text, &theme),
+                ],
+            );
             if stream_map_row(
                 ui,
                 "stream-audio-map",
@@ -227,14 +405,67 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 字幕流（3FUI Panel2 行 + Panel3 格式说明 + Panel4 可视化选择器）----
         widgets::param_flat_card(ui, |ui| {
-            widgets::inline_title_description(ui, "使用哪些文件的哪些 字幕（s）", "");
+            inline_text::rich_line(
+                ui,
+                vec![
+                    Piece::heading("使用哪些文件的哪些 ", theme.text, &theme),
+                    Piece::heading(
+                        "字幕",
+                        inline_text::named(&theme, NamedAccent::MediumPurple),
+                        &theme,
+                    ),
+                    Piece::heading("（s）", theme.text, &theme),
+                ],
+            );
             let row_height = theme.row_height;
             let mut text = join_list(&state.preset.stream_subtitle_map);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+            let mut render_subtitle_fields_inline = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if widgets::text_field(
+                    ui,
+                    "stream-subtitle-map",
+                    &mut text,
+                    STREAM_SELECTION_WATER,
+                    STREAM_MAP_WIDTH,
+                )
+                .changed()
+                {
+                    state.preset.stream_subtitle_map = split_list(&text);
+                    state.preset_modified = true;
+                }
+                ui.add_space(ROW_GAP);
+                compact_label(ui, "如何操作", "字幕流的处理方式（复制/转封装/转码）");
+                let response = widgets::combo_enum_field(
+                    ui,
+                    "stream-subtitle-op",
+                    &mut state.preset.stream_subtitle_operation,
+                    &SUBTITLE_OPERATION_OPTIONS,
+                    SUBTITLE_OP_WIDTH,
+                    None,
+                );
+                if response.changed {
+                    state.preset_modified = true;
+                }
+                ui.add_space(8.0);
+                fixed_cell(ui, SUBTITLE_KEEP_WIDTH, row_height, |ui| {
+                    let response = widgets::param_checkbox(
+                        ui,
+                        "然后保留其他字幕流",
+                        &mut state.preset.stream_keep_other_subtitle,
+                    );
+                    if response.changed() {
+                        state.preset_modified = true;
+                    }
+                });
+            };
+            if ui.available_width() >= 660.0 {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), row_height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| render_subtitle_fields_inline(ui),
+                );
+            } else {
+                ui.vertical(|ui| {
                     if widgets::text_field(
                         ui,
                         "stream-subtitle-map",
@@ -247,53 +478,43 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         state.preset.stream_subtitle_map = split_list(&text);
                         state.preset_modified = true;
                     }
-                    ui.add_space(ROW_GAP);
-                    // 3FUI 用 `MCB_字幕流操作.WaterText = 如何操作` 表达含义；
-                    // 本实现改为常驻短标签，避免空值时丢失字段语义。
-                    compact_label(ui, "如何操作", "字幕流的处理方式（复制/转封装/转码）");
-                    let response = widgets::combo_enum_field(
-                        ui,
-                        "stream-subtitle-op",
-                        &mut state.preset.stream_subtitle_operation,
-                        &SUBTITLE_OPERATION_OPTIONS,
-                        SUBTITLE_OP_WIDTH,
-                        None,
-                    );
-                    if response.changed {
-                        state.preset_modified = true;
-                    }
-                    ui.add_space(8.0);
-                    fixed_cell(ui, SUBTITLE_KEEP_WIDTH, row_height, |ui| {
-                        let response = widgets::param_checkbox(
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        compact_label(ui, "如何操作", "字幕流的处理方式（复制/转封装/转码）");
+                        let response = widgets::combo_enum_field(
                             ui,
-                            "然后保留其他字幕流",
-                            &mut state.preset.stream_keep_other_subtitle,
+                            "stream-subtitle-op",
+                            &mut state.preset.stream_subtitle_operation,
+                            &SUBTITLE_OPERATION_OPTIONS,
+                            SUBTITLE_OP_WIDTH,
+                            None,
                         );
-                        if response.changed() {
+                        if response.changed {
                             state.preset_modified = true;
                         }
                     });
-                },
-            );
+                    if widgets::param_checkbox(
+                        ui,
+                        "然后保留其他字幕流",
+                        &mut state.preset.stream_keep_other_subtitle,
+                    )
+                    .changed()
+                    {
+                        state.preset_modified = true;
+                    }
+                });
+            }
             // 3FUI Panel3：字幕格式说明是独立一行（紧跟在字幕行之后）。
-            widgets::wrapped_label(
-                ui,
-                SUBTITLE_FORMAT_HINT,
-                theme.text_secondary,
-                theme.font_small,
-            );
+            inline_text::rich_line(ui, subtitle_format_pieces(&theme));
             ui.add_space(4.0);
             // 3FUI Panel4：可视化流选择器按钮（200×32） + 行尾说明。
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+            let mut render_visual = |ui: &mut egui::Ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = ROW_GAP;
                     let _ = VISUAL_SELECTOR_HEIGHT;
                     let button =
                         widgets::toolbar_button(ui, "可视化流选择器", VISUAL_SELECTOR_WIDTH);
                     if button.clicked() {
-                        // 3FUI `ModernButton1_Click`：传入三个文本目标与文件索引 "0"，无初始文件。
                         let video = join_list(&state.preset.stream_video_map);
                         let audio = join_list(&state.preset.stream_audio_map);
                         let subtitle = join_list(&state.preset.stream_subtitle_map);
@@ -301,72 +522,110 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                             .stream_selector
                             .open_with("0", &video, &audio, &subtitle);
                     }
-                    ui.add_space(8.0);
-                    widgets::wrapped_label(
-                        ui,
-                        "推荐使用 可视化选择器 来快速填写上面三个文本框",
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                },
-            );
+                    inline_text::rich_line(ui, visual_hint_pieces(&theme));
+                });
+            };
+            if ui.available_width() >= VISUAL_SELECTOR_WIDTH + ROW_GAP + 160.0 {
+                render_visual(ui);
+            } else {
+                let _ = VISUAL_SELECTOR_HEIGHT;
+                let button = widgets::toolbar_button(ui, "可视化流选择器", VISUAL_SELECTOR_WIDTH);
+                if button.clicked() {
+                    let video = join_list(&state.preset.stream_video_map);
+                    let audio = join_list(&state.preset.stream_audio_map);
+                    let subtitle = join_list(&state.preset.stream_subtitle_map);
+                    state
+                        .stream_selector
+                        .open_with("0", &video, &audio, &subtitle);
+                }
+                inline_text::rich_line(ui, visual_hint_pieces(&theme));
+            }
         });
         ui.add_space(6.0);
 
         // ---- 混流同名字幕（3FUI Panel6：4 个复选框同行 + 行尾 mp4 提示）----
         widgets::param_flat_card(ui, |ui| {
             widgets::inline_title_description(ui, "混流同名字幕", "");
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), theme.row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
+            if ui.available_width() >= 560.0 {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), theme.row_height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = widgets::CHECKBOX_TEXT_GAP;
+                        for (label, field) in [
+                            ("SRT", &mut state.preset.stream_auto_mux_srt),
+                            ("ASS", &mut state.preset.stream_auto_mux_ass),
+                            ("SSA", &mut state.preset.stream_auto_mux_ssa),
+                            (
+                                "转为 mov_text",
+                                &mut state.preset.stream_auto_mux_to_movtext,
+                            ),
+                        ] {
+                            let response = widgets::param_checkbox(ui, label, field);
+                            if response.changed() {
+                                state.preset_modified = true;
+                            }
+                        }
+                        inline_text::rich_line(ui, mp4_hint_pieces(&theme));
+                    },
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = widgets::CHECKBOX_TEXT_GAP;
                     for (label, field) in [
                         ("SRT", &mut state.preset.stream_auto_mux_srt),
                         ("ASS", &mut state.preset.stream_auto_mux_ass),
                         ("SSA", &mut state.preset.stream_auto_mux_ssa),
-                        (
-                            "转为 mov_text",
-                            &mut state.preset.stream_auto_mux_to_movtext,
-                        ),
                     ] {
                         let response = widgets::param_checkbox(ui, label, field);
                         if response.changed() {
                             state.preset_modified = true;
                         }
                     }
-                    widgets::wrapped_label(ui, MP4_SUBTITLE_HINT, theme.error, theme.font_small);
-                },
-            );
+                });
+                if widgets::param_checkbox(
+                    ui,
+                    "转为 mov_text",
+                    &mut state.preset.stream_auto_mux_to_movtext,
+                )
+                .changed()
+                {
+                    state.preset_modified = true;
+                }
+                inline_text::rich_line(ui, mp4_hint_pieces(&theme));
+            }
         });
         ui.add_space(6.0);
 
+        // 3FUI `HCL_保留附加内容提示` 位于混流区之后、元数据标题之前，
+        // 是独立说明段落；不把标题/说明拼进普通 horizontal。
+        inline_text::rich_line(ui, keep_extras_pieces(&theme));
+        ui.add_space(2.0);
+
         // ---- 元数据 / 章节 / 附件（3FUI Panel7：三个 150 宽下拉同行）----
         widgets::param_flat_card(ui, |ui| {
-            super::inline_title_toned(ui, "元数据 # 章节 # 附件", KEEP_EXTRAS_HINT, theme.warning);
-            let row_height = theme.row_height;
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (label, id_salt, hint) in [
-                        (
-                            "元数据选项",
-                            "stream-metadata-option",
-                            "元数据保留策略（3FUI 水印「元数据选项」）",
-                        ),
-                        (
-                            "章节选项",
-                            "stream-chapter-option",
-                            "章节保留策略（3FUI 水印「章节选项」）",
-                        ),
-                        (
-                            "附件选项",
-                            "stream-attachment-option",
-                            "附件保留策略（3FUI 水印「附件选项」）",
-                        ),
-                    ] {
+            widgets::param_group_title(ui, "元数据 # 章节 # 附件");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                for (label, id_salt, hint) in [
+                    (
+                        "元数据选项",
+                        "stream-metadata-option",
+                        "元数据保留策略（3FUI 水印「元数据选项」）",
+                    ),
+                    (
+                        "章节选项",
+                        "stream-chapter-option",
+                        "章节保留策略（3FUI 水印「章节选项」）",
+                    ),
+                    (
+                        "附件选项",
+                        "stream-attachment-option",
+                        "附件保留策略（3FUI 水印「附件选项」）",
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         compact_label(ui, label, hint);
                         let response = match id_salt {
                             "stream-metadata-option" => widgets::combo_enum_field(
@@ -397,17 +656,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         if response.changed {
                             state.preset_modified = true;
                         }
-                        ui.add_space(ROW_GAP);
-                    }
-                },
-            );
+                    });
+                }
+            });
             widgets::wrapped_label(ui, FIRST_INPUT_HINT, theme.text_secondary, theme.font_small);
         });
         ui.add_space(6.0);
 
         // ---- 底部 `-map` 原文说明（替代自造的「-map 警告」卡）----
-        for line in MAP_FOOTNOTE_LINES {
-            widgets::wrapped_label(ui, line, theme.text_secondary, theme.font_small);
+        for index in 0..MAP_FOOTNOTE_LINES.len() {
+            inline_text::rich_line(ui, footnote_pieces(index, &theme));
         }
     });
 }
@@ -790,6 +1048,243 @@ mod tests {
             assert!(
                 video.top() < audio.top() && audio.top() < subtitle.top(),
                 "流选择框顺序应为 视频 → 音频 → 字幕"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct StreamTextGeometry {
+        text: String,
+        rect: egui::Rect,
+        rows: usize,
+        row_lefts: Vec<f32>,
+        colors: Vec<egui::Color32>,
+    }
+
+    fn collect_stream_text_geometry(output: &egui::FullOutput) -> Vec<StreamTextGeometry> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<StreamTextGeometry>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let mut colors = Vec::new();
+                    for section in &text.galley.job.sections {
+                        if !colors.contains(&section.format.color) {
+                            colors.push(section.format.color);
+                        }
+                    }
+                    out.push(StreamTextGeometry {
+                        text: text.galley.text().to_owned(),
+                        rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        rows: text.galley.rows.len(),
+                        row_lefts: text.galley.rows.iter().map(|row| row.pos.x).collect(),
+                        colors,
+                    });
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_stream_text_geometry(content_width: f32) -> Vec<StreamTextGeometry> {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-stream-geometry-{content_width}-{}",
+                std::process::id()
+            ))),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut geometry = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 2200.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 2200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            geometry = collect_stream_text_geometry(&output);
+            output.textures_delta.clear();
+        }
+        geometry
+    }
+
+    fn stream_text_starting_with<'a>(
+        texts: &'a [StreamTextGeometry],
+        prefix: &str,
+    ) -> &'a StreamTextGeometry {
+        texts
+            .iter()
+            .find(|text| text.text.starts_with(prefix))
+            .unwrap_or_else(|| panic!("缺少以「{prefix}」开头的文本：{texts:#?}"))
+    }
+
+    /// 回归（用户反馈）：保留附加内容提示在「元数据 # 章节 # 附件」之前，
+    /// 与标题共用内容左轴；清理中文强调词两侧多余空格并恢复高亮；
+    /// 流标题、格式提示、mp4 提示和底部说明恢复语义色；窄窗只换行。
+    #[test]
+    fn stream_headings_hints_and_footnote_align_with_clean_colored_copy() {
+        let theme = crate::theme::Theme::dark();
+        let wide = render_stream_text_geometry(734.0);
+
+        let video_heading = stream_text_starting_with(&wide, "将 视频参数");
+        assert_eq!(video_heading.text, "将 视频参数 应用于哪些文件和流（v）");
+        assert!(
+            video_heading
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::CornflowerBlue)),
+            "视频参数标题应保留 CornflowerBlue 高亮：{:?}",
+            video_heading.colors
+        );
+        let audio_heading = stream_text_starting_with(&wide, "将 音频参数");
+        assert!(
+            audio_heading.colors.len() >= 2,
+            "音频参数标题应恢复语义高亮：{:?}",
+            audio_heading.colors
+        );
+        let subtitle_heading = stream_text_starting_with(&wide, "使用哪些文件的哪些");
+        assert!(
+            subtitle_heading
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::MediumPurple)),
+            "字幕标题应保留 MediumPurple 高亮：{:?}",
+            subtitle_heading.colors
+        );
+
+        let video_hint = stream_text_starting_with(&wide, "格式：文件索引:v:流索引");
+        assert_eq!(video_hint.text, VIDEO_FORMAT_HINT);
+        assert!(
+            video_hint
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::CornflowerBlue))
+                && video_hint.colors.len() >= 3,
+            "视频格式说明应区分字段/流类型/示例文字：{:?}",
+            video_hint.colors
+        );
+
+        const CLEAN_KEEP_EXTRAS: &str = "这些功能强制使用 -map，因为无法在一般情况下处理这些需求\n就像最下方所说的一样，注意对其他类的流使用 -map，也就是填写上面的文本框";
+        let extras_note = stream_text_starting_with(&wide, "这些功能强制使用");
+        let metadata_heading = stream_text_starting_with(&wide, "元数据 # 章节 # 附件");
+        assert_eq!(extras_note.text, CLEAN_KEEP_EXTRAS);
+        assert!(
+            extras_note.rect.top() < metadata_heading.rect.top(),
+            "保留附加内容提示应位于元数据标题之前：note={:?} heading={:?}",
+            extras_note.rect,
+            metadata_heading.rect
+        );
+        assert!(
+            (extras_note.rect.left() - metadata_heading.rect.left()).abs() <= 0.5,
+            "提示与元数据标题应共用左轴：{} vs {}",
+            extras_note.rect.left(),
+            metadata_heading.rect.left()
+        );
+        assert!(
+            extras_note
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::YellowGreen))
+                && extras_note
+                    .colors
+                    .contains(&inline_text::named(&theme, NamedAccent::IndianRed))
+                && extras_note.colors.len() >= 3,
+            "附加内容提示应恢复 -map / 最下方所说的 / 填写上面的文本框 高亮：{:?}",
+            extras_note.colors
+        );
+        for row_left in &extras_note.row_lefts {
+            assert!(
+                row_left.abs() <= 0.5,
+                "提示换行后各行应共用左缘，实际 {row_left}"
+            );
+        }
+
+        let mp4_hint = stream_text_starting_with(&wide, "mp4 仅支持");
+        assert_eq!(mp4_hint.text, MP4_SUBTITLE_HINT);
+        assert!(
+            mp4_hint
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::YellowGreen))
+                && mp4_hint
+                    .colors
+                    .contains(&inline_text::named(&theme, NamedAccent::IndianRed)),
+            "mp4 提示应恢复 mp4 / mov_text 语义高亮：{:?}",
+            mp4_hint.colors
+        );
+
+        const CLEAN_FOOTNOTE: &str =
+            "ffmpeg 的 -map 参数具有很高的优先级，当使用其指定流参数时其他类型的流也必须带上 -map";
+        let footnote = stream_text_starting_with(&wide, "ffmpeg 的 -map");
+        assert_eq!(footnote.text, CLEAN_FOOTNOTE);
+        assert!(
+            footnote
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::YellowGreen))
+                && footnote
+                    .colors
+                    .contains(&inline_text::named(&theme, NamedAccent::IndianRed)),
+            "底部说明应恢复 -map / 高优先级 / 丢弃流 高亮：{:?}",
+            footnote.colors
+        );
+
+        let all_copy: String = wide
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for abnormal in ["  ", " ，", " 。", "（ ", " ）"] {
+            assert!(
+                !all_copy.contains(abnormal),
+                "页面文案不应包含异常连续空格/标点前空格「{abnormal}」"
+            );
+        }
+
+        let narrow_width = 280.0;
+        let narrow = render_stream_text_geometry(narrow_width);
+        let overflow: Vec<_> = narrow
+            .iter()
+            .filter(|item| item.rect.right() > narrow_width + 0.5)
+            .map(|item| (item.text.clone(), item.rect))
+            .collect();
+        let narrow_note = stream_text_starting_with(&narrow, "这些功能强制使用");
+        let narrow_heading = stream_text_starting_with(&narrow, "元数据 # 章节 # 附件");
+        assert!(
+            narrow_note.rect.top() < narrow_heading.rect.top()
+                && (narrow_note.rect.left() - narrow_heading.rect.left()).abs() <= 0.5,
+            "窄窗下提示仍在标题之前并与标题左轴对齐"
+        );
+        assert!(
+            narrow_note.rows >= 3,
+            "窄窗下两行提示应继续自然折行：{} 行，rect={:?} text={:?} overflow={overflow:?}",
+            narrow_note.rows,
+            narrow_note.rect,
+            narrow_note.text
+        );
+        assert!(
+            narrow_note.rect.right() <= narrow_width + 0.5,
+            "窄窗提示不得溢出右缘：{:?}",
+            narrow_note.rect
+        );
+        for row_left in &narrow_note.row_lefts {
+            assert!(
+                row_left.abs() <= 0.5,
+                "窄窗折行后每行应共用左缘，实际 {row_left}"
             );
         }
     }

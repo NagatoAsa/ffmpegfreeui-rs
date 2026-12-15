@@ -70,6 +70,8 @@ const COL_EXT_WIDTH: f32 = 101.0;
 const COL_SIZE_WIDTH: f32 = 73.0;
 /// 准备文件表格列布局状态在 egui 临时数据中的稳定键。
 const PREPARE_COLUMN_LAYOUT_KEY: &str = "ffmpegfreeui-rs-prepare-table-layout";
+/// 准备文件表格列宽在 `ui-layout.json` 中的稳定表标识（经 `table_widths_layout_key` 映射为独立键）。
+const PREPARE_TABLE_WIDTHS_KEY: &str = "prepare-files";
 
 /// 是否深色主题（3FUI 截图对照口径）。
 fn is_dark(theme: &Theme) -> bool {
@@ -355,7 +357,16 @@ fn prepare_table(
                 grow: false,
             },
         ];
-        let preferred_widths = [COL_NAME_WIDTH, 120.0, COL_EXT_WIDTH, COL_SIZE_WIDTH];
+        let widths_layout_key =
+            crate::table_layout::table_widths_layout_key(PREPARE_TABLE_WIDTHS_KEY);
+        let widths_root = crate::table_layout::persisted_table_root(&ctx);
+        let preferred_widths = crate::table_layout::load_table_widths(
+            &ctx,
+            widths_root.as_deref(),
+            &widths_layout_key,
+            specs.len(),
+        )
+        .unwrap_or_else(|| vec![COL_NAME_WIDTH, 120.0, COL_EXT_WIDTH, COL_SIZE_WIDTH]);
         // 与 TableBuilder::available_width 同源：vscroll(true) 固定扣除滚动条预留；
         // 求解宽度、表头矩形与拖动手柄都以真实内容右缘为准，不覆盖滚动槽。
         let content_width = crate::table_layout::content_width(
@@ -594,7 +605,7 @@ fn prepare_table(
             header_origin,
             egui::vec2(content_width, theme.table_header_height),
         );
-        let _ = crate::table_layout::handle_header_resize(
+        let resize = crate::table_layout::handle_header_resize(
             ui,
             layout_id,
             &mut layout_state,
@@ -602,6 +613,15 @@ fn prepare_table(
             header_rect,
             spacing_x,
         );
+        // 只在表头拖动释放提交后落盘；首帧/窗口缩放自适应不写布局。
+        if let Some(committed) = resize.committed {
+            crate::table_layout::store_table_widths(
+                &ctx,
+                widths_root.as_deref(),
+                &widths_layout_key,
+                &committed,
+            );
+        }
         ctx.data_mut(|data| data.insert_temp(layout_id, layout_state));
 
         // 3FUI 空列表只保留表头与空白表格体，不画自造的空状态提示。
@@ -625,6 +645,8 @@ fn prepare_table(
 
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
+    // 本页列宽落盘目录：直接 render（测试/嵌入）时同样能写入 `<数据目录>/ui-layout.json`。
+    crate::table_layout::set_persisted_table_root(ui.ctx(), Some(state.data.root.as_path()));
     // 键盘 Delete：删除选中行。
     if state.prepared_selected.is_some() && ui.ctx().input(|i| i.key_pressed(egui::Key::Delete)) {
         remove_selected(state);
@@ -1274,9 +1296,19 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use table_interaction_probe::{CellProbe, RowProbe, Snapshot};
 
     const TEST_FRAME_DT: f64 = 1.0 / 60.0;
+    static NEXT_HARNESS_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_prepare_test_root() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-prepare-interaction-{}-{}",
+            std::process::id(),
+            NEXT_HARNESS_ROOT.fetch_add(1, AtomicOrdering::Relaxed)
+        ))
+    }
 
     fn test_prepared_files(count: usize) -> Vec<PreparedFile> {
         (0..count)
@@ -1406,11 +1438,11 @@ mod tests {
 
     impl RenderHarness {
         fn new(files: Vec<PreparedFile>) -> Self {
+            Self::with_root(files, unique_prepare_test_root())
+        }
+
+        fn with_root(files: Vec<PreparedFile>, root: PathBuf) -> Self {
             let ctx = egui::Context::default();
-            let root = std::env::temp_dir().join(format!(
-                "ffmpegfreeui-rs-prepare-interaction-{}",
-                std::process::id()
-            ));
             let mut state = AppState::new(
                 ffmpegfreeui_rs_core::settings::DataPaths::from_root(root),
                 ffmpegfreeui_rs_core::settings::Settings::default(),
@@ -1754,6 +1786,81 @@ mod tests {
             (right_after - content_right).abs() <= 1.0,
             "拖动后末列右缘 {right_after:.2} 仍应贴实际内容右边界 {content_right:.2}"
         );
+    }
+
+    /// 用户第 1 项：准备页表头拖动仅在释放时落盘到 `ui-layout.json` 独立键；
+    /// 新 Context + 新状态（模拟重启）恢复用户拖动列宽，窗口宽度变化不写脏布局。
+    #[test]
+    fn prepare_header_drag_persists_and_restores_column_widths() {
+        let files = test_prepared_files(4);
+        let root = unique_prepare_test_root();
+        let _ = std::fs::remove_dir_all(&root);
+        let widths_key = crate::table_layout::table_widths_layout_key(PREPARE_TABLE_WIDTHS_KEY);
+        let mut first = RenderHarness::with_root(files.clone(), root.clone());
+        let base = first.warm(4);
+        let before: Vec<egui::Rect> = (0..4).map(|col| cell_at(&base, 0, col).cell_rect).collect();
+        let header_height = first.state.theme.table_header_height;
+        let boundary_x = before[0].right();
+        let y = before[0].top() - header_height * 0.5;
+        let start = egui::pos2(boundary_x, y);
+        let target = egui::pos2(boundary_x + 32.0, y);
+        let _ = first.frame(vec![egui::Event::PointerMoved(start)]);
+        let _ = first.frame(vec![primary_button_event(start, true)]);
+        let _ = first.frame(vec![egui::Event::PointerMoved(target)]);
+        // 仍按住指针：拖宽应立即反映到表头，但不得提前写盘。
+        let during = first.warm(1);
+        let during_width = cell_at(&during, 0, 0).cell_rect.width();
+        assert!(
+            (during_width - (before[0].width() + 32.0)).abs() <= 1.0,
+            "拖动中文件名列应已增宽 32px：{during_width:.2} vs {:.2}",
+            before[0].width() + 32.0
+        );
+        let key_in_file = |root: &Path| {
+            crate::ui_layout::load_raw(root).and_then(|map| map.get(&widths_key).cloned())
+        };
+        assert!(
+            key_in_file(&root).is_none(),
+            "指针未释放时不得写入准备页列宽键"
+        );
+        let _ = first.frame(vec![primary_button_event(target, false)]);
+        let saved_widths = first.warm(2);
+        let saved: Vec<f32> = (0..4)
+            .map(|col| cell_at(&saved_widths, 0, col).cell_rect.width())
+            .collect();
+        let stored = key_in_file(&root).expect("释放后应写入准备页列宽键");
+        let array = stored.as_array().expect("列宽应为 JSON 数组");
+        let parsed: Vec<f32> = array
+            .iter()
+            .map(|value| value.as_f64().expect("列宽应为数值") as f32)
+            .collect();
+        assert_eq!(parsed.len(), 4, "准备页 4 列输入，不得套用队列 8 列约束");
+        for (index, (actual, expected)) in parsed.iter().zip(saved.iter()).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 0.5,
+                "落盘第 {index} 列宽 {actual:.2} 应等于提交宽 {expected:.2}"
+            );
+        }
+
+        // 后续稳定帧（含自适应重排）不得改写已保存列宽。
+        let settled = first.warm(2);
+        assert_eq!(key_in_file(&root).as_ref(), Some(&stored));
+        assert!(settled.cells.len() >= 4);
+
+        // 新 Context / 新页面状态模拟重启：只从布局文件恢复。
+        let mut restarted = RenderHarness::with_root(files, root.clone());
+        let resumed = restarted.warm(4);
+        let restored: Vec<f32> = (0..4)
+            .map(|col| cell_at(&resumed, 0, col).cell_rect.width())
+            .collect();
+        for (index, (actual, expected)) in restored.iter().zip(saved.iter()).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1.5,
+                "重启后第 {index} 列宽 {actual:.2} 应恢复为已保存 {expected:.2}（restored={restored:?}, saved={saved:?}）"
+            );
+        }
+        let last = cell_at(&resumed, 0, 3).cell_rect;
+        assert!((last.right() - cell_at(&saved_widths, 0, 3).cell_rect.right()).abs() <= 1.5);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 长列表真实溢出（出现纵向滚动条）时，末列右缘不得越过表体 inner_rect 进入滚动条

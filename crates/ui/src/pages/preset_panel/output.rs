@@ -18,6 +18,7 @@ use ffmpegfreeui_rs_core::preset::{AutoNamingOption, OutputFileParamUsage};
 
 use crate::events::UiCommand;
 use crate::pages::preset_panel::combo_labeled_field;
+use crate::pages::preset_panel::prefixed_field;
 use crate::state::AppState;
 use crate::widgets;
 use crate::widgets::RowLabel;
@@ -54,6 +55,16 @@ const SUFFIX_BUTTON_WIDTH: f32 = 100.0;
 const SUFFIX_FIELD_WIDTH: f32 = 100.0;
 /// 3FUI `MCB_自动命名方式` 与三个文本输入框宽 350。
 const NAMING_CONTROL_WIDTH: f32 = 350.0;
+/// 输出文件设置页内容右侧留白：与外层 20px 页边距叠加，避免宽控件贴住右侧滚动条。
+const OUTPUT_RIGHT_GUTTER: f32 = 12.0;
+/// 后缀菜单项文字相对 hover 高亮框左缘的内边距（对应 3FUI `ItemPadding.Left = 10`）。
+const SUFFIX_MENU_ITEM_PADDING_X: f32 = 10.0;
+/// 后缀菜单项高度（3FUI `ItemHeight = 28`）。
+const SUFFIX_MENU_ITEM_HEIGHT: f32 = 28.0;
+/// 后缀菜单项圆角（3FUI `HoverRadius = 5`）。
+const SUFFIX_MENU_ITEM_RADIUS: u8 = 5;
+/// 后缀菜单外边距（3FUI `MenuPadding = 10`）。
+const SUFFIX_MENU_MARGIN: i8 = 10;
 
 /// 测试用：后缀行（选择后缀/后缀/输出模式）与 MP4 复选框矩形。
 #[cfg(test)]
@@ -63,19 +74,13 @@ pub(crate) static TEST_SUFFIX_ROW_RECTS: std::sync::Mutex<Vec<(&'static str, egu
 pub(crate) static TEST_MP4_CHECKBOX_RECT: std::sync::Mutex<Option<egui::Rect>> =
     std::sync::Mutex::new(None);
 
-/// 3FUI 行内常驻短标签（`PrefixText` 语义，小号弱化色）。
-fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let theme = crate::theme::current(ui.ctx());
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_secondary),
-    )
-}
-
 /// 当前行剩余可见宽度：以滚动视口右边界裁剪，避免把滚动内容撑宽导致水平越界。
 fn remaining_visible_width(ui: &egui::Ui) -> f32 {
-    (ui.clip_rect().right() - ui.cursor().left() - 2.0).max(200.0)
+    // ScrollArea 的 content Ui 宽度可能比可视视口多出滚动槽宽度，不能以 available_width
+    // 或 clip_rect.right 直接当右界；以「滚动视口右缘 - 本页右 gutter」为硬上限，
+    // 让输出模式/输出目录/起始点等宽控件与行尾 ⓘ 都真正停在安全区以内。
+    let safe_right = ui.clip_rect().right() - OUTPUT_RIGHT_GUTTER;
+    (safe_right - ui.cursor().left() - 2.0).max(0.0)
 }
 
 /// 行尾 ⓘ 图标预留宽度（`info_icon` 14 + 间距 8）。
@@ -178,46 +183,72 @@ pub fn container_is_mp4(container: &str) -> bool {
 /// 返回是否选中了某个后缀（写入 `current`）。
 fn suffix_menu_button(ui: &mut egui::Ui, current: &mut String) -> bool {
     let mut changed = false;
-    let _menu_response = ui.menu_button("选择后缀", |ui| {
-        ui.set_min_width(180.0);
-        ui.add_enabled(
-            false,
-            egui::Label::new(egui::RichText::new("全部分类").small()),
-        );
-        for (label, suffixes) in [
-            ("视频", &VIDEO_SUFFIXES[..]),
-            ("音频", &AUDIO_SUFFIXES[..]),
-            ("图片", &IMAGE_SUFFIXES[..]),
-        ] {
-            ui.menu_button(label, |ui| {
-                ui.set_min_width(120.0);
-                for suffix in suffixes {
-                    if ui.button(*suffix).clicked() {
-                        *current = (*suffix).to_owned();
-                        changed = true;
-                        ui.close();
-                    }
-                }
-            });
-        }
-        ui.separator();
-        ui.add_enabled(
-            false,
-            egui::Label::new(egui::RichText::new("常用容器").small()),
-        );
-        for suffix in COMMON_SUFFIXES {
-            if ui.button(suffix).clicked() {
-                *current = suffix.to_owned();
-                changed = true;
-                ui.close();
+    let theme = crate::theme::current(ui.ctx());
+    // egui 的 menu_style 默认把 button_padding.x 压成 2px，项目文字会紧贴 hover 高亮框左缘。
+    // 通过 MenuConfig 覆盖菜单样式（子菜单继承同一配置），让项目文字/hover 框保留 10px 左内边距。
+    // 同时恢复上游项高 28、圆角 5、悬停/按下灰 α60/α80 与菜单外边距 10。
+    let menu_config =
+        egui::containers::menu::MenuConfig::new().style(move |style: &mut egui::Style| {
+            egui::containers::menu::menu_style(style);
+            style.spacing.menu_margin = egui::Margin::same(SUFFIX_MENU_MARGIN);
+            style.spacing.button_padding = egui::vec2(SUFFIX_MENU_ITEM_PADDING_X, 0.0);
+            style.spacing.interact_size.y = SUFFIX_MENU_ITEM_HEIGHT;
+            style.spacing.item_spacing.y = 0.0;
+            let widgets = &mut style.visuals.widgets;
+            for widget in [
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                widget.corner_radius = egui::CornerRadius::same(SUFFIX_MENU_ITEM_RADIUS);
             }
-        }
-    });
+            widgets.hovered.weak_bg_fill = theme.control_surface_hover;
+            widgets.active.weak_bg_fill = theme.control_surface_pressed;
+            widgets.open.weak_bg_fill = theme.control_surface_pressed;
+        });
+    let (_menu_button_response, _) = egui::containers::menu::MenuButton::new("选择后缀")
+        .config(menu_config)
+        .ui(ui, |ui| {
+            ui.set_min_width(180.0);
+            ui.add_enabled(
+                false,
+                egui::Label::new(egui::RichText::new("全部分类").small()),
+            );
+            for (label, suffixes) in [
+                ("视频", &VIDEO_SUFFIXES[..]),
+                ("音频", &AUDIO_SUFFIXES[..]),
+                ("图片", &IMAGE_SUFFIXES[..]),
+            ] {
+                ui.menu_button(label, |ui| {
+                    ui.set_min_width(120.0);
+                    for suffix in suffixes {
+                        if ui.button(*suffix).clicked() {
+                            *current = (*suffix).to_owned();
+                            changed = true;
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.add_enabled(
+                false,
+                egui::Label::new(egui::RichText::new("常用容器").small()),
+            );
+            for suffix in COMMON_SUFFIXES {
+                if ui.button(suffix).clicked() {
+                    *current = suffix.to_owned();
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
     #[cfg(test)]
     if crate::layout_probe::is_enabled()
         && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
     {
-        slot.push(("选择后缀", _menu_response.response.rect));
+        slot.push(("选择后缀", _menu_button_response.rect));
     }
     changed
 }
@@ -278,18 +309,33 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.output_container = container;
                     state.preset_modified = true;
                 }
-                inline_label(ui, "输出模式");
-                let mut selected = state.preset.output_file_param_usage.as_i32().to_string();
                 let options = output_usage_options();
+                let selected_value = state.preset.output_file_param_usage.as_i32().to_string();
+                let mut selected = options
+                    .iter()
+                    .find(|(value, _)| *value == selected_value)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or(selected_value);
+                let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
                 let width = remaining_visible_width(ui);
-                let response = combo_labeled_field(
-                    ui,
-                    "output-param-usage",
-                    &mut selected,
-                    &options,
-                    width,
-                    None,
-                );
+                let response = ui
+                    .scope(|ui| {
+                        // 输出模式当前值较长：局部收紧最大宽并启用截断，窄窗下省略超长值，
+                        // 不把带前缀的整条下拉撑出页面右安全区。
+                        ui.set_max_width(width.max(80.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        prefixed_field::prefixed_select(
+                            ui,
+                            "output-param-usage",
+                            "输出模式",
+                            theme.tone_warning,
+                            &mut selected,
+                            &labels,
+                            width,
+                            None,
+                        )
+                    })
+                    .inner;
                 #[cfg(test)]
                 if crate::layout_probe::is_enabled()
                     && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
@@ -297,9 +343,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     slot.push(("输出模式", response.response.rect));
                 }
                 if response.changed
-                    && let Ok(value) = selected.parse::<i32>()
+                    && let Some(index) = labels.iter().position(|label| *label == selected.as_str())
                 {
-                    state.preset.output_file_param_usage = OutputFileParamUsage::from_i32(value);
+                    state.preset.output_file_param_usage =
+                        OutputFileParamUsage::from_i32(index as i32);
                     state.preset_modified = true;
                 }
             });
@@ -326,37 +373,37 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 });
             });
 
-            widgets::labeled_row(ui, RowLabel::new("输出目录"), |ui| {
-                let mut location = state.preset.output_location.clone();
-                let options = ["输出到原目录".to_owned(), "浏览 ...".to_owned()];
-                let response = widgets::editable_combo(
-                    ui,
-                    "output-location",
-                    &mut location,
-                    &options,
-                    remaining_visible_width(ui),
-                    "输出到原目录",
-                );
-                if response.changed {
-                    if location == "输出到原目录" {
-                        state.preset.output_location.clear();
-                        // 3FUI `.vb:170-171`：选「输出到原目录」时清空子文件夹起始点。
-                        state.preset.output_location_structure_root.clear();
-                        state.preset_modified = true;
-                    } else if location == "浏览 ..." {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("选择输出位置")
-                            .pick_folder()
-                        {
-                            state.preset.output_location = path.to_string_lossy().into_owned();
-                            state.preset_modified = true;
-                        }
-                    } else {
-                        state.preset.output_location = location;
+            let mut location = state.preset.output_location.clone();
+            let options = ["输出到原目录".to_owned(), "浏览 ...".to_owned()];
+            let response = prefixed_field::prefixed_editable(
+                ui,
+                "output-location",
+                "输出目录",
+                theme.tone_warning,
+                &mut location,
+                &options,
+                remaining_visible_width(ui),
+                "输出到原目录",
+            );
+            if response.changed {
+                if location == "输出到原目录" {
+                    state.preset.output_location.clear();
+                    // 3FUI `.vb:170-171`：选「输出到原目录」时清空子文件夹起始点。
+                    state.preset.output_location_structure_root.clear();
+                    state.preset_modified = true;
+                } else if location == "浏览 ..." {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("选择输出位置")
+                        .pick_folder()
+                    {
+                        state.preset.output_location = path.to_string_lossy().into_owned();
                         state.preset_modified = true;
                     }
+                } else {
+                    state.preset.output_location = location;
+                    state.preset_modified = true;
                 }
-            });
+            }
 
             // 只读状态（3FUI 无勾选框；该标志由保存逻辑自动置位）。
             let location = state.preset.output_location.trim();
@@ -375,18 +422,20 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 theme.font_small,
             );
             structure_root_note.on_hover_text(STRUCTURE_ROOT_TOOLTIP);
-            widgets::labeled_row(
-                ui,
-                RowLabel::new(STRUCTURE_ROOT_LABEL).tooltip(STRUCTURE_ROOT_TOOLTIP),
-                |ui| {
+            let root_width = (remaining_visible_width(ui) - INFO_ICON_RESERVE).max(0.0);
+            let response = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
                     let mut root = state.preset.output_location_structure_root.clone();
                     let options = ["浏览 ...".to_owned()];
-                    let response = widgets::editable_combo(
+                    let response = prefixed_field::prefixed_editable(
                         ui,
                         "output-location-root",
+                        STRUCTURE_ROOT_LABEL,
+                        theme.tone_move,
                         &mut root,
                         &options,
-                        (remaining_visible_width(ui) - INFO_ICON_RESERVE).max(200.0),
+                        root_width,
                         STRUCTURE_ROOT_WATER,
                     );
                     widgets::info_icon(ui, STRUCTURE_ROOT_TOOLTIP);
@@ -410,8 +459,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         state.preset.output_location_structure_root.clear();
                         state.preset_modified = true;
                     }
-                },
-            );
+                    response
+                })
+                .inner;
+            let _ = response.response.on_hover_text(STRUCTURE_ROOT_TOOLTIP);
         });
         ui.add_space(6.0);
 
@@ -420,21 +471,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui,
                 "命名方式",
                 "新手请保持附加时间戳的自动命名以避免重大损失！",
-                theme.error,
+                theme.tone_danger,
             );
             ui.add_space(2.0);
 
             widgets::labeled_row(ui, RowLabel::new("自动命名方式"), |ui| {
                 let mut selected = state.preset.auto_naming_option.as_i32().to_string();
                 let options = auto_naming_options();
-                let response = combo_labeled_field(
-                    ui,
-                    "auto-naming",
-                    &mut selected,
-                    &options,
-                    NAMING_CONTROL_WIDTH,
-                    None,
-                );
+                let width = NAMING_CONTROL_WIDTH.min(remaining_visible_width(ui));
+                let response =
+                    combo_labeled_field(ui, "auto-naming", &mut selected, &options, width, None);
                 if response.changed
                     && let Ok(value) = selected.parse::<i32>()
                 {
@@ -443,36 +489,39 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
             });
             widgets::labeled_row(ui, RowLabel::new("开头文本"), |ui| {
+                let width = NAMING_CONTROL_WIDTH.min(remaining_visible_width(ui));
                 let response = widgets::text_field(
                     ui,
                     "naming-prefix",
                     &mut state.preset.naming_prefix_text,
                     "输出文件以什么开头",
-                    NAMING_CONTROL_WIDTH,
+                    width,
                 );
                 if response.changed() {
                     state.preset_modified = true;
                 }
             });
             widgets::labeled_row(ui, RowLabel::new("替代文件名"), |ui| {
+                let width = NAMING_CONTROL_WIDTH.min(remaining_visible_width(ui));
                 let response = widgets::text_field(
                     ui,
                     "naming-replacement",
                     &mut state.preset.naming_replacement_text,
                     "不使用输入文件的名称，而是使用这里的",
-                    NAMING_CONTROL_WIDTH,
+                    width,
                 );
                 if response.changed() {
                     state.preset_modified = true;
                 }
             });
             widgets::labeled_row(ui, RowLabel::new("结尾文本"), |ui| {
+                let width = NAMING_CONTROL_WIDTH.min(remaining_visible_width(ui));
                 let response = widgets::text_field(
                     ui,
                     "naming-suffix",
                     &mut state.preset.naming_suffix_text,
                     "输出文件以什么结尾",
-                    NAMING_CONTROL_WIDTH,
+                    width,
                 );
                 if response.changed() {
                     state.preset_modified = true;
@@ -625,6 +674,64 @@ mod tests {
         texts
     }
 
+    /// 收集一帧中文本、矩形与实际颜色（高光/说明色回归用）。
+    fn collect_text_styles(output: &egui::FullOutput) -> Vec<(String, egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    let job = &text.galley.job;
+                    if job.sections.is_empty() {
+                        out.push((
+                            text.galley.text().to_owned(),
+                            rect,
+                            text.override_text_color.unwrap_or(text.fallback_color),
+                        ));
+                    } else {
+                        // 富文本同行标题/说明合成一个 LayoutJob，颜色按 section 携带；
+                        // 测试按 section 文本与颜色展开，便于逐段校验高光。
+                        for section in &job.sections {
+                            let range = section.byte_range.start.0..section.byte_range.end.0;
+                            let slice = job.text.get(range).unwrap_or_default();
+                            let color = text.override_text_color.unwrap_or(section.format.color);
+                            out.push((slice.to_owned(), rect, color));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn collect_rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
     /// 串行化共享静态槽位的布局用例（cargo 测试默认并行，多个 render 会互相覆盖）。
     fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -635,6 +742,8 @@ mod tests {
     struct OutputProbe {
         rects: Vec<(String, egui::Rect)>,
         records: Vec<(String, egui::Rect)>,
+        suffix_row: Vec<(&'static str, egui::Rect)>,
+        mp4_checkbox: Option<egui::Rect>,
     }
 
     fn render_output_probe(container: &str) -> OutputProbe {
@@ -656,6 +765,8 @@ mod tests {
         let mut probe = OutputProbe {
             rects: Vec::new(),
             records: Vec::new(),
+            suffix_row: Vec::new(),
+            mp4_checkbox: None,
         };
         let _guard = crate::layout_probe::enable();
         for _ in 0..2 {
@@ -665,6 +776,13 @@ mod tests {
                 .iter()
                 .map(|record| (record.kind.to_owned(), record.rect))
                 .collect();
+            // 页面静态探针槽是进程级共享的，而 `layout_probe::enable()` 的全局锁在函数
+            // 返回时释放；必须在仍持有该锁时快照，避免其它线程的跨页矩阵测试覆盖后再读。
+            probe.suffix_row = TEST_SUFFIX_ROW_RECTS
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            probe.mp4_checkbox = TEST_MP4_CHECKBOX_RECT.lock().ok().and_then(|slot| *slot);
             output.textures_delta.clear();
         }
         probe
@@ -690,10 +808,7 @@ mod tests {
             "后缀输入框应为 100 宽，实际 {}",
             suffix.width()
         );
-        let rects = TEST_SUFFIX_ROW_RECTS
-            .lock()
-            .map(|slot| slot.clone())
-            .unwrap_or_default();
+        let rects = &probe.suffix_row;
         let find = |needle: &str| -> egui::Rect {
             rects
                 .iter()
@@ -715,12 +830,7 @@ mod tests {
         assert!(suffix.right() < mode.left(), "输出模式在后缀输入框右侧");
         assert!(mode.width() > 200.0, "输出模式应填满剩余宽度");
         // 文本绘制顺序：选择后缀 → 输出模式。
-        let pos = |needle: &str| {
-            texts
-                .iter()
-                .position(|text| text.as_str() == needle)
-                .unwrap()
-        };
+        let pos = |needle: &str| texts.iter().position(|text| text.contains(needle)).unwrap();
         assert!(pos("选择后缀") < pos("输出模式"));
     }
 
@@ -762,12 +872,8 @@ mod tests {
     fn mp4_checkbox_is_compact_and_left_aligned() {
         let _guard = serial_guard();
         // 3FUI `ModernPanel2`：复选框行高 32、从行首开始，不套 42 高标签列。
-        let _probe = render_output_probe(".mp4");
-        let checkbox = TEST_MP4_CHECKBOX_RECT
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
-            .expect("应记录 MP4 复选框");
+        let probe = render_output_probe(".mp4");
+        let checkbox = probe.mp4_checkbox.expect("应记录 MP4 复选框");
         assert!(
             checkbox.left() < 40.0,
             "复选框左边界应接近行首（实际 {}）",
@@ -805,5 +911,431 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(state.preset.runtime_use_output_location);
+    }
+
+    /// 输出页内容右安全区：任意宽度下整行控件/行尾 ⓘ 均停在页内右 gutter 之前；
+    /// 深/浅主题的高光语义色对齐原版命名色（深色 Orange/CornflowerBlue/IndianRed）。
+    #[test]
+    fn output_page_right_gutter_and_named_highlights() {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+        let _guard = serial_guard();
+        let render_at = |theme: crate::theme::Theme, width: f32| {
+            let mut state = AppState::new(
+                DataPaths::from_root(
+                    std::env::temp_dir().join("ffmpegfreeui-rs-output-gutter-highlight-test"),
+                ),
+                Settings::default(),
+            );
+            state.theme = theme;
+            state.preset.output_container = ".mp4".to_owned();
+            state.preset.output_location = std::env::temp_dir().to_string_lossy().into_owned();
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            theme.apply(&ctx, 1.0);
+            let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("预热");
+            });
+            warmup.textures_delta.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 1200.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let _probe = crate::layout_probe::enable();
+            let _ = crate::layout_probe::take();
+            let mut texts = Vec::new();
+            let mut records = Vec::new();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    ui.set_width(width);
+                    render(&mut state, ui, &cmd_tx);
+                });
+                texts = collect_text_styles(&output);
+                records = crate::layout_probe::take()
+                    .iter()
+                    .map(|record| {
+                        (
+                            record.kind.to_owned(),
+                            record.label.clone(),
+                            record.rect,
+                            record.viewport,
+                        )
+                    })
+                    .collect();
+                output.textures_delta.clear();
+            }
+            let row_rects = TEST_SUFFIX_ROW_RECTS
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            (texts, records, row_rects)
+        };
+        let find_text = |texts: &[(String, egui::Rect, egui::Color32)], needle: &str| {
+            texts
+                .iter()
+                .find(|(text, _, _)| text.trim() == needle)
+                .cloned()
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」"))
+        };
+        let dark = crate::theme::Theme::dark();
+        assert_eq!(dark.tone_warning, egui::Color32::from_rgb(255, 165, 0));
+        assert_eq!(dark.tone_move, egui::Color32::from_rgb(100, 149, 237));
+        assert_eq!(dark.tone_danger, egui::Color32::from_rgb(205, 92, 92));
+        for (tag, theme, width) in [
+            ("dark-wide", crate::theme::Theme::dark(), 740.0_f32),
+            ("light-wide", crate::theme::Theme::light(), 740.0),
+            ("dark-narrow", crate::theme::Theme::dark(), 420.0),
+            ("light-narrow", crate::theme::Theme::light(), 420.0),
+        ] {
+            let (texts, records, row_rects) = render_at(theme, width);
+            let (_, _, output_mode_color) = find_text(&texts, "输出模式");
+            assert_eq!(
+                output_mode_color, theme.tone_warning,
+                "{tag}: 输出模式前缀应为 Orange/语义警告高光"
+            );
+            let (_, _, output_dir_color) = find_text(&texts, "输出目录");
+            assert_eq!(
+                output_dir_color, theme.tone_warning,
+                "{tag}: 输出目录前缀应为 Orange/语义警告高光"
+            );
+            let (_, _, structure_color) = find_text(&texts, "保留子文件夹结构的起始点");
+            assert_eq!(
+                structure_color, theme.tone_move,
+                "{tag}: 子文件夹起始点前缀应为 CornflowerBlue/语义移动高光"
+            );
+            let (_, _, naming_warning_color) =
+                find_text(&texts, "新手请保持附加时间戳的自动命名以避免重大损失！");
+            assert_eq!(
+                naming_warning_color, theme.tone_danger,
+                "{tag}: 命名方式警告应为 IndianRed/语义危险高光（不是 theme.error）"
+            );
+            let (_, _, title_color) = find_text(&texts, "后缀和位置");
+            assert_eq!(title_color, theme.text, "{tag}: 分组标题应为主文字 Silver");
+            let (_, _, desc_color) =
+                find_text(&texts, "输出目录默认不会保存到预设中，需要额外打开保存开关");
+            assert_eq!(
+                desc_color, theme.text_description,
+                "{tag}: 标题说明应为白 α120 说明色"
+            );
+            // U6：三个彩色前缀必须真正画在各自控件矩形内部（控件内 Prefix），
+            // 不能再是排在控件左侧的外部标签。
+            for (record_id, prefix, expected_color) in [
+                ("output-param-usage", "输出模式", theme.tone_warning),
+                ("output-location", "输出目录", theme.tone_warning),
+                (
+                    "output-location-root",
+                    "保留子文件夹结构的起始点",
+                    theme.tone_move,
+                ),
+            ] {
+                let control = records
+                    .iter()
+                    .find(|(kind, label, _, _)| {
+                        kind.as_str() == crate::layout_probe::KIND_EDITABLE_COMBO
+                            && label.contains(record_id)
+                    })
+                    .map(|(_, _, rect, _)| *rect)
+                    .unwrap_or_else(|| panic!("{tag}: 缺少前缀控件 {record_id} 的矩形记录"));
+                let (_, prefix_rect, prefix_color) = find_text(&texts, prefix);
+                assert_eq!(
+                    prefix_color, expected_color,
+                    "{tag}: 控件内前缀「{prefix}」应使用语义高光色"
+                );
+                assert!(
+                    control.contains(prefix_rect.center()),
+                    "{tag}: 前缀「{prefix}」必须位于 {record_id} 控件内部（control={control:?}, prefix={prefix_rect:?}）"
+                );
+                assert!(
+                    prefix_rect.left() > control.left() + 2.0
+                        && prefix_rect.left() < control.right() - 10.0,
+                    "{tag}: 前缀「{prefix}」应内嵌在控件左侧且有内边距（control={control:?}, prefix={prefix_rect:?}）"
+                );
+            }
+            assert!(
+                !records.iter().any(|(kind, label, _, _)| {
+                    kind.as_str() == crate::layout_probe::KIND_LABELED_ROW
+                        && (label.contains("输出目录")
+                            || label.contains("保留子文件夹结构的起始点"))
+                }),
+                "{tag}: 输出目录/起始点不应再作为外部 labeled_row 标签渲染"
+            );
+
+            // 内容右缘：不低于 12px gutter（直接 render 无外层 20 margin），含输出模式与 ⓘ。
+            // `labeled_row` 的响应矩形是整行透明命中区（受 ScrollArea 内容 Ui 宽度影响），
+            // 不代表可见内容；验收量测实际可见控件 + 行尾 ⓘ。
+            let visible_records: Vec<_> = records
+                .iter()
+                .filter(|(kind, _, _, _)| kind.as_str() != crate::layout_probe::KIND_LABELED_ROW)
+                .collect();
+            let max_right = visible_records
+                .iter()
+                .map(|(_, _, rect, _)| rect.right())
+                .fold(0.0_f32, f32::max)
+                .max(
+                    row_rects
+                        .iter()
+                        .map(|(_, rect)| rect.right())
+                        .fold(0.0_f32, f32::max),
+                );
+            let info_right = texts
+                .iter()
+                .find(|(text, _, _)| text == "i")
+                .map(|(_, rect, _)| rect.right())
+                .unwrap_or(0.0);
+            let limit = width - OUTPUT_RIGHT_GUTTER;
+            let offenders: Vec<_> = visible_records
+                .iter()
+                .filter(|(_, _, rect, _)| rect.right() > limit + 0.75)
+                .collect();
+            assert!(
+                max_right <= limit + 0.75,
+                "{tag}: 控件最右 {max_right:.2} 应止于内容右界 {limit:.2} 之前（宽度 {width}，gutter {OUTPUT_RIGHT_GUTTER}，越界项={offenders:?}）"
+            );
+            assert!(
+                info_right <= limit + 0.75,
+                "{tag}: 行尾 ⓘ 最右 {info_right:.2} 应止于内容右界 {limit:.2} 之前"
+            );
+            // 窄窗关键行仍在一行并保持最小可用宽度，不因 gutter 被压成 0。
+            let mode = row_rects
+                .iter()
+                .find(|(name, _)| *name == "输出模式")
+                .map(|(_, rect)| *rect)
+                .expect("应记录输出模式矩形");
+            assert!(
+                mode.width() >= 120.0,
+                "{tag}: 窄窗下输出模式仍应有可用宽度，实际 {:.1}",
+                mode.width()
+            );
+        }
+    }
+
+    /// 后缀菜单鼠标 hover：项目/hover 高亮框左内边距 ≥10px，项高 28、圆角 5、灰 α60；
+    /// 子菜单项（视频 → .mp4）与顶层直接项（常用容器 → .mkv）都生效；深/浅主题一致；
+    /// 外层「选择后缀」按钮文字保持同一 10px 左内边距（当前值/菜单文字视觉对齐）。
+    #[test]
+    fn suffix_menu_hover_items_keep_padding_and_geometry_in_both_themes() {
+        let _guard = serial_guard();
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let mut theme = theme;
+            theme.animations = false;
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            theme.apply(&ctx, 1.0);
+            let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("预热");
+            });
+            warmup.textures_delta.clear();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 760.0));
+            let _probe = crate::layout_probe::enable();
+            if let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock() {
+                slot.clear();
+            }
+            let mut current = ".mp4".to_owned();
+            let run = |events: Vec<egui::Event>,
+                       current: &mut String,
+                       slot: &std::sync::Mutex<Vec<(&'static str, egui::Rect)>>|
+             -> egui::FullOutput {
+                if let Ok(mut records) = slot.lock() {
+                    records.clear();
+                }
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        ui.set_min_width(760.0);
+                        let _ = suffix_menu_button(ui, current);
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let press = |pos: egui::Pos2| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let release = |pos: egui::Pos2| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let slot = &TEST_SUFFIX_ROW_RECTS;
+
+            let first = run(Vec::new(), &mut current, slot);
+            let outer_button = TEST_SUFFIX_ROW_RECTS
+                .lock()
+                .ok()
+                .and_then(|records| {
+                    records
+                        .iter()
+                        .find(|(name, _)| *name == "选择后缀")
+                        .map(|(_, rect)| *rect)
+                })
+                .expect("应记录选择后缀按钮矩形");
+            let first_texts = collect_text_rects(&first);
+            let outer_text = first_texts
+                .iter()
+                .find(|(text, _)| text == "选择后缀")
+                .map(|(_, rect)| *rect)
+                .expect("应绘制选择后缀按钮文字");
+            let outer_inset = outer_text.left() - outer_button.left();
+            assert!(
+                outer_inset >= 9.0,
+                "当前值按钮文字左内边距应保留（约 10px），实际 {outer_inset:.2}"
+            );
+
+            // 真实指针点击打开主菜单，并让弹层完成布局。
+            let center = outer_button.center();
+            let _ = run(vec![egui::Event::PointerMoved(center)], &mut current, slot);
+            let _ = run(vec![press(center)], &mut current, slot);
+            let _ = run(vec![release(center)], &mut current, slot);
+            let _ = run(Vec::new(), &mut current, slot);
+            let opened = run(Vec::new(), &mut current, slot);
+            let opened_texts = collect_text_rects(&opened);
+            let video_rect = opened_texts
+                .iter()
+                .find(|(text, _)| text == "视频")
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "主菜单应显示「视频」子菜单项，实际文本：{:?}",
+                        opened_texts.iter().map(|(t, _)| t).collect::<Vec<_>>()
+                    )
+                });
+            let video_center = video_rect.center();
+            let _ = run(
+                vec![egui::Event::PointerMoved(video_center)],
+                &mut current,
+                slot,
+            );
+            // 悬停打开子菜单（可能需要一帧布局）。
+            let _ = run(Vec::new(), &mut current, slot);
+            let submenu_open = run(Vec::new(), &mut current, slot);
+            let submenu_texts = collect_text_rects(&submenu_open);
+            let mut mp4_candidates: Vec<egui::Rect> = submenu_texts
+                .iter()
+                .filter(|(text, _)| text == ".mp4")
+                .map(|(_, rect)| *rect)
+                .collect();
+            mp4_candidates.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+            let submenu_mp4 = *mp4_candidates.last().expect("视频子菜单应包含 .mp4 项");
+            assert!(
+                mp4_candidates.len() >= 2,
+                "主菜单常用容器与视频子菜单应同时显示 .mp4（实际 {} 处）",
+                mp4_candidates.len()
+            );
+            let _ = run(
+                vec![egui::Event::PointerMoved(submenu_mp4.center())],
+                &mut current,
+                slot,
+            );
+            let hovered_sub = run(Vec::new(), &mut current, slot);
+            let sub_texts = collect_text_rects(&hovered_sub);
+            let sub_mp4_rect = sub_texts
+                .iter()
+                .filter(|(text, _)| text == ".mp4")
+                .map(|(_, rect)| *rect)
+                .max_by(|a, b| a.left().partial_cmp(&b.left()).unwrap())
+                .expect("悬停帧应仍绘制子菜单 .mp4");
+            let sub_rects = collect_rect_shapes(&hovered_sub);
+            let containing_shapes: Vec<(egui::Rect, egui::Color32, egui::CornerRadius)> = sub_rects
+                .iter()
+                .filter(|shape| shape.rect.contains(sub_mp4_rect.center()))
+                .map(|shape| (shape.rect, shape.fill, shape.corner_radius))
+                .collect();
+            let sub_hover = sub_rects
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.control_surface_hover
+                        && shape.rect.contains(sub_mp4_rect.center())
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "悬停视频子菜单 .mp4 应绘制 control_surface_hover 高亮框（theme={}，期望 fill={:?}，text={sub_mp4_rect:?}，包含该点的矩形={containing_shapes:?}）",
+                        if theme.is_light() { "light" } else { "dark" },
+                        theme.control_surface_hover
+                    )
+                });
+            assert!(
+                (sub_hover.rect.height() - 28.0).abs() <= 1.0,
+                "菜单项高应为 28，实际 {:.2}: {:?}",
+                sub_hover.rect.height(),
+                sub_hover.rect
+            );
+            assert_eq!(
+                sub_hover.corner_radius,
+                egui::CornerRadius::same(5),
+                "菜单项 hover 圆角应为 5"
+            );
+            let left_inset = sub_mp4_rect.left() - sub_hover.rect.left();
+            assert!(
+                (9.0..=11.5).contains(&left_inset),
+                "子菜单项文字左内边距应约 10px，实际 {left_inset:.2}（text={sub_mp4_rect:?}, hover={:?}）",
+                sub_hover.rect
+            );
+            assert!(
+                sub_hover.rect.right() - sub_mp4_rect.right() >= 9.0,
+                "子菜单项文字右侧也应保留合理内边距"
+            );
+            assert!(
+                sub_mp4_rect.top() - sub_hover.rect.top() >= 4.0
+                    && sub_hover.rect.bottom() - sub_mp4_rect.bottom() >= 4.0,
+                "菜单项文字上下不应贴住高亮框"
+            );
+
+            // 顶层直接项「常用容器 → .mkv」（无子菜单）也走同一局部菜单样式。
+            let mkv_rect = sub_texts
+                .iter()
+                .filter(|(text, _)| text == ".mkv")
+                .map(|(_, rect)| *rect)
+                .min_by(|a, b| a.left().partial_cmp(&b.left()).unwrap())
+                .unwrap_or_else(|| panic!("主菜单应包含常用容器 .mkv"));
+            let _ = run(
+                vec![egui::Event::PointerMoved(mkv_rect.center())],
+                &mut current,
+                slot,
+            );
+            let _ = run(Vec::new(), &mut current, slot);
+            let hovered_direct = run(Vec::new(), &mut current, slot);
+            let direct_texts = collect_text_rects(&hovered_direct);
+            let mkv_now = direct_texts
+                .iter()
+                .filter(|(text, _)| text == ".mkv")
+                .map(|(_, rect)| *rect)
+                .min_by(|a, b| a.left().partial_cmp(&b.left()).unwrap())
+                .expect("悬停帧应仍绘制顶层 .mkv");
+            let direct_hover = collect_rect_shapes(&hovered_direct)
+                .into_iter()
+                .find(|shape| {
+                    shape.fill == theme.control_surface_hover
+                        && shape.rect.contains(mkv_now.center())
+                })
+                .unwrap_or_else(|| panic!("悬停常用容器直接项应绘制 hover 高亮框"));
+            let direct_inset = mkv_now.left() - direct_hover.rect.left();
+            assert!(
+                (9.0..=11.5).contains(&direct_inset),
+                "直接项文字左内边距应约 10px，实际 {direct_inset:.2}（text={mkv_now:?}, hover={:?}）",
+                direct_hover.rect
+            );
+            assert!(
+                (direct_hover.rect.height() - 28.0).abs() <= 1.0,
+                "直接项高应为 28，实际 {:.2}",
+                direct_hover.rect.height()
+            );
+            assert_eq!(direct_hover.corner_radius, egui::CornerRadius::same(5));
+            assert!(
+                (outer_inset - direct_inset).abs() <= 1.5,
+                "当前值按钮文字与弹出菜单项文字应采用同一左内边距：outer={outer_inset:.2}, item={direct_inset:.2}"
+            );
+        }
     }
 }

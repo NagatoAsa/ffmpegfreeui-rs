@@ -11,6 +11,7 @@
 //! 表格与文件路径在 UI 内直接编辑（无系统文件对话框，路径也可用拖放填入）。
 //! 调试：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 时填充示例数据（仅截图/演示）。
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
@@ -22,6 +23,12 @@ use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::widgets;
 use crate::widgets::TableColumn;
+
+use super::custom_args::{
+    MD_CODE_BLOCK_PAD_X, MD_CODE_BLOCK_PAD_Y, MD_CODE_BLOCK_RADIUS, MD_H2_SIZE, MD_H3_SIZE,
+    MD_INLINE_CODE_PAD_X, MD_INLINE_CODE_PAD_Y, MD_INLINE_CODE_RADIUS, MarkdownStyle,
+    markdown_style,
+};
 
 /// 调试演示数据开关（与其它参数页一致）。
 const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
@@ -499,46 +506,450 @@ fn chapter_tutorial_window(ui: &egui::Ui, open: &mut bool) {
     *open = visible;
 }
 
-/// 以轻量 Markdown 样式渲染章节教程（标题/代码块/表格行按原文显示）。
-fn render_chapter_tutorial(ui: &mut egui::Ui) {
-    let theme = crate::theme::current(ui.ctx());
-    let mut in_code = false;
-    for line in CHAPTER_TUTORIAL.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
+/// 教程 Markdown 的块级结构。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TutorialBlock {
+    /// `#` / `##` / `###` 标题（去掉井号与一个分隔空格）。
+    Heading { level: u8, text: String },
+    /// 普通行/列表项（保留列表前缀，等待行内解析）。
+    Paragraph(String),
+    /// ``` 围栏内的原始代码文本（保留缩进与内部空行）。
+    CodeBlock(String),
+    /// Markdown 管道表格（已移除分隔行，单元格保留原始行内标记）。
+    Table {
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+}
+
+/// 行内 Markdown 片段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InlineRun {
+    /// 普通或 `**粗体**` 文本。
+    Text { text: String, bold: bool },
+    /// 反引号包裹的行内代码。
+    Code(String),
+}
+
+/// 把教程原文解析为可渲染块；遇到未闭合围栏时仍保留余下代码文本。
+fn parse_tutorial_blocks(markdown: &str) -> Vec<TutorialBlock> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut blocks = Vec::new();
+    let mut line_index = 0;
+    while line_index < lines.len() {
+        let trimmed = lines[line_index].trim();
+        if trimmed.is_empty() {
+            line_index += 1;
             continue;
         }
-        if in_code || trimmed.starts_with('|') {
+        if trimmed.starts_with("```") {
+            line_index += 1;
+            let mut code_lines = Vec::new();
+            while line_index < lines.len() {
+                if lines[line_index].trim().starts_with("```") {
+                    line_index += 1;
+                    break;
+                }
+                code_lines.push(lines[line_index]);
+                line_index += 1;
+            }
+            blocks.push(TutorialBlock::CodeBlock(code_lines.join("\n")));
+            continue;
+        }
+        if let Some((level, title)) = parse_tutorial_heading(trimmed) {
+            blocks.push(TutorialBlock::Heading {
+                level,
+                text: title.to_owned(),
+            });
+            line_index += 1;
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            let mut header = None;
+            let mut rows = Vec::new();
+            while line_index < lines.len() && lines[line_index].trim().starts_with('|') {
+                let cells = parse_table_row(lines[line_index].trim());
+                line_index += 1;
+                if is_table_separator(&cells) {
+                    continue;
+                }
+                if header.is_none() {
+                    header = Some(cells);
+                } else {
+                    rows.push(cells);
+                }
+            }
+            if let Some(header) = header {
+                blocks.push(TutorialBlock::Table { header, rows });
+            }
+            continue;
+        }
+        blocks.push(TutorialBlock::Paragraph(trimmed.to_owned()));
+        line_index += 1;
+    }
+    blocks
+}
+
+/// 识别 ATX 标题的井号数量与正文。
+fn parse_tutorial_heading(line: &str) -> Option<(u8, &str)> {
+    let level = line.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let title = line[level..].strip_prefix(' ')?.trim();
+    Some((level as u8, title))
+}
+
+/// 拆出一行表格单元格，两侧管道符与单元格空白不属于内容。
+fn parse_table_row(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect()
+}
+
+/// 表格第二行是否为 `| --- | :---: |` 一类对齐分隔行。
+fn is_table_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let cell = cell.trim();
+            !cell.is_empty()
+                && cell.contains('-')
+                && cell.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+        })
+}
+
+/// 解析行内反引号代码与 `**` 粗体；未成对的标记按普通文本保留。
+fn parse_inline_runs(text: &str) -> Vec<InlineRun> {
+    let mut runs = Vec::new();
+    parse_inline_into(text, false, &mut runs);
+    runs
+}
+
+fn parse_inline_into(text: &str, bold: bool, runs: &mut Vec<InlineRun>) {
+    let mut plain = String::new();
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            push_plain_run(runs, &mut plain, bold);
+            let code = &after[..end];
+            if !code.is_empty() {
+                runs.push(InlineRun::Code(code.to_owned()));
+            }
+            index += 1 + end + 1;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+        {
+            push_plain_run(runs, &mut plain, bold);
+            parse_inline_into(&after[..end], true, runs);
+            index += 2 + end + 2;
+            continue;
+        }
+        let ch = rest.chars().next().expect("剩余文本非空");
+        plain.push(ch);
+        index += ch.len_utf8();
+    }
+    push_plain_run(runs, &mut plain, bold);
+}
+
+fn push_plain_run(runs: &mut Vec<InlineRun>, plain: &mut String, bold: bool) {
+    if plain.is_empty() {
+        return;
+    }
+    let text = std::mem::take(plain);
+    if let Some(InlineRun::Text {
+        text: previous,
+        bold: previous_bold,
+    }) = runs.last_mut()
+        && *previous_bold == bold
+    {
+        previous.push_str(&text);
+        return;
+    }
+    runs.push(InlineRun::Text { text, bold });
+}
+
+/// 行内片段去除 Markdown 标记后的纯文本（无障碍标签/回归断言用）。
+fn inline_plain_text(runs: &[InlineRun]) -> String {
+    let mut plain = String::new();
+    for run in runs {
+        match run {
+            InlineRun::Text { text, .. } | InlineRun::Code(text) => plain.push_str(text),
+        }
+    }
+    plain
+}
+
+fn inline_text_format(size: f32, color: egui::Color32, line_height: f32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::FontId::proportional(size),
+        color,
+        line_height: Some(line_height),
+        ..Default::default()
+    }
+}
+
+/// 构造一行可换行的富文本；代码片段用零文本 leading_space 预留左右 5px 内边距，
+/// 背景本身保持透明，由 [`render_inline_runs`] 按排版后的字形位置绘制圆角底。
+fn build_inline_job(
+    runs: &[InlineRun],
+    style: &MarkdownStyle,
+    size: f32,
+    base_color: egui::Color32,
+) -> (egui::text::LayoutJob, Vec<Range<usize>>) {
+    let line_height = size + 9.0;
+    let gap = f32::from(MD_INLINE_CODE_PAD_X);
+    let base_format = || inline_text_format(size, base_color, line_height);
+    let mut job = egui::text::LayoutJob::default();
+    let mut code_ranges = Vec::new();
+    for run in runs {
+        match run {
+            InlineRun::Text { text, bold } => {
+                if text.is_empty() {
+                    continue;
+                }
+                let color = if *bold { style.strong } else { base_color };
+                job.append(text, 0.0, inline_text_format(size, color, line_height));
+            }
+            InlineRun::Code(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                job.append("", gap, base_format());
+                let start = job.text.len();
+                job.append(
+                    text,
+                    0.0,
+                    inline_text_format(size, style.inline_code_fg, line_height),
+                );
+                let end = job.text.len();
+                if end > start {
+                    code_ranges.push(start..end);
+                }
+                job.append("", gap, base_format());
+            }
+        }
+    }
+    (job, code_ranges)
+}
+
+/// 根据字形排版计算行内代码的圆角底区域（含 5px 左右、3px 上下 padding）。
+fn inline_code_backgrounds(
+    galley: &egui::Galley,
+    origin: egui::Pos2,
+    code_ranges: &[Range<usize>],
+) -> Vec<egui::Rect> {
+    if code_ranges.is_empty() {
+        return Vec::new();
+    }
+    let text = &galley.job.text;
+    let mut byte_cursor = 0;
+    let mut backgrounds = Vec::new();
+    for row in &galley.rows {
+        let row_rect = egui::Rect::from_min_size(origin + row.pos.to_vec2(), row.size);
+        let mut current: Option<egui::Rect> = None;
+        for glyph in &row.glyphs {
+            while byte_cursor < text.len() && text.as_bytes().get(byte_cursor) == Some(&b'\n') {
+                byte_cursor += 1;
+            }
+            let Some(ch) = text.get(byte_cursor..).and_then(|rest| rest.chars().next()) else {
+                break;
+            };
+            let is_code = code_ranges.iter().any(|range| range.contains(&byte_cursor));
+            if is_code {
+                let baseline = origin.y + row.pos.y + glyph.pos.y;
+                let left = origin.x + row.pos.x + glyph.pos.x;
+                let glyph_rect = egui::Rect::from_min_max(
+                    egui::pos2(left, baseline - glyph.font_ascent),
+                    egui::pos2(
+                        left + glyph.advance_width,
+                        baseline - glyph.font_ascent + glyph.font_height,
+                    ),
+                );
+                current = Some(match current {
+                    Some(previous) => previous.union(glyph_rect),
+                    None => glyph_rect,
+                });
+            } else if let Some(segment) = current.take() {
+                push_inline_code_rect(&mut backgrounds, segment, row_rect);
+            }
+            byte_cursor += ch.len_utf8();
+        }
+        if let Some(segment) = current {
+            push_inline_code_rect(&mut backgrounds, segment, row_rect);
+        }
+    }
+    backgrounds
+}
+
+fn push_inline_code_rect(
+    backgrounds: &mut Vec<egui::Rect>,
+    segment: egui::Rect,
+    row_rect: egui::Rect,
+) {
+    let pad_x = f32::from(MD_INLINE_CODE_PAD_X);
+    let pad_y = f32::from(MD_INLINE_CODE_PAD_Y);
+    let left = (segment.left() - pad_x).max(row_rect.left());
+    let right = (segment.right() + pad_x).min(row_rect.right()).max(left);
+    backgrounds.push(egui::Rect::from_min_max(
+        egui::pos2(left, segment.top() - pad_y),
+        egui::pos2(right, segment.bottom() + pad_y),
+    ));
+}
+
+/// 渲染含行内代码/粗体的可换行段落；代码保持普通正文字体并绘制圆角小底。
+fn render_inline_runs(
+    ui: &mut egui::Ui,
+    runs: &[InlineRun],
+    style: &MarkdownStyle,
+    size: f32,
+    base_color: egui::Color32,
+) -> egui::Response {
+    let wrap_width = ui.available_width().max(1.0);
+    let (mut job, code_ranges) = build_inline_job(runs, style, size, base_color);
+    job.wrap.max_width = wrap_width;
+    job.wrap.break_anywhere = false;
+    job.wrap.max_rows = usize::MAX;
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    let origin = rect.left_top();
+    if ui.is_rect_visible(rect) {
+        if !code_ranges.is_empty() {
+            for background in inline_code_backgrounds(&galley, origin, &code_ranges) {
+                ui.painter().rect_filled(
+                    background,
+                    egui::CornerRadius::same(MD_INLINE_CODE_RADIUS),
+                    style.inline_code_bg,
+                );
+            }
+        }
+        let plain = inline_plain_text(runs);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), plain.clone())
+        });
+        ui.painter().galley(origin, galley, base_color);
+    }
+    response
+}
+
+fn render_tutorial_heading(ui: &mut egui::Ui, style: &MarkdownStyle, size: f32, text: &str) {
+    let plain = inline_plain_text(&parse_inline_runs(text));
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(plain)
+                .font(egui::FontId::proportional(size))
+                .strong()
+                .color(style.body),
+        )
+        .selectable(false)
+        .wrap(),
+    );
+}
+
+fn render_tutorial_code_block(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    style: &MarkdownStyle,
+    code: &str,
+) {
+    egui::Frame::NONE
+        .fill(style.code_block_bg)
+        .corner_radius(egui::CornerRadius::same(MD_CODE_BLOCK_RADIUS))
+        .inner_margin(egui::Margin::symmetric(
+            MD_CODE_BLOCK_PAD_X,
+            MD_CODE_BLOCK_PAD_Y,
+        ))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(line)
-                        .monospace()
-                        .size(theme.font_small)
-                        .color(theme.text),
+                    egui::RichText::new(code)
+                        .font(egui::FontId::monospace(theme.font_mono))
+                        .color(style.code_block_fg),
                 )
-                .selectable(true),
+                .selectable(true)
+                .wrap(),
             );
-            continue;
+        });
+}
+
+fn render_tutorial_table(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    style: &MarkdownStyle,
+    table_index: usize,
+    header: &[String],
+    rows: &[Vec<String>],
+) {
+    let columns = rows
+        .iter()
+        .map(Vec::len)
+        .chain(std::iter::once(header.len()))
+        .max()
+        .unwrap_or(0);
+    if columns == 0 {
+        return;
+    }
+    egui::Grid::new(("chapter-tutorial-table", table_index))
+        .num_columns(columns)
+        .spacing(egui::vec2(18.0, 4.0))
+        .show(ui, |ui| {
+            for column in 0..columns {
+                let cell = header.get(column).map_or("", String::as_str);
+                let runs = parse_inline_runs(cell);
+                render_inline_runs(ui, &runs, style, theme.font_body, style.strong);
+            }
+            ui.end_row();
+            for row in rows {
+                for column in 0..columns {
+                    let cell = row.get(column).map_or("", String::as_str);
+                    let runs = parse_inline_runs(cell);
+                    render_inline_runs(ui, &runs, style, theme.font_body, style.body);
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// 以独立 Markdown 排版渲染章节教程：标题、粗体、行内代码、围栏块与列对齐表格。
+fn render_chapter_tutorial(ui: &mut egui::Ui) {
+    let theme = crate::theme::current(ui.ctx());
+    let style = markdown_style(&theme);
+    for (block_index, block) in parse_tutorial_blocks(CHAPTER_TUTORIAL).iter().enumerate() {
+        match block {
+            TutorialBlock::Heading { level, text } => {
+                if block_index > 0 {
+                    ui.add_space(4.0);
+                }
+                let size = match level {
+                    1 => MD_H2_SIZE * 1.2,
+                    2 => MD_H2_SIZE,
+                    _ => MD_H3_SIZE,
+                };
+                render_tutorial_heading(ui, &style, size, text);
+                ui.add_space(5.0);
+            }
+            TutorialBlock::Paragraph(text) => {
+                let runs = parse_inline_runs(text);
+                render_inline_runs(ui, &runs, &style, theme.font_body, style.body);
+                ui.add_space(3.0);
+            }
+            TutorialBlock::CodeBlock(code) => {
+                render_tutorial_code_block(ui, &theme, &style, code);
+                ui.add_space(6.0);
+            }
+            TutorialBlock::Table { header, rows } => {
+                render_tutorial_table(ui, &theme, &style, block_index, header, rows);
+                ui.add_space(6.0);
+            }
         }
-        if trimmed.is_empty() {
-            ui.add_space(4.0);
-            continue;
-        }
-        let (text, strong) = if let Some(title) = trimmed.strip_prefix("## ") {
-            (title, true)
-        } else if let Some(title) = trimmed.strip_prefix("### ") {
-            (title, true)
-        } else {
-            (trimmed, false)
-        };
-        let mut rich = egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text);
-        if strong {
-            rich = rich.strong().size(theme.font_body);
-        }
-        ui.add(egui::Label::new(rich).wrap());
     }
 }
 
@@ -1461,5 +1872,417 @@ mod tests {
                 "JSON 工具条按钮顺序错误"
             );
         }
+    }
+
+    #[derive(Default)]
+    struct MarkdownShapes {
+        texts: Vec<egui::epaint::TextShape>,
+        rects: Vec<egui::epaint::RectShape>,
+    }
+
+    fn collect_markdown_shapes(output: &egui::FullOutput) -> MarkdownShapes {
+        fn walk(shape: &egui::Shape, out: &mut MarkdownShapes) {
+            match shape {
+                egui::Shape::Text(text) => out.texts.push(text.clone()),
+                egui::Shape::Rect(rect) => out.rects.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut collected = MarkdownShapes::default();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut collected);
+        }
+        collected
+    }
+
+    fn render_tutorial_for_audit(dark: bool) -> MarkdownShapes {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        if dark {
+            crate::theme::Theme::dark().apply(&ctx, 1.0);
+        } else {
+            crate::theme::Theme::light().apply(&ctx, 1.0);
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(880.0, 4200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut shapes = MarkdownShapes::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(880.0, 4200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    render_chapter_tutorial,
+                );
+            });
+            shapes = collect_markdown_shapes(&output);
+            output.textures_delta.clear();
+        }
+        shapes
+    }
+
+    fn text_shape<'a>(shapes: &'a MarkdownShapes, needle: &str) -> &'a egui::epaint::TextShape {
+        shapes
+            .texts
+            .iter()
+            .find(|text| text.galley.text().contains(needle))
+            .unwrap_or_else(|| panic!("缺少文本「{needle}」"))
+    }
+
+    fn section_format_for<'a>(
+        text: &'a egui::epaint::TextShape,
+        needle: &str,
+    ) -> &'a egui::epaint::text::TextFormat {
+        use egui::epaint::text::ByteRangeExt;
+        for section in &text.galley.job.sections {
+            let range = section.byte_range.as_usize();
+            if text.galley.job.text[range].contains(needle) {
+                return &section.format;
+            }
+        }
+        panic!("文本形状中缺少片段「{needle}」：{}", text.galley.text());
+    }
+
+    #[test]
+    fn tutorial_markdown_renders_code_bold_heading_and_hides_markers() {
+        let shapes = render_tutorial_for_audit(true);
+        let all_text: String = shapes
+            .texts
+            .iter()
+            .map(|text| text.galley.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all_text.contains("```"), "围栏标记不应漏出：{all_text}");
+        assert!(!all_text.contains("**"), "粗体标记不应漏出：{all_text}");
+        assert!(
+            !all_text.contains('`'),
+            "行内代码反引号不应漏出：{all_text}"
+        );
+        assert!(
+            !all_text.contains("|------") && !all_text.contains("|--------|"),
+            "表格分隔行不应漏出：{all_text}"
+        );
+        for expected in [
+            "章节的作用",
+            ";FFMETADATA1",
+            "必须使用 UTF-8 编码",
+            "TIMEBASE",
+            "1/1000000000",
+            "END=9999999999",
+            "可以直接问 AI 或者查阅 ffmpeg 官方文档",
+        ] {
+            assert!(all_text.contains(expected), "缺少教程文本「{expected}」");
+        }
+        let column_x: Vec<f32> = [
+            "说明",
+            "章节块开始标记，必须独占一行",
+            "章节块结束",
+            "流元数据块（与章节无关，但可共存）",
+        ]
+        .iter()
+        .map(|needle| text_shape(&shapes, needle).pos.x)
+        .collect();
+        for x in &column_x[1..] {
+            assert!(
+                (x - column_x[0]).abs() <= 1.0,
+                "表格第二列应对齐：{column_x:?}"
+            );
+        }
+
+        let code = text_shape(&shapes, ";FFMETADATA1");
+        let code_format = &code.galley.job.sections[0].format;
+        assert_eq!(code_format.font_id.family, egui::FontFamily::Monospace);
+        assert_eq!(code_format.color, egui::Color32::from_rgb(192, 192, 192));
+        let code_center = code.pos + code.galley.size() * 0.5;
+        let block = shapes
+            .rects
+            .iter()
+            .find(|rect| {
+                rect.fill == egui::Color32::from_rgb(29, 29, 29)
+                    && rect.rect.expand(1.0).contains(code_center)
+            })
+            .expect("围栏代码块应有深色底");
+        assert_eq!(block.corner_radius, egui::CornerRadius::same(4));
+        assert_eq!(block.rect.width(), 880.0);
+        assert!((code.pos.x - block.rect.left() - 7.0).abs() <= 1.0);
+        assert!((code.pos.y - block.rect.top() - 5.0).abs() <= 1.0);
+        assert!((block.rect.bottom() - (code.pos.y + code.galley.size().y) - 5.0).abs() <= 1.0);
+
+        let inline = text_shape(&shapes, "\\n");
+        let inline_format = section_format_for(inline, "\\n");
+        assert_eq!(inline_format.font_id.family, egui::FontFamily::Proportional);
+        assert_eq!(inline_format.color, egui::Color32::from_rgb(206, 145, 120));
+        let inline_bounds = egui::Rect::from_min_size(inline.pos, inline.galley.size());
+        let inline_pill = shapes
+            .rects
+            .iter()
+            .filter(|rect| {
+                rect.fill == egui::Color32::from_rgb(36, 36, 36)
+                    && rect.corner_radius == egui::CornerRadius::same(3)
+                    && inline_bounds.expand(8.0).contains(rect.rect.center())
+                    && rect.rect.width() < inline_bounds.width() * 0.5
+            })
+            .min_by(|a, b| {
+                (a.rect.width() * a.rect.height())
+                    .partial_cmp(&(b.rect.width() * b.rect.height()))
+                    .expect("有限面积")
+            })
+            .expect("教程行内代码应有 #242424 底");
+        assert_eq!(inline_pill.corner_radius, egui::CornerRadius::same(3));
+        assert!(inline_pill.rect.width() > 10.0);
+        assert!(inline_pill.rect.height() > 15.0);
+
+        let bold = text_shape(&shapes, "必须使用 UTF-8 编码");
+        let bold_format = section_format_for(bold, "必须使用 UTF-8 编码");
+        assert_eq!(bold_format.color, crate::theme::Theme::dark().text_strong);
+
+        let heading = text_shape(&shapes, "章节的作用");
+        let heading_format = &heading.galley.job.sections[0].format;
+        assert!((heading_format.font_id.size - 21.3).abs() <= 0.2);
+    }
+
+    #[test]
+    fn tutorial_markdown_parser_preserves_blocks_and_strips_table_separators() {
+        let blocks = parse_tutorial_blocks(CHAPTER_TUTORIAL);
+        let code_blocks: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                TutorialBlock::CodeBlock(code) => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            code_blocks,
+            vec![
+                ";FFMETADATA1",
+                ";FFMETADATA1\ntitle=我的视频标题\ncomment=这是一段注释",
+                "[CHAPTER]\nTIMEBASE=<分子>/<分母>\nSTART=<整数>\nEND=<整数>\ntitle=<字符串>\ntitle=第一章",
+            ]
+        );
+
+        let tables: Vec<(&[String], &[Vec<String>])> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                TutorialBlock::Table { header, rows } => Some((header.as_slice(), rows.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 3);
+        assert_eq!(tables[0].0, ["元素".to_owned(), "说明".to_owned()]);
+        assert_eq!(tables[0].1.len(), 3);
+        assert_eq!(
+            tables[0].1[0],
+            [
+                "`[CHAPTER]`".to_owned(),
+                "章节块开始标记，**必须独占一行**".to_owned()
+            ]
+        );
+        assert_eq!(
+            tables[1].0,
+            ["示例值".to_owned(), "含义".to_owned(), "精度".to_owned()]
+        );
+        assert_eq!(tables[1].1.len(), 5);
+        assert_eq!(tables[1].1[4][0], "`1/1`");
+        assert_eq!(tables[1].1[4][2], "1 s");
+        assert_eq!(tables[2].0, ["规则".to_owned(), "说明".to_owned()]);
+        assert_eq!(tables[2].1.len(), 5);
+        assert!(tables[2].1.iter().any(|row| {
+            row[0].contains("最后章节的 END") && row[1].contains("END=9999999999")
+        }));
+
+        let headings: Vec<(u8, &str)> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                TutorialBlock::Heading { level, text } => Some((*level, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert!(headings.contains(&(2, "章节的作用")));
+        assert!(headings.contains(&(3, "块定界符")));
+
+        let visible_lines: Vec<String> = blocks
+            .iter()
+            .flat_map(|block| match block {
+                TutorialBlock::Heading { text, .. } | TutorialBlock::Paragraph(text) => {
+                    vec![inline_plain_text(&parse_inline_runs(text))]
+                }
+                TutorialBlock::CodeBlock(code) => code.lines().map(str::to_owned).collect(),
+                TutorialBlock::Table { header, rows } => std::iter::once(header)
+                    .chain(rows.iter())
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| inline_plain_text(&parse_inline_runs(cell)))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .collect(),
+            })
+            .collect();
+        let visible = visible_lines.join("\n");
+        for marker in ["```", "**", "`", "## ", "### "] {
+            assert!(!visible.contains(marker), "解析后仍漏出标记「{marker}」");
+        }
+        assert!(!visible.contains("|------"));
+        for expected in [
+            "如果你不清楚章节文本文档如何编写，这是一份简易教程",
+            "不支持旧版 Mac 换行符 \\r（CR）",
+            "分号 ; 开头表示注释，但文件头的分号是格式标识符的一部分，不可省略",
+            "TIMEBASE 是可选字段。省略时，FFmpeg 默认使用 1/1000000000（纳秒）",
+            "相邻章节 | 建议 END[n] == START[n+1]，避免空隙",
+            "可以直接问 AI 或者查阅 ffmpeg 官方文档",
+        ] {
+            assert!(visible.contains(expected), "解析丢失教程文本「{expected}」");
+        }
+    }
+
+    #[test]
+    fn inline_markdown_parses_code_bold_and_preserves_unmatched_markers() {
+        let source = "使用 `\\n` 与 **必须 `独占` 一行**，未配对 ` 原样";
+        let runs = parse_inline_runs(source);
+        assert_eq!(
+            inline_plain_text(&runs),
+            "使用 \\n 与 必须 独占 一行，未配对 ` 原样"
+        );
+        assert!(runs.contains(&InlineRun::Code("\\n".to_owned())));
+        assert!(runs.contains(&InlineRun::Code("独占".to_owned())));
+        assert!(runs.contains(&InlineRun::Text {
+            text: "必须 ".to_owned(),
+            bold: true,
+        }));
+        let theme = crate::theme::Theme::dark();
+        let style = markdown_style(&theme);
+        let (job, code_ranges) = build_inline_job(&runs, &style, theme.font_body, style.body);
+        assert_eq!(job.text, inline_plain_text(&runs));
+        assert_eq!(code_ranges.len(), 2);
+        assert_eq!(job.text.matches('`').count(), 1, "仅未配对反引号应原样保留");
+        assert!(!job.text.contains("`\\n`"));
+        assert!(!job.text.contains("`独占`"));
+        assert!(!job.text.contains("**"));
+        for range in code_ranges {
+            let idx = job
+                .sections
+                .iter()
+                .position(|section| {
+                    use egui::epaint::text::ByteRangeExt;
+                    let bytes = section.byte_range.as_usize();
+                    bytes.start <= range.start && range.end <= bytes.end
+                })
+                .expect("代码字节范围应有对应格式片段");
+            let format = &job.sections[idx].format;
+            assert_eq!(format.font_id.family, egui::FontFamily::Proportional);
+            assert_eq!(format.color, egui::Color32::from_rgb(206, 145, 120));
+            assert_eq!(format.background, egui::Color32::TRANSPARENT);
+        }
+        let bold = job
+            .sections
+            .iter()
+            .find(|section| {
+                use egui::epaint::text::ByteRangeExt;
+                job.text[section.byte_range.as_usize()].contains("必须")
+            })
+            .expect("粗体片段");
+        assert_eq!(bold.format.color, theme.text_strong);
+    }
+
+    #[test]
+    fn markdown_light_theme_keeps_code_roles_readable_and_opaque() {
+        let dark = markdown_style(&crate::theme::Theme::dark());
+        let light = markdown_style(&crate::theme::Theme::light());
+        assert_eq!(dark.inline_code_fg, egui::Color32::from_rgb(206, 145, 120));
+        assert_eq!(dark.inline_code_bg, egui::Color32::from_rgb(36, 36, 36));
+        assert_eq!(dark.caution, egui::Color32::from_rgb(229, 83, 75));
+        assert_eq!(dark.quote, egui::Color32::from_rgb(160, 160, 160));
+        assert_ne!(light.inline_code_bg, dark.inline_code_bg);
+        assert_eq!(light.inline_code_bg.a(), 255);
+        assert_eq!(light.code_block_bg.a(), 255);
+        assert!(light.inline_code_bg.r() > 200);
+        assert!(light.code_block_bg.r() > 200);
+        assert!(relative_luminance(light.inline_code_fg) < relative_luminance(dark.inline_code_fg));
+        for (foreground, background, label) in [
+            (light.inline_code_fg, light.inline_code_bg, "浅色行内代码"),
+            (light.code_block_fg, light.code_block_bg, "浅色围栏代码"),
+        ] {
+            let ratio = contrast_ratio(foreground, background);
+            assert!(ratio >= 4.5, "{label}对比度不足：{ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn inline_code_background_expands_glyph_rect_by_five_and_three() {
+        let theme = crate::theme::Theme::dark();
+        let style = markdown_style(&theme);
+        let runs = parse_inline_runs("前 `abc` 后");
+        let (mut job, ranges) = build_inline_job(&runs, &style, theme.font_body, style.body);
+        job.wrap.max_width = 600.0;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut measured = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let galley = ui.painter().layout_job(job.clone());
+            let backgrounds = inline_code_backgrounds(&galley, egui::Pos2::ZERO, &ranges);
+            let mut code_glyph_rect = egui::Rect::NOTHING;
+            for row in &galley.rows {
+                for glyph in &row.glyphs {
+                    if matches!(glyph.chr, 'a' | 'b' | 'c') {
+                        let left = row.pos.x + glyph.pos.x;
+                        let top = row.pos.y + glyph.pos.y - glyph.font_ascent;
+                        code_glyph_rect |= egui::Rect::from_min_max(
+                            egui::pos2(left, top),
+                            egui::pos2(left + glyph.advance_width, top + glyph.font_height),
+                        );
+                    }
+                }
+            }
+            measured = Some((backgrounds, code_glyph_rect));
+        });
+        output.textures_delta.clear();
+        let (backgrounds, glyph_rect) = measured.expect("应完成排版");
+        assert_eq!(backgrounds.len(), 1);
+        let background = backgrounds[0];
+        assert!((glyph_rect.left() - background.left() - 5.0).abs() <= 0.5);
+        assert!((background.right() - glyph_rect.right() - 5.0).abs() <= 0.5);
+        assert!((glyph_rect.top() - background.top() - 3.0).abs() <= 0.5);
+        assert!((background.bottom() - glyph_rect.bottom() - 3.0).abs() <= 0.5);
+    }
+
+    fn linear_channel(value: u8) -> f32 {
+        let channel = f32::from(value) / 255.0;
+        if channel <= 0.03928 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: egui::Color32) -> f32 {
+        0.2126 * linear_channel(color.r())
+            + 0.7152 * linear_channel(color.g())
+            + 0.0722 * linear_channel(color.b())
+    }
+
+    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+        let (lighter, darker) = if relative_luminance(a) >= relative_luminance(b) {
+            (relative_luminance(a), relative_luminance(b))
+        } else {
+            (relative_luminance(b), relative_luminance(a))
+        };
+        (lighter + 0.05) / (darker + 0.05)
     }
 }

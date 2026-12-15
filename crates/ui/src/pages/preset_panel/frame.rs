@@ -22,10 +22,16 @@ use crate::state::AppState;
 use crate::widgets;
 
 use super::filters_dialogs::{self, FilterDialogKind};
+use super::inline_text::{self, NamedAccent, Piece};
+use super::prefixed_field;
 
 /// 帧率模式下拉显示文本（3FUI `MCB_强调帧率模式` 的 Items）。
 const FRAME_RATE_MODE_CFR: &str = "固定帧率 CFR";
 const FRAME_RATE_MODE_VFR: &str = "动态帧率 VFR";
+const FRAME_RATE_WARNING: &str = "收藏内容切勿抽帧！";
+const DIRECT_RESOLUTION_NOTE: &str = "批量任务通常不使用直接指定的方式";
+const SCALE_FILTER_NOTE: &str = "更推荐在这里用滤镜缩放";
+const CROP_NOTE: &str = "默认将裁剪的滤镜放在缩放之前";
 
 /// 3FUI `MCB_直接指定分辨率` 候选（Designer:934-939；可编辑，无空项）。
 const RESOLUTION_OPTIONS: &[&str] = &[
@@ -212,21 +218,16 @@ pub(crate) static TEST_CROP_BUTTON_RECT: std::sync::Mutex<Option<egui::Rect>> =
 pub(crate) static TEST_FRAME_RATE_MODE_RECT: std::sync::Mutex<Option<egui::Rect>> =
     std::sync::Mutex::new(None);
 
-/// 3FUI 行内常驻短标签（`PrefixText` 语义，小号弱化色）。
-fn inline_label(ui: &mut egui::Ui, theme: crate::theme::Theme, text: &str) -> egui::Response {
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_secondary),
-    )
-}
-
 /// 3FUI 行内说明（`HCL_*` 弱化小字）。
-fn inline_note(ui: &mut egui::Ui, theme: crate::theme::Theme, text: &str) -> egui::Response {
-    ui.label(
-        egui::RichText::new(text)
-            .size(theme.font_small)
-            .color(theme.text_weak),
+fn inline_note(
+    ui: &mut egui::Ui,
+    theme: crate::theme::Theme,
+    text: &str,
+    color: egui::Color32,
+) -> egui::Response {
+    inline_text::rich_line(
+        ui,
+        vec![Piece::body(text, color, &theme).with_size(theme.font_body)],
     )
 }
 
@@ -252,7 +253,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
             // 直接指定分辨率(150)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
-                inline_label(ui, theme, "直接指定");
                 let mut value = state.preset.video_resolution.clone();
                 let options = owned(RESOLUTION_OPTIONS);
                 let response = widgets::editable_combo(
@@ -261,13 +261,19 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     &mut value,
                     &options,
                     RESOLUTION_COMBO_WIDTH,
-                    "如 1920x1080",
+                    "直接指定",
                 );
                 if response.changed() {
                     state.preset.video_resolution = value;
                     state.preset_modified = true;
                 }
-                inline_note(ui, theme, "批量任务通常不使用直接指定的方式").on_hover_text(
+                inline_note(
+                    ui,
+                    theme,
+                    DIRECT_RESOLUTION_NOTE,
+                    inline_text::named(&theme, NamedAccent::Goldenrod),
+                )
+                .on_hover_text(
                     "同时设置直接指定分辨率与滤镜缩放时，滤镜链可能重复缩放；批量任务通常二者只用一种。",
                 );
             });
@@ -275,13 +281,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
             // 缩放滤镜(310)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
-                inline_label(ui, theme, "缩放滤镜");
                 let mut display =
                     scale_filter_display(&state.preset.video_resolution_auto_scale_filter)
                         .to_owned();
-                let response = widgets::combo_field(
+                let response = prefixed_field::prefixed_select(
                     ui,
                     "scale-filter",
+                    "缩放滤镜",
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut display,
                     SCALE_FILTER_ITEMS,
                     SCALE_FILTER_COMBO_WIDTH,
@@ -297,7 +304,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.video_resolution_auto_scale_algorithm = algorithm;
                     state.preset_modified = true;
                 }
-                inline_note(ui, theme, "更推荐在这里用滤镜缩放").on_hover_text(
+                inline_note(
+                    ui,
+                    theme,
+                    SCALE_FILTER_NOTE,
+                    inline_text::named(&theme, NamedAccent::OliveDrab),
+                )
+                .on_hover_text(
                     "宽度和高度可以只填一个，另一个按原视频比例自动缩放；不选滤镜时使用 CPU scale，scale_cuda 需要对应硬件与滤镜链支持。",
                 );
             });
@@ -305,35 +318,37 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
             // 宽度 / 高度 / 算法三列同一行（各 150）。
             let filter_name = state.preset.video_resolution_auto_scale_filter.clone();
-            let algorithm_options = owned(scale_algorithm_options(&filter_name));
+            let algorithm_options = scale_algorithm_options(&filter_name).to_vec();
             let algorithm_enabled = !filter_name.trim().is_empty();
             multi_column_row(ui, |ui| {
-                inline_label(ui, theme, "宽度");
                 let mut value = state.preset.video_resolution_auto_width.clone();
                 let options = owned(AUTO_WIDTH_OPTIONS);
-                let response = widgets::editable_combo(
+                let response = prefixed_field::prefixed_editable(
                     ui,
                     "resolution-auto-width",
+                    "宽度",
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut value,
                     &options,
                     SCALE_DIMENSION_WIDTH,
-                    "如 iw",
+                    "",
                 );
                 if response.changed() {
                     state.preset.video_resolution_auto_width = value;
                     state.preset_modified = true;
                 }
 
-                inline_label(ui, theme, "高度");
                 let mut value = state.preset.video_resolution_auto_height.clone();
                 let options = owned(AUTO_HEIGHT_OPTIONS);
-                let response = widgets::editable_combo(
+                let response = prefixed_field::prefixed_editable(
                     ui,
                     "resolution-auto-height",
+                    "高度",
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut value,
                     &options,
                     SCALE_DIMENSION_WIDTH,
-                    "如 ih",
+                    "",
                 );
                 if response.changed() {
                     state.preset.video_resolution_auto_height = value;
@@ -341,16 +356,17 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
 
                 // 3FUI `.vb:35-39`：未选滤镜时仍按 CPU 列表 要求无滤镜时禁用。
-                inline_label(ui, theme, "算法");
                 ui.add_enabled_ui(algorithm_enabled, |ui| {
                     let mut value = state.preset.video_resolution_auto_scale_algorithm.clone();
-                    let response = widgets::editable_combo(
+                    let response = prefixed_field::prefixed_select(
                         ui,
                         "scale-algorithm",
+                        "算法",
+                        inline_text::named(&theme, NamedAccent::Orange),
                         &mut value,
                         &algorithm_options,
                         SCALE_ALGORITHM_WIDTH,
-                        "如 lanczos",
+                        None,
                     );
                     if response.changed() {
                         state.preset.video_resolution_auto_scale_algorithm = value;
@@ -377,39 +393,46 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "crop",
                     CROP_FIELD_WIDTH,
                 );
-                inline_note(ui, theme, "默认将裁剪的滤镜放在缩放之前");
+                inline_note(
+                    ui,
+                    theme,
+                    CROP_NOTE,
+                    inline_text::named(&theme, NamedAccent::MediumPurple),
+                );
             });
         });
         ui.add_space(4.0);
 
         // ---- 帧率（3FUI `Panel3`：指定帧率 150 → 强调帧率模式 310 同一行）----
         widgets::param_flat_card(ui, |ui| {
-            super::inline_title_toned(ui, "帧率", "收藏内容切勿抽帧！", theme.warning);
+            inline_text::heading_toned(ui, "帧率", FRAME_RATE_WARNING, theme.text_description);
 
             multi_column_row(ui, |ui| {
-                inline_label(ui, theme, "指定帧率");
                 let mut value = state.preset.video_frame_rate.clone();
                 let options = owned(FRAME_RATE_OPTIONS);
-                let response = widgets::editable_combo(
+                let response = prefixed_field::prefixed_editable(
                     ui,
                     "frame-rate",
+                    "指定帧率",
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut value,
                     &options,
                     FRAME_RATE_WIDTH,
-                    "如 60",
+                    "",
                 );
                 if response.changed() {
                     state.preset.video_frame_rate = value;
                     state.preset_modified = true;
                 }
 
-                inline_label(ui, theme, "强调帧率模式");
                 let mut display =
                     frame_rate_mode_display(&state.preset.video_frame_rate_mode).to_owned();
                 let options = ["", FRAME_RATE_MODE_CFR, FRAME_RATE_MODE_VFR];
-                let response = widgets::combo_field(
+                let response = prefixed_field::prefixed_select(
                     ui,
                     "frame-rate-mode",
+                    "强调帧率模式",
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut display,
                     &options,
                     FRAME_RATE_MODE_WIDTH,
@@ -674,7 +697,7 @@ mod tests {
         let pos = |needle: &str| -> usize {
             texts
                 .iter()
-                .position(|text| text == needle)
+                .position(|text| text == needle || text.starts_with(needle))
                 .unwrap_or_else(|| panic!("画面帧页缺少文本「{needle}」：{texts:#?}"))
         };
         let order = [
@@ -840,5 +863,259 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(!state.preset_modified);
+    }
+
+    #[derive(Debug, Clone)]
+    struct TextGeometry {
+        text: String,
+        rect: egui::Rect,
+        rows: usize,
+        row_lefts: Vec<f32>,
+        colors: Vec<egui::Color32>,
+        first_row_baselines: Vec<(char, f32)>,
+    }
+
+    fn collect_text_geometry(output: &egui::FullOutput) -> Vec<TextGeometry> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<TextGeometry>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let mut colors = Vec::new();
+                    for section in &text.galley.job.sections {
+                        if !colors.contains(&section.format.color) {
+                            colors.push(section.format.color);
+                        }
+                    }
+                    let first_row_baselines = text
+                        .galley
+                        .rows
+                        .first()
+                        .map(|placed| {
+                            placed
+                                .row
+                                .glyphs
+                                .iter()
+                                .map(|glyph| (glyph.chr, text.pos.y + placed.pos.y + glyph.pos.y))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.push(TextGeometry {
+                        text: text.galley.text().to_owned(),
+                        rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        rows: text.galley.rows.len(),
+                        row_lefts: text.galley.rows.iter().map(|row| row.pos.x).collect(),
+                        colors,
+                        first_row_baselines,
+                    });
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_frame_geometry(content_width: f32) -> Vec<TextGeometry> {
+        let mut state = test_state();
+        state.preset.video_resolution_auto_scale_filter = "scale".to_owned();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut geometry = Vec::new();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1800.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1800.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &tx),
+                );
+            });
+            geometry = collect_text_geometry(&output);
+            output.textures_delta.clear();
+        }
+        geometry
+    }
+
+    fn text_starting_with<'a>(texts: &'a [TextGeometry], prefix: &str) -> &'a TextGeometry {
+        texts
+            .iter()
+            .find(|text| text.text.starts_with(prefix))
+            .unwrap_or_else(|| panic!("缺少以「{prefix}」开头的文本：{texts:#?}"))
+    }
+
+    impl TextGeometry {
+        fn first_row_baseline_of(&self, ch: char) -> f32 {
+            self.first_row_baselines
+                .iter()
+                .find(|(glyph, _)| *glyph == ch)
+                .map(|(_, baseline)| *baseline)
+                .unwrap_or_else(|| panic!("首行缺少字形「{ch}」：{:?}", self.first_row_baselines))
+        }
+    }
+
+    /// 回归（用户反馈）：帧率标题与警告必须在同一文字流内按基线对齐；
+    /// 行标签恢复 Orange，说明恢复 Goldenrod / OliveDrab / MediumPurple；
+    /// 窄窗只换行、不挤出右缘。
+    #[test]
+    fn frame_headings_labels_and_notes_share_axes_and_keep_copy_clean() {
+        let _probe = crate::layout_probe::enable();
+        let theme = crate::theme::Theme::dark();
+        let wide = render_frame_geometry(1200.0);
+        let resolution = text_starting_with(&wide, "分辨率");
+        let frame_rate = text_starting_with(&wide, "帧率");
+        assert_eq!(
+            frame_rate.text, "帧率收藏内容切勿抽帧！",
+            "标题与小号警告应在同一富文本布局中，不夹杂多余空格/换行"
+        );
+        assert_eq!(frame_rate.rows, 1, "宽窗标题与说明应同一行且基线一致");
+        let title_baseline = frame_rate.first_row_baseline_of('帧');
+        let note_baseline = frame_rate.first_row_baseline_of('收');
+        assert!(
+            (title_baseline - note_baseline).abs() <= 1.0,
+            "同一 galley 中标题(13pt)与说明(10pt)首行字形基线应 <=1px：{title_baseline} vs {note_baseline}"
+        );
+        assert!(
+            (frame_rate.rect.left() - resolution.rect.left()).abs() <= 0.5,
+            "帧率标题应与其它分组标题共用左轴：{} vs {}",
+            frame_rate.rect.left(),
+            resolution.rect.left()
+        );
+
+        let direct = text_starting_with(&wide, "直接指定");
+        assert!(
+            direct.colors.contains(&theme.watermark),
+            "直接指定分辨率是弱化水印而非 Orange 前缀：{:?}",
+            direct.colors
+        );
+        for label in [
+            "缩放滤镜",
+            "宽度",
+            "高度",
+            "算法",
+            "指定帧率",
+            "强调帧率模式",
+        ] {
+            let row_label = text_starting_with(&wide, label);
+            assert!(
+                row_label
+                    .colors
+                    .contains(&inline_text::named(&theme, NamedAccent::Orange)),
+                "控件内前缀「{label}」应保留 Orange 高亮：{:?}",
+                row_label.colors
+            );
+        }
+        for label in ["缩放滤镜", "宽度", "指定帧率"] {
+            let row_label = text_starting_with(&wide, label);
+            assert!(
+                (row_label.rect.left() - direct.rect.left()).abs() <= 4.0,
+                "各分组首控件内的前缀应从相同左内边距起笔：{} vs {}",
+                row_label.rect.left(),
+                direct.rect.left()
+            );
+        }
+        let width = text_starting_with(&wide, "宽度");
+        let height = text_starting_with(&wide, "高度");
+        let algorithm = text_starting_with(&wide, "算法");
+        assert!(
+            width.rect.left() < height.rect.left() && height.rect.left() < algorithm.rect.left()
+        );
+        assert!(
+            (width.rect.center().y - height.rect.center().y).abs() <= 3.0
+                && (height.rect.center().y - algorithm.rect.center().y).abs() <= 3.0,
+            "宽/高/算法应保持同一行三列：{:?} {:?} {:?}",
+            width.rect,
+            height.rect,
+            algorithm.rect
+        );
+        let notes = [
+            (
+                "批量任务通常不使用直接指定的方式",
+                inline_text::named(&theme, NamedAccent::Goldenrod),
+            ),
+            (
+                "更推荐在这里用滤镜缩放",
+                inline_text::named(&theme, NamedAccent::OliveDrab),
+            ),
+            (
+                "默认将裁剪的滤镜放在缩放之前",
+                inline_text::named(&theme, NamedAccent::MediumPurple),
+            ),
+        ];
+        for (copy, color) in notes {
+            let note = text_starting_with(&wide, copy);
+            assert_eq!(note.text, copy, "说明文案不得出现额外空格或换行");
+            assert!(
+                note.colors.contains(&color),
+                "说明「{copy}」应保留语义色：{:?} 不含 {color:?}",
+                note.colors
+            );
+        }
+
+        // 窄窗换行在独立的标题布局上验证，避免整页固定宽控件的最小宽度
+        // 反向撑宽容器而掩盖标题自身是否可换行。
+        let narrow_width = 140.0;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut narrow_heading = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(narrow_width, 300.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(narrow_width, 300.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let _ = inline_text::heading_toned(
+                            ui,
+                            "帧率",
+                            FRAME_RATE_WARNING,
+                            theme.text_description,
+                        );
+                    },
+                );
+            });
+            let texts = collect_text_geometry(&output);
+            output.textures_delta.clear();
+            narrow_heading = Some(text_starting_with(&texts, "帧率").clone());
+        }
+        let narrow_heading = narrow_heading.expect("应渲染窄窗帧率标题");
+        assert_eq!(narrow_heading.text, "帧率收藏内容切勿抽帧！");
+        assert!(
+            narrow_heading.rows >= 2,
+            "窄窗中警告应换到标题下方而不是被挤出视口"
+        );
+        assert!(
+            narrow_heading.rect.right() <= narrow_width + 0.5,
+            "窄窗标题不得溢出右缘：{:?}",
+            narrow_heading.rect
+        );
+        for row_left in &narrow_heading.row_lefts {
+            assert!(
+                row_left.abs() <= 0.5,
+                "换行后的说明应与标题共用左轴，实际行左缘 {row_left}"
+            );
+        }
     }
 }

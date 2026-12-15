@@ -25,6 +25,21 @@ use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
 
+/// 合并页内容相对工具页可用区的额外右留白；叠加工具页外层 20px 内边距后，
+/// 距客户区右缘形成 32px 的统一安全区（只收窄本页内容，不依赖 clip 边界）。
+const CONCAT_CONTENT_RIGHT_INSET: f32 = 12.0;
+/// 底栏两侧按钮宽（3FUI：选择位置 100 / 启动合并 100）。
+const CONCAT_FOOTER_BUTTON_WIDTH: f32 = 100.0;
+/// 底栏按钮与输出框之间的间距。
+const CONCAT_FOOTER_GAP: f32 = 10.0;
+/// 输出框最小可读宽度；更窄时由 `horizontal_wrapped` 把尾部按钮换到下一行。
+const CONCAT_FOOTER_FIELD_MIN_WIDTH: f32 = 120.0;
+/// 工具栏按钮/说明间距与「一致性校验…」按钮宽度（与 3FUI 工具行口径一致）。
+const CONCAT_TOOLBAR_GAP: f32 = 10.0;
+const CONCAT_CONSISTENCY_BUTTON_WIDTH: f32 = 116.0;
+/// 工具栏说明保留的最小可折行宽度；低于它时整项换到下一行。
+const CONCAT_TOOLBAR_NOTE_MIN_WIDTH: f32 = 96.0;
+
 /// 合并页状态。
 #[derive(Debug, Clone, Default)]
 pub struct ConcatPageState {
@@ -58,11 +73,38 @@ pub fn normalized_paths(files: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 底栏输出框宽度：宽窗填满两侧固定按钮之外的剩余宽度；
+/// 窄窗保持最小可读宽度，尾部按钮由外层换行，避免横向溢出。
+fn footer_field_width(content_width: f32) -> f32 {
+    (content_width - 2.0 * CONCAT_FOOTER_BUTTON_WIDTH - 2.0 * CONCAT_FOOTER_GAP)
+        .max(CONCAT_FOOTER_FIELD_MIN_WIDTH)
+}
+
+/// 流式单行项槽：在 `horizontal_wrapped` 中预留明确宽度，避免内部 `scope` 控件绕过换行判断。
+fn flow_slot<R>(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = width.max(1.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 32.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
 // 测试用：列表高度（线程局部，避免与并行渲染互覆盖）。
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_LIST_HEIGHT: std::cell::Cell<Option<f32>> =
         const { std::cell::Cell::new(None) };
+    static TEST_CONTENT_RECT: std::cell::Cell<Option<egui::Rect>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_TABLE_RECT: std::cell::Cell<Option<egui::Rect>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_FOOTER_RECTS: std::cell::RefCell<[Option<egui::Rect>; 3]> =
+        const { std::cell::RefCell::new([None, None, None]) };
 }
 
 /// 3FUI `MB_上移` / `MB_下移`：移动当前选中行并保持选中。
@@ -162,20 +204,45 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
         page.status = "已拖入文件".to_owned();
     }
 
-    // 页标题 + 说明同行（3FUI 单个 HtmlColorLabel）。
-    super::page_title(
-        ui,
-        "多个文件按顺序头尾相接",
-        "如果你的需求不是这个，那么你可能需要的是混流。",
-    );
-    ui.add_space(6.0);
+    // 合并页内容（标题、工具栏、列表、底栏与状态）共享同一右安全区；工具页外层已有
+    // 20px 内边距，本页再收窄 12px，距客户区右缘共 32px，避免表格/底栏按钮贴边。
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 0,
+            right: CONCAT_CONTENT_RIGHT_INSET as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            #[cfg(test)]
+            {
+                TEST_CONTENT_RECT.with(|slot| {
+                    slot.set(Some(egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), ui.available_height()),
+                    )));
+                });
+                TEST_TABLE_RECT.with(|slot| slot.set(None));
+                TEST_FOOTER_RECTS.with(|slot| *slot.borrow_mut() = [None, None, None]);
+            }
 
-    // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100 + 说明 Fill。
-    super::tool_row(ui, |ui| {
-        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .set_title("添加要合并的文件")
-                .add_filter("所有文件", &["*"])
+            // 页标题 + 说明同行（3FUI 单个 HtmlColorLabel）。
+            super::page_title(
+                ui,
+                "多个文件按顺序头尾相接",
+                "如果你的需求不是这个，那么你可能需要的是混流。",
+            );
+            ui.add_space(6.0);
+
+            // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100 + 说明 Fill。
+            super::tool_row(ui, |ui| {
+                if flow_slot(ui, 100.0, |ui| {
+                    super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0)
+                })
+                .clicked()
+                    && let Some(paths) = rfd::FileDialog::new()
+                        .set_title("添加要合并的文件")
+                        .add_filter("所有文件", &["*"])
                 .pick_files()
         {
             page.editing = None;
@@ -184,36 +251,88 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                 let text = path.to_string_lossy().into_owned();
                 if !page.files.contains(&text) {
                     page.files.push(text);
+                        }
+                    }
                 }
-            }
-        }
-        if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
-            move_selected(page, true);
-        }
-        if super::tone_button(ui, "下移", widgets::ButtonTone::Move, 60.0).clicked() {
-            move_selected(page, false);
-        }
-        if super::tone_button(ui, "移除选中", widgets::ButtonTone::Danger, 100.0).clicked() {
-            remove_selected(page);
-        }
-        if super::tone_button(ui, "移除全部", widgets::ButtonTone::Danger, 100.0).clicked() {
-            page.files.clear();
-            page.selected = None;
-            page.editing = None;
-            page.edit_buffer.clear();
-            page.drag_from = None;
-        }
-        super::inline_note(ui, "偏左侧拖动排序，偏右侧框选");
-        if super::tone_button(ui, "一致性校验…", widgets::ButtonTone::Neutral, 116.0)
-            .on_hover_text(
-                "可选：用 ffprobe 检查各文件的编码/分辨率等是否适合直接拼接；结果在独立窗口显示",
-            )
-            .clicked()
-        {
-            page.consistency_open = true;
-            run_consistency_check(page);
-        }
-    });
+                if flow_slot(ui, 60.0, |ui| {
+                    super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0)
+                })
+                .clicked()
+                {
+                    move_selected(page, true);
+                }
+                if flow_slot(ui, 60.0, |ui| {
+                    super::tone_button(ui, "下移", widgets::ButtonTone::Move, 60.0)
+                })
+                .clicked()
+                {
+                    move_selected(page, false);
+                }
+                if flow_slot(ui, 100.0, |ui| {
+                    super::tone_button(ui, "移除选中", widgets::ButtonTone::Danger, 100.0)
+                })
+                .clicked()
+                {
+                    remove_selected(page);
+                }
+                if flow_slot(ui, 100.0, |ui| {
+                    super::tone_button(ui, "移除全部", widgets::ButtonTone::Danger, 100.0)
+                })
+                .clicked()
+                {
+                    page.files.clear();
+                    page.selected = None;
+                    page.editing = None;
+                    page.edit_buffer.clear();
+                    page.drag_from = None;
+                }
+                let note = "偏左侧拖动排序，偏右侧框选";
+                let full_note_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        note.to_owned(),
+                        egui::FontId::proportional(theme.font_small),
+                        theme.text_weak,
+                    )
+                    .size()
+                    .x
+                    .ceil()
+                    .min(ui.max_rect().width().max(1.0));
+                // 宽度足够时让说明在自身槽内折行，保留五个主按钮 + 一致性校验同一行，
+                // 同时不越过统一内容右界；过窄时仍交给流式布局整项换行。
+                let cursor_before_note = [100.0_f32, 60.0, 60.0, 100.0, 100.0]
+                    .into_iter()
+                    .map(|width| width + CONCAT_TOOLBAR_GAP)
+                    .sum::<f32>();
+                let note_budget = ui.max_rect().width()
+                    - cursor_before_note
+                    - CONCAT_TOOLBAR_GAP
+                    - CONCAT_CONSISTENCY_BUTTON_WIDTH;
+                let note_width = if note_budget >= CONCAT_TOOLBAR_NOTE_MIN_WIDTH {
+                    full_note_width.min(note_budget.floor())
+                } else {
+                    full_note_width
+                };
+                flow_slot(ui, note_width, |ui| {
+                    widgets::wrapped_label(ui, note, theme.text_weak, theme.font_small);
+                });
+                let consistency_clicked = flow_slot(ui, CONCAT_CONSISTENCY_BUTTON_WIDTH, |ui| {
+                    super::tone_button(
+                        ui,
+                        "一致性校验…",
+                        widgets::ButtonTone::Neutral,
+                        CONCAT_CONSISTENCY_BUTTON_WIDTH,
+                    )
+                })
+                    .on_hover_text(
+                        "可选：用 ffprobe 检查各文件的编码/分辨率等是否适合直接拼接；结果在独立窗口显示",
+                    )
+                    .clicked();
+                if consistency_clicked {
+                    page.consistency_open = true;
+                    run_consistency_check(page);
+                }
+            });
 
     // 3FUI `UltraDetailListView1`：灰圆角双列列表，占据标题/工具条/底栏/状态之外的高度。
     // 双击一行在“完整路径”列原位编辑；按住行体拖动可重排；表头边界仍只用于调整列宽。
@@ -242,11 +361,10 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
     let mut drag_from = page.drag_from;
     let mut drop_to = None;
     let ctx = ui.ctx().clone();
-    let outcome = ui
-        .allocate_ui_with_layout(
-            egui::vec2(table_width, table_height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
+    let table_ui = ui.allocate_ui_with_layout(
+        egui::vec2(table_width, table_height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
                 ui.set_width(table_width);
                 widgets::dyn_table_with_style(
                     ui,
@@ -321,9 +439,11 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                         }
                     },
                 )
-            },
-        )
-        .inner;
+        },
+    );
+    #[cfg(test)]
+    TEST_TABLE_RECT.with(|slot| slot.set(Some(table_ui.response.rect)));
+    let outcome = table_ui.inner;
     let edited_text = edit_buffer.clone();
     page.edit_buffer = edit_buffer;
     if edit_changed {
@@ -362,10 +482,22 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
     ui.add_space(10.0);
 
     // 3FUI `Panel2` 底栏同一行：选择位置 100 → 输出目标文件 Fill → 启动合并 100。
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    // 窄窗保持输出框最小可读宽度，尾部按钮由横向流式布局换到下一行，避免越出右缘。
+    let footer_width = ui.available_width();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = CONCAT_FOOTER_GAP;
         ui.set_min_height(42.0);
-        if super::tone_button(ui, "选择位置", widgets::ButtonTone::Positive, 100.0).clicked()
+        let select_response = flow_slot(ui, CONCAT_FOOTER_BUTTON_WIDTH, |ui| {
+            super::tone_button(
+                ui,
+                "选择位置",
+                widgets::ButtonTone::Positive,
+                CONCAT_FOOTER_BUTTON_WIDTH,
+            )
+        });
+        #[cfg(test)]
+        TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[0] = Some(select_response.rect));
+        if select_response.clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .set_title("选择输出位置")
                 .add_filter("所有文件", &["*"])
@@ -373,15 +505,29 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
         {
             page.output = path.to_string_lossy().into_owned();
         }
-        let field_width = (ui.available_width() - 110.0).max(120.0);
-        widgets::text_field(
-            ui,
-            "concat-output",
-            &mut page.output,
-            "输出目标文件路径",
-            field_width,
-        );
-        if super::tone_button(ui, "启动合并", widgets::ButtonTone::Positive, 100.0).clicked() {
+        let field_width = footer_field_width(footer_width);
+        let _field_response = flow_slot(ui, field_width, |ui| {
+            widgets::text_field(
+                ui,
+                "concat-output",
+                &mut page.output,
+                "输出目标文件路径",
+                field_width,
+            )
+        });
+        #[cfg(test)]
+        TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[1] = Some(_field_response.rect));
+        let start_response = flow_slot(ui, CONCAT_FOOTER_BUTTON_WIDTH, |ui| {
+            super::tone_button(
+                ui,
+                "启动合并",
+                widgets::ButtonTone::Positive,
+                CONCAT_FOOTER_BUTTON_WIDTH,
+            )
+        });
+        #[cfg(test)]
+        TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[2] = Some(start_response.rect));
+        if start_response.clicked() {
             page.problems.clear();
             let files = normalized_paths(&page.files);
             let output = PathBuf::from(page.output.trim());
@@ -419,53 +565,54 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
     });
     status_line(ui, theme, &page.status);
 
-    // 可选校验功能的次级界面：仅用户点“一致性校验…”时出现，不占默认工具页布局。
-    if page.consistency_open {
-        let mut open = page.consistency_open;
-        egui::Window::new("一致性校验")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ui.ctx(), |ui| {
-                widgets::wrapped_label(
-                    ui,
-                    "可选检查（不阻断合并）：通过 ffprobe 比对输入文件的编码、分辨率、像素格式等参数。",
-                    theme.text_description,
-                    theme.font_body,
-                );
-                ui.add_space(8.0);
-                if widgets::semantic_button(
-                    ui,
-                    "重新校验",
-                    widgets::ButtonTone::Neutral,
-                    100.0,
-                )
-                .clicked()
-                {
-                    run_consistency_check(page);
-                }
-                ui.add_space(8.0);
-                if page.problems.is_empty() {
+            // 可选校验功能的次级界面：仅用户点“一致性校验…”时出现，不占默认工具页布局。
+            if page.consistency_open {
+                let mut open = page.consistency_open;
+                egui::Window::new("一致性校验")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(420.0)
+                    .show(ui.ctx(), |ui| {
+                        widgets::wrapped_label(
+                            ui,
+                            "可选检查（不阻断合并）：通过 ffprobe 比对输入文件的编码、分辨率、像素格式等参数。",
+                            theme.text_description,
+                            theme.font_body,
+                        );
+                        ui.add_space(8.0);
+                        if widgets::semantic_button(
+                            ui,
+                            "重新校验",
+                            widgets::ButtonTone::Neutral,
+                            100.0,
+                        )
+                        .clicked()
+                        {
+                            run_consistency_check(page);
+                        }
+                        ui.add_space(8.0);
+                        if page.problems.is_empty() {
                     widgets::wrapped_label(
                         ui,
                         "校验通过：未发现影响直接拼接的差异。",
                         theme.tone_positive,
                         theme.font_body,
                     );
-                } else {
-                    for problem in &page.problems {
-                        widgets::wrapped_label(
-                            ui,
-                            format!("• {problem}"),
-                            theme.error,
-                            theme.font_body,
-                        );
-                    }
-                }
-            });
-        page.consistency_open = open;
-    }
+                        } else {
+                            for problem in &page.problems {
+                                widgets::wrapped_label(
+                                    ui,
+                                    format!("• {problem}"),
+                                    theme.error,
+                                    theme.font_body,
+                                );
+                            }
+                        }
+                    });
+                page.consistency_open = open;
+            }
+        });
 }
 
 /// 清单路径展示文本（测试/提示用）。
@@ -693,6 +840,298 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("合并至少需要两个文件")),
             "校验结果应在次级窗口可见：{modal_texts:#?}"
+        );
+    }
+
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct ConcatTestGeometry {
+        content: egui::Rect,
+        table: egui::Rect,
+        footer: [egui::Rect; 3],
+    }
+
+    fn render_concat_headless(
+        width: f32,
+        height: f32,
+        files: Vec<String>,
+        status: &str,
+    ) -> (Vec<(String, egui::Rect)>, ConcatTestGeometry) {
+        let app = test_app();
+        let mut page = ConcatPageState {
+            files,
+            status: status.to_owned(),
+            ..ConcatPageState::default()
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(width, height));
+                        render(&app, ui, &mut page);
+                    },
+                );
+            });
+            rects = collect_text_rects(&output);
+            output.textures_delta.clear();
+        }
+        let content = TEST_CONTENT_RECT
+            .with(|slot| slot.get())
+            .expect("应记录合并页内容矩形");
+        let table = TEST_TABLE_RECT
+            .with(|slot| slot.get())
+            .expect("应记录合并列表矩形");
+        let footer = TEST_FOOTER_RECTS.with(|slot| {
+            slot.borrow()
+                .map(|rect| rect.expect("应记录底栏选择位置/输出框/启动合并矩形"))
+        });
+        (
+            rects,
+            ConcatTestGeometry {
+                content,
+                table,
+                footer,
+            },
+        )
+    }
+
+    #[test]
+    fn concat_content_keeps_uniform_right_inset_for_empty_and_filled_lists() {
+        let width = 750.0_f32;
+        let filled = vec![
+            "/videos/a.mp4".to_owned(),
+            "/videos/一个用于验证空与非空列表布局的长文件名.mp4".to_owned(),
+        ];
+        for (tag, files, status) in [
+            ("空列表", Vec::new(), ""),
+            ("非空列表", filled.clone(), ""),
+            ("带状态行", filled, "已添加到编码队列"),
+        ] {
+            let (texts, geometry) = render_concat_headless(width, 900.0, files, status);
+            let content = geometry.content;
+            assert!(
+                (content.right() - (width - CONCAT_CONTENT_RIGHT_INSET)).abs() <= 0.5,
+                "{tag} 内容右缘应距外框 {}，实际 {}",
+                CONCAT_CONTENT_RIGHT_INSET,
+                width - content.right()
+            );
+            assert!(
+                (geometry.table.right() - content.right()).abs() <= 1.0,
+                "{tag} 列表右缘应与内容右缘一致：列表 {:?}，内容 {:?}",
+                geometry.table,
+                content
+            );
+            assert!(
+                geometry.table.left() >= content.left() - 0.5
+                    && geometry.table.right() <= content.right() + 0.5,
+                "{tag} 列表不应越出内容区：列表 {:?}，内容 {:?}",
+                geometry.table,
+                content
+            );
+            let [select, field, start] = geometry.footer;
+            for (name, rect) in [("选择位置", select), ("输出框", field), ("启动合并", start)]
+            {
+                assert!(
+                    rect.left() >= content.left() - 0.5 && rect.right() <= content.right() + 0.5,
+                    "{tag} 底栏「{name}」越界：{rect:?}，内容 {content:?}"
+                );
+            }
+            assert!(
+                (select.left() - content.left()).abs() <= 0.5,
+                "{tag} 选择位置应贴内容左缘"
+            );
+            assert!(
+                (start.right() - content.right()).abs() <= 1.0,
+                "{tag} 启动合并应贴统一内容右缘：按钮 {:?}，内容 {:?}",
+                start,
+                content
+            );
+            assert!(
+                (width - start.right() - CONCAT_CONTENT_RIGHT_INSET).abs() <= 1.0,
+                "{tag} 底栏右缘留白应约 {}，实际 {}",
+                CONCAT_CONTENT_RIGHT_INSET,
+                width - start.right()
+            );
+            assert!(
+                (field.width() - footer_field_width(content.width())).abs() <= 1.0,
+                "{tag} 输出框应吃满剩余宽度：实际 {}，期望 {}",
+                field.width(),
+                footer_field_width(content.width())
+            );
+            assert!(
+                (select.top() - field.top()).abs() <= 0.5
+                    && (field.top() - start.top()).abs() <= 0.5,
+                "{tag} 宽窗底栏三控件应保持同一行：{select:?} / {field:?} / {start:?}"
+            );
+            assert!(
+                select.right() <= field.left() - CONCAT_FOOTER_GAP + 0.5
+                    && field.right() <= start.left() - CONCAT_FOOTER_GAP + 0.5,
+                "{tag} 底栏控件之间应保留间距且互不重叠：{select:?} / {field:?} / {start:?}"
+            );
+            for (text, rect) in &texts {
+                assert!(
+                    rect.left() >= content.left() - 1.0 && rect.right() <= content.right() + 1.0,
+                    "{tag} 文本「{text}」越出内容右缘留白：{rect:?}，内容 {content:?}"
+                );
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, _)| text == "多个文件按顺序头尾相接"),
+                "{tag} 应保留页标题"
+            );
+        }
+    }
+
+    #[test]
+    fn concat_narrow_layout_keeps_right_inset_without_horizontal_overflow() {
+        let files = vec!["/videos/a.mp4".to_owned(), "/videos/b.mp4".to_owned()];
+        for width in [420.0_f32, 360.0, 320.0] {
+            for (tag, files) in [("空列表", Vec::new()), ("非空列表", files.clone())] {
+                let (texts, geometry) = render_concat_headless(width, 700.0, files, "");
+                let content = geometry.content;
+                assert!(
+                    (content.right() - (width - CONCAT_CONTENT_RIGHT_INSET)).abs() <= 0.5,
+                    "窄窗 {width}（{tag}）内容右缘留白应保持 {}，内容 {:?}",
+                    CONCAT_CONTENT_RIGHT_INSET,
+                    content
+                );
+                assert!(
+                    geometry.table.left() >= content.left() - 0.5
+                        && geometry.table.right() <= content.right() + 0.5,
+                    "窄窗 {width}（{tag}）列表越界：列表 {:?}，内容 {:?}",
+                    geometry.table,
+                    content
+                );
+                assert!(
+                    (geometry.table.right() - content.right()).abs() <= 1.0,
+                    "窄窗 {width}（{tag}）列表仍应占满带右留白的内容区"
+                );
+                let [select, field, start] = geometry.footer;
+                for (name, rect) in [("选择位置", select), ("输出框", field), ("启动合并", start)]
+                {
+                    assert!(
+                        rect.left() >= content.left() - 0.5
+                            && rect.right() <= content.right() + 0.5,
+                        "窄窗 {width}（{tag}）底栏「{name}」越界：{rect:?}，内容 {content:?}"
+                    );
+                }
+                assert!(
+                    select.right() <= field.left() + 0.5,
+                    "窄窗 {width}（{tag}）选择位置与输出框不应重叠：{select:?} / {field:?}"
+                );
+                let wrapped_to_next_row = start.top() >= field.bottom() - 0.5;
+                let same_row_with_gap = start.left() >= field.right() + CONCAT_FOOTER_GAP - 0.5;
+                assert!(
+                    wrapped_to_next_row || same_row_with_gap,
+                    "窄窗 {width}（{tag}）启动合并应保持间距或换行：{field:?} / {start:?}"
+                );
+                if width == 320.0 {
+                    assert!(
+                        wrapped_to_next_row,
+                        "更窄内容区中启动合并应自动换行到下一行，实际 {start:?} / {field:?}"
+                    );
+                }
+                for (text, rect) in &texts {
+                    assert!(
+                        rect.left() >= content.left() - 1.0
+                            && rect.right() <= content.right() + 1.0,
+                        "窄窗 {width}（{tag}）文本「{text}」越出内容右缘留白：{rect:?}，内容 {content:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concat_full_tools_page_keeps_32px_client_right_safe_area() {
+        use crate::state::{Page, ToolsPage};
+
+        let _guard = crate::layout_probe::lock_page_tests();
+        let screen_width = 1200.0_f32;
+        let mut app = test_app();
+        app.page = Page::Tools;
+        app.tools_page = ToolsPage::Concat;
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(screen_width, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let (cmd_tx, _cmd_rx) = crate::events::ui_command_channel();
+        let mut geometry = None;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                egui::Panel::left("concat-safe-area-test-sidebar")
+                    .exact_size(200.0)
+                    .show(ui, |_ui| {});
+                super::super::show(&mut app, ui, &cmd_tx);
+            });
+            output.textures_delta.clear();
+            geometry = TEST_CONTENT_RECT.with(|content| {
+                let content = content.get()?;
+                let table = TEST_TABLE_RECT.with(|slot| slot.get())?;
+                let footer = TEST_FOOTER_RECTS
+                    .with(|slot| slot.borrow().map(|rect| rect.expect("应记录底栏控件矩形")));
+                Some((content, table, footer))
+            });
+        }
+        let (content, table, footer) = geometry.expect("应记录合并页几何");
+        assert!(
+            (content.left() - 430.0).abs() <= 1.0,
+            "1200px 客户区下内容应从一级侧栏 200 + 二级导航 210 + 工具页 20 = 430 起排，实际 {}",
+            content.left()
+        );
+        assert!(
+            (screen_width - content.right() - 32.0).abs() <= 1.0,
+            "合并页内容右缘距客户区右缘应为 32px（外层 20 + 本页 12），实际 {}",
+            screen_width - content.right()
+        );
+        assert!(
+            (table.right() - content.right()).abs() <= 1.0,
+            "完整工具页中列表右缘应与内容右缘一致：列表 {:?}，内容 {:?}",
+            table,
+            content
+        );
+        assert!(
+            (footer[2].right() - content.right()).abs() <= 1.0,
+            "完整工具页中启动合并右缘应与内容右缘一致：按钮 {:?}，内容 {:?}",
+            footer[2],
+            content
         );
     }
 }

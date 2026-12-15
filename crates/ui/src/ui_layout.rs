@@ -55,11 +55,37 @@ pub fn load_raw(root: &Path) -> Option<Map<String, Value>> {
     }
 }
 
+/// 为合并写入读取已有布局对象。
+///
+/// 只有文件不存在才视为空布局（随后原子创建新文件）；文件存在但不可读、JSON 损坏或
+/// 根值不是对象时返回错误，调用方不得用新内容覆盖原文件。其它读取错误原样返回。
+fn load_for_update(root: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    let path = layout_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => Ok(Some(map)),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("布局文件根值不是 JSON 对象：{}", path.display()),
+        )),
+        Err(error) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("布局文件 JSON 无法解析（{}）：{error}", path.display()),
+        )),
+    }
+}
+
 /// 把单个键写入布局文件（保留其它键）；用于列宽等后续布局字段复用。
 ///
-/// 失败原因（目录不可写/磁盘满）由调用方决定是否提示，本函数不 panic。
+/// 文件不存在时原子创建；文件存在但不可读、JSON 损坏或根值不是对象时返回错误，
+/// 不改动原文件。目录不可写/磁盘满等写入失败也返回错误，由调用方决定是否提示；
+/// 本函数不 panic。
 pub fn save_raw(root: &Path, key: &str, value: Value) -> std::io::Result<()> {
-    let mut map = load_raw(root).unwrap_or_default();
+    let mut map = load_for_update(root)?.unwrap_or_default();
     map.insert(key.to_owned(), value);
     write_object(root, &map)
 }
@@ -82,13 +108,14 @@ pub fn load(root: &Path) -> Option<WindowLayout> {
 
 /// 写窗口尺寸（必填）与位置（可选：拿不到外框位置时只更新尺寸）。
 ///
-/// 与 [`load_raw`] 合并写回：不覆盖同一文件里的其它布局键。
+/// 与 [`load_raw`] 合并写回：不覆盖同一文件里的其它布局键。已有文件损坏或不可读时
+/// 返回错误并保留原文件，只有文件不存在才创建新布局。
 pub fn save_window(root: &Path, size: (f32, f32), pos: Option<(f32, f32)>) -> std::io::Result<()> {
     let (w, h) = size;
     if !w.is_finite() || !h.is_finite() || w < MIN_WINDOW_W || h < MIN_WINDOW_H {
         return Ok(());
     }
-    let mut map = load_raw(root).unwrap_or_default();
+    let mut map = load_for_update(root)?.unwrap_or_default();
     map.insert("window_w".to_owned(), Value::from(f64::from(w)));
     map.insert("window_h".to_owned(), Value::from(f64::from(h)));
     if let Some((x, y)) = pos
@@ -162,20 +189,59 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_and_tiny_size_are_ignored() {
-        let root = temp_root("corrupt");
-        std::fs::create_dir_all(&root).expect("创建目录");
-        std::fs::write(layout_path(&root), b"{ not json").expect("写脏数据");
-        assert!(load(&root).is_none(), "损坏文件必须降级为默认布局");
-        assert!(load_raw(&root).is_none());
-        // 脏数据不阻止后续写入（覆盖成合法对象）。
-        save_window(&root, (1184.0, 661.0), Some((0.0, 0.0))).expect("写入成功");
+    fn corrupt_file_is_not_overwritten_and_tiny_size_is_ignored() {
+        let corrupt_root = temp_root("corrupt");
+        std::fs::create_dir_all(&corrupt_root).expect("创建目录");
+        let corrupt_path = layout_path(&corrupt_root);
+        std::fs::write(&corrupt_path, b"{ not json").expect("写脏数据");
+        assert!(load(&corrupt_root).is_none(), "损坏文件必须降级为默认布局");
+        assert!(load_raw(&corrupt_root).is_none());
+        let error = save_window(&corrupt_root, (1184.0, 661.0), Some((0.0, 0.0)))
+            .expect_err("损坏布局必须拒绝覆盖");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(&corrupt_path).expect("读取原损坏文件"),
+            b"{ not json",
+            "写入失败时原文件字节必须保持不变"
+        );
+        let _ = std::fs::remove_dir_all(corrupt_root);
+
+        let root = temp_root("tiny");
+        save_window(&root, (1184.0, 661.0), Some((0.0, 0.0))).expect("新文件写入成功");
         assert!(load(&root).is_some());
         // 过小尺寸被拒绝，不污染已有记录。
         save_window(&root, (10.0, 10.0), None).expect("忽略过小尺寸");
         let layout = load(&root).expect("回读成功");
         assert!((layout.w - 1184.0).abs() < f32::EPSILON);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saves_refuse_invalid_non_object_and_unreadable_layouts() {
+        for (tag, contents) in [
+            ("invalid-json", &b"{ not json"[..]),
+            ("non-object", &b"[]"[..]),
+            ("null", &b"null"[..]),
+            ("invalid-utf8", &[0xff, 0xfe, 0xfd][..]),
+        ] {
+            let root = temp_root(tag);
+            std::fs::create_dir_all(&root).expect("创建目录");
+            let path = layout_path(&root);
+            std::fs::write(&path, contents).expect("写损坏或非对象布局");
+            for result in [
+                save_raw(&root, "queue_column_widths", Value::from(320.0)),
+                save_window(&root, (1184.0, 661.0), Some((0.0, 0.0))),
+            ] {
+                let error = result.expect_err("已有布局不可安全合并时必须拒绝覆盖");
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{tag}");
+                assert_eq!(std::fs::read(&path).expect("读取原布局"), contents, "{tag}");
+                assert!(
+                    !path.with_extension("json.tmp").exists(),
+                    "{tag}：拒绝覆盖时不应写临时文件"
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

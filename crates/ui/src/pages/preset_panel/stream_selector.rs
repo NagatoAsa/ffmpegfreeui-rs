@@ -1574,7 +1574,10 @@ fn paint_rows(
     ui.painter().rect_stroke(
         layout.rect,
         corner,
-        current_row_stroke(theme, list_focused),
+        current_row_stroke(
+            theme,
+            list_focused && widgets::keyboard_focus_visible(ui.ctx()),
+        ),
         egui::StrokeKind::Inside,
     );
 }
@@ -3889,7 +3892,8 @@ mod tests {
         open_demo_window(&ctx, &mut state);
         click_row_text(&ctx, &mut state, "0:v:2", 2.0);
         let theme = state.theme;
-        // 焦点在列表时：选中行整行填充 + 当前行强调色描边。
+        // 鼠标点击获得列表焦点：选中行整行填充，但当前行只显示弱描边，
+        // 不出现键盘模态的强调色辅助框。
         let output = run_show(&ctx, &mut state, Vec::new(), 2.5);
         let rects = rect_shapes(&output);
         assert!(
@@ -3901,8 +3905,29 @@ mod tests {
         assert!(
             rects
                 .iter()
+                .any(|(rect, _, stroke)| stroke.color == theme.text_weak && rect.width() > 400.0),
+            "鼠标点击后当前行应只有弱描边"
+        );
+        assert!(
+            !rects
+                .iter()
                 .any(|(rect, _, stroke)| stroke.color == theme.accent && rect.width() > 400.0),
-            "焦点在列表时当前行应有强调色描边"
+            "仅鼠标点击不应显示蓝色键盘焦点框"
+        );
+        // 键盘输入模态后才显示强调色描边（列表焦点未离开）。
+        run_show(
+            &ctx,
+            &mut state,
+            vec![key_event_with(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            2.7,
+        );
+        let output = run_show(&ctx, &mut state, Vec::new(), 2.8);
+        let rects = rect_shapes(&output);
+        assert!(
+            rects
+                .iter()
+                .any(|(rect, _, stroke)| stroke.color == theme.accent && rect.width() > 400.0),
+            "键盘操作模态下当前行应有强调色描边"
         );
         // Shift+Tab 让焦点离开列表：当前行描边改为弱色、强调色描边消失，选中填充保留。
         run_show(

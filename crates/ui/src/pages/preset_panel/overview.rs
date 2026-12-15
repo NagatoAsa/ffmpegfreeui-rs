@@ -39,6 +39,14 @@ const OVERVIEW_LEFT_WIDTH: f32 = 370.0;
 const OVERVIEW_RIGHT_MIN_WIDTH: f32 = 260.0;
 /// 复制按钮行预留高度（3FUI 底部 `Panel3` 高 45，按钮 35）。
 const OVERVIEW_COPY_ROW_HEIGHT: f32 = 44.0;
+/// 3FUI 参数总览行号槽宽（默认约 29px）；多位行号按 egui 实测宽度继续扩宽。
+const OVERVIEW_LINE_NUMBER_GUTTER_WIDTH: f32 = 29.0;
+/// 行号在槽内左右保留的最小内边距。
+const OVERVIEW_LINE_NUMBER_H_PADDING: f32 = 4.0;
+/// 行号槽右缘与正文首行之间的固定间隔（原版约 10px）。
+const OVERVIEW_LINE_NUMBER_GAP: f32 = 10.0;
+/// 相邻逻辑行之间的垂直间隔（续行仍使用正文自身行高，不额外加段间距）。
+const OVERVIEW_LINE_GAP: f32 = 4.0;
 
 /// 左栏宽度：3FUI 固定 370，窗口过窄时按「右侧至少 260」压缩（响应式下限 240）。
 fn overview_left_width(available: f32) -> f32 {
@@ -185,7 +193,56 @@ fn pane_copy_button(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: 
     }
 }
 
-/// 逐行渲染总览（行号槽 + CJK 自动换行；危险行红色）。
+/// 统一总览行号与正文的字体度量：两者共用字号、行高与顶对齐语义，
+/// 避免独立控件因默认 `TextFormat::valign` / 字号不同产生轴线漂移。
+fn overview_text_job(
+    text: impl Into<String>,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    wrap_width: f32,
+    line_height: f32,
+) -> egui::text::LayoutJob {
+    let mut job = widgets::cjk_layout_job(text, font_id, color, wrap_width);
+    for section in &mut job.sections {
+        section.format.valign = egui::Align::TOP;
+        section.format.line_height = Some(line_height);
+    }
+    job
+}
+
+/// 总览行号槽底色：深色按审计原值 #505050，浅色在列表底与分隔色间取可读中间色。
+fn overview_line_number_gutter_fill(theme: &crate::theme::Theme) -> egui::Color32 {
+    if theme.is_light() {
+        theme
+            .list_surface
+            .lerp_to_gamma(theme.list_header_separator, 0.25)
+    } else {
+        theme.list_header_separator
+    }
+}
+
+/// 以 egui 实测的最宽行号确定统一行号槽宽；各行共享同一槽宽，正文左缘不随编号位数跳动。
+fn overview_number_gutter_width(
+    ui: &egui::Ui,
+    line_count: usize,
+    font_id: &egui::FontId,
+    color: egui::Color32,
+) -> f32 {
+    let widest = (1..=line_count)
+        .map(|number| {
+            ui.painter()
+                .layout_no_wrap(number.to_string(), font_id.clone(), color)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    (widest.ceil() + 2.0 * OVERVIEW_LINE_NUMBER_H_PADDING).max(OVERVIEW_LINE_NUMBER_GUTTER_WIDTH)
+}
+
+/// 自绘总览行列（#505050 行号槽 + CJK 自动换行；危险行红色）。
+///
+/// 槽底与正文分开绘制并延伸到视口底部；行号与正文首行共用字号/行高，
+/// 每个逻辑行只在首行垂直轴线上居中放一个行号，续行不新增编号。
 fn render_overview_lines(ui: &mut egui::Ui, state: &AppState, lines: &[PreviewLine]) {
     let theme = state.theme;
     if lines.is_empty() {
@@ -196,25 +253,72 @@ fn render_overview_lines(ui: &mut egui::Ui, state: &AppState, lines: &[PreviewLi
         );
         return;
     }
-    ui.spacing_mut().item_spacing.y = 2.0;
-    for (index, line) in lines.iter().enumerate() {
-        let color = if line.danger { theme.error } else { theme.text };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(20.0, theme.font_body + 4.0),
-                egui::Layout::top_down(egui::Align::Max),
-                |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{}", index + 1))
-                            .size(theme.font_small)
-                            .color(theme.text_secondary),
-                    );
-                },
+    let font_id = egui::FontId::proportional(theme.font_body);
+    let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id));
+    let number_color = theme.text;
+    let gutter_width = overview_number_gutter_width(ui, lines.len(), &font_id, number_color);
+    let content_width = ui.available_width().max(1.0);
+    let body_width = (content_width - gutter_width - OVERVIEW_LINE_NUMBER_GAP).max(1.0);
+    let body_galleys = lines
+        .iter()
+        .map(|line| {
+            let color = if line.danger { theme.error } else { theme.text };
+            let job = overview_text_job(
+                line.text.clone(),
+                font_id.clone(),
+                color,
+                body_width,
+                line_height,
             );
-            ui.add_space(2.0);
-            widgets::wrapped_label(ui, line.text.clone(), color, theme.font_body);
-        });
-        ui.add_space(2.0);
+            ui.painter().layout_job(job)
+        })
+        .collect::<Vec<_>>();
+    let number_galleys = (1..=lines.len())
+        .map(|number| {
+            let job = overview_text_job(
+                number.to_string(),
+                font_id.clone(),
+                number_color,
+                f32::INFINITY,
+                line_height,
+            );
+            ui.painter().layout_job(job)
+        })
+        .collect::<Vec<_>>();
+    let content_height = body_galleys
+        .iter()
+        .map(|galley| galley.size().y)
+        .sum::<f32>()
+        + OVERVIEW_LINE_GAP * lines.len().saturating_sub(1) as f32;
+    let (content_rect, _) = ui.allocate_exact_size(
+        egui::vec2(content_width, content_height),
+        egui::Sense::hover(),
+    );
+    let origin = content_rect.min;
+    let gutter_rect = egui::Rect::from_min_size(
+        origin,
+        egui::vec2(gutter_width, content_height.max(ui.clip_rect().height())),
+    );
+    ui.painter().rect_filled(
+        gutter_rect,
+        egui::CornerRadius::ZERO,
+        overview_line_number_gutter_fill(&theme),
+    );
+    let mut y = origin.y;
+    for (line, (number, body)) in lines
+        .iter()
+        .zip(number_galleys.iter().zip(body_galleys.iter()))
+    {
+        let color = if line.danger { theme.error } else { theme.text };
+        let number_x = origin.x + (gutter_width - number.size().x).max(0.0) * 0.5;
+        ui.painter()
+            .galley(egui::pos2(number_x, y), number.clone(), number_color);
+        ui.painter().galley(
+            egui::pos2(origin.x + gutter_width + OVERVIEW_LINE_NUMBER_GAP, y),
+            body.clone(),
+            color,
+        );
+        y += body.size().y + OVERVIEW_LINE_GAP;
     }
 }
 
@@ -520,5 +624,328 @@ mod tests {
                 "参数总览应保留分组标题「{expected}」：{texts:#?}"
             );
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RenderedOverviewText {
+        text: String,
+        content_rect: egui::Rect,
+        first_row_rect: egui::Rect,
+        row_count: usize,
+        color: egui::Color32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RenderedOverviewGutter {
+        rect: egui::Rect,
+        fill: egui::Color32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RenderedOverview {
+        texts: Vec<RenderedOverviewText>,
+        gutters: Vec<RenderedOverviewGutter>,
+    }
+
+    fn collect_rendered_overview(output: &egui::FullOutput) -> RenderedOverview {
+        fn walk(
+            shape: &egui::Shape,
+            texts: &mut Vec<RenderedOverviewText>,
+            gutters: &mut Vec<RenderedOverviewGutter>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let Some(first_row) = text.galley.rows.first() else {
+                        return;
+                    };
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        text.galley
+                            .job
+                            .sections
+                            .first()
+                            .map_or(text.fallback_color, |section| section.format.color)
+                    });
+                    texts.push(RenderedOverviewText {
+                        text: text.galley.text().to_owned(),
+                        content_rect: text.galley.rect.translate(text.pos.to_vec2()),
+                        first_row_rect: first_row.rect().translate(text.pos.to_vec2()),
+                        row_count: text.galley.rows.len(),
+                        color,
+                    });
+                }
+                egui::Shape::Rect(rect) if rect.fill.a() > 0 => {
+                    gutters.push(RenderedOverviewGutter {
+                        rect: rect.rect,
+                        fill: rect.fill,
+                    });
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, texts, gutters);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        let mut gutters = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts, &mut gutters);
+        }
+        RenderedOverview { texts, gutters }
+    }
+
+    fn render_overview_lines_headless(
+        theme: crate::theme::Theme,
+        lines: &[PreviewLine],
+        width: f32,
+        height: f32,
+    ) -> RenderedOverview {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_CASE: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-overview-lines-{}-{}",
+            std::process::id(),
+            NEXT_CASE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.theme = theme;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width + 40.0, height),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(width);
+                    ui.set_max_width(width);
+                    render_overview_lines(ui, &state, lines);
+                },
+            );
+        });
+        output.textures_delta.clear();
+        collect_rendered_overview(&output)
+    }
+
+    #[test]
+    fn overview_line_numbers_align_with_first_body_row_axis() {
+        let lines = vec![
+            PreviewLine::normal("普通首行参数：视频编码器软件编码"),
+            PreviewLine::danger(
+                "危险首行：未指定输出后缀或输出容器，常规输出文件可能无法生成正确扩展名，这条较长警告用于确认真实自动换行时只有首行配一个行号。",
+            ),
+            PreviewLine::normal(
+                "普通长行：这是一段用于验证中文自动换行的说明，包含足够多文字来确保在窄栏内产生续行，并且续行旁绝不能出现额外行号。",
+            ),
+            PreviewLine::normal("末尾普通行：像素格式与色彩参数"),
+        ];
+
+        for (theme_name, theme) in [
+            ("dark", crate::theme::Theme::dark()),
+            ("light", crate::theme::Theme::light()),
+        ] {
+            let frame = render_overview_lines_headless(theme, &lines, 280.0, 360.0);
+            let rendered = &frame.texts;
+            assert_eq!(
+                rendered.len(),
+                lines.len() * 2,
+                "{theme_name} 模式应仅绘制每行一个行号与一个正文 galley：{rendered:#?}"
+            );
+            let gutter_fill = overview_line_number_gutter_fill(&theme);
+            let gutter = frame
+                .gutters
+                .iter()
+                .find(|gutter| gutter.fill == gutter_fill)
+                .unwrap_or_else(|| panic!("{theme_name} 模式应绘制行号槽底：{:#?}", frame.gutters));
+            assert!(
+                (gutter.rect.width() - OVERVIEW_LINE_NUMBER_GUTTER_WIDTH).abs() <= 0.5,
+                "{theme_name} 模式默认单行号槽宽应约 29px，实际 {}",
+                gutter.rect.width()
+            );
+            assert!(
+                gutter.rect.bottom() >= 360.0 - 0.5,
+                "{theme_name} 模式短内容行号槽底应延伸到视口底部：槽 {:?}",
+                gutter.rect
+            );
+            if theme_name == "dark" {
+                assert_eq!(gutter.fill, egui::Color32::from_rgb(80, 80, 80));
+            } else {
+                assert!(
+                    gutter.fill.r() < theme.list_surface.r()
+                        && gutter.fill.r() > theme.list_header_separator.r(),
+                    "浅色行号槽应比列表底深且保持可读中间色：{:?}",
+                    gutter.fill
+                );
+            }
+
+            for (index, line) in lines.iter().enumerate() {
+                let number_text = (index + 1).to_string();
+                let numbers = rendered
+                    .iter()
+                    .filter(|item| item.text == number_text)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    numbers.len(),
+                    1,
+                    "{theme_name} 模式第 {} 行应恰有一个行号：{rendered:#?}",
+                    index + 1
+                );
+                let number = numbers[0];
+                let body = rendered
+                    .iter()
+                    .find(|item| item.text == line.text)
+                    .unwrap_or_else(|| panic!("{theme_name} 模式缺少正文「{}」", line.text));
+
+                assert_eq!(number.row_count, 1);
+                assert_eq!(number.color, theme.text);
+                assert_eq!(
+                    body.color,
+                    if line.danger { theme.error } else { theme.text },
+                    "{theme_name} 模式第 {} 行颜色",
+                    index + 1
+                );
+                if index == 1 || index == 2 {
+                    assert!(
+                        body.row_count >= 2,
+                        "{theme_name} 模式第 {} 行应自动换行，实际行数 {}",
+                        index + 1,
+                        body.row_count
+                    );
+                }
+                let center_delta =
+                    (number.first_row_rect.center().y - body.first_row_rect.center().y).abs();
+                let bottom_delta =
+                    (number.first_row_rect.bottom() - body.first_row_rect.bottom()).abs();
+                assert!(
+                    center_delta <= 0.5,
+                    "{theme_name} 模式第 {} 行行号首行中心 {} 与正文首行中心 {} 未对齐",
+                    index + 1,
+                    number.first_row_rect.center().y,
+                    body.first_row_rect.center().y
+                );
+                assert!(
+                    bottom_delta <= 0.5,
+                    "{theme_name} 模式第 {} 行行号首行底线 {} 与正文首行底线 {} 未对齐",
+                    index + 1,
+                    number.first_row_rect.bottom(),
+                    body.first_row_rect.bottom()
+                );
+                assert!(
+                    (number.content_rect.center().x - gutter.rect.center().x).abs() <= 0.5,
+                    "{theme_name} 模式第 {} 行行号应在槽内水平居中：行号 {:?}，槽 {:?}",
+                    index + 1,
+                    number.content_rect,
+                    gutter.rect
+                );
+                assert!(
+                    number.content_rect.left()
+                        >= gutter.rect.left() + OVERVIEW_LINE_NUMBER_H_PADDING - 0.5
+                        && number.content_rect.right()
+                            <= gutter.rect.right() - OVERVIEW_LINE_NUMBER_H_PADDING + 0.5,
+                    "{theme_name} 模式第 {} 行行号不应贴出槽边：行号 {:?}，槽 {:?}",
+                    index + 1,
+                    number.content_rect,
+                    gutter.rect
+                );
+                let gap = body.first_row_rect.left() - gutter.rect.right();
+                assert!(
+                    (gap - OVERVIEW_LINE_NUMBER_GAP).abs() <= 0.5,
+                    "{theme_name} 模式第 {} 行槽右到正文的实测间隔应约 {}，实际 {gap}",
+                    index + 1,
+                    OVERVIEW_LINE_NUMBER_GAP
+                );
+                if index > 0 {
+                    let previous_body = rendered
+                        .iter()
+                        .find(|item| item.text == lines[index - 1].text)
+                        .expect("上一行正文应存在");
+                    assert!(
+                        body.first_row_rect.top() >= previous_body.content_rect.bottom() - 0.5,
+                        "{theme_name} 模式第 {} 行正文首行应在前一行全部续行之后",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overview_line_number_gutter_widens_for_multi_digit_numbers() {
+        let lines = (0..105)
+            .map(|index| {
+                if index == 104 {
+                    PreviewLine::danger("末尾危险参数行，用于确认三位数行号仍保留右侧槽位。")
+                } else {
+                    PreviewLine::normal(
+                        "普通参数说明行，用于确认多位行号扩宽后各行正文左缘保持一致。",
+                    )
+                }
+            })
+            .collect::<Vec<_>>();
+        let frame =
+            render_overview_lines_headless(crate::theme::Theme::dark(), &lines, 260.0, 3000.0);
+        let rendered = &frame.texts;
+        let gutter = frame
+            .gutters
+            .iter()
+            .find(|gutter| {
+                gutter.fill == overview_line_number_gutter_fill(&crate::theme::Theme::dark())
+            })
+            .expect("应绘制行号槽底");
+        let body_lefts = rendered
+            .iter()
+            .filter(|item| item.text.parse::<usize>().is_err())
+            .map(|item| item.content_rect.left())
+            .collect::<Vec<_>>();
+        assert_eq!(body_lefts.len(), 105);
+        let first_body_left = rendered
+            .iter()
+            .find(|item| item.text == lines[0].text)
+            .expect("首行正文应存在")
+            .content_rect
+            .left();
+        let number_105 = rendered
+            .iter()
+            .find(|item| item.text == "105")
+            .expect("应渲染第 105 行行号");
+        let measured_gutter = (number_105.content_rect.width().ceil()
+            + 2.0 * OVERVIEW_LINE_NUMBER_H_PADDING)
+            .max(OVERVIEW_LINE_NUMBER_GUTTER_WIDTH);
+        assert!(
+            (gutter.rect.width() - measured_gutter).abs() <= 0.5,
+            "槽宽应按最宽行号实测确定：槽 {}，期望 {measured_gutter}",
+            gutter.rect.width()
+        );
+        assert!(
+            gutter.rect.width() > OVERVIEW_LINE_NUMBER_GUTTER_WIDTH,
+            "三位数行号实测宽度超过基础槽时应扩宽：槽 {}",
+            gutter.rect.width()
+        );
+        assert!(
+            body_lefts
+                .iter()
+                .all(|left| (left - first_body_left).abs() <= 0.5),
+            "所有行的正文左缘应共用同一实测槽宽：{body_lefts:?}"
+        );
+        assert!(
+            (first_body_left - gutter.rect.right() - OVERVIEW_LINE_NUMBER_GAP).abs() <= 0.5,
+            "正文应从实测槽右留出 {} 起排：槽 {:?}，正文左缘 {first_body_left}",
+            OVERVIEW_LINE_NUMBER_GAP,
+            gutter.rect
+        );
+        assert!(
+            number_105.content_rect.right() <= gutter.rect.right() + 0.5,
+            "最宽行号不应越出槽底：行号 {:?}，槽 {:?}",
+            number_105.content_rect,
+            gutter.rect
+        );
     }
 }

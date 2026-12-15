@@ -1748,6 +1748,8 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // 首帧：恢复上次退出时的窗口尺寸/位置，并安装 Windows 原生拖放钩子（UIPI）。
         self.apply_window_layout(&ctx);
         self.install_native_drop_hook(frame);
+        // 所有表格（prepare/dyn_table）的列宽拖动提交统一落盘到 `<数据目录>/ui-layout.json`。
+        crate::table_layout::set_persisted_table_root(&ctx, Some(self.state.data.root.as_path()));
 
         // 缩放/动画/主题模式/系统主题变化时重新解析并应用主题。
         let desired = crate::theme::Theme::for_mode_ctx(&ctx, self.state.settings.ui.theme);

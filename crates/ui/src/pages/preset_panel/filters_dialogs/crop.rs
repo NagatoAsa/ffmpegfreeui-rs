@@ -1475,7 +1475,7 @@ fn paint_preview(
         painter.rect_filled(image_rect, 0.0, egui::Color32::from_black_alpha(60));
     }
 
-    if response.has_focus() {
+    if response.has_focus() && widgets::keyboard_focus_visible(ui.ctx()) {
         painter.rect_stroke(
             image_rect,
             2.0,

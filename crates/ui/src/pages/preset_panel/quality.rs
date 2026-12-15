@@ -17,7 +17,9 @@ use ffmpegfreeui_rs_core::preset::QualityControlMode;
 use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::widgets;
-use crate::widgets::RowLabel;
+
+use super::inline_text::{self, NamedAccent, Piece};
+use super::prefixed_field;
 
 /// 3FUI 内部使用的全局质量控制方式下拉项（索引顺序与上游一致，第一项为空；
 /// 文本按语义重写，不照抄上游原文）。
@@ -42,6 +44,23 @@ const LABEL_QUALITY_VALUE: &str = "质量值";
 const QUALITY_MODE_WATER: &str = "未选择";
 const QUALITY_PARAM_WATER: &str = "选择或输入参数名";
 const QUALITY_VALUE_WATER: &str = "输入数值";
+
+/// 全局质量控制说明（两行同一富文本流；英文关键词/命令按语义着色）。
+#[cfg(test)]
+const QUALITY_NOTE: &str = "CPU 编码首选 CRF 对应 -crf；GPU 编码首选 VBR\nNVIDIA 使用专属 -cq；Intel 使用 -global_quality；AMD CQP 使用进阶 -qp_i / -qp_p";
+/// 全局质量控制标题的 Goldenrod 提示。
+const QUALITY_HEADING_NOTE: &str = "常规压制仅需在此设置全局质量即可满足需求";
+/// 比特率分组标题说明。
+const BITRATE_HEADING_NOTE: &str = "传统的转码直接写比特率，范围和缓冲区可配合全局质量控制";
+/// 比特率单位说明（k/M 为关键值）。
+#[cfg(test)]
+const BITRATE_UNIT_HINT: &str =
+    "注意带上单位，推荐使用 k（kbps），例如 5000k，其他还有 M（mbps，可能要大写）";
+/// 进阶参数分组标题说明。
+const ADVANCED_HEADING_NOTE: &str = "可以将编码器内部小参写在这里；不要在这里写滤镜！";
+/// 进阶参数空格提示（中英文混排保持自然单空格）。
+#[cfg(test)]
+const ADVANCED_SPACE_HINT: &str = "可自由安排换行，注意参数和值之间以及参数与参数之间的空格即可";
 
 /// 质量值 ⓘ 说明（新语义）：编码器质量刻度差异、QP 语义与试值方法。
 const TOOLTIP_QUALITY_VALUE: &str = "不同编码器（CRF / CQ / global_quality 一类）的质量刻度各不相同，没有通用最佳值；建议按内容类型从常用区间小步试值。部分 CPU 编码器不支持 CRF，只能用 QP；QP 在未做特殊优化的编码器之间大致可比。也可以把鼠标放到质量值输入框上滚动滚轮，按 ±1 快捷微调（仅整数值生效）。";
@@ -253,51 +272,6 @@ fn apply_quality_mode(state: &mut AppState, mode: QualityControlMode, amf: bool)
     state.preset.video_quality_param_name = param_name;
 }
 
-/// 质量控制方式下拉：首项空字符串显示为空白行（3FUI 不显示「（未选择）」），
-/// 未选择时显示弱化水印；返回新索引（未变化时为 `None`）。
-fn quality_mode_combo(ui: &mut egui::Ui, current: usize, width: f32) -> Option<usize> {
-    let theme = crate::theme::current(ui.ctx());
-    let mut selected_mode = current;
-    let mut changed = false;
-    let width = width.min(ui.available_width()).max(160.0);
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = theme.control_height;
-        let selected_text = if QUALITY_MODE_LABELS[current].is_empty() {
-            egui::RichText::new(QUALITY_MODE_WATER).color(theme.text_weak)
-        } else {
-            egui::RichText::new(QUALITY_MODE_LABELS[current]).color(theme.text)
-        };
-        egui::ComboBox::from_id_salt("quality-mode")
-            .width(width)
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
-                ui.set_min_width(width);
-                for (index, label) in QUALITY_MODE_LABELS.iter().enumerate() {
-                    if label.is_empty() {
-                        // 3FUI 首项为空字符串：显示空白行，点击即清除选择。
-                        let clicked = ui
-                            .add_sized(
-                                egui::vec2(ui.available_width().max(120.0), 20.0),
-                                egui::Button::selectable(selected_mode == index, ""),
-                            )
-                            .clicked();
-                        if clicked && selected_mode != index {
-                            selected_mode = index;
-                            changed = true;
-                        }
-                    } else if ui
-                        .selectable_value(&mut selected_mode, index, *label)
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                }
-            });
-    });
-    changed.then_some(selected_mode)
-}
-
 /// 按滚轮步数微调整数值文本；空值/非整数返回 `None`（不处理，保留页面滚动）。
 fn stepped_quality_value(text: &str, steps: i64) -> Option<String> {
     let trimmed = text.trim();
@@ -373,50 +347,84 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     widgets::page_scroll(ui, "param-quality", |ui| {
         // ---- 全局质量控制 / 质量参数（3FUI HCL_全局质量控制 / HCL_质量 / Panel2）----
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::param_group_title(ui, "全局质量控制");
-                widgets::wrapped_label(
-                    ui,
-                    "常规压制仅需在此设置全局质量即可满足需求",
-                    theme.paused,
-                    theme.font_small,
-                );
-            });
+            inline_text::heading_toned(
+                ui,
+                "全局质量控制",
+                QUALITY_HEADING_NOTE,
+                inline_text::named(&theme, NamedAccent::Goldenrod),
+            );
             ui.add_space(4.0);
             // 质量说明（CPU→CRF、GPU→VBR 的对应关系；末端 ⓘ 提供完整说明）。
-            let quality_note_top = ui
-                .horizontal_wrapped(|ui| {
-                    ui.label(label_small("CPU 编码首选 ", theme.text_secondary));
-                    ui.label(label_small("CRF", theme.text));
-                    ui.label(label_small(
-                        " 对应 -crf；GPU 编码首选 ",
-                        theme.text_secondary,
-                    ));
-                    ui.label(label_small("VBR", theme.text));
-                })
-                .response;
-            quality_note_top.on_hover_text(TOOLTIP_QUALITY_NOTE);
-            let quality_note_bottom = ui
-                .horizontal_wrapped(|ui| {
-                    ui.label(label_small("NVIDIA", theme.running));
-                    ui.label(label_small(" 使用专属 -cq；", theme.text_secondary));
-                    ui.label(label_small("Intel", theme.completed));
-                    ui.label(label_small(" 使用 -global_quality；", theme.text_secondary));
-                    ui.label(label_small("AMD", theme.error));
-                    ui.label(label_small(
-                        " CQP 使用进阶 -qp_i / -qp_p",
-                        theme.text_secondary,
-                    ));
-                    widgets::info_icon(ui, TOOLTIP_QUALITY_NOTE);
-                })
-                .response;
-            quality_note_bottom.on_hover_text(TOOLTIP_QUALITY_NOTE);
+            let quality_note = inline_text::rich_line(
+                ui,
+                vec![
+                    Piece::body("CPU 编码首选 ", theme.text_secondary, &theme),
+                    Piece::body(
+                        "CRF",
+                        inline_text::named(&theme, NamedAccent::Gainsboro),
+                        &theme,
+                    ),
+                    Piece::body(" 对应 ", theme.text_secondary, &theme),
+                    Piece::code("-crf", theme.text_secondary, &theme),
+                    Piece::body("；GPU 编码首选 ", theme.text_secondary, &theme),
+                    Piece::body(
+                        "VBR",
+                        inline_text::named(&theme, NamedAccent::Gainsboro),
+                        &theme,
+                    ),
+                    Piece::body("\n", theme.text_secondary, &theme),
+                    Piece::body(
+                        "NVIDIA",
+                        inline_text::named(&theme, NamedAccent::YellowGreen),
+                        &theme,
+                    ),
+                    Piece::body(" 使用专属 ", theme.text_secondary, &theme),
+                    Piece::code("-cq", theme.text_secondary, &theme),
+                    Piece::body("；", theme.text_secondary, &theme),
+                    Piece::body(
+                        "Intel",
+                        inline_text::named(&theme, NamedAccent::CornflowerBlue),
+                        &theme,
+                    ),
+                    Piece::body(" 使用 ", theme.text_secondary, &theme),
+                    Piece::code("-global_quality", theme.text_secondary, &theme),
+                    Piece::body("；", theme.text_secondary, &theme),
+                    Piece::body(
+                        "AMD",
+                        inline_text::named(&theme, NamedAccent::IndianRed),
+                        &theme,
+                    ),
+                    Piece::body(" CQP 使用进阶 ", theme.text_secondary, &theme),
+                    Piece::code("-qp_i", theme.text_secondary, &theme),
+                    Piece::body(" / ", theme.text_secondary, &theme),
+                    Piece::code("-qp_p", theme.text_secondary, &theme),
+                ],
+            );
+            quality_note.on_hover_text(TOOLTIP_QUALITY_NOTE);
+            widgets::info_icon(ui, TOOLTIP_QUALITY_NOTE);
             ui.add_space(6.0);
 
-            // 常驻短标签 + 控件；控制方式占一行，参数名→质量值→ⓘ 占一行。
+            // 3FUI `ModernComboBox.PrefixText`：控制方式 / 质量参数名是控件内
+            // Orange 前缀，不再用外部灰色标签占用额外宽度。
             let current_mode = mode_index(state.preset.video_quality_control_mode);
-            widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_MODE), |ui| {
-                if let Some(selected_mode) = quality_mode_combo(ui, current_mode, 350.0) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+                let mut selected_label = QUALITY_MODE_LABELS[current_mode].to_owned();
+                if prefixed_field::prefixed_select(
+                    ui,
+                    "quality-mode",
+                    LABEL_QUALITY_MODE,
+                    inline_text::named(&theme, NamedAccent::Orange),
+                    &mut selected_label,
+                    &QUALITY_MODE_LABELS,
+                    350.0,
+                    Some(QUALITY_MODE_WATER),
+                )
+                .changed()
+                    && let Some(selected_mode) = QUALITY_MODE_LABELS
+                        .iter()
+                        .position(|label| *label == selected_label)
+                {
                     let mode = mode_from_index(selected_mode);
                     state.preset.video_quality_control_mode = mode;
                     apply_quality_mode(state, mode, amf);
@@ -429,29 +437,30 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 widgets::info_icon(ui, TOOLTIP_QUALITY_MODE);
             });
 
-            widgets::labeled_row(ui, RowLabel::new(LABEL_QUALITY_PARAM), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
                 // 质量参数名（≤240）→ 质量值(100)→ ⓘ 同一行；窄窗口按可用宽度
                 // 收缩参数名/质量值，避免卡片内容溢出。
                 let available = ui.available_width();
                 let value_label_width = 44.0;
                 let icon_width = 22.0;
-                // 宽度预算沿用 10px（控件宽度与 v0.10.3 一致）；实际行内间距由
-                // `widgets::FORM_LABEL_GAP` 统一给出，不再单独写 10px。
-                let spacing = 10.0;
-                let value_width = 100.0_f32
-                    .min((available - value_label_width - icon_width - spacing * 2.0).max(60.0));
+                let spacing = widgets::FORM_LABEL_GAP;
+                let gaps = spacing * 3.0;
+                let value_width =
+                    100.0_f32.min((available - value_label_width - icon_width - gaps).max(60.0));
                 let param_width = 240.0_f32.min(
-                    (available - value_label_width - value_width - icon_width - spacing * 2.0)
-                        .max(120.0),
+                    (available - value_label_width - value_width - icon_width - gaps).max(120.0),
                 );
                 let mut display = video_param_display(&state.preset.video_quality_param_name);
                 let options: Vec<String> = VIDEO_QUALITY_PARAM_OPTIONS
                     .iter()
                     .map(|value| (*value).to_owned())
                     .collect();
-                if widgets::editable_combo(
+                if prefixed_field::prefixed_editable(
                     ui,
                     "video-quality-param-name",
+                    LABEL_QUALITY_PARAM,
+                    inline_text::named(&theme, NamedAccent::Orange),
                     &mut display,
                     &options,
                     param_width,
@@ -462,7 +471,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.video_quality_param_name = video_param_store(&display);
                     state.preset_modified = true;
                 }
-                ui.add_space(widgets::FORM_LABEL_GAP);
                 ui.label(
                     egui::RichText::new(LABEL_QUALITY_VALUE)
                         .size(theme.font_small)
@@ -490,23 +498,34 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 比特率（结构不变；说明文案中性化）----
         widgets::param_flat_card(ui, |ui| {
-            let bitrate_note = ui
-                .horizontal_wrapped(|ui| {
-                    widgets::param_group_title(ui, "比特率");
-                    widgets::wrapped_label(
-                        ui,
-                        "传统的转码直接写比特率，范围和缓冲区可配合全局质量控制",
-                        theme.text_secondary,
-                        theme.font_small,
-                    );
-                })
-                .response;
-            bitrate_note.on_hover_text(TOOLTIP_BITRATE);
-            widgets::wrapped_label(
+            let bitrate_note = inline_text::heading_toned(
                 ui,
-                "注意带上单位，推荐使用 k（kbps），例如 5000k，其他还有 M（mbps，可能要大写）",
-                theme.text_weak,
-                theme.font_small,
+                "比特率",
+                BITRATE_HEADING_NOTE,
+                theme.text_description,
+            );
+            bitrate_note.on_hover_text(TOOLTIP_BITRATE);
+            inline_text::rich_line(
+                ui,
+                vec![
+                    Piece::body("注意带上单位，推荐使用 ", theme.text_secondary, &theme),
+                    Piece::body(
+                        "k",
+                        inline_text::named(&theme, NamedAccent::Gainsboro),
+                        &theme,
+                    ),
+                    Piece::body(
+                        "（kbps），例如 5000k，其他还有 ",
+                        theme.text_secondary,
+                        &theme,
+                    ),
+                    Piece::body(
+                        "M",
+                        inline_text::named(&theme, NamedAccent::Gainsboro),
+                        &theme,
+                    ),
+                    Piece::body("（mbps，可能要大写）", theme.text_secondary, &theme),
+                ],
             );
             ui.add_space(4.0);
             // 3FUI `Panel4`（标签行，列宽 130/130/130/120）与 `Panel1`（输入行，输入框 120，
@@ -559,19 +578,17 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
         // ---- 进阶质量控制（结构不变；预制条目按参数语义保留）----
         widgets::param_flat_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::param_group_title(ui, "进阶质量控制");
-                widgets::wrapped_label(
-                    ui,
-                    "可以将编码器内部小参写在这里；不要在这里写滤镜！",
-                    theme.text_secondary,
-                    theme.font_small,
-                );
-            });
+            inline_text::heading_toned(
+                ui,
+                "进阶质量控制",
+                ADVANCED_HEADING_NOTE,
+                theme.text_description,
+            );
             ui.add_space(4.0);
             let editor_id = egui::Id::unique("video-quality-advanced-editor");
             let mut pending_insert: Option<&'static str> = None;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
                 ui.menu_button("插入预制条目", |ui| {
                     ui.set_min_width(360.0);
                     for entry in ADVANCED_ENTRIES {
@@ -598,11 +615,23 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         }
                     }
                 });
-                widgets::wrapped_label(
+                inline_text::rich_line(
                     ui,
-                    "可自由安排换行，注意 参数和值之间 以及 参数与参数之间 的空格即可",
-                    theme.text_secondary,
-                    theme.font_small,
+                    vec![
+                        Piece::body("可自由安排换行，注意", theme.text_secondary, &theme),
+                        Piece::body(
+                            "参数和值之间",
+                            inline_text::named(&theme, NamedAccent::MediumPurple),
+                            &theme,
+                        ),
+                        Piece::body("以及", theme.text_secondary, &theme),
+                        Piece::body(
+                            "参数与参数之间",
+                            inline_text::named(&theme, NamedAccent::MediumPurple),
+                            &theme,
+                        ),
+                        Piece::body("的空格即可", theme.text_secondary, &theme),
+                    ],
                 );
             });
             // 在光标处插入（3FUI 行为）；没有光标记录时追加到末尾。
@@ -635,11 +664,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             apply_pending_advanced_cursor(ui.ctx(), output.response.id);
         });
     });
-}
-
-/// 小号说明文字。
-fn label_small(text: &str, color: egui::Color32) -> egui::RichText {
-    egui::RichText::new(text).size(12.0).color(color)
 }
 
 /// 把 3FUI 预制条目插入到进阶参数文本框的光标处（无光标时追加）。
@@ -1087,7 +1111,9 @@ mod tests {
             "进阶质量控制",
         ] {
             assert!(
-                texts.iter().any(|text| text == expected),
+                texts
+                    .iter()
+                    .any(|text| text == expected || text.starts_with(expected)),
                 "质量页缺少常驻文本「{expected}」：{texts:#?}"
             );
         }
@@ -1212,6 +1238,228 @@ mod tests {
                 render(&mut state, ui, &cmd_tx);
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[derive(Debug)]
+    struct QualityTextGeometry {
+        text: String,
+        rect: egui::Rect,
+        rows: usize,
+        row_lefts: Vec<f32>,
+        colors: Vec<egui::Color32>,
+        first_row_baselines: Vec<(char, f32)>,
+    }
+
+    fn collect_quality_text_geometry(output: &egui::FullOutput) -> Vec<QualityTextGeometry> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<QualityTextGeometry>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let mut colors = Vec::new();
+                    for section in &text.galley.job.sections {
+                        if !colors.contains(&section.format.color) {
+                            colors.push(section.format.color);
+                        }
+                    }
+                    let first_row_baselines = text
+                        .galley
+                        .rows
+                        .first()
+                        .map(|placed| {
+                            placed
+                                .row
+                                .glyphs
+                                .iter()
+                                .map(|glyph| (glyph.chr, text.pos.y + placed.pos.y + glyph.pos.y))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.push(QualityTextGeometry {
+                        text: text.galley.text().to_owned(),
+                        rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        rows: text.galley.rows.len(),
+                        row_lefts: text.galley.rows.iter().map(|row| row.pos.x).collect(),
+                        colors,
+                        first_row_baselines,
+                    });
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_quality_geometry(content_width: f32) -> Vec<QualityTextGeometry> {
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-quality-geometry-{content_width}-{}",
+                std::process::id()
+            ))),
+            Settings::default(),
+        );
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let mut geometry = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_width, 1400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, 1400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(&mut state, ui, &cmd_tx),
+                );
+            });
+            geometry = collect_quality_text_geometry(&output);
+            output.textures_delta.clear();
+        }
+        geometry
+    }
+
+    fn quality_text_starting_with<'a>(
+        texts: &'a [QualityTextGeometry],
+        prefix: &str,
+    ) -> &'a QualityTextGeometry {
+        texts
+            .iter()
+            .find(|text| text.text.starts_with(prefix))
+            .unwrap_or_else(|| panic!("缺少以「{prefix}」开头的文本：{texts:#?}"))
+    }
+
+    impl QualityTextGeometry {
+        fn first_row_baseline_of(&self, ch: char) -> f32 {
+            self.first_row_baselines
+                .iter()
+                .find(|(glyph, _)| *glyph == ch)
+                .map(|(_, baseline)| *baseline)
+                .unwrap_or_else(|| panic!("首行缺少字形「{ch}」：{:?}", self.first_row_baselines))
+        }
+    }
+
+    /// 回归（用户反馈）：标题与说明是同一富文本流，标题轴与内容轴一致；
+    /// 说明中的关键字按语义着色且片段间不产生额外空隙；窄窗可换行且不溢出。
+    #[test]
+    fn quality_headings_notes_and_advanced_hint_align_without_gap_artifacts() {
+        let theme = crate::theme::Theme::dark();
+        let wide = render_quality_geometry(1200.0);
+        let heading = quality_text_starting_with(&wide, "全局质量控制");
+        let body_label = quality_text_starting_with(&wide, "质量控制方式");
+        assert_eq!(
+            heading.text, "全局质量控制常规压制仅需在此设置全局质量即可满足需求",
+            "标题与提示应同属一个富文本布局，无重复/误插空格"
+        );
+        assert_eq!(heading.rows, 1, "宽窗标题与小号提示应同处一行");
+        let title_baseline = heading.first_row_baseline_of('全');
+        let note_baseline = heading.first_row_baseline_of('常');
+        assert!(
+            (title_baseline - note_baseline).abs() <= 1.0,
+            "同一 galley 中全局质量标题与 Goldenrod 提示首行字形基线应 <=1px：{title_baseline} vs {note_baseline}"
+        );
+        assert!(
+            (heading.rect.left() - body_label.rect.left()).abs() < 0.5
+                || body_label.rect.left() > heading.rect.left()
+                    && body_label.rect.left() <= heading.rect.left() + 14.0,
+            "标题应位于内容左轴，控件内前缀应从同一控件的左内边距起笔：{} vs {}",
+            heading.rect.left(),
+            body_label.rect.left()
+        );
+        assert!(
+            body_label
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::Orange)),
+            "质量控制方式前缀应保留 Orange 高亮：{:?}",
+            body_label.colors
+        );
+
+        let note = quality_text_starting_with(&wide, "CPU 编码首选");
+        assert_eq!(note.text, QUALITY_NOTE);
+        assert_eq!(note.rows, 2, "说明两行应属于同一文字流并统一按可用宽度排版");
+        assert!(
+            (note.rect.left() - heading.rect.left()).abs() <= 0.5,
+            "说明左缘应回到内容轴：{} vs {}",
+            note.rect.left(),
+            heading.rect.left()
+        );
+        for color in [
+            inline_text::named(&theme, NamedAccent::Gainsboro),
+            inline_text::named(&theme, NamedAccent::YellowGreen),
+            inline_text::named(&theme, NamedAccent::CornflowerBlue),
+            inline_text::named(&theme, NamedAccent::IndianRed),
+        ] {
+            assert!(
+                note.colors.contains(&color),
+                "质量说明缺少语义高亮 {color:?}：{:?}",
+                note.colors
+            );
+        }
+        for row_left in &note.row_lefts {
+            assert!(
+                row_left.abs() <= 0.5,
+                "说明各行应共用左缘，实际相对行左缘 {row_left}"
+            );
+        }
+
+        for prefix in ["比特率", "进阶质量控制"] {
+            let section = quality_text_starting_with(&wide, prefix);
+            assert!(
+                (section.rect.left() - heading.rect.left()).abs() <= 0.5,
+                "分组标题「{prefix}」左缘应一致：{:?}",
+                section.rect
+            );
+        }
+        let unit_hint = quality_text_starting_with(&wide, "注意带上单位");
+        assert_eq!(unit_hint.text, BITRATE_UNIT_HINT);
+        assert!(
+            unit_hint
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::Gainsboro)),
+            "比特率单位 k/M 应作为关键值高亮：{:?}",
+            unit_hint.colors
+        );
+        let advanced_hint = quality_text_starting_with(&wide, "可自由安排换行");
+        assert_eq!(advanced_hint.text, ADVANCED_SPACE_HINT);
+        assert!(
+            advanced_hint
+                .colors
+                .contains(&inline_text::named(&theme, NamedAccent::MediumPurple)),
+            "进阶参数的空格关键词应保留 MediumPurple 高亮：{:?}",
+            advanced_hint.colors
+        );
+
+        let narrow_width = 280.0;
+        let narrow = render_quality_geometry(narrow_width);
+        let narrow_heading = quality_text_starting_with(&narrow, "全局质量控制");
+        assert_eq!(
+            narrow_heading.text,
+            "全局质量控制常规压制仅需在此设置全局质量即可满足需求"
+        );
+        assert!(narrow_heading.rows >= 2, "窄窗时标题与提示应自然换行");
+        assert!(
+            narrow_heading.rect.right() <= narrow_width + 0.5,
+            "窄窗标题不得溢出：{:?}",
+            narrow_heading.rect
+        );
+        for row_left in &narrow_heading.row_lefts {
+            assert!(
+                row_left.abs() <= 0.5,
+                "换行后各行应保持左轴对齐，实际 {row_left}"
+            );
         }
     }
 }
