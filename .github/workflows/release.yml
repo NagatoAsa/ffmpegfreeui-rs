@@ -117,6 +117,14 @@ jobs:
         shell: bash
         run: cargo build --release --locked -p ffmpegfreeui-rs-app --target "${{ matrix.target }}"
 
+      - name: Verify Windows VERSIONINFO
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/verify-windows-versioninfo.ps1 -Exe "target/$env:TARGET/release/ffmpegfreeui-rs.exe" -ExpectedVersion "$env:VERSION"
+
       - name: Smoke test (native targets)
         if: matrix.native
         shell: bash
