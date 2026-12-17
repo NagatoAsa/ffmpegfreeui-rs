@@ -38,6 +38,38 @@ pub(super) fn apply_combo_visuals(ui: &mut egui::Ui, theme: &Theme) {
     ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
 }
 
+/// 弹出菜单与窗口左右边界保留的最小安全边距。
+const POPUP_VIEWPORT_MARGIN: f32 = 8.0;
+
+/// 弹出菜单 Frame 在内容宽度之外增加的水平占用（左右 menu_margin + 边框）。
+fn popup_horizontal_chrome(ui: &egui::Ui) -> f32 {
+    let margin = ui.spacing().menu_margin;
+    (margin.left as f32 + margin.right as f32) + 2.0 * ui.visuals().window_stroke.width
+}
+
+/// 计算右对齐到控件右缘的弹出菜单内容宽度：外层宽度尽量与控件同宽
+/// （内容不低于可读最小宽），且外层不超过从窗口左安全线到控件右缘的可用空间，
+/// 避免菜单边框/长选项把弹层撑出控件右缘或窗口。
+fn popup_content_width_for_control(
+    ui: &egui::Ui,
+    control: egui::Rect,
+    minimum_content: f32,
+) -> f32 {
+    let chrome = popup_horizontal_chrome(ui).max(1.0);
+    let viewport = ui.ctx().input(|input| input.viewport_rect());
+    let left_limit = viewport.left() + POPUP_VIEWPORT_MARGIN;
+    let right_limit = (viewport.right() - POPUP_VIEWPORT_MARGIN).max(left_limit + 1.0);
+    let right = control.right().min(right_limit);
+    let available = (right - left_limit).max(40.0);
+    let minimum_outer = (minimum_content + chrome).min(available);
+    let outer = control
+        .width()
+        .max(minimum_outer)
+        .min(available)
+        .max(chrome.min(available));
+    (outer - chrome).max(1.0)
+}
+
 /// 控件内「橙色前缀 + 10px 左右间距 + 选中值/水印」的富文本布局。
 pub(super) fn prefixed_job(
     theme: &Theme,
@@ -117,17 +149,23 @@ pub(super) fn prefixed_select(
                     .selected_text(selected_job)
                     .show_ui(ui, |ui| {
                         widgets::apply_popup_item_visuals(ui, &theme);
-                        ui.set_min_width(width);
+                        // ComboBox 内部按控件宽设置弹层内容宽，但 Frame 还要加左右内边距/边框；
+                        // 这里把内容宽扣掉外框占用，保证弹层外层右缘不超过控件右缘。
+                        let chrome = popup_horizontal_chrome(ui).max(1.0);
+                        let popup_width = (width - chrome).max(40.0);
+                        ui.set_min_width(popup_width);
+                        ui.set_max_width(popup_width);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         for item in options {
                             let display = if item.is_empty() {
                                 widgets::EMPTY_LABEL
                             } else {
                                 *item
                             };
-                            if ui
+                            let option_response = ui
                                 .selectable_value(selected, (*item).to_owned(), display)
-                                .changed()
-                            {
+                                .on_hover_text(display);
+                            if option_response.changed() {
                                 changed = true;
                             }
                         }
@@ -280,12 +318,17 @@ pub(super) fn prefixed_editable(
     let arrow_response = arrow_response
         .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
     let mut chosen: Option<String> = None;
+    let popup_width = popup_content_width_for_control(ui, outer_rect, 200.0);
     egui::Popup::menu(&arrow_response)
         .id(popup_id)
-        .width(width.max(200.0))
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(popup_width)
         .show(|ui| {
-            ui.set_min_width(width.max(200.0));
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            // 右侧对齐到控件右缘（箭头/整条控件），并固定最大宽在窗口左安全线以内。
+            // 超长候选项在行内截断，完整文本通过 hover tooltip 保留，不再向右撑破窗口。
+            ui.set_min_width(popup_width);
+            ui.set_max_width(popup_width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             widgets::apply_popup_item_visuals(ui, &theme);
             for option in options {
                 let label = if option.is_empty() {
@@ -293,10 +336,10 @@ pub(super) fn prefixed_editable(
                 } else {
                     option.clone()
                 };
-                if ui
+                let option_response = ui
                     .selectable_label(value.as_str() == option.as_str(), label)
-                    .clicked()
-                {
+                    .on_hover_text(option.clone());
+                if option_response.clicked() {
                     chosen = Some(option.clone());
                     ui.close();
                 }
@@ -466,7 +509,11 @@ pub(super) fn prefixed_select_with_tooltips(
                     .selected_text(selected_job)
                     .show_ui(ui, |ui| {
                         widgets::apply_popup_item_visuals(ui, &theme);
-                        ui.set_min_width(width);
+                        let chrome = popup_horizontal_chrome(ui).max(1.0);
+                        let popup_width = (width - chrome).max(40.0);
+                        ui.set_min_width(popup_width);
+                        ui.set_max_width(popup_width);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         for item in options {
                             if item.is_empty() {
                                 let clicked = ui
@@ -519,4 +566,366 @@ fn input_pointer_down_in(ui: &egui::Ui, rect: egui::Rect) -> bool {
                 .hover_pos()
                 .is_some_and(|pos| rect.contains(pos))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG_PATH: &str = r"D:\用户\视频项目\2026\非常非常长的自定义输出目录\子文件夹\最终导出\成片备份\Final_Exports_With_Long_Name_2026";
+
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn collect_rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    fn press(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn release(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn warm_ctx(theme: Theme) -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        theme.apply(&ctx, 1.0);
+        ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("预热");
+        });
+        warmup.textures_delta.clear();
+        ctx
+    }
+
+    fn popup_rect_containing(
+        shapes: &[egui::epaint::RectShape],
+        text_rects: &[egui::Rect],
+        control: egui::Rect,
+    ) -> egui::Rect {
+        shapes
+            .iter()
+            .filter(|shape| {
+                shape.blur_width == 0.0
+                    && shape.rect.top() >= control.bottom() - 1.0
+                    && text_rects
+                        .iter()
+                        .all(|text| shape.rect.contains(text.center()))
+            })
+            .min_by(|a, b| {
+                a.rect
+                    .area()
+                    .partial_cmp(&b.rect.area())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|shape| shape.rect)
+            .expect("应找到包含所有候选项文字的弹层背景矩形")
+    }
+
+    /// 共享 `prefixed_editable`（输出目录/起始点/画面帧/色彩等复用）：超长候选路径
+    /// 不再把弹层撑出控件/窗口；行内截断、hover 保留完整路径 tooltip；深浅/宽窄一致。
+    #[test]
+    fn editable_popup_clamps_long_options_and_keeps_full_tooltip() {
+        for (tag, theme, width) in [
+            ("dark-600", Theme::dark(), 600.0_f32),
+            ("light-600", Theme::light(), 600.0),
+            ("dark-narrow-340", Theme::dark(), 340.0),
+        ] {
+            let ctx = warm_ctx(theme);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
+            let options = [
+                "输出到原目录".to_owned(),
+                "输入文件所在目录".to_owned(),
+                LONG_PATH.to_owned(),
+            ];
+            let mut value = String::new();
+            let control_width = (width - 40.0 - 12.0 - 2.0).max(160.0);
+            let mut control = egui::Rect::NOTHING;
+            let mut now = 0.0_f64;
+            let mut frame = |events: Vec<egui::Event>,
+                             value: &mut String,
+                             control: &mut egui::Rect|
+             -> egui::FullOutput {
+                now += 0.1;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(now),
+                        events,
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(20)))
+                            .show(ui, |ui| {
+                                let response = prefixed_editable(
+                                    ui,
+                                    "editable-long-options",
+                                    "输出目录",
+                                    theme.tone_warning,
+                                    value,
+                                    &options,
+                                    control_width,
+                                    "输出到原目录",
+                                );
+                                *control = response.response.rect;
+                            });
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let _ = frame(Vec::new(), &mut value, &mut control);
+            let arrow = egui::pos2(control.right() - 14.0, control.center().y);
+            let _ = frame(
+                vec![egui::Event::PointerMoved(arrow)],
+                &mut value,
+                &mut control,
+            );
+            let _ = frame(vec![press(arrow)], &mut value, &mut control);
+            let _ = frame(vec![release(arrow)], &mut value, &mut control);
+            let _ = frame(Vec::new(), &mut value, &mut control);
+            let _ = frame(Vec::new(), &mut value, &mut control);
+            let opened = frame(Vec::new(), &mut value, &mut control);
+            let popup_texts: Vec<(String, egui::Rect)> = collect_text_rects(&opened)
+                .into_iter()
+                .filter(|(_, rect)| rect.top() >= control.bottom() - 1.0)
+                .collect();
+            let find_option = |needle: &str| {
+                popup_texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| {
+                        panic!("{tag}: 弹层应显示候选「{needle}」，实际={popup_texts:?}")
+                    })
+            };
+            let short_rect = find_option("输出到原目录");
+            let long_rect = popup_texts
+                .iter()
+                .filter(|(text, rect)| {
+                    rect.top() > short_rect.top() + 20.0 && text.starts_with("D:\\用户")
+                })
+                .map(|(_, rect)| *rect)
+                .next()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{tag}: 超长候选应显示为截断行（以 D:\\用户 开头），实际={popup_texts:?}"
+                    )
+                });
+            let shapes = collect_rect_shapes(&opened);
+            let popup = popup_rect_containing(&shapes, &[short_rect, long_rect], control);
+            assert!(
+                popup.right() <= control.right() + 0.75,
+                "{tag}: 长选项弹层右缘 {:.2} 不得越过控件右缘 {:.2}（popup={popup:?}, control={control:?}）",
+                popup.right(),
+                control.right()
+            );
+            assert!(
+                popup.left() >= screen.left() + 8.0 - 0.75
+                    && popup.right() <= screen.right() - 8.0 + 0.75,
+                "{tag}: 弹层 {popup:?} 应位于窗口左右安全区内"
+            );
+            assert!(
+                popup.width() >= control.width() - 0.75 && popup.width() <= control.width() + 0.75,
+                "{tag}: 弹层外层宽度 {:.2} 应与控件宽 {:.2} 对齐（不额外撑宽/过窄）",
+                popup.width(),
+                control.width()
+            );
+            for (text, rect) in &popup_texts {
+                assert!(
+                    popup.contains(rect.center())
+                        && rect.left() >= popup.left() + 4.0
+                        && rect.right() <= popup.right() - 4.0,
+                    "{tag}: 候选项「{text}」文字 {rect:?} 应位于弹层 {popup:?} 内且不贴边"
+                );
+            }
+            // hover 被截断的长选项：tooltip 必须保留完整路径文本。
+            let _ = frame(
+                vec![egui::Event::PointerMoved(long_rect.center())],
+                &mut value,
+                &mut control,
+            );
+            let mut tooltip_seen = false;
+            for _ in 0..4 {
+                let hovered = frame(Vec::new(), &mut value, &mut control);
+                if collect_text_rects(&hovered)
+                    .iter()
+                    .any(|(text, _)| text == LONG_PATH)
+                {
+                    tooltip_seen = true;
+                    break;
+                }
+            }
+            assert!(
+                tooltip_seen,
+                "{tag}: 截断的长选项 hover 应显示完整路径 tooltip"
+            );
+        }
+    }
+
+    /// 共享只读下拉 `prefixed_select` / `prefixed_select_with_tooltips`（编码器/画面帧/质量/色彩等复用）：
+    /// 超长候选项不得把 ComboBox 弹层撑出控件右缘或窗口右界。
+    #[test]
+    fn select_popups_clamp_long_options_inside_control() {
+        for with_tooltips in [false, true] {
+            for theme in [Theme::dark(), Theme::light()] {
+                let tag = format!(
+                    "{}-{:?}",
+                    if with_tooltips { "tooltips" } else { "select" },
+                    theme.is_light()
+                );
+                let ctx = warm_ctx(theme);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 700.0));
+                let options = ["常规", LONG_PATH];
+                let mut selected = "常规".to_owned();
+                let mut control = egui::Rect::NOTHING;
+                let frame = |events: Vec<egui::Event>,
+                             selected: &mut String,
+                             control: &mut egui::Rect|
+                 -> egui::FullOutput {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            ..egui::RawInput::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(20)))
+                                .show(ui, |ui| {
+                                    let response = if with_tooltips {
+                                        prefixed_select_with_tooltips(
+                                            ui,
+                                            "select-long-options",
+                                            "旋转",
+                                            theme.tone_warning,
+                                            selected,
+                                            &options,
+                                            &[(LONG_PATH, "完整路径提示")],
+                                            260.0,
+                                            None,
+                                        )
+                                    } else {
+                                        prefixed_select(
+                                            ui,
+                                            "select-long-options",
+                                            "旋转",
+                                            theme.tone_warning,
+                                            selected,
+                                            &options,
+                                            260.0,
+                                            None,
+                                        )
+                                    };
+                                    *control = response.response.rect;
+                                });
+                        },
+                    );
+                    output.textures_delta.clear();
+                    output
+                };
+                let _ = frame(Vec::new(), &mut selected, &mut control);
+                let center = control.center();
+                let _ = frame(
+                    vec![egui::Event::PointerMoved(center)],
+                    &mut selected,
+                    &mut control,
+                );
+                let _ = frame(vec![press(center)], &mut selected, &mut control);
+                let _ = frame(vec![release(center)], &mut selected, &mut control);
+                let _ = frame(Vec::new(), &mut selected, &mut control);
+                let _ = frame(Vec::new(), &mut selected, &mut control);
+                let opened = frame(Vec::new(), &mut selected, &mut control);
+                let popup_texts: Vec<(String, egui::Rect)> = collect_text_rects(&opened)
+                    .into_iter()
+                    .filter(|(_, rect)| rect.top() >= control.bottom() - 1.0)
+                    .collect();
+                let short_rect = popup_texts
+                    .iter()
+                    .find(|(text, _)| text == "常规")
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("{tag}: 弹层应显示短选项，实际={popup_texts:?}"));
+                let long_rect = popup_texts
+                    .iter()
+                    .filter(|(text, rect)| {
+                        rect.top() > short_rect.top() + 10.0 && text.starts_with("D:\\用户")
+                    })
+                    .map(|(_, rect)| *rect)
+                    .next()
+                    .unwrap_or_else(|| {
+                        panic!("{tag}: 弹层应显示截断后的长选项，实际={popup_texts:?}")
+                    });
+                let shapes = collect_rect_shapes(&opened);
+                let popup = popup_rect_containing(&shapes, &[short_rect, long_rect], control);
+                assert!(
+                    popup.right() <= control.right() + 0.75,
+                    "{tag}: 弹层右缘 {:.2} 不得越过控件右缘 {:.2}（popup={popup:?}, control={control:?}）",
+                    popup.right(),
+                    control.right()
+                );
+                assert!(
+                    popup.left() >= control.left() - 0.75
+                        && popup.right() <= screen.right() - 8.0 + 0.75
+                        && popup.left() >= screen.left() + 8.0 - 0.75,
+                    "{tag}: 弹层 {popup:?} 应位于控件左缘与窗口安全区内"
+                );
+                for (text, rect) in &popup_texts {
+                    assert!(
+                        popup.contains(rect.center())
+                            && rect.left() >= popup.left() + 4.0
+                            && rect.right() <= popup.right() - 4.0,
+                        "{tag}: 候选项「{text}」文字 {rect:?} 应位于弹层 {popup:?} 内且不贴边"
+                    );
+                }
+            }
+        }
+    }
 }

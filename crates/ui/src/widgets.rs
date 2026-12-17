@@ -2281,9 +2281,12 @@ impl ListTableStyle {
 ///
 /// - 列宽由 [`TableColumn`] 指定；整表底 #363636、圆角 10、无边框/外留白；
 /// - 表头透明同底、Silver 正常字重、高 40、横/列 2px #505050 分隔线；
-/// - 行选中覆盖 220 灰 α40（叠 #363636 → #505050），无斑马纹；空态保留完整圆角壳；
+/// - 选中/悬停行使用同一内缩圆角卡（`table_row_selected` / `table_row_hover`，圆角 12），
+///   不逐列铺零圆角整行，无斑马纹；空态保留完整圆角壳；
+/// - 单元格提供与队列表格一致的左内边距（基础 8px；首列再加滚动槽 gutter，表头同缩进）；
 /// - 支持选中行高亮(`selected`)、单击/双击/键盘、表头列宽拖动、末列贴右；
-/// - 行内容由 `add_row(row_index, &mut table_row)` 用 `row.col(|ui| ...)` 填充。
+/// - 行内容由 `add_row(row_index, &mut table_row)` 用 `row.col(|ui| ...)` 填充；
+///   行类型为 [`DynTableRow`]，其 `col/response/index/col_index` 与 egui_extras 行一致。
 pub fn dyn_table<F>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -2294,7 +2297,7 @@ pub fn dyn_table<F>(
     add_row: F,
 ) -> TableOutcome
 where
-    F: FnMut(usize, &mut TableRow<'_, '_>),
+    F: FnMut(usize, &mut DynTableRow<'_, '_>),
 {
     dyn_table_with_style(
         ui,
@@ -2322,7 +2325,7 @@ pub fn dyn_table_with_style<F>(
     mut add_row: F,
 ) -> TableOutcome
 where
-    F: FnMut(usize, &mut TableRow<'_, '_>),
+    F: FnMut(usize, &mut DynTableRow<'_, '_>),
 {
     let selected = selected.into_iter().collect();
     dyn_table_impl(
@@ -2349,7 +2352,7 @@ pub fn dyn_table_multi<F>(
     mut add_row: F,
 ) -> TableOutcome
 where
-    F: FnMut(usize, &mut TableRow<'_, '_>),
+    F: FnMut(usize, &mut DynTableRow<'_, '_>),
 {
     dyn_table_impl(
         ui,
@@ -2377,7 +2380,7 @@ pub fn dyn_table_with_menu<F, M>(
     on_context_menu: M,
 ) -> TableOutcome
 where
-    F: FnMut(usize, &mut TableRow<'_, '_>),
+    F: FnMut(usize, &mut DynTableRow<'_, '_>),
     M: FnMut(&mut egui::Ui, usize),
 {
     let selected = selected.into_iter().collect();
@@ -2396,6 +2399,84 @@ where
     )
 }
 
+/// 通用表格单元格基础左内边距（px）；与队列表格 `QUEUE_CELL_PADDING_LEFT = 8` 一致。
+///
+/// 首列还会叠加右侧滚动槽预留（即高亮卡左侧 gutter），使首列文字落在高亮卡内
+/// `8px` 处；其余列从本列左缘内缩 8px。表头与正文共用同一规则。
+pub const DYN_TABLE_CELL_PADDING_LEFT: f32 = 8.0;
+
+/// 共享表格行包装器：与 `egui_extras::TableRow` 接口对齐，并在 `col` 内统一施加
+/// 单元格左内边距与圆角高亮所需的视觉规则。调用方照常调用 `row.col(|ui| ...)`。
+pub struct DynTableRow<'a, 'b> {
+    inner: TableRow<'a, 'b>,
+    row_side_inset: f32,
+    row_rect: Option<egui::Rect>,
+}
+
+impl<'a, 'b> DynTableRow<'a, 'b> {
+    fn new(inner: TableRow<'a, 'b>, row_side_inset: f32) -> Self {
+        Self {
+            inner,
+            row_side_inset,
+            row_rect: None,
+        }
+    }
+
+    fn into_inner(self) -> TableRow<'a, 'b> {
+        self.inner
+    }
+
+    /// 在单元格内添加内容；首列左缩进 `滚动槽 gutter + 8px`，其余列左缩进 `8px`。
+    pub fn col<R>(
+        &mut self,
+        add_cell_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> (egui::Rect, egui::Response) {
+        let col_index = self.inner.col_index();
+        let left_padding = if col_index == 0 {
+            self.row_side_inset.max(0.0) + DYN_TABLE_CELL_PADDING_LEFT
+        } else {
+            DYN_TABLE_CELL_PADDING_LEFT
+        };
+        let mut cell_rect = egui::Rect::NOTHING;
+        let result = self.inner.col(|ui| {
+            // 用 add_space 而非 scope_builder 缩窄 max_rect：既将真实文字/控件右移，
+            // 又保持单元格 max_rect 为完整列矩形，列宽求解、末列贴右、滚动槽和现有
+            // 列宽几何探针都不受影响。
+            cell_rect = ui.max_rect();
+            ui.add_space(left_padding);
+            add_cell_contents(ui);
+        });
+        if cell_rect.is_positive() {
+            self.row_rect = Some(match self.row_rect {
+                Some(existing) => existing.union(cell_rect),
+                None => cell_rect,
+            });
+        }
+        result
+    }
+
+    /// 本帧已添加单元格的完整列矩形并集（不受 `Response` 首帧/上一帧缓存影响）。
+    #[must_use]
+    pub fn rect(&self) -> egui::Rect {
+        self.row_rect.unwrap_or_else(|| self.inner.response().rect)
+    }
+
+    /// 整行所有已添加单元格的联合响应。
+    pub fn response(&self) -> egui::Response {
+        self.inner.response()
+    }
+
+    /// 当前行号。
+    pub fn index(&self) -> usize {
+        self.inner.index()
+    }
+
+    /// 下一列索引。
+    pub fn col_index(&self) -> usize {
+        self.inner.col_index()
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn dyn_table_impl(
     ui: &mut egui::Ui,
@@ -2405,7 +2486,7 @@ fn dyn_table_impl(
     row_height: f32,
     selected: &std::collections::BTreeSet<usize>,
     style: ListTableStyle,
-    add_row: &mut dyn FnMut(usize, &mut TableRow<'_, '_>),
+    add_row: &mut dyn FnMut(usize, &mut DynTableRow<'_, '_>),
     on_context_menu: Option<&mut dyn FnMut(&mut egui::Ui, usize)>,
 ) -> TableOutcome {
     let theme = theme(ui);
@@ -2459,8 +2540,11 @@ fn dyn_table_impl(
         let visuals = ui.visuals_mut();
         visuals.override_text_color = Some(theme.table_row_text);
         visuals.faint_bg_color = egui::Color32::TRANSPARENT;
-        visuals.widgets.hovered.weak_bg_fill = theme.list_row_hover;
+        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
         visuals.selection.bg_fill = theme.list_row_selected;
+        // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`（会逐列铺零圆角整行）；
+        // 置透明后由本函数在内容下方自绘内缩圆角卡，悬停/选中同一规则。
+        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
         // egui_extras 表格选中行用 `selection.stroke.color` 覆盖整行文字色；不能用 NONE。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
         visuals.widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
@@ -2473,6 +2557,8 @@ fn dyn_table_impl(
         let content_width =
             crate::table_layout::content_width(outer_width, ui.spacing().scroll.allocated_width())
                 .max(1.0);
+        let row_side_inset = ui.spacing().scroll.allocated_width().max(0.0);
+        let table_area_right = ui.cursor().min.x + outer_width;
         let spacing_x = ui.spacing().item_spacing.x;
         let header_origin = ui.cursor().min;
         let shell_header_rect =
@@ -2572,13 +2658,18 @@ fn dyn_table_impl(
         let mut on_context_menu = on_context_menu;
         let mut header_cells: Vec<egui::Rect> = Vec::with_capacity(columns.len());
         let table = builder.header(header_height, |mut header| {
-            for column in columns {
+            for (column_index, column) in columns.iter().enumerate() {
                 header.col(|ui| {
                     let rect = ui.max_rect();
                     header_cells.push(rect);
                     // 表头透明（灰壳在同一背景上透出）；仅文字 + 列竖线 + 底横线。
-                    // HeaderPadding 10（与页面列表文本内缩一致）。
-                    ui.add_space(10.0);
+                    // 表头与正文共用左内边距规则：首列叠加 gutter，其余列 8px。
+                    let header_padding = if column_index == 0 {
+                        row_side_inset + DYN_TABLE_CELL_PADDING_LEFT
+                    } else {
+                        DYN_TABLE_CELL_PADDING_LEFT
+                    };
+                    ui.add_space(header_padding);
                     let label = ui.add(
                         egui::Label::new(
                             egui::RichText::new(column.title)
@@ -2594,19 +2685,58 @@ fn dyn_table_impl(
             }
         });
 
-        let body_output = table.body(|body| {
-            body.rows(row_height, row_count, |mut row| {
+        let body_output = table.body(|mut body| {
+            let body_viewport = body.max_rect();
+            let row_painter = body
+                .ui_mut()
+                .painter()
+                .clone()
+                .with_clip_rect(body_viewport);
+            body.rows(row_height, row_count, |row| {
                 let index = row.index();
-                row.set_selected(selected.contains(&index));
+                // 占位槽位在本行单元格内容之前加入同一绘制层，后回填为行高亮卡，
+                // 因而底色位于文字/控件之下，并可跨列与列间隙绘制。
+                let highlight_slot = row_painter.add(egui::Shape::Noop);
+                let mut wrapped_row = DynTableRow::new(row, row_side_inset);
                 // 表格行内控件不进入布局探针（表格可能横向滚动/裁剪，记录会误报）。
                 #[cfg(test)]
-                crate::layout_probe::pause_recording(|| add_row(index, &mut row));
+                crate::layout_probe::pause_recording(|| add_row(index, &mut wrapped_row));
                 #[cfg(not(test))]
-                add_row(index, &mut row);
+                add_row(index, &mut wrapped_row);
+                let row_bounds = wrapped_row.rect();
+                let row = wrapped_row.into_inner();
                 if columns.is_empty() {
                     return;
                 }
                 let response = row.response();
+                let is_selected = selected.contains(&index);
+                let is_hovered = response.hovered();
+                if is_selected || is_hovered {
+                    let row_rect = if row_bounds.is_positive() {
+                        row_bounds
+                    } else {
+                        response.rect
+                    };
+                    let card_left = row_rect.left() + row_side_inset;
+                    let card_right = (table_area_right - row_side_inset).max(card_left);
+                    let card_rect = egui::Rect::from_min_max(
+                        egui::pos2(card_left, row_rect.top()),
+                        egui::pos2(card_right, row_rect.bottom()),
+                    );
+                    let fill = if is_selected {
+                        theme.table_row_selected
+                    } else {
+                        theme.table_row_hover
+                    };
+                    row_painter.set(
+                        highlight_slot,
+                        egui::Shape::rect_filled(
+                            card_rect,
+                            egui::CornerRadius::same(theme.table_row_radius),
+                            fill,
+                        ),
+                    );
+                }
                 // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
                 if response.clicked() || response.double_clicked() {
                     response.request_focus();
@@ -6590,7 +6720,8 @@ mod tests {
             );
         }
 
-        // 数据/选中态：选中行使用 220 灰 α40 覆盖（叠 #363636 → #505050），无斑马纹旧底色。
+        // 数据/选中态：选中行是一张内缩的圆角高亮卡（与准备/队列同一视觉语言），
+        // 不再由 egui_extras 逐列铺满零圆角整行；文字与表头同一左内边距。
         let (shapes, rects, colors) = render(2, Some(0), Vec::new());
         let header_text = rects
             .iter()
@@ -6607,33 +6738,81 @@ mod tests {
             (header_text.center().y - (shell.rect.top() + 20.0)).abs() <= 1.5,
             "40px 表头文字应垂直居中：text={header_text:?}"
         );
-        let selected_cells: Vec<_> = shapes
+        let body_text = rects
+            .iter()
+            .find(|(text, _)| text == "行0")
+            .map(|(_, rect)| *rect)
+            .expect("应绘制首行文字");
+        assert!(
+            body_text.left() - shell.rect.left() >= 10.0,
+            "首列文字应与表格左缘留出至少 10px 内边距：text={body_text:?} shell={shell:?}"
+        );
+        assert!(
+            (body_text.left() - header_text.left()).abs() <= 1.0,
+            "首列表头与正文左缘应对齐：header={header_text:?} body={body_text:?}"
+        );
+        let second_header = rects
+            .iter()
+            .find(|(text, _)| text == "状态")
+            .map(|(_, rect)| *rect)
+            .expect("应绘制第二列表头");
+        let second_body = rects
+            .iter()
+            .find(|(text, _)| text == "完成")
+            .map(|(_, rect)| *rect)
+            .expect("应绘制第二列正文");
+        assert!(
+            (second_body.left() - second_header.left()).abs() <= 1.0,
+            "其余列表头与正文也应共用同一左内边距：header={second_header:?} body={second_body:?}"
+        );
+        let selected_cards: Vec<_> = shapes
             .iter()
             .filter(|shape| {
-                shape.fill == theme.list_row_selected && (shape.rect.height() - 40.0).abs() <= 1.0
+                shape.fill == theme.table_row_selected
+                    && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && (shape.rect.height() - 40.0).abs() <= 1.0
             })
             .collect();
-        let selected_left = selected_cells
-            .iter()
-            .map(|shape| shape.rect.left())
-            .fold(f32::INFINITY, f32::min);
-        let selected_right = selected_cells
-            .iter()
-            .map(|shape| shape.rect.right())
-            .fold(f32::NEG_INFINITY, f32::max);
-        let selected_top = selected_cells
-            .iter()
-            .map(|shape| shape.rect.top())
-            .fold(f32::INFINITY, f32::min);
-        let content_right = vertical
-            .iter()
-            .map(|line| line.rect.right())
-            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(
+            selected_cards.len(),
+            1,
+            "选中行应是一张整条圆角高亮卡，不是逐列/整行零圆角矩形：{shapes:?}"
+        );
+        let card = selected_cards[0];
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
         assert!(
-            selected_left <= shell.rect.left() + 0.5
-                && selected_right >= content_right - 0.5
-                && selected_top >= shell.rect.top() + 39.0,
-            "选中行应以 list_row_selected（灰 α40）覆盖内容列整行且位于表头下方：left={selected_left} right={selected_right} content_right={content_right} top={selected_top} cells={selected_cells:?}"
+            (card.rect.left() - (shell.rect.left() + reserve)).abs() <= 0.75
+                && (card.rect.right() - (shell.rect.right() - reserve)).abs() <= 0.75,
+            "高亮卡左右应按滚动槽 gutter 内缩（reserve={reserve}）：card={:?} shell={:?}",
+            card.rect,
+            shell.rect
+        );
+        assert!(
+            card.rect.width() < shell.rect.width() - 2.0 * reserve + 1.0
+                && card.rect.left() > shell.rect.left()
+                && card.rect.right() < shell.rect.right(),
+            "高亮卡不得铺满整行宽：card={:?} shell={:?}",
+            card.rect,
+            shell.rect
+        );
+        assert!(
+            card.rect.top() >= shell.rect.top() + 39.0,
+            "高亮卡应位于表头下方：card={:?} shell={:?}",
+            card.rect,
+            shell.rect
+        );
+        assert_eq!(card.stroke, egui::Stroke::NONE, "高亮卡无边框/内框");
+        assert_eq!(theme.table_row_radius, 12, "圆角与队列高亮卡一致");
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| shape.fill == theme.list_row_selected
+                    && (shape.rect.height() - 40.0).abs() <= 1.0),
+            "不应再出现 egui_extras 逐列铺出的零圆角旧选中底色：{shapes:?}"
         );
         assert!(
             !shapes
@@ -6690,6 +6869,324 @@ mod tests {
             (compact_line.rect.bottom() - (compact_shell.top() + 36.0)).abs() <= 0.75,
             "36px 表头底线应在 top+36：line={:?}",
             compact_line.rect
+        );
+    }
+
+    #[test]
+    fn dyn_table_and_multi_hover_selection_paint_same_inset_rounded_cards_in_both_themes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = egui::Context::default();
+            let mut applied = theme;
+            applied.animations = false;
+            applied.apply(&ctx, 1.0);
+            let columns = [
+                TableColumn::fixed("名称", 180.0),
+                TableColumn::remainder("说明"),
+            ];
+            let rows: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+            let selected = std::collections::BTreeSet::from([1usize, 2usize]);
+            let render = |events: Vec<egui::Event>, multi: bool| {
+                let rows = Rc::clone(&rows);
+                let mut output = ctx.run_ui(test_input(events), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(480.0, 220.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(480.0);
+                            ui.set_min_height(220.0);
+                            if multi {
+                                let rows = Rc::clone(&rows);
+                                let _ = dyn_table_multi(
+                                    ui,
+                                    "card-multi-theme-test",
+                                    &columns,
+                                    3,
+                                    40.0,
+                                    &selected,
+                                    |index, row| {
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new(format!(
+                                                    "行{index}"
+                                                )))
+                                                .truncate(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new("说明"))
+                                                    .truncate(),
+                                            );
+                                        });
+                                        rows.borrow_mut().push(row.rect());
+                                    },
+                                );
+                            } else {
+                                let rows = Rc::clone(&rows);
+                                let _ = dyn_table(
+                                    ui,
+                                    "card-single-theme-test",
+                                    &columns,
+                                    3,
+                                    40.0,
+                                    Some(1),
+                                    |index, row| {
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new(format!(
+                                                    "行{index}"
+                                                )))
+                                                .truncate(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new("说明"))
+                                                    .truncate(),
+                                            );
+                                        });
+                                        rows.borrow_mut().push(row.rect());
+                                    },
+                                );
+                            }
+                        },
+                    );
+                });
+                let shapes = collect_rect_shapes(&output);
+                output.textures_delta.clear();
+                let row_rects = rows.borrow().clone();
+                rows.borrow_mut().clear();
+                (shapes, row_rects)
+            };
+            // 期望色写主题 token 的 3FUI 字面值，token 漂移时测试必须失败。
+            let (selected_rgb, hover_rgb) = if tag == "dark" {
+                ([54u8, 54, 54], [46u8, 46, 46])
+            } else {
+                ([214u8, 222, 230], [223u8, 237, 247])
+            };
+            assert_eq!(
+                [
+                    theme.table_row_selected.r(),
+                    theme.table_row_selected.g(),
+                    theme.table_row_selected.b()
+                ],
+                selected_rgb,
+                "{tag}: 选中卡底色"
+            );
+            assert_eq!(
+                [
+                    theme.table_row_hover.r(),
+                    theme.table_row_hover.g(),
+                    theme.table_row_hover.b()
+                ],
+                hover_rgb,
+                "{tag}: 悬停卡底色"
+            );
+            assert_eq!(theme.table_row_radius, 12, "{tag}: 高亮圆角 12px");
+            let reserve = ctx
+                .style_of(if tag == "dark" {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                })
+                .spacing
+                .scroll
+                .allocated_width();
+
+            for _ in 0..3 {
+                let _ = render(
+                    vec![egui::Event::PointerMoved(egui::pos2(790.0, 590.0))],
+                    false,
+                );
+            }
+            let (_, warm_rows) = render(Vec::new(), false);
+            let hover_pos = warm_rows[0].center();
+            let _ = render(vec![egui::Event::PointerMoved(hover_pos)], false);
+            let (shapes, row_rects) = render(Vec::new(), false);
+            let cards_for = |shapes: &[egui::epaint::RectShape], fill: egui::Color32| {
+                shapes
+                    .iter()
+                    .filter(|shape| {
+                        shape.fill == fill
+                            && shape.corner_radius
+                                == egui::CornerRadius::same(theme.table_row_radius)
+                            && (shape.rect.height() - 40.0).abs() <= 1.0
+                    })
+                    .map(|shape| shape.rect)
+                    .collect::<Vec<_>>()
+            };
+            let selected_cards = cards_for(&shapes, theme.table_row_selected);
+            let hover_cards = cards_for(&shapes, theme.table_row_hover);
+            assert_eq!(
+                selected_cards.len(),
+                1,
+                "{tag}: dyn_table 选中行应有 1 张卡"
+            );
+            assert_eq!(hover_cards.len(), 1, "{tag}: dyn_table 悬停行应有 1 张卡");
+            let full_row = row_rects[0];
+            let table_shell_left = full_row.left();
+            let table_shell_right = full_row.left() + 480.0;
+            for (kind, card) in [("选中", selected_cards[0]), ("悬停", hover_cards[0])] {
+                assert!(
+                    card.left() > table_shell_left + 0.5
+                        && card.right() <= table_shell_right - reserve + 0.75
+                        && card.width() < full_row.width() - 2.0,
+                    "{tag}: {kind}卡必须左右内缩且比整行窄：card={card:?} row={full_row:?}"
+                );
+                assert!(
+                    (card.left() - (full_row.left() + reserve)).abs() <= 0.75
+                        && (card.right() - (full_row.right())).abs() <= 0.75,
+                    "{tag}: {kind}卡左 gutter={reserve}px，右缘对齐内容右界：card={card:?} row={full_row:?}"
+                );
+            }
+
+            for _ in 0..3 {
+                let _ = render(
+                    vec![egui::Event::PointerMoved(egui::pos2(790.0, 590.0))],
+                    true,
+                );
+            }
+            let (_, multi_rows) = render(Vec::new(), true);
+            let _ = render(
+                vec![egui::Event::PointerMoved(multi_rows[0].center())],
+                true,
+            );
+            let (shapes, multi_rows) = render(Vec::new(), true);
+            let selected_cards = cards_for(&shapes, theme.table_row_selected);
+            let hover_cards = cards_for(&shapes, theme.table_row_hover);
+            assert_eq!(
+                selected_cards.len(),
+                2,
+                "{tag}: dyn_table_multi 两个选中行应各有一张圆角卡"
+            );
+            assert_eq!(
+                hover_cards.len(),
+                1,
+                "{tag}: dyn_table_multi 未选中悬停行一张卡"
+            );
+            assert!(selected_cards.iter().all(|card| {
+                card.left() > multi_rows[0].left() + 0.5
+                    && card.right() <= multi_rows[0].left() + 480.0 - reserve + 0.75
+                    && card.width() < multi_rows[0].width() - 2.0
+            }));
+        }
+    }
+
+    #[test]
+    fn dyn_table_multi_quality_columns_keep_width_and_scroll_reserve_with_cell_padding() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let columns = [
+            TableColumn::fixed("文件", 350.0),
+            TableColumn::fixed("PSNR", 80.0),
+            TableColumn::fixed("SSIM", 80.0),
+            TableColumn::fixed("VMAF", 80.0),
+            TableColumn::fixed("XPSNR", 80.0),
+        ];
+        let selected = std::collections::BTreeSet::from([0usize]);
+        let cells: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+        let file_label: Rc<RefCell<Option<egui::Rect>>> = Rc::new(RefCell::new(None));
+        let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(500.0, 220.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(500.0);
+                    ui.set_min_height(220.0);
+                    let cells = Rc::clone(&cells);
+                    let file_label = Rc::clone(&file_label);
+                    let _ = dyn_table_multi(
+                        ui,
+                        "quality-table",
+                        &columns,
+                        2,
+                        theme.table_row_height,
+                        &selected,
+                        move |index, row| {
+                            row.col(|ui| {
+                                let response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "对比文件_{index}_very_long_name.mp4"
+                                        ))
+                                        .size(theme.font_small),
+                                    )
+                                    .truncate(),
+                                );
+                                if index == 0 {
+                                    *file_label.borrow_mut() = Some(response.rect);
+                                }
+                            });
+                            for value in ["92.1", "0.981", "97.5", "45.2"] {
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(value).size(theme.font_small),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            }
+                            cells.borrow_mut().push(row.rect());
+                        },
+                    );
+                },
+            );
+        });
+        let shapes = collect_rect_shapes(&output);
+        let rects = collect_text_rects(&output);
+        output.textures_delta.clear();
+        let shell = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface && (shape.rect.width() - 500.0).abs() <= 1.5
+            })
+            .map(|shape| shape.rect)
+            .expect("质量表应绘制 500 宽列表壳");
+        let header_file = rects
+            .iter()
+            .find(|(text, _)| text == "文件")
+            .map(|(_, rect)| *rect)
+            .expect("应绘制文件表头");
+        let body_file = file_label.borrow().expect("应绘制文件列标签");
+        assert!(
+            body_file.left() - shell.left() >= 10.0,
+            "质量评测/对比文件列表首列文字必须离开表左缘（≥10px）：label={body_file:?} shell={shell:?}"
+        );
+        assert!(
+            (body_file.left() - header_file.left()).abs() <= 1.0,
+            "质量表文件列正文与表头左缘对齐：header={header_file:?} body={body_file:?}"
+        );
+        let full_rows = cells.borrow().clone();
+        assert!(full_rows.len() >= 2);
+        let row_rect = full_rows[0];
+        assert!(
+            (row_rect.right() - (shell.right() - reserve)).abs() <= 0.5,
+            "共享单元格内边距不得改动列宽求解/末列贴右/滚动条预留：row={row_rect:?} shell={shell:?} reserve={reserve}"
+        );
+        assert!(
+            row_rect.right() < shell.right() - reserve + 0.5,
+            "末列内容右缘不得侵占滚动条槽：row={row_rect:?} shell={shell:?}"
+        );
+        assert!(
+            !shapes.iter().any(|shape| {
+                shape.fill == theme.list_row_selected
+                    && (shape.rect.height() - theme.table_row_height).abs() <= 1.0
+            }),
+            "质量表不得回退为 egui_extras 逐列旧选中底色"
         );
     }
 

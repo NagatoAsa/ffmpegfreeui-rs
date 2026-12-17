@@ -1338,4 +1338,222 @@ mod tests {
             );
         }
     }
+
+    /// 用户反馈：输出目录下拉弹层越过控件/窗口右边界。真实点击箭头展开弹层后量测：
+    /// 弹层背景、候选项文字/悬浮背景都位于控件右缘与窗口安全区内；选择后关闭并清空值。
+    #[test]
+    fn output_location_popup_stays_inside_control_and_viewport() {
+        let _guard = serial_guard();
+        for (tag, base_theme, width, height) in [
+            (
+                "dark-1200x700",
+                crate::theme::Theme::dark(),
+                1200.0_f32,
+                700.0_f32,
+            ),
+            (
+                "light-1200x700",
+                crate::theme::Theme::light(),
+                1200.0,
+                700.0,
+            ),
+            ("dark-narrow-420", crate::theme::Theme::dark(), 420.0, 700.0),
+        ] {
+            let mut theme = base_theme;
+            theme.animations = false;
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            theme.apply(&ctx, 1.0);
+            let mut warmup = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("预热");
+            });
+            warmup.textures_delta.clear();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let state_root =
+                std::env::temp_dir().join("ffmpegfreeui-rs-output-popup-geometry-test");
+            let mut state = AppState::new(
+                ffmpegfreeui_rs_core::settings::DataPaths::from_root(state_root),
+                ffmpegfreeui_rs_core::settings::Settings::default(),
+            );
+            state.theme = theme;
+            state.preset.output_location = "D:\\已有输出目录".to_owned();
+            state.preset.output_location_structure_root = "D:\\已有起始点".to_owned();
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+            let _probe = crate::layout_probe::enable();
+            let frame =
+                |events: Vec<egui::Event>,
+                 state: &mut AppState|
+                 -> (egui::FullOutput, Vec<crate::layout_probe::ControlRecord>) {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..egui::RawInput::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(20)))
+                            .show(ui, |ui| render(state, ui, &cmd_tx));
+                    });
+                    output.textures_delta.clear();
+                    let records = crate::layout_probe::take();
+                    (output, records)
+                };
+            let press = |pos: egui::Pos2| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let release = |pos: egui::Pos2| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(Vec::new(), &mut state);
+            let (_, records) = frame(Vec::new(), &mut state);
+            let control = records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_EDITABLE_COMBO
+                        && record.label.contains("output-location")
+                })
+                .map(|record| record.rect)
+                .unwrap_or_else(|| panic!("{tag}: 应记录输出目录控件矩形"));
+            let arrow = egui::pos2(control.right() - 14.0, control.center().y);
+            let _ = frame(vec![egui::Event::PointerMoved(arrow)], &mut state);
+            let _ = frame(vec![press(arrow)], &mut state);
+            let _ = frame(vec![release(arrow)], &mut state);
+            let _ = frame(Vec::new(), &mut state);
+            let (opened, _) = frame(Vec::new(), &mut state);
+            let popup_texts: Vec<(String, egui::Rect)> = collect_text_rects(&opened)
+                .into_iter()
+                .filter(|(_, rect)| rect.top() >= control.bottom() - 1.0)
+                .collect();
+            let option_rect = |needle: &str| {
+                popup_texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{tag}: 弹层应显示选项「{needle}」，control={control:?}，弹层文本={popup_texts:?}"
+                        )
+                    })
+            };
+            let first_option = option_rect("输出到原目录");
+            let second_option = option_rect("浏览 ...");
+            let rect_shapes = collect_rect_shapes(&opened);
+            let popup_rect = rect_shapes
+                .iter()
+                .filter(|shape| {
+                    shape.blur_width == 0.0
+                        && shape.rect.top() >= control.bottom() - 1.0
+                        && shape.rect.contains(first_option.center())
+                        && shape.rect.contains(second_option.center())
+                })
+                .min_by(|a, b| {
+                    a.rect
+                        .area()
+                        .partial_cmp(&b.rect.area())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|shape| shape.rect)
+                .unwrap_or_else(|| {
+                    panic!("{tag}: 应找到包含两个选项的弹层背景矩形，control={control:?}")
+                });
+            let layer_candidates: Vec<_> = rect_shapes
+                .iter()
+                .filter(|shape| {
+                    shape.blur_width == 0.0 && shape.rect.top() >= control.bottom() - 1.0
+                })
+                .map(|shape| (shape.rect, shape.fill, shape.stroke, shape.corner_radius))
+                .collect();
+            // 菜单不越过控件右缘/窗口右安全区，也不越过左侧窗口边界。
+            assert!(
+                popup_rect.right() <= control.right() + 0.75,
+                "{tag}: 弹层右缘 {:.2} 不得越过控件右缘 {:.2}（popup={popup_rect:?}, control={control:?}, options={:?}/{:?}, candidates={layer_candidates:?}）",
+                popup_rect.right(),
+                control.right(),
+                first_option,
+                second_option
+            );
+            assert!(
+                popup_rect.right() <= screen.right() - 8.0 + 0.75,
+                "{tag}: 弹层右缘 {:.2} 应止于窗口右安全区内（screen={screen:?}）",
+                popup_rect.right()
+            );
+            assert!(
+                popup_rect.left() >= screen.left() + 8.0 - 0.75
+                    && popup_rect.left() >= control.left() - 0.75,
+                "{tag}: 弹层左缘 {:.2} 不得越过窗口左边/控件左缘 {:.2}（popup={popup_rect:?}）",
+                popup_rect.left(),
+                control.left()
+            );
+            for (label, text_rect) in [("输出到原目录", first_option), ("浏览 ...", second_option)]
+            {
+                assert!(
+                    popup_rect.contains(text_rect.center())
+                        && text_rect.left() >= popup_rect.left() + 4.0
+                        && text_rect.right() <= popup_rect.right() - 4.0,
+                    "{tag}: 选项「{label}」文字 {text_rect:?} 应位于弹层 {popup_rect:?} 内且不贴边"
+                );
+                assert!(
+                    text_rect.right() <= control.right() - 4.0,
+                    "{tag}: 选项「{label}」文字右缘 {:.2} 不得越过控件右缘",
+                    text_rect.right()
+                );
+            }
+            // 所有弹层内绘制的矩形（含 hover 项）也不得越过控件右缘。
+            for shape in rect_shapes.iter().filter(|shape| {
+                shape.blur_width == 0.0 && shape.rect.top() >= popup_rect.top() - 0.5
+            }) {
+                assert!(
+                    shape.rect.right() <= popup_rect.right() + 0.75,
+                    "{tag}: 弹层内矩形 {:?} 不得越过弹层右缘 {:.2}",
+                    shape.rect,
+                    popup_rect.right()
+                );
+            }
+            // hover 第一项：高亮背景/文字仍在弹层与控件右缘内；随后点击应选择并关闭。
+            let _ = frame(
+                vec![egui::Event::PointerMoved(first_option.center())],
+                &mut state,
+            );
+            let (hovered, _) = frame(Vec::new(), &mut state);
+            let hover_shapes = collect_rect_shapes(&hovered);
+            for shape in hover_shapes.iter().filter(|shape| {
+                shape.blur_width == 0.0
+                    && shape.fill == theme.control_surface_hover
+                    && shape.rect.contains(first_option.center())
+            }) {
+                assert!(
+                    shape.rect.right() <= control.right() + 0.75
+                        && shape.rect.left() >= popup_rect.left() - 0.75,
+                    "{tag}: 选项 hover 背景 {:?} 应约束在弹层/控件右缘内",
+                    shape.rect
+                );
+            }
+            let _ = frame(vec![press(first_option.center())], &mut state);
+            let _ = frame(vec![release(first_option.center())], &mut state);
+            let (closed, _) = frame(Vec::new(), &mut state);
+            assert_eq!(
+                state.preset.output_location, "",
+                "{tag}: 选择「输出到原目录」应清空自定义输出目录"
+            );
+            assert_eq!(
+                state.preset.output_location_structure_root, "",
+                "{tag}: 回到原目录应清空子文件夹起始点"
+            );
+            let texts_after_close: Vec<String> = collect_text_rects(&closed)
+                .into_iter()
+                .filter(|(_, rect)| rect.top() >= control.bottom() - 1.0)
+                .map(|(text, _)| text)
+                .collect();
+            assert!(
+                !texts_after_close.iter().any(|text| text == "浏览 ..."),
+                "{tag}: 选择后弹层应关闭，实际仍绘制：{texts_after_close:?}"
+            );
+        }
+    }
 }

@@ -704,6 +704,15 @@ impl FilePicker {
                     // 表格内 Label 默认 selectable 会截走整行点击/双击；仅在本表渲染期间关闭。
                     let saved_style = ui.style().clone();
                     ui.style_mut().interaction.selectable_labels = false;
+                    let table_area = ui.available_rect_before_wrap();
+                    let row_side_inset = ui.spacing().scroll.allocated_width().max(0.0);
+                    // 行高亮由本表自绘为与准备/队列/共享表一致的内缩圆角卡；关闭
+                    // egui_extras 逐列铺出的零圆角整行悬停/选中底色。
+                    {
+                        let visuals = ui.visuals_mut();
+                        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
+                        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+                    }
                     let table = egui_extras::TableBuilder::new(ui)
                         .id_salt("ffmpegfreeui-rs-file-picker-table")
                         .striped(false)
@@ -719,6 +728,7 @@ impl FilePicker {
                     table
                         .header(theme.table_header_height, |mut header| {
                             header.col(|ui| {
+                                ui.add_space(row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT);
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new("名称")
@@ -754,14 +764,25 @@ impl FilePicker {
                                 );
                             });
                         })
-                        .body(|body| {
+                        .body(|mut body| {
+                            let body_viewport = body.max_rect();
+                            let row_painter = body
+                                .ui_mut()
+                                .painter()
+                                .clone()
+                                .with_clip_rect(body_viewport);
                             body.rows(theme.row_height, entries.len(), |mut row| {
                                 let index = row.index();
                                 let Some(entry) = entries.get(index) else {
                                     return;
                                 };
-                                row.set_selected(selected.contains(&entry.path));
+                                let highlight_slot = row_painter.add(egui::Shape::Noop);
+                                let mut row_rect = egui::Rect::NOTHING;
                                 row.col(|ui| {
+                                    row_rect = row_rect.union(ui.max_rect());
+                                    ui.add_space(
+                                        row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT,
+                                    );
                                     let display_name = if entry.is_dir {
                                         format!("{}/", entry.name)
                                     } else {
@@ -782,6 +803,7 @@ impl FilePicker {
                                     );
                                 });
                                 row.col(|ui| {
+                                    row_rect = row_rect.union(ui.max_rect());
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -799,6 +821,7 @@ impl FilePicker {
                                     );
                                 });
                                 row.col(|ui| {
+                                    row_rect = row_rect.union(ui.max_rect());
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -811,6 +834,32 @@ impl FilePicker {
                                     );
                                 });
                                 let response = row.response();
+                                if row_rect.is_positive() {
+                                    let is_selected = selected.contains(&entry.path);
+                                    let is_hovered = response.hovered();
+                                    if is_selected || is_hovered {
+                                        let card_left = row_rect.left() + row_side_inset;
+                                        let card_right =
+                                            (table_area.right() - row_side_inset).max(card_left);
+                                        let card = egui::Rect::from_min_max(
+                                            egui::pos2(card_left, row_rect.top()),
+                                            egui::pos2(card_right, row_rect.bottom()),
+                                        );
+                                        let fill = if is_selected {
+                                            theme.table_row_selected
+                                        } else {
+                                            theme.table_row_hover
+                                        };
+                                        row_painter.set(
+                                            highlight_slot,
+                                            egui::Shape::rect_filled(
+                                                card,
+                                                egui::CornerRadius::same(theme.table_row_radius),
+                                                fill,
+                                            ),
+                                        );
+                                    }
+                                }
                                 if response.double_clicked() {
                                     double_clicked = Some(index);
                                 } else if response.clicked() {
@@ -1477,5 +1526,159 @@ mod tests {
             picker.selected_paths()
         );
         assert_eq!(picker.selected_paths(), vec![tree.root.join("pick_me.mkv")]);
+    }
+
+    #[test]
+    fn file_picker_table_uses_inset_rounded_highlight_and_first_column_padding() {
+        fn collect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+        fn text_bounds(output: &egui::FullOutput) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let tree = TempTree::new("table-card");
+            tree.file("first.mkv", b"12345");
+            tree.file("second.mp4", b"123456");
+            tree.file("third.srt", b"1");
+            let mut picker = new_picker(FilePickerMode::OpenFiles, &tree);
+            picker.select(0, SelectModifiers::NONE);
+            let ctx = egui::Context::default();
+            let mut applied = theme;
+            applied.animations = false;
+            applied.apply(&ctx, 1.0);
+            let reserve = ctx
+                .style_of(if tag == "dark" {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                })
+                .spacing
+                .scroll
+                .allocated_width();
+            let mut run = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 760.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let _ = picker.show(ui.ctx(), &theme);
+                });
+                let shapes = collect_shapes(&output);
+                let texts = text_bounds(&output);
+                output.textures_delta.clear();
+                (shapes, texts)
+            };
+            for _ in 0..4 {
+                let _ = run(Vec::new());
+            }
+            let (shapes, texts) = run(Vec::new());
+            let cards_with = |fill: egui::Color32| {
+                shapes
+                    .iter()
+                    .filter(|shape| {
+                        shape.fill == fill
+                            && shape.corner_radius
+                                == egui::CornerRadius::same(theme.table_row_radius)
+                            && shape.rect.width() > 200.0
+                    })
+                    .map(|shape| shape.rect)
+                    .collect::<Vec<_>>()
+            };
+            let selected_cards = cards_with(theme.table_row_selected);
+            assert_eq!(
+                selected_cards.len(),
+                1,
+                "{tag}: 文件选择表选中行应只有一张圆角高亮卡"
+            );
+            let card = selected_cards[0];
+            let (_, first_origin, first_size) = texts
+                .iter()
+                .find(|(text, _, _)| text == "first.mkv")
+                .cloned()
+                .expect("应渲染首行文件名");
+            let _ = first_size;
+            assert!(
+                first_origin.x - card.left() >= 6.0,
+                "{tag}: 文件名应位于高亮卡左侧内边距内：text_left={} card={card:?}",
+                first_origin.x
+            );
+            assert!(
+                card.width() < 720.0 - 2.0 && card.width() > 500.0,
+                "{tag}: 高亮卡不应铺满整张表宽：card={card:?}"
+            );
+            let table_left = card.left() - reserve;
+            let table_right = table_left + 720.0;
+            assert!(
+                card.left() - table_left >= reserve - 0.75
+                    && table_right - card.right() >= reserve - 0.75,
+                "{tag}: 高亮卡左右应按滚动槽 gutter 内缩：card={card:?} table=[{table_left},{table_right}]"
+            );
+            let (_, second_origin, second_size) = texts
+                .iter()
+                .find(|(text, _, _)| text == "second.mp4")
+                .cloned()
+                .expect("应渲染第二行文件名");
+            let hover_pos = second_origin + second_size * 0.5;
+            let _ = run(vec![egui::Event::PointerMoved(hover_pos)]);
+            let (shapes, _) = run(Vec::new());
+            let hover_cards = shapes
+                .iter()
+                .filter(|shape| {
+                    shape.fill == theme.table_row_hover
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                })
+                .map(|shape| shape.rect)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                hover_cards.len(),
+                1,
+                "{tag}: 文件选择表未选中悬停行应有一张圆角卡"
+            );
+            assert!(
+                hover_cards[0].left() - table_left >= reserve - 0.75
+                    && table_right - hover_cards[0].right() >= reserve - 0.75,
+                "{tag}: 悬停卡应与选中卡同样内缩：card={:?}",
+                hover_cards[0]
+            );
+        }
     }
 }

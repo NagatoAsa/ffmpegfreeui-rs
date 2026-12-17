@@ -8,8 +8,10 @@
 //! 评测在 app 宿主后台执行，本页每帧读取 [`QualityRunState`] 快照展示实时状态。
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -20,7 +22,7 @@ use ffmpegfreeui_rs_core::tools::quality::{
     parse_time_seconds, parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model,
 };
 
-use crate::pages::tools::{host, take_dropped_paths, tmp_dir};
+use crate::pages::tools::{take_dropped_paths, tmp_dir};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -33,6 +35,22 @@ pub const QUALITY_METRICS: [QualityMetric; 4] = [
     QualityMetric::Xpsnr,
 ];
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST: std::cell::RefCell<Option<Arc<dyn crate::pages::tools::ToolsHost>>> =
+        std::cell::RefCell::new(None);
+    static TEST_FAIL_NEXT_QUALITY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 当前工具宿主（测试可在本页模块内注入独立宿主，避免全局单例串扰）。
+fn current_host() -> Option<Arc<dyn crate::pages::tools::ToolsHost>> {
+    #[cfg(test)]
+    if let Some(host) = TEST_HOST.with(|slot| slot.borrow().clone()) {
+        return Some(host);
+    }
+    super::host()
+}
+
 /// 指标序号(0..4)。
 #[must_use]
 pub fn metric_index(metric: QualityMetric) -> usize {
@@ -42,6 +60,15 @@ pub fn metric_index(metric: QualityMetric) -> usize {
         QualityMetric::Vmaf => 2,
         QualityMetric::Xpsnr => 3,
     }
+}
+
+fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
 }
 
 /// 单元格状态。
@@ -89,6 +116,14 @@ pub struct QualityCellSnapshot {
     pub error: String,
     /// 实际模型说明。
     pub model_note: String,
+    /// 实际使用的 VMAF 模型名（运行在 AUTO 时与页面当前选择不同）。
+    pub actual_model: String,
+    /// 本项评测帧率。
+    pub fps: f64,
+    /// 本项评测起始秒数。
+    pub start_seconds: f64,
+    /// 帧号步进（VMAF 子采样时大于 1）。
+    pub frame_step: u32,
 }
 
 /// 单个对比文件快照。
@@ -220,6 +255,10 @@ pub struct QualityRunSnapshot {
     pub reference: String,
     /// AUTO/手动模型说明。
     pub note: String,
+    /// 本轮实际使用的 VMAF 模型名。
+    pub actual_model: String,
+    /// 本轮启动时固定的 VMAF 子采样步长（单帧结果与历史恢复均以此为准）。
+    pub frame_step: u32,
     /// 本轮勾选的指标（未勾选列显示「未评测」）。
     pub metrics: Vec<QualityMetric>,
     /// 对比文件行。
@@ -235,6 +274,26 @@ pub struct QualityRunSnapshot {
 pub struct QualityRunState {
     snapshot: Mutex<QualityRunSnapshot>,
     cancel: AtomicBool,
+    persist: Mutex<QualityPersistBridge>,
+}
+
+/// 后台线程自动保存页面结果所需的上下文。
+///
+/// 页面最近一次渲染时把数据根目录与配置部分交给本桥；评测线程在完成/失败/取消等
+/// 状态迁移后复用同一 `QualityPage.json` 文档结构原子落盘，不依赖页面是否仍在可见。
+#[derive(Debug, Default)]
+struct QualityPersistBridge {
+    root: Option<PathBuf>,
+    config: Option<serde_json::Value>,
+    last_written: String,
+    initialized: bool,
+    dirty: bool,
+    blocked: bool,
+}
+
+struct PersistResult {
+    changed: bool,
+    json: String,
 }
 
 impl QualityRunState {
@@ -321,6 +380,7 @@ impl QualityRunState {
         note: &str,
         preserve_existing: bool,
     ) {
+        let vmaf_step = self.attached_frame_step();
         let previous = self.snapshot().files;
         let files = candidates
             .iter()
@@ -336,10 +396,27 @@ impl QualityRunState {
                     start_seconds,
                     ..QualityFileSnapshot::default()
                 };
-                if preserve_existing
-                    && let Some(previous) = previous.iter().find(|previous| &previous.path == path)
-                {
+                let preserved_previous = if preserve_existing {
+                    previous.iter().find(|previous| &previous.path == path)
+                } else {
+                    None
+                };
+                if let Some(previous) = preserved_previous {
                     file.cells = previous.cells.clone();
+                }
+                let reruns_vmaf_under_new_job =
+                    preserved_previous.is_some() && metrics.contains(&QualityMetric::Vmaf);
+                for (index, cell) in file.cells.iter_mut().enumerate() {
+                    let metric = QUALITY_METRICS[index];
+                    if metric == QualityMetric::Vmaf {
+                        if cell.frame_step == 0
+                            || (reruns_vmaf_under_new_job && cell.state != QualityCellState::Done)
+                        {
+                            cell.frame_step = vmaf_step;
+                        }
+                    } else if cell.frame_step == 0 {
+                        cell.frame_step = 1;
+                    }
                 }
                 file
             })
@@ -352,6 +429,8 @@ impl QualityRunState {
             running: true,
             reference: reference.to_owned(),
             note: note.to_owned(),
+            actual_model: actual_model_from_note(note),
+            frame_step: vmaf_step,
             metrics: metrics.to_vec(),
             files,
             log: vec![format!(
@@ -365,11 +444,14 @@ impl QualityRunState {
             ..QualityRunSnapshot::default()
         };
         self.cancel.store(false, Ordering::SeqCst);
+        drop(snapshot);
+        self.persist_current();
     }
 
     /// 文件开始处理。
     pub fn begin_file(&self, path: &str) {
         self.with_file(path, |file| file.state = QualityCellState::Running);
+        self.persist_current();
     }
 
     /// 指标开始处理。
@@ -377,6 +459,7 @@ impl QualityRunState {
         self.with_file(path, |file| {
             file.cells[metric_index(metric)].state = QualityCellState::Running;
         });
+        self.persist_current();
     }
 
     /// 更新已处理帧数。
@@ -391,13 +474,52 @@ impl QualityRunState {
 
     /// 指标完成。
     pub fn finish_metric(&self, path: &str, metric: QualityMetric, result: &QualityResult) {
+        let (actual_model, snapshot_step) = {
+            let snapshot = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (snapshot.actual_model.clone(), snapshot.frame_step)
+        };
+        let inferred_step = if metric == QualityMetric::Vmaf {
+            result
+                .frames
+                .windows(2)
+                .filter_map(|pair| pair[1].0.checked_sub(pair[0].0))
+                .filter(|difference| *difference > 0)
+                .fold(0, gcd_u32)
+        } else {
+            0
+        };
         self.with_file(path, |file| {
             let cell = &mut file.cells[metric_index(metric)];
             cell.state = QualityCellState::Done;
             cell.summary = result.summary;
             cell.frames = result.frames.clone();
             cell.model_note = result.model_note.clone().unwrap_or_default();
+            if metric == QualityMetric::Vmaf {
+                cell.actual_model = actual_model;
+                if cell.frame_step == 0 {
+                    cell.frame_step = if inferred_step > 0 {
+                        inferred_step
+                    } else if snapshot_step > 0 {
+                        snapshot_step
+                    } else {
+                        1
+                    };
+                }
+            }
+            let last_frame = cell
+                .frames
+                .last()
+                .map(|(frame, _)| frame.saturating_add(1))
+                .unwrap_or(0);
+            cell.processed_frames = cell
+                .processed_frames
+                .max(cell.frames.len() as u32)
+                .max(last_frame);
         });
+        self.persist_current();
     }
 
     /// 指标失败。
@@ -408,6 +530,7 @@ impl QualityRunState {
             cell.error = error.to_owned();
             file.recent_error = error.to_owned();
         });
+        self.persist_current();
     }
 
     /// 指标取消。
@@ -415,6 +538,7 @@ impl QualityRunState {
         self.with_file(path, |file| {
             file.cells[metric_index(metric)].state = QualityCellState::Cancelled;
         });
+        self.persist_current();
     }
 
     /// 文件完成。
@@ -434,6 +558,7 @@ impl QualityRunState {
                     .unwrap_or(QualityCellState::Failed)
             };
         });
+        self.persist_current();
     }
 
     /// 结束整轮评测。
@@ -490,6 +615,8 @@ impl QualityRunState {
         if cancelled {
             snapshot.log.push("评测已取消".to_owned());
         }
+        drop(snapshot);
+        self.persist_current();
     }
 
     /// 追加一行记录。
@@ -518,6 +645,8 @@ impl QualityRunState {
             file.recent_error.clear();
             file.cells = Default::default();
         }
+        drop(snapshot);
+        self.persist_current();
     }
 
     /// 移除文件快照。
@@ -530,6 +659,9 @@ impl QualityRunState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         snapshot.files.retain(|file| file.path != path);
+        drop(snapshot);
+        self.remove_candidate_from_attached_config(path);
+        self.persist_current();
     }
 
     /// 清空全部文件快照。
@@ -542,6 +674,141 @@ impl QualityRunState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         snapshot.files.clear();
+        drop(snapshot);
+        self.clear_candidates_from_attached_config();
+        self.persist_current();
+    }
+
+    /// 恢复持久化的快照到共享状态（旧页面结果在重启后由 UI 重新读取）。
+    ///
+    /// 宿主正在运行时拒绝覆盖并返回 `false`，避免页面重建或首次加载吞掉实时评测。
+    pub fn restore_snapshot(&self, snapshot: QualityRunSnapshot) -> bool {
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.running {
+            return false;
+        }
+        *guard = snapshot;
+        self.cancel.store(false, Ordering::SeqCst);
+        true
+    }
+
+    /// 绑定页面数据目录与当前配置，供后台状态变更时自动原子保存。
+    fn attach_persistence(&self, root: &Path, config: serde_json::Value) {
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if bridge.root.as_deref() != Some(root) {
+            *bridge = QualityPersistBridge {
+                root: Some(root.to_owned()),
+                ..QualityPersistBridge::default()
+            };
+        }
+        let snapshot = self.snapshot();
+        if !bridge.initialized {
+            bridge.initialized = true;
+            bridge.config = Some(config);
+            let empty = serde_json::Value::Null;
+            bridge.last_written =
+                persisted_document_json(bridge.config.as_ref().unwrap_or(&empty), &snapshot);
+            bridge.dirty = false;
+        } else if !(snapshot.running && bridge.config.is_some())
+            && bridge.config.as_ref() != Some(&config)
+        {
+            bridge.config = Some(config);
+            bridge.dirty = true;
+        }
+    }
+
+    /// 状态迁移后自动保存（逐帧进度更新不会调用这里）。
+    fn persist_current(&self) {
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !bridge.initialized || bridge.blocked || bridge.root.is_none() || bridge.config.is_none()
+        {
+            return;
+        }
+        let snapshot = self.snapshot();
+        let _ = persist_locked(&mut bridge, &snapshot);
+    }
+
+    /// UI 帧末保存：与后台自动保存共用同一协调器锁，持锁读取实时快照与最新配置。
+    fn persist_page(&self, root: &Path, config: serde_json::Value) -> io::Result<PersistResult> {
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if bridge.root.as_deref() != Some(root) {
+            *bridge = QualityPersistBridge {
+                root: Some(root.to_owned()),
+                ..QualityPersistBridge::default()
+            };
+        }
+        let snapshot = self.snapshot();
+        if !bridge.initialized {
+            bridge.initialized = true;
+            bridge.config = Some(config);
+            bridge.last_written.clear();
+            bridge.dirty = true;
+        } else if !(snapshot.running && bridge.config.is_some())
+            && bridge.config.as_ref() != Some(&config)
+        {
+            bridge.config = Some(config);
+            bridge.dirty = true;
+        }
+        persist_locked(&mut bridge, &snapshot)
+    }
+
+    fn attached_frame_step(&self) -> u32 {
+        let bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        subsample_step_from_config(bridge.config.as_ref())
+    }
+
+    fn remove_candidate_from_attached_config(&self, path: &str) {
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(candidates) = bridge
+            .config
+            .as_mut()
+            .and_then(|config| config.get_mut("candidates"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        let before = candidates.len();
+        candidates.retain(|candidate| candidate.as_str() != Some(path));
+        if candidates.len() != before {
+            bridge.dirty = true;
+        }
+    }
+
+    fn clear_candidates_from_attached_config(&self) {
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(candidates) = bridge
+            .config
+            .as_mut()
+            .and_then(|config| config.get_mut("candidates"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        if !candidates.is_empty() {
+            candidates.clear();
+            bridge.dirty = true;
+        }
     }
 
     fn with_file(&self, path: &str, update: impl FnOnce(&mut QualityFileSnapshot)) {
@@ -618,6 +885,10 @@ pub struct QualityPageState {
     pub persist_loaded: bool,
     /// 上一次持久化内容（避免每帧写盘）。
     pub last_persisted: String,
+    /// 状态文件损坏/不可读时阻止自动覆盖。
+    pub persist_blocked: bool,
+    /// 最近一次持久化错误（供诊断/测试）。
+    pub persist_error: Option<String>,
     /// 从磁盘恢复、待模型列表就绪后应用的模型选择(label, cuda, local)。
     pub pending_model: Option<(String, bool, bool)>,
     /// 待提交的一轮评测（覆盖成绩询问）。
@@ -665,6 +936,8 @@ impl Default for QualityPageState {
             drag_from: None,
             persist_loaded: false,
             last_persisted: String::new(),
+            persist_blocked: false,
+            persist_error: None,
             pending_model: None,
             pending_run: None,
             show_chart: false,
@@ -824,7 +1097,7 @@ fn model_description(item: &VmafModelItem) -> String {
 
 /// 根据宿主检测结果重建模型候选（保留当前选择/待恢复选择）。
 fn rebuild_models(page: &mut QualityPageState) {
-    let Some(host) = host() else {
+    let Some(host) = current_host() else {
         return;
     };
     let names = host.vmaf_model_names();
@@ -894,17 +1167,813 @@ fn persist_path(app: &AppState) -> PathBuf {
     app.data.root.join("QualityPage.json")
 }
 
-/// 从磁盘恢复页面状态（路径/候选/参数/模型选择）。
-fn load_persisted_page(app: &AppState, page: &mut QualityPageState) {
-    let Ok(text) = std::fs::read_to_string(persist_path(app)) else {
-        return;
+const QUALITY_PERSIST_VERSION: u64 = 2;
+
+static QUALITY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static QUALITY_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 解析本轮评测的 AUTO/手动模型说明，得到实际模型名（用于每项结果持久化）。
+fn actual_model_from_note(note: &str) -> String {
+    let note = note.trim();
+    if let Some(rest) = note.strip_prefix("手动模型：") {
+        let end = rest
+            .find("；")
+            .into_iter()
+            .chain(rest.find(" · "))
+            .min()
+            .unwrap_or(rest.len());
+        return rest[..end].trim().to_owned();
+    }
+    if let Some(rest) = note.strip_prefix("AUTO → ")
+        && let (Some(open), Some(close)) = (rest.find('（'), rest.rfind('）'))
+        && open < close
+    {
+        return rest[open + '（'.len_utf8()..close].trim().to_owned();
+    }
+    String::new()
+}
+
+fn state_key(state: QualityCellState) -> &'static str {
+    match state {
+        QualityCellState::Waiting => "waiting",
+        QualityCellState::Running => "running",
+        QualityCellState::Done => "done",
+        QualityCellState::Failed => "failed",
+        QualityCellState::Cancelled => "cancelled",
+    }
+}
+
+fn state_from_key(raw: &str) -> Option<QualityCellState> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "waiting" | "pending" => Some(QualityCellState::Waiting),
+        "running" => Some(QualityCellState::Running),
+        "done" | "success" | "completed" => Some(QualityCellState::Done),
+        "failed" | "error" => Some(QualityCellState::Failed),
+        "cancelled" | "canceled" => Some(QualityCellState::Cancelled),
+        _ => None,
+    }
+}
+
+fn metric_from_key(raw: &str) -> Option<(usize, QualityMetric)> {
+    QUALITY_METRICS
+        .iter()
+        .enumerate()
+        .find_map(|(index, metric)| {
+            (metric.label().eq_ignore_ascii_case(raw.trim())
+                || metric.as_str().eq_ignore_ascii_case(raw.trim()))
+            .then_some((index, *metric))
+        })
+}
+
+fn finite_nonnegative(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn subsample_step_from_config(config: Option<&serde_json::Value>) -> u32 {
+    config
+        .and_then(|config| config.get("subsample_index"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|index| SUBSAMPLE_OPTIONS.get(index as usize))
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|step| *step > 0)
+        .unwrap_or(1)
+}
+
+/// 页面配置部分（保留旧版所有顶层字段）。
+fn persisted_config_value(page: &QualityPageState) -> serde_json::Value {
+    let selected_model = page.model_items.get(page.model_index);
+    let model = page.pending_model.as_ref().map_or_else(
+        || {
+            selected_model.map_or_else(
+                || serde_json::json!({"label": "AUTO", "cuda": false, "local": false}),
+                |item| {
+                    serde_json::json!({
+                        "label": if item.is_auto { "AUTO".to_owned() } else { item.model.label.clone() },
+                        "cuda": item.use_cuda,
+                        "local": item.is_local,
+                    })
+                },
+            )
+        },
+        |(label, cuda, local)| {
+            serde_json::json!({
+                "label": label,
+                "cuda": cuda,
+                "local": local,
+            })
+        },
+    );
+    let local_models: Vec<String> = page
+        .local_models
+        .iter()
+        .map(|item| item.model.label.clone())
+        .collect();
+    serde_json::json!({
+        "reference": page.reference,
+        "candidates": page.candidates.iter().map(|candidate| candidate.path.clone()).collect::<Vec<_>>(),
+        "duration": page.duration,
+        "start": page.start,
+        "metric_flags": page.metric_flags,
+        "pool_index": page.pool_index,
+        "subsample_index": page.subsample_index,
+        "model": model,
+        "local_models": local_models,
+        "chart_metric": page.chart_metric,
+    })
+}
+
+fn cell_persist_json(
+    metric: QualityMetric,
+    cell: &QualityCellSnapshot,
+    file_fps: f64,
+    file_start: f64,
+    snapshot: &QualityRunSnapshot,
+    default_frame_step: u32,
+) -> serde_json::Value {
+    let success = cell.state == QualityCellState::Done && cell.summary.is_some_and(f64::is_finite);
+    let saved_state = if cell.state == QualityCellState::Done && !success {
+        QualityCellState::Failed
+    } else {
+        cell.state
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
+    let fps = if cell.fps.is_finite() && cell.fps > 0.0 {
+        cell.fps
+    } else {
+        file_fps
     };
+    let start = if cell.start_seconds.is_finite() && cell.start_seconds != 0.0 {
+        cell.start_seconds
+    } else {
+        file_start
+    };
+    let frame_step = if cell.frame_step > 0 {
+        cell.frame_step
+    } else if metric == QualityMetric::Vmaf {
+        default_frame_step.max(1)
+    } else {
+        1
+    };
+    let frames: Vec<&(u32, f64)> = cell
+        .frames
+        .iter()
+        .filter(|(_, value)| value.is_finite())
+        .collect();
+    let frame_values: Vec<f64> = frames.iter().map(|(_, value)| *value).collect();
+    let frame_numbers: Vec<u32> = frames.iter().map(|(frame, _)| *frame).collect();
+    let actual_model = if metric == QualityMetric::Vmaf && cell.actual_model.is_empty() {
+        snapshot.actual_model.clone()
+    } else {
+        cell.actual_model.clone()
+    };
+    serde_json::json!({
+        "status": state_key(saved_state),
+        "success": success,
+        "summary": if success { cell.summary.unwrap_or(0.0) } else { 0.0 },
+        "frames": frame_values,
+        "frame_numbers": frame_numbers,
+        "fps": finite_nonnegative(fps),
+        "start_seconds": finite_nonnegative(start),
+        "frame_step": frame_step,
+        "processed_frames": cell.processed_frames,
+        "error": cell.error,
+        "actual_model": actual_model,
+        "model_note": cell.model_note,
+    })
+}
+
+fn file_persist_json(
+    file: &QualityFileSnapshot,
+    snapshot: &QualityRunSnapshot,
+    default_frame_step: u32,
+) -> serde_json::Value {
+    let fps = finite_nonnegative(file.fps);
+    let start = finite_nonnegative(file.start_seconds);
+    let mut results = serde_json::Map::new();
+    for (index, metric) in QUALITY_METRICS.iter().enumerate() {
+        let cell = &file.cells[index];
+        let untouched = cell.state == QualityCellState::Waiting
+            && cell.summary.is_none()
+            && cell.frames.is_empty()
+            && cell.processed_frames == 0
+            && cell.error.is_empty()
+            && cell.model_note.is_empty()
+            && cell.actual_model.is_empty();
+        if untouched {
+            continue;
+        }
+        results.insert(
+            metric.label().to_owned(),
+            cell_persist_json(*metric, cell, fps, start, snapshot, default_frame_step),
+        );
+    }
+    serde_json::json!({
+        "path": file.path,
+        "status": state_key(file.state),
+        "recent_error": file.recent_error,
+        "fps": fps,
+        "start_seconds": start,
+        "results": serde_json::Value::Object(results),
+    })
+}
+
+/// 完整文档：旧配置字段原样保留，新增版本与 `evaluation` 结果。
+fn persisted_document_json(config: &serde_json::Value, snapshot: &QualityRunSnapshot) -> String {
+    let mut document = config.as_object().cloned().unwrap_or_default();
+    document.insert(
+        "version".to_owned(),
+        serde_json::Value::from(QUALITY_PERSIST_VERSION),
+    );
+    let config_subsample = subsample_step_from_config(Some(config));
+    let snapshot_frame_step = if snapshot.frame_step > 0 {
+        snapshot.frame_step
+    } else {
+        config_subsample
+    };
+    let candidates: Vec<String> = document
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ordered: Vec<&QualityFileSnapshot> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in &candidates {
+        if let Some(file) = snapshot.files.iter().find(|file| &file.path == path)
+            && seen.insert(path.clone())
+        {
+            ordered.push(file);
+        }
+    }
+    let files: Vec<serde_json::Value> = ordered
+        .into_iter()
+        .map(|file| file_persist_json(file, snapshot, snapshot_frame_step))
+        .collect();
+    let metrics: Vec<&str> = snapshot
+        .metrics
+        .iter()
+        .map(|metric| metric.label())
+        .collect();
+    document.insert(
+        "evaluation".to_owned(),
+        serde_json::json!({
+            "reference": snapshot.reference,
+            "note": snapshot.note,
+            "actual_model": snapshot.actual_model,
+            "frame_step": snapshot_frame_step,
+            "running": snapshot.running,
+            "finished": snapshot.finished,
+            "cancelled": snapshot.cancelled,
+            "error": snapshot.error,
+            "metrics": metrics,
+            "log": snapshot.log,
+            "files": files,
+        }),
+    );
+    serde_json::Value::Object(document).to_string()
+}
+
+/// 协调器持锁写入：只有成功落盘后才更新指纹；瞬时失败置脏供下一次 render/状态迁移重试。
+fn persist_locked(
+    bridge: &mut QualityPersistBridge,
+    snapshot: &QualityRunSnapshot,
+) -> io::Result<PersistResult> {
+    if bridge.blocked {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "QualityPage.json 已损坏或版本不兼容，自动保存已暂停",
+        ));
+    }
+    let (Some(root), Some(config)) = (bridge.root.clone(), bridge.config.as_ref()) else {
+        return Ok(PersistResult {
+            changed: false,
+            json: bridge.last_written.clone(),
+        });
+    };
+    let json = persisted_document_json(config, snapshot);
+    if !bridge.dirty && json == bridge.last_written {
+        return Ok(PersistResult {
+            changed: false,
+            json,
+        });
+    }
+    let path = root.join("QualityPage.json");
+    match write_quality_json_atomic(&path, &json) {
+        Ok(()) => {
+            bridge.last_written = json.clone();
+            bridge.dirty = false;
+            Ok(PersistResult {
+                changed: true,
+                json,
+            })
+        }
+        Err(error) => {
+            if error.kind() == io::ErrorKind::InvalidData {
+                bridge.blocked = true;
+                bridge.last_written.clear();
+                bridge.dirty = false;
+            } else {
+                bridge.dirty = true;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn restore_cell(
+    saved: &serde_json::Value,
+    metric: QualityMetric,
+    default_frame_step: u32,
+    file_fps: f64,
+    file_start: f64,
+) -> (QualityCellSnapshot, bool) {
+    let saved = saved.as_object();
+    let raw_state = saved
+        .and_then(|object| object.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(state_from_key)
+        .unwrap_or(QualityCellState::Waiting);
+    let was_running = raw_state == QualityCellState::Running;
+    let state = if was_running {
+        QualityCellState::Cancelled
+    } else {
+        raw_state
+    };
+    let summary = if state == QualityCellState::Done {
+        saved
+            .and_then(|object| object.get("summary"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+    } else {
+        None
+    };
+    let fps = saved
+        .and_then(|object| object.get("fps"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(file_fps);
+    let start_seconds = saved
+        .and_then(|object| object.get("start_seconds"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(file_start);
+    let frame_step = saved
+        .and_then(|object| object.get("frame_step"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            if metric == QualityMetric::Vmaf {
+                default_frame_step.max(1)
+            } else {
+                1
+            }
+        });
+    let frame_values: Vec<f64> = saved
+        .and_then(|object| object.get("frames"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_f64)
+                .filter(|value| value.is_finite())
+                .collect()
+        })
+        .unwrap_or_default();
+    let frame_numbers: Vec<u32> = saved
+        .and_then(|object| object.get("frame_numbers"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .filter_map(|value| u32::try_from(value).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let frames: Vec<(u32, f64)> = if frame_numbers.len() == frame_values.len() {
+        frame_numbers.into_iter().zip(frame_values).collect()
+    } else {
+        frame_values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                (
+                    u32::try_from(index)
+                        .unwrap_or(u32::MAX)
+                        .saturating_mul(frame_step),
+                    value,
+                )
+            })
+            .collect()
+    };
+    let processed_frames = saved
+        .and_then(|object| object.get("processed_frames"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+        .unwrap_or_else(|| {
+            frames
+                .last()
+                .map(|(frame, _)| frame.saturating_add(1))
+                .unwrap_or(frames.len() as u32)
+        });
+    let text = |key: &str| -> String {
+        saved
+            .and_then(|object| object.get(key))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    (
+        QualityCellSnapshot {
+            state,
+            summary,
+            frames,
+            processed_frames,
+            error: text("error"),
+            model_note: text("model_note"),
+            actual_model: text("actual_model"),
+            fps,
+            start_seconds,
+            frame_step,
+        },
+        was_running,
+    )
+}
+
+fn restore_file(
+    saved: &serde_json::Value,
+    default_frame_step: u32,
+) -> Option<(QualityFileSnapshot, bool)> {
+    let path = saved
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return None;
+    }
+    let file_fps = saved
+        .get("fps")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0);
+    let file_start = saved
+        .get("start_seconds")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0);
+    let mut cells: [QualityCellSnapshot; 4] = Default::default();
+    let mut had_running = false;
+    if let Some(results) = saved.get("results").and_then(serde_json::Value::as_object) {
+        for (key, value) in results {
+            if let Some((index, metric)) = metric_from_key(key) {
+                let (cell, was_running) =
+                    restore_cell(value, metric, default_frame_step, file_fps, file_start);
+                cells[index] = cell;
+                had_running |= was_running;
+            }
+        }
+    }
+    let raw_file_state = saved
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .and_then(state_from_key);
+    let mut state = raw_file_state.unwrap_or_else(|| {
+        if cells
+            .iter()
+            .any(|cell| cell.state == QualityCellState::Done)
+        {
+            QualityCellState::Done
+        } else if cells
+            .iter()
+            .any(|cell| cell.state == QualityCellState::Failed)
+        {
+            QualityCellState::Failed
+        } else if cells
+            .iter()
+            .any(|cell| cell.state == QualityCellState::Cancelled)
+        {
+            QualityCellState::Cancelled
+        } else {
+            QualityCellState::Waiting
+        }
+    });
+    if state == QualityCellState::Running {
+        state = QualityCellState::Cancelled;
+        had_running = true;
+    }
+    let mut fps = file_fps;
+    if fps <= 0.0 {
+        fps = cells
+            .iter()
+            .map(|cell| cell.fps)
+            .find(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or(0.0);
+    }
+    let mut start_seconds = file_start;
+    if start_seconds == 0.0 {
+        start_seconds = cells
+            .iter()
+            .map(|cell| cell.start_seconds)
+            .find(|start| start.is_finite() && *start != 0.0)
+            .unwrap_or(0.0);
+    }
+    let recent_error = saved
+        .get("recent_error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some((
+        QualityFileSnapshot {
+            path,
+            state,
+            recent_error,
+            fps,
+            start_seconds,
+            cells,
+        },
+        had_running,
+    ))
+}
+
+/// 解析新版 `evaluation` 对象；旧版仅配置文档（无 `evaluation`）返回 `None`。
+fn restored_snapshot_from_document(value: &serde_json::Value) -> Option<QualityRunSnapshot> {
+    let evaluation = value.get("evaluation")?.as_object()?;
+    let config_step = subsample_step_from_config(Some(value));
+    let saved_snapshot_step = evaluation
+        .get("frame_step")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|step| u32::try_from(step).ok())
+        .filter(|step| *step > 0);
+    let restore_default_step = saved_snapshot_step.unwrap_or(config_step);
+    let mut files = Vec::new();
+    let mut had_running = false;
+    if let Some(saved_files) = evaluation
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+    {
+        for saved_file in saved_files {
+            if let Some((file, was_running)) = restore_file(saved_file, restore_default_step) {
+                had_running |= was_running;
+                files.push(file);
+            }
+        }
+    }
+    let snapshot_frame_step = saved_snapshot_step
+        .or_else(|| {
+            files.iter().find_map(|file| {
+                let cell = &file.cells[metric_index(QualityMetric::Vmaf)];
+                (cell.frame_step > 0).then_some(cell.frame_step)
+            })
+        })
+        .unwrap_or(restore_default_step);
+    let saved_running = evaluation
+        .get("running")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let stale_running = saved_running || had_running;
+    let saved_cancelled = evaluation
+        .get("cancelled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let saved_finished = evaluation
+        .get("finished")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(!stale_running);
+    let text = |key: &str| -> String {
+        evaluation
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let actual_model = {
+        let top = text("actual_model");
+        if top.is_empty() {
+            files
+                .iter()
+                .find_map(|file| {
+                    file.cells
+                        .iter()
+                        .map(|cell| cell.actual_model.clone())
+                        .find(|model| !model.is_empty())
+                })
+                .unwrap_or_default()
+        } else {
+            top
+        }
+    };
+    let metrics = evaluation
+        .get("metrics")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|label| metric_from_key(label).map(|(_, metric)| metric))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let log = evaluation
+        .get("log")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let reference = text("reference");
+    let note = text("note");
+    let error = text("error");
+    if files.is_empty()
+        && !stale_running
+        && !saved_cancelled
+        && !saved_finished
+        && metrics.is_empty()
+        && log.is_empty()
+        && reference.is_empty()
+        && note.is_empty()
+        && error.is_empty()
+        && actual_model.is_empty()
+    {
+        return None;
+    }
+    Some(QualityRunSnapshot {
+        running: false,
+        finished: if stale_running { true } else { saved_finished },
+        cancelled: saved_cancelled || stale_running,
+        reference,
+        note,
+        actual_model,
+        frame_step: snapshot_frame_step,
+        metrics,
+        files,
+        log,
+        error,
+    })
+}
+
+fn mark_persisted_page_blocked(page: &mut QualityPageState, message: String) {
+    page.persist_blocked = true;
+    page.persist_error = Some(message.clone());
+    if !page.errors.contains(&message) {
+        page.errors.push(message);
+    }
+}
+
+/// 原子写页面状态：同目录唯一临时文件 + 改名替换；已有文件损坏时拒绝覆盖。
+fn write_quality_json_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_quality_json_atomic_with_rename(path, text, |temp, target| fs::rename(temp, target))
+}
+
+fn write_quality_json_atomic_with_rename(
+    path: &Path,
+    text: &str,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_QUALITY_WRITE.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("simulated transient write failure"));
+    }
+    let _guard = QUALITY_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(object)) => {
+                let invalid_version = object.get("version").is_some_and(|version| {
+                    version.as_u64().is_none_or(|v| v > QUALITY_PERSIST_VERSION)
+                });
+                let invalid_evaluation = object
+                    .get("evaluation")
+                    .is_some_and(|evaluation| !evaluation.is_object());
+                if invalid_version || invalid_evaluation {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "QualityPage.json 版本或结果结构无效，保留原文件",
+                    ));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "QualityPage.json 已损坏，保留原文件",
+                ));
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("QualityPage.json");
+    let sequence = QUALITY_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// 从磁盘恢复页面配置与整轮评测结果（新版返回恢复快照；旧版无结果返回 `None`）。
+fn load_persisted_page(app: &AppState, page: &mut QualityPageState) -> Option<QualityRunSnapshot> {
+    let path = persist_path(app);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let config = persisted_config_value(page);
+            page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
+            return None;
+        }
+        Err(error) => {
+            mark_persisted_page_blocked(
+                page,
+                format!("读取质量评测页面状态失败，已保留原文件并暂停自动保存：{error}"),
+            );
+            return None;
+        }
+    };
+    let value = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(value @ serde_json::Value::Object(_)) => value,
+        Ok(_) => {
+            mark_persisted_page_blocked(
+                page,
+                "质量评测页面状态文件损坏（顶层不是对象），已保留原文件并暂停自动保存。".to_owned(),
+            );
+            return None;
+        }
+        Err(error) => {
+            mark_persisted_page_blocked(
+                page,
+                format!(
+                    "质量评测页面状态文件损坏（JSON 无法解析：{error}），已保留原文件并暂停自动保存。"
+                ),
+            );
+            return None;
+        }
+    };
+    if let Some(version) = value.get("version") {
+        match version.as_u64() {
+            Some(version) if version <= QUALITY_PERSIST_VERSION => {}
+            Some(version) => {
+                mark_persisted_page_blocked(
+                    page,
+                    format!("质量评测页面状态版本较新（{version}），已保留原文件并暂停自动保存。"),
+                );
+                return None;
+            }
+            None => {
+                mark_persisted_page_blocked(
+                    page,
+                    "质量评测页面状态文件损坏（版本字段无效），已保留原文件并暂停自动保存。"
+                        .to_owned(),
+                );
+                return None;
+            }
+        }
+    }
+    if value
+        .get("evaluation")
+        .is_some_and(|evaluation| !evaluation.is_object())
+    {
+        mark_persisted_page_blocked(
+            page,
+            "质量评测页面状态文件损坏（结果字段不是对象），已保留原文件并暂停自动保存。".to_owned(),
+        );
+        return None;
+    }
     if let Some(text) = value.get("reference").and_then(serde_json::Value::as_str) {
         page.reference = text.to_owned();
     }
+    let had_candidates_config = value
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .is_some();
     if let Some(items) = value
         .get("candidates")
         .and_then(serde_json::Value::as_array)
@@ -973,51 +2042,110 @@ fn load_persisted_page(app: &AppState, page: &mut QualityPageState) {
     {
         page.chart_metric = (metric as usize).min(3);
     }
-}
-
-/// 序列化页面状态（配置部分）。
-fn persisted_page_json(page: &QualityPageState) -> String {
-    let selected_model = page.model_items.get(page.model_index);
-    let model = selected_model.map_or_else(
-        || serde_json::json!({"label": "AUTO", "cuda": false, "local": false}),
-        |item| {
-            serde_json::json!({
-                "label": if item.is_auto { "AUTO".to_owned() } else { item.model.label.clone() },
-                "cuda": item.use_cuda,
-                "local": item.is_local,
-            })
-        },
-    );
-    let local_models: Vec<String> = page
-        .local_models
-        .iter()
-        .map(|item| item.model.label.clone())
-        .collect();
-    serde_json::json!({
-        "reference": page.reference,
-        "candidates": page.candidates.iter().map(|candidate| candidate.path.clone()).collect::<Vec<_>>(),
-        "duration": page.duration,
-        "start": page.start,
-        "metric_flags": page.metric_flags,
-        "pool_index": page.pool_index,
-        "subsample_index": page.subsample_index,
-        "model": model,
-        "local_models": local_models,
-        "chart_metric": page.chart_metric,
-    })
-    .to_string()
-}
-
-/// 保存页面状态（内容变化时才写盘）。
-fn save_persisted_page(app: &AppState, page: &mut QualityPageState) {
-    let json = persisted_page_json(page);
-    if json == page.last_persisted {
-        return;
+    let mut restored = restored_snapshot_from_document(&value);
+    if let Some(snapshot) = &mut restored {
+        let mut candidate_paths: Vec<String> = page
+            .candidates
+            .iter()
+            .filter(|candidate| Path::new(&candidate.path).is_file())
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        // 有候选配置时用户列表是权威来源：磁盘里的旧结果不得把已移除候选加回来。
+        if !had_candidates_config {
+            for file in &snapshot.files {
+                if !candidate_paths.iter().any(|path| path == &file.path) {
+                    candidate_paths.push(file.path.clone());
+                }
+            }
+        }
+        page.candidates = candidate_paths
+            .iter()
+            .map(|path| QualityCandidateUi { path: path.clone() })
+            .collect();
+        // 恢复行顺序跟随候选列表（用户可能重排或新增尚未评测的候选）。
+        let mut ordered = Vec::with_capacity(snapshot.files.len());
+        for candidate in &page.candidates {
+            if let Some(position) = snapshot
+                .files
+                .iter()
+                .position(|file| file.path == candidate.path)
+                && !ordered
+                    .iter()
+                    .any(|file: &QualityFileSnapshot| file.path == candidate.path)
+            {
+                ordered.push(snapshot.files[position].clone());
+            }
+        }
+        snapshot.files = ordered;
+        if snapshot.metrics.is_empty() {
+            snapshot.metrics = page.selected_metrics();
+        }
+        if snapshot.actual_model.is_empty() {
+            snapshot.actual_model = snapshot
+                .files
+                .iter()
+                .find_map(|file| {
+                    file.cells
+                        .iter()
+                        .map(|cell| cell.actual_model.clone())
+                        .find(|model| !model.is_empty())
+                })
+                .unwrap_or_default();
+        }
+        if !snapshot.note.is_empty() {
+            page.model_note = snapshot.note.clone();
+        }
+        page.last_persisted = persisted_document_json(&persisted_config_value(page), snapshot);
+    } else {
+        let config = persisted_config_value(page);
+        page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
     }
-    if std::fs::create_dir_all(&app.data.root).is_ok()
-        && std::fs::write(persist_path(app), &json).is_ok()
-    {
-        page.last_persisted = json;
+    restored
+}
+
+/// UI 帧末保存入口：有宿主时统一交给实时协调器，持同一锁读取最新配置与快照。
+fn save_persisted_page(
+    app: &AppState,
+    page: &mut QualityPageState,
+    run_state: Option<&QualityRunState>,
+) -> bool {
+    if page.persist_blocked {
+        return false;
+    }
+    let config = persisted_config_value(page);
+    let result = if let Some(state) = run_state {
+        state.persist_page(&app.data.root, config)
+    } else {
+        let json = persisted_document_json(&config, &QualityRunSnapshot::default());
+        if json == page.last_persisted {
+            Ok(PersistResult {
+                changed: false,
+                json,
+            })
+        } else {
+            write_quality_json_atomic(&persist_path(app), &json).map(|()| PersistResult {
+                changed: true,
+                json,
+            })
+        }
+    };
+    match result {
+        Ok(outcome) => {
+            page.last_persisted = outcome.json;
+            page.persist_error = None;
+            outcome.changed
+        }
+        Err(error) => {
+            if error.kind() == io::ErrorKind::InvalidData {
+                mark_persisted_page_blocked(
+                    page,
+                    "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。".to_owned(),
+                );
+            } else {
+                page.persist_error = Some(format!("保存质量评测页面状态失败：{error}"));
+            }
+            false
+        }
     }
 }
 
@@ -1037,8 +2165,12 @@ fn keyboard_move_target(len: usize, from: usize, up: bool) -> Option<usize> {
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let theme = theme::current(ui.ctx());
 
+    let run_state = current_host().and_then(|host| host.quality_run_state());
     if !page.persist_loaded {
-        load_persisted_page(app, page);
+        let restored = load_persisted_page(app, page);
+        if let (Some(state), Some(snapshot)) = (&run_state, restored) {
+            let _ = state.restore_snapshot(snapshot);
+        }
         page.persist_loaded = true;
     }
     rebuild_models(page);
@@ -1070,11 +2202,15 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         }
     }
 
-    let run_state = host().and_then(|host| host.quality_run_state());
     let snapshot = run_state
         .as_ref()
         .map(|state| state.snapshot())
         .unwrap_or_default();
+    if let Some(state) = &run_state
+        && !page.persist_blocked
+    {
+        state.attach_persistence(&app.data.root, persisted_config_value(page));
+    }
     let running = snapshot.running;
     // 拖入文件/目录：与原视频路径为空时作为原视频，否则追加为对比文件
     //（目录展开为顶层文件；Wayland 部分合成器不提供跨应用拖放）。
@@ -1237,15 +2373,11 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
 
     // ---- 对比文件列表 ----
     super::flat_group(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            widgets::section_title(ui, "对比文件列表");
-            widgets::wrapped_label(
-                ui,
-                "这里放编码之后的文件，原文件放最顶上那个文本框",
-                theme.text_secondary,
-                theme.font_small,
-            );
-        });
+        widgets::inline_title_description(
+            ui,
+            "对比文件列表",
+            "这里放编码之后的文件，原文件放最顶上那个文本框",
+        );
         ui.add_space(4.0);
         let row_count = page.candidates.len();
         let row_height = theme.table_row_height;
@@ -1463,7 +2595,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             } else {
                 widgets::ButtonTone::Positive
             };
-            let start_enabled = host().is_some() && (running || !page.model_checking);
+            let start_enabled = current_host().is_some() && (running || !page.model_checking);
             let start = ui.add_enabled_ui(start_enabled, |ui| {
                 widgets::semantic_button(ui, start_label, start_tone, button_width)
             });
@@ -1557,7 +2689,8 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         render_chart_window(ui.ctx(), page, &snapshot, theme);
     }
     render_overwrite_prompt(ui.ctx(), page, &snapshot);
-    save_persisted_page(app, page);
+    // 帧末保存不使用本帧开头的旧 snapshot；协调器持锁读取实时状态与最新配置。
+    let _ = save_persisted_page(app, page, run_state.as_deref());
 }
 
 /// 模型胶囊颜色（V1/V0、4K、观看距离、HFR/HDR、CUDA）。
@@ -1781,7 +2914,7 @@ fn start_model_check(page: &mut QualityPageState) {
     if page.model_checking {
         return;
     }
-    let Some(host) = host() else {
+    let Some(host) = current_host() else {
         return;
     };
     match host.start_vmaf_model_check() {
@@ -1965,20 +3098,16 @@ fn render_model_selector(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.set_min_height(27.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(REFRESH_WIDTH + model_width + GAP, 27.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    egui::RichText::new("选择 VMAF 模型")
-                        .size(theme.font_body)
-                        .color(theme.text),
-                )
-                .on_hover_text(&model_tooltip);
-                widgets::info_icon(ui, &model_tooltip);
-            },
-        );
+        super::cell(ui, REFRESH_WIDTH + model_width + GAP, 27.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new("选择 VMAF 模型")
+                    .size(theme.font_body)
+                    .color(theme.text),
+            )
+            .on_hover_text(&model_tooltip);
+            widgets::info_icon(ui, &model_tooltip);
+        });
         super::cell(ui, SUBSAMPLE_WIDTH, 27.0, |ui| {
             ui.label(
                 egui::RichText::new("SubSample")
@@ -2098,7 +3227,7 @@ fn render_model_selector(
                     )
                     .on_hover_text("取消检查其他 VMAF 模型")
                     .clicked()
-                    && let Some(host) = host()
+                    && let Some(host) = current_host()
                 {
                     host.cancel_vmaf_model_check();
                 }
@@ -2145,7 +3274,7 @@ fn submit_prepared_run(
     preserve_existing: bool,
 ) {
     let commands = if preserve_existing {
-        let snapshot = host()
+        let snapshot = current_host()
             .and_then(|host| host.quality_run_state())
             .map(|state| state.snapshot())
             .unwrap_or_default();
@@ -2167,7 +3296,7 @@ fn submit_prepared_run(
         page.status = "选中的项目都已有成绩，无需重复评测".to_owned();
         return;
     }
-    let submitted = host()
+    let submitted = current_host()
         .map(|host| {
             host.submit_quality_run(prepared.job, commands, prepared.note, preserve_existing)
         })
@@ -2353,7 +3482,7 @@ fn start_quality_run(
                     .ok_or_else(|| "评测长度格式无效，可填写秒数、分:秒 或 时:分:秒".to_owned())?,
             ),
         };
-        let host = host().ok_or_else(|| "工具运行器不可用".to_owned())?;
+        let host = current_host().ok_or_else(|| "工具运行器不可用".to_owned())?;
         let reference_media = host
             .probe_media(Path::new(&reference))
             .map_err(|error| format!("读取原视频媒体信息失败：{error}"))?;
@@ -2953,7 +4082,10 @@ mod tests {
 
     use super::*;
 
+    use crate::pages::tools::{ToolNotifyLevel, ToolsHost};
+    use ffmpegfreeui_rs_core::probe::MediaInfo;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
 
     fn test_app() -> AppState {
         AppState::new(
@@ -3626,5 +4758,1431 @@ mod tests {
         assert_eq!(keyboard_move_target(3, 2, false), None, "末项不能再下移");
         assert_eq!(keyboard_move_target(0, 0, true), None);
         assert_eq!(keyboard_move_target(3, 9, false), None);
+    }
+
+    static QUALITY_TEST_ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn quality_test_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-{tag}-{}-{}",
+            std::process::id(),
+            QUALITY_TEST_ROOT_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("创建独立临时目录");
+        root
+    }
+
+    fn persist_test_app(root: &Path) -> AppState {
+        AppState::new(
+            DataPaths::from_root(root.to_path_buf()),
+            Settings::default(),
+        )
+    }
+
+    fn dummy_file(root: &Path, name: &str) -> String {
+        let path = root.join(name);
+        fs::write(&path, b"synthetic-quality-fixture").expect("写入合成占位文件");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn temp_entries(root: &Path) -> Vec<String> {
+        fs::read_dir(root)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn run_quality_frame(
+        ctx: &egui::Context,
+        app: &AppState,
+        page: &mut QualityPageState,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(848.0));
+                    render(app, ui, page);
+                });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    struct QualityTestHost {
+        run: Arc<QualityRunState>,
+    }
+
+    impl ToolsHost for QualityTestHost {
+        fn ffmpeg_display(&self) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn ffprobe_display(&self) -> String {
+            "ffprobe".to_owned()
+        }
+        fn capabilities(&self) -> Option<FfmpegCapabilities> {
+            None
+        }
+        fn vmaf_filter_help(&self) -> Option<String> {
+            None
+        }
+        fn probe_media(&self, _path: &Path) -> Result<MediaInfo, String> {
+            Err("测试宿主不探测媒体".to_owned())
+        }
+        fn submit_queue(&self, _request: crate::pages::tools::ToolRunRequest) {}
+        fn notify(&self, _level: ToolNotifyLevel, _text: String) {}
+        fn quality_run_state(&self) -> Option<Arc<QualityRunState>> {
+            Some(Arc::clone(&self.run))
+        }
+    }
+
+    struct TestHostGuard;
+
+    impl Drop for TestHostGuard {
+        fn drop(&mut self) {
+            TEST_HOST.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    fn install_quality_test_host(run: &Arc<QualityRunState>) -> TestHostGuard {
+        let host: Arc<dyn ToolsHost> = Arc::new(QualityTestHost {
+            run: Arc::clone(run),
+        });
+        TEST_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+        TestHostGuard
+    }
+
+    fn collect_text_geometries(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_rect_geometries(output: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn persisted_results_roundtrip_includes_frames_failures_and_models() {
+        let root = quality_test_root("roundtrip");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let good_path = dummy_file(&root, "good.mkv");
+        let fail_path = dummy_file(&root, "fail.mkv");
+        let cancel_path = dummy_file(&root, "cancel.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: good_path.clone(),
+                },
+                QualityCandidateUi {
+                    path: fail_path.clone(),
+                },
+                QualityCandidateUi {
+                    path: cancel_path.clone(),
+                },
+            ],
+            duration: "00:01:30".to_owned(),
+            start: "2".to_owned(),
+            metric_flags: [true, false, true, true],
+            pool_index: 1,
+            subsample_index: 3,
+            model_items: build_vmaf_model_items(&["vmaf_v1.0.16_3d0h".to_owned()], false),
+            model_index: 1,
+            local_models: vec![VmafModelItem::local("/models/custom.json")],
+            chart_metric: 2,
+            ..QualityPageState::default()
+        };
+        let mut good_cells: [QualityCellSnapshot; 4] = Default::default();
+        good_cells[0] = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(42.125),
+            frames: vec![(0, 42.0), (2, 43.0)],
+            processed_frames: 3,
+            fps: 30.0,
+            start_seconds: 2.5,
+            frame_step: 1,
+            ..QualityCellSnapshot::default()
+        };
+        good_cells[2] = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(94.5),
+            frames: vec![(0, 93.25), (5, 94.75)],
+            processed_frames: 10,
+            model_note: "libvmaf 3.0.0".to_owned(),
+            actual_model: "vmaf_v1.0.16_3d0h".to_owned(),
+            fps: 30.0,
+            start_seconds: 2.5,
+            frame_step: 5,
+            ..QualityCellSnapshot::default()
+        };
+        good_cells[3] = QualityCellSnapshot {
+            state: QualityCellState::Failed,
+            error: "xpsnr 解码失败".to_owned(),
+            ..QualityCellSnapshot::default()
+        };
+        let mut fail_cells: [QualityCellSnapshot; 4] = Default::default();
+        fail_cells[0] = QualityCellSnapshot {
+            state: QualityCellState::Failed,
+            error: "解码失败".to_owned(),
+            ..QualityCellSnapshot::default()
+        };
+        fail_cells[2] = QualityCellSnapshot {
+            state: QualityCellState::Failed,
+            error: ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR.to_owned(),
+            ..QualityCellSnapshot::default()
+        };
+        let mut cancel_cells: [QualityCellSnapshot; 4] = Default::default();
+        cancel_cells[0] = QualityCellSnapshot {
+            state: QualityCellState::Cancelled,
+            ..QualityCellSnapshot::default()
+        };
+        let note = "AUTO → V1 · 3H（vmaf_v1.0.16_3d0h）";
+        let snapshot = QualityRunSnapshot {
+            running: false,
+            finished: true,
+            cancelled: false,
+            reference: reference.clone(),
+            note: note.to_owned(),
+            actual_model: "vmaf_v1.0.16_3d0h".to_owned(),
+            frame_step: 5,
+            metrics: vec![
+                QualityMetric::Psnr,
+                QualityMetric::Vmaf,
+                QualityMetric::Xpsnr,
+            ],
+            files: vec![
+                QualityFileSnapshot {
+                    path: good_path.clone(),
+                    state: QualityCellState::Done,
+                    recent_error: "xpsnr 解码失败".to_owned(),
+                    fps: 30.0,
+                    start_seconds: 2.5,
+                    cells: good_cells,
+                },
+                QualityFileSnapshot {
+                    path: fail_path.clone(),
+                    state: QualityCellState::Failed,
+                    recent_error: "解码失败".to_owned(),
+                    fps: 24.0,
+                    start_seconds: 1.0,
+                    cells: fail_cells,
+                },
+                QualityFileSnapshot {
+                    path: cancel_path.clone(),
+                    state: QualityCellState::Cancelled,
+                    fps: 25.0,
+                    start_seconds: 0.5,
+                    cells: cancel_cells,
+                    ..QualityFileSnapshot::default()
+                },
+            ],
+            log: vec![
+                "评测项目：PSNR, VMAF, XPSNR".to_owned(),
+                "评测已取消".to_owned(),
+            ],
+            error: String::new(),
+        };
+        let save_state = QualityRunState::new();
+        assert!(save_state.restore_snapshot(snapshot.clone()));
+        assert!(save_persisted_page(&app, &mut page, Some(&save_state)));
+        let saved_text = fs::read_to_string(persist_path(&app)).expect("读取页面状态");
+        assert_eq!(saved_text, page.last_persisted);
+        let doc: serde_json::Value = serde_json::from_str(&saved_text).expect("解析页面状态");
+        assert_eq!(doc["version"], serde_json::json!(2));
+        assert_eq!(doc["evaluation"]["note"], serde_json::json!(note));
+        assert_eq!(
+            doc["evaluation"]["actual_model"],
+            serde_json::json!("vmaf_v1.0.16_3d0h")
+        );
+        assert_eq!(doc["evaluation"]["frame_step"], serde_json::json!(5));
+        let saved_vmaf = &doc["evaluation"]["files"][0]["results"]["VMAF"];
+        assert_eq!(saved_vmaf["status"], serde_json::json!("done"));
+        assert_eq!(saved_vmaf["summary"], serde_json::json!(94.5));
+        assert_eq!(saved_vmaf["frames"], serde_json::json!([93.25, 94.75]));
+        assert_eq!(saved_vmaf["frame_numbers"], serde_json::json!([0, 5]));
+        assert_eq!(saved_vmaf["frame_step"], serde_json::json!(5));
+        assert_eq!(saved_vmaf["processed_frames"], serde_json::json!(10));
+        assert_eq!(saved_vmaf["fps"], serde_json::json!(30.0));
+        assert_eq!(saved_vmaf["start_seconds"], serde_json::json!(2.5));
+        assert_eq!(saved_vmaf["model_note"], serde_json::json!("libvmaf 3.0.0"));
+        let saved_failed = &doc["evaluation"]["files"][1]["results"]["PSNR"];
+        assert_eq!(saved_failed["status"], serde_json::json!("failed"));
+        assert_eq!(saved_failed["success"], serde_json::json!(false));
+        assert_eq!(saved_failed["summary"], serde_json::json!(0.0));
+        assert_eq!(saved_failed["error"], serde_json::json!("解码失败"));
+
+        let reload_app = persist_test_app(&root);
+        let mut reload_page = QualityPageState::default();
+        let restored = load_persisted_page(&reload_app, &mut reload_page).expect("应恢复新版结果");
+        assert_eq!(reload_page.reference, reference);
+        assert_eq!(reload_page.duration, "00:01:30");
+        assert_eq!(reload_page.start, "2");
+        assert_eq!(reload_page.metric_flags, [true, false, true, true]);
+        assert_eq!(reload_page.pool_index, 1);
+        assert_eq!(reload_page.subsample_index, 3);
+        assert_eq!(reload_page.chart_metric, 2);
+        assert_eq!(
+            reload_page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![good_path.as_str(), fail_path.as_str(), cancel_path.as_str()]
+        );
+        assert_eq!(
+            reload_page.pending_model,
+            Some(("vmaf_v1.0.16_3d0h".to_owned(), false, false))
+        );
+        assert_eq!(
+            reload_page
+                .local_models
+                .iter()
+                .map(|item| item.model.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/models/custom.json"]
+        );
+        assert_eq!(reload_page.model_note, note);
+        assert!(restored.finished);
+        assert!(!restored.cancelled);
+        assert!(!restored.running);
+        assert_eq!(restored.note, note);
+        assert_eq!(restored.actual_model, "vmaf_v1.0.16_3d0h");
+        assert_eq!(restored.frame_step, 5);
+        assert!(restored.error.is_empty());
+        assert_eq!(restored.log.len(), 2);
+        assert_eq!(restored.files.len(), 3);
+        let good = &restored.files[0];
+        assert_eq!(good.path, good_path);
+        assert_eq!(good.state, QualityCellState::Done);
+        assert_eq!(good.recent_error, "xpsnr 解码失败");
+        assert_eq!(good.fps, 30.0);
+        assert_eq!(good.start_seconds, 2.5);
+        assert_eq!(good.cells[0].state, QualityCellState::Done);
+        assert_eq!(good.cells[0].summary, Some(42.125));
+        assert_eq!(good.cells[0].frames, vec![(0, 42.0), (2, 43.0)]);
+        assert_eq!(good.cells[0].processed_frames, 3);
+        assert_eq!(good.cells[1].state, QualityCellState::Waiting);
+        assert_eq!(good.cells[2].summary, Some(94.5));
+        assert_eq!(good.cells[2].frames, vec![(0, 93.25), (5, 94.75)]);
+        assert_eq!(good.cells[2].frame_step, 5);
+        assert_eq!(good.cells[2].actual_model, "vmaf_v1.0.16_3d0h");
+        assert_eq!(good.cells[2].model_note, "libvmaf 3.0.0");
+        assert_eq!(good.cells[2].processed_frames, 10);
+        assert_eq!(good.cells[3].state, QualityCellState::Failed);
+        assert_eq!(good.cells[3].summary, None);
+        assert_eq!(good.cells[3].error, "xpsnr 解码失败");
+        let failed = &restored.files[1];
+        assert_eq!(failed.state, QualityCellState::Failed);
+        assert_eq!(failed.recent_error, "解码失败");
+        assert_eq!(failed.cells[0].summary, None);
+        assert_eq!(failed.cells[0].error, "解码失败");
+        assert_eq!(
+            failed.cells[2].error,
+            ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR
+        );
+        let cancelled = &restored.files[2];
+        assert_eq!(cancelled.state, QualityCellState::Cancelled);
+        assert_eq!(cancelled.cells[0].state, QualityCellState::Cancelled);
+        assert_eq!(cancelled.cells[0].summary, None);
+        let new_run = QualityRunState::new();
+        assert!(new_run.restore_snapshot(restored));
+        let restored_snapshot = new_run.snapshot();
+        assert_eq!(restored_snapshot.files[0].cells[0].summary, Some(42.125));
+        assert_eq!(
+            restored_snapshot.files[0].cells[2].frames,
+            vec![(0, 93.25), (5, 94.75)]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_config_only_json_keeps_config_and_starts_waiting() {
+        let root = quality_test_root("old-config");
+        fs::write(
+            root.join("QualityPage.json"),
+            serde_json::json!({
+                "reference": "/old/ref.mkv",
+                "candidates": ["/old/a.mkv"],
+                "duration": "10",
+                "start": "1",
+                "metric_flags": [true, false, true, false],
+                "pool_index": 2,
+                "subsample_index": 4,
+                "model": {"label": "AUTO", "cuda": false, "local": false},
+                "local_models": [],
+                "chart_metric": 1
+            })
+            .to_string(),
+        )
+        .expect("写旧版仅配置 JSON");
+        let app = persist_test_app(&root);
+        let mut page = QualityPageState::default();
+        let restored = load_persisted_page(&app, &mut page);
+        assert!(restored.is_none(), "旧版无 evaluation 应保持默认未评测");
+        assert_eq!(page.reference, "/old/ref.mkv");
+        assert_eq!(page.candidates[0].path, "/old/a.mkv");
+        assert_eq!(page.duration, "10");
+        assert_eq!(page.start, "1");
+        assert_eq!(page.metric_flags, [true, false, true, false]);
+        assert_eq!(page.pool_index, 2);
+        assert_eq!(page.subsample_index, 4);
+        assert_eq!(page.chart_metric, 1);
+        assert_eq!(page.pending_model, Some(("AUTO".to_owned(), false, false)));
+        assert!(!page.persist_blocked);
+        let state = QualityRunState::new();
+        let snapshot = state.snapshot();
+        assert!(snapshot.files.is_empty());
+        assert!(!snapshot.finished);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn running_state_left_on_disk_restores_as_cancelled() {
+        let root = quality_test_root("stale-running");
+        let app = persist_test_app(&root);
+        let candidate = dummy_file(&root, "candidate.mkv");
+        let page = QualityPageState {
+            reference: dummy_file(&root, "ref.mkv"),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &page.reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            "手动模型：vmaf_v1.0.16_3d0h",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取自动保存"))
+                .expect("解析自动保存");
+        assert_eq!(saved["evaluation"]["running"], serde_json::json!(true));
+        assert_eq!(
+            saved["evaluation"]["files"][0]["results"]["PSNR"]["status"],
+            serde_json::json!("running")
+        );
+        let reload_app = persist_test_app(&root);
+        let mut reload_page = QualityPageState::default();
+        let restored = load_persisted_page(&reload_app, &mut reload_page).expect("应恢复");
+        assert!(restored.finished);
+        assert!(restored.cancelled);
+        assert!(!restored.running);
+        assert_eq!(restored.files[0].state, QualityCellState::Cancelled);
+        assert_eq!(
+            restored.files[0].cells[0].state,
+            QualityCellState::Cancelled
+        );
+        assert_eq!(restored.files[0].cells[0].summary, None);
+        assert_eq!(restored.actual_model, "vmaf_v1.0.16_3d0h");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_files_are_skipped_and_candidate_order_is_preserved() {
+        let root = quality_test_root("missing-reorder");
+        let app = persist_test_app(&root);
+        let path_a = dummy_file(&root, "a.mkv");
+        let path_b = dummy_file(&root, "b.mkv");
+        let path_c = dummy_file(&root, "c.mkv");
+        let path_d = dummy_file(&root, "d.mkv");
+        let mut page = QualityPageState {
+            candidates: vec![
+                QualityCandidateUi {
+                    path: path_b.clone(),
+                },
+                QualityCandidateUi {
+                    path: path_c.clone(),
+                },
+                QualityCandidateUi {
+                    path: path_a.clone(),
+                },
+                QualityCandidateUi {
+                    path: path_d.clone(),
+                },
+            ],
+            ..QualityPageState::default()
+        };
+        let make_file = |path: &str, value: f64| {
+            let mut cells: [QualityCellSnapshot; 4] = Default::default();
+            cells[0] = QualityCellSnapshot {
+                state: QualityCellState::Done,
+                summary: Some(value),
+                frames: vec![(0, value)],
+                ..QualityCellSnapshot::default()
+            };
+            QualityFileSnapshot {
+                path: path.to_owned(),
+                state: QualityCellState::Done,
+                cells,
+                ..QualityFileSnapshot::default()
+            }
+        };
+        let snapshot = QualityRunSnapshot {
+            finished: true,
+            metrics: vec![QualityMetric::Psnr],
+            files: vec![make_file(&path_a, 11.0), make_file(&path_b, 22.0)],
+            ..QualityRunSnapshot::default()
+        };
+        let save_state = QualityRunState::new();
+        assert!(save_state.restore_snapshot(snapshot.clone()));
+        assert!(save_persisted_page(&app, &mut page, Some(&save_state)));
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读状态"))
+                .expect("解析状态");
+        assert_eq!(
+            doc["evaluation"]["files"]
+                .as_array()
+                .expect("结果列表")
+                .iter()
+                .map(|file| file["path"].as_str().expect("路径"))
+                .collect::<Vec<_>>(),
+            vec![path_b.as_str(), path_a.as_str()],
+            "结果应按当前候选顺序保存"
+        );
+        let reload_app = persist_test_app(&root);
+        let mut reload_page = QualityPageState::default();
+        let restored = load_persisted_page(&reload_app, &mut reload_page).expect("应恢复");
+        assert_eq!(
+            reload_page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                path_b.as_str(),
+                path_c.as_str(),
+                path_a.as_str(),
+                path_d.as_str()
+            ]
+        );
+        assert_eq!(restored.files.len(), 2);
+        assert_eq!(restored.files[0].path, path_b);
+        assert_eq!(restored.files[0].cells[0].summary, Some(22.0));
+        assert_eq!(restored.files[1].path, path_a);
+        assert_eq!(restored.files[1].cells[0].summary, Some(11.0));
+
+        fs::remove_file(&path_a).expect("删除合成临时文件 a");
+        let mut second_page = QualityPageState::default();
+        let second = load_persisted_page(&reload_app, &mut second_page).expect("再次恢复");
+        assert_eq!(
+            second_page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![path_b.as_str(), path_c.as_str(), path_d.as_str()]
+        );
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(second.files[0].path, path_b);
+        assert_eq!(second.files[0].cells[0].summary, Some(22.0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_quality_file_is_preserved_and_blocks_overwrite() {
+        for (index, bytes) in [
+            &b"{ broken json"[..],
+            &b"[]"[..],
+            &[0xff, 0xfe, 0xfd][..],
+            &b"{\"version\":99}"[..],
+            &b"{\"version\":2,\"evaluation\":[]}"[..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = quality_test_root(&format!("corrupt-{index}"));
+            let path = root.join("QualityPage.json");
+            fs::write(&path, bytes).expect("写损坏文件");
+            let app = persist_test_app(&root);
+            let mut page = QualityPageState::default();
+            assert!(load_persisted_page(&app, &mut page).is_none());
+            assert!(page.persist_blocked);
+            assert!(page.persist_error.is_some());
+            assert!(!page.errors.is_empty());
+            page.reference = "changed".to_owned();
+            page.duration = "30".to_owned();
+            assert!(!save_persisted_page(&app, &mut page, None));
+            assert_eq!(fs::read(&path).expect("读原损坏文件"), bytes);
+            assert!(temp_entries(&root).is_empty());
+            let error = write_quality_json_atomic(&path, "{\"version\":2}")
+                .expect_err("原子写自身也必须拒绝覆盖损坏文件");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&path).expect("再次读原损坏文件"), bytes);
+            assert!(temp_entries(&root).is_empty());
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn page_save_is_change_only_and_leaves_no_temp_files() {
+        let root = quality_test_root("change-only");
+        let app = persist_test_app(&root);
+        let mut page = QualityPageState::default();
+        assert!(load_persisted_page(&app, &mut page).is_none());
+        let path = persist_path(&app);
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        assert!(!save_persisted_page(&app, &mut page, Some(&state)));
+        assert!(!path.exists(), "默认配置未变化时不应创建写盘");
+        page.candidates.push(QualityCandidateUi {
+            path: dummy_file(&root, "candidate.mkv"),
+        });
+        assert!(save_persisted_page(&app, &mut page, Some(&state)));
+        let first = fs::read(&path).expect("读取首次保存");
+        assert!(temp_entries(&root).is_empty());
+        assert!(!save_persisted_page(&app, &mut page, Some(&state)));
+        assert_eq!(fs::read(&path).expect("读取再次保存"), first);
+        page.duration = "15".to_owned();
+        assert!(save_persisted_page(&app, &mut page, Some(&state)));
+        let second = fs::read(&path).expect("读取更改后保存");
+        assert_ne!(first, second);
+        assert!(temp_entries(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_rename_failure_keeps_old_file_and_cleans_temp() {
+        let root = quality_test_root("atomic-rename-failure");
+        let path = root.join("QualityPage.json");
+        let old = "{\"version\":2,\"reference\":\"old\"}";
+        fs::write(&path, old).expect("写旧状态文件");
+        let error = write_quality_json_atomic_with_rename(
+            &path,
+            "{\"version\":2,\"reference\":\"new\"}",
+            |_temp, _target| Err(io::Error::other("simulated rename failure")),
+        )
+        .expect_err("改名失败应返回错误");
+        assert_eq!(error.to_string(), "simulated rename failure");
+        assert_eq!(
+            fs::read_to_string(&path).expect("读取旧状态文件"),
+            old,
+            "改名失败时必须保留旧文件"
+        );
+        assert!(temp_entries(&root).is_empty(), "失败后不得残留临时文件");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transient_write_failure_keeps_fingerprint_dirty_and_retries_full_document() {
+        let root = quality_test_root("transient-write-failure");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "candidate.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "手动模型：vmaf_v1.0.16_3d0h",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        let path = persist_path(&app);
+        let before_failure = fs::read(&path).expect("读取运行中旧文件");
+        TEST_FAIL_NEXT_QUALITY_WRITE.with(|flag| flag.set(true));
+        state.finish_metric(
+            &candidate,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(45.5),
+                frames: vec![(0, 45.0), (1, 46.0)],
+                model_note: None,
+            },
+        );
+        assert_eq!(
+            fs::read(&path).expect("瞬时失败后旧文件"),
+            before_failure,
+            "瞬时失败不得破坏旧文件"
+        );
+        assert_eq!(state.snapshot().files[0].cells[0].summary, Some(45.5));
+        assert!(save_persisted_page(&app, &mut page, Some(&state)));
+        let recovered_text = fs::read_to_string(&path).expect("读取重试成功文档");
+        let recovered: serde_json::Value =
+            serde_json::from_str(&recovered_text).expect("解析重试成功文档");
+        assert_eq!(
+            recovered["evaluation"]["files"][0]["results"]["PSNR"]["status"],
+            serde_json::json!("done")
+        );
+        assert_eq!(
+            recovered["evaluation"]["files"][0]["results"]["PSNR"]["summary"],
+            serde_json::json!(45.5)
+        );
+        assert_eq!(
+            recovered["evaluation"]["files"][0]["results"]["PSNR"]["frames"],
+            serde_json::json!([45.0, 46.0])
+        );
+        assert_eq!(
+            recovered_text,
+            persisted_document_json(&persisted_config_value(&page), &state.snapshot()),
+            "恢复后的文档必须与实时状态完整一致"
+        );
+
+        state.finish(false, None);
+        let previous_text = fs::read_to_string(&path).expect("读取结束后文件");
+        page.duration = "20".to_owned();
+        let previous_fingerprint = page.last_persisted.clone();
+        TEST_FAIL_NEXT_QUALITY_WRITE.with(|flag| flag.set(true));
+        assert!(!save_persisted_page(&app, &mut page, Some(&state)));
+        assert_eq!(
+            fs::read_to_string(&path).expect("配置写入失败后旧文件"),
+            previous_text
+        );
+        assert_eq!(
+            page.last_persisted, previous_fingerprint,
+            "失败时不得提前更新页面指纹"
+        );
+        assert!(page.persist_error.is_some());
+        assert!(
+            save_persisted_page(&app, &mut page, Some(&state)),
+            "下一次 render 机会必须重试配置写入"
+        );
+        let recovered_config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("读取重试配置"))
+                .expect("解析重试配置");
+        assert_eq!(recovered_config["duration"], serde_json::json!("20"));
+        assert_eq!(page.last_persisted, recovered_config.to_string());
+        assert!(page.persist_error.is_none());
+        assert!(temp_entries(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_coordinator_ignores_old_frame_snapshot_and_removed_candidate_stays_gone() {
+        let root = quality_test_root("live-coordinator");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let path_a = dummy_file(&root, "a.mkv");
+        let path_b = dummy_file(&root, "b.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: path_a.clone(),
+                },
+                QualityCandidateUi {
+                    path: path_b.clone(),
+                },
+            ],
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &reference,
+            &[path_a.clone(), path_b.clone()],
+            &[QualityMetric::Psnr, QualityMetric::Ssim],
+            "手动模型：vmaf_v1.0.16_3d0h",
+        );
+        state.begin_file(&path_a);
+        state.begin_metric(&path_a, QualityMetric::Psnr);
+        state.finish_metric(
+            &path_a,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(40.0),
+                frames: vec![(0, 40.0)],
+                model_note: None,
+            },
+        );
+        state.begin_metric(&path_a, QualityMetric::Ssim);
+        let old_frame_snapshot = state.snapshot();
+        assert_eq!(
+            old_frame_snapshot.files[0].cells[1].state,
+            QualityCellState::Running
+        );
+        state.finish_metric(
+            &path_a,
+            QualityMetric::Ssim,
+            &QualityResult {
+                summary: Some(0.95),
+                frames: vec![(0, 0.95)],
+                model_note: None,
+            },
+        );
+        state.begin_file(&path_b);
+        state.begin_metric(&path_b, QualityMetric::Psnr);
+        state.finish_metric(
+            &path_b,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(30.0),
+                frames: vec![(0, 30.0)],
+                model_note: None,
+            },
+        );
+        state.finish(false, None);
+        let _ = save_persisted_page(&app, &mut page, Some(&state));
+        let document: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取保存"))
+                .expect("解析保存");
+        let files = document["evaluation"]["files"]
+            .as_array()
+            .expect("结果列表");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], serde_json::json!(path_a));
+        assert_eq!(
+            files[0]["results"]["SSIM"]["status"],
+            serde_json::json!("done")
+        );
+        assert_eq!(
+            files[0]["results"]["SSIM"]["summary"],
+            serde_json::json!(0.95)
+        );
+        assert_eq!(files[1]["path"], serde_json::json!(path_b));
+        assert_eq!(
+            files[1]["results"]["PSNR"]["summary"],
+            serde_json::json!(30.0)
+        );
+        assert_eq!(document["evaluation"]["finished"], serde_json::json!(true));
+
+        page.candidates.retain(|candidate| candidate.path != path_b);
+        state.remove_file(&path_b);
+        let after_remove = fs::read_to_string(persist_path(&app)).expect("读取移除后自动保存");
+        assert!(
+            !after_remove.contains(&path_b),
+            "状态迁移自动保存也不得让已移除候选回魂：{after_remove}"
+        );
+        let _ = save_persisted_page(&app, &mut page, Some(&state));
+        let final_document: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取最终保存"))
+                .expect("解析最终保存");
+        assert_eq!(
+            final_document["candidates"],
+            serde_json::json!([path_a.clone()])
+        );
+        assert_eq!(
+            final_document["evaluation"]["files"]
+                .as_array()
+                .expect("结果列表")
+                .len(),
+            1
+        );
+        assert_eq!(old_frame_snapshot.files.len(), 2);
+        let mut reload_page = QualityPageState::default();
+        let restored = load_persisted_page(&app, &mut reload_page).expect("重启恢复");
+        assert_eq!(
+            reload_page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![path_a.as_str()]
+        );
+        assert_eq!(restored.files.len(), 1);
+        assert_eq!(restored.files[0].path, path_a);
+
+        // 即使旧版/异常文档在结果数组里多出一条已被移出候选列表的文件，也不能借恢复回魂。
+        let mut stray = final_document;
+        let mut stray_entry = stray["evaluation"]["files"][0].clone();
+        stray_entry["path"] = serde_json::json!(path_b);
+        stray["evaluation"]["files"]
+            .as_array_mut()
+            .expect("结果列表")
+            .push(stray_entry);
+        fs::write(persist_path(&app), stray.to_string()).expect("写入带旧结果的异常文档");
+        let mut stray_page = QualityPageState::default();
+        let stray_restored = load_persisted_page(&app, &mut stray_page).expect("恢复异常文档");
+        assert_eq!(
+            stray_page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![path_a.as_str()]
+        );
+        assert_eq!(stray_restored.files.len(), 1);
+        assert_eq!(stray_restored.files[0].path, path_a);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_backend_and_ui_saves_converge_to_live_snapshot() {
+        let root = quality_test_root("concurrent-saves");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let path_a = dummy_file(&root, "a.mkv");
+        let path_b = dummy_file(&root, "b.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: path_a.clone(),
+                },
+                QualityCandidateUi {
+                    path: path_b.clone(),
+                },
+            ],
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let background_state = Arc::clone(&state);
+        let background_barrier = Arc::clone(&barrier);
+        let background_reference = reference.clone();
+        let background_a = path_a.clone();
+        let background_b = path_b.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                background_barrier.wait();
+                for round in 0..8u32 {
+                    background_state.begin(
+                        &background_reference,
+                        &[background_a.clone(), background_b.clone()],
+                        &[QualityMetric::Psnr, QualityMetric::Ssim],
+                        "手动模型：vmaf_v1.0.16_3d0h",
+                    );
+                    background_state.begin_file(&background_a);
+                    background_state.begin_metric(&background_a, QualityMetric::Psnr);
+                    background_state.finish_metric(
+                        &background_a,
+                        QualityMetric::Psnr,
+                        &QualityResult {
+                            summary: Some(40.0 + f64::from(round)),
+                            frames: vec![(0, 40.0), (1, 41.0)],
+                            model_note: None,
+                        },
+                    );
+                    background_state.begin_metric(&background_a, QualityMetric::Ssim);
+                    background_state.finish_metric(
+                        &background_a,
+                        QualityMetric::Ssim,
+                        &QualityResult {
+                            summary: Some(0.96),
+                            frames: vec![(0, 0.96)],
+                            model_note: None,
+                        },
+                    );
+                    background_state.finish_file(&background_a);
+                    background_state.begin_file(&background_b);
+                    background_state.begin_metric(&background_b, QualityMetric::Psnr);
+                    background_state.finish_metric(
+                        &background_b,
+                        QualityMetric::Psnr,
+                        &QualityResult {
+                            summary: Some(30.0 + f64::from(round)),
+                            frames: vec![(0, 30.0)],
+                            model_note: None,
+                        },
+                    );
+                    background_state.finish_file(&background_b);
+                    background_state.finish(false, None);
+                }
+            });
+            barrier.wait();
+            for _ in 0..160 {
+                let _ = save_persisted_page(&app, &mut page, Some(&state));
+                std::thread::yield_now();
+            }
+        });
+        let live = state.snapshot();
+        assert!(live.finished);
+        assert!(!live.running);
+        assert_eq!(live.files[0].cells[0].summary, Some(47.0));
+        assert_eq!(live.files[1].cells[0].summary, Some(37.0));
+        let disk = fs::read_to_string(persist_path(&app)).expect("读取并发后文件");
+        assert_eq!(
+            disk,
+            persisted_document_json(&persisted_config_value(&page), &live),
+            "并发保存结束后磁盘必须等于协调器内的最新实时状态"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&disk).expect("解析并发后文件");
+        assert_eq!(
+            doc["evaluation"]["files"][0]["results"]["PSNR"]["summary"],
+            serde_json::json!(47.0)
+        );
+        assert!(temp_entries(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_snapshot_refuses_running_state_during_first_page_load() {
+        let root = quality_test_root("restore-running");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "live-ref.mkv");
+        let candidate = dummy_file(&root, "live.mkv");
+        let page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "手动模型：vmaf_v1.0.16_3d0h",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        state.finish_metric(
+            &candidate,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(55.0),
+                frames: vec![(0, 54.0), (1, 55.0)],
+                model_note: None,
+            },
+        );
+        let live_before = state.snapshot();
+        assert!(live_before.running);
+        assert!(!state.restore_snapshot(QualityRunSnapshot {
+            finished: true,
+            reference: "stale-ref.mkv".to_owned(),
+            note: "stale".to_owned(),
+            ..QualityRunSnapshot::default()
+        }));
+        let live_after_reject = state.snapshot();
+        assert!(live_after_reject.running);
+        assert_eq!(live_after_reject.reference, reference);
+        assert_eq!(live_after_reject.files[0].cells[0].summary, Some(55.0));
+
+        let before_render: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取运行中文件"))
+                .expect("解析运行中文件");
+        assert_eq!(
+            before_render["evaluation"]["running"],
+            serde_json::json!(true)
+        );
+        let _guard = install_quality_test_host(&state);
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let mut first_load_page = QualityPageState::default();
+        let _ = run_quality_frame(&ctx, &app, &mut first_load_page, egui::vec2(1200.0, 700.0));
+        let live_after_load = state.snapshot();
+        assert!(
+            live_after_load.running,
+            "首次加载旧页面状态不得吞掉正在运行的宿主状态"
+        );
+        assert!(!live_after_load.cancelled);
+        assert_eq!(live_after_load.reference, reference);
+        assert_eq!(live_after_load.files.len(), 1);
+        assert_eq!(live_after_load.files[0].cells[0].summary, Some(55.0));
+        let after_render: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(persist_path(&app)).expect("读取首次加载后文件"),
+        )
+        .expect("解析首次加载后文件");
+        assert_eq!(
+            after_render["evaluation"]["running"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            after_render["evaluation"]["files"][0]["results"]["PSNR"]["summary"],
+            serde_json::json!(55.0)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vmaf_single_frame_keeps_startup_subsample_step_after_config_change_and_restart() {
+        let root = quality_test_root("vmaf-step");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "single-frame.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            subsample_index: 3, // SUBSAMPLE_OPTIONS[3] == "5"
+            ..QualityPageState::default()
+        };
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Vmaf],
+            "AUTO → V1 · 3H（vmaf_v1.0.16_3d0h）",
+        );
+        let started = state.snapshot();
+        assert_eq!(started.frame_step, 5);
+        assert_eq!(
+            started.files[0].cells[metric_index(QualityMetric::Vmaf)].frame_step,
+            5
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Vmaf);
+        state.finish_metric(
+            &candidate,
+            QualityMetric::Vmaf,
+            &QualityResult {
+                summary: Some(96.0),
+                frames: vec![(0, 96.0)],
+                model_note: Some("libvmaf 3.0.0".to_owned()),
+            },
+        );
+        state.finish(false, None);
+        assert_eq!(state.snapshot().frame_step, 5);
+        page.subsample_index = 0; // 改为 "1" 后保存，历史结果仍须保留启动时的 5
+        let _ = save_persisted_page(&app, &mut page, Some(&state));
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取步长文档"))
+                .expect("解析步长文档");
+        assert_eq!(doc["subsample_index"], serde_json::json!(0));
+        assert_eq!(doc["evaluation"]["frame_step"], serde_json::json!(5));
+        let saved_vmaf = &doc["evaluation"]["files"][0]["results"]["VMAF"];
+        assert_eq!(saved_vmaf["frame_step"], serde_json::json!(5));
+        assert_eq!(saved_vmaf["frames"], serde_json::json!([96.0]));
+        assert_eq!(saved_vmaf["frame_numbers"], serde_json::json!([0]));
+
+        let mut reload_page = QualityPageState::default();
+        let restored = load_persisted_page(&app, &mut reload_page).expect("重启恢复单帧 VMAF");
+        assert_eq!(reload_page.subsample_index, 0);
+        assert_eq!(restored.frame_step, 5);
+        let cell = &restored.files[0].cells[metric_index(QualityMetric::Vmaf)];
+        assert_eq!(cell.frame_step, 5);
+        assert_eq!(cell.frames, vec![(0, 96.0)]);
+        assert_eq!(cell.summary, Some(96.0));
+
+        // 兼容评审前保存的 v2 文档：evaluation 无顶层 frame_step，但指标 cell 已有 frame_step。
+        let mut legacy = doc;
+        legacy["evaluation"]
+            .as_object_mut()
+            .expect("evaluation 对象")
+            .remove("frame_step");
+        fs::write(persist_path(&app), legacy.to_string()).expect("写兼容旧 v2 文档");
+        let mut legacy_page = QualityPageState::default();
+        let legacy_restored =
+            load_persisted_page(&app, &mut legacy_page).expect("兼容旧 v2 文档恢复");
+        assert_eq!(legacy_restored.frame_step, 5);
+        assert_eq!(
+            legacy_restored.files[0].cells[metric_index(QualityMetric::Vmaf)].frame_step,
+            5
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_state_autosaves_on_completion_but_not_on_frame_progress() {
+        let root = quality_test_root("autosave");
+        let app = persist_test_app(&root);
+        let candidate = dummy_file(&root, "candidate.mkv");
+        let mut page = QualityPageState {
+            reference: dummy_file(&root, "ref.mkv"),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            ..QualityPageState::default()
+        };
+        assert!(load_persisted_page(&app, &mut page).is_none());
+        let state = QualityRunState::new();
+        state.attach_persistence(&root, persisted_config_value(&page));
+        state.begin(
+            &page.reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "手动模型：vmaf_v1.0.16_3d0h",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        let running_bytes = fs::read(persist_path(&app)).expect("读取运行中保存");
+        for frame in 0..20 {
+            state.set_processed_frames(&candidate, QualityMetric::Psnr, frame * 25);
+        }
+        assert_eq!(
+            fs::read(persist_path(&app)).expect("读取进度更新后的保存"),
+            running_bytes,
+            "逐帧进度变化不应反复写盘"
+        );
+        state.finish_metric(
+            &candidate,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(40.5),
+                frames: vec![(0, 40.0), (1, 41.0)],
+                model_note: None,
+            },
+        );
+        let after_metric = fs::read(persist_path(&app)).expect("读取单项结果保存");
+        assert_ne!(running_bytes, after_metric);
+        let doc: serde_json::Value = serde_json::from_slice(&after_metric).expect("解析单项结果");
+        assert_eq!(
+            doc["evaluation"]["files"][0]["results"]["PSNR"]["frames"],
+            serde_json::json!([40.0, 41.0])
+        );
+        assert_eq!(
+            doc["evaluation"]["files"][0]["results"]["PSNR"]["summary"],
+            serde_json::json!(40.5)
+        );
+        state.finish(false, None);
+        let final_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(persist_path(&app)).expect("读取结束保存"))
+                .expect("解析结束保存");
+        assert_eq!(final_doc["evaluation"]["finished"], serde_json::json!(true));
+        assert_eq!(final_doc["evaluation"]["running"], serde_json::json!(false));
+        assert_eq!(
+            final_doc["evaluation"]["files"][0]["status"],
+            serde_json::json!("done")
+        );
+        assert!(temp_entries(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_restores_table_chart_export_and_model_note() {
+        let root = quality_test_root("restart-render");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let good_path = dummy_file(&root, "good.mkv");
+        let bad_path = dummy_file(&root, "bad.mkv");
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: good_path.clone(),
+                },
+                QualityCandidateUi {
+                    path: bad_path.clone(),
+                },
+            ],
+            ..QualityPageState::default()
+        };
+        let note = "AUTO → V1 · 3H（vmaf_v1.0.16_3d0h）";
+        let state = QualityRunState::new();
+        state.begin_with_timing(
+            &reference,
+            &[good_path.clone(), bad_path.clone()],
+            &[30.0, 24.0],
+            1.25,
+            &QUALITY_METRICS,
+            note,
+            false,
+        );
+        state.begin_file(&good_path);
+        state.finish_metric(
+            &good_path,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(41.25),
+                frames: vec![(0, 40.0), (1, 41.0), (4, 42.0)],
+                model_note: None,
+            },
+        );
+        state.fail_metric(
+            &good_path,
+            QualityMetric::Vmaf,
+            ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR,
+        );
+        state.finish_file(&good_path);
+        state.begin_file(&bad_path);
+        state.begin_metric(&bad_path, QualityMetric::Ssim);
+        state.cancel_metric(&bad_path, QualityMetric::Ssim);
+        state.finish_file(&bad_path);
+        state.finish(true, None);
+        assert!(save_persisted_page(&app, &mut page, Some(&state)));
+
+        let restarted_app = persist_test_app(&root);
+        let new_state = QualityRunState::new();
+        let _guard = install_quality_test_host(&new_state);
+        let mut new_page = QualityPageState {
+            show_chart: true,
+            ..QualityPageState::default()
+        };
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let _ = run_quality_frame(
+            &ctx,
+            &restarted_app,
+            &mut new_page,
+            egui::vec2(1200.0, 700.0),
+        );
+        let output = run_quality_frame(
+            &ctx,
+            &restarted_app,
+            &mut new_page,
+            egui::vec2(1200.0, 700.0),
+        );
+        let texts = collect_texts(&output);
+        let restored = new_state.snapshot();
+        assert_eq!(restored.files.len(), 2);
+        assert_eq!(restored.files[0].state, QualityCellState::Done);
+        assert_eq!(restored.files[0].cells[0].summary, Some(41.25));
+        assert_eq!(
+            restored.files[0].cells[2].error,
+            ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR
+        );
+        assert_eq!(
+            restored.files[0].recent_error,
+            ffmpegfreeui_rs_core::tools::quality::VMAF_NON_HDR_ERROR
+        );
+        assert_eq!(restored.files[1].state, QualityCellState::Cancelled);
+        assert_eq!(restored.actual_model, "vmaf_v1.0.16_3d0h");
+        assert_eq!(restored.note, note);
+        assert_eq!(new_page.model_note, note);
+        assert!(
+            texts.iter().any(|text| text == "41.250"),
+            "重启后的结果表应显示 Done 分数，实际文本：{texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "非HDR"),
+            "重启后的结果表应显示失败结果"
+        );
+        assert!(
+            texts.iter().any(|text| text == "good.mkv（41.250）"),
+            "重启后的图表应使用恢复的逐帧数据"
+        );
+        let exported = export_text(&new_page, &restored, "2026-12-17 13:00:00");
+        assert!(exported.contains("PSNR：41.250"), "{exported}");
+        assert!(
+            exported.contains("VMAF：非HDR，HDR模型但是是非HDR源"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains(&format!("模型说明：{note}")),
+            "{exported}"
+        );
+        assert!(exported.contains("状态：已取消"), "{exported}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quality_heading_and_selector_axes_align_in_dark_and_light_themes() {
+        for theme in [theme::Theme::dark(), theme::Theme::light()] {
+            let root = quality_test_root("layout-axes");
+            let app = persist_test_app(&root);
+            let state = QualityRunState::new();
+            let _guard = install_quality_test_host(&state);
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let mut page = QualityPageState {
+                persist_loaded: true,
+                persist_blocked: true,
+                ..QualityPageState::default()
+            };
+            let output = run_quality_frame(&ctx, &app, &mut page, egui::vec2(1200.0, 700.0));
+            let texts = collect_text_geometries(&output);
+            let rects = collect_rect_geometries(&output);
+            let text_rect = |needle: &str| {
+                texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| {
+                        panic!("缺少文本「{needle}」：{texts:#?}");
+                    })
+            };
+            let title = text_rect("对比文件列表");
+            let description = text_rect("这里放编码之后的文件，原文件放最顶上那个文本框");
+            assert!(
+                (title.center().y - description.center().y).abs() <= 0.5,
+                "列表标题与说明应同中心轴线：{title:?} vs {description:?}"
+            );
+            assert!(
+                (description.left() - title.right() - 10.0).abs() <= 0.75,
+                "列表标题与说明应按 inline_title 间距衔接：{title:?} vs {description:?}"
+            );
+            let subsample_label = text_rect("SubSample");
+            let pooling_label = text_rect("Pooling");
+            let combo_rect = |width: f32, label: egui::Rect| -> egui::Rect {
+                rects
+                    .iter()
+                    .map(|(rect, _)| *rect)
+                    .find(|rect| {
+                        (rect.width() - width).abs() <= 0.5
+                            && (rect.height() - 32.0).abs() <= 0.5
+                            && rect.top() > label.bottom()
+                            && rect.top() < label.bottom() + 54.0
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("未找到宽 {width} 的下拉框矩形（label={label:?}）：{rects:#?}")
+                    })
+            };
+            let subsample_combo = combo_rect(132.0, subsample_label);
+            let pooling_combo = combo_rect(150.0, pooling_label);
+            assert!(
+                (subsample_label.left() - subsample_combo.left()).abs() <= 0.5,
+                "SubSample 标签应与对应下拉共列左轴：{subsample_label:?} vs {subsample_combo:?}"
+            );
+            assert!(
+                (pooling_label.left() - pooling_combo.left()).abs() <= 0.5,
+                "Pooling 标签应与对应下拉共列左轴：{pooling_label:?} vs {pooling_combo:?}"
+            );
+            let selected_text = |needle: &str, combo: egui::Rect| -> egui::Rect {
+                texts
+                    .iter()
+                    .filter(|(text, rect)| {
+                        text == needle
+                            && combo.left() <= rect.left()
+                            && rect.right() <= combo.right()
+                            && combo.top() <= rect.top()
+                            && rect.bottom() <= combo.bottom()
+                    })
+                    .map(|(_, rect)| *rect)
+                    .next()
+                    .unwrap_or_else(|| panic!("未找到下拉框 {combo:?} 内的文本「{needle}」"))
+            };
+            let subsample_value = selected_text("1", subsample_combo);
+            let pooling_value = selected_text("mean", pooling_combo);
+            assert!(
+                (subsample_value.center().y - subsample_combo.center().y).abs() <= 0.75,
+                "SubSample 选项文字应在下拉矩形垂直中心"
+            );
+            assert!(
+                (pooling_value.center().y - pooling_combo.center().y).abs() <= 0.75,
+                "Pooling 选项文字应在下拉矩形垂直中心"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

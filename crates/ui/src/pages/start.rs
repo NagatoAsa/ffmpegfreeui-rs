@@ -778,7 +778,14 @@ mod tests {
     fn latest_update_panel_renders_only_latest_release() {
         let latest = latest_changelog_entry(CHANGELOG).expect("变更日志数据源不应为空");
         let texts = render_start_texts();
-        let has = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+        let panel_start = texts
+            .iter()
+            .position(|(text, _)| text == "最近更新")
+            .unwrap_or_else(|| panic!("起始页右栏缺少「最近更新」标题：{texts:#?}"));
+        // 右栏是最后绘制的卡片；只检查该栏文本。数据目录等其它区域可能合法包含
+        // 形如版本号的路径片段（例如检出目录名带 v0.10.3），不能把整页文本当更新栏。
+        let panel_texts = &texts[panel_start + 1..];
+        let has = |needle: &str| panel_texts.iter().any(|(text, _)| text.contains(needle));
         // 标题按整节点（精确相等）判定：正文里偶然出现「变更日志」不算旧标题回归。
         let has_title = |title: &str| texts.iter().any(|(text, _)| text.as_str() == title);
         assert!(

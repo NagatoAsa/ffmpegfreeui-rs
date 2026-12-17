@@ -394,48 +394,90 @@ impl Ord for FfmpegVersion {
 // VMAF 模型探测
 // ---------------------------------------------------------------------------
 
-/// 从 ffmpeg 可执行文件及其同目录的 libavfilter/libvmaf 运行库中提取内置 VMAF 模型名。
+/// 同目录 VMAF 模型扫描文件的大小上限（3FUI：`256L * 1024L * 1024L`）。
+const VMAF_SCAN_MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// 3FUI 仅跳过空文件与超过 256 MiB 的文件（恰好 256 MiB 仍扫描）。
+fn vmaf_scan_file_size_allowed(len: u64) -> bool {
+    len > 0 && len <= VMAF_SCAN_MAX_FILE_SIZE
+}
+
+/// 运行库文件名是否参与 VMAF 模型/zimg 字符串扫描。
 ///
-/// 与 3FUI 6.5.x 的实现一致：`ffmpeg -h filter=libvmaf` 只给出默认模型，
-/// 模型列表需要扫描二进制中的模型字符串；Linux 下动态构建还可能把模型表放在
-/// `libavfilter.so*` / `libvmaf.so*` 中，因此一并扫描。
+/// - Windows 与 3FUI `从FFmpeg运行库提取Vmaf模型列表` 一致，大小写不敏感地匹配
+///   `avfilter*.dll`、`libavfilter*.dll`、`libvmaf*.dll`（模型表常静态链入
+///   不带 `lib` 前缀的 `avfilter-10.dll` / `avfilter-11.dll`）。
+/// - 非 Windows 保留原有 `libavfilter*` / `libvmaf*` 动态库规则（`.so*` / `.dylib`，
+///   以及原先也接受的 `.dll`）。
+fn is_vmaf_library_name(name: &str, windows: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if windows {
+        lower.ends_with(".dll")
+            && (lower.starts_with("avfilter")
+                || lower.starts_with("libavfilter")
+                || lower.starts_with("libvmaf"))
+    } else {
+        (lower.starts_with("libavfilter") || lower.starts_with("libvmaf"))
+            && (lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib"))
+    }
+}
+
+/// 收集待扫描文件：ffmpeg 本体 + 同目录匹配的运行库（TopDirectoryOnly、忽略大小写去重）。
+///
+/// ffmpeg 路径不存在/不是文件时与 3FUI 一致直接返回空；目录读取失败仍保留 ffmpeg 本体。
+/// 大小、可读性与文件类型由具体扫描函数逐文件检查并跳过不合格项。
+fn vmaf_library_files(ffmpeg: &Path) -> Vec<PathBuf> {
+    if !ffmpeg.is_file() {
+        return Vec::new();
+    }
+    let mut files = vec![ffmpeg.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    if let Some(name) = ffmpeg.file_name() {
+        seen.insert(name.to_string_lossy().to_ascii_lowercase());
+    }
+    let Some(dir) = ffmpeg.parent() else {
+        return files;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_vmaf_library_name(name, cfg!(windows)) {
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        files.push(path);
+    }
+    files
+}
+
+/// 从 ffmpeg 可执行文件及其同目录的滤镜/VMAF 运行库中提取内置 VMAF 模型名。
+///
+/// 与 3FUI `从FFmpeg运行库提取Vmaf模型列表` 对齐：`ffmpeg -h filter=libvmaf` 只给出
+/// 默认模型，模型列表需要扫描二进制中的模型字符串。Windows 共享构建把滤镜与模型表放在
+/// `avfilter*.dll` / `libavfilter*.dll` / `libvmaf*.dll`；非 Windows 扫描
+/// `libavfilter*.so*`、`libvmaf*.so*` 等动态库。文件发现见 [`vmaf_library_files`]。
 ///
 /// 识别规则（与 3FUI 正则等价，纯字节扫描避免额外依赖）：
-/// - 前缀 `vmaf_` 或 `hdr_vmaf_`（前面不能是字母/数字/下划线）；
-/// - 名称中包含 `vX.Y.Z` 版本段（因此 `vmaf_neg`、`vmaf_saliency_map` 等不会误入）；
-/// - 允许版本后继续跟 `_xxx` 后缀（如 `vmaf_v1.0.16_3d0h`）。
+/// - 前缀 `vmaf_` 或 `hdr_vmaf_`（大小写不敏感，前面不能是字母/数字/下划线）；
+/// - 前缀后到版本段之间仅允许 ASCII 字母/数字/下划线；
+/// - 包含 `vX.Y.Z` 版本段（因此 `vmaf_neg`、`vmaf_saliency_map` 等不会误入）；
+/// - 版本段后允许粘连字母数字（如 `v0.6.1neg`）及若干 `_xxx` 组后缀。
 ///
-/// 结果去重、按名称排序；文件不存在/不可读/超过 256MB 时跳过。
+/// 结果忽略大小写去重、按名称升序；文件不存在/不可读/为空/超过 256MB 时跳过。
 pub fn vmaf_model_names(ffmpeg: &Path) -> Vec<String> {
-    const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
-    let mut files: Vec<PathBuf> = Vec::new();
-    if ffmpeg.is_file() {
-        files.push(ffmpeg.to_path_buf());
-    }
-    if let Some(dir) = ffmpeg.parent()
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let looks_like_library =
-                lower.starts_with("libavfilter") || lower.starts_with("libvmaf");
-            let dynamic =
-                lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib");
-            if looks_like_library && dynamic {
-                files.push(path);
-            }
-        }
-    }
     let mut models: Vec<String> = Vec::new();
-    for path in files {
+    for path in vmaf_library_files(ffmpeg) {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_SIZE {
+        if !meta.is_file() || !vmaf_scan_file_size_allowed(meta.len()) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
@@ -450,44 +492,26 @@ pub fn vmaf_model_names(ffmpeg: &Path) -> Vec<String> {
             }
         }
     }
-    models.sort_by_key(|name| name.to_ascii_lowercase());
+    // 与 .NET `StringComparer.OrdinalIgnoreCase` 对 ASCII 名称的排序一致（大写序数，
+    // 因此字母排在下划线之前；小写序数会得到相反顺序）。
+    models.sort_by_key(|name| name.to_ascii_uppercase());
     models
 }
 
 /// 当前 ffmpeg 的 libvmaf 是否可能支持 HDR 模型（需要 zimg 做 PQ/HLG 转换）。
 ///
 /// 有些构建把 HDR 模型名编进了二进制，但 libvmaf 未启用 zimg，运行时 HDR 模型会
-/// 报 `libvmaf was built without zimg support`。这里通过扫描运行库中的该错误字符串
-/// 判断（与 3FUI 的模型名扫描同一思路），避免自动选到不可用的 HDR 模型。
+/// 报 `libvmaf was built without zimg support`。这里与模型名扫描共用
+/// [`vmaf_library_files`]（Windows 同样包含 `avfilter*.dll`），避免滤镜 DLL 内的错误
+/// 字符串被漏扫而误判 HDR 可用。
 #[must_use]
 pub fn vmaf_hdr_models_supported(ffmpeg: &Path) -> bool {
-    const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
-    let mut files: Vec<PathBuf> = Vec::new();
-    if ffmpeg.is_file() {
-        files.push(ffmpeg.to_path_buf());
-    }
-    if let Some(dir) = ffmpeg.parent()
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            if (lower.starts_with("libavfilter") || lower.starts_with("libvmaf"))
-                && (lower.contains(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib"))
-            {
-                files.push(path);
-            }
-        }
-    }
     let needle = b"libvmaf was built without zimg support";
-    for path in files {
+    for path in vmaf_library_files(ffmpeg) {
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FILE_SIZE {
+        if !metadata.is_file() || !vmaf_scan_file_size_allowed(metadata.len()) {
             continue;
         }
         if let Ok(bytes) = std::fs::read(&path)
@@ -499,108 +523,107 @@ pub fn vmaf_hdr_models_supported(ffmpeg: &Path) -> bool {
     true
 }
 
-/// 在二进制内容里扫描 VMAF 模型名（见 [`vmaf_model_names`] 的规则）。
-fn scan_model_names(bytes: &[u8]) -> Vec<String> {
-    const PREFIX: &[u8] = b"vmaf_";
-    const HDR_PREFIX: &[u8] = b"hdr_vmaf_";
-    let mut found: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let (prefix_len, start) = if bytes[i..].starts_with(HDR_PREFIX) {
-            (HDR_PREFIX.len(), i)
-        } else if bytes[i..].starts_with(PREFIX) {
-            // `hdr_vmaf_` 内部的 `vmaf_` 不重复识别（上面已作为独立前缀处理）。
-            let in_hdr = i >= 4 && &bytes[i - 4..i] == b"hdr_";
-            if in_hdr {
-                i += PREFIX.len();
-                continue;
-            }
-            (PREFIX.len(), i)
-        } else {
-            i += 1;
-            continue;
-        };
-        let boundary_ok = start == 0 || {
-            let prev = bytes[start - 1];
-            !(prev.is_ascii_alphanumeric() || prev == b'_')
-        };
-        if !boundary_ok {
-            i += prefix_len;
-            continue;
-        }
-        let mut end = i + prefix_len;
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.')
-            && end - i < 96
-        {
-            end += 1;
-        }
-        if end > i + prefix_len
-            && let Ok(candidate) = std::str::from_utf8(&bytes[i..end])
-            && let Some(model) = normalize_model_name(candidate)
-            && !found.iter().any(|m| m == &model)
-        {
-            found.push(model);
-        }
-        i = end.max(i + 1);
-    }
-    found
+fn ascii_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// 把二进制中命中的候选名规范化为 3FUI 正则实际匹配的模型名。
+fn starts_with_ignore_ascii_case(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+/// 从 `v` 开始匹配 `v\d+\.\d+\.\d+[A-Za-z0-9]*(?:_[A-Za-z0-9]+)*`，返回匹配终点。
+fn vmaf_value_end_from_version(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || !(bytes[start] == b'v' || bytes[start] == b'V') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    for component in 0..3 {
+        let digits_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == digits_start {
+            return None;
+        }
+        if component < 2 {
+            if cursor >= bytes.len() || bytes[cursor] != b'.' {
+                return None;
+            }
+            cursor += 1;
+        }
+    }
+    // `[A-Za-z0-9]*`（不含下划线）后接零或多个 `_` + 非空字母数字组。
+    while cursor < bytes.len() && bytes[cursor].is_ascii_alphanumeric() {
+        cursor += 1;
+    }
+    loop {
+        if cursor < bytes.len()
+            && bytes[cursor] == b'_'
+            && cursor + 1 < bytes.len()
+            && bytes[cursor + 1].is_ascii_alphanumeric()
+        {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_alphanumeric() {
+                cursor += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(cursor)
+}
+
+/// 在 `start` 处按 3FUI 正则匹配 `(?<![A-Za-z0-9_])(?:hdr_)?vmaf_[A-Za-z0-9_]*v\d+\.\d+\.\d+[A-Za-z0-9]*(?:_[A-Za-z0-9]+)*`。
 ///
-/// 例如字节里出现 `vmaf_v0.6.1.json` 时，3FUI 正则只匹配到 `vmaf_v0.6.1`；
-/// 版本号后只允许 `_xxx` 组后缀（`vmaf_v1.0.16_3d0h`），遇到 `.` 等字符即截断。
-/// 不含完整 `vX.Y.Z` 版本段的候选（`vmaf_neg`、`vmaf_saliency_map`）返回 `None`。
-fn normalize_model_name(name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'v' && bytes[index] != b'V' {
-            index += 1;
-            continue;
+/// 返回完整匹配的终点（含前面的 `hdr_`/`vmaf_`）；不匹配返回 `None`。
+fn vmaf_match_end_at(bytes: &[u8], start: usize) -> Option<usize> {
+    const HDR_PREFIX: &[u8] = b"hdr_vmaf_";
+    const VMAF_PREFIX: &[u8] = b"vmaf_";
+    let prefix_len = if starts_with_ignore_ascii_case(&bytes[start..], HDR_PREFIX) {
+        HDR_PREFIX.len()
+    } else if starts_with_ignore_ascii_case(&bytes[start..], VMAF_PREFIX) {
+        VMAF_PREFIX.len()
+    } else {
+        return None;
+    };
+    let body_start = start + prefix_len;
+    // 正则的 `[A-Za-z0-9_]*` 不能跨过 `.`；版本段的 `v` 必须位于前缀后的首段
+    // 字母数字下划线串中。贪婪量词从最右的可行 `v` 开始（失败时向左回溯）。
+    let mut run_end = body_start;
+    while run_end < bytes.len() && ascii_word(bytes[run_end]) {
+        run_end += 1;
+    }
+    for version_start in (body_start..run_end).rev() {
+        if let Some(end) = vmaf_value_end_from_version(bytes, version_start) {
+            return Some(end);
         }
-        let mut cursor = index + 1;
-        let mut digits = 0;
-        let mut groups = 0;
-        while cursor < bytes.len() {
-            if bytes[cursor].is_ascii_digit() {
-                digits += 1;
-                cursor += 1;
-            } else if bytes[cursor] == b'.' && digits > 0 && groups < 2 {
-                groups += 1;
-                digits = 0;
-                cursor += 1;
-            } else {
-                break;
-            }
-        }
-        if groups != 2 || digits == 0 {
-            index += 1;
-            continue;
-        }
-        // 版本号后先允许直接粘连的字母数字（如 `vmaf_v0.6.1neg`），再允许若干 `_xxx` 组
-        // （如 `vmaf_v1.0.16_3d0h`）；遇到 `.` 等字符即截断（与 3FUI 正则等价）。
-        let mut end = cursor;
-        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-            end += 1;
-        }
-        loop {
-            if end >= bytes.len() || bytes[end] != b'_' {
-                break;
-            }
-            let mut run = end + 1;
-            while run < bytes.len() && bytes[run].is_ascii_alphanumeric() {
-                run += 1;
-            }
-            if run == end + 1 {
-                break;
-            }
-            end = run;
-        }
-        return Some(name[..end].to_owned());
     }
     None
+}
+
+/// 在二进制内容里扫描 VMAF 模型名（见 [`vmaf_model_names`] 的规则）。
+fn scan_model_names(bytes: &[u8]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary_ok = index == 0 || !ascii_word(bytes[index - 1]);
+        if boundary_ok && let Some(end) = vmaf_match_end_at(bytes, index) {
+            if let Ok(model) = std::str::from_utf8(&bytes[index..end])
+                && !found
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(model))
+            {
+                found.push(model.to_owned());
+            }
+            // 与 Regex.Matches 的非重叠扫描一致。
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,7 +1118,7 @@ pub(crate) mod test_support {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, unix))]
-mod tests {
+mod unix_tests {
     use super::test_support::{TempDir, write_fake_exe};
     use super::*;
 
@@ -1238,6 +1261,52 @@ mod tests {
     }
 
     #[test]
+    fn version_ordering_and_parse_edge_cases() {
+        assert!(FfmpegVersion::new(7, 1, 1) < FfmpegVersion::new(8, 0, 0));
+        assert_eq!(
+            FfmpegVersion::parse("ffmpeg version 8.1 Copyright"),
+            Some(FfmpegVersion::new(8, 1, 0))
+        );
+        assert_eq!(
+            FfmpegVersion::parse("  ffmpeg version 9.0.1-static Copyright"),
+            Some(FfmpegVersion::new(9, 0, 1))
+        );
+        // 每日构建（nightly/git）也必须有版本信息：用户反馈 -... 被误报“无法解析版本号”。
+        let nightly =
+            FfmpegVersion::parse("ffmpeg version N-128212-g17a4a474f4-20261030 Copyright (c) 2000-2026 the FFmpeg developers")
+                .expect("nightly 构建应能解析");
+        assert!(nightly.is_nightly(), "应标记为 nightly/git 构建");
+        assert!(
+            nightly.to_string().contains("N-128212"),
+            "nightly 显示应保留原始版本标记：{nightly}"
+        );
+        let release = FfmpegVersion::parse("ffmpeg version 8.1 Copyright").expect("正式版");
+        assert!(nightly > release, "nightly 应视为比正式版更新");
+        assert_eq!(FfmpegVersion::parse("ffmpeg version"), None);
+        assert_eq!(
+            FfmpegVersion::parse("ffmpeg version 8.1.3-1.fc44 Copyright"),
+            Some(FfmpegVersion::new(8, 1, 3))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VMAF 模型探测测试（跨平台；Windows 共享 FFmpeg 的 avfilter*.dll 为重点）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TempDir;
+    use super::*;
+    use ffmpegfreeui_rs_core::tools::quality::{build_vmaf_model_items, select_auto_vmaf_model};
+
+    fn write_fixture(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("写测试文件失败");
+        path
+    }
+
+    #[test]
     fn vmaf_model_scan_finds_v1_and_hdr_models() {
         let sample = b"\x00\x01 vmaf_v0.6.1 \x00 libvmaf model=version=vmaf_v1.0.16_3d0h \x00hdr_vmaf_v1.1.8_hfr_3d0h_2160\x00vmaf_float_v0.6.1\x00vmaf_v0.6.1neg\x00vmaf_b_v0.6.3\x00vmaf_neg\x00vmaf_saliency_map\x00libvmaf was built without zimg support\x00";
         let models = scan_model_names(sample);
@@ -1269,42 +1338,395 @@ mod tests {
         );
     }
 
+    /// 与上游 RegexOptions.IgnoreCase 一致；版本段必须完整，且不能跨过杂字符/孤立下划线。
     #[test]
-    fn vmaf_hdr_support_detects_missing_zimg() {
-        let dir =
-            std::env::temp_dir().join(format!("ffmpegfreeui-rs-vmaf-hdr-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("创建目录");
-        let ffmpeg = dir.join("ffmpeg");
-        std::fs::write(&ffmpeg, b"\x00libvmaf was built without zimg support\x00")
-            .expect("写假 ffmpeg");
-        assert!(!vmaf_hdr_models_supported(&ffmpeg));
-        std::fs::write(&ffmpeg, b"\x00libvmaf with zimg\x00").expect("写假 ffmpeg");
-        assert!(vmaf_hdr_models_supported(&ffmpeg));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn vmaf_model_scan_matches_upstream_regex_boundaries_and_case() {
+        let models = scan_model_names(
+            b"\x00VMAF_V1.0.16_1D5H_2160\x00HDR_VMAF_V1.1.8_HFR_3D0H_2160\x00\
+              vmaf_abc_v2.3.4neg_v5\x00vmaf_v1.0\x00vmaf_v1.2.3.foo\x00\
+              xvmaf_v9.0.0\x00_vmaf_v9.0.1\x00vmaf_v1.foo_v2.0.0\x00\
+              vmaf_v1.0.16_3d0h_\x00vmaf_v0.6.1.json\x00",
+        );
+        assert_eq!(
+            models,
+            vec![
+                "VMAF_V1.0.16_1D5H_2160".to_owned(),
+                "HDR_VMAF_V1.1.8_HFR_3D0H_2160".to_owned(),
+                "vmaf_abc_v2.3.4neg_v5".to_owned(),
+                // `.foo` 不是合法后缀，正则只取值到版本段末尾（与 `.json` 截断同理）。
+                "vmaf_v1.2.3".to_owned(),
+                "vmaf_v1.0.16_3d0h".to_owned(),
+                "vmaf_v0.6.1".to_owned(),
+            ],
+            "实际：{models:?}"
+        );
+        assert_eq!(
+            scan_model_names(b"vmaf_neg\x00vmaf_saliency_map\x00vmaf_bad\x00"),
+            Vec::<String>::new()
+        );
+        // 3FUI 正则没有长度上限；长后缀应完整保留。
+        let long = format!("vmaf_v1.0.16_{}", "a".repeat(120));
+        assert_eq!(scan_model_names(long.as_bytes()), vec![long]);
+    }
+
+    /// 差分边界（期望值由上游 VB 正则直接匹配得到）：可选 `hdr_` 只能出现一次，
+    /// 且其位置必须在 `vmaf_` 之前且满足负向后顾；不能在剥掉任意 `hdr_` 后仍接受 body。
+    #[test]
+    fn vmaf_model_scan_rejects_misplaced_or_repeated_hdr_prefix_like_upstream_regex() {
+        let no_match = |text: &[u8]| {
+            assert_eq!(
+                scan_model_names(text),
+                Vec::<String>::new(),
+                "上游正则应不命中 {:?}",
+                String::from_utf8_lossy(text)
+            );
+        };
+        // 多写一层 hdr_：第二段 hdr_vmaf_ 前驱是下划线 `_`，负向后顾拒绝。
+        no_match(b"hdr_hdr_vmaf_v1.0.0");
+        no_match(b"hdr_hdr_hdr_vmaf_v1.0.0");
+        no_match(b"HDR_HDR_VMAF_V1.0.0");
+        // hdr_ 与 vmaf_ 之间夹了别的内容，或顺序颠倒：都不是 `(?:hdr_)?vmaf_`。
+        no_match(b"hdr_x_vmaf_v1.0.0");
+        no_match(b"hdr_vmaf_rubbish");
+        // 前驱为字母/数字/下划线时也不得从中间截取。
+        no_match(b"xhdr_vmaf_v1.0.0");
+        no_match(b"_hdr_vmaf_v1.0.0");
+        no_match(b"hdr_hdr_vmaf_v1.0.0\x00_hdr_vmaf_v1.0.1");
+
+        // 正确前缀仍按上游整段模式命中。
+        assert_eq!(
+            scan_model_names(b"hdr_vmaf_v1.0.0"),
+            vec!["hdr_vmaf_v1.0.0".to_owned()]
+        );
+        assert_eq!(
+            scan_model_names(b"vmaf_v1.0.0"),
+            vec!["vmaf_v1.0.0".to_owned()]
+        );
+        assert_eq!(
+            scan_model_names(b"HDR_VMAF_V1.0.0\x00VMAF_V1.0.1"),
+            vec!["HDR_VMAF_V1.0.0".to_owned(), "VMAF_V1.0.1".to_owned()]
+        );
+        // 非单词分隔符后的独立正确名称仍要命中；嵌套在首个合法前缀 body 内则整串命中。
+        assert_eq!(
+            scan_model_names(b"hdr_hdr_vmaf_v1.0.0\x00vmaf_v1.0.0"),
+            vec!["vmaf_v1.0.0".to_owned()]
+        );
+        assert_eq!(
+            scan_model_names(b"hdr_vmaf_hdr_vmaf_v1.0.0"),
+            vec!["hdr_vmaf_hdr_vmaf_v1.0.0".to_owned()]
+        );
+        // 正确前缀之后的内容属于 `[A-Za-z0-9_]*`，所以 body 内出现 hdr/vmaf 词样
+        // 仍应由上游整体模式整串命中（不是把中间 `vmaf_` 当作新前缀）。
+        for ambiguous in [
+            b"hdr_vmaf_hdr_v1.0.0".as_slice(),
+            b"hdr_vmaf_vmaf_v1.0.0".as_slice(),
+            b"vmaf_hdr_vmaf_v1.0.0".as_slice(),
+        ] {
+            assert_eq!(
+                scan_model_names(ambiguous),
+                vec![String::from_utf8(ambiguous.to_vec()).expect("ASCII")]
+            );
+        }
     }
 
     #[test]
-    fn vmaf_model_names_reads_fake_ffmpeg_binary() {
-        let dir =
-            std::env::temp_dir().join(format!("ffmpegfreeui-rs-vmaf-scan-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("创建目录");
-        let ffmpeg = dir.join("ffmpeg");
-        std::fs::write(
-            &ffmpeg,
-            b"\x00vmaf_v0.6.1\x00vmaf_v1.0.16_3d0h\x00hdr_vmaf_v1.1.8_3d0h\x00",
-        )
-        .expect("写假 ffmpeg");
+    fn vmaf_library_filename_rules_cover_windows_and_unix() {
+        assert!(!vmaf_scan_file_size_allowed(0));
+        assert!(vmaf_scan_file_size_allowed(1));
+        assert!(vmaf_scan_file_size_allowed(256 * 1024 * 1024));
+        assert!(!vmaf_scan_file_size_allowed(256 * 1024 * 1024 + 1));
+        for name in [
+            "avfilter-10.dll",
+            "avfilter-11.dll",
+            "avfilter.dll",
+            "AVFILTER-12.DLL",
+            "AvFilter-x64.dll",
+            "libavfilter-10.dll",
+            "LIBAVFILTER-11.DLL",
+            "libvmaf-3.dll",
+            "LIBVMAF.DLL",
+        ] {
+            assert!(is_vmaf_library_name(name, true), "Windows 应匹配 {name}");
+        }
+        for name in [
+            "ffmpeg.exe",
+            "avfilter-11.dll.bak",
+            "xavfilter-11.dll",
+            "avfilter-11.so",
+            "libvmaf.txt",
+            "libavfilter.dllx",
+            "avcodec-62.dll",
+            "",
+        ] {
+            assert!(!is_vmaf_library_name(name, true), "Windows 不应匹配 {name}");
+        }
+        // 非 Windows 保留 libavfilter*/libvmaf* 动态库规则（.so* / .dylib / 原有 .dll）。
+        for name in [
+            "libavfilter.so",
+            "libavfilter.so.12",
+            "libavfilter.so.12.1.0",
+            "LIBAVFILTER.SO.12",
+            "libvmaf.so.3.0.0",
+            "libavfilter.10.dylib",
+            "libvmaf.3.dylib",
+            "libavfilter-10.dll",
+        ] {
+            assert!(
+                is_vmaf_library_name(name, false),
+                "非 Windows 应匹配 {name}"
+            );
+        }
+        for name in [
+            "avfilter-11.dll",
+            "avfilter-11.so",
+            "libvmaf.txt",
+            "other.so",
+            "libavfilter",
+            "libvmaf",
+        ] {
+            assert!(
+                !is_vmaf_library_name(name, false),
+                "非 Windows 不应匹配 {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn vmaf_model_names_scans_each_windows_library_pattern_and_ffmpeg_body() {
+        let dir = TempDir::new("vmaf-win-patterns");
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00vmaf_v1.0.16_3d0h\x00");
+        let found = vmaf_model_names(&ffmpeg);
+        assert_eq!(found, vec!["vmaf_v1.0.16_3d0h".to_owned()]);
+
+        for (file, model) in [
+            ("avfilter-10.dll", "vmaf_v1.0.16_3d0h_2160"),
+            ("avfilter-11.dll", "vmaf_v1.0.16_hfr_3d0h"),
+            ("AVFILTER-12.DLL", "vmaf_v1.0.16_hfr_5d0h"),
+            ("libavfilter-10.dll", "vmaf_v1.0.16_5d0h"),
+            ("LIBAVFILTER-11.DLL", "vmaf_v1.0.16_1d5h_2160"),
+            ("libvmaf-3.dll", "vmaf_v1.0.16_3d0h_2160"),
+            ("LIBVMAF.DLL", "vmaf_v4k_v0.6.1neg"),
+        ] {
+            let dir = TempDir::new("vmaf-win-one-lib");
+            let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00no model here\x00");
+            write_fixture(
+                &dir,
+                file,
+                format!("\x00x\x00{model}\x00vmaf_neg\x00").as_bytes(),
+            );
+            assert_eq!(
+                vmaf_model_names(&ffmpeg),
+                vec![model.to_owned()],
+                "应扫描 {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn vmaf_model_names_dedupes_sorts_and_skips_invalid_candidates() {
+        let dir = TempDir::new("vmaf-win-dedupe");
+        let ffmpeg = write_fixture(
+            &dir,
+            "ffmpeg.exe",
+            b"\x00vmaf_v0.6.1\x00vmaf_v1.0.16_3d0h\x00vmaf_neg\x00vmaf_saliency_map\x00vmaf_v1.0\x00",
+        );
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00VMAF_V1.0.16_3D0H\x00hdr_vmaf_v1.1.8_3d0h_2160\x00vmaf_4k_v0.6.1neg\x00",
+        );
+        write_fixture(&dir, "libvmaf-3.dll", b"\x00vmaf_v0.6.1neg\x00");
+        // 非目标文件、空文件、同名目录都不应参与扫描或导致失败。
+        write_fixture(&dir, "ignore-avfilter-11.dll", b"\x00vmaf_v9.9.9\x00");
+        write_fixture(&dir, "name.dll", b"\x00vmaf_v8.8.8\x00");
+        write_fixture(&dir, "avfilter-empty.dll", b"");
+        std::fs::create_dir(dir.path().join("libvmaf-dir.dll")).expect("建目录");
+        std::fs::create_dir(dir.path().join("avfilter-dir.dll")).expect("建目录");
+
         let models = vmaf_model_names(&ffmpeg);
-        assert!(models.iter().any(|model| model == "vmaf_v1.0.16_3d0h"));
-        assert!(models.iter().any(|model| model == "hdr_vmaf_v1.1.8_3d0h"));
-        // 排序结果稳定（忽略大小写）。
-        let mut sorted = models.clone();
-        sorted.sort_by_key(|name| name.to_ascii_lowercase());
-        assert_eq!(models, sorted);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            models,
+            vec![
+                "hdr_vmaf_v1.1.8_3d0h_2160".to_owned(),
+                "vmaf_4k_v0.6.1neg".to_owned(),
+                "vmaf_v0.6.1".to_owned(),
+                "vmaf_v0.6.1neg".to_owned(),
+                "vmaf_v1.0.16_3d0h".to_owned(),
+            ]
+        );
+        let mut lower: Vec<String> = models.iter().map(|m| m.to_ascii_lowercase()).collect();
+        lower.sort();
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| m.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+            lower,
+            "应按 OrdinalIgnoreCase 升序"
+        );
+        assert_eq!(
+            models
+                .iter()
+                .filter(|m| m.eq_ignore_ascii_case("vmaf_v1.0.16_3d0h"))
+                .count(),
+            1,
+            "跨文件大小写不同的同名模型只保留一个"
+        );
     }
 
-    /// 可选真机测试：`FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG=/path/to/ffmpeg` 时扫描真实构建。
+    #[test]
+    fn vmaf_model_names_sort_uses_ordinal_ignore_case_not_lowercase() {
+        let dir = TempDir::new("vmaf-win-ordinal-sort");
+        let ffmpeg = write_fixture(
+            &dir,
+            "ffmpeg.exe",
+            b"\x00vmaf_v1.0.0_b\x00vmaf_v1.0.0neg\x00",
+        );
+        // .NET OrdinalIgnoreCase: 'N'(78) < '_'(95)；小写排序会错误地先放 `_b`。
+        assert_eq!(
+            vmaf_model_names(&ffmpeg),
+            vec!["vmaf_v1.0.0neg".to_owned(), "vmaf_v1.0.0_b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn vmaf_model_scan_ignores_missing_ffmpeg_and_unreadable_targets() {
+        let dir = TempDir::new("vmaf-win-missing");
+        write_fixture(&dir, "avfilter-11.dll", b"\x00vmaf_v1.0.16_3d0h\x00");
+        let missing = dir.path().join("not-there-ffmpeg.exe");
+        assert!(vmaf_model_names(&missing).is_empty());
+        assert!(vmaf_hdr_models_supported(&missing));
+
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"MZ");
+        assert_eq!(
+            vmaf_model_names(&ffmpeg),
+            vec!["vmaf_v1.0.16_3d0h".to_owned()]
+        );
+    }
+
+    #[test]
+    fn vmaf_hdr_support_scans_windows_avfilter_dll_for_zimg_flag() {
+        let dir = TempDir::new("vmaf-win-zimg");
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00ffmpeg\x00");
+        // 只有不带 lib 前缀的滤镜 DLL 带有 zimg 缺失标记：同样必须识别为不支持 HDR。
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00hdr_vmaf_v1.1.8_3d0h\x00libvmaf was built without zimg support\x00",
+        );
+        assert!(!vmaf_hdr_models_supported(&ffmpeg));
+
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00hdr_vmaf_v1.1.8_3d0h\x00libvmaf with zimg\x00",
+        );
+        assert!(vmaf_hdr_models_supported(&ffmpeg));
+
+        write_fixture(
+            &dir,
+            "LIBAVFILTER-12.DLL",
+            b"\x00libvmaf was built without zimg support\x00",
+        );
+        assert!(!vmaf_hdr_models_supported(&ffmpeg));
+    }
+
+    /// 4K AUTO 原始 bug 复现：只放 avfilter-11.dll，模型表必须被发现并选中 4K V1。
+    #[test]
+    fn vmaf_avfilter_dll_only_resolves_4k_auto_v1_like_3fui() {
+        let dir = TempDir::new("vmaf-win-4k-v1");
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00no model strings in exe\x00");
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00libvmaf=version=vmaf_v0.6.1:model=vmaf_v1.0.16_3d0h\x00\
+              vmaf_v1.0.16_5d0h\x00vmaf_v1.0.16_1d5h_2160\x00vmaf_v1.0.16_3d0h_2160\x00\
+              vmaf_v1.0.16_hfr_3d0h_2160\x00vmaf_4k_v0.6.1neg\x00vmaf_neg\x00",
+        );
+        let names = vmaf_model_names(&ffmpeg);
+        assert!(names.iter().any(|m| m == "vmaf_v1.0.16_1d5h_2160"));
+        assert!(names.iter().any(|m| m == "vmaf_4k_v0.6.1neg"));
+
+        let items = build_vmaf_model_items(&names, false);
+        let (selected, note) = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect("仅 avfilter-11.dll 提供 4K V1 时 AUTO 应成功");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_1d5h_2160");
+        assert_eq!(selected.display_text(), "V1 · 4K · 1.5H");
+        assert_eq!(note, "AUTO → V1 · 4K · 1.5H（vmaf_v1.0.16_1d5h_2160）");
+    }
+
+    /// 确无 4K V1 时按 3FUI 回退同档 V0 NEG（并保留 notes），不改用非 4K 模型。
+    #[test]
+    fn vmaf_avfilter_dll_only_4k_auto_falls_back_to_4k_v0_neg() {
+        let dir = TempDir::new("vmaf-win-4k-neg");
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00ffmpeg\x00");
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00vmaf_v0.6.1\x00vmaf_v0.6.1neg\x00vmaf_4k_v0.6.1neg\x00\
+              vmaf_v1.0.16_3d0h\x00vmaf_v1.0.16_hfr_3d0h\x00",
+        );
+        let names = vmaf_model_names(&ffmpeg);
+        let items = build_vmaf_model_items(&names, false);
+        let (selected, note) = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect("同档无 V1 应回退 4K V0 NEG");
+        assert_eq!(selected.model.label, "vmaf_4k_v0.6.1neg");
+        assert_eq!(
+            note,
+            "AUTO → V0 · 4K（vmaf_4k_v0.6.1neg）；同分辨率缺少适用 V1，已回退 V0 NEG"
+        );
+
+        // 只有非 4K 模型时保持报错，不擅自放宽到非 4K 档。
+        let dir = TempDir::new("vmaf-win-no-4k");
+        let ffmpeg = write_fixture(&dir, "ffmpeg.exe", b"\x00ffmpeg\x00");
+        write_fixture(
+            &dir,
+            "avfilter-11.dll",
+            b"\x00vmaf_v0.6.1neg\x00vmaf_v1.0.16_3d0h\x00vmaf_v1.0.16_hfr_3d0h\x00",
+        );
+        let items = build_vmaf_model_items(&vmaf_model_names(&ffmpeg), false);
+        let error = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect_err("没有同档模型应保持失败");
+        assert_eq!(
+            error,
+            "未找到4K档适用的 V1 或 V0 NEG 模型。请刷新模型列表、更新 FFmpeg 或手动选择模型。"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vmaf_model_names_scans_unix_shared_libraries() {
+        for (file, model) in [
+            ("libavfilter.so.12", "vmaf_v1.0.16_3d0h_2160"),
+            ("libvmaf.so.3.0.0", "vmaf_4k_v0.6.1neg"),
+            ("libavfilter.10.dylib", "hdr_vmaf_v1.1.8_3d0h_2160"),
+            ("libvmaf.3.dylib", "vmaf_v1.0.16_5d0h"),
+        ] {
+            let dir = TempDir::new("vmaf-unix-lib");
+            let ffmpeg = write_fixture(&dir, "ffmpeg", b"\x00ffmpeg\x00");
+            write_fixture(&dir, file, format!("\x00{model}\x00").as_bytes());
+            assert_eq!(
+                vmaf_model_names(&ffmpeg),
+                vec![model.to_owned()],
+                "非 Windows 应扫描 {file}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vmaf_hdr_support_scans_unix_shared_library_for_zimg_flag() {
+        let dir = TempDir::new("vmaf-unix-zimg");
+        let ffmpeg = write_fixture(&dir, "ffmpeg", b"\x00ffmpeg\x00");
+        write_fixture(
+            &dir,
+            "libavfilter.so.12",
+            b"\x00libvmaf was built without zimg support\x00",
+        );
+        assert!(!vmaf_hdr_models_supported(&ffmpeg));
+    }
+
+    /// 可选真机测试：`FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG=/path/to/ffmpeg` 时扫描真实新构建。
     #[test]
     fn vmaf_models_from_real_ffmpeg_if_configured() {
         let Ok(path) = std::env::var("FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG") else {
@@ -1329,32 +1751,22 @@ mod tests {
         );
     }
 
+    /// 可选真机诊断（兼容较旧共享构建）：`FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG_DIAGNOSTIC`。
     #[test]
-    fn version_ordering_and_parse_edge_cases() {
-        assert!(FfmpegVersion::new(7, 1, 1) < FfmpegVersion::new(8, 0, 0));
-        assert_eq!(
-            FfmpegVersion::parse("ffmpeg version 8.1 Copyright"),
-            Some(FfmpegVersion::new(8, 1, 0))
+    fn vmaf_models_from_real_ffmpeg_diagnostic_if_configured() {
+        let Ok(path) = std::env::var("FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG_DIAGNOSTIC") else {
+            eprintln!("跳过：未设置 FFMPEGFREEUI_RS_TEST_VMAF_FFMPEG_DIAGNOSTIC");
+            return;
+        };
+        let path = PathBuf::from(path);
+        let models = vmaf_model_names(&path);
+        eprintln!(
+            "诊断：{} → {} 个模型：{:?}；HDR zimg 支持={}",
+            path.display(),
+            models.len(),
+            models,
+            vmaf_hdr_models_supported(&path)
         );
-        assert_eq!(
-            FfmpegVersion::parse("  ffmpeg version 9.0.1-static Copyright"),
-            Some(FfmpegVersion::new(9, 0, 1))
-        );
-        // 每日构建（nightly/git）也必须有版本信息：用户反馈 -... 被误报“无法解析版本号”。
-        let nightly =
-            FfmpegVersion::parse("ffmpeg version N-128212-g17a4a474f4-20261030 Copyright (c) 2000-2026 the FFmpeg developers")
-                .expect("nightly 构建应能解析");
-        assert!(nightly.is_nightly(), "应标记为 nightly/git 构建");
-        assert!(
-            nightly.to_string().contains("N-128212"),
-            "nightly 显示应保留原始版本标记：{nightly}"
-        );
-        let release = FfmpegVersion::parse("ffmpeg version 8.1 Copyright").expect("正式版");
-        assert!(nightly > release, "nightly 应视为比正式版更新");
-        assert_eq!(FfmpegVersion::parse("ffmpeg version"), None);
-        assert_eq!(
-            FfmpegVersion::parse("ffmpeg version 8.1.3-1.fc44 Copyright"),
-            Some(FfmpegVersion::new(8, 1, 3))
-        );
+        assert!(!models.is_empty(), "未扫描到任何 VMAF 模型");
     }
 }

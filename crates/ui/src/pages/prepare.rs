@@ -48,6 +48,23 @@ const HINT_AREA_HEIGHT: f32 = 30.0;
 /// 3FUI 准备页底部提示（Designer `HtmlColorLabel1.Text`，2026-12-14 截图一致）。
 const PREPARE_HINT: &str =
     "可以直接把文件拖进编码队列来开始，如果文件很多或者有其他需求再用这个页面";
+/// Wayland 原生后端提示徽标文案。
+const WAYLAND_BADGE_TEXT: &str = "Wayland 原生模式";
+/// Wayland 原生后端拖放限制说明（完整换行，不裁切）。
+const WAYLAND_NOTICE_TEXT: &str = "系统不支持把文件拖进窗口（winit 0.30 的 Wayland 后端限制）。\
+     请用「添加文件/添加文件夹及子目录」；也可在\
+     「软件设置 → 界面显示 → 窗口后端」改用 X11 后端后重启。";
+/// Wayland 徽标字体与容器参数（与 `widgets::chip` 的视觉样式一致）。
+const WAYLAND_BADGE_FONT_SIZE: f32 = 11.5;
+/// 徽标文字左右内边距。
+const WAYLAND_BADGE_PADDING_X: f32 = 8.0;
+/// 徽标容器固定高度。
+const WAYLAND_BADGE_HEIGHT: f32 = 20.0;
+/// 徽标右缘到说明左缘的列间距。
+const WAYLAND_NOTICE_GAP: f32 = 8.0;
+/// 说明换行的像素舍入保护量：epaint 行宽按整像素取整，可能比 `max_width`
+/// 多出不足 1px；预留 1px 保证窄窗最右字形仍落在可用宽度内。
+const WAYLAND_NOTICE_WRAP_GUARD: f32 = 1.0;
 
 /// 3FUI 控件表面色：对照 1200×700 的 3FUI 准备页截图实测 RGB(64,64,64)。
 /// 工具条按钮、表头与表格底共用同一表面色，比页面底色 RGB(36,36,36) 亮一档；
@@ -148,6 +165,77 @@ fn prepare_row_height(ui: &egui::Ui, theme: &Theme) -> f32 {
         .size()
         .y;
     line_height + theme.table_item_padding * 2.0
+}
+
+/// galley 首行文字基线（相对 galley 顶部）。
+fn notice_first_baseline(galley: &egui::Galley) -> f32 {
+    let Some(placed) = galley.rows.first() else {
+        return 0.0;
+    };
+    let Some(glyph) = placed.row.glyphs.first() else {
+        return 0.0;
+    };
+    placed.pos.y + glyph.pos.y
+}
+
+/// Wayland 原生模式提示：左徽标固定测量宽度，右说明只在剩余宽度内换行。
+///
+/// 旧实现放在 `horizontal_wrapped` 中：egui 的横向换行布局按整行可用宽度排版，
+/// 把首行缩进写进 `leading_space`，续行却回到整行左缘（钻到徽标下方）；同时
+/// 横向换行默认按行中心对齐，20px 高的徽标与说明文本顶部/基线不一致。
+/// 这里按实际 galley 度量手工排两列：两列顶部同在行顶，徽标文字按首行基线
+/// 定位，说明 galley 直接以剩余宽度换行，所有续行天然共用说明左轴。
+fn wayland_notice(ui: &mut egui::Ui, theme: &Theme) {
+    let available_width = ui.available_width().max(1.0);
+    let painter = ui.painter().clone();
+    let badge_galley = painter.layout_no_wrap(
+        WAYLAND_BADGE_TEXT.to_owned(),
+        egui::FontId::proportional(WAYLAND_BADGE_FONT_SIZE),
+        theme.warning,
+    );
+    let badge_width = badge_galley.size().x + WAYLAND_BADGE_PADDING_X * 2.0;
+    let notice_width =
+        (available_width - badge_width - WAYLAND_NOTICE_GAP - WAYLAND_NOTICE_WRAP_GUARD).max(1.0);
+    let notice_job = widgets::cjk_layout_job(
+        WAYLAND_NOTICE_TEXT.to_owned(),
+        egui::FontId::proportional(theme.font_small),
+        theme.text_secondary,
+        notice_width,
+    );
+    let notice_galley = painter.layout_job(notice_job);
+    // 保留原横向工具行的 30px 交互高度，Wayland 提示下方工具条位置不跳动。
+    let row_height = WAYLAND_BADGE_HEIGHT
+        .max(notice_galley.size().y)
+        .max(ui.spacing().interact_size.y);
+    let (row_rect, _response) = ui.allocate_exact_size(
+        egui::vec2(available_width, row_height),
+        egui::Sense::hover(),
+    );
+    let badge_rect = egui::Rect::from_min_size(
+        row_rect.left_top(),
+        egui::vec2(badge_width, WAYLAND_BADGE_HEIGHT),
+    );
+    painter.rect_filled(
+        badge_rect,
+        egui::CornerRadius::same(10),
+        egui::Color32::from_rgba_unmultiplied(
+            theme.warning.r(),
+            theme.warning.g(),
+            theme.warning.b(),
+            40,
+        ),
+    );
+    // 徽标容器顶部与说明顶部对齐；容器内文字按真实首行基线定位（仅本页调整，
+    // 不改全局 `widgets::chip` 的高度/居中线）。说明首行基线即行顶加首行基线。
+    let notice_baseline = notice_first_baseline(&notice_galley);
+    let badge_baseline = notice_first_baseline(&badge_galley);
+    let badge_pos = egui::pos2(
+        badge_rect.left() + WAYLAND_BADGE_PADDING_X,
+        row_rect.top() + notice_baseline - badge_baseline,
+    );
+    let notice_pos = egui::pos2(badge_rect.right() + WAYLAND_NOTICE_GAP, row_rect.top());
+    painter.galley(badge_pos, badge_galley, theme.warning);
+    painter.galley(notice_pos, notice_galley, theme.text_secondary);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +415,9 @@ fn prepare_table(
         let visuals = ui.visuals_mut();
         visuals.override_text_color = Some(theme.table_row_text);
         visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        // 行高亮（选中/悬停）由本页自绘为内缩圆角卡；关闭 egui_extras 逐列铺满的
+        // 零圆角悬停/选中底色（其行悬停色取 widgets.hovered.bg_fill）。
+        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
         visuals.selection.bg_fill = theme.table_row_selected;
         // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
@@ -476,19 +567,29 @@ fn prepare_table(
             }
         });
 
-        let _body_output = table.body(|body| {
+        let _body_output = table.body(|mut body| {
+            let body_viewport = body.max_rect();
+            let row_painter = body
+                .ui_mut()
+                .painter()
+                .clone()
+                .with_clip_rect(body_viewport);
             body.rows(row_height, files.len(), |mut row| {
                 let index = row.index();
-                row.set_selected(selected == Some(index));
                 let Some(file) = files.get(index) else {
                     return;
                 };
+                // 本行高亮占位先入表体绘制层（内容之前），后回填圆角卡：底色在文字之下，
+                // 并跨列绘制。边框/列宽/滚动槽仍由既有 TableBuilder 列布局决定。
+                let highlight_slot = row_painter.add(egui::Shape::Noop);
+                let mut row_rect = egui::Rect::NOTHING;
                 let name = file.name.clone();
                 let path = file.path_display();
                 let ext = file.ext_upper.clone();
                 let size = file.size_text();
                 row.col(|ui| {
                     let _cell_rect = ui.max_rect();
+                    row_rect = row_rect.union(_cell_rect);
                     table_cell(ui, |ui| {
                         let _label_response = ui.add(
                             egui::Label::new(
@@ -510,6 +611,7 @@ fn prepare_table(
                 });
                 row.col(|ui| {
                     let _cell_rect = ui.max_rect();
+                    row_rect = row_rect.union(_cell_rect);
                     table_cell(ui, |ui| {
                         let _label_response = ui.add(
                             egui::Label::new(
@@ -531,6 +633,7 @@ fn prepare_table(
                 });
                 row.col(|ui| {
                     let _cell_rect = ui.max_rect();
+                    row_rect = row_rect.union(_cell_rect);
                     table_cell(ui, |ui| {
                         let _label_response = ui.add(
                             egui::Label::new(
@@ -552,6 +655,7 @@ fn prepare_table(
                 });
                 row.col(|ui| {
                     let _cell_rect = ui.max_rect();
+                    row_rect = row_rect.union(_cell_rect);
                     table_cell(ui, |ui| {
                         // 大小列固定 71px 可见宽度；本项目的 "700.0 MiB" 格式比 3FUI
                         // 的 "700M" 长，沿用 12px 字号避免数值被截断成省略号。
@@ -574,6 +678,25 @@ fn prepare_table(
                     });
                 });
                 let response = row.response();
+                if row_rect.is_positive() {
+                    let is_selected = selected == Some(index);
+                    let is_hovered = response.hovered();
+                    if is_selected || is_hovered {
+                        let fill = if is_selected {
+                            theme.table_row_selected
+                        } else {
+                            theme.table_row_hover
+                        };
+                        row_painter.set(
+                            highlight_slot,
+                            egui::Shape::rect_filled(
+                                row_rect,
+                                egui::CornerRadius::same(theme.table_row_radius),
+                                fill,
+                            ),
+                        );
+                    }
+                }
                 #[cfg(test)]
                 table_interaction_probe::record_row(index, &response);
                 // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
@@ -665,17 +788,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     // Wayland 原生窗口无法接收文件管理器拖放（winit 0.30 限制），给出平台提示。
     if state.platform_backend == PlatformBackend::Wayland {
-        ui.horizontal_wrapped(|ui| {
-            widgets::chip(ui, "Wayland 原生模式", theme.warning);
-            widgets::wrapped_label(
-                ui,
-                "系统不支持把文件拖进窗口（winit 0.30 的 Wayland 后端限制）。\
-                 请用「添加文件/添加文件夹及子目录」；也可在\
-                 「软件设置 → 界面显示 → 窗口后端」改用 X11 后端后重启。",
-                theme.text_secondary,
-                theme.font_small,
-            );
-        });
+        wayland_notice(ui, &theme);
         ui.add_space(8.0);
     }
 
@@ -1455,6 +1568,43 @@ mod tests {
                 now: 0.0,
             }
         }
+
+        fn geometry(theme: Theme, backend: PlatformBackend) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            let mut state = AppState::new(
+                ffmpegfreeui_rs_core::settings::DataPaths::from_root(unique_prepare_test_root()),
+                ffmpegfreeui_rs_core::settings::Settings::default(),
+            );
+            state.theme = theme;
+            state.theme.apply(&ctx, 1.0);
+            state.platform_backend = backend;
+            Self {
+                ctx,
+                state,
+                now: 0.0,
+            }
+        }
+
+        fn geometry_frame(&mut self, width: f32) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                )),
+                time: Some(self.now),
+                predicted_dt: TEST_FRAME_DT as f32,
+                focused: true,
+                ..Default::default()
+            };
+            self.now += TEST_FRAME_DT;
+            let ctx = &self.ctx;
+            let state = &mut self.state;
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+            let mut output = ctx.run_ui(input, |ui| render(state, ui, &cmd_tx));
+            output.textures_delta.clear();
+            output
+        }
     }
 
     impl PrepareInputHarness for RenderHarness {
@@ -1498,6 +1648,285 @@ mod tests {
             .collect();
         assert_eq!(cells.len(), 4, "第 {row} 行应有四列：{cells:?}");
         egui::Rect::from_min_max(cells[0].cell_rect.min, cells[3].cell_rect.max)
+    }
+
+    #[derive(Debug)]
+    struct NoticeTextGeometry {
+        text: String,
+        pos: egui::Pos2,
+        size: egui::Vec2,
+        rows: usize,
+        elided: bool,
+        row_lefts: Vec<f32>,
+        row_rights: Vec<f32>,
+        first_baseline: f32,
+        first_center_y: f32,
+    }
+
+    impl NoticeTextGeometry {
+        fn rect(&self) -> egui::Rect {
+            egui::Rect::from_min_size(self.pos, self.size)
+        }
+    }
+
+    /// 收集一帧里的 Wayland 提示文字/徽标背景几何（真实 egui 排版结果，不走估算）。
+    fn collect_notice_shapes(
+        output: &egui::FullOutput,
+        badge_fill: egui::Color32,
+    ) -> (Vec<NoticeTextGeometry>, Vec<egui::Rect>) {
+        fn walk(
+            shape: &egui::Shape,
+            badge_fill: egui::Color32,
+            texts: &mut Vec<NoticeTextGeometry>,
+            badge_rects: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    let galley = &text_shape.galley;
+                    let pos = text_shape.pos;
+                    let first_glyph = galley
+                        .rows
+                        .first()
+                        .and_then(|placed| placed.row.glyphs.first())
+                        .map(|glyph| {
+                            (
+                                galley.rows[0].pos.y,
+                                glyph.pos.y,
+                                glyph.font_ascent,
+                                glyph.font_height,
+                            )
+                        });
+                    let first_baseline = first_glyph
+                        .map(|(row_top, baseline, _, _)| pos.y + row_top + baseline)
+                        .unwrap_or(pos.y);
+                    let first_center_y = first_glyph
+                        .map(|(row_top, baseline, ascent, height)| {
+                            pos.y + row_top + baseline - ascent + height * 0.5
+                        })
+                        .unwrap_or(pos.y);
+                    let mut row_lefts = Vec::new();
+                    let mut row_rights = Vec::new();
+                    for placed in &galley.rows {
+                        let visible: Vec<_> = placed
+                            .row
+                            .glyphs
+                            .iter()
+                            .filter(|glyph| !glyph.chr.is_whitespace())
+                            .collect();
+                        let left = visible.first().map_or(pos.x + placed.pos.x, |glyph| {
+                            pos.x + placed.pos.x + glyph.pos.x
+                        });
+                        let right = visible.iter().fold(left, |max_right, glyph| {
+                            max_right.max(pos.x + placed.pos.x + glyph.pos.x + glyph.advance_width)
+                        });
+                        row_lefts.push(left);
+                        row_rights.push(right);
+                    }
+                    texts.push(NoticeTextGeometry {
+                        text: galley.text().to_owned(),
+                        pos,
+                        size: galley.size(),
+                        rows: galley.rows.len(),
+                        elided: galley.elided,
+                        row_lefts,
+                        row_rights,
+                        first_baseline,
+                        first_center_y,
+                    });
+                }
+                egui::Shape::Rect(rect) => {
+                    if rect.fill == badge_fill {
+                        badge_rects.push(rect.rect);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, badge_fill, texts, badge_rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        let mut badge_rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, badge_fill, &mut texts, &mut badge_rects);
+        }
+        (texts, badge_rects)
+    }
+
+    fn notice_badge_fill(theme: &Theme) -> egui::Color32 {
+        egui::Color32::from_rgba_unmultiplied(
+            theme.warning.r(),
+            theme.warning.g(),
+            theme.warning.b(),
+            40,
+        )
+    }
+
+    /// 回归（用户反馈）：Wayland 原生模式徽标与说明两列顶部对齐、首行基线一致、
+    /// 所有续行回到说明首行左轴且只在剩余宽度内换行，窄窗无横向溢出。
+    #[test]
+    fn wayland_notice_columns_align_baseline_and_wrap_inside_remaining_width() {
+        for (theme_name, theme) in [("深色", Theme::dark()), ("浅色", Theme::light())] {
+            for width in [850.0_f32, 600.0, 480.0] {
+                let mut harness = RenderHarness::geometry(theme, PlatformBackend::Wayland);
+                let _ = harness.geometry_frame(width);
+                let output = harness.geometry_frame(width);
+                let (texts, badge_rects) =
+                    collect_notice_shapes(&output, notice_badge_fill(&theme));
+                let badge = texts
+                    .iter()
+                    .find(|text| text.text == WAYLAND_BADGE_TEXT)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name} {width}px 缺少 Wayland 徽标文字：{texts:#?}")
+                    });
+                let notice = texts
+                    .iter()
+                    .find(|text| text.text == WAYLAND_NOTICE_TEXT)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name} {width}px 缺少 Wayland 完整说明文字：{texts:#?}")
+                    });
+                let badge_rect = badge_rects
+                    .iter()
+                    .copied()
+                    .find(|rect| rect.contains(badge.rect().center()))
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name} {width}px 找不到徽标背景：{badge_rects:?}")
+                    });
+                assert_eq!(badge.rows, 1, "{theme_name} {width}px 徽标文字应单行");
+                assert!(
+                    notice.rows >= 2,
+                    "{theme_name} {width}px 说明应换行（实际 {} 行）",
+                    notice.rows
+                );
+                assert!(!notice.elided, "{theme_name} {width}px 说明不得被裁切/省略");
+
+                let baseline_gap = (badge.first_baseline - notice.first_baseline).abs();
+                assert!(
+                    baseline_gap <= 1.0,
+                    "{theme_name} {width}px 首行基线差 {baseline_gap:.2}px > 1px：\
+                     徽标 {:.2} 说明 {:.2}",
+                    badge.first_baseline,
+                    notice.first_baseline
+                );
+                let center_gap = (badge.first_center_y - notice.first_center_y).abs();
+                assert!(
+                    center_gap <= 1.0,
+                    "{theme_name} {width}px 首行中心差 {center_gap:.2}px > 1px：\
+                     徽标 {:.2} 说明 {:.2}",
+                    badge.first_center_y,
+                    notice.first_center_y
+                );
+                assert!(
+                    (badge_rect.top() - notice.rect().top()).abs() <= 0.5,
+                    "{theme_name} {width}px 两列顶部应一致：徽标 {:.2} 说明 {:.2}",
+                    badge_rect.top(),
+                    notice.rect().top()
+                );
+                assert!(
+                    badge_rect.left() + 0.5 < badge.rect().left()
+                        && badge.rect().right() < badge_rect.right(),
+                    "{theme_name} {width}px 徽标文字应位于徽标容器内：\
+                     rect={badge_rect:?} text={:?}",
+                    badge.rect()
+                );
+
+                let first_left = notice.row_lefts[0];
+                for (row, left) in notice.row_lefts.iter().enumerate() {
+                    assert!(
+                        (left - first_left).abs() <= 0.01,
+                        "{theme_name} {width}px 说明第 {row} 行左缘 {left:.2} \
+                         应等于首行左缘 {first_left:.2}（不得钻到徽标下方）"
+                    );
+                }
+                assert!(
+                    first_left >= badge_rect.right() + WAYLAND_NOTICE_GAP - 0.01,
+                    "{theme_name} {width}px 说明左缘 {first_left:.2} 应越过徽标右缘 \
+                     {:.2} 加间距 {WAYLAND_NOTICE_GAP}",
+                    badge_rect.right()
+                );
+                assert!(
+                    first_left > badge_rect.right() + 1.0,
+                    "{theme_name} {width}px 说明不得压在徽标下方"
+                );
+                assert!(
+                    badge_rect.right() <= width + 0.01,
+                    "{theme_name} {width}px 徽标右缘 {:.2} 横向溢出",
+                    badge_rect.right()
+                );
+                for (row, right) in notice.row_rights.iter().enumerate() {
+                    assert!(
+                        *right <= width + 0.01,
+                        "{theme_name} {width}px 说明第 {row} 行右缘 {right:.3} 横向溢出\
+                         （徽标 rect={badge_rect:?}，说明 pos={:?} size={:?}，\
+                         row_lefts={:?} row_rights={:?}）",
+                        notice.pos,
+                        notice.size,
+                        notice.row_lefts,
+                        notice.row_rights
+                    );
+                }
+                assert!(
+                    notice.size.x <= width - first_left + 0.5,
+                    "{theme_name} {width}px 说明 galley 宽 {:.2} 超过剩余列宽 {:.2}",
+                    notice.size.x,
+                    width - first_left
+                );
+            }
+        }
+    }
+
+    /// 非 Wayland 状态不出现该提示行，工具条仍在原页面顶部（不被提示行挤下）。
+    #[test]
+    fn wayland_notice_is_hidden_for_x11_and_toolbar_stays_at_original_top() {
+        for (theme_name, theme) in [("深色", Theme::dark()), ("浅色", Theme::light())] {
+            let width = 850.0_f32;
+            let mut x11 = RenderHarness::geometry(theme, PlatformBackend::X11);
+            let _ = x11.geometry_frame(width);
+            let x11_output = x11.geometry_frame(width);
+            let (x11_texts, x11_badge_rects) =
+                collect_notice_shapes(&x11_output, notice_badge_fill(&theme));
+            assert!(
+                x11_badge_rects.is_empty(),
+                "{theme_name} X11 不应绘制 Wayland 徽标背景：{x11_badge_rects:?}"
+            );
+            assert!(
+                x11_texts
+                    .iter()
+                    .all(|text| !text.text.contains("Wayland 原生模式")
+                        && !text.text.contains("系统不支持把文件拖进窗口")),
+                "{theme_name} X11 不应出现 Wayland 提示行"
+            );
+            let x11_toolbar = x11_texts
+                .iter()
+                .find(|text| text.text == "加入编码队列")
+                .unwrap_or_else(|| panic!("{theme_name} X11 缺少工具条按钮：{x11_texts:#?}"));
+            assert!(
+                x11_toolbar.rect().top() < 15.0,
+                "{theme_name} X11 工具条应贴页面顶部（实际 top={:.2}）",
+                x11_toolbar.rect().top()
+            );
+
+            let mut wayland = RenderHarness::geometry(theme, PlatformBackend::Wayland);
+            let _ = wayland.geometry_frame(width);
+            let wayland_output = wayland.geometry_frame(width);
+            let (wayland_texts, _) =
+                collect_notice_shapes(&wayland_output, notice_badge_fill(&theme));
+            let wayland_toolbar = wayland_texts
+                .iter()
+                .find(|text| text.text == "加入编码队列")
+                .unwrap_or_else(|| {
+                    panic!("{theme_name} Wayland 缺少工具条按钮：{wayland_texts:#?}")
+                });
+            assert!(
+                wayland_toolbar.rect().top() >= x11_toolbar.rect().top() + 20.0,
+                "{theme_name} Wayland 工具条应位于提示行下方：X11 top={:.2} Wayland top={:.2}",
+                x11_toolbar.rect().top(),
+                wayland_toolbar.rect().top()
+            );
+        }
     }
 
     fn layout_signature(snapshot: &Snapshot) -> Vec<(usize, usize, i32, i32)> {
@@ -2162,5 +2591,179 @@ mod tests {
         let release = harness.click_at(blank);
         assert_eq!(release.outcome.clicked, Some(target));
         assert_eq!(release.outcome.double_clicked, None);
+    }
+
+    #[test]
+    fn prepare_row_highlight_uses_inset_rounded_card_and_first_column_padding_both_themes() {
+        fn collect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+        fn text_origins(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push((text.galley.text().to_owned(), text.pos));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = egui::Context::default();
+            let mut applied = theme;
+            applied.animations = false;
+            applied.apply(&ctx, 1.0);
+            let files = test_prepared_files(3);
+            let reserve = ctx
+                .style_of(if tag == "dark" {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                })
+                .spacing
+                .scroll
+                .allocated_width();
+            let frame = |selected: Option<usize>, events: Vec<egui::Event>| {
+                let input = raw_input_at(0.0, events);
+                table_interaction_probe::reset();
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.set_min_width(720.0);
+                    ui.set_max_width(720.0);
+                    egui::Frame::NONE
+                        .fill(theme.list_surface)
+                        .corner_radius(theme.corner_lg())
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: TABLE_SIDE_PADDING as i8,
+                                    right: 0,
+                                    top: 0,
+                                    bottom: 0,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_height(250.0);
+                                    let _ = prepare_table(ui, &theme, &files, selected, 250.0);
+                                });
+                        });
+                });
+                let shapes = collect_shapes(&output);
+                let texts = text_origins(&output);
+                output.textures_delta.clear();
+                (shapes, texts, table_interaction_probe::take())
+            };
+            for _ in 0..3 {
+                let _ = frame(Some(0), Vec::new());
+            }
+            let (shapes, texts, snapshot) = frame(Some(0), Vec::new());
+            let shell = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface
+                        && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                        && (shape.rect.width() - 720.0).abs() <= 1.5
+                        && shape.rect.width() > 100.0
+                })
+                .map(|shape| shape.rect)
+                .expect("应绘制 720 宽圆角列表壳");
+            let selected_cards: Vec<_> = shapes
+                .iter()
+                .filter(|shape| {
+                    shape.fill == theme.table_row_selected
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                        && shape.rect.height() > 20.0
+                })
+                .map(|shape| shape.rect)
+                .collect();
+            assert_eq!(
+                selected_cards.len(),
+                1,
+                "{tag}: 准备页选中行应只有一张圆角高亮卡"
+            );
+            let card = selected_cards[0];
+            assert_eq!(
+                theme.table_row_radius, 12,
+                "{tag}: 高亮圆角应与队列一致为 12"
+            );
+            assert!(
+                card.left() - shell.left() >= 9.0
+                    && shell.right() - card.right() >= reserve - 0.75
+                    && card.width() < shell.width() - 2.0,
+                "{tag}: 高亮卡应相对列表壳左右内缩（左/右 gutter 10）：card={card:?} shell={shell:?} reserve={reserve}"
+            );
+            let header = texts
+                .iter()
+                .find(|(text, _)| text == "文件名")
+                .map(|(_, pos)| *pos)
+                .expect("应绘制文件名表头");
+            let first_body = texts
+                .iter()
+                .find(|(text, _)| text == "片段 00.mp4")
+                .map(|(_, pos)| *pos)
+                .expect("应绘制首行文件名");
+            assert!(
+                first_body.x - shell.left() >= 18.0,
+                "{tag}: 首列文字相对列表壳至少 18px 左内边距：text={first_body:?} shell={shell:?}"
+            );
+            assert!(
+                first_body.x - card.left() >= 8.0,
+                "{tag}: 首列文字必须在高亮卡内保留左内边距：text={first_body:?} card={card:?}"
+            );
+            assert!(
+                (first_body.x - header.x).abs() <= 1.0,
+                "{tag}: 表头与首行文字左缘应对齐：header={header:?} body={first_body:?}"
+            );
+            let row1 = row_bounds(&snapshot, 1);
+            let hover_pos = row1.center();
+            let _ = frame(Some(0), vec![egui::Event::PointerMoved(hover_pos)]);
+            let (shapes, _, _) = frame(Some(0), Vec::new());
+            let hover_cards: Vec<_> = shapes
+                .iter()
+                .filter(|shape| {
+                    shape.fill == theme.table_row_hover
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                        && shape.rect.height() > 20.0
+                })
+                .map(|shape| shape.rect)
+                .collect();
+            assert_eq!(
+                hover_cards.len(),
+                1,
+                "{tag}: 准备页未选中悬停行应有一张圆角高亮卡"
+            );
+            assert!(
+                hover_cards[0].left() - shell.left() >= 9.0
+                    && shell.right() - hover_cards[0].right() >= reserve - 0.75,
+                "{tag}: 悬停卡应与选中卡同样相对列表壳内缩：hover={:?} shell={shell:?} reserve={reserve}",
+                hover_cards[0]
+            );
+        }
     }
 }

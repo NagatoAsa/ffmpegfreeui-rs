@@ -256,7 +256,7 @@ impl VmafModelItem {
     /// 3FUI 下拉框显示文本。
     #[must_use]
     pub fn display_text(&self) -> String {
-        if self.is_other {
+        if self.is_other || self.is_non_neg {
             return self.model.label.clone();
         }
         if self.is_auto {
@@ -371,6 +371,29 @@ pub fn parse_vmaf_model_item(name: &str) -> Option<VmafModelItem> {
     })
 }
 
+/// 3FUI `获取Vmaf主版本`：从模型名首个 `(?:^|_)v(\d+)\.` 取主版本；找不到/溢出返回 -1。
+///
+/// 与 `解析Vmaf模型显示项` 内要求完整 `vX.Y.Z` 的版本匹配不同：排序、CUDA 项生成和
+/// AUTO 选择在上游都通过该 helper 重新读取模型名，这里保持一致（不直接信任结构体字段）。
+fn vmaf_major_version(model: &str) -> i32 {
+    let lower = model.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'v' || (index > 0 && bytes[index - 1] != b'_') {
+            continue;
+        }
+        let digits_start = index + 1;
+        let mut cursor = digits_start;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > digits_start && cursor < bytes.len() && bytes[cursor] == b'.' {
+            return lower[digits_start..cursor].parse::<i32>().unwrap_or(-1);
+        }
+    }
+    -1
+}
+
 /// 3FUI `官方HdrVmaf模型`：官方 HDR 模型目录（运行库未检测到时也显示，`is_runtime_detected=false`）。
 pub const OFFICIAL_HDR_VMAF_MODELS: &[&str] = &[
     "hdr_vmaf_v1.1.8_3d0h",
@@ -411,8 +434,16 @@ pub fn vmaf_other_candidates(scanned: &[String], listed: &[VmafModelItem]) -> Ve
         }
         candidates.push(name.to_owned());
     }
-    candidates.sort_by_key(|name| name.to_ascii_lowercase());
+    candidates.sort_by(|left, right| compare_ordinal_ignore_ascii_case(left, right));
     candidates
+}
+
+/// 与 .NET `StringComparer.OrdinalIgnoreCase` 对 ASCII 模型名等价：先转大写再按序数比较。
+///
+/// 不能用 `to_ascii_lowercase()` 排序：小写字母（97..122）排在下划线（95）之后，
+/// 而 OrdinalIgnoreCase 使用大写序数（`A`..`Z` = 65..90），排在 `_` 之前。
+fn compare_ordinal_ignore_ascii_case(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_ascii_uppercase().cmp(&right.to_ascii_uppercase())
 }
 
 /// 3FUI `验证其他Vmaf模型Async` 的 argv（ffmpeg 之后）：用合成灰画面确认该模型能被普通 libvmaf 实际加载。
@@ -482,17 +513,17 @@ pub fn build_vmaf_model_items(names: &[String], cuda_available: bool) -> Vec<Vma
     let mut base: Vec<VmafModelItem> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for name in names {
-        let Some(item) = parse_vmaf_model_item(name) else {
+        let raw = name.trim();
+        if raw.is_empty() || !seen.insert(raw.to_ascii_lowercase()) {
+            continue;
+        };
+        let Some(item) = parse_vmaf_model_item(raw) else {
             continue;
         };
         // 非 NEG 旧模型仅能通过「检查其他 VMAF 模型」逐项验证后按原名显示。
-        if item.is_non_neg {
-            continue;
+        if !item.is_non_neg {
+            base.push(item);
         }
-        if !seen.insert(item.model.label.to_ascii_lowercase()) {
-            continue;
-        }
-        base.push(item);
     }
     // 官方目录与运行库扫描分开：旧 FFmpeg 也显示 HDR 胶囊，但不能把目录项当成已安装模型。
     for name in OFFICIAL_HDR_VMAF_MODELS {
@@ -507,7 +538,8 @@ pub fn build_vmaf_model_items(names: &[String], cuda_available: bool) -> Vec<Vma
     base.sort_by(compare_vmaf_model_items);
     let mut items = vec![VmafModelItem::auto()];
     for item in base {
-        let is_cuda_capable = !item.is_hdr && item.version_major == 0 && cuda_available;
+        let is_cuda_capable =
+            !item.is_hdr && vmaf_major_version(&item.model.label) == 0 && cuda_available;
         items.push(item.clone());
         if is_cuda_capable {
             let mut cuda = item;
@@ -520,23 +552,15 @@ pub fn build_vmaf_model_items(names: &[String], cuda_available: bool) -> Vec<Vma
 
 /// 3FUI 模型排序：版本降序 → HDR → HFR → 4K → 观看距离 → 名称。
 fn compare_vmaf_model_items(left: &VmafModelItem, right: &VmafModelItem) -> std::cmp::Ordering {
-    right
-        .version_major
-        .cmp(&left.version_major)
+    vmaf_major_version(&right.model.label)
+        .cmp(&vmaf_major_version(&left.model.label))
         .then_with(|| left.is_hdr.cmp(&right.is_hdr))
         .then_with(|| left.is_hfr.cmp(&right.is_hfr))
         .then_with(|| left.is_4k.cmp(&right.is_4k))
         .then_with(|| {
-            left.viewing_distance
-                .to_ascii_lowercase()
-                .cmp(&right.viewing_distance.to_ascii_lowercase())
+            compare_ordinal_ignore_ascii_case(&left.viewing_distance, &right.viewing_distance)
         })
-        .then_with(|| {
-            left.model
-                .label
-                .to_ascii_lowercase()
-                .cmp(&right.model.label.to_ascii_lowercase())
-        })
+        .then_with(|| compare_ordinal_ignore_ascii_case(&left.model.label, &right.model.label))
 }
 
 /// AUTO 模型选择（对齐 3FUI `解析AutoVmaf模型`）。
@@ -564,13 +588,14 @@ pub fn select_auto_vmaf_model(
             !item.is_auto
                 && !item.is_local
                 && !item.is_non_neg
+                && !item.is_other
                 && !item.use_cuda
                 && item.is_runtime_detected
                 && item.is_4k == is_4k
         })
         .collect();
     let mut selected = if is_hdr {
-        pick_vmaf_v1(
+        pick_same_tier_vmaf(
             candidates.iter().copied().filter(|item| item.is_hdr),
             is_4k,
             high_frame_rate,
@@ -579,7 +604,7 @@ pub fn select_auto_vmaf_model(
         None
     };
     if selected.is_none() {
-        selected = pick_vmaf_v1(
+        selected = pick_same_tier_vmaf(
             candidates.iter().copied().filter(|item| !item.is_hdr),
             is_4k,
             high_frame_rate,
@@ -599,7 +624,7 @@ pub fn select_auto_vmaf_model(
     if is_hdr && !selected.is_hdr {
         note.push_str("；警告：原视频为 HDR，但缺少同档 HDR 模型，已回退 SDR；分数不代表经过 HDR 校准的感知质量，建议更新 FFmpeg 后使用 HDR 模型");
     }
-    if selected.version_major == 0 {
+    if vmaf_major_version(&selected.model.label) == 0 {
         note.push_str("；同分辨率缺少适用 V1，已回退 V0 NEG");
     }
     if high_frame_rate && !selected.is_hfr {
@@ -616,34 +641,57 @@ pub fn select_auto_vmaf_model(
     Ok((selected, note))
 }
 
-fn pick_vmaf_v1<'a>(
+/// 3FUI `选择同档Vmaf模型`：先选 V1（HFR 优先、首选观看距离、版本降序、名称升序），
+/// 同档没有适用 V1 时回退到版本降序的首个 V0 NEG；其他模型一律不参与。
+fn pick_same_tier_vmaf<'a>(
     candidates: impl Iterator<Item = &'a VmafModelItem>,
     is_4k: bool,
     high_frame_rate: bool,
 ) -> Option<VmafModelItem> {
     let preferred_distance = if is_4k { "1.5H" } else { "3H" };
+    let candidates: Vec<&VmafModelItem> = candidates.collect();
     let mut v1: Vec<&VmafModelItem> = candidates
-        .filter(|item| item.version_major == 1 && (high_frame_rate || !item.is_hfr))
+        .iter()
+        .copied()
+        .filter(|item| {
+            vmaf_major_version(&item.model.label) == 1 && (high_frame_rate || !item.is_hfr)
+        })
         .collect();
     v1.sort_by(|left, right| {
         (high_frame_rate && right.is_hfr)
             .cmp(&(high_frame_rate && left.is_hfr))
             .then_with(|| {
-                let left_pref = left.viewing_distance == preferred_distance;
-                let right_pref = right.viewing_distance == preferred_distance;
-                right_pref.cmp(&left_pref)
+                let left_key = if left.viewing_distance == preferred_distance {
+                    0
+                } else {
+                    1
+                };
+                let right_key = if right.viewing_distance == preferred_distance {
+                    0
+                } else {
+                    1
+                };
+                left_key.cmp(&right_key)
             })
             .then_with(|| {
                 parse_version_tuple(&right.model.label).cmp(&parse_version_tuple(&left.model.label))
             })
-            .then_with(|| {
-                left.model
-                    .label
-                    .to_ascii_lowercase()
-                    .cmp(&right.model.label.to_ascii_lowercase())
-            })
+            .then_with(|| compare_ordinal_ignore_ascii_case(&left.model.label, &right.model.label))
     });
-    v1.into_iter().next().cloned()
+    if let Some(selected) = v1.into_iter().next() {
+        return Some(selected.clone());
+    }
+    let mut v0: Vec<&VmafModelItem> = candidates
+        .into_iter()
+        .filter(|item| {
+            vmaf_major_version(&item.model.label) == 0
+                && item.model.label.to_ascii_lowercase().contains("neg")
+        })
+        .collect();
+    v0.sort_by(|left, right| {
+        parse_version_tuple(&right.model.label).cmp(&parse_version_tuple(&left.model.label))
+    });
+    v0.into_iter().next().cloned()
 }
 
 /// 解析 `X.Y.Z` 版本元组（缺失返回 `(0,0,0)`）。
@@ -3122,5 +3170,261 @@ mod tests {
             "不应缩放到 4K 模型尺寸：{graph}"
         );
         assert!(!graph.contains("pad="), "{graph}");
+    }
+
+    #[test]
+    fn vmaf_model_parse_filters_and_display_match_3fui() {
+        for name in [
+            "vmaf_float_v1.0.0",
+            "VMAF_FLOAT_v1.0.0",
+            "vmaf_b_v1.0.0",
+            "vmaf_float_b_v1.0.0",
+            "hdr_vmaf_b_v1.0.0",
+            "hdr_vmaf_float_v1.0.0",
+            "vmaf_neg",
+            "vmaf_saliency_map",
+            "",
+            "   ",
+        ] {
+            assert!(parse_vmaf_model_item(name).is_none(), "应过滤 {name:?}");
+        }
+        let non_neg = parse_vmaf_model_item(" vmaf_4k_v0.6.1 ").expect("可解析非 NEG 旧模型");
+        assert!(non_neg.is_non_neg);
+        assert_eq!(non_neg.model.label, "vmaf_4k_v0.6.1");
+        // 3FUI：IsOtherModel OrElse IsNonNeg → 直接显示 ModelValue，不显示胶囊。
+        assert_eq!(non_neg.display_text(), "vmaf_4k_v0.6.1");
+
+        let hdr = parse_vmaf_model_item("HDR_VMAF_V1.1.8_HFR_1D5H_2160").expect("HDR 模型");
+        assert!(hdr.is_hdr && hdr.is_hfr && hdr.is_4k);
+        assert_eq!(hdr.viewing_distance, "1.5H");
+        assert_eq!(hdr.version_label, "V1");
+        assert_eq!(hdr.display_text(), "V1 · 4K · 1.5H · HFR · HDR");
+        let dist = parse_vmaf_model_item("vmaf_v1.0.16_3d0h").expect("距离模型");
+        assert_eq!(dist.viewing_distance, "3H");
+        let dist = parse_vmaf_model_item("vmaf_v1.0.16_1d5h").expect("距离模型");
+        assert_eq!(dist.viewing_distance, "1.5H");
+    }
+
+    #[test]
+    fn vmaf_build_items_trims_dedupes_official_hdr_and_cuda_like_3fui() {
+        let names: Vec<String> = [
+            " vmaf_v0.6.1 ",
+            "VMAF_V0.6.1",
+            "vmaf_neg",
+            "vmaf_v0.6.1neg",
+            "VMAF_V0.6.1NEG",
+            "vmaf_4k_v0.6.1neg",
+            "vmaf_v1.0.16_3d0h",
+            "vmaf_v1.0.16_3d0h_2160",
+            "hdr_vmaf_v1.1.8_3d0h",
+            "HDR_VMAF_V1.1.8_3D0H",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let items = build_vmaf_model_items(&names, true);
+        assert!(items[0].is_auto);
+        assert_eq!(
+            items
+                .iter()
+                .filter(
+                    |item| !item.is_auto && item.model.label.eq_ignore_ascii_case("vmaf_v0.6.1neg")
+                )
+                .count(),
+            2,
+            "同名 NEG 模型只保留普通项与一个 CUDA 项"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| !item.is_auto && item.model.label.eq_ignore_ascii_case("vmaf_v0.6.1")),
+            "非 NEG 旧模型不进入主列表"
+        );
+        assert!(!items.iter().any(|item| item.model.label == "vmaf_neg"));
+        // CUDA 项仅由 V0 非 HDR 模型生成，保留胶囊字段和运行库检测标记。
+        let cuda: Vec<&VmafModelItem> = items.iter().filter(|item| item.use_cuda).collect();
+        assert_eq!(cuda.len(), 2, "两个 V0 NEG 各生成一个 CUDA 项：{items:?}");
+        for item in &cuda {
+            assert!(vmaf_major_version(&item.model.label) == 0 && !item.is_hdr);
+            assert!(!item.is_auto && !item.is_other && !item.is_non_neg);
+        }
+        let cuda_4k = cuda
+            .iter()
+            .find(|item| item.is_4k)
+            .expect("4K V0 NEG 的 CUDA 项");
+        assert_eq!(cuda_4k.model.label, "vmaf_4k_v0.6.1neg");
+        assert!(cuda_4k.display_text().ends_with(" · CUDA"));
+
+        let detected_hdr = items
+            .iter()
+            .find(|item| item.model.label == "hdr_vmaf_v1.1.8_3d0h")
+            .expect("运行库检测到的 HDR 模型");
+        assert!(detected_hdr.is_runtime_detected);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.model.label == "hdr_vmaf_v1.1.8_3d0h")
+                .count(),
+            1
+        );
+        for official in OFFICIAL_HDR_VMAF_MODELS {
+            if *official == "hdr_vmaf_v1.1.8_3d0h" {
+                continue;
+            }
+            let item = items
+                .iter()
+                .find(|item| item.model.label == *official)
+                .unwrap_or_else(|| panic!("缺少官方 HDR 目录项 {official}"));
+            assert!(!item.is_runtime_detected);
+            assert!(item.is_hdr);
+            assert!(!item.use_cuda);
+        }
+    }
+
+    #[test]
+    fn vmaf_auto_falls_back_to_same_tier_v0_neg_and_excludes_other_models() {
+        let names: Vec<String> = [
+            "vmaf_v0.6.1",
+            "vmaf_v0.6.1neg",
+            "vmaf_4k_v0.6.1nonneg",
+            "vmaf_4k_v0.6.1neg",
+            "vmaf_4k_v0.6.2neg",
+            "vmaf_v1.0.16_hfr_3d0h",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut items = build_vmaf_model_items(&names, false);
+        // 非 4K 档无 V1 → 回退 V0 NEG。
+        let (selected, note) =
+            select_auto_vmaf_model(&items, 1920, 1080, 25.0, false).expect("非 4K 回退");
+        assert_eq!(selected.model.label, "vmaf_v0.6.1neg");
+        assert_eq!(
+            note,
+            "AUTO → V0（vmaf_v0.6.1neg）；同分辨率缺少适用 V1，已回退 V0 NEG"
+        );
+        // 4K 档无 V1 → 回退同档 V0 NEG，按版本降序（不选非 4K、不选非 NEG）。
+        let (selected, note) =
+            select_auto_vmaf_model(&items, 3840, 2160, 25.0, false).expect("4K 回退");
+        assert_eq!(selected.model.label, "vmaf_4k_v0.6.2neg");
+        assert_eq!(
+            note,
+            "AUTO → V0 · 4K（vmaf_4k_v0.6.2neg）；同分辨率缺少适用 V1，已回退 V0 NEG"
+        );
+        // 通过「检查其他 VMAF 模型」验证的 V1 仍为 is_other=true：
+        // 3FUI 的 AUTO 候选显式排除 IsOtherModel，不能抢占普通回退。
+        let mut other = parse_vmaf_model_item("vmaf_v1.0.16_1d5h_2160").expect("构造其他模型");
+        other.is_other = true;
+        items.push(other);
+        let (selected, _) =
+            select_auto_vmaf_model(&items, 3840, 2160, 25.0, false).expect("其他模型不参与");
+        assert_eq!(selected.model.label, "vmaf_4k_v0.6.2neg");
+        assert!(!selected.is_other);
+        // 即使只有 is_other 的 4K V1，其他模型也不能被 AUTO 选中。
+        let items = vec![
+            VmafModelItem::auto(),
+            parse_vmaf_model_item("vmaf_v1.0.16_1d5h_2160")
+                .map(|mut item| {
+                    item.is_other = true;
+                    item
+                })
+                .expect("其他模型"),
+        ];
+        let error = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect_err("其他模型不参与 AUTO");
+        assert!(error.starts_with("未找到4K档适用的 V1 或 V0 NEG 模型"));
+    }
+
+    #[test]
+    fn vmaf_auto_prefers_v1_hfr_distance_and_version_like_3fui() {
+        let names: Vec<String> = [
+            "vmaf_v1.0.16_3d0h",
+            "vmaf_v1.0.16_5d0h",
+            "vmaf_v1.0.16_hfr_5d0h",
+            "vmaf_v1.2.0_3d0h",
+            "vmaf_v1.0.16_1d5h_2160",
+            "vmaf_v1.0.16_3d0h_2160",
+            "vmaf_v1.0.16_hfr_3d0h_2160",
+            "vmaf_v1.0.16_hfr_5d0h_2160",
+            "vmaf_v1.0.16_hfr_1d5h_2160",
+            "vmaf_4k_v0.6.1neg",
+            "vmaf_v0.6.1neg",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let items = build_vmaf_model_items(&names, false);
+        // 同档 SDR：3H 优先于 5H；同距离版本 1.2.0 > 1.0.16。
+        let (selected, note) =
+            select_auto_vmaf_model(&items, 1920, 1080, 25.0, false).expect("1080p V1");
+        assert_eq!(selected.model.label, "vmaf_v1.2.0_3d0h");
+        assert_eq!(note, "AUTO → V1 · 3H（vmaf_v1.2.0_3d0h）");
+        // <48 fps 排除 HFR；>=48 fps 优先 HFR（即使其距离非首选），HFR 中再选首选距离。
+        let (selected, _) =
+            select_auto_vmaf_model(&items, 1920, 1080, 47.999, false).expect("低于 48 普通");
+        assert_eq!(selected.model.label, "vmaf_v1.2.0_3d0h");
+        let (selected, note) =
+            select_auto_vmaf_model(&items, 1920, 1080, 48.0, false).expect("48fps HFR");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_hfr_5d0h");
+        assert_eq!(note, "AUTO → V1 · 5H · HFR（vmaf_v1.0.16_hfr_5d0h）");
+        // 4K：无 HFR 时先 1.5H 再看 3H；高帧率时 HFR 优先并在 HFR 内选 1.5H。
+        let (selected, _) =
+            select_auto_vmaf_model(&items, 3840, 2160, 25.0, false).expect("4K 1.5H");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_1d5h_2160");
+        let (selected, note) =
+            select_auto_vmaf_model(&items, 3840, 2160, 50.0, false).expect("4K HFR");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_hfr_1d5h_2160");
+        assert_eq!(
+            note,
+            "AUTO → V1 · 4K · 1.5H · HFR（vmaf_v1.0.16_hfr_1d5h_2160）"
+        );
+        let (selected, note) = select_auto_vmaf_model(&items, 3840, 2160, 120.0, true)
+            .expect("HDR 缺少同档 HDR → SDR 回退");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_hfr_1d5h_2160");
+        assert!(note.contains("；警告：原视频为 HDR，但缺少同档 HDR 模型，已回退 SDR；"));
+        assert!(note.contains(
+            "；HFR 比普通版更合理，但已超出其明确的约 50/60 fps 校准区间，结果仅供参考。"
+        ));
+    }
+
+    #[test]
+    fn vmaf_major_version_helper_matches_3fui_reparse_semantics() {
+        assert_eq!(vmaf_major_version("vmaf_v1.0.16_3d0h"), 1);
+        assert_eq!(vmaf_major_version("HDR_VMAF_V1.1.8_3d0h_2160"), 1);
+        assert_eq!(vmaf_major_version("vmaf_4k_v0.6.1neg"), 0);
+        assert_eq!(vmaf_major_version("vmaf_neg"), -1);
+        // 解析显示项取完整三元组所在的主版本 1；上游排序/选择重新取首个 `vN.` → 2。
+        let odd = parse_vmaf_model_item("vmaf_v2.0_v1.0.0").expect("可解析");
+        assert_eq!(odd.version_major, 1);
+        assert_eq!(vmaf_major_version(&odd.model.label), 2);
+        let items = vec![VmafModelItem::auto(), odd];
+        let error = select_auto_vmaf_model(&items, 1920, 1080, 25.0, false)
+            .expect_err("主版本重读为 2，不属于 V1/V0 候选");
+        assert!(error.starts_with("未找到非4K档"));
+    }
+
+    #[test]
+    fn vmaf_name_ordering_uses_ordinal_ignore_case_like_dotnet() {
+        // .NET OrdinalIgnoreCase 先转大写：'N'(78) 排在下划线 '_'(95) 前；
+        // 若按小写排序，'_'(95) 会错误地排在 'n'(110) 前。
+        let names = vec!["vmaf_v1.0.0_b".to_owned(), "vmaf_v1.0.0neg".to_owned()];
+        let items = build_vmaf_model_items(&names, false);
+        let built: Vec<&str> = items
+            .iter()
+            .filter(|item| !item.is_auto)
+            .map(|item| item.model.label.as_str())
+            .collect();
+        assert_eq!(
+            &built[..2],
+            &["vmaf_v1.0.0neg", "vmaf_v1.0.0_b"],
+            "完整顺序：{built:?}"
+        );
+        assert_eq!(
+            vmaf_other_candidates(&names, &[]),
+            vec!["vmaf_v1.0.0neg".to_owned(), "vmaf_v1.0.0_b".to_owned()]
+        );
+        let (selected, _) = select_auto_vmaf_model(&items, 1920, 1080, 25.0, false)
+            .expect("同版本同名序 Tie-break");
+        assert_eq!(selected.model.label, "vmaf_v1.0.0neg");
     }
 }
