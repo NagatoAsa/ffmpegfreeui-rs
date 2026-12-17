@@ -587,6 +587,17 @@ fn is_vmaf_library_name(name: &str, windows: bool) -> bool {
     }
 }
 
+/// 实际扫描候选文件名：Windows 的 `.dll` 规则在所有宿主始终生效（与 3FUI 运行库命名兼容，
+/// 也避免复制到非 Windows 环境的 Windows 运行库或跨平台测试夹具被漏扫）；非 Windows 额外
+/// 保留 `libavfilter*` / `libvmaf*` 的 `.so*` / `.dylib` / `.dll` 规则。
+fn is_vmaf_scan_library_name_for(name: &str, windows: bool) -> bool {
+    is_vmaf_library_name(name, true) || (!windows && is_vmaf_library_name(name, false))
+}
+
+fn is_vmaf_scan_library_name(name: &str) -> bool {
+    is_vmaf_scan_library_name_for(name, cfg!(windows))
+}
+
 /// 收集待扫描文件：原始 ffmpeg 本体 + 其同目录匹配运行库，加上实际目标（canonicalize 后的
 /// symlink/reparse 或 Scoop `.shim` 指向目标）本体 + 目标同目录匹配运行库。
 ///
@@ -616,7 +627,7 @@ fn vmaf_library_files(ffmpeg: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !is_vmaf_library_name(name, cfg!(windows)) || !path.is_file() {
+            if !is_vmaf_scan_library_name(name) || !path.is_file() {
                 continue;
             }
             if seen.insert(file_identity_key(&path)) {
@@ -1682,6 +1693,59 @@ mod tests {
             assert!(
                 !is_vmaf_library_name(name, false),
                 "非 Windows 不应匹配 {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn vmaf_scan_library_rules_keep_windows_dlls_on_every_host() {
+        for name in [
+            "avfilter-10.dll",
+            "avfilter-11.dll",
+            "AVFILTER-12.DLL",
+            "AvFilter-x64.dll",
+            "libavfilter-10.dll",
+            "LIBAVFILTER-11.DLL",
+            "libvmaf-3.dll",
+            "LIBVMAF.DLL",
+        ] {
+            for windows in [true, false] {
+                assert!(
+                    is_vmaf_scan_library_name_for(name, windows),
+                    "windows={windows} 也始终应扫描 Windows DLL 命名：{name}"
+                );
+            }
+        }
+        for name in [
+            "ffmpeg.exe",
+            "avfilter-11.dll.bak",
+            "avfilter-11.so",
+            "libvmaf.txt",
+            "avcodec-62.dll",
+            "",
+        ] {
+            for windows in [true, false] {
+                assert!(
+                    !is_vmaf_scan_library_name_for(name, windows),
+                    "windows={windows} 不应误扫：{name}"
+                );
+            }
+        }
+        // 非 Windows 宿主仍保留 libavfilter*/libvmaf* 的 .so*/.dylib；Windows 宿主保持严格。
+        for name in [
+            "libavfilter.so",
+            "libavfilter.so.12",
+            "libvmaf.so.3.0.0",
+            "libavfilter.10.dylib",
+            "libvmaf.3.dylib",
+        ] {
+            assert!(
+                is_vmaf_scan_library_name_for(name, false),
+                "非 Windows 应扫描 {name}"
+            );
+            assert!(
+                !is_vmaf_scan_library_name_for(name, true),
+                "Windows 不应把 Unix 动态库当候选：{name}"
             );
         }
     }
