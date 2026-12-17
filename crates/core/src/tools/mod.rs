@@ -188,23 +188,53 @@ pub fn path_arg(path: &Path) -> String {
 
 /// 本地 `HHmmss`（3FUI `$"混流任务 {Now:HHmmss}"`）。
 pub fn local_hhmmss(now: std::time::SystemTime) -> String {
-    split_local_timestamp(&crate::command::output::format_timestamp_3fui(now))
-        .map(|(_, time, _)| time.replace([':', '.'], ""))
-        .unwrap_or_else(|| "000000".to_string())
+    local_hhmmss_at_offset(now, crate::command::output::local_utc_offset_seconds(now))
+}
+
+/// 指定 UTC 偏移（秒）的本地 `HHmmss`。
+fn local_hhmmss_at_offset(now: std::time::SystemTime, offset_seconds: i32) -> String {
+    split_local_timestamp(&crate::command::output::format_timestamp_3fui_at_offset(
+        now,
+        offset_seconds,
+    ))
+    .map(|(_, time, _)| time.replace([':', '.'], ""))
+    .unwrap_or_else(|| "000000".to_string())
 }
 
 /// 本地 `yyyy-MM-dd HH:mm:ss`（质量评测记录「导出时间」）。
 pub fn local_datetime_text(now: std::time::SystemTime) -> String {
-    split_local_timestamp(&crate::command::output::format_timestamp_3fui(now))
-        .map(|(date, time, _)| format!("{} {}", date.replace('.', "-"), time.replace('.', ":")))
-        .unwrap_or_default()
+    local_datetime_text_at_offset(now, crate::command::output::local_utc_offset_seconds(now))
+}
+
+/// 指定 UTC 偏移（秒）的本地 `yyyy-MM-dd HH:mm:ss`（纯格式化 helper，便于跨日/跨年/DST 测试）。
+fn local_datetime_text_at_offset(now: std::time::SystemTime, offset_seconds: i32) -> String {
+    split_local_timestamp(&crate::command::output::format_timestamp_3fui_at_offset(
+        now,
+        offset_seconds,
+    ))
+    .map(|(date, time, _)| format!("{} {}", date.replace('.', "-"), time.replace('.', ":")))
+    .unwrap_or_default()
 }
 
 /// 本地 `yyyyMMdd_HHmmss`（3FUI 导出文件名 `quality_report_...`）。
 pub fn local_compact_datetime_text(now: std::time::SystemTime) -> String {
-    split_local_timestamp(&crate::command::output::format_timestamp_3fui(now))
-        .map(|(_, _, compact)| compact)
-        .unwrap_or_default()
+    local_compact_datetime_text_at_offset(
+        now,
+        crate::command::output::local_utc_offset_seconds(now),
+    )
+}
+
+/// 指定 UTC 偏移（秒）的本地 `yyyyMMdd_HHmmss`（导出文件名纯 helper）。
+fn local_compact_datetime_text_at_offset(
+    now: std::time::SystemTime,
+    offset_seconds: i32,
+) -> String {
+    split_local_timestamp(&crate::command::output::format_timestamp_3fui_at_offset(
+        now,
+        offset_seconds,
+    ))
+    .map(|(_, _, compact)| compact)
+    .unwrap_or_default()
 }
 
 /// 工具入队任务名：`{前缀} HHmmss`（3FUI 各工具「混流任务/合并任务 + 当前时间」）。
@@ -307,5 +337,74 @@ mod tests {
         let stamp = crate::command::output::format_timestamp_3fui_at_offset(now, offset);
         assert!(stamp.starts_with('_'));
         assert_eq!(stamp.len(), 20, "timestamp={stamp}");
+    }
+
+    #[test]
+    fn local_text_helpers_at_offset_handle_day_year_and_leap_boundaries() {
+        let new_year_eve = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_735_687_800);
+        let offset = 8 * 3600;
+        assert_eq!(
+            local_datetime_text_at_offset(new_year_eve, offset),
+            "2025-01-01 07:30:00"
+        );
+        assert_eq!(
+            local_compact_datetime_text_at_offset(new_year_eve, offset),
+            "20250101_073000"
+        );
+        assert_eq!(local_hhmmss_at_offset(new_year_eve, offset), "073000");
+        let negative = -5 * 3600;
+        assert_eq!(
+            local_datetime_text_at_offset(new_year_eve, negative),
+            "2024-12-31 18:30:00"
+        );
+        assert_eq!(
+            local_compact_datetime_text_at_offset(new_year_eve, negative),
+            "20241231_183000"
+        );
+        assert_eq!(local_hhmmss_at_offset(new_year_eve, negative), "183000");
+
+        let leap_window = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_709_150_400);
+        assert_eq!(
+            local_datetime_text_at_offset(leap_window, offset),
+            "2024-02-29 04:00:00"
+        );
+        assert_eq!(
+            local_compact_datetime_text_at_offset(leap_window, offset),
+            "20240229_040000"
+        );
+    }
+
+    #[test]
+    fn local_text_helpers_at_offset_handle_dst_spring_and_fall_boundaries() {
+        let spring_before = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_053_999);
+        let spring_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_054_000);
+        assert_eq!(
+            local_datetime_text_at_offset(spring_before, -5 * 3600),
+            "2024-03-10 01:59:59"
+        );
+        assert_eq!(
+            local_datetime_text_at_offset(spring_at, -4 * 3600),
+            "2024-03-10 03:00:00"
+        );
+        assert_eq!(
+            local_compact_datetime_text_at_offset(spring_at, -4 * 3600),
+            "20240310_030000"
+        );
+        assert_eq!(local_hhmmss_at_offset(spring_at, -4 * 3600), "030000");
+
+        let fall_before = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_730_613_599);
+        let fall_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_730_613_600);
+        assert_eq!(
+            local_datetime_text_at_offset(fall_before, -4 * 3600),
+            "2024-11-03 01:59:59"
+        );
+        assert_eq!(
+            local_datetime_text_at_offset(fall_at, -5 * 3600),
+            "2024-11-03 01:00:00"
+        );
+        assert_eq!(
+            local_compact_datetime_text_at_offset(fall_at, -5 * 3600),
+            "20241103_010000"
+        );
     }
 }

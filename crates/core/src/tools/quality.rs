@@ -1831,47 +1831,79 @@ pub fn parse_stats(
     }
 }
 
+/// 解析一行完整的逐帧 stats（PSNR/SSIM/XPSNR）；VMAF 不使用逐行文本。
+///
+/// 帧号转为 0 基；非有限分数、缺字段或未写完的行返回 `None`。
+pub fn parse_stats_frame_line(metric: QualityMetric, line: &str) -> Option<(u32, f64)> {
+    match metric {
+        QualityMetric::Psnr => parse_keyed_frame_line(line, "psnr_avg:"),
+        QualityMetric::Ssim => parse_keyed_frame_line(line, "All:"),
+        QualityMetric::Xpsnr => parse_xpsnr_frame_line(line),
+        QualityMetric::Vmaf => None,
+    }
+}
+
+/// 解析运行中的部分 stats：只采纳完整的行/完整的 VMAF 帧对象，且不提前产生汇总。
+///
+/// PSNR/SSIM/XPSNR 的 stats 是按行追加的文本；末尾尚未换行的半行会留到下一次读取。
+/// VMAF JSON 在官方 libvmaf 滤镜中通常到进程结束才写出，这里仍容忍被截断的 JSON 尾部，
+/// 以便兼容会增量写 JSON 的测试替身或将来版本。
+pub fn parse_partial_stats(metric: QualityMetric, stats_text: &str) -> QualityResult {
+    if metric == QualityMetric::Vmaf {
+        return parse_partial_vmaf_json(stats_text);
+    }
+    let complete = stats_text
+        .rsplit_once('\n')
+        .map(|(head, _)| head)
+        .unwrap_or("");
+    let frames = match metric {
+        QualityMetric::Psnr => parse_keyed_frames(complete, "psnr_avg:"),
+        QualityMetric::Ssim => parse_keyed_frames(complete, "All:"),
+        QualityMetric::Xpsnr => parse_xpsnr_frames(complete),
+        QualityMetric::Vmaf => unreachable!("VMAF 已在上方分支处理"),
+    };
+    QualityResult {
+        summary: None,
+        frames,
+        model_note: None,
+    }
+}
+
 /// 解析 `n:<序号> ... <key>:<值>` 形式的逐帧 stats（PSNR/SSIM）。
 fn parse_keyed_frames(stats_text: &str, key: &str) -> Vec<(u32, f64)> {
-    let mut frames = Vec::new();
-    for line in stats_text.lines() {
-        let Some(index) = field_number_after(line, "n:") else {
-            continue;
-        };
-        let Some(value) = field_number_after(line, key) else {
-            continue;
-        };
-        if let Ok(index) = u32::try_from(index.max(0.0).round() as u64) {
-            frames.push((index.saturating_sub(1), value));
-        }
-    }
+    let mut frames: Vec<(u32, f64)> = stats_text
+        .lines()
+        .filter_map(|line| parse_keyed_frame_line(line, key))
+        .collect();
     frames.sort_by_key(|(index, _)| *index);
     frames
 }
 
+fn parse_keyed_frame_line(line: &str, key: &str) -> Option<(u32, f64)> {
+    let index = field_number_after(line, "n:")?;
+    let value = field_number_after(line, key)?;
+    let index = u32::try_from(index.max(0.0).round() as u64).ok()?;
+    Some((index.saturating_sub(1), value))
+}
+
 /// 解析 XPSNR stats：每帧 `XPSNR y/u/v`，按 `(4Y+U+V)/6` 加权。
 fn parse_xpsnr_frames(stats_text: &str) -> Vec<(u32, f64)> {
-    let mut frames = Vec::new();
-    for line in stats_text.lines() {
-        let Some(index) = field_number_after(line, "n:") else {
-            continue;
-        };
-        let (Some(y), Some(u), Some(v)) = (
-            field_number_after(line, "XPSNR y:"),
-            field_number_after(line, "XPSNR u:"),
-            field_number_after(line, "XPSNR v:"),
-        ) else {
-            continue;
-        };
-        let weighted = xpsnr_weighted(y, u, v);
-        if let (Ok(index), Some(weighted)) =
-            (u32::try_from(index.max(0.0).round() as u64), weighted)
-        {
-            frames.push((index.saturating_sub(1), weighted));
-        }
-    }
+    let mut frames: Vec<(u32, f64)> = stats_text
+        .lines()
+        .filter_map(parse_xpsnr_frame_line)
+        .collect();
     frames.sort_by_key(|(index, _)| *index);
     frames
+}
+
+fn parse_xpsnr_frame_line(line: &str) -> Option<(u32, f64)> {
+    let index = field_number_after(line, "n:")?;
+    let y = field_number_after(line, "XPSNR y:")?;
+    let u = field_number_after(line, "XPSNR u:")?;
+    let v = field_number_after(line, "XPSNR v:")?;
+    let weighted = xpsnr_weighted(y, u, v)?;
+    let index = u32::try_from(index.max(0.0).round() as u64).ok()?;
+    Some((index.saturating_sub(1), weighted))
 }
 
 /// XPSNR 加权：`(4Y + U + V) / 6`；任一分量非有限则无结果。
@@ -1919,24 +1951,13 @@ fn parse_vmaf_json(stats_text: &str, pool: VmafPool) -> QualityResult {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(stats_text) else {
         return QualityResult::default();
     };
-    let mut frames = Vec::new();
-    if let Some(entries) = value.get("frames").and_then(|frames| frames.as_array()) {
-        for entry in entries {
-            let Some(frame) = entry.get("frameNum").and_then(|number| number.as_u64()) else {
-                continue;
-            };
-            let Some(metric) = entry
-                .get("metrics")
-                .and_then(|metrics| metrics.get("vmaf"))
-                .and_then(|vmaf| vmaf.as_f64())
-            else {
-                continue;
-            };
-            if metric.is_finite() {
-                frames.push((u32::try_from(frame).unwrap_or(u32::MAX), metric));
-            }
-        }
-    }
+    let mut frames: Vec<(u32, f64)> = value
+        .get("frames")
+        .and_then(|frames| frames.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(vmaf_point_from_entry)
+        .collect();
     frames.sort_by_key(|(index, _)| *index);
     let pooled = value
         .get("pooled_metrics")
@@ -1956,6 +1977,118 @@ fn parse_vmaf_json(stats_text: &str, pool: VmafPool) -> QualityResult {
         frames,
         model_note,
     }
+}
+
+fn vmaf_point_from_entry(entry: &serde_json::Value) -> Option<(u32, f64)> {
+    let frame = entry.get("frameNum")?.as_u64()?;
+    let metric = entry
+        .get("metrics")?
+        .get("vmaf")?
+        .as_f64()
+        .filter(|value| value.is_finite())?;
+    Some((u32::try_from(frame).unwrap_or(u32::MAX), metric))
+}
+
+/// 从可能被截断的 VMAF JSON 前缀中提取已完整写出的帧对象。
+fn parse_partial_vmaf_json(stats_text: &str) -> QualityResult {
+    let model_note =
+        json_string_field(stats_text, "version").map(|version| format!("libvmaf {version}"));
+    let mut frames: Vec<(u32, f64)> = vmaf_frame_array_prefix(stats_text)
+        .map(complete_json_objects)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|object| serde_json::from_str::<serde_json::Value>(object).ok())
+        .filter_map(|entry| vmaf_point_from_entry(&entry))
+        .collect();
+    frames.sort_by_key(|(index, _)| *index);
+    frames.dedup_by_key(|(index, _)| *index);
+    QualityResult {
+        summary: None,
+        frames,
+        model_note,
+    }
+}
+
+fn vmaf_frame_array_prefix(text: &str) -> Option<&str> {
+    let key = "\"frames\"";
+    let key_start = text.find(key)?;
+    let after_key = &text[key_start + key.len()..];
+    let colon = after_key.find(':')?;
+    let after_colon = &after_key[colon + 1..];
+    let bracket = after_colon.find('[')?;
+    Some(&after_colon[bracket + 1..])
+}
+
+fn complete_json_objects(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut objects = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'{' {
+            if bytes[cursor] == b']' {
+                break;
+            }
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut completed = None;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            completed = Some(&text[start..=cursor]);
+                            cursor += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cursor += 1;
+        }
+        match completed {
+            Some(object) => objects.push(object),
+            None => break,
+        }
+    }
+    objects
+}
+
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let after_key = &text[start + needle.len()..];
+    let colon = after_key.find(':')?;
+    let mut chars = after_key[colon + 1..]
+        .trim_start()
+        .strip_prefix('"')?
+        .chars();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(value),
+            '\\' => value.push(chars.next()?),
+            other => value.push(other),
+        }
+    }
+    None
 }
 
 /// 汇总值：有限则用 `preferred`，否则回退帧平均。
@@ -2291,6 +2424,53 @@ mod tests {
         let result = parse_stats(QualityMetric::Ssim, "", "", VmafPool::Mean);
         assert!(result.summary.is_none());
         assert!(result.frames.is_empty());
+    }
+
+    #[test]
+    fn parse_partial_stats_ignores_incomplete_stats_lines_and_has_no_summary() {
+        let psnr = "n:1 psnr_avg:40.0\nn:2 psnr_avg:41.5\nn:3 psnr_avg:4";
+        let result = parse_partial_stats(QualityMetric::Psnr, psnr);
+        assert_eq!(result.frames, vec![(0, 40.0), (1, 41.5)]);
+        assert!(result.summary.is_none(), "运行中不应提前给出汇总");
+        assert!(
+            parse_stats_frame_line(
+                QualityMetric::Psnr,
+                "n:4 mse_avg:1.0 psnr_avg:43.25 psnr_y:44.0 "
+            )
+            .is_some_and(|(frame, value)| frame == 3 && (value - 43.25).abs() < 1e-9)
+        );
+
+        let ssim = "n:1 Y:0.9 All:0.95 (10.0)\nn:2 All:0.9";
+        let result = parse_partial_stats(QualityMetric::Ssim, ssim);
+        assert_eq!(result.frames, vec![(0, 0.95)]);
+        assert!(result.summary.is_none());
+
+        let xpsnr = "n:    1  XPSNR y: 30.0  XPSNR u: 24.0  XPSNR v: 18.0\nn:    2  XPSNR y: 31.0  XPSNR u: 24.0  XPSNR v: ";
+        let result = parse_partial_stats(QualityMetric::Xpsnr, xpsnr);
+        assert_eq!(result.frames.len(), 1);
+        assert!((result.frames[0].1 - 27.0).abs() < 1e-9);
+        assert!(result.summary.is_none());
+    }
+
+    #[test]
+    fn parse_partial_vmaf_json_tolerates_truncated_tail_and_keeps_complete_frames() {
+        let json = concat!(
+            r#"{"version":"3.0.0","frames":["#,
+            r#"{"frameNum":0,"metrics":{"vmaf":93.5}}"#,
+            r#",{"frameNum":2,"metrics":{"vmaf":88.25}}"#,
+            r#",{"frameNum":4,"metrics":{"vmaf":"#,
+        );
+        let result = parse_partial_stats(QualityMetric::Vmaf, json);
+        assert_eq!(result.frames, vec![(0, 93.5), (2, 88.25)]);
+        assert!(result.summary.is_none(), "半段 JSON 不应产生汇总");
+        assert_eq!(result.model_note.as_deref(), Some("libvmaf 3.0.0"));
+
+        // 完整 JSON 的逐帧结果应与最终 parser 一致。
+        let complete = fixture("tools_quality_vmaf.json");
+        let partial = parse_partial_stats(QualityMetric::Vmaf, &complete);
+        let final_result = parse_stats(QualityMetric::Vmaf, &complete, "", VmafPool::Mean);
+        assert_eq!(partial.frames, final_result.frames);
+        assert!(partial.summary.is_none());
     }
 
     #[test]

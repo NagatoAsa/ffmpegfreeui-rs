@@ -2286,12 +2286,10 @@ fn render_table(
         }
     });
 
-    let mut body_rect: Option<egui::Rect> = None;
     let mut body_viewport = egui::Rect::NOTHING;
-    table.body(|body| {
+    let body_output = table.body(|body| {
         // 表格主体可见区（含行下方空白）：框选起点的命中范围，也是自绘行高亮卡片的裁剪区。
         body_viewport = body.max_rect();
-        body_rect = Some(body_viewport);
         body.heterogeneous_rows(heights.into_iter(), |mut row| {
             let index = row.index();
             let Some(task) = snapshot.tasks.get(index) else {
@@ -2634,6 +2632,15 @@ fn render_table(
             }
         });
     });
+    // ScrollArea 的 inner_rect 才是扣除滚动槽后的真实表体命中区；空白单击清选用它，
+    // 表头/滚动条/表外区域不触发。框选仍使用同一可见内容区。
+    let body_rect = body_output.inner_rect.intersect(egui::Rect::from_min_max(
+        egui::pos2(table_area.left(), body_output.inner_rect.top()),
+        egui::pos2(
+            (table_area.right() - scroll_reserve).max(table_area.left()),
+            body_output.inner_rect.bottom(),
+        ),
+    ));
     *ui.visuals_mut() = saved_visuals;
     // 表头内部 N-1 条分隔线手柄：仅表头内起拖、可离开表头继续、释放提交一次；
     // 窗口宽变化只由布局求解归一化，不在这里落盘。
@@ -2703,7 +2710,7 @@ fn render_table(
     }
     // ---- 框选（rubber band）----
     // 手势分流：行上按下 = 拖动排序（上一段），表格空白区按下拖动 = 框选多选。
-    if let Some(body_rect) = body_rect {
+    if body_rect.is_positive() {
         update_band_selection(
             ui,
             &mut page.band,
@@ -2773,9 +2780,12 @@ fn update_band_selection(
             input.modifiers,
         )
     });
+    let table_layer = ui.layer_id();
+    let on_table_layer = |pos: egui::Pos2| ui.ctx().layer_id_at(pos) == Some(table_layer);
     if pressed
         && band.is_none()
         && let Some(pos) = pointer
+        && on_table_layer(pos)
         && body_rect.contains(pos)
         && !row_rects.iter().any(|rect| rect.contains(pos))
     {
@@ -2814,6 +2824,17 @@ fn update_band_selection(
         );
     }
     if released || !down {
+        let moved = state.moved;
+        let released_on_table_blank = pointer.is_some_and(|pos| {
+            on_table_layer(pos)
+                && body_rect.contains(pos)
+                && !row_rects.iter().any(|rect| rect.contains(pos))
+        });
+        if released && !moved && released_on_table_blank {
+            // 表体项目区空白处的纯主键单击（无拖动）取消当前选中；空白区拖动仍走框选。
+            selected.clear();
+            *anchor = None;
+        }
         *band = None;
     }
 }
@@ -7128,7 +7149,7 @@ mod row_alignment_tests {
         );
         let mut state = BandSelect::new(egui::pos2(10.0, 10.0), set(&["a"]));
         state.update(egui::pos2(12.0, 12.0));
-        assert!(!state.moved, "位移小于阈值不算框选（空白区单击不清空选择）");
+        assert!(!state.moved, "位移小于阈值不算框选（空白区单击走清选分支）");
         state.update(egui::pos2(40.0, 30.0));
         assert!(state.moved, "位移超过阈值进入框选");
         assert_eq!(
@@ -7138,7 +7159,7 @@ mod row_alignment_tests {
     }
 
     /// 手势分流：空白区按拖 = 框选多选（选择集合按行矩形相交结算）；
-    /// 空白区单击不清空选择；行上拖动仍走排序（不产生框选）。
+    /// 空白区纯单击取消选中；行上拖动仍走排序（不产生框选）。
     #[test]
     fn queue_band_drag_in_blank_area_selects_rows() {
         let theme = Theme::dark();
@@ -7165,7 +7186,7 @@ mod row_alignment_tests {
             blank.y < size.y - 8.0,
             "表格下方需要有空白区供框选起点：{blank:?}"
         );
-        // 1) 空白区单击（无位移）：不清空既有选择。
+        // 1) 空白区单击（无位移）：清除既有选择。
         page.selected = set(&["running"]);
         harness_frame(
             &ctx,
@@ -7188,7 +7209,8 @@ mod row_alignment_tests {
             size,
             vec![pointer_release(blank)],
         );
-        assert_eq!(page.selected, set(&["running"]), "空白区单击不应清空选择");
+        assert!(page.selected.is_empty(), "空白区单击应清空既有选择");
+        assert!(page.anchor.is_none(), "空白区单击清选后锚点应同步清除");
         // 2) 空白区按下后向上拖到「已暂停」行：选中被覆盖的行（paused + done）。
         let paused = probe(&probes, NAME_PAUSED);
         let target = egui::pos2(320.0, paused.top - 15.0);
@@ -7265,6 +7287,383 @@ mod row_alignment_tests {
             size,
             vec![pointer_release(row_pos + egui::vec2(0.0, 20.0))],
         );
+    }
+
+    #[test]
+    fn queue_blank_body_click_clears_only_inside_item_area_and_row_click_wins() {
+        fn run(
+            ctx: &egui::Context,
+            theme: &Theme,
+            snapshot: &QueueUiSnapshot,
+            page: &mut QueuePageState,
+            textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+            size: egui::Vec2,
+            events: Vec<egui::Event>,
+        ) {
+            let _ = harness_frame(ctx, theme, snapshot, page, textures, size, events);
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn click(
+            ctx: &egui::Context,
+            theme: &Theme,
+            snapshot: &QueueUiSnapshot,
+            page: &mut QueuePageState,
+            textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+            size: egui::Vec2,
+            pos: egui::Pos2,
+            button: egui::PointerButton,
+        ) {
+            run(
+                ctx,
+                theme,
+                snapshot,
+                page,
+                textures,
+                size,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            for pressed in [true, false] {
+                run(
+                    ctx,
+                    theme,
+                    snapshot,
+                    page,
+                    textures,
+                    size,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = harness_context(&theme);
+            let snapshot = scenario_snapshot();
+            let mut page = QueuePageState::default();
+            let mut textures = HashMap::new();
+            let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+            for _ in 0..3 {
+                let _ = harness_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut textures,
+                    size,
+                    Vec::new(),
+                );
+            }
+            let rows = page.table_row_rects.clone();
+            let columns = page.table_column_rects.clone();
+            assert!(rows.len() >= 4, "{tag}: 场景应有 4 行");
+            assert!(columns.len() == 8, "{tag}: 队列表应有 8 列");
+            let done = rows[3];
+            let blank = egui::pos2(done.center().x, done.bottom() + 24.0);
+
+            // 1) 先有多选 → 表体项目区空白左键单击 → 清空并清锚点。
+            page.selected = set(&["running", "done"]);
+            page.anchor = Some("done".to_owned());
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                blank,
+                egui::PointerButton::Primary,
+            );
+            assert!(
+                page.selected.is_empty(),
+                "{tag}: 点击队列表体空白应清除全部选中"
+            );
+            assert!(page.anchor.is_none(), "{tag}: 空白清选应清除锚点");
+
+            // 2) 表格上方/表外区域同 x 点击：不清选。
+            page.selected = set(&["running", "done"]);
+            page.anchor = Some("running".to_owned());
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                egui::pos2(blank.x, 4.0),
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running", "done"]),
+                "{tag}: 点击表格之外不得清选"
+            );
+
+            // 3) 表头点击：不清选。
+            let header = columns[0];
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                egui::pos2(header.center().x, header.center().y),
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running", "done"]),
+                "{tag}: 点击表头不得清选"
+            );
+
+            // 4) 滚动槽区域点击：不清选。
+            let content_right = columns[7].right();
+            let window_right = size.x - 8.0;
+            let scrollbar = egui::pos2((content_right + window_right) * 0.5, blank.y);
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                scrollbar,
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running", "done"]),
+                "{tag}: 点击滚动槽不得清选"
+            );
+
+            // 5) 空白处右键点击：不清选。
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                blank,
+                egui::PointerButton::Secondary,
+            );
+            assert_eq!(
+                page.selected,
+                set(&["running", "done"]),
+                "{tag}: 空白处右键点击不得清选"
+            );
+
+            // 6) 空白处拖动属于框选手势，不按纯点击清选；行点击仍选中行。
+            run(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(blank)],
+            );
+            run(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![pointer_press(blank, egui::Modifiers::NONE)],
+            );
+            run(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![egui::Event::PointerMoved(blank + egui::vec2(0.0, -18.0))],
+            );
+            run(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                vec![pointer_release(blank + egui::vec2(0.0, -18.0))],
+            );
+            assert!(page.band.is_none(), "{tag}: 空白拖动释放后应结束框选状态");
+            let target = rows[3].center();
+            click(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                target,
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(
+                page.selected,
+                set(&["done"]),
+                "{tag}: 点击队列行仍应选中该行"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_menu_overlay_over_blank_body_does_not_start_band_or_clear_selection() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, 760.0);
+        let run = |page: &mut QueuePageState,
+                   textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+                   events: Vec<egui::Event>| {
+            harness_frame(&ctx, &theme, &snapshot, page, textures, size, events)
+        };
+        for _ in 0..4 {
+            let _ = run(&mut page, &mut textures, Vec::new());
+        }
+        let rows = page.table_row_rects.clone();
+        let done = rows[3];
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("running".to_owned());
+
+        let right_click =
+            |page: &mut QueuePageState,
+             textures: &mut HashMap<egui::TextureId, egui::ColorImage>| {
+                let pos = egui::pos2(done.center().x, done.bottom() - 6.0);
+                let _ = run(page, textures, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = run(
+                        page,
+                        textures,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            };
+        let menu_blank_item = |probes: &[TextProbe]| -> egui::Pos2 {
+            let item = ["打开任务日志", "定位输出", "复制命令行", "查看任务参数"]
+                .iter()
+                .filter_map(|label| probes.iter().find(|probe| probe.text == *label))
+                .max_by(|a, b| a.bottom.total_cmp(&b.bottom))
+                .expect("右键后应渲染行上下文菜单文本");
+            let pos = egui::pos2(
+                (item.left + item.right) * 0.5,
+                (item.top + item.bottom) * 0.5,
+            );
+            assert!(
+                pos.y > done.bottom() + 2.0,
+                "所选菜单项中心应真实落在末行下方表体空白带：pos={pos:?} done={done:?} item={}~{}",
+                item.top,
+                item.bottom
+            );
+            assert!(
+                pos.x > done.left() && pos.x < done.right(),
+                "菜单项应覆盖队列表体横向范围：pos={pos:?} done={done:?}"
+            );
+            pos
+        };
+
+        // 1) 菜单浮层覆盖表体空白：点击菜单项不得清空原选中，也不得启动框选。
+        right_click(&mut page, &mut textures);
+        let probes = run(&mut page, &mut textures, Vec::new());
+        let item_pos = menu_blank_item(&probes);
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(item_pos)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: item_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            page.band.is_none(),
+            "在菜单浮层上按下主键不得进入表体空白框选状态"
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: item_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run(&mut page, &mut textures, Vec::new());
+        assert_eq!(
+            page.selected,
+            set(&["running", "done"]),
+            "点击覆盖表体空白的菜单项不得误清当前选中"
+        );
+        assert_eq!(
+            page.anchor,
+            Some("running".to_owned()),
+            "点击菜单项不得改变选择锚点"
+        );
+        assert!(page.band.is_none(), "点击菜单项后不应残留框选状态");
+
+        // 2) 菜单浮层覆盖表体空白：在菜单项上拖动也不得误启动框选/改写选中。
+        right_click(&mut page, &mut textures);
+        let probes = run(&mut page, &mut textures, Vec::new());
+        let drag_start = menu_blank_item(&probes);
+        let drag_end = drag_start + egui::vec2(24.0, 10.0);
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(drag_start)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: drag_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(page.band.is_none(), "在菜单浮层上拖拽起点不得进入框选");
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(drag_end)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            page.selected,
+            set(&["running", "done"]),
+            "在覆盖表体空白的菜单浮层上拖动不得改写/清空选中"
+        );
+        assert!(page.band.is_none(), "菜单浮层拖动后不应残留框选状态");
     }
 
     // ---- 软件光栅化（测试专用：把 epaint 网格画成 RGBA，供截图人眼复核）----

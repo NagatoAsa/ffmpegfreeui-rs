@@ -4,7 +4,8 @@
 //! 本 crate 只允许纯 Rust 依赖（serde/serde_json/regex/thiserror/sha2），
 //! 便于脱离 GUI 做单元测试与命令黄金用例。
 
-#![forbid(unsafe_code)]
+// 默认禁止 unsafe；仅 Windows 本地时区 FFI 在 command::output 的独立模块内精确 allow。
+#![deny(unsafe_code)]
 
 pub mod command;
 pub mod encoder;

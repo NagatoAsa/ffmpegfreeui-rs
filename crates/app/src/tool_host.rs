@@ -11,7 +11,7 @@
 //! 说明：ffmpeg/ffprobe 路径来自设置解析结果；队列命令走 `QueueWiring` 的公开方法。
 
 use std::collections::VecDeque;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -1133,6 +1133,7 @@ fn run_quality_commands(
         state.begin_metric(&path, command.metric);
         // 3FUI 失败隔离：运行前已判定失败的 VMAF 项不启动 FFmpeg，只记录原因并继续其他指标。
         if let Some(error) = &command.prefailed {
+            state.reset_live_metric(&path, command.metric);
             state.log(format!(
                 "文件：{path}\n项目：{}\n本项结果：{}，{error}",
                 command.metric.label(),
@@ -1155,7 +1156,7 @@ fn run_quality_commands(
                 program.display(),
                 attempt_command.argv.join(" ")
             ));
-            match run_quality_attempt(&program, attempt_command, state, &path, command.metric) {
+            match run_quality_attempt(&program, attempt_command, state, &path, command) {
                 QualityAttemptOutcome::SpawnFailed(error) => {
                     state.fail_metric(&path, command.metric, &error);
                     break;
@@ -1197,6 +1198,7 @@ fn run_quality_commands(
                     // 回退也失败才把该项判失败。
                     if !using_fallback && let Some(fallback) = &command.fallback {
                         state.log("硬解失败，回退软件解码");
+                        state.reset_live_metric(&path, command.metric);
                         // 清掉失败尝试可能留下的部分 stats/JSON，避免回退解析到旧数据。
                         remove_quality_artifacts(command);
                         attempt_command = fallback;
@@ -1237,16 +1239,125 @@ enum QualityAttemptOutcome {
     Finished { success: bool, stderr: String },
 }
 
+/// 运行中实时数据轮询间隔（stderr 仍按 100ms 读取帧进度；stats 文件避免每 100ms 重读）。
+const QUALITY_LIVE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const QUALITY_LIVE_READ_CHUNK: usize = 1024 * 1024;
+
+/// 运行中增量读取当前命令的 stats/JSON；只保留尚未成行的尾部字节，避免重复解析整份文件。
+struct LiveMetricReader {
+    metric: quality::QualityMetric,
+    stats_path: Option<PathBuf>,
+    vmaf_log_path: Option<PathBuf>,
+    offset: u64,
+    pending: Vec<u8>,
+    vmaf_log_len: u64,
+}
+
+impl LiveMetricReader {
+    fn new(command: &QualityCommand) -> Self {
+        Self {
+            metric: command.metric,
+            stats_path: command.stats_path.clone(),
+            vmaf_log_path: command.vmaf_log_path.clone(),
+            offset: 0,
+            pending: Vec::new(),
+            vmaf_log_len: 0,
+        }
+    }
+
+    fn poll(&mut self, state: &QualityRunState, path: &str) {
+        if self.metric == quality::QualityMetric::Vmaf {
+            self.poll_vmaf_prefix(state, path);
+        } else {
+            self.poll_stats_lines(state, path);
+        }
+    }
+
+    /// PSNR/SSIM/XPSNR stats 按行追加：每次只读新增字节，半行留在 `pending` 等下次补齐。
+    fn poll_stats_lines(&mut self, state: &QualityRunState, path: &str) {
+        let Some(file_path) = self.stats_path.as_ref() else {
+            return;
+        };
+        let Ok(mut file) = std::fs::File::open(file_path) else {
+            return;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        let len = metadata.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.pending.clear();
+        }
+        if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut chunk = Vec::new();
+        let Ok(count) = file
+            .take(QUALITY_LIVE_READ_CHUNK as u64)
+            .read_to_end(&mut chunk)
+        else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        self.offset += count as u64;
+        self.pending.extend_from_slice(&chunk);
+        let Some(last_newline) = self.pending.iter().rposition(|byte| *byte == b'\n') else {
+            return;
+        };
+        let complete: Vec<u8> = self.pending.drain(..=last_newline).collect();
+        let text = String::from_utf8_lossy(&complete);
+        let points: Vec<(u32, f64)> = text
+            .lines()
+            .filter_map(|line| quality::parse_stats_frame_line(self.metric, line))
+            .collect();
+        if !points.is_empty() {
+            state.append_live_frames(path, self.metric, &points);
+        }
+    }
+
+    /// libvmaf 的 JSON 通常只在进程 uninit 时写出；若日志增长，则容忍半 JSON 尾部并更新已有帧。
+    fn poll_vmaf_prefix(&mut self, state: &QualityRunState, path: &str) {
+        let Some(file_path) = self.vmaf_log_path.as_ref() else {
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(file_path) else {
+            return;
+        };
+        let len = metadata.len();
+        if len == 0 {
+            self.vmaf_log_len = 0;
+            return;
+        }
+        if len == self.vmaf_log_len {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(file_path) else {
+            return;
+        };
+        self.vmaf_log_len = len;
+        let partial = quality::parse_partial_stats(quality::QualityMetric::Vmaf, &text);
+        if !partial.frames.is_empty() {
+            state.replace_live_frames(path, self.metric, &partial.frames);
+        }
+    }
+}
+
 /// 执行一次质量评测命令并收集 stderr/进度；主命令与软件回退共用。
 fn run_quality_attempt(
     program: &Path,
-    command: &ToolCommand,
+    attempt_command: &ToolCommand,
     state: &QualityRunState,
     path: &str,
-    metric: quality::QualityMetric,
+    command: &QualityCommand,
 ) -> QualityAttemptOutcome {
+    let metric = command.metric;
+    // 每次新尝试（含硬解失败后的软件回退）都从空帧集开始，避免混入旧尝试数据。
+    state.reset_live_metric(path, metric);
     let mut child = match ffmpegfreeui_rs_platform::command::new(program)
-        .args(&command.argv)
+        .args(&attempt_command.argv)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -1280,6 +1391,8 @@ fn run_quality_attempt(
     let mut stderr_text = String::new();
     let mut exit_status = None;
     let mut cancelled = false;
+    let mut live_reader = LiveMetricReader::new(command);
+    let mut next_live_poll = Instant::now();
     loop {
         if state.cancel_requested() {
             cancelled = true;
@@ -1297,6 +1410,10 @@ fn run_quality_attempt(
                 state.set_processed_frames(path, metric, frames);
             }
         }
+        if Instant::now() >= next_live_poll {
+            live_reader.poll(state, path);
+            next_live_poll = Instant::now() + QUALITY_LIVE_POLL_INTERVAL;
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if let Ok(handle) = reader {
@@ -1311,6 +1428,8 @@ fn run_quality_attempt(
             state.set_processed_frames(path, metric, frames);
         }
     }
+    // 取消/失败/正常退出前再吸一次已经完整写出的内容；成功路径随后仍以完整 stats/JSON 为准。
+    live_reader.poll(state, path);
     if cancelled {
         return QualityAttemptOutcome::Cancelled;
     }
@@ -1590,6 +1709,296 @@ exit 0
     }
 
     #[test]
+    fn quality_runner_publishes_live_frames_before_finish_and_keeps_final_summary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-live-psnr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let script = r#"#!/bin/sh
+file=
+for arg in "$@"; do
+  case "$arg" in
+    *stats_file=*)
+      file="${arg#*stats_file=}"
+      file="${file%%:*}"
+      ;;
+  esac
+done
+printf 'n:1 psnr_avg:40.000000\nn:2 psnr_avg:42.000000\n' > "$file"
+sleep 1
+printf 'n:3 psnr_avg:44.000000\n' >> "$file"
+printf 'average:42.500000\n' >&2
+exit 0
+"#;
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
+        let fake_ffprobe = dir.join("ffprobe");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![quality::QualityMetric::Psnr],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: false,
+        };
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        let mut live_before_finish = None;
+        for _ in 0..400 {
+            snapshot = state.snapshot();
+            let cell = &snapshot.files[0].cells[0];
+            if snapshot.running
+                && !snapshot.finished
+                && cell.state == QualityCellState::Running
+                && cell.frames.len() >= 2
+                && cell.summary.is_none()
+            {
+                live_before_finish = Some(cell.frames.clone());
+            }
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let live = live_before_finish.expect("进程结束前应已发布至少两帧实时数据");
+        assert_eq!(
+            live,
+            vec![(0, 40.0), (1, 42.0)],
+            "首屏实时帧应来自已写完的 stats 行"
+        );
+        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Done);
+        assert_eq!(cell.summary, Some(42.5), "最终汇总仍以完成后的 stderr 为准");
+        assert_eq!(
+            cell.frames,
+            vec![(0, 40.0), (1, 42.0), (2, 44.0)],
+            "最终逐帧数据应完整"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_runner_cancel_preserves_live_frames_and_remains_summary_free() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-live-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let script = r#"#!/bin/sh
+file=
+for arg in "$@"; do
+  case "$arg" in
+    *stats_file=*)
+      file="${arg#*stats_file=}"
+      file="${file%%:*}"
+      ;;
+  esac
+done
+printf 'n:1 psnr_avg:38.000000\nn:2 psnr_avg:39.500000\n' > "$file"
+exec sleep 10
+"#;
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
+        let fake_ffprobe = dir.join("ffprobe");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![quality::QualityMetric::Psnr],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: false,
+        };
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        for _ in 0..400 {
+            snapshot = state.snapshot();
+            if snapshot.files[0].cells[0].frames.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            snapshot.files[0].cells[0].frames,
+            vec![(0, 38.0), (1, 39.5)]
+        );
+        assert!(snapshot.running && !snapshot.finished);
+        let cancel_at = Instant::now();
+        state.request_cancel();
+        for _ in 0..300 {
+            snapshot = state.snapshot();
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(3),
+            "取消应及时结束（实际 {:?}）",
+            cancel_at.elapsed()
+        );
+        assert!(snapshot.finished && snapshot.cancelled, "{snapshot:?}");
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Cancelled);
+        assert_eq!(cell.summary, None);
+        assert_eq!(
+            cell.frames,
+            vec![(0, 38.0), (1, 39.5)],
+            "取消应保留已读到的部分逐帧数据"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_runner_failure_without_fallback_preserves_live_frames() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-quality-live-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let script = r#"#!/bin/sh
+file=
+for arg in "$@"; do
+  case "$arg" in
+    *stats_file=*)
+      file="${arg#*stats_file=}"
+      file="${file%%:*}"
+      ;;
+  esac
+done
+printf 'n:1 psnr_avg:36.500000\nn:2 psnr_avg:37.500000\n' > "$file"
+echo 'synthetic decode failure' >&2
+exit 1
+"#;
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        let mut permissions = std::fs::metadata(&fake_ffmpeg)
+            .expect("元数据")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, permissions).expect("设置权限");
+        let fake_ffprobe = dir.join("ffprobe");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 1\n").expect("写假 ffprobe");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![quality::QualityMetric::Psnr],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: false,
+        };
+        let mut commands = quality::plan_jobs(&job).expect("规划命令");
+        commands[0].fallback = None;
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        for _ in 0..300 {
+            snapshot = state.snapshot();
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(snapshot.finished && !snapshot.cancelled, "{snapshot:?}");
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Failed);
+        assert!(cell.error.contains("synthetic decode failure"), "{cell:?}");
+        assert_eq!(cell.summary, None);
+        assert_eq!(
+            cell.frames,
+            vec![(0, 36.5), (1, 37.5)],
+            "失败项应保留已读到的部分逐帧数据供图表/导出使用"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn quality_runner_retries_software_decode_after_hwaccel_failure() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1716,21 +2125,31 @@ exit 0
         let script = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{}"
+case " $* " in
+  *" -hwaccel cuda "*)
+    for arg in "$@"; do
+      case "$arg" in
+        *log_path=*)
+          file="${{arg#*log_path=}}"
+          file="${{file%%:*}}"
+          printf '{{"version":"3.0.0","frames":[{{"frameNum":0,"metrics":{{"vmaf":12.5}}}}],"pooled_metrics":{{"vmaf":{{"mean":12.5}}}}}}' > "$file"
+          ;;
+      esac
+    done
+    sleep 0.8
+    echo 'CUDA hardware decode failed' >&2
+    exit 1
+    ;;
+esac
 for arg in "$@"; do
   case "$arg" in
     *log_path=*)
       file="${{arg#*log_path=}}"
       file="${{file%%:*}}"
-      printf '{{"frames":[],"pooled_metrics":{{"vmaf":{{"mean":90.5}}}}}}' > "$file"
+      printf '{{"frames":[{{"frameNum":0,"metrics":{{"vmaf":90.0}}}},{{"frameNum":1,"metrics":{{"vmaf":91.0}}}}],"pooled_metrics":{{"vmaf":{{"mean":90.5}}}}}}' > "$file"
       ;;
   esac
 done
-case " $* " in
-  *" -hwaccel cuda "*)
-    echo 'CUDA hardware decode failed' >&2
-    exit 1
-    ;;
-esac
 exit 0
 "#,
             invocations.display()
@@ -1776,13 +2195,25 @@ exit 0
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
         let mut snapshot = state.snapshot();
-        for _ in 0..100 {
+        let mut saw_old_live = false;
+        for _ in 0..200 {
             snapshot = state.snapshot();
             if snapshot.finished {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let cell = &snapshot.files[0].cells[2];
+            if snapshot.running
+                && cell.state == QualityCellState::Running
+                && cell
+                    .frames
+                    .iter()
+                    .any(|(_, value)| (*value - 12.5).abs() < 1e-9)
+            {
+                saw_old_live = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(saw_old_live, "CUDA 失败尝试运行中应先发布过旧的逐帧数据");
         assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
         assert_eq!(
             snapshot.files[0].cells[2].state,
@@ -1793,6 +2224,11 @@ exit 0
             snapshot.files[0].cells[2].summary,
             Some(90.5),
             "应按软件回退的 JSON 计分：{snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.files[0].cells[2].frames,
+            vec![(0, 90.0), (1, 91.0)],
+            "软件回退必须清掉 CUDA 尝试留下的 live frames，不得混数据"
         );
         assert!(
             snapshot
@@ -2608,6 +3044,306 @@ sleep 60
         assert_eq!(snapshot, StreamProbeSnapshot::Cancelled);
         wait_proc_gone(drop_pid);
         wait_proc_gone(drop_child_pid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_quality_tests {
+    use super::*;
+    use ffmpegfreeui_rs_core::tools::quality::QualityMetric;
+    use ffmpegfreeui_rs_ui::pages::tools::quality::{QualityCellState, QualityRunState};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static LIVE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn live_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-live-{tag}-{}-{}",
+            std::process::id(),
+            LIVE_TEST_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建实时读取测试目录");
+        dir
+    }
+
+    #[test]
+    fn live_metric_reader_appends_complete_stats_lines_and_waits_for_partial_line() {
+        let dir = live_test_dir("stats");
+        let stats_path = dir.join("psnr.log");
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Psnr);
+        let mut command = QualityCommand::prefailed(QualityMetric::Psnr, "dist.mkv", "fixture");
+        command.stats_path = Some(stats_path.clone());
+        command.vmaf_log_path = None;
+        let mut reader = LiveMetricReader::new(&command);
+
+        std::fs::write(&stats_path, "n:1 psnr_avg:40.0\nn:2 psnr_avg:41.").expect("写半行 stats");
+        reader.poll(&state, "dist.mkv");
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[0];
+        assert!(snapshot.running);
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert_eq!(cell.summary, None);
+        assert_eq!(cell.frames, vec![(0, 40.0)], "未换行的半行应先忽略");
+        assert_eq!(cell.processed_frames, 1);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&stats_path)
+            .expect("打开追加 stats");
+        file.write_all(b"25\nn:3 psnr_avg:42.0\n")
+            .expect("补齐 stats 行");
+        drop(file);
+        reader.poll(&state, "dist.mkv");
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[0];
+        assert!(snapshot.running);
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert_eq!(cell.summary, None);
+        assert_eq!(cell.frames, vec![(0, 40.0), (1, 41.25), (2, 42.0)]);
+        assert_eq!(cell.processed_frames, 3);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&stats_path)
+            .expect("再次打开追加 stats");
+        file.write_all(b"n:4 psnr_avg:inf\n").expect("追加非有限帧");
+        drop(file);
+        reader.poll(&state, "dist.mkv");
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.files[0].cells[0].frames.len(), 3);
+        assert!(snapshot.running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_metric_reader_tolerates_incremental_vmaf_json_prefix() {
+        let dir = live_test_dir("vmaf");
+        let json_path = dir.join("vmaf.json");
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[QualityMetric::Vmaf],
+            "AUTO",
+        );
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Vmaf);
+        let mut command = QualityCommand::prefailed(QualityMetric::Vmaf, "dist.mkv", "fixture");
+        command.stats_path = None;
+        command.vmaf_log_path = Some(json_path.clone());
+        let mut reader = LiveMetricReader::new(&command);
+
+        let prefix = concat!(
+            r#"{"version":"3.0.0","frames":["#,
+            r#"{"frameNum":0,"metrics":{"vmaf":93.5}}"#,
+            r#",{"frameNum":2,"metrics":{"vmaf":88.25}}"#,
+            r#",{"frameNum":4,"metrics":{"vmaf":"#,
+        );
+        std::fs::write(&json_path, prefix).expect("写半段 VMAF JSON");
+        reader.poll(&state, "dist.mkv");
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[2];
+        assert!(snapshot.running);
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert_eq!(cell.summary, None);
+        assert_eq!(cell.frames, vec![(0, 93.5), (2, 88.25)]);
+
+        let tail = concat!(
+            r#"87.0}},{"frameNum":6,"metrics":{"vmaf":91.0}}"#,
+            r#"],"pooled_metrics":{"vmaf":{"mean":90.0}}}"#,
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&json_path)
+            .expect("打开追加 VMAF JSON");
+        file.write_all(tail.as_bytes()).expect("补齐 VMAF JSON");
+        drop(file);
+        reader.poll(&state, "dist.mkv");
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[2];
+        assert!(snapshot.running);
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert_eq!(cell.summary, None, "运行中解析 JSON 也不提前产生汇总");
+        assert_eq!(
+            cell.frames,
+            vec![(0, 93.5), (2, 88.25), (4, 87.0), (6, 91.0)]
+        );
+        assert_eq!(cell.processed_frames, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefailed_vmaf_preserve_existing_clears_old_attempt_frames_and_keeps_done_results() {
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            "AUTO",
+        );
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Psnr);
+        state.finish_metric(
+            "dist.mkv",
+            QualityMetric::Psnr,
+            &ffmpegfreeui_rs_core::tools::quality::QualityResult {
+                summary: Some(42.0),
+                frames: vec![(0, 42.0), (1, 43.0)],
+                model_note: None,
+            },
+        );
+        state.begin_metric("dist.mkv", QualityMetric::Vmaf);
+        state.replace_live_frames("dist.mkv", QualityMetric::Vmaf, &[(0, 12.5), (1, 13.5)]);
+        state.fail_metric("dist.mkv", QualityMetric::Vmaf, "旧尝试失败");
+        state.finish(false, None);
+        assert_eq!(state.snapshot().files[0].cells[2].frames.len(), 2);
+
+        let commands = vec![QualityCommand::prefailed(
+            QualityMetric::Vmaf,
+            "dist.mkv",
+            "VMAF 预失败原因",
+        )];
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+            ffprobe: PathBuf::from("/nonexistent/ffprobe"),
+            ffplay: None,
+        };
+        let bus = AppBus::new();
+        run_quality_commands(
+            &paths,
+            &state,
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[30.0],
+            0.0,
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            quality::VmafPool::Mean,
+            "AUTO",
+            &commands,
+            true,
+            &bus,
+        );
+        let snapshot = state.snapshot();
+        assert!(snapshot.finished && !snapshot.running, "{snapshot:?}");
+        let psnr = &snapshot.files[0].cells[0];
+        assert_eq!(psnr.state, QualityCellState::Done);
+        assert_eq!(psnr.summary, Some(42.0));
+        assert_eq!(psnr.frames, vec![(0, 42.0), (1, 43.0)]);
+        let vmaf = &snapshot.files[0].cells[2];
+        assert_eq!(vmaf.state, QualityCellState::Failed);
+        assert_eq!(vmaf.summary, None);
+        assert!(
+            vmaf.frames.is_empty(),
+            "预失败路径不得绕过清理而残留旧 VMAF 帧：{vmaf:?}"
+        );
+        assert_eq!(vmaf.processed_frames, 0);
+        assert_eq!(vmaf.error, "VMAF 预失败原因");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fake_ffmpeg_publishes_live_psnr_before_finish() {
+        use ffmpegfreeui_rs_core::tools::quality::QualityCandidate;
+
+        let dir = live_test_dir("win-runner");
+        let fake_ffmpeg = dir.join("ffmpeg.cmd");
+        let fake_ffprobe = dir.join("ffprobe.cmd");
+        std::fs::write(&fake_ffprobe, "@exit /b 1\r\n").expect("写假 ffprobe");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_quality_media.json");
+        let text = std::fs::read_to_string(fixture).expect("读取媒体 fixture");
+        let media =
+            ffmpegfreeui_rs_core::probe::parse_media_info_json(&text).expect("解析媒体 fixture");
+        let stats_dir = dir.join("stats");
+        std::fs::create_dir_all(&stats_dir).expect("创建 stats 目录");
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new("/videos/dist.mkv", Some(media))],
+            metrics: vec![QualityMetric::Psnr],
+            model: None,
+            subsample: 1,
+            pool: quality::VmafPool::Mean,
+            start: 0.0,
+            duration: Some(1.0),
+            stats_dir,
+            threads: Some(1),
+            vmaf_cuda: false,
+        };
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let stats_path = commands[0]
+            .stats_path
+            .as_ref()
+            .expect("PSNR 命令应有 stats_path")
+            .to_string_lossy()
+            .replace('%', "%%");
+        let script = format!(
+            concat!(
+                "@echo off\r\n",
+                "echo(%* | findstr /C:\"stats_file=\" >nul\r\n",
+                "if errorlevel 1 exit /b 0\r\n",
+                "(\r\n",
+                "echo n:1 psnr_avg:40.000000\r\n",
+                "echo n:2 psnr_avg:42.000000\r\n",
+                ") > \"{stats}\"\r\n",
+                "ping -n 2 127.0.0.1 >nul\r\n",
+                ">> \"{stats}\" echo n:3 psnr_avg:44.000000\r\n",
+                "echo average:42.500000 1>&2\r\n",
+                "exit /b 0\r\n",
+            ),
+            stats = stats_path
+        );
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg.cmd");
+        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: fake_ffprobe,
+            ffplay: None,
+        };
+        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        host.submit_quality_run(job, commands, "test".to_owned(), false)
+            .expect("提交质量评测");
+        let state = host.quality_run_state().expect("共享状态");
+        let mut snapshot = state.snapshot();
+        let mut live_before_finish = None;
+        for _ in 0..500 {
+            snapshot = state.snapshot();
+            if !snapshot.files.is_empty() {
+                let cell = &snapshot.files[0].cells[0];
+                if snapshot.running
+                    && !snapshot.finished
+                    && cell.state == QualityCellState::Running
+                    && cell.frames.len() >= 2
+                    && cell.summary.is_none()
+                {
+                    live_before_finish = Some(cell.frames.clone());
+                }
+            }
+            if snapshot.finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            live_before_finish,
+            Some(vec![(0, 40.0), (1, 42.0)]),
+            "Windows 假 ffmpeg 进程结束前应已发布前两帧：{snapshot:?}"
+        );
+        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Done);
+        assert_eq!(cell.summary, Some(42.5), "最终仍以完整解析为准");
+        assert_eq!(cell.frames, vec![(0, 40.0), (1, 42.0), (2, 44.0)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

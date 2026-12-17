@@ -265,6 +265,9 @@ pub fn render_widgets_demo(state: &mut AppState, ui: &mut egui::Ui) {
                     });
                 },
             );
+            if outcome.background_clicked {
+                selected = None;
+            }
             if let Some(index) = outcome
                 .clicked
                 .or(outcome.double_clicked)

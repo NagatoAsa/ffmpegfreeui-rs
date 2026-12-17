@@ -395,6 +395,8 @@ struct PrepareTableOutcome {
     keyboard_move: Option<usize>,
     /// 键盘 Enter/Space 主操作（语义与双击相同）。
     activated: Option<usize>,
+    /// 表体项目区空白处主键点击（不含表头/滚动槽/行项目/拖动）；用于清空文件选中。
+    background_clicked: bool,
 }
 
 /// 准备文件表格（本页局部实现；列宽/表头/内边距对齐 3FUI，行为对齐通用表格）。
@@ -414,11 +416,11 @@ fn prepare_table(
         // 表格 token：只在本表格作用域内覆盖（与通用表格一致）。
         let visuals = ui.visuals_mut();
         visuals.override_text_color = Some(theme.table_row_text);
-        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        visuals.widgets.hovered.weak_bg_fill = theme.list_surface_row_hover;
         // 行高亮（选中/悬停）由本页自绘为内缩圆角卡；关闭 egui_extras 逐列铺满的
         // 零圆角悬停/选中底色（其行悬停色取 widgets.hovered.bg_fill）。
         visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
-        visuals.selection.bg_fill = theme.table_row_selected;
+        visuals.selection.bg_fill = theme.list_surface_row_selected;
         // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
         visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
         // 3FUI 表头是连续深色带、数据行紧邻：列间/行间都没有间距，
@@ -526,6 +528,7 @@ fn prepare_table(
         }
 
         // LakeUI UltraDetailListView 没有交替行属性（内部规格：无斑马纹），保持纯表面色。
+        let table_layer = ui.layer_id();
         let mut builder = TableBuilder::new(ui)
             .id_salt("prepare-files")
             .sense(egui::Sense::click_and_drag())
@@ -567,7 +570,8 @@ fn prepare_table(
             }
         });
 
-        let _body_output = table.body(|mut body| {
+        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(files.len().min(256));
+        let body_output = table.body(|mut body| {
             let body_viewport = body.max_rect();
             let row_painter = body
                 .ui_mut()
@@ -679,13 +683,14 @@ fn prepare_table(
                 });
                 let response = row.response();
                 if row_rect.is_positive() {
+                    row_rects.push(row_rect);
                     let is_selected = selected == Some(index);
                     let is_hovered = response.hovered();
                     if is_selected || is_hovered {
                         let fill = if is_selected {
-                            theme.table_row_selected
+                            theme.list_surface_row_selected
                         } else {
-                            theme.table_row_hover
+                            theme.list_surface_row_hover
                         };
                         row_painter.set(
                             highlight_slot,
@@ -722,8 +727,25 @@ fn prepare_table(
                 }
             });
         });
+        if outcome.clicked.is_none()
+            && outcome.double_clicked.is_none()
+            && widgets::body_blank_primary_clicked(
+                &ctx,
+                table_layer,
+                body_output.inner_rect.intersect(egui::Rect::from_min_max(
+                    egui::pos2(header_origin.x, body_output.inner_rect.top()),
+                    egui::pos2(
+                        header_origin.x + content_width,
+                        body_output.inner_rect.bottom(),
+                    ),
+                )),
+                &row_rects,
+            )
+        {
+            outcome.background_clicked = true;
+        }
         #[cfg(test)]
-        table_interaction_probe::record_viewport(_body_output.inner_rect);
+        table_interaction_probe::record_viewport(body_output.inner_rect);
         let header_rect = egui::Rect::from_min_size(
             header_origin,
             egui::vec2(content_width, theme.table_header_height),
@@ -921,6 +943,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     );
 
     let mut new_selected = state.prepared_selected;
+    if table_outcome.background_clicked {
+        new_selected = None;
+    }
     if let Some(index) = table_outcome.clicked.or(table_outcome.keyboard_move) {
         new_selected = Some(index);
     }
@@ -2595,6 +2620,27 @@ mod tests {
 
     #[test]
     fn prepare_row_highlight_uses_inset_rounded_card_and_first_column_padding_both_themes() {
+        fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+            fn luminance(color: egui::Color32) -> f64 {
+                fn channel(value: u8) -> f64 {
+                    let value = f64::from(value) / 255.0;
+                    if value <= 0.040_45 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    }
+                }
+                0.2126 * channel(color.r())
+                    + 0.7152 * channel(color.g())
+                    + 0.0722 * channel(color.b())
+            }
+            let (lighter, darker) = {
+                let (a, b) = (luminance(a), luminance(b));
+                if a >= b { (a, b) } else { (b, a) }
+            };
+            (lighter + 0.05) / (darker + 0.05)
+        }
+
         fn collect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
             fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
                 match shape {
@@ -2681,7 +2727,7 @@ mod tests {
                 let _ = frame(Some(0), Vec::new());
             }
             let (shapes, texts, snapshot) = frame(Some(0), Vec::new());
-            let shell = shapes
+            let shell_shape = shapes
                 .iter()
                 .find(|shape| {
                     shape.fill == theme.list_surface
@@ -2689,12 +2735,12 @@ mod tests {
                         && (shape.rect.width() - 720.0).abs() <= 1.5
                         && shape.rect.width() > 100.0
                 })
-                .map(|shape| shape.rect)
                 .expect("应绘制 720 宽圆角列表壳");
+            let shell = shell_shape.rect;
             let selected_cards: Vec<_> = shapes
                 .iter()
                 .filter(|shape| {
-                    shape.fill == theme.table_row_selected
+                    shape.fill == theme.list_surface_row_selected
                         && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
                         && shape.rect.width() > 200.0
                         && shape.rect.height() > 20.0
@@ -2707,6 +2753,27 @@ mod tests {
                 "{tag}: 准备页选中行应只有一张圆角高亮卡"
             );
             let card = selected_cards[0];
+            let selected_shape = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface_row_selected
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                        && shape.rect.height() > 20.0
+                })
+                .expect("应找到选中卡 Shape");
+            assert_ne!(
+                selected_shape.fill, shell_shape.fill,
+                "{tag}: 真实选中卡 Shape 不得与表壳同色"
+            );
+            assert!(
+                contrast_ratio(selected_shape.fill, shell_shape.fill) >= 1.44,
+                "{tag}: 准备页选中卡与表壳对比不足"
+            );
+            assert!(
+                contrast_ratio(theme.table_row_text, selected_shape.fill) >= 4.5,
+                "{tag}: 准备页选中卡正文对比度低于 AA 4.5"
+            );
             assert_eq!(
                 theme.table_row_radius, 12,
                 "{tag}: 高亮圆角应与队列一致为 12"
@@ -2746,7 +2813,7 @@ mod tests {
             let hover_cards: Vec<_> = shapes
                 .iter()
                 .filter(|shape| {
-                    shape.fill == theme.table_row_hover
+                    shape.fill == theme.list_surface_row_hover
                         && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
                         && shape.rect.width() > 200.0
                         && shape.rect.height() > 20.0
@@ -2759,11 +2826,97 @@ mod tests {
                 "{tag}: 准备页未选中悬停行应有一张圆角高亮卡"
             );
             assert!(
+                contrast_ratio(theme.list_surface_row_hover, theme.list_surface) >= 1.13
+                    && contrast_ratio(
+                        theme.list_surface_row_selected,
+                        theme.list_surface_row_hover
+                    ) >= 1.19,
+                "{tag}: 准备页悬停/选中/表壳对比不足"
+            );
+            assert!(
                 hover_cards[0].left() - shell.left() >= 9.0
                     && shell.right() - hover_cards[0].right() >= reserve - 0.75,
                 "{tag}: 悬停卡应与选中卡同样相对列表壳内缩：hover={:?} shell={shell:?} reserve={reserve}",
                 hover_cards[0]
             );
         }
+    }
+
+    #[test]
+    fn prepare_blank_body_click_clears_selection_only_inside_item_area() {
+        let mut harness = RenderHarness::new(test_prepared_files(2));
+        let base = harness.warm(4);
+        let viewport = base.viewport.expect("应记录表体 viewport");
+        let last_row = row_bounds(&base, 1);
+        let reserve = harness
+            .ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        assert!(
+            viewport.bottom() > last_row.bottom() + 30.0,
+            "表体末行下方应有真实空白区：viewport={viewport:?} last={last_row:?}"
+        );
+        let blank = egui::pos2(viewport.center().x, last_row.bottom() + 12.0);
+        assert!(viewport.contains(blank));
+
+        // 1) 先有选中 → 表体空白左键点击 → 清空。
+        harness.state.prepared_selected = Some(0);
+        let _ = harness.click_at(blank);
+        assert_eq!(
+            harness.state.prepared_selected, None,
+            "点击准备页表体项目区空白应清除已选文件"
+        );
+
+        // 2) 点击表头空白：保留选中。
+        harness.state.prepared_selected = Some(0);
+        let header = egui::pos2(
+            blank.x,
+            row_bounds(&base, 0).top() - harness.state.theme.table_header_height * 0.5,
+        );
+        let _ = harness.click_at(header);
+        assert_eq!(
+            harness.state.prepared_selected,
+            Some(0),
+            "点击准备页表头不得清除选中"
+        );
+
+        // 3) 点击滚动槽保留区：不清选。
+        harness.state.prepared_selected = Some(0);
+        let content_right = cell_at(&base, 0, 3).cell_rect.right();
+        let scrollbar = egui::pos2(content_right + reserve * 0.5, blank.y);
+        let _ = harness.click_at(scrollbar);
+        assert_eq!(
+            harness.state.prepared_selected,
+            Some(0),
+            "点击准备页滚动槽不得清除选中"
+        );
+
+        // 4) 表外区域（表格下方提示区）不清选。
+        harness.state.prepared_selected = Some(0);
+        let outside = egui::pos2(blank.x, (viewport.bottom() + 10.0).min(714.0));
+        assert!(!viewport.contains(outside));
+        let _ = harness.click_at(outside);
+        assert_eq!(
+            harness.state.prepared_selected,
+            Some(0),
+            "点击准备页表格之外不得清除选中"
+        );
+
+        // 5) 行点击仍然切换选中该行（行点击优先）。
+        let target = row_bounds(&base, 1).center();
+        let release = harness.click_at(target);
+        assert_eq!(
+            release.outcome.clicked,
+            Some(1),
+            "点击准备页第 1 行应仍报告行点击：{:?}",
+            release.outcome
+        );
+        assert!(
+            !release.outcome.background_clicked,
+            "行点击同帧不得触发背景清选"
+        );
+        assert_eq!(harness.state.prepared_selected, Some(1));
     }
 }

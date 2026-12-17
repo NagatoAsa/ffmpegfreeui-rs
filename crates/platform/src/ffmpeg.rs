@@ -397,6 +397,171 @@ impl Ord for FfmpegVersion {
 /// 同目录 VMAF 模型扫描文件的大小上限（3FUI：`256L * 1024L * 1024L`）。
 const VMAF_SCAN_MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
 
+/// Scoop `.shim` 元数据文件大小上限（正常仅数十字节；避免误读异常大文件）。
+const SCOOP_SHIM_METADATA_MAX_SIZE: u64 = 64 * 1024;
+
+/// 解析 Scoop `.shim` 元数据中的 `path = "..."`（键大小写不敏感，忽略 BOM/空行/其它键）。
+///
+/// 允许双引号包裹或裸路径、首尾空白、相对路径原文；未闭合引号、空路径及嵌入引号等坏行
+/// 返回 `None`，由调用方继续尝试下一个元数据候选。路径存在性与可执行性由调用方验证。
+fn parse_scoop_shim_path(contents: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let raw = if let Some(rest) = value.strip_prefix('"') {
+            let Some(inner) = rest.strip_suffix('"') else {
+                continue;
+            };
+            if inner.contains('"') {
+                continue;
+            }
+            inner
+        } else {
+            if value.ends_with('"') {
+                continue;
+            }
+            value
+        };
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return Some(raw.to_owned());
+        }
+    }
+    None
+}
+
+/// 文件物理身份键：优先 canonicalize（解析 symlink/junction/reparse），Windows 忽略大小写。
+fn file_identity_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+/// launcher 同目录下可能的 Scoop 元数据文件：`<stem>.shim`（如 `ffmpeg.shim`）与
+/// `<完整文件名>.shim`（如 `ffmpeg.exe.shim`），文件名比较忽略 ASCII 大小写。
+fn scoop_shim_metadata_candidates(ffmpeg: &Path) -> Vec<PathBuf> {
+    let Some(dir) = ffmpeg.parent() else {
+        return Vec::new();
+    };
+    let Some(file_name) = ffmpeg.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let stem = ffmpeg
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name);
+    let stem_shim = format!("{stem}.shim");
+    let full_shim = format!("{file_name}.shim");
+    let mut wanted = vec![stem_shim];
+    if !full_shim.eq_ignore_ascii_case(&wanted[0]) {
+        wanted.push(full_shim);
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return wanted
+            .into_iter()
+            .map(|name| dir.join(name))
+            .filter(|path| path.is_file())
+            .collect();
+    };
+    let entries: Vec<PathBuf> = read_dir.flatten().map(|entry| entry.path()).collect();
+    let mut candidates = Vec::new();
+    for wanted_name in wanted {
+        let found = entries.iter().find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&wanted_name))
+        });
+        if let Some(path) = found
+            && path.is_file()
+        {
+            candidates.push(path.clone());
+        }
+    }
+    candidates
+}
+
+/// 从 launcher 同目录的 Scoop `.shim` 解析实际可执行目标（仅用于运行库扫描）。
+///
+/// 相对 `path` 以 `.shim` 所在目录为基准；目标须存在且为可执行文件，随后 canonicalize
+/// 跟随 symlink/junction/reparse。任一坏元数据/缺失目标都会继续尝试下一候选。
+fn resolve_scoop_shim_target(ffmpeg: &Path) -> Option<PathBuf> {
+    for metadata_path in scoop_shim_metadata_candidates(ffmpeg) {
+        let Ok(metadata) = std::fs::metadata(&metadata_path) else {
+            continue;
+        };
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > SCOOP_SHIM_METADATA_MAX_SIZE
+        {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
+            continue;
+        };
+        let Some(raw) = parse_scoop_shim_path(&contents) else {
+            continue;
+        };
+        let candidate = PathBuf::from(raw);
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            let Some(parent) = metadata_path.parent() else {
+                continue;
+            };
+            parent.join(candidate)
+        };
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if is_executable_file(&canonical) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+/// 运行库扫描可跟随的实际可执行目标：原路径 canonicalize（symlink/junction/reparse）
+/// 与 Scoop `.shim` 指向目标。结果去重，且绝不替换调用方实际启动/显示的 ffmpeg 路径。
+fn resolved_vmaf_targets(ffmpeg: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |path: PathBuf| {
+        if !is_executable_file(&path) {
+            return;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if is_executable_file(&canonical) && seen.insert(file_identity_key(&canonical)) {
+            targets.push(canonical);
+        }
+    };
+    if let Ok(canonical) = std::fs::canonicalize(ffmpeg) {
+        push(canonical);
+    }
+    if let Some(shim_target) = resolve_scoop_shim_target(ffmpeg) {
+        push(shim_target);
+    }
+    targets
+}
+
 /// 3FUI 仅跳过空文件与超过 256 MiB 的文件（恰好 256 MiB 仍扫描）。
 fn vmaf_scan_file_size_allowed(len: u64) -> bool {
     len > 0 && len <= VMAF_SCAN_MAX_FILE_SIZE
@@ -422,37 +587,42 @@ fn is_vmaf_library_name(name: &str, windows: bool) -> bool {
     }
 }
 
-/// 收集待扫描文件：ffmpeg 本体 + 同目录匹配的运行库（TopDirectoryOnly、忽略大小写去重）。
+/// 收集待扫描文件：原始 ffmpeg 本体 + 其同目录匹配运行库，加上实际目标（canonicalize 后的
+/// symlink/reparse 或 Scoop `.shim` 指向目标）本体 + 目标同目录匹配运行库。
 ///
 /// ffmpeg 路径不存在/不是文件时与 3FUI 一致直接返回空；目录读取失败仍保留 ffmpeg 本体。
+/// 按物理文件身份去重（不同目录下的同名库/同名 ffmpeg 均保留），不扫描无关目录。
 /// 大小、可读性与文件类型由具体扫描函数逐文件检查并跳过不合格项。
 fn vmaf_library_files(ffmpeg: &Path) -> Vec<PathBuf> {
     if !ffmpeg.is_file() {
         return Vec::new();
     }
-    let mut files = vec![ffmpeg.to_path_buf()];
-    let mut seen = std::collections::HashSet::new();
-    if let Some(name) = ffmpeg.file_name() {
-        seen.insert(name.to_string_lossy().to_ascii_lowercase());
-    }
-    let Some(dir) = ffmpeg.parent() else {
-        return files;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return files;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    let mut roots = vec![ffmpeg.to_path_buf()];
+    roots.extend(resolved_vmaf_targets(ffmpeg));
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        if root.is_file() && seen.insert(file_identity_key(&root)) {
+            files.push(root.clone());
+        }
+        let Some(dir) = root.parent() else {
             continue;
         };
-        if !is_vmaf_library_name(name, cfg!(windows)) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !is_vmaf_library_name(name, cfg!(windows)) || !path.is_file() {
+                continue;
+            }
+            if seen.insert(file_identity_key(&path)) {
+                files.push(path);
+            }
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
-            continue;
-        }
-        files.push(path);
     }
     files
 }
@@ -1306,6 +1476,31 @@ mod tests {
         path
     }
 
+    fn write_nested_fixture(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("创建测试子目录失败");
+        }
+        std::fs::write(&path, bytes).expect("写测试文件失败");
+        path
+    }
+
+    fn mark_executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(path)
+                .expect("读测试文件元数据失败")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).expect("设置测试文件执行权限失败");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
     #[test]
     fn vmaf_model_scan_finds_v1_and_hdr_models() {
         let sample = b"\x00\x01 vmaf_v0.6.1 \x00 libvmaf model=version=vmaf_v1.0.16_3d0h \x00hdr_vmaf_v1.1.8_hfr_3d0h_2160\x00vmaf_float_v0.6.1\x00vmaf_v0.6.1neg\x00vmaf_b_v0.6.3\x00vmaf_neg\x00vmaf_saliency_map\x00libvmaf was built without zimg support\x00";
@@ -1690,6 +1885,267 @@ mod tests {
         assert_eq!(
             error,
             "未找到4K档适用的 V1 或 V0 NEG 模型。请刷新模型列表、更新 FFmpeg 或手动选择模型。"
+        );
+    }
+
+    #[test]
+    fn scoop_shim_metadata_parser_handles_quotes_whitespace_relative_and_bad_lines() {
+        assert_eq!(
+            parse_scoop_shim_path(
+                "\u{feff}  PATH = \"  C:\\Program Files\\FFmpeg 8\\bin\\ffmpeg.exe  \"  \r\nargs = \"-version\"\r\n"
+            ),
+            Some("C:\\Program Files\\FFmpeg 8\\bin\\ffmpeg.exe".to_owned())
+        );
+        assert_eq!(
+            parse_scoop_shim_path(" \tPaTh\t=\t../bin with space/ffmpeg.exe  \n"),
+            Some("../bin with space/ffmpeg.exe".to_owned())
+        );
+        assert_eq!(
+            parse_scoop_shim_path(
+                "not a key value line\nbad.path = \"wrong.exe\"\npath = \"ok.exe\"\n"
+            ),
+            Some("ok.exe".to_owned())
+        );
+        for bad in [
+            "",
+            "args = \"ffmpeg.exe\"\n",
+            "path = \"\"\n",
+            "path = \"   \"\n",
+            "path = \"unterminated\n",
+            "path = C:\\no-closing-quote\"\n",
+            "path = \"C:\\bad\"quote.exe\"\n",
+            "path = \n",
+        ] {
+            assert_eq!(
+                parse_scoop_shim_path(bad),
+                None,
+                "坏元数据应安全忽略：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vmaf_scoop_shim_scans_original_and_target_models_for_4k_auto_and_hdr() {
+        let dir = TempDir::new("vmaf-scoop-shim");
+        let shims = dir.path().join("shims");
+        let shim_exe = write_nested_fixture(&shims, "ffmpeg.exe", b"MZ shim launcher, no models");
+        mark_executable(&shim_exe);
+        // 原始 launcher 同目录的模型也必须保留扫描，不能被同名目标的库覆盖/去重掉。
+        write_nested_fixture(&shims, "avfilter-shim-only.dll", b"\x00vmaf_b_v0.6.3\x00");
+        let target = write_nested_fixture(
+            dir.path(),
+            "apps/ffmpeg/current/bin/ffmpeg.exe",
+            b"MZ target\x00vmaf_v1.0.16_1d5h_2160\x00",
+        );
+        mark_executable(&target);
+        let target_lib = write_nested_fixture(
+            dir.path(),
+            "apps/ffmpeg/current/bin/avfilter-11.dll",
+            b"\x00vmaf_v1.0.16_3d0h\x00vmaf_4k_v0.6.1neg\x00",
+        );
+        write_nested_fixture(
+            &shims,
+            "ffmpeg.shim",
+            format!("path = \"{}\"\r\nargs = \"\"\r\n", target.display()).as_bytes(),
+        );
+
+        let names = vmaf_model_names(&shim_exe);
+        assert_eq!(
+            names,
+            vec![
+                "vmaf_4k_v0.6.1neg".to_owned(),
+                "vmaf_b_v0.6.3".to_owned(),
+                "vmaf_v1.0.16_1d5h_2160".to_owned(),
+                "vmaf_v1.0.16_3d0h".to_owned(),
+            ],
+            "应合并原始 launcher 目录、目标 exe 与目标目录模型库"
+        );
+        let items = build_vmaf_model_items(&names, false);
+        let (selected, note) = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect("shim 解析到目标后应可选 4K V1");
+        assert_eq!(selected.model.label, "vmaf_v1.0.16_1d5h_2160");
+        assert_eq!(selected.display_text(), "V1 · 4K · 1.5H");
+        assert_eq!(note, "AUTO → V1 · 4K · 1.5H（vmaf_v1.0.16_1d5h_2160）");
+
+        // vmaf_hdr_models_supported 必须与模型扫描共用根：目标目录 DLL 的 zimg 标记不能被漏扫。
+        assert!(vmaf_hdr_models_supported(&shim_exe));
+        std::fs::write(
+            &target_lib,
+            b"\x00vmaf_4k_v0.6.1neg\x00libvmaf was built without zimg support\x00",
+        )
+        .unwrap();
+        assert!(!vmaf_hdr_models_supported(&shim_exe));
+    }
+
+    #[test]
+    fn vmaf_scoop_shim_can_fall_back_to_4k_v0_neg_from_target_library() {
+        let dir = TempDir::new("vmaf-scoop-neg");
+        let shims = dir.path().join("shims");
+        let shim_exe = write_nested_fixture(&shims, "ffmpeg.exe", b"MZ launcher");
+        mark_executable(&shim_exe);
+        let target = write_nested_fixture(
+            dir.path(),
+            "apps/ffmpeg/bin/ffmpeg.exe",
+            b"MZ target without model table",
+        );
+        mark_executable(&target);
+        write_nested_fixture(
+            dir.path(),
+            "apps/ffmpeg/bin/avfilter-11.dll",
+            b"\x00vmaf_v0.6.1\x00vmaf_v1.0.16_3d0h\x00vmaf_4k_v0.6.1neg\x00",
+        );
+        std::fs::write(
+            shims.join("ffmpeg.exe.shim"),
+            format!("path = \"{}\"\n", target.display()),
+        )
+        .unwrap();
+
+        let names = vmaf_model_names(&shim_exe);
+        assert_eq!(
+            names,
+            vec![
+                "vmaf_4k_v0.6.1neg".to_owned(),
+                "vmaf_v0.6.1".to_owned(),
+                "vmaf_v1.0.16_3d0h".to_owned(),
+            ]
+        );
+        let items = build_vmaf_model_items(&names, false);
+        let (selected, note) = select_auto_vmaf_model(&items, 3840, 2160, 25.0, false)
+            .expect("没有 4K V1 时应从 shim 目标库回退 4K V0 NEG");
+        assert_eq!(selected.model.label, "vmaf_4k_v0.6.1neg");
+        assert_eq!(
+            note,
+            "AUTO → V0 · 4K（vmaf_4k_v0.6.1neg）；同分辨率缺少适用 V1，已回退 V0 NEG"
+        );
+    }
+
+    #[test]
+    fn vmaf_scoop_shim_accepts_relative_spaced_quoted_path_and_filename_shim_fallback() {
+        let dir = TempDir::new("vmaf-scoop-format");
+        let shims = dir.path().join("shims");
+        let shim_exe = write_nested_fixture(&shims, "ffmpeg.exe", b"MZ launcher");
+        mark_executable(&shim_exe);
+        let target = write_nested_fixture(
+            dir.path(),
+            "apps/ffmpeg 8/bin with spaces/ffmpeg.exe",
+            b"\x00vmaf_v1.0.16_5d0h\x00",
+        );
+        mark_executable(&target);
+        let relative = Path::new("..")
+            .join("apps")
+            .join("ffmpeg 8")
+            .join("bin with spaces")
+            .join("ffmpeg.exe");
+        std::fs::write(
+            shims.join("ffmpeg.shim"),
+            format!(
+                "\u{feff}  # scoop shim\r\nPATH = \"{}\"\r\n",
+                relative.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            vmaf_model_names(&shim_exe),
+            vec!["vmaf_v1.0.16_5d0h".to_owned()],
+            "相对路径应以 launcher/.shim 所在目录为基准解析"
+        );
+
+        std::fs::remove_file(shims.join("ffmpeg.shim")).unwrap();
+        std::fs::write(
+            shims.join("FFMPEG.EXE.SHIM"),
+            format!("path =   {}\n", target.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            vmaf_model_names(&shim_exe),
+            vec!["vmaf_v1.0.16_5d0h".to_owned()],
+            "ffmpeg.exe.shim 别名元数据应可用"
+        );
+    }
+
+    #[test]
+    fn vmaf_scoop_shim_ignores_missing_malformed_or_non_executable_targets() {
+        let dir = TempDir::new("vmaf-scoop-bad");
+        let shims = dir.path().join("shims");
+        let shim_exe = write_nested_fixture(&shims, "ffmpeg.exe", b"MZ launcher");
+        mark_executable(&shim_exe);
+        let missing = dir.path().join("apps/missing/ffmpeg.exe");
+        std::fs::write(
+            shims.join("ffmpeg.shim"),
+            format!("path = \"{}\"\n", missing.display()),
+        )
+        .unwrap();
+        assert!(vmaf_model_names(&shim_exe).is_empty());
+
+        let not_a_file = dir.path().join("apps/directory-only/ffmpeg.exe");
+        std::fs::create_dir_all(&not_a_file).unwrap();
+        write_nested_fixture(&not_a_file, "avfilter-11.dll", b"\x00vmaf_v9.9.9\x00");
+        std::fs::write(
+            shims.join("ffmpeg.shim"),
+            format!("path = \"{}\"\n", not_a_file.display()),
+        )
+        .unwrap();
+        assert!(
+            vmaf_model_names(&shim_exe).is_empty(),
+            "目录不能当作可执行目标"
+        );
+
+        for malformed in [
+            "path = \"".to_owned() + &missing.display().to_string(),
+            "path = \"\"\nother = 1\n".to_owned(),
+            "not a valid line\n".to_owned(),
+        ] {
+            std::fs::write(shims.join("ffmpeg.shim"), malformed).unwrap();
+            assert!(
+                vmaf_model_names(&shim_exe).is_empty(),
+                "坏 shim 应安全回退为只扫描原始 launcher"
+            );
+            assert!(vmaf_hdr_models_supported(&shim_exe));
+        }
+    }
+
+    #[test]
+    fn vmaf_model_scan_follows_symlink_alias_to_runtime_directory() {
+        let dir = TempDir::new("vmaf-symlink");
+        let real_bin = dir.path().join("real-bin");
+        let real_exe =
+            write_nested_fixture(&real_bin, "ffmpeg.exe", b"\x00vmaf_v1.0.16_3d0h_2160\x00");
+        mark_executable(&real_exe);
+        write_nested_fixture(&real_bin, "avfilter-11.dll", b"\x00vmaf_4k_v0.6.1neg\x00");
+        let alias_dir = dir.path().join("alias-bin");
+        let alias = alias_dir.join("ffmpeg.exe");
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&alias_dir).unwrap();
+            std::os::unix::fs::symlink(&real_exe, &alias).expect("创建 Unix symlink 失败");
+        }
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&alias_dir).unwrap();
+            if let Err(file_error) = std::os::windows::fs::symlink_file(&real_exe, &alias) {
+                // 无 symlink 权限时改用无需管理员的目录 junction（reparse point）验证 canonicalize。
+                std::fs::remove_dir_all(&alias_dir).unwrap();
+                let created = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&alias_dir)
+                    .arg(&real_bin)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !created {
+                    eprintln!(
+                        "跳过 symlink/junction 集成断言：无法创建测试链接（symlink: {file_error}）"
+                    );
+                    return;
+                }
+            }
+        }
+        assert_eq!(
+            vmaf_model_names(&alias),
+            vec![
+                "vmaf_4k_v0.6.1neg".to_owned(),
+                "vmaf_v1.0.16_3d0h_2160".to_owned(),
+            ],
+            "symlink 别名应解析到真实目标目录并扫描其运行库"
         );
     }
 

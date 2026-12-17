@@ -176,10 +176,20 @@ pub fn format_timestamp_3fui_at_offset(now: SystemTime, offset_seconds: i32) -> 
     format!("_{}", format_local_datetime(now, offset_seconds))
 }
 
-/// 探测本机 UTC 偏移（秒）：优先 `TZ` 环境变量，其次 `/etc/localtime`，失败按 0（UTC）。
+/// 探测指定时刻的本机 UTC 偏移（秒）。
 ///
-/// 说明：core 不引入 chrono 等日期库，这里直接解析 TZif（v1/v2+）文件取当前时刻偏移；
-/// 仅支持 IANA 时区文件的固定/夏令时偏移，无法解析的 `TZ` 形式回退 `localtime`/UTC。
+/// - Windows：调用系统动态时区 API 将 UTC 转为本地时间并计算偏移（含夏令时规则），
+///   API 失败时安全回退 UTC（0）。
+/// - 非 Windows：优先 `TZ` 环境变量，其次 `/etc/localtime`，失败按 0（UTC）；直接解析
+///   TZif（v1/v2+）文件取指定时刻偏移，不引入 chrono 等日期库。
+#[cfg(windows)]
+pub fn local_utc_offset_seconds(now: SystemTime) -> i32 {
+    windows_time::local_utc_offset_seconds(now).unwrap_or(0)
+}
+
+/// 探测指定时刻的本机 UTC 偏移（秒）：Unix 优先 `TZ` 环境变量，其次 `/etc/localtime`，
+/// 失败按 0（UTC）。Windows 的实现见同名的 `cfg(windows)` 版本。
+#[cfg(not(windows))]
 pub fn local_utc_offset_seconds(now: SystemTime) -> i32 {
     let seconds = unix_seconds(now);
     if let Ok(tz) = std::env::var("TZ") {
@@ -196,6 +206,182 @@ pub fn local_utc_offset_seconds(now: SystemTime) -> i32 {
         return offset;
     }
     0
+}
+
+/// Windows 本地时区 FFI（core 中唯一允许 unsafe 的隔离模块）。
+///
+/// 仅使用 kernel32 的系统时区查询/转换 API；所有结构体按 `repr(C)` 镜像 Win32 布局，
+/// 不在 Unix/非 Windows 编译。API 返回失败或时间超出 Windows 范围时返回 `None`，
+/// 上层安全回退 UTC。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_time {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinSystemTime {
+        year: u16,
+        month: u16,
+        _day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        _milliseconds: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinDynamicTimeZoneInformation {
+        _bias: i32,
+        _standard_name: [u16; 32],
+        _standard_date: WinSystemTime,
+        _standard_bias: i32,
+        _daylight_name: [u16; 32],
+        _daylight_date: WinSystemTime,
+        _daylight_bias: i32,
+        _time_zone_key_name: [u16; 128],
+        _dynamic_daylight_time_disabled: u8,
+    }
+
+    impl Default for WinDynamicTimeZoneInformation {
+        fn default() -> Self {
+            Self {
+                _bias: 0,
+                _standard_name: [0; 32],
+                _standard_date: WinSystemTime::default(),
+                _standard_bias: 0,
+                _daylight_name: [0; 32],
+                _daylight_date: WinSystemTime::default(),
+                _daylight_bias: 0,
+                _time_zone_key_name: [0; 128],
+                _dynamic_daylight_time_disabled: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinTimeZoneInformation {
+        _bias: i32,
+        _standard_name: [u16; 32],
+        _standard_date: WinSystemTime,
+        _standard_bias: i32,
+        _daylight_name: [u16; 32],
+        _daylight_date: WinSystemTime,
+        _daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetDynamicTimeZoneInformation"]
+        fn get_dynamic_time_zone_information(time_zone: *mut WinDynamicTimeZoneInformation) -> u32;
+        #[link_name = "GetTimeZoneInformation"]
+        fn get_time_zone_information(time_zone: *mut WinTimeZoneInformation) -> u32;
+        #[link_name = "SystemTimeToTzSpecificLocalTimeEx"]
+        fn system_time_to_tz_specific_local_time_ex(
+            time_zone: *const WinDynamicTimeZoneInformation,
+            universal_time: *const WinSystemTime,
+            local_time: *mut WinSystemTime,
+        ) -> i32;
+        #[link_name = "SystemTimeToTzSpecificLocalTime"]
+        fn system_time_to_tz_specific_local_time(
+            time_zone: *const WinTimeZoneInformation,
+            universal_time: *const WinSystemTime,
+            local_time: *mut WinSystemTime,
+        ) -> i32;
+    }
+
+    const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+    const MAX_OFFSET_SECONDS: i32 = 24 * 3600;
+
+    fn utc_system_time(unix_seconds: i64) -> Option<WinSystemTime> {
+        let (year, month, day, hour, minute, second) = civil_from_unix_seconds(unix_seconds);
+        if !(1601..=30827).contains(&year) {
+            return None;
+        }
+        Some(WinSystemTime {
+            year: year as u16,
+            month: month as u16,
+            _day_of_week: 0,
+            day: day as u16,
+            hour: hour as u16,
+            minute: minute as u16,
+            second: second as u16,
+            _milliseconds: 0,
+        })
+    }
+
+    fn system_time_seconds(time: &WinSystemTime) -> Option<i64> {
+        if time.year < 1601
+            || time.month == 0
+            || time.month > 12
+            || time.day == 0
+            || time.day > 31
+            || time.hour > 23
+            || time.minute > 59
+            || time.second > 59
+        {
+            return None;
+        }
+        let days = days_from_civil(
+            i64::from(time.year),
+            u32::from(time.month),
+            u32::from(time.day),
+        );
+        days.checked_mul(86_400)?.checked_add(
+            i64::from(time.hour) * 3_600 + i64::from(time.minute) * 60 + i64::from(time.second),
+        )
+    }
+
+    fn offset_from_local(utc_seconds: i64, local: &WinSystemTime) -> Option<i32> {
+        let offset = system_time_seconds(local)?.checked_sub(utc_seconds)?;
+        i32::try_from(offset)
+            .ok()
+            .filter(|value| (-MAX_OFFSET_SECONDS..=MAX_OFFSET_SECONDS).contains(value))
+    }
+
+    fn offset_with_dynamic_time_zone(utc_seconds: i64, utc: &WinSystemTime) -> Option<i32> {
+        let mut time_zone = WinDynamicTimeZoneInformation::default();
+        // SAFETY: time_zone 是栈上可写、按 Win32 布局镜像的结构体；API 不保留该指针。
+        let id = unsafe { get_dynamic_time_zone_information(&mut time_zone) };
+        if id == TIME_ZONE_ID_INVALID {
+            return None;
+        }
+        let mut local = WinSystemTime::default();
+        // SAFETY: 两个指针均指向本栈有效结构；Ex 版本按动态时区规则转换 UTC→本地。
+        let converted =
+            unsafe { system_time_to_tz_specific_local_time_ex(&time_zone, utc, &mut local) };
+        if converted == 0 {
+            return None;
+        }
+        offset_from_local(utc_seconds, &local)
+    }
+
+    fn offset_with_time_zone(utc_seconds: i64, utc: &WinSystemTime) -> Option<i32> {
+        let mut time_zone = WinTimeZoneInformation::default();
+        // SAFETY: time_zone 是栈上可写、按 Win32 布局镜像的结构体；API 不保留该指针。
+        let id = unsafe { get_time_zone_information(&mut time_zone) };
+        if id == TIME_ZONE_ID_INVALID {
+            return None;
+        }
+        let mut local = WinSystemTime::default();
+        // SAFETY: 两个指针均指向本栈有效结构；标准 API 作为动态 API 失败时的兼容回退。
+        let converted =
+            unsafe { system_time_to_tz_specific_local_time(&time_zone, utc, &mut local) };
+        if converted == 0 {
+            return None;
+        }
+        offset_from_local(utc_seconds, &local)
+    }
+
+    pub(super) fn local_utc_offset_seconds(now: SystemTime) -> Option<i32> {
+        let utc_seconds = unix_seconds(now);
+        let utc = utc_system_time(utc_seconds)?;
+        offset_with_dynamic_time_zone(utc_seconds, &utc)
+            .or_else(|| offset_with_time_zone(utc_seconds, &utc))
+    }
 }
 
 /// 当前机器名（复刻 VB `Environment.MachineName`；容器/精简环境可能为空）。
@@ -560,7 +746,12 @@ fn format_local_datetime(now: SystemTime, offset_seconds: i32) -> String {
 
 /// `yyyyMMddHHmmss` 本地时间（冲突兜底用）。
 fn format_compact_timestamp(now: SystemTime) -> String {
-    let local_seconds = unix_seconds(now) + i64::from(local_utc_offset_seconds(now));
+    format_compact_timestamp_at_offset(now, local_utc_offset_seconds(now))
+}
+
+/// 指定 UTC 偏移（秒）的 `yyyyMMddHHmmss` 本地时间（纯函数，便于 DST/跨日测试）。
+fn format_compact_timestamp_at_offset(now: SystemTime, offset_seconds: i32) -> String {
+    let local_seconds = unix_seconds(now) + i64::from(offset_seconds);
     let (year, month, day, hour, minute, second) = civil_from_unix_seconds(local_seconds);
     format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}")
 }
@@ -604,7 +795,21 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// `(年, 月, 日)` → 自 1970-01-01 起的天数（Howard Hinnant days_from_civil，与
+/// [`civil_from_days`] 互逆；Windows 时区转换结果回算 Unix 秒时使用）。
+#[cfg(any(windows, test))]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// 从 `TZ` 环境变量值取偏移（支持 IANA 名称、":名称"、绝对路径、UTC/GMT 固定值）。
+#[cfg(not(windows))]
 fn offset_from_tz_value(tz: &str, unix_seconds: i64) -> Option<i32> {
     let name = tz.strip_prefix(':').unwrap_or(tz);
     let upper = name.trim().to_ascii_uppercase();
@@ -621,6 +826,7 @@ fn offset_from_tz_value(tz: &str, unix_seconds: i64) -> Option<i32> {
 }
 
 /// 解析 TZif 文件（v1 / v2+）取指定 Unix 时刻的 UTC 偏移（秒）。
+#[cfg(not(windows))]
 fn offset_from_tzif(bytes: &[u8], unix_seconds: i64) -> Option<i32> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
@@ -670,6 +876,7 @@ fn offset_from_tzif(bytes: &[u8], unix_seconds: i64) -> Option<i32> {
 }
 
 /// 在 transition/type 表中选出指定时刻的偏移。
+#[cfg(not(windows))]
 fn select_offset(
     transitions: &[u8],
     type_indices: &[u8],
@@ -713,6 +920,7 @@ fn select_offset(
 }
 
 /// 大端读取 u32。
+#[cfg(not(windows))]
 fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
@@ -1284,5 +1492,232 @@ mod tests {
         apply_output_times(&preset, &input, &dir.join("missing.mkv")).expect("输出不存在");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offset_formatting_handles_day_year_and_leap_boundaries() {
+        // 2024-12-31 23:30:00Z：正偏移跨年，负偏移留在跨年前一日。
+        let new_year_eve = UNIX_EPOCH + Duration::from_secs(1_735_687_800);
+        assert_eq!(
+            format_local_datetime(new_year_eve, 8 * 3600),
+            "2025.01.01-07.30.00"
+        );
+        assert_eq!(
+            format_local_datetime(new_year_eve, -5 * 3600),
+            "2024.12.31-18.30.00"
+        );
+        assert_eq!(
+            format_local_datetime(new_year_eve, -12 * 3600),
+            "2024.12.31-11.30.00"
+        );
+        assert_eq!(
+            format_local_datetime(new_year_eve, 14 * 3600),
+            "2025.01.01-13.30.00"
+        );
+        assert_eq!(
+            format_timestamp_3fui_at_offset(new_year_eve, 8 * 3600),
+            "_2025.01.01-07.30.00"
+        );
+
+        // 2024-02-28 20:00:00Z：UTC+8 跨入闰日，UTC-5 仍在 2 月 28 日。
+        let leap_window = UNIX_EPOCH + Duration::from_secs(1_709_150_400);
+        assert_eq!(
+            format_local_datetime(leap_window, 8 * 3600),
+            "2024.02.29-04.00.00"
+        );
+        assert_eq!(
+            format_local_datetime(leap_window, -5 * 3600),
+            "2024.02.28-15.00.00"
+        );
+    }
+
+    #[test]
+    fn offset_formatting_handles_dst_spring_and_fall_boundaries() {
+        // 美国东部 2024-03-10 07:00:00Z：02:00 EST 跳到 03:00 EDT。
+        let spring_before = UNIX_EPOCH + Duration::from_secs(1_710_053_999);
+        let spring_at = UNIX_EPOCH + Duration::from_secs(1_710_054_000);
+        assert_eq!(
+            format_local_datetime(spring_before, -5 * 3600),
+            "2024.03.10-01.59.59"
+        );
+        assert_eq!(
+            format_local_datetime(spring_at, -4 * 3600),
+            "2024.03.10-03.00.00"
+        );
+        assert_eq!(
+            format_timestamp_3fui_at_offset(spring_at, -4 * 3600),
+            "_2024.03.10-03.00.00"
+        );
+        assert_eq!(
+            format_compact_timestamp_at_offset(spring_before, -5 * 3600),
+            "20240310015959"
+        );
+        assert_eq!(
+            format_compact_timestamp_at_offset(spring_at, -4 * 3600),
+            "20240310030000"
+        );
+
+        // 美国东部 2024-11-03 06:00:00Z：02:00 EDT 回拨到 01:00 EST。
+        let fall_before = UNIX_EPOCH + Duration::from_secs(1_730_613_599);
+        let fall_at = UNIX_EPOCH + Duration::from_secs(1_730_613_600);
+        assert_eq!(
+            format_local_datetime(fall_before, -4 * 3600),
+            "2024.11.03-01.59.59"
+        );
+        assert_eq!(
+            format_local_datetime(fall_at, -5 * 3600),
+            "2024.11.03-01.00.00"
+        );
+        assert_eq!(
+            format_compact_timestamp_at_offset(fall_before, -4 * 3600),
+            "20241103015959"
+        );
+        assert_eq!(
+            format_compact_timestamp_at_offset(fall_at, -5 * 3600),
+            "20241103010000"
+        );
+    }
+
+    #[test]
+    fn civil_days_helpers_roundtrip_around_epoch_and_leap_years() {
+        for (year, month, day) in [
+            (1970, 1, 1),
+            (1969, 12, 31),
+            (2000, 2, 29),
+            (2024, 2, 29),
+            (2024, 12, 31),
+            (2025, 1, 1),
+            (2100, 3, 1),
+        ] {
+            let days = days_from_civil(year, month, day);
+            assert_eq!(civil_from_days(days), (year, month, day));
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(
+            days_from_civil(2024, 2, 29) + 1,
+            days_from_civil(2024, 3, 1)
+        );
+    }
+
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    mod windows_os_reference {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct WinSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct WinTimeZoneInformation {
+            bias: i32,
+            _standard_name: [u16; 32],
+            _standard_date: WinSystemTime,
+            standard_bias: i32,
+            _daylight_name: [u16; 32],
+            _daylight_date: WinSystemTime,
+            daylight_bias: i32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetLocalTime"]
+            fn get_local_time(local: *mut WinSystemTime);
+            #[link_name = "GetTimeZoneInformation"]
+            fn get_time_zone_information(tzi: *mut WinTimeZoneInformation) -> u32;
+        }
+
+        pub(super) fn local_wall_clock_texts() -> (String, String) {
+            let mut local = WinSystemTime::default();
+            // SAFETY: 传入指向本栈上可写结构的指针；GetLocalTime 不保留该指针。
+            unsafe { get_local_time(&mut local) };
+            (
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    local.year, local.month, local.day, local.hour, local.minute, local.second
+                ),
+                format!(
+                    "{:04}{:02}{:02}_{:02}{:02}{:02}",
+                    local.year, local.month, local.day, local.hour, local.minute, local.second
+                ),
+            )
+        }
+
+        pub(super) fn current_os_offset_seconds() -> i32 {
+            let mut tzi = WinTimeZoneInformation::default();
+            // SAFETY: 传入已初始化且布局与 Win32 TIME_ZONE_INFORMATION 一致的可写结构。
+            let id = unsafe { get_time_zone_information(&mut tzi) };
+            let total_bias_minutes = match id {
+                0 => tzi.bias,
+                1 => tzi.bias + tzi.standard_bias,
+                2 => tzi.bias + tzi.daylight_bias,
+                other => panic!("GetTimeZoneInformation 返回未知状态：{other:#x}"),
+            };
+            -total_bias_minutes * 60
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_utc_offset_matches_current_os_time_zone() {
+        let actual = local_utc_offset_seconds(SystemTime::now());
+        let expected = windows_os_reference::current_os_offset_seconds();
+        assert_eq!(
+            actual, expected,
+            "Windows 本地偏移应与 GetTimeZoneInformation 当前状态一致"
+        );
+        let before = windows_os_reference::local_wall_clock_texts().0;
+        let now = SystemTime::now();
+        let ours = crate::tools::local_datetime_text(now);
+        let after = windows_os_reference::local_wall_clock_texts().0;
+        assert!(
+            before <= ours && ours <= after,
+            "本次格式化结果={ours}；系统本地时钟窗口=[{before}, {after}]"
+        );
+        eprintln!(
+            "Windows 时区诊断：offset={actual}s（OS={expected}s）；app={ours}；OS=[{before}, {after}]"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_datetime_and_compact_text_track_system_clock() {
+        let before = windows_os_reference::local_wall_clock_texts();
+        let normal = crate::tools::local_datetime_text(SystemTime::now());
+        let before_compact = windows_os_reference::local_wall_clock_texts();
+        let compact = crate::tools::local_compact_datetime_text(SystemTime::now());
+        let after = windows_os_reference::local_wall_clock_texts();
+        let normal_after = if before_compact.0 > before.0 {
+            before_compact.0
+        } else {
+            after.0.clone()
+        };
+        let compact_after = if before_compact.1 > before.1 {
+            before_compact.1
+        } else {
+            after.1.clone()
+        };
+        assert!(
+            before.0 <= normal && normal <= normal_after,
+            "local_datetime_text={normal}；系统本地时钟窗口=[{}, {normal_after}]",
+            before.0
+        );
+        assert!(
+            before.1 <= compact && compact <= compact_after,
+            "local_compact_datetime_text={compact}；系统本地时钟窗口=[{}, {compact_after}]",
+            before.1
+        );
+        eprintln!(
+            "Windows 本地时间诊断：local_datetime_text={normal}；compact={compact}；OS窗口=[{},{normal_after}] / [{},{compact_after}]",
+            before.0, before.1
+        );
     }
 }

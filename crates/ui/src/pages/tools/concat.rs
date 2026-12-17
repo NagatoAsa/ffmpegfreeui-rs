@@ -460,6 +460,10 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
             page.edit_buffer = path.clone();
             drag_from = None;
         }
+    } else if outcome.background_clicked {
+        page.selected = None;
+        page.editing = None;
+        page.edit_buffer.clear();
     } else if let Some(clicked) = outcome
         .clicked
         .or(outcome.keyboard_move)

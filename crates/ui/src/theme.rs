@@ -213,6 +213,11 @@ pub struct Palette {
     pub table_row_hover: egui::Color32,
     /// `table_row_selected`。
     pub table_row_selected: egui::Color32,
+    /// `list_surface_row_selected`：放在 `list_surface` 灰圆角表壳上的行选中卡片色。
+    /// 与队列页底上的 `table_row_selected` 分离，避免深色 `#363636` 与表底同色不可辨。
+    pub list_surface_row_selected: egui::Color32,
+    /// `list_surface_row_hover`：放在 `list_surface` 灰圆角表壳上的悬停条色。
+    pub list_surface_row_hover: egui::Color32,
     /// `table_grid`。
     pub table_grid: egui::Color32,
     /// `table_group_bg`。
@@ -555,6 +560,10 @@ pub static DARK: Palette = Palette {
     table_row_alt_bg: c(31, 31, 31),
     table_row_hover: c(46, 46, 46),
     table_row_selected: c(54, 54, 54),
+    // 表壳 #363636 上：选中 #4E4E4E（≈原灰 α40 合成 #505050，保留正文 AA 4.57:1）、
+    // 悬停 #424242；与队列页底 #181818 上的 #363636/#2E2E2E 独立。
+    list_surface_row_selected: c(78, 78, 78),
+    list_surface_row_hover: c(66, 66, 66),
     table_grid: egui::Color32::TRANSPARENT,
     table_group_bg: c(25, 25, 25),
     table_group_text: c(100, 149, 237),
@@ -771,6 +780,9 @@ pub static LIGHT: Palette = Palette {
     table_row_alt_bg: c(247, 250, 253),
     table_row_hover: c(223, 237, 247),
     table_row_selected: c(214, 222, 230),
+    // 浅色表壳 #ECF3FA 上加深选中/悬停，避免旧 #DFEDF7 悬停几乎与表底融合。
+    list_surface_row_selected: c(184, 206, 226),
+    list_surface_row_hover: c(214, 230, 242),
     table_grid: egui::Color32::TRANSPARENT,
     table_group_bg: c(255, 255, 255),
     table_group_text: c(77, 115, 183),
@@ -2342,6 +2354,70 @@ mod tests {
             theme.table_row_selected,
             egui::Color32::from_rgb(0xD6, 0xDE, 0xE6)
         );
+    }
+
+    #[test]
+    fn list_surface_row_cards_are_distinct_from_table_shell_and_queue_stays_unchanged() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        // 队列仍用页底 #181818 上的原卡片色，不能被表壳卡片调色影响。
+        assert_eq!(
+            dark.table_row_selected,
+            egui::Color32::from_rgb(0x36, 0x36, 0x36)
+        );
+        assert_eq!(
+            dark.table_row_hover,
+            egui::Color32::from_rgb(0x2E, 0x2E, 0x2E)
+        );
+        // 表壳上卡片新 token：深色贴近原 220 灰 α40 叠 #363636 的 #505050，
+        // 取 #4E4E4E 保正文 #C0C0C0 达 AA；悬停 #424242。浅色加深防与表底融合。
+        assert_eq!(
+            dark.list_surface_row_selected,
+            egui::Color32::from_rgb(0x4E, 0x4E, 0x4E)
+        );
+        assert_eq!(
+            dark.list_surface_row_hover,
+            egui::Color32::from_rgb(0x42, 0x42, 0x42)
+        );
+        assert_eq!(
+            light.list_surface_row_selected,
+            egui::Color32::from_rgb(0xB8, 0xCE, 0xE2)
+        );
+        assert_eq!(
+            light.list_surface_row_hover,
+            egui::Color32::from_rgb(0xD6, 0xE6, 0xF2)
+        );
+        for (name, theme, text) in [
+            ("dark", dark, dark.table_row_text),
+            ("light", light, light.table_row_text),
+        ] {
+            let selected = theme.list_surface_row_selected;
+            let hover = theme.list_surface_row_hover;
+            let bg = theme.list_surface;
+            assert_ne!(selected, bg, "{name}: 选中卡不得与表底同色");
+            assert_ne!(hover, bg, "{name}: 悬停卡不得与表底同色");
+            assert_ne!(selected, hover, "{name}: 选中与悬停必须可区分");
+            let selected_vs_bg = contrast_ratio(selected, bg);
+            let hover_vs_bg = contrast_ratio(hover, bg);
+            let selected_vs_hover = contrast_ratio(selected, hover);
+            let text_vs_selected = contrast_ratio(text, selected);
+            assert!(
+                selected_vs_bg >= 1.44,
+                "{name}: 选中/表底对比 {selected_vs_bg:.3}:1 应明显（≥1.44）"
+            );
+            assert!(
+                hover_vs_bg >= 1.13,
+                "{name}: 悬停/表底对比 {hover_vs_bg:.3}:1 应明显（≥1.13）"
+            );
+            assert!(
+                selected_vs_hover >= 1.19,
+                "{name}: 选中/悬停对比 {selected_vs_hover:.3}:1 应可区分（≥1.19）"
+            );
+            assert!(
+                text_vs_selected >= 4.5,
+                "{name}: 选中卡正文对比 {text_vs_selected:.3}:1 低于 AA 4.5:1"
+            );
+        }
     }
 
     #[test]

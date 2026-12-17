@@ -358,7 +358,9 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 });
             },
         );
-        if let Some(index) = outcome
+        if outcome.background_clicked {
+            store_selected(ui, META_SELECTED_ID, None);
+        } else if let Some(index) = outcome
             .clicked
             .or(outcome.keyboard_move)
             .or(outcome.activated)
@@ -1127,7 +1129,9 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 });
             },
         );
-        if let Some(index) = outcome
+        if outcome.background_clicked {
+            store_selected(ui, ATTACH_SELECTED_ID, None);
+        } else if let Some(index) = outcome
             .clicked
             .or(outcome.keyboard_move)
             .or(outcome.activated)

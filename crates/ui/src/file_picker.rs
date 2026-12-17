@@ -697,6 +697,7 @@ impl FilePicker {
                 // ---- 文件表格 ----
                 let mut clicked = None;
                 let mut double_clicked = None;
+                let clear_selection: bool;
                 {
                     let entries = &self.entries;
                     let selected = &self.selected;
@@ -706,12 +707,14 @@ impl FilePicker {
                     ui.style_mut().interaction.selectable_labels = false;
                     let table_area = ui.available_rect_before_wrap();
                     let row_side_inset = ui.spacing().scroll.allocated_width().max(0.0);
+                    let table_layer = ui.layer_id();
+                    let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(entries.len().min(256));
                     // 行高亮由本表自绘为与准备/队列/共享表一致的内缩圆角卡；关闭
                     // egui_extras 逐列铺出的零圆角整行悬停/选中底色。
                     {
                         let visuals = ui.visuals_mut();
                         visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
-                        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+                        visuals.widgets.hovered.weak_bg_fill = theme.list_surface_row_hover;
                     }
                     let table = egui_extras::TableBuilder::new(ui)
                         .id_salt("ffmpegfreeui-rs-file-picker-table")
@@ -725,152 +728,164 @@ impl FilePicker {
                         .vscroll(true)
                         .max_scroll_height(318.0)
                         .auto_shrink([false, false]);
-                    table
-                        .header(theme.table_header_height, |mut header| {
-                            header.col(|ui| {
-                                ui.add_space(row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new("名称")
+                    let table = table.header(theme.table_header_height, |mut header| {
+                        header.col(|ui| {
+                            ui.add_space(row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("名称")
+                                        .size(theme.font_small)
+                                        .color(theme.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        header.col(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("大小")
                                             .size(theme.font_small)
                                             .color(theme.text_secondary),
+                                    );
+                                },
+                            );
+                        });
+                        header.col(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("修改时间")
+                                            .size(theme.font_small)
+                                            .color(theme.text_secondary),
+                                    )
+                                    .on_hover_text("以 UTC 显示");
+                                },
+                            );
+                        });
+                    });
+                    let body_output = table.body(|mut body| {
+                        let body_viewport = body.max_rect();
+                        let row_painter = body
+                            .ui_mut()
+                            .painter()
+                            .clone()
+                            .with_clip_rect(body_viewport);
+                        body.rows(theme.row_height, entries.len(), |mut row| {
+                            let index = row.index();
+                            let Some(entry) = entries.get(index) else {
+                                return;
+                            };
+                            let highlight_slot = row_painter.add(egui::Shape::Noop);
+                            let mut row_rect = egui::Rect::NOTHING;
+                            row.col(|ui| {
+                                row_rect = row_rect.union(ui.max_rect());
+                                ui.add_space(row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT);
+                                let display_name = if entry.is_dir {
+                                    format!("{}/", entry.name)
+                                } else {
+                                    entry.name.clone()
+                                };
+                                let color = if entry.is_dir {
+                                    theme.text_strong
+                                } else {
+                                    theme.text
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(display_name)
+                                            .size(theme.font_body)
+                                            .color(color),
                                     )
                                     .truncate(),
                                 );
                             });
-                            header.col(|ui| {
+                            row.col(|ui| {
+                                row_rect = row_rect.union(ui.max_rect());
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(
-                                            egui::RichText::new("大小")
-                                                .size(theme.font_small)
-                                                .color(theme.text_secondary),
-                                        );
-                                    },
-                                );
-                            });
-                            header.col(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("修改时间")
-                                                .size(theme.font_small)
-                                                .color(theme.text_secondary),
-                                        )
-                                        .on_hover_text("以 UTC 显示");
-                                    },
-                                );
-                            });
-                        })
-                        .body(|mut body| {
-                            let body_viewport = body.max_rect();
-                            let row_painter = body
-                                .ui_mut()
-                                .painter()
-                                .clone()
-                                .with_clip_rect(body_viewport);
-                            body.rows(theme.row_height, entries.len(), |mut row| {
-                                let index = row.index();
-                                let Some(entry) = entries.get(index) else {
-                                    return;
-                                };
-                                let highlight_slot = row_painter.add(egui::Shape::Noop);
-                                let mut row_rect = egui::Rect::NOTHING;
-                                row.col(|ui| {
-                                    row_rect = row_rect.union(ui.max_rect());
-                                    ui.add_space(
-                                        row_side_inset + widgets::DYN_TABLE_CELL_PADDING_LEFT,
-                                    );
-                                    let display_name = if entry.is_dir {
-                                        format!("{}/", entry.name)
-                                    } else {
-                                        entry.name.clone()
-                                    };
-                                    let color = if entry.is_dir {
-                                        theme.text_strong
-                                    } else {
-                                        theme.text
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(display_name)
-                                                .size(theme.font_body)
-                                                .color(color),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    row_rect = row_rect.union(ui.max_rect());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let text = if entry.is_dir {
-                                                "—".to_owned()
-                                            } else {
-                                                human_bytes(entry.size_bytes)
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(text)
-                                                    .size(theme.font_small)
-                                                    .color(theme.text_secondary),
-                                            );
-                                        },
-                                    );
-                                });
-                                row.col(|ui| {
-                                    row_rect = row_rect.union(ui.max_rect());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(modified_text(entry))
-                                                    .size(theme.font_small)
-                                                    .color(theme.text_secondary),
-                                            );
-                                        },
-                                    );
-                                });
-                                let response = row.response();
-                                if row_rect.is_positive() {
-                                    let is_selected = selected.contains(&entry.path);
-                                    let is_hovered = response.hovered();
-                                    if is_selected || is_hovered {
-                                        let card_left = row_rect.left() + row_side_inset;
-                                        let card_right =
-                                            (table_area.right() - row_side_inset).max(card_left);
-                                        let card = egui::Rect::from_min_max(
-                                            egui::pos2(card_left, row_rect.top()),
-                                            egui::pos2(card_right, row_rect.bottom()),
-                                        );
-                                        let fill = if is_selected {
-                                            theme.table_row_selected
+                                        let text = if entry.is_dir {
+                                            "—".to_owned()
                                         } else {
-                                            theme.table_row_hover
+                                            human_bytes(entry.size_bytes)
                                         };
-                                        row_painter.set(
-                                            highlight_slot,
-                                            egui::Shape::rect_filled(
-                                                card,
-                                                egui::CornerRadius::same(theme.table_row_radius),
-                                                fill,
-                                            ),
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .size(theme.font_small)
+                                                .color(theme.text_secondary),
                                         );
-                                    }
-                                }
-                                if response.double_clicked() {
-                                    double_clicked = Some(index);
-                                } else if response.clicked() {
-                                    clicked = Some((
-                                        index,
-                                        modifiers.ctrl || modifiers.command,
-                                        modifiers.shift,
-                                    ));
-                                }
+                                    },
+                                );
                             });
+                            row.col(|ui| {
+                                row_rect = row_rect.union(ui.max_rect());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(modified_text(entry))
+                                                .size(theme.font_small)
+                                                .color(theme.text_secondary),
+                                        );
+                                    },
+                                );
+                            });
+                            let response = row.response();
+                            if row_rect.is_positive() {
+                                row_rects.push(row_rect);
+                                let is_selected = selected.contains(&entry.path);
+                                let is_hovered = response.hovered();
+                                if is_selected || is_hovered {
+                                    let card_left = row_rect.left() + row_side_inset;
+                                    let card_right =
+                                        (table_area.right() - row_side_inset).max(card_left);
+                                    let card = egui::Rect::from_min_max(
+                                        egui::pos2(card_left, row_rect.top()),
+                                        egui::pos2(card_right, row_rect.bottom()),
+                                    );
+                                    let fill = if is_selected {
+                                        theme.list_surface_row_selected
+                                    } else {
+                                        theme.list_surface_row_hover
+                                    };
+                                    row_painter.set(
+                                        highlight_slot,
+                                        egui::Shape::rect_filled(
+                                            card,
+                                            egui::CornerRadius::same(theme.table_row_radius),
+                                            fill,
+                                        ),
+                                    );
+                                }
+                            }
+                            if response.double_clicked() {
+                                double_clicked = Some(index);
+                            } else if response.clicked() {
+                                clicked = Some((
+                                    index,
+                                    modifiers.ctrl || modifiers.command,
+                                    modifiers.shift,
+                                ));
+                            }
                         });
+                    });
+                    clear_selection = clicked.is_none()
+                        && double_clicked.is_none()
+                        && widgets::body_blank_primary_clicked(
+                            ctx,
+                            table_layer,
+                            body_output.inner_rect.intersect(egui::Rect::from_min_max(
+                                egui::pos2(table_area.left(), body_output.inner_rect.top()),
+                                egui::pos2(
+                                    (table_area.right() - row_side_inset).max(table_area.left()),
+                                    body_output.inner_rect.bottom(),
+                                ),
+                            )),
+                            &row_rects,
+                        );
                     ui.set_style(saved_style);
                 }
 
@@ -884,6 +899,10 @@ impl FilePicker {
                     );
                 }
 
+                if clear_selection {
+                    self.selected.clear();
+                    self.anchor = None;
+                }
                 if let Some((index, ctrl, shift)) = clicked {
                     self.select(index, SelectModifiers { ctrl, shift });
                 }
@@ -1530,6 +1549,27 @@ mod tests {
 
     #[test]
     fn file_picker_table_uses_inset_rounded_highlight_and_first_column_padding() {
+        fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+            fn luminance(color: egui::Color32) -> f64 {
+                fn channel(value: u8) -> f64 {
+                    let value = f64::from(value) / 255.0;
+                    if value <= 0.040_45 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    }
+                }
+                0.2126 * channel(color.r())
+                    + 0.7152 * channel(color.g())
+                    + 0.0722 * channel(color.b())
+            }
+            let (lighter, darker) = {
+                let (a, b) = (luminance(a), luminance(b));
+                if a >= b { (a, b) } else { (b, a) }
+            };
+            (lighter + 0.05) / (darker + 0.05)
+        }
+
         fn collect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
             fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
                 match shape {
@@ -1568,7 +1608,6 @@ mod tests {
             }
             out
         }
-
         for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
             let tree = TempTree::new("table-card");
             tree.file("first.mkv", b"12345");
@@ -1622,13 +1661,43 @@ mod tests {
                     .map(|shape| shape.rect)
                     .collect::<Vec<_>>()
             };
-            let selected_cards = cards_with(theme.table_row_selected);
+            let selected_cards = cards_with(theme.list_surface_row_selected);
             assert_eq!(
                 selected_cards.len(),
                 1,
                 "{tag}: 文件选择表选中行应只有一张圆角高亮卡"
             );
             let card = selected_cards[0];
+            let dialog_bg = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.modal_card
+                        && shape.rect.width() > 500.0
+                        && shape.rect.height() > 300.0
+                })
+                .map(|shape| shape.fill)
+                .expect("应绘制真实文件对话框背景 Shape");
+            let selected_shape = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface_row_selected
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                })
+                .expect("应找到文件选择表真实选中卡 Shape");
+            assert_ne!(
+                selected_shape.fill, dialog_bg,
+                "{tag}: 文件选择表选中卡不得与真实对话框背景同色"
+            );
+            assert!(
+                contrast_ratio(selected_shape.fill, dialog_bg) >= 1.30,
+                "{tag}: 文件选择表选中卡/对话框背景对比不足：{:.3}",
+                contrast_ratio(selected_shape.fill, dialog_bg)
+            );
+            assert!(
+                contrast_ratio(theme.table_row_text, selected_shape.fill) >= 4.5,
+                "{tag}: 文件选择表选中卡正文对比度低于 AA 4.5"
+            );
             let (_, first_origin, first_size) = texts
                 .iter()
                 .find(|(text, _, _)| text == "first.mkv")
@@ -1662,7 +1731,7 @@ mod tests {
             let hover_cards = shapes
                 .iter()
                 .filter(|shape| {
-                    shape.fill == theme.table_row_hover
+                    shape.fill == theme.list_surface_row_hover
                         && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
                         && shape.rect.width() > 200.0
                 })
@@ -1674,11 +1743,196 @@ mod tests {
                 "{tag}: 文件选择表未选中悬停行应有一张圆角卡"
             );
             assert!(
+                contrast_ratio(theme.list_surface_row_hover, dialog_bg) >= 1.10
+                    && contrast_ratio(
+                        theme.list_surface_row_selected,
+                        theme.list_surface_row_hover
+                    ) >= 1.19,
+                "{tag}: 文件选择表悬停/选中/背景对比不足"
+            );
+            assert!(
                 hover_cards[0].left() - table_left >= reserve - 0.75
                     && table_right - hover_cards[0].right() >= reserve - 0.75,
                 "{tag}: 悬停卡应与选中卡同样内缩：card={:?}",
                 hover_cards[0]
             );
         }
+    }
+
+    #[test]
+    fn file_picker_blank_body_click_clears_selection_only_inside_table_body() {
+        fn text_bounds(output: &egui::FullOutput) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+        fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let tree = TempTree::new("table-blank-click");
+        tree.file("first.mkv", b"12345");
+        tree.file("second.mp4", b"123456");
+        let mut picker = new_picker(FilePickerMode::OpenFiles, &tree);
+        let ctx = egui::Context::default();
+        let mut theme = Theme::dark();
+        theme.animations = false;
+        theme.apply(&ctx, 1.0);
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let run = |picker: &mut FilePicker, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 760.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = picker.show(ui.ctx(), &theme);
+            });
+            let shapes = rect_shapes(&output);
+            let texts = text_bounds(&output);
+            output.textures_delta.clear();
+            (shapes, texts)
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = |picker: &mut FilePicker, pos: egui::Pos2| {
+            let _ = run(picker, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run(picker, vec![press(pos, true)]);
+            let _ = run(picker, vec![press(pos, false)]);
+        };
+        for _ in 0..4 {
+            let _ = run(&mut picker, Vec::new());
+        }
+        picker.select(0, SelectModifiers::NONE);
+        let (shapes, texts) = run(&mut picker, Vec::new());
+        let selected_card = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface_row_selected
+                    && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && shape.rect.width() > 200.0
+            })
+            .map(|shape| shape.rect)
+            .expect("应找到首行选中卡以推算真实行项目带");
+        let (first_origin, _) = texts
+            .iter()
+            .find(|(text, _, _)| text == "first.mkv")
+            .map(|(_, origin, size)| (*origin, *size))
+            .expect("应渲染首行文件名");
+        let row_step = theme.row_height + 6.0;
+        let blank = egui::pos2(
+            selected_card.center().x,
+            selected_card.bottom() + row_step + 24.0,
+        );
+        let header = egui::pos2(
+            first_origin.x + 40.0,
+            selected_card.top() - theme.table_header_height * 0.5,
+        );
+        let table_left = selected_card.left() - reserve;
+        let scrollbar = egui::pos2(selected_card.right() + reserve * 0.5, blank.y);
+
+        // 1) 先有选中 → 空白点击 → 清空。
+        picker.select(0, SelectModifiers::NONE);
+        click(&mut picker, blank);
+        assert_eq!(
+            picker.selected_count(),
+            0,
+            "点击文件选择表项目区空白应清空选中"
+        );
+
+        // 2) 表头点击：不清选。
+        picker.select(0, SelectModifiers::NONE);
+        click(&mut picker, header);
+        assert_eq!(picker.selected_count(), 1, "点击文件表表头不得清选");
+
+        // 3) 滚动槽保留区点击：不清选。
+        picker.select(0, SelectModifiers::NONE);
+        click(&mut picker, scrollbar);
+        assert_eq!(picker.selected_count(), 1, "点击文件表滚动槽不得清选");
+        // 滚动槽点击可能改变滚动偏移；重读当前真实选中卡位置后再做行点击。
+        let (shapes, _) = run(&mut picker, Vec::new());
+        let refreshed_card = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface_row_selected
+                    && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && shape.rect.width() > 200.0
+            })
+            .map(|shape| shape.rect)
+            .expect("重读当前选中卡");
+        let current_second_center = refreshed_card.center() + egui::vec2(0.0, row_step);
+
+        // 4) 表格左侧外区域点击：不清选。
+        picker.select(0, SelectModifiers::NONE);
+        click(&mut picker, egui::pos2(table_left - 8.0, blank.y));
+        assert_eq!(picker.selected_count(), 1, "点击文件表之外不得清选");
+
+        // 5) 行点击仍选中该行。
+        picker.select(0, SelectModifiers::NONE);
+        click(&mut picker, current_second_center);
+        assert_eq!(
+            picker.selected_paths(),
+            vec![tree.root.join("second.mp4")],
+            "点击文件行应仍选中该行"
+        );
+
+        // 6) 空白拖动不触发清选。
+        picker.select(0, SelectModifiers::NONE);
+        let _ = run(&mut picker, vec![egui::Event::PointerMoved(blank)]);
+        let _ = run(&mut picker, vec![press(blank, true)]);
+        let _ = run(
+            &mut picker,
+            vec![egui::Event::PointerMoved(blank + egui::vec2(36.0, 0.0))],
+        );
+        let _ = run(
+            &mut picker,
+            vec![press(blank + egui::vec2(36.0, 0.0), false)],
+        );
+        assert_eq!(
+            picker.selected_count(),
+            1,
+            "在文件表空白处拖动不得当作点击清选"
+        );
     }
 }

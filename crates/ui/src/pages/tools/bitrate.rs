@@ -694,7 +694,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
             },
         )
         .inner;
-    if let Some(clicked) = outcome
+    if outcome.background_clicked {
+        page.selected = None;
+    } else if let Some(clicked) = outcome
         .clicked
         .or(outcome.keyboard_move)
         .or(outcome.activated)

@@ -2209,6 +2209,10 @@ pub struct TableOutcome {
     pub activated: Option<usize>,
     /// Shift+F10 / 菜单键请求在焦点行打开上下文菜单（仅 `dyn_table_with_menu` 内部处理）。
     pub menu_requested: Option<usize>,
+    /// 本帧主键点击落在表格主体可见内容区的空白处（表头之下、滚动槽之外、非任何行项目带/
+    /// 行内交互控件/弹出层，且不是拖动）。调用方据此清除自己的单选/多选状态；
+    /// 行被点击（`clicked` / `double_clicked`）时恒为 false，行点击优先。
+    pub background_clicked: bool,
 }
 
 impl TableOutcome {
@@ -2281,7 +2285,7 @@ impl ListTableStyle {
 ///
 /// - 列宽由 [`TableColumn`] 指定；整表底 #363636、圆角 10、无边框/外留白；
 /// - 表头透明同底、Silver 正常字重、高 40、横/列 2px #505050 分隔线；
-/// - 选中/悬停行使用同一内缩圆角卡（`table_row_selected` / `table_row_hover`，圆角 12），
+/// - 选中/悬停行使用同一内缩圆角卡（`list_surface_row_selected` / `list_surface_row_hover`，圆角 12），
 ///   不逐列铺零圆角整行，无斑马纹；空态保留完整圆角壳；
 /// - 单元格提供与队列表格一致的左内边距（基础 8px；首列再加滚动槽 gutter，表头同缩进）；
 /// - 支持选中行高亮(`selected`)、单击/双击/键盘、表头列宽拖动、末列贴右；
@@ -2397,6 +2401,33 @@ where
         &mut add_row,
         Some(&mut on_context_menu),
     )
+}
+
+/// 判断本帧是否在 `body_rect` 内、行项目带之外发生一次主键左键点击。
+///
+/// 仅用于表体可见内容矩形（已排除表头与滚动槽）；`button_clicked` 不含拖动，
+/// 再排除落入 `row_rects`（含行内控件）、以及被其它浮层覆盖的位置。
+pub(crate) fn body_blank_primary_clicked(
+    ctx: &egui::Context,
+    table_layer: egui::LayerId,
+    body_rect: egui::Rect,
+    row_rects: &[egui::Rect],
+) -> bool {
+    if !body_rect.is_positive() {
+        return false;
+    }
+    let Some(pos) = ctx.input(|input| {
+        if input.pointer.button_clicked(egui::PointerButton::Primary) {
+            input.pointer.interact_pos()
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    body_rect.contains(pos)
+        && !row_rects.iter().any(|rect| rect.contains(pos))
+        && ctx.layer_id_at(pos) == Some(table_layer)
 }
 
 /// 通用表格单元格基础左内边距（px）；与队列表格 `QUEUE_CELL_PADDING_LEFT = 8` 一致。
@@ -2540,7 +2571,7 @@ fn dyn_table_impl(
         let visuals = ui.visuals_mut();
         visuals.override_text_color = Some(theme.table_row_text);
         visuals.faint_bg_color = egui::Color32::TRANSPARENT;
-        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
+        visuals.widgets.hovered.weak_bg_fill = theme.list_surface_row_hover;
         visuals.selection.bg_fill = theme.list_row_selected;
         // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`（会逐列铺零圆角整行）；
         // 置透明后由本函数在内容下方自绘内缩圆角卡，悬停/选中同一规则。
@@ -2559,6 +2590,7 @@ fn dyn_table_impl(
                 .max(1.0);
         let row_side_inset = ui.spacing().scroll.allocated_width().max(0.0);
         let table_area_right = ui.cursor().min.x + outer_width;
+        let table_layer = ui.layer_id();
         let spacing_x = ui.spacing().item_spacing.x;
         let header_origin = ui.cursor().min;
         let shell_header_rect =
@@ -2657,6 +2689,7 @@ fn dyn_table_impl(
 
         let mut on_context_menu = on_context_menu;
         let mut header_cells: Vec<egui::Rect> = Vec::with_capacity(columns.len());
+        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(row_count.min(256));
         let table = builder.header(header_height, |mut header| {
             for (column_index, column) in columns.iter().enumerate() {
                 header.col(|ui| {
@@ -2704,6 +2737,9 @@ fn dyn_table_impl(
                 #[cfg(not(test))]
                 add_row(index, &mut wrapped_row);
                 let row_bounds = wrapped_row.rect();
+                if row_bounds.is_positive() {
+                    row_rects.push(row_bounds);
+                }
                 let row = wrapped_row.into_inner();
                 if columns.is_empty() {
                     return;
@@ -2724,9 +2760,9 @@ fn dyn_table_impl(
                         egui::pos2(card_right, row_rect.bottom()),
                     );
                     let fill = if is_selected {
-                        theme.table_row_selected
+                        theme.list_surface_row_selected
                     } else {
-                        theme.table_row_hover
+                        theme.list_surface_row_hover
                     };
                     row_painter.set(
                         highlight_slot,
@@ -2774,6 +2810,23 @@ fn dyn_table_impl(
         });
         #[cfg(test)]
         dyn_table_probe::record(body_output.inner_rect, body_output.content_size);
+        if outcome.clicked.is_none()
+            && outcome.double_clicked.is_none()
+            && body_blank_primary_clicked(
+                &ctx,
+                table_layer,
+                body_output.inner_rect.intersect(egui::Rect::from_min_max(
+                    egui::pos2(header_origin.x, body_output.inner_rect.top()),
+                    egui::pos2(
+                        (table_area_right - row_side_inset).max(header_origin.x),
+                        body_output.inner_rect.bottom(),
+                    ),
+                )),
+                &row_rects,
+            )
+        {
+            outcome.background_clicked = true;
+        }
         let shell_rect = shell_header_rect.union(body_output.inner_rect);
         painter.set(
             shell_background,
@@ -6768,7 +6821,7 @@ mod tests {
         let selected_cards: Vec<_> = shapes
             .iter()
             .filter(|shape| {
-                shape.fill == theme.table_row_selected
+                shape.fill == theme.list_surface_row_selected
                     && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
                     && (shape.rect.height() - 40.0).abs() <= 1.0
             })
@@ -6963,24 +7016,24 @@ mod tests {
             };
             // 期望色写主题 token 的 3FUI 字面值，token 漂移时测试必须失败。
             let (selected_rgb, hover_rgb) = if tag == "dark" {
-                ([54u8, 54, 54], [46u8, 46, 46])
+                ([0x4Eu8, 0x4E, 0x4E], [0x42u8, 0x42, 0x42])
             } else {
-                ([214u8, 222, 230], [223u8, 237, 247])
+                ([0xB8u8, 0xCE, 0xE2], [0xD6u8, 0xE6, 0xF2])
             };
             assert_eq!(
                 [
-                    theme.table_row_selected.r(),
-                    theme.table_row_selected.g(),
-                    theme.table_row_selected.b()
+                    theme.list_surface_row_selected.r(),
+                    theme.list_surface_row_selected.g(),
+                    theme.list_surface_row_selected.b()
                 ],
                 selected_rgb,
                 "{tag}: 选中卡底色"
             );
             assert_eq!(
                 [
-                    theme.table_row_hover.r(),
-                    theme.table_row_hover.g(),
-                    theme.table_row_hover.b()
+                    theme.list_surface_row_hover.r(),
+                    theme.list_surface_row_hover.g(),
+                    theme.list_surface_row_hover.b()
                 ],
                 hover_rgb,
                 "{tag}: 悬停卡底色"
@@ -7018,14 +7071,63 @@ mod tests {
                     .map(|shape| shape.rect)
                     .collect::<Vec<_>>()
             };
-            let selected_cards = cards_for(&shapes, theme.table_row_selected);
-            let hover_cards = cards_for(&shapes, theme.table_row_hover);
+            let selected_cards = cards_for(&shapes, theme.list_surface_row_selected);
+            let hover_cards = cards_for(&shapes, theme.list_surface_row_hover);
             assert_eq!(
                 selected_cards.len(),
                 1,
                 "{tag}: dyn_table 选中行应有 1 张卡"
             );
             assert_eq!(hover_cards.len(), 1, "{tag}: dyn_table 悬停行应有 1 张卡");
+            let bg_shape = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface
+                        && shape.corner_radius == egui::CornerRadius::same(theme.radius_lg)
+                        && shape.rect.width() > 400.0
+                })
+                .unwrap_or_else(|| panic!("{tag}: 应绘制真实表壳 Shape"));
+            assert_ne!(
+                selected_rgb,
+                [bg_shape.fill.r(), bg_shape.fill.g(), bg_shape.fill.b()],
+                "{tag}: 真实选中卡 Shape 填充不得与真实表壳背景同色"
+            );
+            assert_ne!(
+                hover_rgb,
+                [bg_shape.fill.r(), bg_shape.fill.g(), bg_shape.fill.b()],
+                "{tag}: 悬停卡填充不得与真实表壳背景同色"
+            );
+            assert_ne!(
+                selected_rgb, hover_rgb,
+                "{tag}: 选中与悬停 Shape 色彩必须不同"
+            );
+            let selected_shape = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface_row_selected
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                })
+                .expect("应找到真实选中卡 Shape");
+            let hover_shape = shapes
+                .iter()
+                .find(|shape| {
+                    shape.fill == theme.list_surface_row_hover
+                        && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                        && shape.rect.width() > 200.0
+                })
+                .expect("应找到真实悬停卡 Shape");
+            let selected_vs_bg = test_contrast_ratio(selected_shape.fill, bg_shape.fill);
+            let hover_vs_bg = test_contrast_ratio(hover_shape.fill, bg_shape.fill);
+            let selected_vs_hover = test_contrast_ratio(selected_shape.fill, hover_shape.fill);
+            assert!(
+                selected_vs_bg >= 1.44 && hover_vs_bg >= 1.13 && selected_vs_hover >= 1.19,
+                "{tag}: 表壳/选中/悬停亮度对比不足：sel/bg={selected_vs_bg:.3} hover/bg={hover_vs_bg:.3} sel/hover={selected_vs_hover:.3}"
+            );
+            assert!(
+                test_contrast_ratio(theme.table_row_text, theme.list_surface_row_selected) >= 4.5,
+                "{tag}: 选中卡正文对比度低于 AA 4.5"
+            );
             let full_row = row_rects[0];
             let table_shell_left = full_row.left();
             let table_shell_right = full_row.left() + 480.0;
@@ -7055,8 +7157,8 @@ mod tests {
                 true,
             );
             let (shapes, multi_rows) = render(Vec::new(), true);
-            let selected_cards = cards_for(&shapes, theme.table_row_selected);
-            let hover_cards = cards_for(&shapes, theme.table_row_hover);
+            let selected_cards = cards_for(&shapes, theme.list_surface_row_selected);
+            let hover_cards = cards_for(&shapes, theme.list_surface_row_hover);
             assert_eq!(
                 selected_cards.len(),
                 2,
@@ -7188,6 +7290,187 @@ mod tests {
             }),
             "质量表不得回退为 egui_extras 逐列旧选中底色"
         );
+    }
+
+    #[test]
+    fn dyn_table_and_multi_report_blank_body_click_only_inside_body_and_row_wins() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for multi in [false, true] {
+            let ctx = egui::Context::default();
+            let mut theme = Theme::dark();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let columns = [
+                TableColumn::fixed("名称", 160.0),
+                TableColumn::fixed("状态", 120.0),
+                TableColumn::remainder("备注"),
+            ];
+            let multi_selected = std::collections::BTreeSet::from([0usize, 1usize]);
+            let rows: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+            let render = |events: Vec<egui::Event>| -> (TableOutcome, dyn_table_probe::Geometry) {
+                rows.borrow_mut().clear();
+                let mut outcome = TableOutcome::default();
+                let rows_for_table = Rc::clone(&rows);
+                let mut output = ctx.run_ui(test_input(events), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(500.0, 260.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(500.0);
+                            ui.set_min_height(260.0);
+                            if multi {
+                                outcome = dyn_table_multi(
+                                    ui,
+                                    "bg-click-multi",
+                                    &columns,
+                                    2,
+                                    40.0,
+                                    &multi_selected,
+                                    |index, row| {
+                                        row.col(|ui| {
+                                            ui.label(format!("行{index}"));
+                                        });
+                                        row.col(|ui| {
+                                            ui.label("完成");
+                                        });
+                                        row.col(|ui| {
+                                            ui.label("备注");
+                                        });
+                                        rows_for_table.borrow_mut().push(row.rect());
+                                    },
+                                );
+                            } else {
+                                outcome = dyn_table(
+                                    ui,
+                                    "bg-click-single",
+                                    &columns,
+                                    2,
+                                    40.0,
+                                    Some(0),
+                                    |index, row| {
+                                        row.col(|ui| {
+                                            ui.label(format!("行{index}"));
+                                        });
+                                        row.col(|ui| {
+                                            ui.label("完成");
+                                        });
+                                        row.col(|ui| {
+                                            ui.label("备注");
+                                        });
+                                        rows_for_table.borrow_mut().push(row.rect());
+                                    },
+                                );
+                            }
+                        },
+                    );
+                });
+                let geometry = dyn_table_probe::take();
+                output.textures_delta.clear();
+                (outcome, geometry)
+            };
+            let pointer_event = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            };
+            let click = |pos: egui::Pos2, button: egui::PointerButton| -> TableOutcome {
+                let _ = render(vec![egui::Event::PointerMoved(pos)]);
+                let _ = render(vec![pointer_event(pos, button, true)]);
+                render(vec![pointer_event(pos, button, false)]).0
+            };
+            for _ in 0..3 {
+                let _ = render(Vec::new());
+            }
+            let (_, geometry) = render(Vec::new());
+            let inner = geometry.body_inner_rect.expect("应记录表体 inner_rect");
+            let row_rects = rows.borrow().clone();
+            assert_eq!(row_rects.len(), 2);
+            assert!(
+                inner.bottom() > row_rects[1].bottom() + 20.0,
+                "需要真实行下方空白区：inner={inner:?} rows={row_rects:?}"
+            );
+            let blank = egui::pos2(inner.center().x, inner.bottom() - 10.0);
+            assert!(inner.contains(blank));
+            assert!(!row_rects.iter().any(|rect| rect.contains(blank)));
+
+            let clicked_blank = click(blank, egui::PointerButton::Primary);
+            assert!(
+                clicked_blank.background_clicked,
+                "multi={multi}: 左键点击表体项目区空白应报告 background_clicked"
+            );
+            assert_eq!(clicked_blank.clicked, None);
+            assert_eq!(clicked_blank.double_clicked, None);
+
+            let clicked_row = click(row_rects[0].center(), egui::PointerButton::Primary);
+            assert_eq!(
+                clicked_row.clicked,
+                Some(0),
+                "multi={multi}: 行点击必须保留并优先于空白清选"
+            );
+            assert!(
+                !clicked_row.background_clicked,
+                "multi={multi}: 同一帧行点击优先，background_clicked 必须为 false"
+            );
+
+            let header = egui::pos2(blank.x, row_rects[0].top() - 20.0);
+            let clicked_header = click(header, egui::PointerButton::Primary);
+            assert!(
+                !clicked_header.background_clicked,
+                "multi={multi}: 点击表头不得清选"
+            );
+
+            let scrollbar = egui::pos2(row_rects[0].left() + 500.0 - 5.0, blank.y);
+            let clicked_scrollbar = click(scrollbar, egui::PointerButton::Primary);
+            assert!(
+                !clicked_scrollbar.background_clicked,
+                "multi={multi}: 点击滚动槽不得清选"
+            );
+
+            let outside = egui::pos2(blank.x, inner.bottom() + 20.0);
+            let clicked_outside = click(outside, egui::PointerButton::Primary);
+            assert!(
+                !clicked_outside.background_clicked,
+                "multi={multi}: 点击表格外区域不得清选"
+            );
+
+            let row_gap = egui::pos2(row_rects[0].left() + 164.0, row_rects[0].center().y);
+            let clicked_gap = click(row_gap, egui::PointerButton::Primary);
+            assert!(
+                !clicked_gap.background_clicked,
+                "multi={multi}: 列间隙位于行项目带内，不应视作空白清选"
+            );
+
+            let clicked_right = click(blank, egui::PointerButton::Secondary);
+            assert!(
+                !clicked_right.background_clicked,
+                "multi={multi}: 右键点击空白不得清选"
+            );
+
+            // 空白处拖动（例如文本选择/滚动）不算纯点击。
+            let drag_end = blank + egui::vec2(36.0, 0.0);
+            let _ = render(vec![egui::Event::PointerMoved(blank)]);
+            let _ = render(vec![pointer_event(
+                blank,
+                egui::PointerButton::Primary,
+                true,
+            )]);
+            let _ = render(vec![egui::Event::PointerMoved(drag_end)]);
+            let dragged = render(vec![pointer_event(
+                drag_end,
+                egui::PointerButton::Primary,
+                false,
+            )])
+            .0;
+            assert!(
+                !dragged.background_clicked,
+                "multi={multi}: 拖动释放不得触发背景清选"
+            );
+        }
     }
 
     #[test]

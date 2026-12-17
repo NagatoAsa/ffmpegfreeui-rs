@@ -416,7 +416,9 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         if changed {
             state.preset_modified = true;
         }
-        if let Some(index) = outcome
+        if outcome.background_clicked {
+            selected = None;
+        } else if let Some(index) = outcome
             .clicked
             .or(outcome.double_clicked)
             .or(outcome.keyboard_move)

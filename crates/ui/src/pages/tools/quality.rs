@@ -71,6 +71,18 @@ fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
     left
 }
 
+fn refresh_live_progress(cell: &mut QualityCellSnapshot) {
+    let last_frame = cell
+        .frames
+        .last()
+        .map(|(frame, _)| frame.saturating_add(1))
+        .unwrap_or(0);
+    cell.processed_frames = cell
+        .processed_frames
+        .max(cell.frames.len() as u32)
+        .max(last_frame);
+}
+
 /// 单元格状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QualityCellState {
@@ -403,6 +415,24 @@ impl QualityRunState {
                 };
                 if let Some(previous) = preserved_previous {
                     file.cells = previous.cells.clone();
+                    for (index, cell) in file.cells.iter_mut().enumerate() {
+                        if cell.state == QualityCellState::Done {
+                            // 「不覆盖」只保留已完成成绩；非 Done 项属于本次重跑，先清空旧尝试数据。
+                            continue;
+                        }
+                        let metric = QUALITY_METRICS[index];
+                        let frame_step = if metric == QualityMetric::Vmaf
+                            && metrics.contains(&QualityMetric::Vmaf)
+                        {
+                            vmaf_step
+                        } else {
+                            cell.frame_step
+                        };
+                        *cell = QualityCellSnapshot {
+                            frame_step,
+                            ..QualityCellSnapshot::default()
+                        };
+                    }
                 }
                 let reruns_vmaf_under_new_job =
                     preserved_previous.is_some() && metrics.contains(&QualityMetric::Vmaf);
@@ -457,7 +487,13 @@ impl QualityRunState {
     /// 指标开始处理。
     pub fn begin_metric(&self, path: &str, metric: QualityMetric) {
         self.with_file(path, |file| {
-            file.cells[metric_index(metric)].state = QualityCellState::Running;
+            let index = metric_index(metric);
+            let frame_step = file.cells[index].frame_step;
+            file.cells[index] = QualityCellSnapshot {
+                state: QualityCellState::Running,
+                frame_step,
+                ..QualityCellSnapshot::default()
+            };
         });
         self.persist_current();
     }
@@ -470,6 +506,100 @@ impl QualityRunState {
                 cell.processed_frames = cell.processed_frames.max(frames);
             }
         });
+    }
+
+    /// 追加运行中已经解析出的逐帧数据。
+    ///
+    /// 只更新当前仍为 `Running` 的单元格，保持 `summary = None`，不清空既有帧；
+    /// 逐帧进度不触发自动保存，避免高频写盘。结束后仍由 [`Self::finish_metric`] 写入最终结果。
+    pub fn append_live_frames(&self, path: &str, metric: QualityMetric, frames: &[(u32, f64)]) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
+            return;
+        };
+        let cell = &mut file.cells[metric_index(metric)];
+        if cell.state != QualityCellState::Running {
+            return;
+        }
+        let mut incoming: Vec<(u32, f64)> = frames
+            .iter()
+            .copied()
+            .filter(|(_, value)| value.is_finite())
+            .collect();
+        if incoming.is_empty() {
+            return;
+        }
+        let strictly_sorted = incoming.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        let appends_at_end = cell
+            .frames
+            .last()
+            .is_none_or(|(last_frame, _)| incoming[0].0 > *last_frame);
+        if strictly_sorted && appends_at_end {
+            cell.frames.extend(incoming);
+        } else {
+            if !strictly_sorted {
+                incoming.sort_by_key(|(frame, _)| *frame);
+            }
+            for (frame, value) in incoming {
+                match cell
+                    .frames
+                    .binary_search_by_key(&frame, |(index, _)| *index)
+                {
+                    Ok(existing) => cell.frames[existing].1 = value,
+                    Err(position) => cell.frames.insert(position, (frame, value)),
+                }
+            }
+        }
+        refresh_live_progress(cell);
+    }
+
+    /// 用已经解析出的完整逐帧集合替换运行中单元格的逐帧数据（VMAF 前缀 JSON 等）。
+    pub fn replace_live_frames(&self, path: &str, metric: QualityMetric, frames: &[(u32, f64)]) {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
+            return;
+        };
+        let cell = &mut file.cells[metric_index(metric)];
+        if cell.state != QualityCellState::Running {
+            return;
+        }
+        let mut incoming: Vec<(u32, f64)> = frames
+            .iter()
+            .copied()
+            .filter(|(_, value)| value.is_finite())
+            .collect();
+        incoming.sort_by_key(|(frame, _)| *frame);
+        incoming.dedup_by_key(|(frame, _)| *frame);
+        cell.frames = incoming;
+        cell.summary = None;
+        refresh_live_progress(cell);
+    }
+
+    /// 清空当前尝试的实时帧数据（新尝试或硬解失败回退前调用，避免混入旧尝试）。
+    pub fn reset_live_metric(&self, path: &str, metric: QualityMetric) {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
+            return;
+        };
+        let cell = &mut file.cells[metric_index(metric)];
+        if cell.state == QualityCellState::Running {
+            cell.frames.clear();
+            cell.processed_frames = 0;
+            cell.summary = None;
+            cell.error.clear();
+        }
     }
 
     /// 指标完成。
@@ -2243,15 +2373,24 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             }
         }
     }
-    if snapshot.finished && (page.status == "开始评测…" || page.status == "正在取消评测…")
-    {
-        page.status = if snapshot.cancelled {
-            "评测已取消".to_owned()
+    if snapshot.running && page.status.starts_with("评测失败：") {
+        // 新一轮已开始，清掉上一轮留下的整体失败提示。
+        page.status.clear();
+    }
+    if snapshot.finished {
+        let pending_caption = page.status == "开始评测…" || page.status == "正在取消评测…";
+        if snapshot.cancelled {
+            if pending_caption {
+                page.status.clear();
+            }
         } else if !snapshot.error.is_empty() {
-            format!("评测失败：{}", snapshot.error)
-        } else {
-            "评测完成".to_owned()
-        };
+            let failure = format!("评测失败：{}", snapshot.error);
+            if pending_caption || page.status.is_empty() || page.status == failure {
+                page.status = failure;
+            }
+        } else if pending_caption {
+            page.status = "评测完成".to_owned();
+        }
     }
 
     // 标题与说明同一行（3FUI HtmlColorLabel）。
@@ -2551,6 +2690,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                 page.selected_rows.insert(clicked);
             }
         }
+        if outcome.background_clicked {
+            page.selected_rows.clear();
+        }
         if let (Some(from), Some(to)) = (drag_from, drop_to) {
             if from != to && from < page.candidates.len() && to < page.candidates.len() {
                 let item = page.candidates.remove(from);
@@ -2604,7 +2746,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     if let Some(state) = &run_state {
                         state.request_cancel();
                     }
-                    page.status = "正在取消评测…".to_owned();
+                    page.status.clear();
                 } else if let Some(error) = selected_model_availability_error(page) {
                     page.errors.push(error);
                 } else {
@@ -2663,10 +2805,14 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             if export.inner.clicked() {
                 export_record(page, &snapshot, ui.ctx());
             }
-            let chart = ui.add_enabled_ui(enabled, |ui| {
-                widgets::semantic_button(ui, "图表窗口", widgets::ButtonTone::Neutral, button_width)
-            });
-            if chart.inner.clicked() {
+            let chart = widgets::semantic_button(
+                ui,
+                "图表窗口",
+                widgets::ButtonTone::Neutral,
+                button_width,
+            )
+            .on_hover_text("运行中可实时查看已生成的逐帧曲线");
+            if chart.clicked() {
                 page.show_chart = !page.show_chart;
             }
         });
@@ -3302,7 +3448,7 @@ fn submit_prepared_run(
         })
         .unwrap_or_else(|| Err("工具运行器不可用".to_owned()));
     match submitted {
-        Ok(()) => page.status = "开始评测…".to_owned(),
+        Ok(()) => page.status.clear(),
         Err(error) => page.errors.push(error),
     }
 }
@@ -3756,6 +3902,10 @@ fn export_metric_value(metric: QualityMetric, cell: &QualityCellSnapshot) -> Str
 }
 
 /// 质量评测图表窗口（对齐 3FUI「质量评测图表」）。
+///
+/// 窗口每帧使用页面最新快照绘制，运行中也会随已产生的逐帧数据增长；支持指标切换、
+/// 缩放、平移与悬浮读数。PSNR/SSIM/XPSNR 的 stats 可按帧增量读取；FFmpeg 的 libvmaf
+/// 滤镜只在进程结束时写出 JSON 日志，因此 VMAF 曲线在该项进程完成后出现。
 fn render_chart_window(
     ctx: &egui::Context,
     page: &mut QualityPageState,
@@ -3802,7 +3952,7 @@ fn render_chart_window(
             .iter()
             .filter_map(|file| {
                 let cell = &file.cells[metric_index(metric)];
-                if cell.frames.len() < 2 {
+                if cell.frames.is_empty() {
                     return None;
                 }
                 let name = Path::new(&file.path)
@@ -3815,9 +3965,25 @@ fn render_chart_window(
                     cell.frames.clone(),
                     file.fps,
                     file.start_seconds,
+                    cell.state == QualityCellState::Running,
                 ))
             })
             .collect();
+        if metric == QualityMetric::Vmaf
+            && snapshot.running
+            && snapshot.files.iter().any(|file| {
+                let cell = &file.cells[metric_index(QualityMetric::Vmaf)];
+                cell.state == QualityCellState::Running && cell.frames.is_empty()
+            })
+        {
+            widgets::wrapped_label(
+                ui,
+                "VMAF 曲线在进程完成后显示：FFmpeg 的 libvmaf 日志到进程结束才写出。运行中可先查看 PSNR / SSIM / XPSNR 与帧进度。",
+                theme.text_secondary,
+                theme.font_small,
+            );
+            ui.add_space(4.0);
+        }
         if series.is_empty() {
             widgets::wrapped_label(ui, "暂无帧级数据", theme.text_weak, theme.font_small);
             return;
@@ -3834,8 +4000,8 @@ fn render_chart_window(
     page.show_chart = open;
 }
 
-/// 图表序列：文件名、汇总值、逐帧数据、帧率、起始秒数。
-type ChartSeries = (String, f64, Vec<(u32, f64)>, f64, f64);
+/// 图表序列：文件名、汇总值、逐帧数据、帧率、起始秒数、是否仍在运行。
+type ChartSeries = (String, f64, Vec<(u32, f64)>, f64, f64, bool);
 
 /// 帧号 + 帧率/起始时间 → `HH:MM:SS.mmm`。
 fn frame_timestamp(frame: u32, fps: f64, start_seconds: f64) -> String {
@@ -3865,11 +4031,13 @@ fn multi_line_chart(
 ) {
     let colors = theme.chart_series();
     ui.horizontal_wrapped(|ui| {
-        for (index, (name, summary, _, fps, start)) in series.iter().enumerate() {
+        for (index, (name, summary, frames, _, _, live)) in series.iter().enumerate() {
             let color = colors[index % colors.len()];
             ui.label(egui::RichText::new("■").color(color).size(theme.font_small));
             let text = if summary.is_finite() {
                 format!("{name}（{}）", format_score(metric, *summary))
+            } else if *live {
+                format!("{name}（实时 {} 帧）", frames.len())
             } else {
                 name.clone()
             };
@@ -3878,7 +4046,6 @@ fn multi_line_chart(
                     .size(theme.font_small)
                     .color(theme.text_secondary),
             );
-            let _ = (fps, start);
         }
     });
     ui.add_space(4.0);
@@ -3889,7 +4056,7 @@ fn multi_line_chart(
     let ctx = ui.ctx().clone();
     let max_frame = series
         .iter()
-        .map(|(_, _, frames, _, _)| frames.last().map(|(frame, _)| *frame).unwrap_or(0))
+        .map(|(_, _, frames, _, _, _)| frames.last().map(|(frame, _)| *frame).unwrap_or(0))
         .max()
         .unwrap_or(1)
         .max(1);
@@ -3935,7 +4102,7 @@ fn multi_line_chart(
     } else {
         let values: Vec<f64> = series
             .iter()
-            .flat_map(|(_, _, frames, _, _)| frames.iter().map(|(_, value)| *value))
+            .flat_map(|(_, _, frames, _, _, _)| frames.iter().map(|(_, value)| *value))
             .filter(|value| value.is_finite())
             .collect();
         let min = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -3992,7 +4159,7 @@ fn multi_line_chart(
         egui::FontId::proportional(theme.font_small),
         theme.text_weak,
     );
-    for (index, (_, _, frames, _, _)) in series.iter().enumerate() {
+    for (index, (_, _, frames, _, _, _)) in series.iter().enumerate() {
         let color = colors[index % colors.len()];
         let points: Vec<egui::Pos2> = frames
             .iter()
@@ -4006,6 +4173,8 @@ fn multi_line_chart(
                 points,
                 egui::Stroke::new(theme.chart_line_width, color),
             ));
+        } else if let Some(point) = points.first() {
+            painter.circle_filled(*point, 3.0, color);
         }
     }
     // 悬浮：白色/彩色圆点 + 帧号/时间戳/分数提示。
@@ -4021,7 +4190,7 @@ fn multi_line_chart(
             egui::Stroke::new(1.0, theme.chart_crosshair),
         );
         let mut lines: Vec<(egui::Color32, String)> = Vec::new();
-        for (index, (name, _, frames, fps, start)) in series.iter().enumerate() {
+        for (index, (name, _, frames, fps, start, _)) in series.iter().enumerate() {
             let color = colors[index % colors.len()];
             let Some((point_frame, value)) = frames
                 .iter()
@@ -4820,6 +4989,104 @@ mod tests {
         output
     }
 
+    fn run_quality_frame_with_events(
+        ctx: &egui::Context,
+        app: &AppState,
+        page: &mut QualityPageState,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(848.0));
+                    render(app, ui, page);
+                });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_page_text(
+        ctx: &egui::Context,
+        app: &AppState,
+        page: &mut QualityPageState,
+        size: egui::Vec2,
+        label: &str,
+    ) -> egui::FullOutput {
+        let output = run_quality_frame(ctx, app, page, size);
+        let pos = collect_text_geometries(&output)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("缺少可点击文本「{label}」"));
+        run_quality_frame_with_events(ctx, app, page, size, vec![egui::Event::PointerMoved(pos)]);
+        run_quality_frame_with_events(
+            ctx,
+            app,
+            page,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        run_quality_frame_with_events(
+            ctx,
+            app,
+            page,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        )
+    }
+
+    fn click_page_pos(
+        ctx: &egui::Context,
+        app: &AppState,
+        page: &mut QualityPageState,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        run_quality_frame_with_events(ctx, app, page, size, vec![egui::Event::PointerMoved(pos)]);
+        run_quality_frame_with_events(
+            ctx,
+            app,
+            page,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        run_quality_frame_with_events(
+            ctx,
+            app,
+            page,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        )
+    }
+
     struct QualityTestHost {
         run: Arc<QualityRunState>,
     }
@@ -4844,6 +5111,15 @@ mod tests {
         fn notify(&self, _level: ToolNotifyLevel, _text: String) {}
         fn quality_run_state(&self) -> Option<Arc<QualityRunState>> {
             Some(Arc::clone(&self.run))
+        }
+        fn submit_quality_run(
+            &self,
+            _job: QualityJob,
+            _commands: Vec<QualityCommand>,
+            _note: String,
+            _preserve_existing: bool,
+        ) -> Result<(), String> {
+            Ok(())
         }
     }
 
@@ -6184,5 +6460,654 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn live_frames_keep_running_and_survive_cancel_or_failure() {
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["a.mkv".to_owned()],
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            "AUTO",
+        );
+        state.begin_file("a.mkv");
+        state.begin_metric("a.mkv", QualityMetric::Psnr);
+        state.append_live_frames("a.mkv", QualityMetric::Psnr, &[(0, 40.0), (1, 41.0)]);
+        let snapshot = state.snapshot();
+        assert!(snapshot.running);
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert_eq!(cell.summary, None);
+        assert_eq!(cell.frames, vec![(0, 40.0), (1, 41.0)]);
+        assert_eq!(cell.processed_frames, 2);
+
+        state.append_live_frames("a.mkv", QualityMetric::Psnr, &[(2, 42.0)]);
+        state.append_live_frames("a.mkv", QualityMetric::Psnr, &[(1, 41.25)]);
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.frames, vec![(0, 40.0), (1, 41.25), (2, 42.0)]);
+        assert_eq!(cell.processed_frames, 3);
+        assert_eq!(cell.summary, None);
+
+        state.reset_live_metric("a.mkv", QualityMetric::Psnr);
+        let snapshot = state.snapshot();
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Running);
+        assert!(cell.frames.is_empty());
+        assert_eq!(cell.processed_frames, 0);
+
+        state.append_live_frames("a.mkv", QualityMetric::Psnr, &[(0, 38.0), (1, 39.0)]);
+        state.request_cancel();
+        state.finish(true, None);
+        let snapshot = state.snapshot();
+        assert!(snapshot.cancelled);
+        assert!(snapshot.finished);
+        let cell = &snapshot.files[0].cells[0];
+        assert_eq!(cell.state, QualityCellState::Cancelled);
+        assert_eq!(cell.summary, None);
+        assert_eq!(cell.frames, vec![(0, 38.0), (1, 39.0)]);
+        state.append_live_frames("a.mkv", QualityMetric::Psnr, &[(2, 99.0)]);
+        assert_eq!(
+            state.snapshot().files[0].cells[0].frames,
+            vec![(0, 38.0), (1, 39.0)],
+            "结束后迟到的实时更新不得再增长"
+        );
+
+        let failed = QualityRunState::new();
+        failed.begin(
+            "ref.mkv",
+            &["a.mkv".to_owned()],
+            &[QualityMetric::Ssim],
+            "AUTO",
+        );
+        failed.begin_file("a.mkv");
+        failed.begin_metric("a.mkv", QualityMetric::Ssim);
+        failed.replace_live_frames(
+            "a.mkv",
+            QualityMetric::Ssim,
+            &[(0, 0.91), (1, 0.92), (2, 0.93)],
+        );
+        let mid = failed.snapshot();
+        assert_eq!(mid.files[0].cells[1].frames.len(), 3);
+        assert_eq!(mid.files[0].cells[1].summary, None);
+        failed.reset_live_metric("a.mkv", QualityMetric::Ssim);
+        failed.replace_live_frames("a.mkv", QualityMetric::Ssim, &[(0, 0.95), (1, 0.96)]);
+        failed.fail_metric("a.mkv", QualityMetric::Ssim, "解码失败");
+        failed.finish(false, None);
+        let snapshot = failed.snapshot();
+        let cell = &snapshot.files[0].cells[1];
+        assert_eq!(cell.state, QualityCellState::Failed);
+        assert_eq!(cell.summary, None);
+        assert_eq!(
+            cell.frames,
+            vec![(0, 0.95), (1, 0.96)],
+            "失败项只保留本轮重试已读到的帧，不带入旧尝试数据"
+        );
+    }
+
+    #[test]
+    fn preserve_existing_resets_non_done_cells_and_prefailed_vmaf_has_no_old_curve() {
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            "AUTO",
+        );
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Psnr);
+        state.finish_metric(
+            "dist.mkv",
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(42.0),
+                frames: vec![(0, 42.0), (1, 43.0)],
+                model_note: None,
+            },
+        );
+        state.begin_metric("dist.mkv", QualityMetric::Vmaf);
+        state.replace_live_frames("dist.mkv", QualityMetric::Vmaf, &[(0, 12.5), (1, 13.5)]);
+        state.fail_metric("dist.mkv", QualityMetric::Vmaf, "旧尝试失败");
+        state.finish(false, None);
+
+        let ctx = egui::Context::default();
+        let theme = theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let render_chart_texts = |snapshot: &QualityRunSnapshot, chart_metric: usize| {
+            let mut page = QualityPageState {
+                show_chart: true,
+                chart_metric,
+                ..QualityPageState::default()
+            };
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |_ui| {
+                    render_chart_window(&ctx, &mut page, snapshot, theme);
+                });
+                texts = collect_texts(&output);
+                output.textures_delta.clear();
+            }
+            texts
+        };
+        let old = state.snapshot();
+        let old_vmaf_texts = render_chart_texts(&old, 2);
+        assert!(old_vmaf_texts.iter().any(|text| text == "dist.mkv"));
+        assert!(
+            !old_vmaf_texts.iter().any(|text| text == "暂无帧级数据"),
+            "旧 Failed VMAF 帧在修复前会被图表当作曲线画出"
+        );
+
+        state.begin_with_timing(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &[30.0],
+            0.0,
+            &[QualityMetric::Psnr, QualityMetric::Vmaf],
+            "AUTO",
+            true,
+        );
+        let snapshot = state.snapshot();
+        let psnr = &snapshot.files[0].cells[0];
+        assert_eq!(psnr.state, QualityCellState::Done, "Done 成绩必须保留");
+        assert_eq!(psnr.summary, Some(42.0));
+        assert_eq!(psnr.frames, vec![(0, 42.0), (1, 43.0)]);
+        let vmaf = &snapshot.files[0].cells[2];
+        assert_eq!(vmaf.state, QualityCellState::Waiting);
+        assert_eq!(vmaf.summary, None);
+        assert!(vmaf.frames.is_empty(), "不覆盖重跑开始时应清空非 Done 旧帧");
+        assert_eq!(vmaf.processed_frames, 0);
+        assert!(vmaf.error.is_empty());
+        assert!(vmaf.model_note.is_empty());
+        assert!(vmaf.actual_model.is_empty());
+        let waiting_vmaf_texts = render_chart_texts(&snapshot, 2);
+        assert!(
+            waiting_vmaf_texts.iter().any(|text| text == "暂无帧级数据"),
+            "清空后图表不应再画旧 VMAF 曲线：{waiting_vmaf_texts:#?}"
+        );
+        assert!(!waiting_vmaf_texts.iter().any(|text| text == "dist.mkv"));
+        let kept_vmaf_texts = render_chart_texts(&snapshot, 0);
+        assert!(
+            kept_vmaf_texts
+                .iter()
+                .any(|text| text == "dist.mkv（42.000）"),
+            "Done 的 PSNR 曲线仍应显示"
+        );
+
+        // 模拟不覆盖重跑中命中 VMAF 预失败：旧帧在 begin_metric/预失败 reset 后不得复活。
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Vmaf);
+        state.reset_live_metric("dist.mkv", QualityMetric::Vmaf);
+        state.fail_metric("dist.mkv", QualityMetric::Vmaf, "VMAF 预失败原因");
+        state.finish_file("dist.mkv");
+        state.finish(false, None);
+        let snapshot = state.snapshot();
+        let vmaf = &snapshot.files[0].cells[2];
+        assert_eq!(vmaf.state, QualityCellState::Failed);
+        assert_eq!(vmaf.summary, None);
+        assert!(vmaf.frames.is_empty(), "预失败 VMAF 不应残留旧帧");
+        assert_eq!(vmaf.processed_frames, 0);
+        assert_eq!(vmaf.error, "VMAF 预失败原因");
+        assert_eq!(snapshot.files[0].cells[0].state, QualityCellState::Done);
+        assert_eq!(snapshot.files[0].cells[0].summary, Some(42.0));
+        let prefailed_vmaf_texts = render_chart_texts(&snapshot, 2);
+        assert!(
+            prefailed_vmaf_texts
+                .iter()
+                .any(|text| text == "暂无帧级数据")
+        );
+        assert!(!prefailed_vmaf_texts.iter().any(|text| text == "dist.mkv"));
+    }
+
+    #[test]
+    fn quality_submission_does_not_show_starting_caption() {
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        let mut page = QualityPageState {
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        let prepared = PreparedQualityRun {
+            job: QualityJob {
+                reference: PathBuf::from("/tmp/ref.mkv"),
+                reference_media: None,
+                candidates: Vec::new(),
+                metrics: vec![QualityMetric::Psnr],
+                model: None,
+                subsample: 1,
+                pool: VmafPool::Mean,
+                start: 0.0,
+                duration: None,
+                stats_dir: PathBuf::from("/tmp"),
+                threads: None,
+                vmaf_cuda: false,
+            },
+            commands: vec![QualityCommand::prefailed(
+                QualityMetric::Psnr,
+                "/tmp/dist.mkv",
+                "fixture",
+            )],
+            note: "AUTO".to_owned(),
+            existing: 0,
+        };
+        submit_prepared_run(&mut page, prepared, false);
+        assert!(
+            page.status.is_empty(),
+            "提交后按钮下不应出现「开始评测…」：{}",
+            page.status
+        );
+    }
+
+    #[test]
+    fn quality_status_hides_cancelled_caption_but_keeps_failure_and_model_check() {
+        let root = quality_test_root("status-copy");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "dist.mkv");
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        let mut page = QualityPageState {
+            reference: reference.clone(),
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        page.status = "正在取消评测…".to_owned();
+        state.finish(true, None);
+        let output = run_quality_frame(&ctx, &app, &mut page, egui::vec2(1200.0, 800.0));
+        let texts = collect_texts(&output);
+        assert!(
+            page.status.is_empty(),
+            "取消完成后状态应清空：{}",
+            page.status
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "评测已取消" || text == "开始评测…"),
+            "按钮下不应显示已删除的状态文案：{texts:#?}"
+        );
+        assert!(
+            state.snapshot().log.iter().any(|line| line == "评测已取消"),
+            "日志/导出语义仍保留取消记录"
+        );
+
+        page.status = "检查其他 VMAF 模型失败：示例错误".to_owned();
+        let output = run_quality_frame(&ctx, &app, &mut page, egui::vec2(1200.0, 800.0));
+        let texts = collect_texts(&output);
+        assert_eq!(page.status, "检查其他 VMAF 模型失败：示例错误");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "检查其他 VMAF 模型失败：示例错误")
+        );
+
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        page.status.clear();
+        state.finish(false, Some("评分结果无法解析"));
+        let output = run_quality_frame(&ctx, &app, &mut page, egui::vec2(1200.0, 800.0));
+        let texts = collect_texts(&output);
+        assert_eq!(page.status, "评测失败：评分结果无法解析");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "评测失败：评分结果无法解析")
+        );
+        assert!(!texts.iter().any(|text| text == "开始评测…"));
+
+        state.begin(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        let output = run_quality_frame(&ctx, &app, &mut page, egui::vec2(1200.0, 800.0));
+        let texts = collect_texts(&output);
+        assert!(page.status.is_empty(), "新一轮运行中应清掉上一轮失败提示");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "评测失败：评分结果无法解析")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_click_keeps_status_empty_from_click_frame_through_finish() {
+        let root = quality_test_root("cancel-copy");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "dist.mkv");
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        state.begin_with_timing(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[30.0],
+            0.0,
+            &[QualityMetric::Psnr],
+            "AUTO",
+            false,
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        state.append_live_frames(&candidate, QualityMetric::Psnr, &[(0, 40.0), (1, 41.0)]);
+        let mut page = QualityPageState {
+            reference,
+            candidates: vec![QualityCandidateUi { path: candidate }],
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+
+        let clicked = click_page_text(&ctx, &app, &mut page, size, "取消评测");
+        assert!(state.cancel_requested(), "点击应发出取消请求");
+        assert!(
+            page.status.is_empty(),
+            "点击取消当帧按钮下不应写取消状态：{}",
+            page.status
+        );
+        let texts = collect_texts(&clicked);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "正在取消评测…" || text == "评测已取消"),
+            "点击取消当帧不应显示取消文案：{texts:#?}"
+        );
+        let next = run_quality_frame(&ctx, &app, &mut page, size);
+        let next_texts = collect_texts(&next);
+        assert!(page.status.is_empty());
+        assert!(
+            !next_texts
+                .iter()
+                .any(|text| text == "正在取消评测…" || text == "评测已取消")
+        );
+        state.finish(true, None);
+        let finished = run_quality_frame(&ctx, &app, &mut page, size);
+        let finished_texts = collect_texts(&finished);
+        assert!(page.status.is_empty(), "取消完成后按钮下也应保持空");
+        assert!(
+            !finished_texts
+                .iter()
+                .any(|text| text == "正在取消评测…" || text == "评测已取消")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn running_chart_button_opens_and_window_follows_live_snapshot() {
+        let root = quality_test_root("live-chart");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "dist.mkv");
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        state.begin_with_timing(
+            &reference,
+            std::slice::from_ref(&candidate),
+            &[30.0],
+            0.0,
+            &QUALITY_METRICS,
+            "AUTO",
+            false,
+        );
+        state.begin_file(&candidate);
+        state.begin_metric(&candidate, QualityMetric::Psnr);
+        state.append_live_frames(
+            &candidate,
+            QualityMetric::Psnr,
+            &[(0, 40.0), (1, 41.0), (2, 41.5)],
+        );
+        let mut page = QualityPageState {
+            reference,
+            candidates: vec![QualityCandidateUi {
+                path: candidate.clone(),
+            }],
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+
+        let _ = click_page_text(&ctx, &app, &mut page, size, "图表窗口");
+        assert!(page.show_chart, "运行中应能点击「图表窗口」打开图表");
+        let opened = run_quality_frame(&ctx, &app, &mut page, size);
+        let texts = collect_texts(&opened);
+        assert!(
+            texts.iter().any(|text| text == "dist.mkv（实时 3 帧）"),
+            "图表应绘制当前运行快照中的实时序号：{texts:#?}"
+        );
+        let snapshot = state.snapshot();
+        assert!(snapshot.running);
+        assert_eq!(snapshot.files[0].cells[0].frames.len(), 3);
+        assert_eq!(snapshot.files[0].cells[0].summary, None);
+
+        state.append_live_frames(
+            &candidate,
+            QualityMetric::Psnr,
+            &[(3, 42.0), (4, 42.25), (5, 42.3)],
+        );
+        let output = run_quality_frame(&ctx, &app, &mut page, size);
+        let texts = collect_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "dist.mkv（实时 6 帧）"),
+            "已打开窗口应在后续帧读取新增逐帧数据：{texts:#?}"
+        );
+
+        click_page_text(&ctx, &app, &mut page, size, "图表窗口");
+        assert!(!page.show_chart, "运行中再次点击应关闭图表窗口");
+        click_page_text(&ctx, &app, &mut page, size, "图表窗口");
+        assert!(page.show_chart, "运行中仍可重新打开图表窗口");
+
+        state.finish_metric(
+            &candidate,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(41.9),
+                frames: vec![
+                    (0, 40.0),
+                    (1, 41.0),
+                    (2, 41.5),
+                    (3, 42.0),
+                    (4, 42.25),
+                    (5, 42.3),
+                ],
+                model_note: None,
+            },
+        );
+        state.finish(false, None);
+        let output = run_quality_frame(&ctx, &app, &mut page, size);
+        let texts = collect_texts(&output);
+        assert!(texts.iter().any(|text| text == "dist.mkv（41.900）"));
+        assert!(!state.snapshot().running);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chart_explains_vmaf_curve_will_arrive_after_process_finishes() {
+        let state = QualityRunState::new();
+        state.begin(
+            "ref.mkv",
+            &["dist.mkv".to_owned()],
+            &QUALITY_METRICS,
+            "AUTO",
+        );
+        state.begin_file("dist.mkv");
+        state.begin_metric("dist.mkv", QualityMetric::Vmaf);
+        let running = state.snapshot();
+        let ctx = egui::Context::default();
+        let theme = theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let mut page = QualityPageState {
+            show_chart: true,
+            chart_metric: 2,
+            ..QualityPageState::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| {
+                render_chart_window(&ctx, &mut page, &running, theme);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("VMAF 曲线在进程完成后显示")),
+            "VMAF 运行中应如实提示曲线要等进程结束：{texts:#?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("PSNR / SSIM / XPSNR")),
+            "应提示运行中可查看其它已实时更新的指标"
+        );
+
+        state.finish_metric(
+            "dist.mkv",
+            QualityMetric::Vmaf,
+            &QualityResult {
+                summary: Some(90.5),
+                frames: vec![(0, 88.0), (1, 92.0), (2, 91.5)],
+                model_note: Some("libvmaf 3.0.0".to_owned()),
+            },
+        );
+        state.finish(false, None);
+        let finished = state.snapshot();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| {
+                render_chart_window(&ctx, &mut page, &finished, theme);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        assert!(texts.iter().any(|text| text == "dist.mkv（90.500）"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("VMAF 曲线在进程完成后显示"))
+        );
+    }
+
+    #[test]
+    fn result_table_blank_click_clears_selection_and_outside_or_row_click_keeps_policy() {
+        let root = quality_test_root("table-blank-clear");
+        let app = persist_test_app(&root);
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        let mut page = QualityPageState {
+            reference: "/videos/ref.mkv".to_owned(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: "/videos/a.mkv".to_owned(),
+                },
+                QualityCandidateUi {
+                    path: "/videos/b.mkv".to_owned(),
+                },
+            ],
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        page.selected_rows.insert(0);
+        page.selected_rows.insert(1);
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let geometry = collect_text_geometries(&run_quality_frame(&ctx, &app, &mut page, size));
+        let text_rect = |label: &str| {
+            geometry
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少文本「{label}」"))
+        };
+        let row_b = text_rect("b.mkv");
+
+        click_page_text(&ctx, &app, &mut page, size, "清除记录");
+        assert_eq!(
+            page.selected_rows,
+            BTreeSet::from([0, 1]),
+            "点击按钮不得清空结果表选择"
+        );
+        page.selected_rows.clear();
+        page.selected_rows.extend([0, 1]);
+
+        let title = text_rect("对比文件列表");
+        click_page_pos(&ctx, &app, &mut page, size, title.center());
+        assert_eq!(
+            page.selected_rows,
+            BTreeSet::from([0, 1]),
+            "点击表格外部不得清空结果表选择"
+        );
+
+        click_page_text(&ctx, &app, &mut page, size, "b.mkv");
+        assert_eq!(
+            page.selected_rows,
+            BTreeSet::from([1]),
+            "点击行仍按原有单选/多选逻辑处理"
+        );
+        page.selected_rows.clear();
+        page.selected_rows.extend([0, 1]);
+
+        let blank = egui::pos2(row_b.center().x, row_b.bottom() + 90.0);
+        click_page_pos(&ctx, &app, &mut page, size, blank);
+        assert!(
+            page.selected_rows.is_empty(),
+            "点击结果表体空白处应清除选择（点击点：{blank:?}，b 行：{row_b:?}）"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
