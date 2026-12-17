@@ -849,7 +849,9 @@ fn offset_from_tzif(bytes: &[u8], unix_seconds: i64) -> Option<i32> {
         let v1_block =
             timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt;
         let second_header = 44 + v1_block;
-        let (_isutcnt, _isstdcnt, _leapcnt, timecnt, typecnt, _charcnt) = header(second_header)?;
+        // 第二头部布局与第一头部相同：魔数 4 + 版本 1 + 保留 15，counts 从 +20 开始。
+        let (_isutcnt, _isstdcnt, _leapcnt, timecnt, typecnt, _charcnt) =
+            header(second_header + 20)?;
         let mut position = second_header + 44;
         if bytes.len() < position + timecnt * 8 + timecnt + typecnt * 6 {
             return None;
@@ -1576,6 +1578,320 @@ mod tests {
             format_compact_timestamp_at_offset(fall_at, -5 * 3600),
             "20241103010000"
         );
+    }
+
+    /// 2024-03-10T07:00:00Z（美国东部夏令时开始：02:00 EST → 03:00 EDT）。
+    #[cfg(not(windows))]
+    const TZIF_DST_START: i64 = 1_710_054_000;
+    /// 2024-11-03T06:00:00Z（美国东部夏令时结束：02:00 EDT → 01:00 EST）。
+    #[cfg(not(windows))]
+    const TZIF_DST_END: i64 = 1_730_613_600;
+
+    /// TZif 单个数据块的测试夹具描述（v1 为 32 位 transition，v2+ 为 64 位）。
+    #[cfg(not(windows))]
+    struct TzifBlockSpec {
+        transitions: Vec<(i64, u8)>,
+        /// `(gmtoff, isdst)`，顺序即类型索引。
+        types: Vec<(i32, bool)>,
+        abbreviations: &'static [u8],
+    }
+
+    #[cfg(not(windows))]
+    fn tzif_block(
+        transitions: &[(i64, u8)],
+        types: &[(i32, bool)],
+        abbreviations: &'static [u8],
+    ) -> TzifBlockSpec {
+        TzifBlockSpec {
+            transitions: transitions.to_vec(),
+            types: types.to_vec(),
+            abbreviations,
+        }
+    }
+
+    /// 追加 TZif 头部（`isutcnt`/`isstdcnt`/`leapcnt` 固定为 0）。
+    #[cfg(not(windows))]
+    fn push_tzif_header(bytes: &mut Vec<u8>, version: u8, block: &TzifBlockSpec) {
+        bytes.extend_from_slice(b"TZif");
+        bytes.push(version);
+        bytes.extend_from_slice(&[0u8; 15]);
+        for count in [
+            0u32,
+            0u32,
+            0u32,
+            block.transitions.len() as u32,
+            block.types.len() as u32,
+            block.abbreviations.len() as u32,
+        ] {
+            bytes.extend_from_slice(&count.to_be_bytes());
+        }
+    }
+
+    /// 追加 32 位（v1）或 64 位（v2+）数据块。
+    #[cfg(not(windows))]
+    fn push_tzif_block(bytes: &mut Vec<u8>, block: &TzifBlockSpec, wide_transitions: bool) {
+        for &(time, _) in &block.transitions {
+            if wide_transitions {
+                bytes.extend_from_slice(&time.to_be_bytes());
+            } else {
+                let narrow = i32::try_from(time).expect("v1 transition 应在 32 位范围内");
+                bytes.extend_from_slice(&narrow.to_be_bytes());
+            }
+        }
+        for &(_, type_index) in &block.transitions {
+            bytes.push(type_index);
+        }
+        for &(offset, is_dst) in &block.types {
+            bytes.extend_from_slice(&offset.to_be_bytes());
+            bytes.push(u8::from(is_dst));
+            bytes.push(0); // abbrind：解析器不读取缩写表，统一指向类型 0。
+        }
+        bytes.extend_from_slice(block.abbreviations);
+    }
+
+    #[cfg(not(windows))]
+    fn tzif_block_len(block: &TzifBlockSpec, wide_transitions: bool) -> usize {
+        let transition_width = if wide_transitions { 8 } else { 4 };
+        block.transitions.len() * (transition_width + 1)
+            + block.types.len() * 6
+            + block.abbreviations.len()
+    }
+
+    #[cfg(not(windows))]
+    fn build_v1_tzif(block: &TzifBlockSpec) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_tzif_header(&mut bytes, 0, block);
+        push_tzif_block(&mut bytes, block, false);
+        bytes
+    }
+
+    /// 构造 v2+ TZif：第一头部 + v1 数据块 + 第二头部 + 64 位数据块。
+    ///
+    /// 第一/第二头部可携带不同 counts，用来验证解析器确实读取第二头部 counts 解析数据块。
+    #[cfg(not(windows))]
+    fn build_v2_tzif(version: u8, v1: &TzifBlockSpec, body: &TzifBlockSpec) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_tzif_header(&mut bytes, version, v1);
+        push_tzif_block(&mut bytes, v1, false);
+        debug_assert_eq!(bytes.len(), 44 + tzif_block_len(v1, false));
+        push_tzif_header(&mut bytes, version, body);
+        push_tzif_block(&mut bytes, body, true);
+        bytes
+    }
+
+    #[cfg(not(windows))]
+    fn tzif_temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-tzif-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tzif_selects_v2_positive_offsets_across_dst_transitions() {
+        // 正偏移（+08:00/+09:00）。v1 头部 counts（1 transition/1 type/4 缩写字节）故意
+        // 与第二头部不同（2 transitions/2 types/8 缩写字节），确保第二头部 counts 被读取。
+        let v1 = tzif_block(&[(TZIF_DST_START, 0)], &[(28_800, false)], b"CST\0");
+        let body = tzif_block(
+            &[(TZIF_DST_START, 1), (TZIF_DST_END, 0)],
+            &[(28_800, false), (32_400, true)],
+            b"CST\0CDT\0",
+        );
+        for version in *b"234" {
+            let bytes = build_v2_tzif(version, &v1, &body);
+            assert_eq!(
+                offset_from_tzif(&bytes, TZIF_DST_START - 1),
+                Some(28_800),
+                "TZif v{} DST 开始前",
+                version as char
+            );
+            assert_eq!(
+                offset_from_tzif(&bytes, TZIF_DST_START),
+                Some(32_400),
+                "TZif v{} DST 开始时刻",
+                version as char
+            );
+            assert_eq!(
+                offset_from_tzif(&bytes, TZIF_DST_END - 1),
+                Some(32_400),
+                "TZif v{} DST 结束前",
+                version as char
+            );
+            assert_eq!(
+                offset_from_tzif(&bytes, TZIF_DST_END),
+                Some(28_800),
+                "TZif v{} DST 结束时刻",
+                version as char
+            );
+            assert_eq!(
+                offset_from_tzif(&bytes, TZIF_DST_END + 100 * 86_400),
+                Some(28_800),
+                "TZif v{} 之后保持标准时间",
+                version as char
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tzif_selects_v2_negative_offsets_across_dst_transitions() {
+        // 负偏移（EST -05:00 / EDT -04:00）；类型 0 是 DST，首个 transition 之前应使用
+        // 第一个非 DST 类型（EST），随后按 64 位 transition 的类型索引选型。
+        let v1 = tzif_block(
+            &[(TZIF_DST_END, 1)],
+            &[(-14_400, true), (-18_000, false)],
+            b"EDT\0EST\0",
+        );
+        let body = tzif_block(
+            &[(TZIF_DST_START, 0), (TZIF_DST_END, 1)],
+            &[(-14_400, true), (-18_000, false)],
+            b"EDT\0EST\0",
+        );
+        let bytes = build_v2_tzif(b'2', &v1, &body);
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_START - 1), Some(-18_000));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_START), Some(-14_400));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_END - 1), Some(-14_400));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_END), Some(-18_000));
+        assert_eq!(
+            offset_from_tzif(&bytes, TZIF_DST_END + 100 * 86_400),
+            Some(-18_000)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tzif_reads_second_header_counts_for_time_and_types() {
+        // 第二头部 counts 起始于 `second_header + 20`；若误读第二头部魔数位置，timecnt/typecnt
+        // 会变成 0/巨大值。这里既校验真实 counts 位置，也校验它们被用于数据块解析。
+        let v1 = tzif_block(&[(TZIF_DST_START, 0)], &[(28_800, false)], b"CST\0");
+        let body = tzif_block(
+            &[(TZIF_DST_START, 1), (TZIF_DST_END, 0)],
+            &[(28_800, false), (32_400, true)],
+            b"CST\0CDT\0",
+        );
+        let bytes = build_v2_tzif(b'2', &v1, &body);
+        let second_header = 44 + tzif_block_len(&v1, false);
+        assert_eq!(&bytes[second_header..second_header + 4], b"TZif");
+        assert_eq!(bytes[second_header + 4], b'2');
+        let counts_offset = second_header + 20;
+        assert_eq!(read_be_u32(&bytes, counts_offset), Some(0));
+        assert_eq!(read_be_u32(&bytes, counts_offset + 4), Some(0));
+        assert_eq!(read_be_u32(&bytes, counts_offset + 8), Some(0));
+        assert_eq!(read_be_u32(&bytes, counts_offset + 12), Some(2));
+        assert_eq!(read_be_u32(&bytes, counts_offset + 16), Some(2));
+        assert_eq!(read_be_u32(&bytes, counts_offset + 20), Some(8));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_START), Some(32_400));
+
+        // 第二头部 timecnt 改大 1 后超出数据块可用字节（缩写表 8 字节不足 9 字节）→ None；
+        // 若解析仍误用第一头部 timecnt=1，这里会返回 Some。
+        let mut bad_timecnt = bytes.clone();
+        bad_timecnt[counts_offset + 12..counts_offset + 16].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            offset_from_tzif(&bad_timecnt, TZIF_DST_START),
+            None,
+            "第二头部 timecnt 超出数据块时应返回 None"
+        );
+
+        // 第二头部 typecnt 改大后同样超出数据块 → None。
+        let mut bad_typecnt = bytes.clone();
+        bad_typecnt[counts_offset + 16..counts_offset + 20].copy_from_slice(&10u32.to_be_bytes());
+        assert_eq!(
+            offset_from_tzif(&bad_typecnt, TZIF_DST_START),
+            None,
+            "第二头部 typecnt 超出数据块时应返回 None"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tzif_keeps_v1_only_compatibility() {
+        let block = tzif_block(
+            &[(TZIF_DST_START, 1), (TZIF_DST_END, 0)],
+            &[(-18_000, false), (-14_400, true)],
+            b"EST\0EDT\0",
+        );
+        let bytes = build_v1_tzif(&block);
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_START - 1), Some(-18_000));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_START), Some(-14_400));
+        assert_eq!(offset_from_tzif(&bytes, TZIF_DST_END), Some(-18_000));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tzif_rejects_malformed_and_truncated_files() {
+        let v1 = tzif_block(&[(TZIF_DST_START, 0)], &[(28_800, false)], b"CST\0");
+        let body = tzif_block(
+            &[(TZIF_DST_START, 1), (TZIF_DST_END, 0)],
+            &[(28_800, false), (32_400, true)],
+            b"CST\0CDT\0",
+        );
+        let valid_v2 = build_v2_tzif(b'2', &v1, &body);
+        let valid_v1 = build_v1_tzif(&body);
+        let second_header = 44 + tzif_block_len(&v1, false);
+        let v2_data_start = second_header + 44;
+
+        // 过短或魔数错误。
+        assert_eq!(offset_from_tzif(&[], 0), None);
+        assert_eq!(offset_from_tzif(&valid_v2[..43], 0), None);
+        let mut bad_magic = valid_v2.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(offset_from_tzif(&bad_magic, 0), None);
+
+        // 第二头部被截断（不足 44 字节或 counts 不完整）。
+        assert_eq!(offset_from_tzif(&valid_v2[..second_header + 43], 0), None);
+        assert_eq!(offset_from_tzif(&valid_v2[..second_header + 24], 0), None);
+
+        // v2 数据块的 transition/type 表被截断。
+        assert_eq!(offset_from_tzif(&valid_v2[..v2_data_start + 8], 0), None);
+        let v2_types_end = valid_v2.len() - body.abbreviations.len();
+        assert_eq!(offset_from_tzif(&valid_v2[..v2_types_end - 1], 0), None);
+
+        // v1 数据块被截断。
+        let v1_types_end = valid_v1.len() - body.abbreviations.len();
+        assert_eq!(offset_from_tzif(&valid_v1[..v1_types_end - 1], 0), None);
+
+        // 没有任何 local time 类型 → None。
+        let empty_body = tzif_block(&[(TZIF_DST_START, 0)], &[], b"");
+        let empty_types = build_v2_tzif(b'2', &v1, &empty_body);
+        assert_eq!(offset_from_tzif(&empty_types, TZIF_DST_START), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn offset_from_tz_value_reads_v2_file_from_absolute_path() {
+        let dir = tzif_temp_dir("absolute-path");
+        let path = dir.join("shanghai_v2");
+        let v1 = tzif_block(&[(TZIF_DST_START, 0)], &[(28_800, false)], b"CST\0");
+        let body = tzif_block(
+            &[(TZIF_DST_START, 1), (TZIF_DST_END, 0)],
+            &[(28_800, false), (32_400, true)],
+            b"CST\0CDT\0",
+        );
+        fs::write(&path, build_v2_tzif(b'2', &v1, &body)).unwrap();
+        let absolute = path.to_str().expect("临时路径应为 UTF-8");
+
+        assert_eq!(
+            offset_from_tz_value(absolute, TZIF_DST_START - 1),
+            Some(28_800)
+        );
+        assert_eq!(offset_from_tz_value(absolute, TZIF_DST_START), Some(32_400));
+        assert_eq!(offset_from_tz_value(absolute, TZIF_DST_END), Some(28_800));
+        // `:` 前缀的绝对路径同样可用（TZ 环境变量的常见写法）。
+        let colon_prefixed = format!(":{absolute}");
+        assert_eq!(
+            offset_from_tz_value(&colon_prefixed, TZIF_DST_START),
+            Some(32_400)
+        );
+        // 不存在的文件安全返回 None。
+        let missing = dir.join("missing_zone");
+        assert_eq!(
+            offset_from_tz_value(missing.to_str().expect("临时路径应为 UTF-8"), 0),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
