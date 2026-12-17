@@ -1778,8 +1778,8 @@ exit 0
         let mut live_before_finish = None;
         for _ in 0..400 {
             snapshot = state.snapshot();
-            let cell = &snapshot.files[0].cells[0];
-            if snapshot.running
+            if let Some(cell) = snapshot.files.first().and_then(|file| file.cells.first())
+                && snapshot.running
                 && !snapshot.finished
                 && cell.state == QualityCellState::Running
                 && cell.frames.len() >= 2
@@ -1792,14 +1792,19 @@ exit 0
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let live = live_before_finish.expect("进程结束前应已发布至少两帧实时数据");
+        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        let live = live_before_finish
+            .unwrap_or_else(|| panic!("进程结束前应已发布至少两帧实时数据：{snapshot:?}"));
         assert_eq!(
             live,
             vec![(0, 40.0), (1, 42.0)],
             "首屏实时帧应来自已写完的 stats 行"
         );
-        assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
-        let cell = &snapshot.files[0].cells[0];
+        let cell = snapshot
+            .files
+            .first()
+            .and_then(|file| file.cells.first())
+            .unwrap_or_else(|| panic!("完成后应有 PSNR 单元格：{snapshot:?}"));
         assert_eq!(cell.state, QualityCellState::Done);
         assert_eq!(cell.summary, Some(42.5), "最终汇总仍以完成后的 stderr 为准");
         assert_eq!(
@@ -1876,15 +1881,24 @@ exec sleep 10
         let mut snapshot = state.snapshot();
         for _ in 0..400 {
             snapshot = state.snapshot();
-            if snapshot.files[0].cells[0].frames.len() >= 2 {
+            if snapshot
+                .files
+                .first()
+                .and_then(|file| file.cells.first())
+                .is_some_and(|cell| cell.frames.len() >= 2)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(
-            snapshot.files[0].cells[0].frames,
-            vec![(0, 38.0), (1, 39.5)]
-        );
+        {
+            let cell = snapshot
+                .files
+                .first()
+                .and_then(|file| file.cells.first())
+                .unwrap_or_else(|| panic!("取消前应已初始化 PSNR 单元格：{snapshot:?}"));
+            assert_eq!(cell.frames, vec![(0, 38.0), (1, 39.5)]);
+        }
         assert!(snapshot.running && !snapshot.finished);
         let cancel_at = Instant::now();
         state.request_cancel();
@@ -1901,7 +1915,11 @@ exec sleep 10
             cancel_at.elapsed()
         );
         assert!(snapshot.finished && snapshot.cancelled, "{snapshot:?}");
-        let cell = &snapshot.files[0].cells[0];
+        let cell = snapshot
+            .files
+            .first()
+            .and_then(|file| file.cells.first())
+            .unwrap_or_else(|| panic!("取消结束后应有 PSNR 单元格：{snapshot:?}"));
         assert_eq!(cell.state, QualityCellState::Cancelled);
         assert_eq!(cell.summary, None);
         assert_eq!(
@@ -1986,7 +2004,11 @@ exit 1
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(snapshot.finished && !snapshot.cancelled, "{snapshot:?}");
-        let cell = &snapshot.files[0].cells[0];
+        let cell = snapshot
+            .files
+            .first()
+            .and_then(|file| file.cells.first())
+            .unwrap_or_else(|| panic!("失败结束后应有 PSNR 单元格：{snapshot:?}"));
         assert_eq!(cell.state, QualityCellState::Failed);
         assert!(cell.error.contains("synthetic decode failure"), "{cell:?}");
         assert_eq!(cell.summary, None);
@@ -2201,8 +2223,8 @@ exit 0
             if snapshot.finished {
                 break;
             }
-            let cell = &snapshot.files[0].cells[2];
-            if snapshot.running
+            if let Some(cell) = snapshot.files.first().and_then(|file| file.cells.get(2))
+                && snapshot.running
                 && cell.state == QualityCellState::Running
                 && cell
                     .frames
@@ -2213,20 +2235,28 @@ exit 0
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(saw_old_live, "CUDA 失败尝试运行中应先发布过旧的逐帧数据");
         assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
+        assert!(
+            saw_old_live,
+            "CUDA 失败尝试运行中应先发布过旧的逐帧数据：{snapshot:?}"
+        );
+        let cell = snapshot
+            .files
+            .first()
+            .and_then(|file| file.cells.get(2))
+            .unwrap_or_else(|| panic!("完成后应有 VMAF 单元格：{snapshot:?}"));
         assert_eq!(
-            snapshot.files[0].cells[2].state,
+            cell.state,
             QualityCellState::Done,
             "CUDA 失败后软件回退应完成 VMAF：{snapshot:?}"
         );
         assert_eq!(
-            snapshot.files[0].cells[2].summary,
+            cell.summary,
             Some(90.5),
             "应按软件回退的 JSON 计分：{snapshot:?}"
         );
         assert_eq!(
-            snapshot.files[0].cells[2].frames,
+            cell.frames,
             vec![(0, 90.0), (1, 91.0)],
             "软件回退必须清掉 CUDA 尝试留下的 live frames，不得混数据"
         );
@@ -3318,16 +3348,14 @@ mod live_quality_tests {
         let mut live_before_finish = None;
         for _ in 0..500 {
             snapshot = state.snapshot();
-            if !snapshot.files.is_empty() {
-                let cell = &snapshot.files[0].cells[0];
-                if snapshot.running
-                    && !snapshot.finished
-                    && cell.state == QualityCellState::Running
-                    && cell.frames.len() >= 2
-                    && cell.summary.is_none()
-                {
-                    live_before_finish = Some(cell.frames.clone());
-                }
+            if let Some(cell) = snapshot.files.first().and_then(|file| file.cells.first())
+                && snapshot.running
+                && !snapshot.finished
+                && cell.state == QualityCellState::Running
+                && cell.frames.len() >= 2
+                && cell.summary.is_none()
+            {
+                live_before_finish = Some(cell.frames.clone());
             }
             if snapshot.finished {
                 break;
@@ -3340,7 +3368,11 @@ mod live_quality_tests {
             "Windows 假 ffmpeg 进程结束前应已发布前两帧：{snapshot:?}"
         );
         assert!(snapshot.finished, "评测应在超时前结束：{snapshot:?}");
-        let cell = &snapshot.files[0].cells[0];
+        let cell = snapshot
+            .files
+            .first()
+            .and_then(|file| file.cells.first())
+            .unwrap_or_else(|| panic!("完成后应有 PSNR 单元格：{snapshot:?}"));
         assert_eq!(cell.state, QualityCellState::Done);
         assert_eq!(cell.summary, Some(42.5), "最终仍以完整解析为准");
         assert_eq!(cell.frames, vec![(0, 40.0), (1, 42.0), (2, 44.0)]);
