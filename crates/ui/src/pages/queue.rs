@@ -9,7 +9,7 @@
 //!   (`QueuePageState`)，不修改 `AppState`。
 //!
 //! 与 3FUI 一致的行为：8 列（任务名称/状态/进度/效率/大小-预估/质量/比特率/剩余-已用）、
-//! 动态行高（带最新日志行的任务更高，日志行在名称单元格下方显示）、状态色、输出/预估
+//! 动态行高（带原始进度底行的任务更高，底行在卡片主行下方跨整行显示）、状态色、输出/预估
 //! 超输入标色、完成 100%、工具条 7 按钮 + 任务管理菜单、多选(Ctrl/Shift)、右键菜单、
 //! Enter 开始 / Delete 移除 / Space 暂停恢复、名称内联编辑、拖动排序（运行中拒绝）、
 //! 拖文件进列表批量加任务、双击（完成→打开输出 / 未处理→查看参数 / 其它→任务日志）。
@@ -130,9 +130,9 @@ pub struct QueueTaskUi {
     pub remaining_text: String,
     /// 已用时间文本。
     pub elapsed_text: String,
-    /// 最新一行日志（显示在名称单元格下方）。
+    /// 底行原始日志（显示在任务卡片主行下方、跨整行；运行/暂停优先最近一条完整进度行）。
     pub latest_log: Option<String>,
-    /// 最新日志行是否错误（红色显示）。
+    /// 底行原始日志是否错误（红色显示）。
     pub log_is_error: bool,
     /// 是否允许自动开始。
     pub auto_start: bool,
@@ -990,7 +990,7 @@ pub fn format_remaining_elapsed(task: &QueueTaskUi) -> String {
     }
 }
 
-/// 行高（名称单元格下方有最新日志行时增高；仅运行/暂停/错误显示）。
+/// 行高（卡片主行下方有原始日志底行时增高；仅运行/暂停/错误显示）。
 pub fn row_height(theme: &Theme, task: &QueueTaskUi, show_latest_log: bool) -> f32 {
     let shows_bottom = show_latest_log
         && task.latest_log.is_some()
@@ -1005,10 +1005,10 @@ pub fn row_height(theme: &Theme, task: &QueueTaskUi, show_latest_log: bool) -> f
     }
 }
 
-/// 行内「主行带」高度 = 没有最新日志行时的整行高度（`theme.table_row_height`）。
+/// 行内「主行带」高度 = 没有底部日志行时的整行高度（`theme.table_row_height`）。
 ///
 /// 所有列的主行文字（名称首行、状态、进度等）都在这条带内垂直居中；名称列的
-/// 最新日志行按名称文字底边定位、不参与带内居中，[`row_height`] 为它新增的
+/// 底部日志行按名称文字底边定位、不参与带内居中，[`row_height`] 为它新增的
 /// 底部空间正好容纳这一行。这样有无日志行时各列第一行文字的垂直位置完全一致，
 /// 日志行也不会把其它列文字顶偏。
 fn main_line_band_height(theme: &Theme) -> f32 {
@@ -1042,53 +1042,77 @@ fn cell_main_line<R>(
     .inner
 }
 
-/// 名称单元格底部行：按设置显示最新日志（关闭时为空）。
+/// 底行原始日志的命中区（仅在整行宽度放不下、文字被省略时显示完整文本 tooltip）。
+#[derive(Debug, Clone)]
+struct BottomLineHit {
+    rect: egui::Rect,
+    full_text: String,
+    elided: bool,
+}
+
+/// 底行矩形：卡片内、名称主行下方，从卡片左内边距横跨整行到卡片右内边距。
+fn task_bottom_line_rect(theme: &Theme, card_rect: egui::Rect, top: f32) -> egui::Rect {
+    let content = cell_content_rect(card_rect);
+    egui::Rect::from_min_size(
+        egui::pos2(content.left(), top),
+        egui::vec2(content.width().max(0.0), theme.font_small + 4.0),
+    )
+}
+
+/// 任务卡片底部整行：按设置显示最新原始日志（关闭或断开时隐藏）。
 ///
-/// `top` 是日志行顶边（由名称文字底边 + 1pt 得到，见名称列）：日志行以显式矩形
-/// 画在名称文字下方，不参与主行带的垂直居中，因此不会抬高名称首行、也不会改变其它列。
+/// `top` 是日志行顶边（由名称文字底边 + 1pt 得到，见名称列）：底行不参与主行带的
+/// 垂直居中，不抬高名称首行、也不改变其它列。egui_extras 会把名称单元格的 painter
+/// 裁剪到第一列，这里取表格所在图层并显式裁剪到「卡片 ∩ 表体可见区」，让底行从卡片
+/// 左正文内边距起跨过全部 8 列；文字单行布局，只有超过整行可用宽度才尾部省略。
 ///
-/// 断开任务的逐字提示不放在名称单元格（3FUI `item.BottomLines` 是跨整行底行，
-/// 名称列 260pt 会截断 25 个全角字），改由 [`render_disconnected_hint`] 全宽横条渲染，
-/// 因此断开行这里不显示最新日志/提示，避免重复。
+/// 断开任务的逐字提示由 [`render_disconnected_hint`] 全宽横条渲染，因此断开行这里
+/// 不显示最新日志/提示，避免重复。
 fn render_task_bottom_line(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     theme: &Theme,
     task: &QueueTaskUi,
     top: f32,
+    card_rect: egui::Rect,
+    body_viewport: egui::Rect,
     show_latest_log: bool,
-) {
+) -> Option<BottomLineHit> {
     if task.disconnected || !show_latest_log {
-        return;
+        return None;
     }
-    let Some(latest) = task.latest_log.as_deref() else {
-        return;
-    };
+    let latest = task.latest_log.as_deref()?;
+    let rect = task_bottom_line_rect(theme, card_rect, top);
+    let clip = body_viewport.intersect(card_rect);
+    if rect.width() <= 0.0 || !clip.is_positive() {
+        return None;
+    }
     let color = if task.log_is_error {
         theme.error
     } else {
         theme.text_secondary
     };
-    let content = cell_content_rect(ui.max_rect());
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(content.left(), top),
-        egui::vec2(content.width(), theme.font_small + 4.0),
+    let text = egui::WidgetText::from(
+        egui::RichText::new(latest)
+            .size(theme.font_small)
+            .color(color),
     );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(latest)
-                        .size(theme.font_small)
-                        .color(color),
-                )
-                .truncate()
-                .selectable(false),
-            );
-        },
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        rect.width(),
+        egui::TextStyle::Small,
     );
+    let elided = galley.elided;
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    ui.ctx()
+        .layer_painter(ui.layer_id())
+        .with_clip_rect(clip)
+        .galley(pos, galley, color);
+    Some(BottomLineHit {
+        rect,
+        full_text: latest.to_owned(),
+        elided,
+    })
 }
 
 /// 断开任务固定提示：跨整行全宽横条（逐字 3FUI `编码队列展示策略_v6.vb:150-153`）。
@@ -1991,7 +2015,7 @@ fn render_table(
     show_latest_log: bool,
 ) {
     let ids: Vec<String> = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
-    // 名称单元格下方显示最新原始日志行时，行高随之增加(3FUI BottomLines)。
+    // 卡片主行下方显示原始日志底行时，行高随之增加(3FUI BottomLines)。
     let heights: Vec<f32> = snapshot
         .tasks
         .iter()
@@ -2305,11 +2329,12 @@ fn render_table(
             let hovered = page.hovered_task.as_deref() == Some(task.id.as_str());
             let mut row_focus: Option<egui::Response> = None;
             let mut row_pointer: Option<egui::Response> = None;
+            let mut bottom_line: Option<BottomLineHit> = None;
 
-            // 任务名称（可内联编辑；下方显示最新原始日志行）。
+            // 任务名称（可内联编辑；主行下方显示跨整行的原始日志底行）。
             //
-            // 名称首行在「主行带」内垂直居中（与其它列同一条带），最新日志行画在
-            // 名称文字下方新增的底部空间里：日志行不再决定名称首行的位置。
+            // 名称首行在「主行带」内垂直居中（与其它列同一条带），原始日志底行画在
+            // 主行下方新增的底部空间里并横跨整张任务卡片：底行不再决定名称首行的位置。
             row.col(|ui| {
                 let cell = ui.max_rect();
                 // 3FUI 式选中/悬停卡片：带圆角、不画内框/列框、不铺满列间隙。
@@ -2373,11 +2398,13 @@ fn render_table(
                                 }
                                 (response.rect.bottom(), response.lost_focus())
                             });
-                            render_task_bottom_line(
+                            bottom_line = render_task_bottom_line(
                                 ui,
                                 theme,
                                 task,
                                 name_bottom + 1.0,
+                                row_rect,
+                                body_viewport,
                                 show_latest_log,
                             );
                             let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -2408,11 +2435,13 @@ fn render_table(
                                 .rect
                                 .bottom()
                             });
-                            render_task_bottom_line(
+                            bottom_line = render_task_bottom_line(
                                 ui,
                                 theme,
                                 task,
                                 name_bottom + 1.0,
+                                row_rect,
+                                body_viewport,
                                 show_latest_log,
                             );
                         }
@@ -2544,6 +2573,19 @@ fn render_table(
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
             let row_pointer = row_pointer.expect("名称列应创建整行透明交互层");
             let response = row.response().union(row_pointer);
+            // 底行超出整行可用宽度被省略时，复用整行响应在底行区域内提供完整原文 tooltip
+            // （不新增控件，不截击整行悬停/选择/拖动）。
+            let response = if let Some(hit) = bottom_line.as_ref()
+                && hit.elided
+                && response.hovered()
+                && ctx
+                    .input(|input| input.pointer.hover_pos())
+                    .is_some_and(|pointer| hit.rect.contains(pointer))
+            {
+                response.on_hover_text(hit.full_text.clone())
+            } else {
+                response
+            };
             row_rects.push(response.rect);
             // 悬停态记录给下一帧自绘行高亮卡片用（与 egui_extras 的悬停判定同一滞后节奏）。
             // 只覆盖命中的行：未被悬停的行不能把已命中的 id 清掉。
@@ -3454,46 +3496,50 @@ mod tests {
         let theme = Theme::default();
         let mut latest = task("b", QueueTaskState::Running);
         latest.latest_log = Some("frame= 200".to_owned());
+        let mut disconnected = task("c", QueueTaskState::Running);
+        disconnected.disconnected = true;
+        disconnected.latest_log = Some("frame= 300".to_owned());
+        let snapshot = QueueUiSnapshot {
+            tasks: vec![latest, disconnected],
+            ..QueueUiSnapshot::default()
+        };
         for (show_latest_log, expect) in [(true, true), (false, false)] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(420.0, 200.0),
-                )),
-                ..egui::RawInput::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                // 日志行顶边由调用方给（真实路径是名称文字底边 + 1pt）。
-                let top = ui.max_rect().top() + theme.font_small;
-                render_task_bottom_line(ui, &theme, &latest, top, show_latest_log);
-            });
-            let texts = collect_texts(&output);
-            output.textures_delta.clear();
+            let mut page = QueuePageState::default();
+            let mut pending = Pending::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 200.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    render_table(
+                        ui,
+                        &theme,
+                        &snapshot,
+                        &mut page,
+                        &mut pending,
+                        show_latest_log,
+                    );
+                });
+                texts = collect_texts(&output);
+                output.textures_delta.clear();
+            }
             assert_eq!(
                 texts.iter().any(|text| text.contains("frame= 200")),
                 expect,
                 "show_latest_log={show_latest_log} 时最新日志显隐不符合预期：{texts:?}"
             );
+            // 断开任务行内不重复提示/日志（提示由页面固定横条负责）。
+            assert!(
+                !texts.iter().any(|text| text.contains("frame= 300")),
+                "断开任务不应显示底部日志：{texts:?}"
+            );
+            assert!(!texts.iter().any(|text| text == DISCONNECTED_HINT));
         }
-        // 断开任务行内不重复提示/日志（提示由页面固定横条负责）。
-        let mut disconnected = task("c", QueueTaskState::Running);
-        disconnected.disconnected = true;
-        disconnected.latest_log = Some("frame= 300".to_owned());
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(420.0, 200.0),
-            )),
-            ..egui::RawInput::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| {
-            let top = ui.max_rect().top() + theme.font_small;
-            render_task_bottom_line(ui, &theme, &disconnected, top, true);
-        });
-        let texts = collect_texts(&output);
-        output.textures_delta.clear();
-        assert!(!texts.iter().any(|text| text.contains("frame= 300")));
-        assert!(!texts.iter().any(|text| text == DISCONNECTED_HINT));
     }
 
     #[test]
@@ -4456,7 +4502,8 @@ mod row_alignment_tests {
     const NAME_NO_LOG: &str = "无日志任务.mkv";
     const NAME_RUNNING: &str = "运行中任务.mkv";
     const NAME_ERROR: &str = "错误任务.mkv";
-    const LOG_RUNNING: &str = "frame= 1440 fps= 25 q=29.0 size= 12288KiB speed=1.00x";
+    /// Issue #10 的 3FUI 原版完整原始进度行（8 个字段原样保留，供布局与截图回归）。
+    const LOG_RUNNING: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
     const LOG_ERROR: &str = "Conversion failed after retry; 输出已保留";
 
     /// 一帧中某个文本段的几何（左上角/底边/文字基线，逻辑点）。
@@ -4474,6 +4521,8 @@ mod row_alignment_tests {
         bottom: f32,
         /// 第一行文字基线（屏幕坐标）。
         baseline: f32,
+        /// 布局是否因可用宽度不足而尾部省略（`Galley::elided`）。
+        elided: bool,
     }
 
     /// 收集本帧所有文本段的几何。
@@ -4495,6 +4544,7 @@ mod row_alignment_tests {
                         top: text.pos.y,
                         bottom: text.pos.y + text.galley.size().y,
                         baseline,
+                        elided: text.galley.elided,
                     });
                 }
                 egui::Shape::Vec(shapes) => {
@@ -4712,7 +4762,7 @@ mod row_alignment_tests {
     }
 
     /// 名称首行（第一行）与状态/进度列文字的基线与 `rect.top` 一致——无论该行是否
-    /// 在名称下方显示最新日志行（用户反馈的核心问题）。
+    /// 在主行下方显示原始日志底行（用户反馈的核心问题）。
     ///
     /// 深色 + 浅色两个调色板都断言同一不变量：状态圆点/行底色在浅色下是不同 token，
     /// 若哪天有人按主题单独调布局，这里会红。
@@ -4724,8 +4774,8 @@ mod row_alignment_tests {
         assert_main_line_alignment(&light, "light");
     }
 
-    /// 最新日志行只占名称下方新增的底部带：名字与其它列的主行位置不受影响，
-    /// 日志行本身落在名称文字下方、与名称左对齐。
+    /// 原始日志底行只占主行下方新增的底部带：名字与其它列的主行位置不受影响，
+    /// 底行本身落在名称文字下方、与名称左对齐并向右跨过整行。
     #[test]
     fn queue_latest_log_keeps_main_line_and_sits_below_name() {
         let frame = render_frame(&Theme::dark());
@@ -4764,6 +4814,342 @@ mod row_alignment_tests {
                 "第 {index} 行的「名称首行 - 状态列」偏移 {gap:.2}px 与无日志行 {base_gap:.2}px 不一致"
             );
         }
+    }
+
+    /// Issue #10：运行中任务卡片底行显示 3FUI 原版整条原始进度行，从卡片左正文内边距
+    /// 横跨全部 8 列到卡片右侧可用宽度；1200×700 标准宽下完整不省略，主行各列仍在
+    /// 原位、底行位于主行下方且不越出卡片/不与相邻行重叠。
+    #[test]
+    fn queue_issue10_bottom_progress_line_spans_card_and_shows_full_raw_line() {
+        let theme = Theme::dark();
+        let size = egui::vec2(1200.0, 700.0);
+        let snapshot = scenario_snapshot();
+        let frame = render_scenario(&theme, &snapshot, set(&["running"]), None, None, size);
+        let rows = frame.page.table_row_rects.clone();
+        let cols = frame.page.table_column_rects.clone();
+        assert_eq!(cols.len(), 8, "主行必须保持 8 列结构");
+        assert_eq!(rows.len(), 4, "应渲染 4 条任务行");
+        let card = rows[1];
+        let log = probe(&frame.probes, LOG_RUNNING);
+        assert_eq!(log.text, LOG_RUNNING, "底行应逐字保留原始进度行");
+        for field in [
+            "frame= 557",
+            "fps=542",
+            "q=97.0",
+            "size= 768KiB",
+            "time=00:00:09.99",
+            "bitrate= 629.6kbits/s",
+            "speed=9.72x",
+            "elapsed=0:00:01.02",
+        ] {
+            assert!(
+                log.text.contains(field),
+                "底行应包含原始字段「{field}」：{}",
+                log.text
+            );
+        }
+        assert!(
+            !log.elided,
+            "1200×700 标准宽下应完整显示整条进度行（不得尾部省略）"
+        );
+        let expected_left = card.left() + QUEUE_CELL_PADDING_LEFT;
+        assert!(
+            (log.left - expected_left).abs() <= 0.5,
+            "底行左缘 {:.2} 应从卡片左正文内边距 {expected_left:.2} 起绘",
+            log.left
+        );
+        assert!(
+            log.right > cols[0].right() + 200.0,
+            "底行右缘 {:.2} 应大幅跨过第一列右缘 {:.2}（不是第一列内截断）",
+            log.right,
+            cols[0].right()
+        );
+        assert!(
+            log.right > cols[4].right(),
+            "底行应延伸越过大小/预估列右缘：log.right={:.2}，col4.right={:.2}",
+            log.right,
+            cols[4].right()
+        );
+        assert!(
+            log.right <= card.right() - QUEUE_CELL_PADDING_RIGHT + 0.5,
+            "底行右缘 {:.2} 应落在卡片可用宽度内（card.right={:.2}）",
+            log.right,
+            card.right()
+        );
+        assert!(
+            log.left >= card.left() && log.bottom <= card.bottom(),
+            "底行 {log:?} 不得越出任务卡片 {card:?}"
+        );
+        let main_cells = [
+            NAME_RUNNING,
+            "正在处理",
+            "42.0%",
+            "1.02x",
+            "8.0 MiB - 19.1 MiB",
+            "CRF 38",
+            "1677.7 kb/s",
+            "00:25:12 - 00:17:20",
+        ];
+        let mut name_bottom = 0.0;
+        for text in main_cells {
+            let main = frame
+                .probes
+                .iter()
+                .find(|entry| {
+                    entry.text == text && entry.top >= card.top() && entry.bottom <= card.bottom()
+                })
+                .unwrap_or_else(|| panic!("运行中行缺少主行文本「{text}」"));
+            assert!(
+                main.bottom <= log.top + 0.01,
+                "主行「{text}」底边 {:.2} 不得被底行 top {:.2} 覆盖",
+                main.bottom,
+                log.top
+            );
+            if text == NAME_RUNNING {
+                name_bottom = main.bottom;
+            }
+        }
+        assert!(
+            log.top >= name_bottom + 0.5,
+            "底行 top {:.2} 应位于名称主行底边 {:.2} 下方",
+            log.top,
+            name_bottom
+        );
+        assert!(
+            (card.height() - row_height(&theme, &snapshot.tasks[1], true)).abs() <= 0.5,
+            "带底行的行高应沿用 row_height 口径：card={:.2}，expected={:.2}",
+            card.height(),
+            row_height(&theme, &snapshot.tasks[1], true)
+        );
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].bottom() <= pair[1].top(),
+                "相邻任务行不应重叠/受底行挤压：{:?} / {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        println!(
+            "Issue #10 几何：card=({:.1}..{:.1}, {:.1}..{:.1}) col0.right={:.1} col4.right={:.1} log=(left={:.1}, right={:.1}, top={:.1}, bottom={:.1}) elided={}",
+            card.left(),
+            card.right(),
+            card.top(),
+            card.bottom(),
+            cols[0].right(),
+            cols[4].right(),
+            log.left,
+            log.right,
+            log.top,
+            log.bottom,
+            log.elided
+        );
+        // 人工复核用截图：设置 FFMPEGFREEUI_RS_QUEUE_ISSUE10_PNG=<文件路径> 时落盘。
+        let Some(path) = std::env::var_os("FFMPEGFREEUI_RS_QUEUE_ISSUE10_PNG") else {
+            return;
+        };
+        let dims = [size.x as usize, size.y as usize];
+        let pixels = rasterize(&frame, dims, theme.bg);
+        write_png(std::path::Path::new(&path), dims, &pixels);
+        println!(
+            "已写出 Issue #10 队列底行截图：{}",
+            std::path::Path::new(&path).display()
+        );
+    }
+
+    /// Issue #10：`show_latest_log=false` 时底行保持隐藏、行高恢复；主行 8 列内容仍在。
+    #[test]
+    fn queue_bottom_progress_line_respects_show_latest_log_setting() {
+        let theme = Theme::dark();
+        let size = egui::vec2(1200.0, 700.0);
+        let snapshot = scenario_snapshot();
+        for (show_latest_log, expect_bottom) in [(true, true), (false, false)] {
+            let ctx = harness_context(&theme);
+            let mut page = QueuePageState::default();
+            let mut textures = HashMap::new();
+            let mut probes = Vec::new();
+            for _ in 0..2 {
+                probes = harness_frame_ex(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut textures,
+                    size,
+                    Vec::new(),
+                    show_latest_log,
+                    None,
+                );
+            }
+            assert_eq!(
+                probes.iter().any(|entry| entry.text == LOG_RUNNING),
+                expect_bottom,
+                "show_latest_log={show_latest_log} 时运行中底行显隐不符"
+            );
+            assert_eq!(
+                probes.iter().any(|entry| entry.text == LOG_PAUSED),
+                expect_bottom,
+                "show_latest_log={show_latest_log} 时已暂停底行显隐不符"
+            );
+            assert_eq!(page.table_column_rects.len(), 8, "主行 8 列结构不变");
+            let running_row = page.table_row_rects[1];
+            let expected_height = if show_latest_log {
+                theme.table_row_height + theme.font_small + 8.0
+            } else {
+                theme.table_row_height
+            };
+            assert!(
+                (running_row.height() - expected_height).abs() <= 0.5,
+                "show_latest_log={show_latest_log} 时运行中行高 {:.2} 应为 {:.2}",
+                running_row.height(),
+                expected_height
+            );
+            for text in [
+                NAME_RUNNING,
+                "正在处理",
+                "42.0%",
+                "1.02x",
+                "8.0 MiB - 19.1 MiB",
+                "CRF 38",
+                "1677.7 kb/s",
+                "00:25:12 - 00:17:20",
+            ] {
+                assert!(
+                    probes.iter().any(|entry| entry.text == text),
+                    "show_latest_log={show_latest_log} 时主行「{text}」应保持显示"
+                );
+            }
+        }
+    }
+
+    /// Issue #10：窄幅时底行单行尾部省略并裁剪在卡片内；悬停被省略的底行弹出完整原文
+    /// tooltip，整行悬停/点击（含第一列之外）不被底行截击。
+    #[test]
+    fn queue_issue10_bottom_progress_line_truncates_inside_card_and_hover_shows_full_text() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(520.0, 320.0);
+        let mut probes = Vec::new();
+        for _ in 0..3 {
+            probes = harness_frame_ex(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+                true,
+                Some(0.1),
+            );
+        }
+        let rows = page.table_row_rects.clone();
+        let cols = page.table_column_rects.clone();
+        assert_eq!(cols.len(), 8);
+        assert_eq!(rows.len(), 4);
+        let card = rows[1];
+        let log = probe(&probes, LOG_RUNNING).clone();
+        assert!(
+            log.elided,
+            "窄幅 520px 下完整原始进度行应尾部省略而不是换行：right={:.2}",
+            log.right
+        );
+        assert!(
+            (log.left - (card.left() + QUEUE_CELL_PADDING_LEFT)).abs() <= 0.5,
+            "窄幅底行仍应从卡片左正文内边距起绘：left={:.2}，card.left={:.2}",
+            log.left,
+            card.left()
+        );
+        assert!(
+            log.right <= card.right() + 0.01,
+            "窄幅底行不得溢出卡片右边界：right={:.2}，card.right={:.2}",
+            log.right,
+            card.right()
+        );
+        assert!(
+            log.top >= card.top() && log.bottom <= card.bottom(),
+            "窄幅底行不得纵向越出卡片：{log:?} / {card:?}"
+        );
+        assert!(
+            log.bottom - log.top <= theme.font_small + 4.5,
+            "底行必须保持单行：高度 {:.2}",
+            log.bottom - log.top
+        );
+        // 指针落在第一列右边界之外、底行文字区域内。
+        let pointer = egui::pos2(
+            (cols[0].right() + 60.0).min(card.right() - 24.0),
+            log.top + 6.0,
+        );
+        assert!(
+            pointer.x > cols[0].right(),
+            "悬停/点击探针应位于第一列之外：pointer={pointer:?}，col0.right={:.2}",
+            cols[0].right()
+        );
+        let mut time = 0.2;
+        let mut tooltip_seen = false;
+        for _ in 0..14 {
+            let events = if tooltip_seen {
+                Vec::new()
+            } else if time <= 0.25 {
+                vec![egui::Event::PointerMoved(pointer)]
+            } else {
+                Vec::new()
+            };
+            probes = harness_frame_ex(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                events,
+                true,
+                Some(time),
+            );
+            if probes
+                .iter()
+                .any(|entry| entry.text == LOG_RUNNING && !entry.elided)
+            {
+                tooltip_seen = true;
+                break;
+            }
+            time += 0.1;
+        }
+        assert!(
+            tooltip_seen,
+            "悬停被省略的底行应显示完整原文 tooltip；当前文本：{:?}",
+            probes.iter().map(|entry| &entry.text).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            page.hovered_task.as_deref(),
+            Some("running"),
+            "悬停底行文字仍应保持整行悬停高亮"
+        );
+        // 点击底行（已跨过第一列）仍由整行响应选中任务，不被底行文字截击。
+        page.selected.clear();
+        probes = harness_frame_ex(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                pointer_press(pointer, egui::Modifiers::NONE),
+                pointer_release(pointer),
+            ],
+            true,
+            Some(time + 0.1),
+        );
+        assert_eq!(
+            page.selected,
+            set(&["running"]),
+            "点击跨列底行区域仍应选中所在行；当前文本：{:?}",
+            probes.iter().map(|entry| &entry.text).collect::<Vec<_>>()
+        );
     }
 
     /// 复核截图：设置 `FFMPEGFREEUI_RS_QUEUE_ALIGN_PNG=<文件路径>` 时把同一帧的
@@ -4928,9 +5314,28 @@ mod row_alignment_tests {
         size: egui::Vec2,
         events: Vec<egui::Event>,
     ) -> Vec<TextProbe> {
+        harness_frame_ex(
+            ctx, theme, snapshot, page, textures, size, events, true, None,
+        )
+    }
+
+    /// 一帧 headless 渲染（可指定底行日志开关与帧时间；tooltip 延迟/设置回归使用）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame_ex(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        show_latest_log: bool,
+        time: Option<f64>,
+    ) -> Vec<TextProbe> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
+            time,
             ..egui::RawInput::default()
         };
         let mut pending = Pending::default();
@@ -4942,7 +5347,7 @@ mod row_alignment_tests {
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ui, |ui| {
-                    render_table(ui, theme, snapshot, page, &mut pending, true);
+                    render_table(ui, theme, snapshot, page, &mut pending, show_latest_log);
                 });
         });
         apply_textures(textures, &output.textures_delta);
@@ -5307,7 +5712,7 @@ mod row_alignment_tests {
                 "第 {index} 列文字不得贴住单元格左缘"
             );
         }
-        // 名称列下方的最新日志行同样带内边距。
+        // 主行下方的原始日志底行同样带内边距。
         let log = probe(&frame.probes, LOG_RUNNING);
         assert!(
             (log.left - (rects[0].left() + side_inset + 8.0)).abs() <= 0.5,
