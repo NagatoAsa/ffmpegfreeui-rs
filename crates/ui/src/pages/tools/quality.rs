@@ -7110,4 +7110,74 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn result_table_side_gutter_between_highlight_card_and_table_edge_clears_selection() {
+        let root = quality_test_root("table-side-gutter");
+        let app = persist_test_app(&root);
+        let state = QualityRunState::new();
+        let _guard = install_quality_test_host(&state);
+        let mut page = QualityPageState {
+            reference: "/videos/ref.mkv".to_owned(),
+            candidates: vec![
+                QualityCandidateUi {
+                    path: "/videos/a.mkv".to_owned(),
+                },
+                QualityCandidateUi {
+                    path: "/videos/b.mkv".to_owned(),
+                },
+            ],
+            persist_loaded: true,
+            persist_blocked: true,
+            ..QualityPageState::default()
+        };
+        page.selected_rows.insert(0);
+        page.selected_rows.insert(1);
+        let ctx = egui::Context::default();
+        let dark = theme::Theme::dark();
+        dark.apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        for _ in 0..3 {
+            let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        }
+        let frame = run_quality_frame(&ctx, &app, &mut page, size);
+        let row_b = collect_text_geometries(&frame)
+            .into_iter()
+            .find(|(text, _)| text == "b.mkv")
+            .map(|(_, rect)| rect)
+            .expect("缺少文本「b.mkv」");
+        let reserve = ctx
+            .style_of(egui::Theme::Dark)
+            .spacing
+            .scroll
+            .allocated_width();
+        let cards: Vec<egui::Rect> = collect_rect_geometries(&frame)
+            .into_iter()
+            .filter(|(rect, fill)| {
+                *fill == dark.list_surface_row_selected
+                    && rect.width() > 300.0
+                    && (rect.center().y - row_b.center().y).abs() < 12.0
+            })
+            .map(|(rect, _)| rect)
+            .collect();
+        assert_eq!(
+            cards.len(),
+            1,
+            "应找到 b 行的选中高亮卡：row_b={row_b:?} cards={cards:?}"
+        );
+        let card = cards[0];
+        // 行矩形左缘 = 高亮卡左缘 − 滚动槽 gutter；取其与高亮卡之间的侧边空白。
+        let side_gutter = egui::pos2(card.left() - reserve * 0.5, card.center().y);
+        assert!(
+            side_gutter.x < card.left() && side_gutter.x > card.left() - reserve,
+            "对照点应落在高亮卡与表左缘之间：side={side_gutter:?} card={card:?} reserve={reserve}"
+        );
+        click_page_pos(&ctx, &app, &mut page, size, side_gutter);
+        assert!(
+            page.selected_rows.is_empty(),
+            "点击结果表高亮卡与表格左缘之间的侧边空白应清除选择（点击点：{side_gutter:?}，card：{card:?}，rows={:?}）",
+            page.selected_rows
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

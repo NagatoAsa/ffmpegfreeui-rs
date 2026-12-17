@@ -2403,15 +2403,38 @@ where
     )
 }
 
+/// 行项目带（高亮卡）矩形：相对整行左右内缩 `row_side_inset`，右缘以
+/// `table_area_right` 为界。高亮卡绘制、行点击命中判断与表体空白清选共用这一
+/// 矩形，确保“高亮卡之外的行侧边空白”与“行项目带（含列间隙与行内控件）”
+/// 的边界保持一致。
+pub(crate) fn row_item_rect(
+    row_rect: egui::Rect,
+    row_side_inset: f32,
+    table_area_right: f32,
+) -> egui::Rect {
+    if !row_rect.is_positive() {
+        return row_rect;
+    }
+    let inset = row_side_inset.max(0.0);
+    let card_left = row_rect.left() + inset;
+    let card_right = (table_area_right - inset).max(card_left);
+    egui::Rect::from_min_max(
+        egui::pos2(card_left, row_rect.top()),
+        egui::pos2(card_right, row_rect.bottom()),
+    )
+}
+
 /// 判断本帧是否在 `body_rect` 内、行项目带之外发生一次主键左键点击。
 ///
 /// 仅用于表体可见内容矩形（已排除表头与滚动槽）；`button_clicked` 不含拖动，
-/// 再排除落入 `row_rects`（含行内控件）、以及被其它浮层覆盖的位置。
+/// 再排除落入 `row_item_rects`（高亮卡范围，含行内控件与列间隙）、以及被其它
+/// 浮层覆盖的位置。行矩形中高亮卡之外的侧边空白不列入 `row_item_rects`，因此
+/// 按表体空白处理。
 pub(crate) fn body_blank_primary_clicked(
     ctx: &egui::Context,
     table_layer: egui::LayerId,
     body_rect: egui::Rect,
-    row_rects: &[egui::Rect],
+    row_item_rects: &[egui::Rect],
 ) -> bool {
     if !body_rect.is_positive() {
         return false;
@@ -2426,7 +2449,7 @@ pub(crate) fn body_blank_primary_clicked(
         return false;
     };
     body_rect.contains(pos)
-        && !row_rects.iter().any(|rect| rect.contains(pos))
+        && !row_item_rects.iter().any(|rect| rect.contains(pos))
         && ctx.layer_id_at(pos) == Some(table_layer)
 }
 
@@ -2689,7 +2712,8 @@ fn dyn_table_impl(
 
         let mut on_context_menu = on_context_menu;
         let mut header_cells: Vec<egui::Rect> = Vec::with_capacity(columns.len());
-        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(row_count.min(256));
+        let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
+        let mut row_item_rects: Vec<egui::Rect> = Vec::with_capacity(row_count.min(256));
         let table = builder.header(header_height, |mut header| {
             for (column_index, column) in columns.iter().enumerate() {
                 header.col(|ui| {
@@ -2737,28 +2761,30 @@ fn dyn_table_impl(
                 #[cfg(not(test))]
                 add_row(index, &mut wrapped_row);
                 let row_bounds = wrapped_row.rect();
-                if row_bounds.is_positive() {
-                    row_rects.push(row_bounds);
-                }
                 let row = wrapped_row.into_inner();
                 if columns.is_empty() {
                     return;
                 }
                 let response = row.response();
+                let row_rect = if row_bounds.is_positive() {
+                    row_bounds
+                } else {
+                    response.rect
+                };
+                // 高亮卡即行项目带：行矩形中高亮卡之外的侧边 gutter 属于表体空白，
+                // 不是行内容。绘制、点击命中与空白清选共用同一矩形。
+                let card_rect = row_item_rect(row_rect, row_side_inset, table_area_right);
+                if card_rect.is_positive() {
+                    row_item_rects.push(card_rect);
+                }
+                // 指针位于本行纵向带内但不在高亮卡横向范围内（左侧 gutter、右侧滚动槽
+                // 或表外 halo）时，按表体空白/滚动槽处理，不抢行点击或行悬停。
+                let pointer_on_side_blank = pointer_pos.is_some_and(|pos| {
+                    row_rect.y_range().contains(pos.y) && !card_rect.contains(pos)
+                });
                 let is_selected = selected.contains(&index);
-                let is_hovered = response.hovered();
+                let is_hovered = response.hovered() && !pointer_on_side_blank;
                 if is_selected || is_hovered {
-                    let row_rect = if row_bounds.is_positive() {
-                        row_bounds
-                    } else {
-                        response.rect
-                    };
-                    let card_left = row_rect.left() + row_side_inset;
-                    let card_right = (table_area_right - row_side_inset).max(card_left);
-                    let card_rect = egui::Rect::from_min_max(
-                        egui::pos2(card_left, row_rect.top()),
-                        egui::pos2(card_right, row_rect.bottom()),
-                    );
                     let fill = if is_selected {
                         theme.list_surface_row_selected
                     } else {
@@ -2773,8 +2799,10 @@ fn dyn_table_impl(
                         ),
                     );
                 }
+                let row_clicked = response.clicked() && !pointer_on_side_blank;
+                let row_double_clicked = response.double_clicked() && !pointer_on_side_blank;
                 // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
-                if response.clicked() || response.double_clicked() {
+                if row_clicked || row_double_clicked {
                     response.request_focus();
                 }
                 if kb.pending_focus == Some(index) {
@@ -2789,9 +2817,9 @@ fn dyn_table_impl(
                     Some((first, last)) => (first.min(index), last.max(index)),
                     None => (index, index),
                 });
-                if response.double_clicked() {
+                if row_double_clicked {
                     outcome.double_clicked = Some(index);
-                } else if response.clicked() {
+                } else if row_clicked {
                     outcome.clicked = Some(index);
                 }
                 if let Some(menu) = on_context_menu.as_mut() {
@@ -2822,7 +2850,7 @@ fn dyn_table_impl(
                         body_output.inner_rect.bottom(),
                     ),
                 )),
-                &row_rects,
+                &row_item_rects,
             )
         {
             outcome.background_clicked = true;
@@ -7470,6 +7498,202 @@ mod tests {
                 !dragged.background_clicked,
                 "multi={multi}: 拖动释放不得触发背景清选"
             );
+        }
+    }
+
+    #[test]
+    fn dyn_table_and_multi_side_gutter_between_row_edge_and_highlight_card_clears_selection() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            for multi in [false, true] {
+                let ctx = egui::Context::default();
+                let mut applied = theme;
+                applied.animations = false;
+                applied.apply(&ctx, 1.0);
+                let reserve = ctx
+                    .style_of(if tag == "dark" {
+                        egui::Theme::Dark
+                    } else {
+                        egui::Theme::Light
+                    })
+                    .spacing
+                    .scroll
+                    .allocated_width();
+                assert!(reserve > 1.0, "{tag}: 需要正的滚动槽预留作为左侧 gutter");
+                let columns = [
+                    TableColumn::fixed("名称", 160.0),
+                    TableColumn::fixed("状态", 120.0),
+                    TableColumn::remainder("备注"),
+                ];
+                let multi_selected = std::collections::BTreeSet::from([0usize]);
+                let rows: Rc<RefCell<Vec<egui::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+                let render = |events: Vec<egui::Event>| {
+                    rows.borrow_mut().clear();
+                    let mut outcome = TableOutcome::default();
+                    let rows_for_table = Rc::clone(&rows);
+                    let mut output = ctx.run_ui(test_input(events), |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(500.0, 260.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(500.0);
+                                ui.set_min_height(260.0);
+                                if multi {
+                                    outcome = dyn_table_multi(
+                                        ui,
+                                        "side-gutter-multi",
+                                        &columns,
+                                        2,
+                                        40.0,
+                                        &multi_selected,
+                                        |index, row| {
+                                            row.col(|ui| {
+                                                ui.label(format!("行{index}"));
+                                            });
+                                            row.col(|ui| {
+                                                ui.label("完成");
+                                            });
+                                            row.col(|ui| {
+                                                ui.label("备注");
+                                            });
+                                            rows_for_table.borrow_mut().push(row.rect());
+                                        },
+                                    );
+                                } else {
+                                    outcome = dyn_table(
+                                        ui,
+                                        "side-gutter-single",
+                                        &columns,
+                                        2,
+                                        40.0,
+                                        Some(0),
+                                        |index, row| {
+                                            row.col(|ui| {
+                                                ui.label(format!("行{index}"));
+                                            });
+                                            row.col(|ui| {
+                                                ui.label("完成");
+                                            });
+                                            row.col(|ui| {
+                                                ui.label("备注");
+                                            });
+                                            rows_for_table.borrow_mut().push(row.rect());
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    });
+                    let shapes = collect_rect_shapes(&output);
+                    output.textures_delta.clear();
+                    (outcome, rows.borrow().clone(), shapes)
+                };
+                let pointer_event = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let click = |pos: egui::Pos2| {
+                    let _ = render(vec![egui::Event::PointerMoved(pos)]);
+                    let _ = render(vec![pointer_event(pos, true)]);
+                    render(vec![pointer_event(pos, false)]).0
+                };
+                let right_click = |pos: egui::Pos2| {
+                    let _ = render(vec![egui::Event::PointerMoved(pos)]);
+                    let secondary = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let _ = render(vec![secondary(true)]);
+                    render(vec![secondary(false)]).0
+                };
+                for _ in 0..3 {
+                    let _ = render(Vec::new());
+                }
+                let (_, row_rects, shapes) = render(Vec::new());
+                assert_eq!(row_rects.len(), 2, "{tag}/multi={multi}: 应渲染两行");
+                let row = row_rects[0];
+                let card = shapes
+                    .iter()
+                    .filter(|shape| {
+                        shape.fill == theme.list_surface_row_selected
+                            && shape.corner_radius
+                                == egui::CornerRadius::same(theme.table_row_radius)
+                            && (shape.rect.height() - 40.0).abs() <= 1.0
+                    })
+                    .map(|shape| shape.rect)
+                    .next()
+                    .expect("应绘制真实的选中行高亮卡");
+                assert!(
+                    card.left() - row.left() >= reserve - 0.75
+                        && card.left() - row.left() <= reserve + 0.75,
+                    "{tag}/multi={multi}: 高亮卡左侧应内缩滚动槽 gutter：card={card:?} row={row:?} reserve={reserve}"
+                );
+                let side_gutter = egui::pos2((row.left() + card.left()) * 0.5, card.center().y);
+                assert!(
+                    !card.contains(side_gutter) && row.contains(side_gutter),
+                    "{tag}/multi={multi}: 对照点必须落在高亮卡之外、行矩形之内的左侧窄条：side={side_gutter:?} card={card:?} row={row:?}"
+                );
+
+                let clicked_side = click(side_gutter);
+                assert!(
+                    clicked_side.background_clicked,
+                    "{tag}/multi={multi}: 点击高亮卡与表格左缘之间的侧边空白应报告 background_clicked（实际：{clicked_side:?}）"
+                );
+                assert_eq!(
+                    clicked_side.clicked, None,
+                    "{tag}/multi={multi}: 侧边空白不得被当成行点击"
+                );
+                assert_eq!(
+                    clicked_side.double_clicked, None,
+                    "{tag}/multi={multi}: 侧边空白不得被当成行双击"
+                );
+
+                let right_clicked_side = right_click(side_gutter);
+                assert!(
+                    !right_clicked_side.background_clicked,
+                    "{tag}/multi={multi}: 右键点击侧边空白不得清选"
+                );
+                assert_eq!(
+                    right_clicked_side.clicked, None,
+                    "{tag}/multi={multi}: 右键点击侧边空白不得选中行"
+                );
+
+                // 侧边空白处拖动释放不算纯点击（不触发清选）。
+                let drag_end = side_gutter + egui::vec2(36.0, 0.0);
+                let _ = render(vec![egui::Event::PointerMoved(side_gutter)]);
+                let _ = render(vec![pointer_event(side_gutter, true)]);
+                let _ = render(vec![egui::Event::PointerMoved(drag_end)]);
+                let dragged_side = render(vec![pointer_event(drag_end, false)]).0;
+                assert!(
+                    !dragged_side.background_clicked,
+                    "{tag}/multi={multi}: 侧边空白拖动释放不得触发背景清选"
+                );
+
+                let clicked_card = click(card.center());
+                assert_eq!(
+                    clicked_card.clicked,
+                    Some(0),
+                    "{tag}/multi={multi}: 高亮卡内的行内容点击仍应选中该行并优先于空白清选"
+                );
+                assert!(
+                    !clicked_card.background_clicked,
+                    "{tag}/multi={multi}: 行点击同帧不得触发背景清选"
+                );
+
+                let right_scroll_slot =
+                    egui::pos2(row.left() + 500.0 - reserve * 0.5, card.center().y);
+                let clicked_scroll_slot = click(right_scroll_slot);
+                assert!(
+                    !clicked_scroll_slot.background_clicked,
+                    "{tag}/multi={multi}: 右侧真实滚动槽保留区点击不得清选"
+                );
+            }
         }
     }
 

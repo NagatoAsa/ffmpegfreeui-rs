@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::preset::{CommandStage, PresetV6};
 use crate::queue::cache;
-use crate::queue::log::{LogBuffer, LogEntry};
+use crate::queue::log::{LatestProgress, LogBuffer, LogEntry};
 use crate::queue::progress::{
     ClipInfo, MediaDurationHint, Progress, ProgressParser, calculate_effective_total,
     extract_duration_seconds, format_size,
@@ -1059,6 +1059,11 @@ pub enum QueueEvent {
         structure_version: u64,
         /// 结构版本变化（清空/裁剪/重新开始）时置 `true`，接收方应清空本地缓存后重建。
         reset: bool,
+        /// 最近一条完整原始进度行（独立于日志保留设置；`None` = 当前无进度行或已清空）。
+        ///
+        /// 即使进度日志保留关闭/被裁剪（`entries` 中没有进度条目），只要进度行更新，
+        /// 引擎仍会发送 `TaskLog`（`entries` 可为空）以更新队列卡片底行。
+        latest_progress: Option<LatestProgress>,
     },
     /// 任务进度（每任务 ≤10Hz）。
     TaskProgress {
@@ -1328,6 +1333,8 @@ struct RunningTask {
     last_log_seq: u64,
     /// 上次发送日志时的结构版本（变化时发送全量重建快照）。
     last_structure_version: u64,
+    /// 上次发送的最近进度行序号（`None` = 尚未发送/当前无进度行）。
+    last_progress_seq: Option<u64>,
 }
 
 struct EngineState {
@@ -1957,6 +1964,7 @@ impl EngineState {
                     version: task.log.version,
                     structure_version: task.log.structure_version,
                     reset: true,
+                    latest_progress: task.log.latest_progress().cloned(),
                 });
             }
         }
@@ -2150,6 +2158,7 @@ impl EngineState {
                     version: task.log.version,
                     structure_version: task.log.structure_version,
                     reset: true,
+                    latest_progress: task.log.latest_progress().cloned(),
                 });
                 changed = true;
             }
@@ -2511,6 +2520,7 @@ impl EngineState {
             progress_dirty: false,
             last_log_seq: 0,
             last_structure_version: 0,
+            last_progress_seq: None,
         };
         if !self.spawn_current_stage(index, &mut runtime) {
             self.finalize_task(index, runtime, TaskOutcome::Failed);
@@ -2877,7 +2887,11 @@ impl EngineState {
                 .cloned()
                 .collect()
         };
-        if !new_entries.is_empty() || reset {
+        // 最近进度行独立于日志条目：进度日志保留关闭时 entries 为空，但仍需发送事件更新底行。
+        let latest_progress = log.latest_progress().cloned();
+        let latest_progress_seq = latest_progress.as_ref().map(|progress| progress.seq);
+        let progress_changed = latest_progress_seq != runtime.last_progress_seq;
+        if !new_entries.is_empty() || reset || progress_changed {
             if let Some(last) = new_entries.last() {
                 runtime.last_log_seq = last.seq;
             }
@@ -2887,8 +2901,10 @@ impl EngineState {
                 version: log.version,
                 structure_version: log.structure_version,
                 reset,
+                latest_progress,
             });
             runtime.last_structure_version = log.structure_version;
+            runtime.last_progress_seq = latest_progress_seq;
         }
         // 进度：每任务 ≤10Hz。
         if runtime.progress_dirty && runtime.last_progress_emit.elapsed() >= PROGRESS_EVENT_INTERVAL
@@ -3089,14 +3105,19 @@ impl EngineState {
                 .cloned()
                 .collect()
         };
-        if !final_entries.is_empty() || reset {
+        let latest_progress = log.latest_progress().cloned();
+        let latest_progress_seq = latest_progress.as_ref().map(|progress| progress.seq);
+        let progress_changed = latest_progress_seq != runtime.last_progress_seq;
+        if !final_entries.is_empty() || reset || progress_changed {
             let _ = self.event_tx.send(QueueEvent::TaskLog {
                 id: id.clone(),
                 entries: final_entries,
                 version: log.version,
                 structure_version: log.structure_version,
                 reset,
+                latest_progress,
             });
+            runtime.last_progress_seq = latest_progress_seq;
         }
         let _ = self.event_tx.send(QueueEvent::TaskProgress {
             id: id.clone(),
@@ -3684,6 +3705,7 @@ impl EngineState {
             version: task.log.version,
             structure_version: task.log.structure_version,
             reset: true,
+            latest_progress: task.log.latest_progress().cloned(),
         });
     }
 
@@ -6542,6 +6564,162 @@ mod tests {
         state.process_schedule_requests();
         assert_eq!(runner.spawn_count(), 1, "false→true 应触发一次补满");
         assert_eq!(state.tasks[0].state, TaskState::Running);
+    }
+
+    /// Issue #10（核心层事件契约）：默认 `progress_log_keep=0` 时进度行不入日志缓冲，
+    /// 引擎仍必须通过 `TaskLog.latest_progress` 把最近一条完整原始进度行送给 UI；其后
+    /// handler_name 普通日志不覆盖它，日志条目中也不得出现进度行。
+    #[test]
+    fn task_log_carries_latest_progress_when_progress_logs_disabled() {
+        const ISSUE_PROGRESS: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
+        const HANDLER: &str = "handler_name    :SoundHandler";
+
+        /// 行注入假子进程：由测试通过通道送入真实 FFmpeg 输出行；`exited` 置位后正常退出。
+        struct LineChild {
+            stdout_rx: Receiver<LineEvent>,
+            stderr_rx: Receiver<LineEvent>,
+            exited: Arc<AtomicBool>,
+        }
+
+        impl ChildHandle for LineChild {
+            fn pid(&self) -> u32 {
+                4242
+            }
+            fn stdout_lines(&self) -> &Receiver<LineEvent> {
+                &self.stdout_rx
+            }
+            fn stderr_lines(&self) -> &Receiver<LineEvent> {
+                &self.stderr_rx
+            }
+            fn try_wait(&mut self) -> Result<Option<ExitInfo>, ProcessError> {
+                Ok(self
+                    .exited
+                    .load(Ordering::SeqCst)
+                    .then(|| ExitInfo::from_code(Some(0))))
+            }
+            fn wait(&mut self) -> Result<ExitInfo, ProcessError> {
+                Ok(ExitInfo::from_code(Some(0)))
+            }
+            fn suspend(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+            fn terminate_tree(&mut self, _grace: Duration) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        struct LineRunner {
+            stderr_tx: Mutex<Option<Sender<LineEvent>>>,
+            exited: Arc<AtomicBool>,
+        }
+
+        impl ProcessRunner for LineRunner {
+            fn spawn(&self, _spec: SpawnSpec) -> Result<Box<dyn ChildHandle>, ProcessError> {
+                let (tx, rx) = unbounded();
+                *self.stderr_tx.lock().expect("line tx 锁") = Some(tx);
+                Ok(Box::new(LineChild {
+                    stdout_rx: empty_lines(),
+                    stderr_rx: rx,
+                    exited: Arc::clone(&self.exited),
+                }))
+            }
+        }
+
+        let dir = TempDir::new("progress-event-disabled");
+        let exited = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(LineRunner {
+            stderr_tx: Mutex::new(None),
+            exited: Arc::clone(&exited),
+        });
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_programs("fake-ffmpeg", "fake-ffprobe");
+        assert_eq!(
+            config.progress_log_keep, 0,
+            "引擎默认关闭进度日志保留（Issue #10 失效条件）"
+        );
+        let (tx, rx) = QueueEngine::start(config);
+        add_command_task(&tx, "进度事件", "ignored", true, true);
+        let tasks = wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Running
+        });
+        assert_eq!(tasks.len(), 1);
+        let stderr_tx = runner
+            .stderr_tx
+            .lock()
+            .expect("line tx 锁")
+            .take()
+            .expect("spawn 应创建 stderr 通道");
+
+        // 真实进度行：不入日志缓冲，但必须随 TaskLog 事件送达最近进度。
+        stderr_tx
+            .send(LineEvent::Line(ISSUE_PROGRESS.to_owned()))
+            .expect("发送进度行");
+        let event = wait_event(&rx, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                QueueEvent::TaskLog {
+                    latest_progress: Some(progress),
+                    ..
+                } if progress.text == ISSUE_PROGRESS
+            )
+        });
+        let QueueEvent::TaskLog {
+            entries,
+            latest_progress,
+            ..
+        } = event
+        else {
+            unreachable!("谓词已限定 TaskLog");
+        };
+        let progress = latest_progress.expect("应携带最近进度");
+        assert_eq!(progress.text, ISSUE_PROGRESS);
+        assert_eq!(progress.stage, "命令行", "进度行所属阶段应为命令行的显示名");
+        assert_eq!(progress.seq, 1);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.category != crate::queue::log::LogCategory::Progress),
+            "progress_log_keep=0 时进度行不得进入日志条目：{entries:?}"
+        );
+
+        // 后续 handler_name 普通日志：进入日志条目，但不得覆盖最近进度。
+        stderr_tx
+            .send(LineEvent::Line(HANDLER.to_owned()))
+            .expect("发送 handler_name 行");
+        let event = wait_event(&rx, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                QueueEvent::TaskLog { entries, .. }
+                    if entries.iter().any(|entry| entry.text == HANDLER)
+            )
+        });
+        let QueueEvent::TaskLog {
+            entries,
+            latest_progress,
+            ..
+        } = event
+        else {
+            unreachable!("谓词已限定 TaskLog");
+        };
+        assert!(
+            entries.iter().any(|entry| entry.text == HANDLER),
+            "handler_name 应作为普通日志送达：{entries:?}"
+        );
+        assert!(entries.iter().all(|entry| entry.text != ISSUE_PROGRESS));
+        let progress = latest_progress.expect("事件仍应携带最近进度");
+        assert_eq!(
+            progress.text, ISSUE_PROGRESS,
+            "后续 handler_name 不得覆盖最近进度"
+        );
+
+        drop(stderr_tx);
+        exited.store(true, Ordering::SeqCst);
+        shutdown(&tx, &rx);
     }
 
     // ---------------- 旧缓存保留 / 空队列文件 / 迁移写失败 ----------------

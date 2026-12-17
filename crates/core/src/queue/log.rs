@@ -8,6 +8,8 @@
 //! - 错误关键字命中即归为「错误」类别；
 //! - `version` 每次追加 +1，`structure_version` 在清空/裁剪时 +1（UI 据此增量刷新）；
 //! - 非进度日志永不裁剪；进度日志可设独立上限（0 = 关闭，默认关闭），并受总软上限约束；
+//! - 最近一条完整进度行独立于「进度日志保留」设置单独记录（[`LogBuffer::latest_progress`]），
+//!   即使进度日志关闭/被裁剪，队列卡片底行仍能显示原始进度；
 //! - 单行截断：普通行最多 16 KiB 字符、进度行最多 256 字符（UTF-8 边界安全，末尾 `…`）；
 //! - 五种显示模式：全部 / 不含进度 / 仅错误 / 当前阶段 / 进度日志。
 //!
@@ -162,6 +164,23 @@ impl LogEntry {
     }
 }
 
+/// 最近一条完整原始进度行（独立于进度日志保留设置与日志裁剪；队列卡片底行用）。
+///
+/// 进度日志保留关闭（`progress_limit = Some(0)`）时进度行不进入 [`LogBuffer::entries`]，
+/// 但仍记录在这里；引擎通过 `QueueEvent::TaskLog.latest_progress` 将其送达 UI，
+/// 使卡片底行不依赖「进度日志保留条数」设置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatestProgress {
+    /// 进度行序号：每接受一条进度行 +1（用于事件侧判断是否有新进度；清空后保持单调）。
+    pub seq: u64,
+    /// 记录时间（墙钟）。
+    pub time: SystemTime,
+    /// 阶段显示名（空字符串表示无阶段）。
+    pub stage: String,
+    /// 完整原始进度行文本（单行，已按进度行上限截断）。
+    pub text: String,
+}
+
 /// 把 `SystemTime` 格式化为本地时区的 `HH:MM:SS`。
 ///
 /// 3FUI 日志条目时间取 `DateTime.Now`（本地时间，`编码任务_v6.vb:324`）；
@@ -217,6 +236,10 @@ pub struct LogBuffer {
     limit: usize,
     /// 进度日志独立上限（`None` = 未设置，仅受总软上限约束；`Some(0)` = 关闭进度日志）。
     progress_limit: Option<usize>,
+    /// 最近一条完整原始进度行（独立于进度日志保留设置与裁剪）。
+    latest_progress: Option<LatestProgress>,
+    /// 进度行序号（仅成功接受的进度行递增，用于事件侧判断是否有新进度）。
+    progress_seq: u64,
     /// 最近一次追加的所属阶段（`LogMode::CurrentStage` 使用）。
     current_stage: String,
 }
@@ -240,6 +263,8 @@ impl LogBuffer {
             progress_throttle: DEFAULT_PROGRESS_THROTTLE,
             limit,
             progress_limit: None,
+            latest_progress: None,
+            progress_seq: 0,
             current_stage: String::new(),
         }
     }
@@ -277,6 +302,13 @@ impl LogBuffer {
     /// 进度日志独立上限（`None` = 未设置；`Some(0)` = 关闭）。
     pub fn progress_limit(&self) -> Option<usize> {
         self.progress_limit
+    }
+
+    /// 最近一条完整原始进度行（独立于进度日志保留设置与裁剪）。
+    ///
+    /// 进度日志关闭时进度行不进 `entries`，但这里仍会更新；`clear()` 会清空。
+    pub fn latest_progress(&self) -> Option<&LatestProgress> {
+        self.latest_progress.as_ref()
     }
 
     /// 设置进度日志独立上限并立即裁剪；返回结构是否变化（有进度条目被删除）。
@@ -366,6 +398,19 @@ impl LogBuffer {
             MAX_LOG_LINE_CHARS
         };
         let text = truncate_log_line(&text, max_chars);
+        let time = SystemTime::now();
+
+        // 最近一条完整进度行独立于「进度日志保留」设置记录：即使 progress_limit == Some(0)
+        // 也要更新，供引擎通过 TaskLog.latest_progress 送达 UI 作为队列卡片底行。
+        if category == LogCategory::Progress {
+            self.progress_seq += 1;
+            self.latest_progress = Some(LatestProgress {
+                seq: self.progress_seq,
+                time,
+                stage: stage.to_owned(),
+                text: text.clone(),
+            });
+        }
 
         // 进度日志保留已关闭：不入缓冲，也不递增序号/版本（避免每秒触发全量重建事件）。
         if category == LogCategory::Progress && self.progress_limit == Some(0) {
@@ -375,7 +420,7 @@ impl LogBuffer {
         self.seq += 1;
         let entry = LogEntry {
             seq: self.seq,
-            time: SystemTime::now(),
+            time,
             stage: stage.to_owned(),
             text,
             category,
@@ -400,6 +445,7 @@ impl LogBuffer {
         self.entries.clear();
         self.progress_count = 0;
         self.last_progress_at = None;
+        self.latest_progress = None;
         self.version += 1;
         self.structure_version += 1;
     }
@@ -952,5 +998,137 @@ mod tests {
         assert_eq!(truncate_log_line("abcd", 3), "ab…");
         assert_eq!(truncate_log_line("中文字", 2), "中…");
         assert_eq!(truncate_log_line("abc", 0), "");
+    }
+
+    /// Issue #10 根因：进度日志保留关闭（默认 `progress_log_keep=0`）时进度行不入 `entries`，
+    /// 但最近一条完整原始进度行必须单独记录，且不被其后的 handler_name/普通日志/错误行覆盖。
+    #[test]
+    fn latest_progress_is_recorded_when_progress_logs_disabled() {
+        const ISSUE_PROGRESS: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
+        const HANDLER: &str = "handler_name    :SoundHandler";
+        let mut buffer = LogBuffer::with_throttle(DEFAULT_LOG_LIMIT, Duration::ZERO);
+        buffer.set_progress_limit(0);
+        assert!(buffer.latest_progress().is_none());
+
+        buffer.append("编码", ISSUE_PROGRESS, false);
+        // 进度日志保留关闭：进度行不入缓冲、不递增版本/序号（日志窗口行为不变）。
+        assert!(buffer.entries.is_empty());
+        assert_eq!(buffer.version, 0);
+        assert_eq!(buffer.progress_count(), 0);
+        let progress = buffer
+            .latest_progress()
+            .expect("关闭保留时仍应记录最近进度");
+        assert_eq!(progress.text, ISSUE_PROGRESS);
+        assert_eq!(progress.stage, "编码");
+        assert_eq!(progress.seq, 1);
+
+        // 后续 handler_name/普通日志不覆盖最近进度。
+        buffer.append("编码", HANDLER, false);
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.latest().expect("日志").text, HANDLER);
+        assert_eq!(
+            buffer.latest_progress().expect("进度").text,
+            ISSUE_PROGRESS,
+            "后续普通日志不得覆盖最近进度"
+        );
+
+        // 新进度更新记录（节流为 0），仍不进入日志缓冲。
+        let next = "frame= 900 fps= 600 q=95.0 size= 1024KiB time=00:00:15.00 bitrate= 812.4kbits/s speed=11.25x elapsed=0:00:01.30";
+        buffer.append("编码", next, false);
+        let progress = buffer.latest_progress().expect("进度");
+        assert_eq!(progress.text, next);
+        assert_eq!(progress.seq, 2);
+        assert_eq!(buffer.entries.len(), 1);
+        assert_eq!(buffer.version, 1, "仅 handler_name 递增过版本");
+
+        // 形似进度的错误行仍归为错误：不得覆盖最近进度。
+        buffer.append("编码", "Error while decoding frame= 10 fps=25", false);
+        assert!(buffer.latest().expect("日志").is_error);
+        assert_eq!(buffer.latest_progress().expect("进度").text, next);
+        assert_eq!(buffer.latest_progress().expect("进度").seq, 2);
+
+        // 清空：日志与最近进度一起清空，新的进度重新记录（序号保持单调）。
+        buffer.clear();
+        assert!(buffer.latest_progress().is_none());
+        buffer.append("编码", ISSUE_PROGRESS, false);
+        let progress = buffer.latest_progress().expect("进度");
+        assert_eq!(progress.text, ISSUE_PROGRESS);
+        assert_eq!(progress.seq, 3);
+    }
+
+    /// 最近进度独立于进度日志裁剪：进度上限调小/关闭、总软上限裁剪都不得丢失底行记录。
+    #[test]
+    fn latest_progress_survives_progress_log_trimming_and_total_limit() {
+        const P1: &str =
+            "frame= 1 fps=25 q=23.0 size=1kB time=00:00:01.00 bitrate=1.0kbits/s speed=1x";
+        const P2: &str =
+            "frame= 2 fps=25 q=23.0 size=2kB time=00:00:02.00 bitrate=1.0kbits/s speed=1x";
+        const P3: &str =
+            "frame= 3 fps=25 q=23.0 size=3kB time=00:00:03.00 bitrate=1.0kbits/s speed=1x";
+
+        // 独立上限 2：只保留最新两条进度日志，最近进度为最后一条。
+        let mut buffer = LogBuffer::with_throttle(DEFAULT_LOG_LIMIT, Duration::ZERO);
+        buffer.set_progress_limit(2);
+        buffer.append("编码", P1, false);
+        buffer.append("编码", P2, false);
+        buffer.append("编码", P3, false);
+        assert_eq!(buffer.progress_count(), 2);
+        assert_eq!(buffer.latest_progress().expect("进度").text, P3);
+        // 运行中把进度日志保留改为 0：已有进度条目被裁掉，卡片底行记录仍保留。
+        assert!(buffer.set_progress_limit(0));
+        assert_eq!(buffer.progress_count(), 0);
+        assert_eq!(buffer.snapshot(LogMode::Progress).entries.len(), 0);
+        assert_eq!(buffer.latest_progress().expect("进度").text, P3);
+
+        // 总软上限裁剪进度条目：最近进度仍保留。
+        let mut buffer = LogBuffer::with_throttle(2, Duration::ZERO);
+        buffer.set_progress_limit(100);
+        for index in 0..4 {
+            buffer.append(
+                "编码",
+                format!("frame= {index} fps=25 time=00:00:01.00 speed=1x"),
+                false,
+            );
+        }
+        assert_eq!(buffer.progress_count(), 2);
+        assert_eq!(
+            buffer.latest_progress().expect("进度").text,
+            "frame= 3 fps=25 time=00:00:01.00 speed=1x"
+        );
+    }
+
+    /// 进度行节流同时作用于最近进度记录：节流窗口内不更新，窗口外更新。
+    #[test]
+    fn latest_progress_follows_progress_throttle() {
+        const P1: &str = "frame= 1 fps=25 time=00:00:01.00 speed=1x";
+        const P2: &str = "frame= 2 fps=25 time=00:00:02.00 speed=1x";
+        const P3: &str = "frame= 3 fps=25 time=00:00:03.00 speed=1x";
+        let mut buffer = LogBuffer::with_throttle(DEFAULT_LOG_LIMIT, Duration::from_millis(50));
+        buffer.set_progress_limit(0);
+        buffer.append("编码", P1, false);
+        assert_eq!(buffer.latest_progress().expect("进度").text, P1);
+        buffer.append("编码", P2, false);
+        let progress = buffer.latest_progress().expect("进度");
+        assert_eq!(progress.text, P1, "节流窗口内的进度行应被丢弃");
+        assert_eq!(progress.seq, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        buffer.append("编码", P3, false);
+        let progress = buffer.latest_progress().expect("进度");
+        assert_eq!(progress.text, P3);
+        assert_eq!(progress.seq, 2);
+    }
+
+    /// 关闭进度日志保留时，最近进度行仍按进度行的 256 字符上限截断（不切坏 UTF-8）。
+    #[test]
+    fn latest_progress_truncates_long_progress_line_when_logs_disabled() {
+        let mut buffer = LogBuffer::with_throttle(DEFAULT_LOG_LIMIT, Duration::ZERO);
+        buffer.set_progress_limit(0);
+        let progress_line = format!("frame={}", "中".repeat(MAX_PROGRESS_LINE_CHARS));
+        buffer.append("编码", progress_line, false);
+        let progress = buffer.latest_progress().expect("进度");
+        assert_eq!(progress.text.chars().count(), MAX_PROGRESS_LINE_CHARS);
+        assert!(progress.text.ends_with('…'));
+        assert!(std::str::from_utf8(progress.text.as_bytes()).is_ok());
+        assert!(buffer.entries.is_empty());
     }
 }

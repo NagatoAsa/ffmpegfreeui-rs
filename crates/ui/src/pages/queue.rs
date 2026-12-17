@@ -488,7 +488,8 @@ pub struct QueuePageState {
 
 /// 框选（rubber band）状态：在表格空白区按下主键拖动，选中与框选矩形相交的任务行。
 ///
-/// 与「行上拖动 = 排序」互斥：起点必须落在表格空白区（不在任何行矩形内），
+/// 与「行上拖动 = 排序」互斥：起点必须落在表格空白区（不在任何行高亮卡矩形内；
+/// 高亮卡与表左右边缘之间的侧边 gutter 属于空白），
 /// 见 [`band_selection`] 与 [`render_table`] 里的手势分流。
 #[derive(Debug, Clone)]
 pub struct BandSelect {
@@ -498,7 +499,7 @@ pub struct BandSelect {
     pub rect: egui::Rect,
     /// 框选开始前的选择（Ctrl/Shift 追加时保留；普通框选为空集）。
     pub base: HashSet<String>,
-    /// 是否已超过启动阈值（空白区单击不算框选，也不清空选择）。
+    /// 是否已超过启动阈值（未超过即纯单击：在空白区释放时走清选）。
     pub moved: bool,
 }
 
@@ -1454,15 +1455,44 @@ fn render_toolbar(
     }
 }
 
+/// 队列工具条按钮（7 个操作按钮与「任务管理菜单」共用）的状态表面：
+/// 常态/悬停/按下取主题 `button_bg` / `button_bg_hover` / `button_bg_pressed`，
+/// 圆角 `corner_sm`、无边框；在作用域内替换 widgets visuals，让原生 Button/MenuButton
+/// 按 egui 的 hover/active 状态自动择色（不能用 `.fill(...)` 固定背景，否则按下/悬停
+/// 永远停在常态色）。
+fn apply_queue_toolbar_button_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    let radius = theme.corner_sm();
+    let fg = egui::Stroke::new(1.0, theme.button_text);
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = theme.button_bg;
+    widgets.hovered.weak_bg_fill = theme.button_bg_hover;
+    widgets.active.weak_bg_fill = theme.button_bg_pressed;
+    widgets.open.weak_bg_fill = theme.button_bg_pressed;
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.bg_stroke = egui::Stroke::NONE;
+        widget.fg_stroke = fg;
+        widget.corner_radius = radius;
+        widget.expansion = 0.0;
+    }
+}
+
 /// 队列工具条按钮：60×35（3FUI `Form_v6_编码队列.Designer.vb` 按钮统一 35 高）。
 fn queue_toolbar_button(ui: &mut egui::Ui, text: &str, min_width: f32) -> egui::Response {
     let theme = theme::current(ui.ctx());
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
-            .min_size(egui::vec2(min_width, theme.button_height_lg))
-            .fill(theme.button_bg)
-            .corner_radius(theme.corner_sm()),
-    )
+    ui.scope(|ui| {
+        apply_queue_toolbar_button_visuals(ui, &theme);
+        ui.add(
+            egui::Button::new(egui::RichText::new(text).size(theme.font_button))
+                .min_size(egui::vec2(min_width, theme.button_height_lg))
+                .corner_radius(theme.corner_sm()),
+        )
+    })
+    .inner
 }
 
 /// 工具条左侧：任务管理菜单 + 7 个操作按钮（3FUI `Form_v6_编码队列.Designer.vb:307-338`）。
@@ -1474,7 +1504,10 @@ fn toolbar_buttons(
     state: &mut AppState,
 ) {
     let selected = selected_ids(&snapshot.tasks, &page.selected);
+    let theme = theme::current(ui.ctx());
     ui.scope(|ui| {
+        // 与 7 个操作按钮共用同一表面 family/圆角/文字色，避免菜单按钮与右侧按钮观感割裂。
+        apply_queue_toolbar_button_visuals(ui, &theme);
         // 3FUI `任务管理菜单` 约 120×35：加宽按钮内边距（高度由 interact_size.y=35 控制）。
         ui.spacing_mut().button_padding = egui::vec2(18.0, 6.0);
         ui.menu_button("任务管理菜单", |ui| {
@@ -2027,10 +2060,10 @@ fn render_table(
     let mut name_editing = page.name_editing.take();
     let mut name_buffer = std::mem::take(&mut page.name_buffer);
     let mut dragging = page.dragging.take();
+    // 本帧实际布局的**行高亮卡矩形**（首列左缘内缩滚动槽 gutter 到界面右缘内缩同一 gutter，
+    // 整行高；不含 egui_extras 单元格响应因内容溢出而外扩的宽度）：行交互命中区（行点击/
+    // 框选/空白清选判定）与回归测试用（只含本帧渲染出的可见行）。
     let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(snapshot.tasks.len());
-    // 本帧实际布局的行矩形（首列左缘→本帧末列右缘，整行高；不含 egui_extras 单元格响应
-    // 因内容溢出而外扩的宽度）：行高亮卡片几何与回归测试用（只含本帧渲染出的可见行）。
-    let mut layout_row_rects: Vec<egui::Rect> = Vec::with_capacity(snapshot.tasks.len());
     let mut hovered_task_next: Option<String> = None;
     // ---- 键盘无障碍（表格焦点行）----
     // ↑/↓/Home/End/PageUp/PageDown 移动当前行并单选；Enter/Space/Delete 执行队列快捷键；
@@ -2329,6 +2362,7 @@ fn render_table(
             let hovered = page.hovered_task.as_deref() == Some(task.id.as_str());
             let mut row_focus: Option<egui::Response> = None;
             let mut row_pointer: Option<egui::Response> = None;
+            let mut card_rect = egui::Rect::NOTHING;
             let mut bottom_line: Option<BottomLineHit> = None;
 
             // 任务名称（可内联编辑；主行下方显示跨整行的原始日志底行）。
@@ -2362,7 +2396,10 @@ fn render_table(
                         theme.table_row_radius,
                     );
                 }
-                layout_row_rects.push(row_rect);
+                // 高亮卡矩形 = 行交互命中区（见 `row_rects` 声明注释）；首列之外的单元格
+                // 响应仍覆盖整行（含卡片外 gutter），行交互统一用指针是否落在卡片内把关。
+                card_rect = row_rect;
+                row_rects.push(row_rect);
                 row_focus = Some(ui.interact(
                     row_rect,
                     row_focus_id,
@@ -2572,24 +2609,31 @@ fn render_table(
 
             // 行交互：单击选择、双击行为、右键菜单、拖动排序。
             let row_pointer = row_pointer.expect("名称列应创建整行透明交互层");
+            // egui_extras 的单元格响应覆盖整列（含高亮卡左右两侧的 gutter），行级响应不能用
+            // `response.rect` 当行命中区；这里统一用指针是否落在高亮卡 `card_rect` 内把关，
+            // 使卡片之外、仍在表体矩形内的侧边空白按「表体空白」处理（单击清选、拖动框选、
+            // 右键不弹行菜单、悬停不高亮行），卡片之内（含列间隙）仍是行点击。
             let response = row.response().union(row_pointer);
+            let pointer = ctx.input(|input| input.pointer.interact_pos());
+            let pointer_in_card = pointer.is_some_and(|pos| card_rect.contains(pos));
+            let press_origin_in_card = ctx
+                .input(|input| input.pointer.press_origin())
+                .or(pointer)
+                .is_some_and(|pos| card_rect.contains(pos));
             // 底行超出整行可用宽度被省略时，复用整行响应在底行区域内提供完整原文 tooltip
             // （不新增控件，不截击整行悬停/选择/拖动）。
             let response = if let Some(hit) = bottom_line.as_ref()
                 && hit.elided
                 && response.hovered()
-                && ctx
-                    .input(|input| input.pointer.hover_pos())
-                    .is_some_and(|pointer| hit.rect.contains(pointer))
+                && pointer.is_some_and(|pointer| hit.rect.contains(pointer))
             {
                 response.on_hover_text(hit.full_text.clone())
             } else {
                 response
             };
-            row_rects.push(response.rect);
             // 悬停态记录给下一帧自绘行高亮卡片用（与 egui_extras 的悬停判定同一滞后节奏）。
-            // 只覆盖命中的行：未被悬停的行不能把已命中的 id 清掉。
-            if response.hovered() {
+            // 只覆盖命中的行：未被悬停的行不能把已命中的 id 清掉；侧边空白不算悬停行。
+            if response.hovered() && pointer_in_card {
                 hovered_task_next = Some(task.id.clone());
             }
             // 键盘焦点只由键盘导航/Tab 建立（行级焦点控件）；鼠标单击/双击**不**请求焦点，
@@ -2610,6 +2654,7 @@ fn render_table(
             if response.clicked()
                 && !response.double_clicked()
                 && name_editing.as_deref() != Some(task.id.as_str())
+                && pointer_in_card
             {
                 let (next, next_anchor) = apply_selection_click(
                     &selected,
@@ -2622,11 +2667,11 @@ fn render_table(
                 selected = next;
                 anchor = next_anchor;
             }
-            if response.drag_started() {
+            if response.drag_started() && press_origin_in_card {
                 // 3FUI 允许开始拖动；释放时若运行中任务位置会变化再提示不能排序。
                 dragging = Some(task.id.clone());
             }
-            if response.double_clicked() {
+            if response.double_clicked() && pointer_in_card {
                 // WinForms 双击前会先选中该行；同步选择，避免随后日志窗口同步到旧选中任务。
                 selected = HashSet::from([task.id.clone()]);
                 anchor = Some(task.id.clone());
@@ -2646,16 +2691,21 @@ fn render_table(
                 }
             }
             // 右键未选中行时先选中该行，再按「当前选中任务」弹菜单。
-            if response.secondary_clicked() {
+            if response.secondary_clicked() && pointer_in_card {
                 let next = selection_for_context_click(&selected, &task.id);
                 if next != selected {
                     selected = next;
                     anchor = Some(task.id.clone());
                 }
             }
-            response.context_menu(|ui| {
-                queue_row_context_menu(ui, snapshot, &selected, page, pending);
-            });
+            // 右键菜单只在卡片内起手时打开（或菜单已打开时继续渲染，避免指针移到菜单项
+            // 后菜单消失）；侧边空白右键不弹所在行的菜单。
+            let secondary_in_card = response.secondary_clicked() && pointer_in_card;
+            if secondary_in_card || response.context_menu_opened() {
+                response.context_menu(|ui| {
+                    queue_row_context_menu(ui, snapshot, &selected, page, pending);
+                });
+            }
             // Shift+F10 / 菜单键：在键盘焦点行上打开同一份上下文菜单；打开后每帧持续渲染，
             // 菜单关闭（点击别处/Esc）时清除行号。
             if page.kb_menu_row == Some(index) {
@@ -2728,7 +2778,15 @@ fn render_table(
                 egui::Order::Foreground,
                 egui::Id::unique("queue-drag-insert-line"),
             ));
-            painter.hline(rect.x_range(), y, egui::Stroke::new(2.0, theme.accent));
+            // 插入线仍横跨整个表体内容宽（含高亮卡两侧 gutter），与改动前一致。
+            painter.hline(
+                egui::Rangef::new(
+                    table_area.left(),
+                    (table_area.right() - scroll_reserve).max(table_area.left()),
+                ),
+                y,
+                egui::Stroke::new(2.0, theme.accent),
+            );
         }
         if ui.input(|input| input.pointer.any_released()) {
             if let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
@@ -2766,7 +2824,7 @@ fn render_table(
     }
     page.table_rect = Some(ui.max_rect());
     page.table_column_rects = column_rects;
-    page.table_row_rects = layout_row_rects;
+    page.table_row_rects = row_rects;
     page.hovered_task = hovered_task_next;
     page.selected = selected;
     page.anchor = anchor;
@@ -2799,8 +2857,9 @@ fn paint_queue_row_highlight(
 
 /// 框选手势：表格空白区按下主键拖动 → 选中与框选矩形相交的行；Ctrl/Shift 追加。
 ///
-/// - 起点必须在 [`TableBody::max_rect`] 内、且不在任何行矩形中（行上拖动仍是排序）；
-/// - 拖动距离超过 [`QUEUE_BAND_MIN_DRAG`] 才生效（空白区单击不清空选择）；
+/// - 起点必须在表体可见矩形内、且不在任何行高亮卡矩形中（高亮卡外的侧边 gutter 视为
+///   表体空白；高亮卡内——含列间隙——拖动仍是行排序或行点击）；
+/// - 拖动距离超过 [`QUEUE_BAND_MIN_DRAG`] 才进入框选；未超过即纯单击，在空白区释放时清选；
 /// - 框选矩形画在前景层，不会被表格裁剪；释放即结束框选（选择结果保留）。
 #[allow(clippy::too_many_arguments)]
 fn update_band_selection(
@@ -4482,6 +4541,7 @@ mod tests {
 mod row_alignment_tests {
     use super::*;
     use crate::theme::Theme;
+    use ffmpegfreeui_rs_core::settings::DataPaths;
     use std::collections::HashMap;
 
     /// 截图画幅（逻辑点；像素比 1.0，与既有 1280 宽截图画幅一致）。
@@ -8272,5 +8332,853 @@ mod row_alignment_tests {
         let image = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, raw)
             .expect("RGBA 缓冲与画幅尺寸一致");
         image.save(path).expect("写出 PNG 截图");
+    }
+
+    // ---- 工具条按钮交互（真实指针/形状）与侧边空白清选 ----
+
+    /// 收集本帧所有圆角矩形图元（顺序与绘制顺序一致）。
+    fn collect_rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    /// 工具条测试用的独立数据目录（避免读写真实用户数据 / 并行测试互相覆盖）。
+    fn toolbar_app_state(tag: &str) -> AppState {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-toolbar-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        AppState::new(DataPaths::from_root(root), Settings::default())
+    }
+
+    /// 工具条 headless 一帧：容器内边距与 `render()` 一致，返回文本几何、矩形图元与待处理动作。
+    #[allow(clippy::too_many_arguments)]
+    fn toolbar_frame(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        state: &mut AppState,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Vec<TextProbe>, Vec<egui::epaint::RectShape>, Pending) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut pending = Pending::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(10, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_height(35.0);
+                            ui.spacing_mut().interact_size.y = 35.0;
+                            render_toolbar(ui, theme, snapshot, page, &mut pending, state);
+                        });
+                });
+        });
+        let probes = text_probes(&output);
+        let shapes = collect_rect_shapes(&output);
+        output.textures_delta.clear();
+        (probes, shapes, pending)
+    }
+
+    /// 工具条按钮文字中心（按钮 60×35 / 菜单 120×35，文字居中，中心必在按钮矩形内）。
+    fn toolbar_text_center(probes: &[TextProbe], label: &str) -> egui::Pos2 {
+        let probe = probe(probes, label);
+        egui::pos2(
+            (probe.left + probe.right) * 0.5,
+            (probe.top + probe.bottom) * 0.5,
+        )
+    }
+
+    /// 找到覆盖文字中心、高 35 的按钮表面矩形图元（7 个操作按钮与任务管理菜单共用）。
+    fn toolbar_button_surface(
+        shapes: &[egui::epaint::RectShape],
+        center: egui::Pos2,
+        label: &str,
+        tag: &str,
+    ) -> egui::epaint::RectShape {
+        let candidates: Vec<egui::epaint::RectShape> = shapes
+            .iter()
+            .filter(|shape| {
+                shape.rect.contains(center)
+                    && (shape.rect.height() - 35.0).abs() <= 0.75
+                    && shape.rect.width() >= 40.0
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            candidates.len(),
+            1,
+            "{tag}/{label}: 文字中心 {center:?} 应恰有一个 35 高按钮表面，实际候选：{candidates:?}"
+        );
+        candidates.into_iter().next().expect("已断言恰有一个候选")
+    }
+
+    /// 工具条动作测试用任务：能力谓词与 `tests::task` 同口径。
+    fn toolbar_task(id: &str, state: QueueTaskState) -> QueueTaskUi {
+        QueueTaskUi {
+            id: id.to_owned(),
+            name: format!("任务 {id}"),
+            state,
+            can_start: state == QueueTaskState::Pending,
+            can_pause: state == QueueTaskState::Running,
+            can_resume: state == QueueTaskState::Paused,
+            can_stop: matches!(
+                state,
+                QueueTaskState::Running | QueueTaskState::Paused | QueueTaskState::Error
+            ),
+            can_remove: !state.is_active(),
+            can_reset: state.is_finished(),
+            can_sort: !state.is_active(),
+            ..QueueTaskUi::default()
+        }
+    }
+
+    /// 工具条动作测试快照：未处理 / 运行中 / 已暂停 / 已完成 各一。
+    fn toolbar_snapshot() -> QueueUiSnapshot {
+        QueueUiSnapshot {
+            tasks: vec![
+                toolbar_task("pending", QueueTaskState::Pending),
+                toolbar_task("running", QueueTaskState::Running),
+                toolbar_task("paused", QueueTaskState::Paused),
+                toolbar_task("done", QueueTaskState::Completed),
+            ],
+            ..QueueUiSnapshot::default()
+        }
+    }
+
+    /// 全选 4 个任务后，点击 7 个操作按钮各自应发出的队列命令。
+    fn expected_toolbar_command(label: &str) -> Option<QueueUiCommand> {
+        Some(match label {
+            "开始" => QueueUiCommand::Start(vec!["pending".to_owned()]),
+            "暂停" => QueueUiCommand::Pause(vec!["running".to_owned()]),
+            "恢复" => QueueUiCommand::Resume(vec!["paused".to_owned()]),
+            "停止" => QueueUiCommand::Stop(vec!["running".to_owned(), "paused".to_owned()]),
+            "移除" => QueueUiCommand::Remove(vec!["pending".to_owned(), "done".to_owned()]),
+            "重置" => QueueUiCommand::Reset(vec!["done".to_owned()]),
+            _ => return None,
+        })
+    }
+
+    /// 7 个操作按钮（开始/暂停/恢复/停止/移除/重置/定位）：真实指针 hover/pressed 时按钮表面
+    /// 必须切换主题表面 token（深/浅主题），松开/移出后恢复；保留 60×35/圆角/无边框/点击逻辑。
+    #[test]
+    fn queue_toolbar_buttons_show_hover_and_pressed_surfaces() {
+        let size = egui::vec2(SCENARIO_WIDTH, 120.0);
+        let labels = ["开始", "暂停", "恢复", "停止", "移除", "重置", "定位"];
+        let snapshot = toolbar_snapshot();
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            assert_ne!(
+                theme.button_bg, theme.button_bg_hover,
+                "{tag}: 主题 button_bg_hover 应与常态不同"
+            );
+            assert_ne!(
+                theme.button_bg_hover, theme.button_bg_pressed,
+                "{tag}: 主题 button_bg_pressed 应与 hover 不同"
+            );
+            assert_ne!(
+                theme.button_bg, theme.button_bg_pressed,
+                "{tag}: 主题 button_bg_pressed 应与常态不同"
+            );
+            for label in labels {
+                let ctx = harness_context(&theme);
+                let mut state = toolbar_app_state(&format!("{tag}-{label}"));
+                let mut page = QueuePageState {
+                    selected: ["pending", "running", "paused", "done"]
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    ..QueuePageState::default()
+                };
+                // 1) 常态：无指针。
+                let (probes, shapes, _) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    Vec::new(),
+                );
+                let center = toolbar_text_center(&probes, label);
+                let inactive = toolbar_button_surface(&shapes, center, label, tag);
+                assert_eq!(
+                    inactive.fill, theme.button_bg,
+                    "{tag}/{label}: 常态表面应为 button_bg"
+                );
+                assert_eq!(
+                    inactive.corner_radius,
+                    theme.corner_sm(),
+                    "{tag}/{label}: 圆角应保留 theme.corner_sm()"
+                );
+                assert_eq!(
+                    inactive.stroke,
+                    egui::Stroke::NONE,
+                    "{tag}/{label}: 按钮不应有边框"
+                );
+                assert!(
+                    (inactive.rect.height() - 35.0).abs() <= 0.5,
+                    "{tag}/{label}: 按钮高度应保持 35，实际 {}",
+                    inactive.rect.height()
+                );
+                assert!(
+                    (inactive.rect.width() - 60.0).abs() <= 0.5,
+                    "{tag}/{label}: 操作按钮宽度应保持 60，实际 {}",
+                    inactive.rect.width()
+                );
+                // 2) hover：指针移到按钮上。
+                let (_, shapes, _) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    vec![egui::Event::PointerMoved(center)],
+                );
+                let hovered = toolbar_button_surface(&shapes, center, label, tag);
+                assert_eq!(
+                    hovered.rect, inactive.rect,
+                    "{tag}/{label}: hover 不得改变按钮几何"
+                );
+                assert_eq!(
+                    hovered.fill, theme.button_bg_hover,
+                    "{tag}/{label}: hover 表面应为 button_bg_hover"
+                );
+                assert_ne!(
+                    hovered.fill, inactive.fill,
+                    "{tag}/{label}: hover 表面必须与常态不同"
+                );
+                // 3) pressed：主键按下。
+                let (_, shapes, _) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    vec![egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                let pressed = toolbar_button_surface(&shapes, center, label, tag);
+                assert_eq!(
+                    pressed.rect, inactive.rect,
+                    "{tag}/{label}: pressed 不得改变按钮几何"
+                );
+                assert_eq!(
+                    pressed.fill, theme.button_bg_pressed,
+                    "{tag}/{label}: pressed 表面应为 button_bg_pressed"
+                );
+                assert_ne!(
+                    pressed.fill, hovered.fill,
+                    "{tag}/{label}: pressed 表面必须与 hover 不同"
+                );
+                // 4) 松开：点击逻辑照常触发；随后（指针仍悬停）恢复 hover。
+                let (_, _, pending) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    vec![egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                if label == "定位" {
+                    assert!(
+                        pending.locate_ids.is_some(),
+                        "{tag}/{label}: 松开后应触发定位，实际 {:?}",
+                        pending.locate_ids
+                    );
+                } else {
+                    assert_eq!(
+                        pending.commands.len(),
+                        1,
+                        "{tag}/{label}: 松开后应触发队列命令，实际 {:?}",
+                        pending.commands
+                    );
+                }
+                let (_, after_shapes, _) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    Vec::new(),
+                );
+                let released = toolbar_button_surface(&after_shapes, center, label, tag);
+                assert_eq!(
+                    released.fill, theme.button_bg_hover,
+                    "{tag}/{label}: 松开后（仍悬停）应恢复 button_bg_hover"
+                );
+                // 5) 移出按钮：恢复常态。
+                let away = egui::pos2(center.x, size.y - 6.0);
+                let (_, shapes, _) = toolbar_frame(
+                    &ctx,
+                    &theme,
+                    &snapshot,
+                    &mut page,
+                    &mut state,
+                    size,
+                    vec![egui::Event::PointerMoved(away)],
+                );
+                let left = toolbar_button_surface(&shapes, center, label, tag);
+                assert_eq!(
+                    left.fill, theme.button_bg,
+                    "{tag}/{label}: 指针移出后应恢复 button_bg"
+                );
+            }
+        }
+    }
+
+    /// 「任务管理菜单」与 7 个操作按钮风格协调：同一 button_bg 表面 family / 圆角 / 无边框 /
+    /// 35 高，保留加宽按钮与菜单展开逻辑，hover/pressed 有明确反馈。
+    #[test]
+    fn queue_toolbar_menu_matches_operation_button_surfaces() {
+        let size = egui::vec2(SCENARIO_WIDTH, 120.0);
+        let snapshot = scenario_snapshot();
+        let label = "任务管理菜单";
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let ctx = harness_context(&theme);
+            let mut state = toolbar_app_state(&format!("menu-{tag}"));
+            let mut page = QueuePageState::default();
+            let (probes, shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                Vec::new(),
+            );
+            let center = toolbar_text_center(&probes, label);
+            let inactive = toolbar_button_surface(&shapes, center, label, tag);
+            assert_eq!(
+                inactive.fill, theme.button_bg,
+                "{tag}/{label}: 菜单按钮常态表面应与 7 按钮同为 button_bg"
+            );
+            assert_eq!(
+                inactive.corner_radius,
+                theme.corner_sm(),
+                "{tag}/{label}: 菜单按钮圆角应与 7 按钮同为 theme.corner_sm()"
+            );
+            assert_eq!(
+                inactive.stroke,
+                egui::Stroke::NONE,
+                "{tag}/{label}: 菜单按钮不应有边框"
+            );
+            assert!(
+                (inactive.rect.height() - 35.0).abs() <= 0.5,
+                "{tag}/{label}: 菜单按钮高度应保持 35，实际 {}",
+                inactive.rect.height()
+            );
+            assert!(
+                inactive.rect.width() > 60.0,
+                "{tag}/{label}: 任务管理菜单应保持加宽按钮，实际宽 {}",
+                inactive.rect.width()
+            );
+            // hover。
+            let (_, shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerMoved(center)],
+            );
+            let hovered = toolbar_button_surface(&shapes, center, label, tag);
+            assert_eq!(
+                hovered.rect, inactive.rect,
+                "{tag}/{label}: hover 不得改变菜单按钮几何"
+            );
+            assert_eq!(
+                hovered.fill, theme.button_bg_hover,
+                "{tag}/{label}: 菜单按钮 hover 表面应为 button_bg_hover"
+            );
+            // pressed。
+            let (_, shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let pressed = toolbar_button_surface(&shapes, center, label, tag);
+            assert_eq!(
+                pressed.fill, theme.button_bg_pressed,
+                "{tag}/{label}: 菜单按钮 pressed 表面应为 button_bg_pressed"
+            );
+            // 松开：照常展开任务管理菜单；随后（仍悬停）恢复 hover。
+            let _ = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let (after_probes, after_shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                Vec::new(),
+            );
+            assert!(
+                after_probes
+                    .iter()
+                    .any(|probe| probe.text == "添加文件到队列"),
+                "{tag}/{label}: 松开菜单按钮应照常展开任务管理菜单"
+            );
+            let released = toolbar_button_surface(&after_shapes, center, label, tag);
+            assert_eq!(
+                released.fill, theme.button_bg_hover,
+                "{tag}/{label}: 松开后（仍悬停）应恢复 button_bg_hover"
+            );
+            // 移出：恢复常态。
+            let away = egui::pos2(center.x, size.y - 6.0);
+            let (_, shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerMoved(away)],
+            );
+            let left = toolbar_button_surface(&shapes, center, label, tag);
+            assert_eq!(
+                left.fill, theme.button_bg,
+                "{tag}/{label}: 指针移出后应恢复 button_bg"
+            );
+        }
+    }
+
+    /// 7 个操作按钮点击后的命令/定位状态逻辑保持不变（真实指针松开发出命令）。
+    #[test]
+    fn queue_toolbar_clicks_still_trigger_commands_and_locate() {
+        let size = egui::vec2(SCENARIO_WIDTH, 120.0);
+        let theme = Theme::dark();
+        let snapshot = toolbar_snapshot();
+        let selected: Vec<String> = ["pending", "running", "paused", "done"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        for label in ["开始", "暂停", "恢复", "停止", "移除", "重置", "定位"] {
+            let ctx = harness_context(&theme);
+            let mut state = toolbar_app_state(&format!("click-{label}"));
+            let mut page = QueuePageState::default();
+            let (probes, shapes, _) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                Vec::new(),
+            );
+            let center = toolbar_text_center(&probes, label);
+            let surface = toolbar_button_surface(&shapes, center, label, "dark");
+            page.selected = selected.iter().cloned().collect();
+
+            let (_, _, pending) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerMoved(center)],
+            );
+            assert!(
+                pending.commands.is_empty() && pending.locate_ids.is_none(),
+                "{label}: 仅悬停不得触发动作"
+            );
+            let (_, _, pending) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                pending.commands.is_empty() && pending.locate_ids.is_none(),
+                "{label}: 仅按下（未松开）不得触发动作"
+            );
+            let (_, _, pending) = toolbar_frame(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut state,
+                size,
+                vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            if label == "定位" {
+                assert!(
+                    pending.commands.is_empty(),
+                    "定位不得产生队列命令：{:?}",
+                    pending.commands
+                );
+                assert_eq!(
+                    pending.locate_ids,
+                    Some(selected.clone()),
+                    "定位应携带全部选中任务 id（按任务顺序）"
+                );
+                assert_eq!(
+                    pending.locate_anchor,
+                    Some(surface.rect),
+                    "定位锚点应为被点击按钮的矩形"
+                );
+            } else {
+                let expected = expected_toolbar_command(label).expect("已知操作按钮");
+                assert_eq!(
+                    pending.commands,
+                    vec![expected],
+                    "{label}: 点击应触发对应命令，实际 {:?}",
+                    pending.commands
+                );
+                assert_eq!(pending.locate_ids, None, "{label}: 不应触发定位");
+            }
+        }
+    }
+
+    /// 表格帧（返回文本几何与待处理动作；供侧边空白框选/排序回归检查 pending）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame_pending(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Vec<TextProbe>, Pending) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut pending = Pending::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    render_table(ui, theme, snapshot, page, &mut pending, true);
+                });
+        });
+        apply_textures(textures, &output.textures_delta);
+        output.textures_delta.clear();
+        (text_probes(&output), pending)
+    }
+
+    /// 队列表选中高亮卡与表左缘之间的侧边空白（gutter）属于表体空白：
+    /// 左键单击清选、悬停不高亮行、右键不选行/不弹行菜单、拖动进入框选而非排序；
+    /// 行内（含列间隙）仍为行点击，表体空白拖动/右键/浮层等既有语义不变。
+    #[test]
+    fn queue_side_gutter_is_blank_while_card_and_gaps_still_click_rows() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState::default();
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let run = |page: &mut QueuePageState,
+                   textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+                   events: Vec<egui::Event>| {
+            harness_frame_pending(&ctx, &theme, &snapshot, page, textures, size, events)
+        };
+        for _ in 0..3 {
+            let _ = run(&mut page, &mut textures, Vec::new());
+        }
+        let rows = page.table_row_rects.clone();
+        let columns = page.table_column_rects.clone();
+        assert!(rows.len() >= 4, "场景应有 4 行");
+        assert_eq!(columns.len(), 8, "队列表应有 8 列");
+        let table_left = columns[0].left();
+        let gutter_x = (table_left + rows[1].left()) * 0.5;
+        assert!(
+            rows[1].left() - table_left >= 8.0,
+            "行高亮卡左缘与表左缘之间应存在侧边空白 gutter：table_left={table_left}, row_left={}",
+            rows[1].left()
+        );
+        let gutter = egui::pos2(gutter_x, rows[1].center().y);
+
+        // 1) 左键单击侧边空白：清选并清锚点（按下可进入框选，不再被当作行）。
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("done".to_owned());
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(gutter)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_press(gutter, egui::Modifiers::NONE)],
+        );
+        let band_started_in_gutter = page.band.is_some();
+        let _ = run(&mut page, &mut textures, vec![pointer_release(gutter)]);
+        assert!(
+            page.selected.is_empty(),
+            "点击选中行高亮卡左侧空白应清空全部选中，实际：{:?}",
+            page.selected
+        );
+        assert_eq!(page.anchor, None, "侧边空白清选应清除锚点");
+        assert!(page.band.is_none(), "侧边空白单击后不应残留框选状态");
+        assert!(
+            band_started_in_gutter,
+            "侧边空白按下应可按空白手势进入框选，而不是被当作行拖动"
+        );
+
+        // 2) 点击未选中行旁的侧边空白：同样清选，不得改选该行。
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("done".to_owned());
+        let unselected_gutter = egui::pos2(gutter_x, rows[0].center().y);
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(unselected_gutter)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_press(unselected_gutter, egui::Modifiers::NONE)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_release(unselected_gutter)],
+        );
+        assert!(
+            page.selected.is_empty(),
+            "点击未选中行旁的侧边空白应清空选中，不得改选该行，实际：{:?}",
+            page.selected
+        );
+        assert_eq!(page.anchor, None, "侧边空白清选应清除锚点");
+
+        // 3) 悬停侧边空白：不得把行标记为悬停（高亮卡之外是表体空白）。
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(gutter)],
+        );
+        assert_eq!(page.hovered_task, None, "悬停高亮卡左侧空白不应高亮任务行");
+
+        // 4) 行内（高亮卡中心）点击仍选中该行。
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("done".to_owned());
+        let card = rows[3].center();
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(card)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_press(card, egui::Modifiers::NONE)],
+        );
+        let _ = run(&mut page, &mut textures, vec![pointer_release(card)]);
+        assert_eq!(
+            page.selected,
+            set(&["done"]),
+            "点击高亮卡内仍应选中该行（行点击优先）"
+        );
+        assert_eq!(page.anchor.as_deref(), Some("done"), "行点击应设置锚点");
+
+        // 5) 行内列间隙（同一高亮卡内）点击仍为行点击，不得按空白清选。
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("done".to_owned());
+        let gap = egui::pos2(
+            (columns[1].right() + columns[2].left()) * 0.5,
+            rows[2].center().y,
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(gap)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_press(gap, egui::Modifiers::NONE)],
+        );
+        let _ = run(&mut page, &mut textures, vec![pointer_release(gap)]);
+        assert_eq!(
+            page.selected,
+            set(&["paused"]),
+            "高亮卡内列间隙仍是行点击（选中所在行，不清选）"
+        );
+        assert_eq!(
+            page.anchor.as_deref(),
+            Some("paused"),
+            "行内列间隙点击应设置锚点"
+        );
+
+        // 6) 侧边空白右键：不改选中、不打开行上下文菜单。
+        page.selected = set(&["running", "done"]);
+        page.anchor = Some("done".to_owned());
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(unselected_gutter)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: unselected_gutter,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerButton {
+                pos: unselected_gutter,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (probes, _) = run(&mut page, &mut textures, Vec::new());
+        assert_eq!(
+            page.selected,
+            set(&["running", "done"]),
+            "右键侧边空白不得改变选中（不得改选行，也不得清选）"
+        );
+        assert_eq!(
+            page.anchor.as_deref(),
+            Some("done"),
+            "右键侧边空白不得改变锚点"
+        );
+        assert!(
+            !probes.iter().any(|probe| probe.text == "打开任务日志"),
+            "右键侧边空白不得弹出所在行的上下文菜单"
+        );
+
+        // 7) 从侧边空白按下拖入行区：进入框选并选中相交行，不得触发行排序拖动/重排。
+        page.selected.clear();
+        page.anchor = None;
+        let drag_start = egui::pos2(gutter_x, rows[0].center().y);
+        let drag_end = egui::pos2(rows[2].left() + 40.0, rows[2].center().y);
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(drag_start)],
+        );
+        let _ = run(
+            &mut page,
+            &mut textures,
+            vec![pointer_press(drag_start, egui::Modifiers::NONE)],
+        );
+        assert!(page.band.is_some(), "侧边空白按下应进入框选状态");
+        assert!(
+            page.dragging.is_none(),
+            "侧边空白按下不得开始行排序拖动，实际：{:?}",
+            page.dragging
+        );
+        let (_, pending_move) = run(
+            &mut page,
+            &mut textures,
+            vec![egui::Event::PointerMoved(drag_end)],
+        );
+        assert!(
+            page.band.as_ref().is_some_and(|band| band.moved),
+            "侧边空白拖动应超过阈值进入框选位移"
+        );
+        assert!(
+            pending_move
+                .commands
+                .iter()
+                .all(|command| !matches!(command, QueueUiCommand::ReorderAll(_))),
+            "侧边空白拖动过程中不得触发行重排：{:?}",
+            pending_move.commands
+        );
+        let (_, pending_release) = run(&mut page, &mut textures, vec![pointer_release(drag_end)]);
+        assert!(page.band.is_none(), "释放后框选状态应结束");
+        assert!(page.dragging.is_none(), "侧边空白拖动释放后不得残留行拖动");
+        assert_eq!(
+            page.selected,
+            set(&["pending", "running", "paused"]),
+            "从侧边空白拖入行区应框选与矩形相交的行"
+        );
+        assert!(
+            pending_release
+                .commands
+                .iter()
+                .all(|command| !matches!(command, QueueUiCommand::ReorderAll(_))),
+            "侧边空白拖动释放不得触发行重排：{:?}",
+            pending_release.commands
+        );
     }
 }

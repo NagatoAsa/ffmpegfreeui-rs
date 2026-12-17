@@ -400,12 +400,17 @@ struct PrepareTableOutcome {
 }
 
 /// 准备文件表格（本页局部实现；列宽/表头/内边距对齐 3FUI，行为对齐通用表格）。
+///
+/// 调用方若在表格外另有可见的表壳侧内边距（真实页面为 `TABLE_SIDE_PADDING`），
+/// 通过 `outer_side_padding` 传入宽度，使高亮卡与表壳边缘之间的窄条也计入
+/// 表体空白清选区；直接调用且无外侧留白时传 `0.0`。
 fn prepare_table(
     ui: &mut egui::Ui,
     theme: &Theme,
     files: &[PreparedFile],
     selected: Option<usize>,
     height: f32,
+    outer_side_padding: f32,
 ) -> PrepareTableOutcome {
     let mut outcome = PrepareTableOutcome::default();
     let mut focused_row: Option<usize> = None;
@@ -529,6 +534,7 @@ fn prepare_table(
 
         // LakeUI UltraDetailListView 没有交替行属性（内部规格：无斑马纹），保持纯表面色。
         let table_layer = ui.layer_id();
+        let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
         let mut builder = TableBuilder::new(ui)
             .id_salt("prepare-files")
             .sense(egui::Sense::click_and_drag())
@@ -570,7 +576,7 @@ fn prepare_table(
             }
         });
 
-        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(files.len().min(256));
+        let mut row_item_rects: Vec<egui::Rect> = Vec::with_capacity(files.len().min(256));
         let body_output = table.body(|mut body| {
             let body_viewport = body.max_rect();
             let row_painter = body
@@ -682,10 +688,21 @@ fn prepare_table(
                     });
                 });
                 let response = row.response();
+                // 指针在行纵向带内、但不在行项目带（高亮卡）横向范围内时属于表体空白
+                // （表壳左侧内边距、表外 halo、右侧滚动槽），不抢行点击/悬停。
+                let pointer_on_side_blank = pointer_pos.is_some_and(|pos| {
+                    row_rect.is_positive()
+                        && row_rect.y_range().contains(pos.y)
+                        && !row_rect.contains(pos)
+                });
+                let row_clicked = response.clicked() && !pointer_on_side_blank;
+                let row_double_clicked = response.double_clicked() && !pointer_on_side_blank;
                 if row_rect.is_positive() {
-                    row_rects.push(row_rect);
+                    // 本表高亮卡即整行项目带（无行内侧边 gutter）；表壳左侧内边距
+                    // 在 TableBuilder 之外，由下方扩出的表体空白矩形覆盖。
+                    row_item_rects.push(row_rect);
                     let is_selected = selected == Some(index);
-                    let is_hovered = response.hovered();
+                    let is_hovered = response.hovered() && !pointer_on_side_blank;
                     if is_selected || is_hovered {
                         let fill = if is_selected {
                             theme.list_surface_row_selected
@@ -705,7 +722,7 @@ fn prepare_table(
                 #[cfg(test)]
                 table_interaction_probe::record_row(index, &response);
                 // 鼠标点击行 → 焦点落到该行，鼠标/键盘状态一致。
-                if response.clicked() || response.double_clicked() {
+                if row_clicked || row_double_clicked {
                     response.request_focus();
                 }
                 if kb.pending_focus == Some(index) {
@@ -720,26 +737,35 @@ fn prepare_table(
                     Some((first, last)) => (first.min(index), last.max(index)),
                     None => (index, index),
                 });
-                if response.double_clicked() {
+                if row_double_clicked {
                     outcome.double_clicked = Some(index);
-                } else if response.clicked() {
+                } else if row_clicked {
                     outcome.clicked = Some(index);
                 }
             });
         });
+        // 表体空白区：内容右缘止于滚动槽左侧；左侧在无外侧留白时与既有行为一致
+        // （交集于表体内），有表壳内边距时把高亮卡与表壳边缘之间的窄条纳入。
+        let outer_side_padding = outer_side_padding.max(0.0);
+        let blank_left = if outer_side_padding > 0.0 {
+            header_origin.x - outer_side_padding
+        } else {
+            header_origin.x.max(body_output.inner_rect.left())
+        };
+        let blank_right = (header_origin.x + content_width)
+            .min(body_output.inner_rect.right())
+            .max(blank_left);
+        let body_blank_rect = egui::Rect::from_min_max(
+            egui::pos2(blank_left, body_output.inner_rect.top()),
+            egui::pos2(blank_right, body_output.inner_rect.bottom()),
+        );
         if outcome.clicked.is_none()
             && outcome.double_clicked.is_none()
             && widgets::body_blank_primary_clicked(
                 &ctx,
                 table_layer,
-                body_output.inner_rect.intersect(egui::Rect::from_min_max(
-                    egui::pos2(header_origin.x, body_output.inner_rect.top()),
-                    egui::pos2(
-                        header_origin.x + content_width,
-                        body_output.inner_rect.bottom(),
-                    ),
-                )),
-                &row_rects,
+                body_blank_rect,
+                &row_item_rects,
             )
         {
             outcome.background_clicked = true;
@@ -924,6 +950,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         &state.prepared_files,
                         state.prepared_selected,
                         table_height,
+                        TABLE_SIDE_PADDING,
                     );
                 });
         });
@@ -1561,7 +1588,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_max_width(960.0);
                 ui.set_max_height(height);
-                let _ = prepare_table(ui, theme, files, None, height);
+                let _ = prepare_table(ui, theme, files, None, height, 0.0);
             });
             output.textures_delta.clear();
             table_interaction_probe::take()
@@ -2161,7 +2188,7 @@ mod tests {
         for _ in 0..3 {
             cell_padding_probe::reset();
             let mut output = ctx.run_ui(input.clone(), |ui| {
-                let _ = prepare_table(ui, &theme, &files, None, 240.0);
+                let _ = prepare_table(ui, &theme, &files, None, 240.0, 0.0);
             });
             // 测试不渲染到屏幕：丢弃纹理增量，避免 egui 报「TexturesDelta 未应用」。
             output.textures_delta.clear();
@@ -2714,7 +2741,14 @@ mod tests {
                                 })
                                 .show(ui, |ui| {
                                     ui.set_height(250.0);
-                                    let _ = prepare_table(ui, &theme, &files, selected, 250.0);
+                                    let _ = prepare_table(
+                                        ui,
+                                        &theme,
+                                        &files,
+                                        selected,
+                                        250.0,
+                                        TABLE_SIDE_PADDING,
+                                    );
                                 });
                         });
                 });
@@ -2911,6 +2945,76 @@ mod tests {
             release.outcome.clicked,
             Some(1),
             "点击准备页第 1 行应仍报告行点击：{:?}",
+            release.outcome
+        );
+        assert!(
+            !release.outcome.background_clicked,
+            "行点击同帧不得触发背景清选"
+        );
+        assert_eq!(harness.state.prepared_selected, Some(1));
+    }
+
+    #[test]
+    fn prepare_side_gutter_between_highlight_card_and_shell_edge_clears_selection() {
+        let mut harness = RenderHarness::new(test_prepared_files(2));
+        let base = harness.warm(4);
+        let first_cell = cell_at(&base, 0, 0);
+        let card_left = first_cell.cell_rect.left();
+        let shell_left = card_left - TABLE_SIDE_PADDING;
+        let side_gutter = egui::pos2(
+            shell_left + TABLE_SIDE_PADDING * 0.5,
+            first_cell.cell_rect.center().y,
+        );
+        assert!(
+            side_gutter.x > shell_left && side_gutter.x < card_left,
+            "对照点应落在列表壳左缘与高亮卡左缘之间：side={side_gutter:?} shell_left={shell_left} card_left={card_left}"
+        );
+        assert!(
+            !first_cell.label_rect.contains(side_gutter),
+            "侧边空白对照点不得落在行内 Label 上：label={:?}",
+            first_cell.label_rect
+        );
+
+        // 1) 高亮卡与列表壳左缘之间的窄侧条：属于表体空白，左键单击清选。
+        harness.state.prepared_selected = Some(0);
+        let _ = harness.click_at(side_gutter);
+        assert_eq!(
+            harness.state.prepared_selected, None,
+            "点击准备页高亮卡与列表壳左缘之间的侧边空白应清除选中"
+        );
+
+        // 2) 同列的表头侧边空白：不清选。
+        harness.state.prepared_selected = Some(0);
+        let header_side = egui::pos2(
+            side_gutter.x,
+            row_bounds(&base, 0).top() - harness.state.theme.table_header_height * 0.5,
+        );
+        let _ = harness.click_at(header_side);
+        assert_eq!(
+            harness.state.prepared_selected,
+            Some(0),
+            "点击准备页表头侧边不得清除选中"
+        );
+
+        // 3) 侧边空白处拖动不得当作点击清选。
+        harness.state.prepared_selected = Some(0);
+        let drag_end = side_gutter + egui::vec2(24.0, 0.0);
+        let _ = harness.frame(vec![egui::Event::PointerMoved(side_gutter)]);
+        let _ = harness.frame(vec![primary_button_event(side_gutter, true)]);
+        let _ = harness.frame(vec![egui::Event::PointerMoved(drag_end)]);
+        let _ = harness.frame(vec![primary_button_event(drag_end, false)]);
+        assert_eq!(
+            harness.state.prepared_selected,
+            Some(0),
+            "在准备页侧边空白拖动不得触发清选"
+        );
+
+        // 4) 行内容点击仍报告行点击并优先。
+        let release = harness.click_at(row_bounds(&base, 1).center());
+        assert_eq!(
+            release.outcome.clicked,
+            Some(1),
+            "行点击必须保留并优先于空白清选：{:?}",
             release.outcome
         );
         assert!(

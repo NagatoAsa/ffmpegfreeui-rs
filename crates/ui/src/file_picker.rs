@@ -708,7 +708,9 @@ impl FilePicker {
                     let table_area = ui.available_rect_before_wrap();
                     let row_side_inset = ui.spacing().scroll.allocated_width().max(0.0);
                     let table_layer = ui.layer_id();
-                    let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(entries.len().min(256));
+                    let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
+                    let mut row_item_rects: Vec<egui::Rect> =
+                        Vec::with_capacity(entries.len().min(256));
                     // 行高亮由本表自绘为与准备/队列/共享表一致的内缩圆角卡；关闭
                     // egui_extras 逐列铺出的零圆角整行悬停/选中底色。
                     {
@@ -834,41 +836,44 @@ impl FilePicker {
                                 );
                             });
                             let response = row.response();
-                            if row_rect.is_positive() {
-                                row_rects.push(row_rect);
-                                let is_selected = selected.contains(&entry.path);
-                                let is_hovered = response.hovered();
-                                if is_selected || is_hovered {
-                                    let card_left = row_rect.left() + row_side_inset;
-                                    let card_right =
-                                        (table_area.right() - row_side_inset).max(card_left);
-                                    let card = egui::Rect::from_min_max(
-                                        egui::pos2(card_left, row_rect.top()),
-                                        egui::pos2(card_right, row_rect.bottom()),
-                                    );
-                                    let fill = if is_selected {
-                                        theme.list_surface_row_selected
-                                    } else {
-                                        theme.list_surface_row_hover
-                                    };
-                                    row_painter.set(
-                                        highlight_slot,
-                                        egui::Shape::rect_filled(
-                                            card,
-                                            egui::CornerRadius::same(theme.table_row_radius),
-                                            fill,
-                                        ),
-                                    );
-                                }
+                            let card = widgets::row_item_rect(
+                                row_rect,
+                                row_side_inset,
+                                table_area.right(),
+                            );
+                            if card.is_positive() {
+                                row_item_rects.push(card);
                             }
-                            if response.double_clicked() {
-                                double_clicked = Some(index);
-                            } else if response.clicked() {
-                                clicked = Some((
-                                    index,
-                                    modifiers.ctrl || modifiers.command,
-                                    modifiers.shift,
-                                ));
+                            let pointer_on_side_blank = pointer_pos.is_some_and(|pos| {
+                                row_rect.y_range().contains(pos.y) && !card.contains(pos)
+                            });
+                            let is_selected = selected.contains(&entry.path);
+                            let is_hovered = response.hovered() && !pointer_on_side_blank;
+                            if row_rect.is_positive() && (is_selected || is_hovered) {
+                                let fill = if is_selected {
+                                    theme.list_surface_row_selected
+                                } else {
+                                    theme.list_surface_row_hover
+                                };
+                                row_painter.set(
+                                    highlight_slot,
+                                    egui::Shape::rect_filled(
+                                        card,
+                                        egui::CornerRadius::same(theme.table_row_radius),
+                                        fill,
+                                    ),
+                                );
+                            }
+                            if !pointer_on_side_blank {
+                                if response.double_clicked() {
+                                    double_clicked = Some(index);
+                                } else if response.clicked() {
+                                    clicked = Some((
+                                        index,
+                                        modifiers.ctrl || modifiers.command,
+                                        modifiers.shift,
+                                    ));
+                                }
                             }
                         });
                     });
@@ -884,7 +889,7 @@ impl FilePicker {
                                     body_output.inner_rect.bottom(),
                                 ),
                             )),
-                            &row_rects,
+                            &row_item_rects,
                         );
                     ui.set_style(saved_style);
                 }
@@ -1879,6 +1884,33 @@ mod tests {
             picker.selected_count(),
             0,
             "点击文件选择表项目区空白应清空选中"
+        );
+
+        // 1b) 高亮卡左缘与表格左缘之间的窄侧条：属于表体空白，左键单击清选。
+        picker.select(0, SelectModifiers::NONE);
+        // 选中后详情区尺寸变化会让居中窗口重新定位；先等布局稳定再取当前高亮卡。
+        let _ = run(&mut picker, Vec::new());
+        let (shapes, _) = run(&mut picker, Vec::new());
+        let gutter_card = shapes
+            .iter()
+            .find(|shape| {
+                shape.fill == theme.list_surface_row_selected
+                    && shape.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && shape.rect.width() > 200.0
+                    && shape.rect.height() > 20.0
+            })
+            .map(|shape| shape.rect)
+            .expect("应找到当前选中行高亮卡以推算左侧窄条");
+        let left_gutter = egui::pos2(gutter_card.left() - reserve * 0.5, gutter_card.center().y);
+        assert!(
+            left_gutter.x > table_left && left_gutter.x < gutter_card.left(),
+            "对照点应落在表格左缘与高亮卡左缘之间：gutter={left_gutter:?} table_left={table_left} card={gutter_card:?}"
+        );
+        click(&mut picker, left_gutter);
+        assert_eq!(
+            picker.selected_count(),
+            0,
+            "点击文件选择表高亮卡与表格左缘之间的侧边空白应清空选中"
         );
 
         // 2) 表头点击：不清选。

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::Sender;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::preset::overview::{overview_text, render_overview};
-use ffmpegfreeui_rs_core::queue::log::{LogCategory, LogEntry};
+use ffmpegfreeui_rs_core::queue::log::{LatestProgress, LogCategory, LogEntry};
 use ffmpegfreeui_rs_core::queue::progress::{Progress, format_compact_time, format_size};
 use ffmpegfreeui_rs_core::queue::{QueueEvent, TaskState, TaskSummary};
 use ffmpegfreeui_rs_core::settings::Settings;
@@ -86,7 +86,8 @@ impl BridgeState {
 #[derive(Default)]
 struct TaskLogCache {
     entries: VecDeque<QueueLogEntryUi>,
-    /// 最近一条可展示的原始进度日志（`LogCategory::Progress`）。
+    /// 最近一条可展示的原始进度行（来自 `entries` 中的 `LogCategory::Progress` 条目，
+    /// 或引擎独立于进度日志保留设置维护的 `TaskLog.latest_progress`）。
     ///
     /// 与 `entries` 分开保存：ffmpeg 可能在进度行之后继续输出 metadata/普通信息，
     /// 或桥的保留行数上限把旧进度行裁掉；队列卡片底行仍应显示最近一条原始进度。
@@ -166,10 +167,19 @@ impl UiQueueBridge {
                 version,
                 structure_version,
                 reset,
+                latest_progress,
             } => {
                 let cap = self.log_keep.load(Ordering::Relaxed);
                 let cache = state.logs.entry(id.as_str().to_owned()).or_default();
-                apply_log_event(cache, entries, *version, *structure_version, *reset, cap);
+                apply_log_event(
+                    cache,
+                    entries,
+                    latest_progress.as_ref(),
+                    *version,
+                    *structure_version,
+                    *reset,
+                    cap,
+                );
             }
             QueueEvent::TaskProgress { id, progress } => {
                 // 引擎的共享快照只在结构/状态变化时更新；进度事件必须在此缓存，
@@ -794,10 +804,14 @@ fn task_state_ui(state: TaskState) -> QueueTaskState {
     }
 }
 
-/// 合并一次 `TaskLog` 事件（：结构版本变化时清空重建；上限跟随 `log_keep`）。
+/// 合并一次 `TaskLog` 事件（结构版本变化时清空重建；上限跟随 `log_keep`）。
+///
+/// `latest_progress` 是引擎独立于「进度日志保留」设置维护的最近一条完整原始进度行：
+/// 即使进度日志关闭/被裁剪（`entries` 中没有进度条目），它仍会更新队列卡片底行。
 fn apply_log_event(
     cache: &mut TaskLogCache,
     entries: &[LogEntry],
+    latest_progress: Option<&LatestProgress>,
     version: u64,
     structure_version: u64,
     reset: bool,
@@ -814,6 +828,11 @@ fn apply_log_event(
         }
         cache.entries.push_back(entry);
     }
+    // 引擎的独立进度记录优先：`reset`/结构变化清空后若事件仍携带进度则恢复底行
+    // （例如运行中把「进度日志保留」改为关闭）；普通输出事件不会清除已有进度。
+    if let Some(progress) = latest_progress {
+        cache.last_progress = Some(latest_progress_ui(progress));
+    }
     if cap > 0 {
         while cache.entries.len() > cap {
             cache.entries.pop_front();
@@ -821,6 +840,17 @@ fn apply_log_event(
     }
     cache.version = version;
     cache.structure_version = structure_version;
+}
+
+/// 引擎独立进度记录 → 日志窗口/卡片底行条目（始终为进度级别，非错误）。
+fn latest_progress_ui(progress: &LatestProgress) -> QueueLogEntryUi {
+    QueueLogEntryUi {
+        time_text: format_log_time(progress.time),
+        stage: progress.stage.clone(),
+        text: progress.text.replace(['\r', '\n'], " "),
+        level: QueueLogLevel::Progress,
+        is_error: false,
+    }
 }
 
 fn log_entry_ui(entry: &LogEntry) -> QueueLogEntryUi {
@@ -988,6 +1018,15 @@ mod tests {
         entry_with_category(seq, text, LogCategory::Progress)
     }
 
+    fn latest_progress(seq: u64, text: &str) -> LatestProgress {
+        LatestProgress {
+            seq,
+            time: SystemTime::now(),
+            stage: String::new(),
+            text: text.to_owned(),
+        }
+    }
+
     /// 结构版本变化（清空/裁剪）时桥清空缓存并用全量条目重建；上限跟随 log_keep。
     #[test]
     fn bridge_log_cache_resets_on_structure_change_and_respects_cap() {
@@ -995,18 +1034,20 @@ mod tests {
         apply_log_event(
             &mut cache,
             &[log_entry(1, "a"), log_entry(2, "b")],
+            None,
             2,
             1,
             true,
             0,
         );
         assert_eq!(cache.entries.len(), 2);
-        apply_log_event(&mut cache, &[log_entry(3, "c")], 3, 1, false, 0);
+        apply_log_event(&mut cache, &[log_entry(3, "c")], None, 3, 1, false, 0);
         assert_eq!(cache.entries.len(), 3);
         // 裁剪（结构版本 +1）→ 全量重建，旧条目不能残留。
         apply_log_event(
             &mut cache,
             &[log_entry(3, "c"), log_entry(4, "d")],
+            None,
             4,
             2,
             true,
@@ -1024,6 +1065,7 @@ mod tests {
         apply_log_event(
             &mut cache,
             &[log_entry(5, "e"), log_entry(6, "f")],
+            None,
             6,
             2,
             false,
@@ -1067,14 +1109,14 @@ mod tests {
         state.request_log("task-a");
         state.request_log("task-b");
         let mut cache_a = TaskLogCache::default();
-        apply_log_event(&mut cache_a, &[log_entry(1, "a-log")], 3, 1, true, 0);
+        apply_log_event(&mut cache_a, &[log_entry(1, "a-log")], None, 3, 1, true, 0);
         let mut cache_b = TaskLogCache::default();
-        apply_log_event(&mut cache_b, &[log_entry(1, "b-log")], 2, 1, true, 0);
+        apply_log_event(&mut cache_b, &[log_entry(1, "b-log")], None, 2, 1, true, 0);
         state.logs.insert("task-a".to_owned(), cache_a);
         state.logs.insert("task-b".to_owned(), cache_b);
         // task-c 有缓存但未请求：不进入快照（避免为未打开 Tab 复制日志）。
         let mut cache_c = TaskLogCache::default();
-        apply_log_event(&mut cache_c, &[log_entry(1, "c-log")], 1, 1, true, 0);
+        apply_log_event(&mut cache_c, &[log_entry(1, "c-log")], None, 1, 1, true, 0);
         state.logs.insert("task-c".to_owned(), cache_c);
         let summaries = vec![
             summary_for_id("task-a", TaskState::Running),
@@ -1350,7 +1392,7 @@ mod tests {
     #[test]
     fn bottom_log_progress_text_and_elapsed_formats() {
         let mut cache = TaskLogCache::default();
-        apply_log_event(&mut cache, &[log_entry(1, "frame= 1")], 1, 1, true, 0);
+        apply_log_event(&mut cache, &[log_entry(1, "frame= 1")], None, 1, 1, true, 0);
         for state in [TaskState::Running, TaskState::Paused, TaskState::Error] {
             let summary = summary_for(state);
             let (latest, _) = latest_log_for(&summary, Some(&cache));
@@ -1393,6 +1435,7 @@ mod tests {
         apply_log_event(
             &mut cache,
             &[progress_entry(1, ISSUE_PROGRESS), log_entry(2, HANDLER)],
+            None,
             2,
             1,
             true,
@@ -1444,6 +1487,7 @@ mod tests {
                 log_entry(1, HANDLER),
                 entry_with_category(2, "[ffmpegfreeui-rs] 正在启动", LogCategory::System),
             ],
+            None,
             2,
             1,
             true,
@@ -1475,6 +1519,7 @@ mod tests {
                 progress_entry(1, FIRST),
                 log_entry(2, "handler_name    :SoundHandler"),
             ],
+            None,
             2,
             1,
             true,
@@ -1484,6 +1529,7 @@ mod tests {
         apply_log_event(
             &mut cache,
             &[log_entry(3, "handler_name    :VideoHandler")],
+            None,
             3,
             1,
             false,
@@ -1502,6 +1548,7 @@ mod tests {
                 progress_entry(4, SECOND),
                 log_entry(5, "handler_name    :SoundHandler"),
             ],
+            None,
             5,
             1,
             false,
@@ -1529,6 +1576,7 @@ mod tests {
                 progress_entry(3, "frame= 120 fps=25 q=28.0 time=00:00:01.20 speed=1.0x"),
                 log_entry(4, "handler_name    :SoundHandler"),
             ],
+            None,
             4,
             1,
             true,
@@ -1551,6 +1599,7 @@ mod tests {
                 progress_entry(1, PROGRESS),
                 log_entry(2, "handler_name    :SoundHandler"),
             ],
+            None,
             2,
             1,
             true,
@@ -1580,6 +1629,7 @@ mod tests {
                 "[ffmpegfreeui-rs] 开始阶段：编码",
                 LogCategory::System,
             )],
+            None,
             3,
             2,
             true,
@@ -1591,14 +1641,288 @@ mod tests {
             (Some("[ffmpegfreeui-rs] 开始阶段：编码".to_owned()), false),
             "新运行尚无进度时回退到最新系统日志"
         );
-        apply_log_event(&mut cache, &[progress_entry(4, PROGRESS)], 4, 2, false, 0);
-        apply_log_event(&mut cache, &[log_entry(5, "fresh output")], 5, 3, false, 0);
+        apply_log_event(
+            &mut cache,
+            &[progress_entry(4, PROGRESS)],
+            None,
+            4,
+            2,
+            false,
+            0,
+        );
+        apply_log_event(
+            &mut cache,
+            &[log_entry(5, "fresh output")],
+            None,
+            5,
+            3,
+            false,
+            0,
+        );
         assert!(cache.last_progress.is_none());
         assert_eq!(
             latest_log_for(&summary_for(TaskState::Paused), Some(&cache)),
             (Some("fresh output".to_owned()), false),
             "结构版本变化清空后不得沿用旧缓存进度"
         );
+    }
+
+    /// Issue #10：进度日志保留关闭时 `entries` 中没有 Progress 条目，引擎通过
+    /// `TaskLog.latest_progress` 送达的最近进度仍必须成为运行中/已暂停任务底行；
+    /// 后续普通输出与新进度按预期更新，终态/未处理不显示底行。
+    #[test]
+    fn bottom_log_uses_engine_latest_progress_when_progress_logs_disabled() {
+        const ISSUE_PROGRESS: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
+        const HANDLER: &str = "handler_name    :SoundHandler";
+        const NEXT_PROGRESS: &str = "frame= 900 fps= 600 q=95.0 size= 1024KiB time=00:00:15.00 bitrate= 812.4kbits/s speed=11.25x elapsed=0:00:01.30";
+        let mut cache = TaskLogCache::default();
+        // progress_log_keep=0：日志条目里只有 handler_name 普通输出，没有 Progress 条目。
+        apply_log_event(
+            &mut cache,
+            &[log_entry(1, HANDLER)],
+            Some(&latest_progress(1, ISSUE_PROGRESS)),
+            1,
+            1,
+            true,
+            0,
+        );
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|entry| entry.level != QueueLogLevel::Progress),
+            "进度日志保留关闭时日志条目不得包含进度行"
+        );
+        for state in [TaskState::Running, TaskState::Paused] {
+            assert_eq!(
+                latest_log_for(&summary_for(state), Some(&cache)),
+                (Some(ISSUE_PROGRESS.to_owned()), false),
+                "状态 {state:?} 底行应使用引擎独立记录的最近进度"
+            );
+        }
+        // 后续普通输出（事件不带进度）不覆盖；事件带同一最近进度也不改变结果。
+        apply_log_event(
+            &mut cache,
+            &[log_entry(2, "metadata : VideoHandler")],
+            None,
+            2,
+            1,
+            false,
+            0,
+        );
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(ISSUE_PROGRESS.to_owned()), false),
+            "后续 handler_name/metadata 输出不得覆盖底行进度"
+        );
+        apply_log_event(
+            &mut cache,
+            &[log_entry(3, HANDLER)],
+            Some(&latest_progress(1, ISSUE_PROGRESS)),
+            3,
+            1,
+            false,
+            0,
+        );
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(ISSUE_PROGRESS.to_owned()), false)
+        );
+        // 新进度事件（entries 为空、版本不变）更新底行。
+        apply_log_event(
+            &mut cache,
+            &[],
+            Some(&latest_progress(2, NEXT_PROGRESS)),
+            3,
+            1,
+            false,
+            0,
+        );
+        for state in [TaskState::Running, TaskState::Paused] {
+            assert_eq!(
+                latest_log_for(&summary_for(state), Some(&cache)),
+                (Some(NEXT_PROGRESS.to_owned()), false),
+                "状态 {state:?} 底行应跟随最新进度"
+            );
+        }
+        // 未处理/已完成/已停止不显示底行（即使最近进度仍在缓存中）。
+        for state in [TaskState::Pending, TaskState::Completed, TaskState::Stopped] {
+            assert_eq!(
+                latest_log_for(&summary_for(state), Some(&cache)),
+                (None, false),
+                "状态 {state:?} 不显示底行日志"
+            );
+        }
+    }
+
+    /// 进度条目被日志上限裁掉、运行中把「进度日志保留」改为关闭（结构版本变化 + reset）
+    /// 都不得清掉最近进度；事件携带的最近进度会恢复底行。
+    #[test]
+    fn bottom_log_keeps_engine_latest_progress_across_trim_and_setting_disable() {
+        const PROGRESS: &str =
+            "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 speed=9.72x";
+        let mut cache = TaskLogCache::default();
+        // 保留行数 1：进度条目被桥的 log_keep 上限裁掉，仅剩 handler_name。
+        apply_log_event(
+            &mut cache,
+            &[
+                progress_entry(1, PROGRESS),
+                log_entry(2, "handler_name    :SoundHandler"),
+            ],
+            Some(&latest_progress(1, PROGRESS)),
+            2,
+            1,
+            true,
+            1,
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(PROGRESS.to_owned()), false)
+        );
+        // 设置改为 progress_log_keep=0：引擎裁剪已有进度条目并发送 reset 全量重建，
+        // 事件携带的最近进度让底行继续可用。
+        apply_log_event(
+            &mut cache,
+            &[log_entry(2, "handler_name    :SoundHandler")],
+            Some(&latest_progress(1, PROGRESS)),
+            3,
+            2,
+            true,
+            1,
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].level, QueueLogLevel::Output);
+        for state in [TaskState::Running, TaskState::Paused] {
+            assert_eq!(
+                latest_log_for(&summary_for(state), Some(&cache)),
+                (Some(PROGRESS.to_owned()), false),
+                "状态 {state:?} 关闭/裁剪进度日志后底行仍显示最近进度"
+            );
+        }
+    }
+
+    /// 重置/重跑：reset（含结构版本变化）且事件不带进度时清掉旧进度；新运行先回退到
+    /// 最新系统日志，新进度到达后只显示新进度。
+    #[test]
+    fn bottom_log_resets_engine_latest_progress_on_reset_and_new_run() {
+        const OLD_PROGRESS: &str =
+            "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 speed=9.72x";
+        const NEW_PROGRESS: &str = "frame= 5 fps=25 q=28.0 size= 10KiB time=00:00:00.20 speed=1.0x";
+        let mut cache = TaskLogCache::default();
+        apply_log_event(
+            &mut cache,
+            &[log_entry(1, "handler_name    :SoundHandler")],
+            Some(&latest_progress(1, OLD_PROGRESS)),
+            1,
+            1,
+            true,
+            0,
+        );
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(OLD_PROGRESS.to_owned()), false)
+        );
+        // 重置/重跑清空：事件不带进度，旧进度不得沿用。
+        apply_log_event(&mut cache, &[], None, 2, 2, true, 0);
+        assert!(cache.last_progress.is_none(), "重置后不得沿用旧进度");
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (None, false)
+        );
+        // 新运行尚无进度：回退到最新系统日志。
+        apply_log_event(
+            &mut cache,
+            &[entry_with_category(
+                1,
+                "[ffmpegfreeui-rs] 任务开始：重跑",
+                LogCategory::System,
+            )],
+            None,
+            3,
+            2,
+            false,
+            0,
+        );
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some("[ffmpegfreeui-rs] 任务开始：重跑".to_owned()), false),
+            "新运行尚无进度时回退到最新日志"
+        );
+        // 新进度只显示新值，不混入旧进度。
+        apply_log_event(
+            &mut cache,
+            &[],
+            Some(&latest_progress(2, NEW_PROGRESS)),
+            3,
+            2,
+            false,
+            0,
+        );
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(NEW_PROGRESS.to_owned()), false)
+        );
+        // 结构版本变化（裁剪/重建）且事件不带进度同样清掉旧进度。
+        apply_log_event(
+            &mut cache,
+            &[log_entry(2, "fresh output")],
+            None,
+            4,
+            3,
+            false,
+            0,
+        );
+        assert!(cache.last_progress.is_none());
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Paused), Some(&cache)),
+            (Some("fresh output".to_owned()), false),
+            "结构版本变化清空后不得沿用旧进度"
+        );
+    }
+
+    /// 错误态仍优先错误日志：即使最近进度由引擎独立记录（不在日志条目中），
+    /// 错误状态也不显示进度；运行/暂停仍显示进度。
+    #[test]
+    fn bottom_log_error_prioritizes_error_over_engine_latest_progress() {
+        const PROGRESS: &str = "frame= 557 fps=542 q=97.0 time=00:00:09.99 speed=9.72x";
+        const NEXT_PROGRESS: &str = "frame= 600 fps=600 q=97.0 time=00:00:10.00 speed=9.72x";
+        const ERROR_TEXT: &str = "Conversion failed: Invalid argument";
+        let mut cache = TaskLogCache::default();
+        apply_log_event(
+            &mut cache,
+            &[
+                progress_entry(1, PROGRESS),
+                entry_with_category(2, ERROR_TEXT, LogCategory::Error),
+                log_entry(3, "handler_name    :SoundHandler"),
+            ],
+            Some(&latest_progress(1, PROGRESS)),
+            3,
+            1,
+            true,
+            0,
+        );
+        let (latest, is_error) = latest_log_for(&summary_for(TaskState::Error), Some(&cache));
+        assert_eq!(latest.as_deref(), Some(ERROR_TEXT));
+        assert!(is_error, "错误日志应保持错误标记（底行红色）");
+        assert_eq!(
+            latest_log_for(&summary_for(TaskState::Running), Some(&cache)),
+            (Some(PROGRESS.to_owned()), false),
+            "运行中仍显示最近进度"
+        );
+        // 错误之后到达的新进度不覆盖错误态底行。
+        apply_log_event(
+            &mut cache,
+            &[],
+            Some(&latest_progress(2, NEXT_PROGRESS)),
+            3,
+            1,
+            false,
+            0,
+        );
+        let (latest, is_error) = latest_log_for(&summary_for(TaskState::Error), Some(&cache));
+        assert_eq!(latest.as_deref(), Some(ERROR_TEXT));
+        assert!(is_error);
     }
 
     /// 暂停冻结本地耗时（3FUI `任务耗时计时器` 暂停时 Stop）。
@@ -1612,6 +1936,362 @@ mod tests {
         let paused = tracker.elapsed();
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(tracker.elapsed(), paused, "暂停后本地耗时不得继续增长");
+    }
+
+    /// Issue #10（默认设置完整链路，失败复现）：默认 `progress_log_keep=0` 时，真实 FFmpeg
+    /// 进度行经 `LogBuffer` → 引擎 `TaskLog` → 事件转发线程 → `UiQueueBridge` 后必须成为
+    /// 队列卡片底行；其后输出的 `handler_name` 普通日志不得覆盖它，且进度日志仍不进入日志窗口。
+    #[test]
+    #[cfg(unix)]
+    fn default_settings_bottom_log_shows_raw_progress_not_handler_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ISSUE_PROGRESS: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
+        const HANDLER: &str = "handler_name    :SoundHandler";
+
+        let root = temp_root("default-progress-bottom");
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().expect("创建数据目录");
+        // 假 ffmpeg：先输出真实 FFmpeg 进度行，再输出其后的 metadata 行（handler_name），
+        // 然后保持运行以便在「运行中」状态检查卡片底行。
+        let fake_ffmpeg = root.join("fake-ffmpeg");
+        let fake_ffprobe = root.join("fake-ffprobe");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{ISSUE_PROGRESS}' >&2\nsleep 0.15\nprintf '%s\\n' '{HANDLER}' >&2\nsleep 5\n"
+            ),
+        )
+        .expect("写假 ffmpeg");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 0\n").expect("写假 ffprobe");
+        for exe in [&fake_ffmpeg, &fake_ffprobe] {
+            let mut permissions = std::fs::metadata(exe).expect("读取假程序").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(exe, permissions).expect("设置假程序可执行");
+        }
+        let mut settings = test_settings();
+        assert_eq!(
+            settings.queue.progress_log_keep, 0,
+            "默认设置必须关闭进度日志保留（Issue #10 的失效条件）"
+        );
+        settings.paths.ffmpeg = fake_ffmpeg.to_string_lossy().into_owned();
+        settings.paths.ffprobe = fake_ffprobe.to_string_lossy().into_owned();
+
+        let bus = AppBus::new();
+        let runtime = QueueRuntime::start(&settings, &paths, &bus).expect("启动队列引擎");
+        let bridge = runtime.bridge();
+        runtime
+            .queue
+            .add_command_line_task("进度底行", Vec::new(), false);
+        assert!(
+            wait_until(
+                || runtime.queue.snapshot().len() == 1,
+                Duration::from_secs(3)
+            ),
+            "任务未出现在快照中"
+        );
+        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
+        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        assert!(
+            wait_until(
+                || runtime
+                    .queue
+                    .snapshot()
+                    .first()
+                    .is_some_and(|task| task.state == TaskState::Running),
+                Duration::from_secs(5)
+            ),
+            "任务未进入运行状态"
+        );
+        // 等桥收到 handler_name（它在进度行之后输出），保证断言覆盖「后续普通日志不覆盖底行」。
+        assert!(
+            wait_until(
+                || {
+                    let state = bridge.state.lock().expect("桥状态锁");
+                    state.logs.get(&id).is_some_and(|cache| {
+                        cache
+                            .entries
+                            .iter()
+                            .any(|entry| entry.text.contains("SoundHandler"))
+                    })
+                },
+                Duration::from_secs(5)
+            ),
+            "桥未收到进度行之后的 handler_name 普通日志"
+        );
+        let snapshot = bridge.snapshot();
+        let task = snapshot.tasks.first().expect("应有任务");
+        assert_eq!(
+            task.latest_log.as_deref(),
+            Some(ISSUE_PROGRESS),
+            "默认 progress_log_keep=0 时底行仍必须显示完整原始进度行，而不是 handler_name（实际：{:?}）",
+            task.latest_log
+        );
+
+        // 进度日志保留行为不变：默认关闭时进度条目仍不得出现在日志窗口，普通输出正常保留。
+        bridge.send(QueueUiCommand::RequestLog(id.clone()));
+        assert!(
+            wait_until(
+                || bridge
+                    .snapshot()
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| !log.entries.is_empty()),
+                Duration::from_secs(3)
+            ),
+            "RequestLog 后应能取到任务日志"
+        );
+        let log = bridge.snapshot().log.expect("日志窗口数据");
+        assert!(
+            log.entries
+                .iter()
+                .all(|entry| entry.level != QueueLogLevel::Progress),
+            "progress_log_keep=0 时进度日志仍不得保留在日志窗口：{:?}",
+            log.entries
+        );
+        assert!(
+            log.entries
+                .iter()
+                .any(|entry| entry.text.contains("SoundHandler")),
+            "普通输出应保留在日志窗口：{:?}",
+            log.entries
+        );
+
+        let shutdown = runtime.shutdown(true);
+        assert!(!shutdown.timed_out, "引擎退出超时");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 进度日志保留开启（`progress_log_keep > 0`，完整链路）：进度行仍进入日志窗口，
+    /// 同时底行仍显示最近一条完整原始进度行（独立进度记录不改变原有保留行为）。
+    #[test]
+    #[cfg(unix)]
+    fn progress_log_retention_enabled_keeps_progress_logs_and_bottom_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ISSUE_PROGRESS: &str = "frame= 557 fps=542 q=97.0 size= 768KiB time=00:00:09.99 bitrate= 629.6kbits/s speed=9.72x elapsed=0:00:01.02";
+        const HANDLER: &str = "handler_name    :SoundHandler";
+
+        let root = temp_root("progress-retention-enabled");
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().expect("创建数据目录");
+        let fake_ffmpeg = root.join("fake-ffmpeg");
+        let fake_ffprobe = root.join("fake-ffprobe");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{ISSUE_PROGRESS}' >&2\nsleep 0.15\nprintf '%s\\n' '{HANDLER}' >&2\nsleep 5\n"
+            ),
+        )
+        .expect("写假 ffmpeg");
+        std::fs::write(&fake_ffprobe, "#!/bin/sh\nexit 0\n").expect("写假 ffprobe");
+        for exe in [&fake_ffmpeg, &fake_ffprobe] {
+            let mut permissions = std::fs::metadata(exe).expect("读取假程序").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(exe, permissions).expect("设置假程序可执行");
+        }
+        let mut settings = test_settings();
+        settings.queue.progress_log_keep = 100;
+        settings.paths.ffmpeg = fake_ffmpeg.to_string_lossy().into_owned();
+        settings.paths.ffprobe = fake_ffprobe.to_string_lossy().into_owned();
+
+        let bus = AppBus::new();
+        let runtime = QueueRuntime::start(&settings, &paths, &bus).expect("启动队列引擎");
+        let bridge = runtime.bridge();
+        runtime
+            .queue
+            .add_command_line_task("进度保留开启", Vec::new(), false);
+        assert!(
+            wait_until(
+                || runtime.queue.snapshot().len() == 1,
+                Duration::from_secs(3)
+            ),
+            "任务未出现在快照中"
+        );
+        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
+        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        assert!(
+            wait_until(
+                || {
+                    let state = bridge.state.lock().expect("桥状态锁");
+                    state.logs.get(&id).is_some_and(|cache| {
+                        cache
+                            .entries
+                            .iter()
+                            .any(|entry| entry.text.contains("SoundHandler"))
+                    })
+                },
+                Duration::from_secs(5)
+            ),
+            "桥未收到进度行之后的 handler_name 普通日志"
+        );
+        let snapshot = bridge.snapshot();
+        let task = snapshot.tasks.first().expect("应有任务");
+        assert_eq!(
+            task.latest_log.as_deref(),
+            Some(ISSUE_PROGRESS),
+            "进度保留开启时底行仍显示完整原始进度行"
+        );
+        bridge.send(QueueUiCommand::RequestLog(id.clone()));
+        assert!(
+            wait_until(
+                || bridge
+                    .snapshot()
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| !log.entries.is_empty()),
+                Duration::from_secs(3)
+            ),
+            "RequestLog 后应能取到任务日志"
+        );
+        let log = bridge.snapshot().log.expect("日志窗口数据");
+        assert!(
+            log.entries
+                .iter()
+                .any(|entry| entry.level == QueueLogLevel::Progress && entry.text == ISSUE_PROGRESS),
+            "进度保留开启时进度行应保留在日志窗口：{:?}",
+            log.entries
+        );
+        assert!(
+            log.entries
+                .iter()
+                .any(|entry| entry.text.contains("SoundHandler")),
+            "普通输出应保留在日志窗口：{:?}",
+            log.entries
+        );
+
+        let shutdown = runtime.shutdown(true);
+        assert!(!shutdown.timed_out, "引擎退出超时");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 真实 FFmpeg（环境变量门控）：默认 `progress_log_keep=0` 下，真实 ffmpeg 的原始进度行
+    /// 仍成为运行中队列卡片底行（Issue #10），完成后底行清空。
+    ///
+    /// 运行：
+    /// `FFMPEGFREEUI_RS_TEST_FFMPEG=1 scripts/cargo.sh test -p ffmpegfreeui-rs-app \
+    ///     --bin ffmpegfreeui-rs real_ffmpeg_progress_bottom_line_with_default_settings \
+    ///     -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要真实 ffmpeg：设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 后运行 --ignored"]
+    #[cfg(unix)]
+    fn real_ffmpeg_progress_bottom_line_with_default_settings() {
+        if std::env::var("FFMPEGFREEUI_RS_TEST_FFMPEG").ok().as_deref() != Some("1") {
+            eprintln!("跳过真实 ffmpeg 测试：设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 后运行 --ignored");
+            return;
+        }
+        let root = temp_root("real-ffmpeg-bottom");
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().expect("创建数据目录");
+        let settings = test_settings();
+        assert_eq!(
+            settings.queue.progress_log_keep, 0,
+            "默认设置必须关闭进度日志保留"
+        );
+        let bus = AppBus::new();
+        let Some(runtime) = QueueRuntime::start(&settings, &paths, &bus) else {
+            panic!("FFMPEGFREEUI_RS_TEST_FFMPEG=1 但未解析到本机 ffmpeg/ffprobe");
+        };
+        let bridge = runtime.bridge();
+        // 真实 ffmpeg：3 秒 testsrc 按原生帧率（-re）实时产出，输出到 null 封装器，
+        // stderr 持续打印真实 FFmpeg 进度行（frame/fps/q/size/time/bitrate/speed/elapsed）。
+        runtime.queue.add_command_line_task(
+            "真实进度",
+            vec![
+                "-hide_banner".to_owned(),
+                "-re".to_owned(),
+                "-f".to_owned(),
+                "lavfi".to_owned(),
+                "-i".to_owned(),
+                "testsrc=duration=3:size=160x120:rate=25".to_owned(),
+                "-f".to_owned(),
+                "null".to_owned(),
+                "-".to_owned(),
+            ],
+            false,
+        );
+        assert!(
+            wait_until(
+                || runtime.queue.snapshot().len() == 1,
+                Duration::from_secs(3)
+            ),
+            "任务未出现在快照中"
+        );
+        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
+        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        // 运行中观察底行：必须出现真实 FFmpeg 原始进度行（完整字段）。
+        let mut observed: Option<String> = None;
+        assert!(
+            wait_until(
+                || {
+                    let snapshot = bridge.snapshot();
+                    let Some(task) = snapshot.tasks.first() else {
+                        return false;
+                    };
+                    if task.state != QueueTaskState::Running {
+                        return false;
+                    }
+                    let Some(latest) = task.latest_log.as_deref() else {
+                        return false;
+                    };
+                    if latest.starts_with("frame=")
+                        && latest.contains("fps=")
+                        && latest.contains("q=")
+                        && latest.contains("time=")
+                        && latest.contains("speed=")
+                    {
+                        observed = Some(latest.to_owned());
+                        return true;
+                    }
+                    false
+                },
+                Duration::from_secs(10)
+            ),
+            "真实 ffmpeg 运行中未在底行观察到完整原始进度行（实际底行：{:?}）",
+            bridge
+                .snapshot()
+                .tasks
+                .first()
+                .and_then(|task| task.latest_log.clone())
+        );
+        let observed = observed.expect("应观察到进度行");
+        assert!(
+            observed.starts_with("frame="),
+            "底行应为 FFmpeg 原始进度行：{observed}"
+        );
+        // 完成后底行清空（既有语义：仅运行/暂停/错误显示底行）。
+        assert!(
+            wait_until(
+                || runtime
+                    .queue
+                    .snapshot()
+                    .first()
+                    .is_some_and(|task| task.state == TaskState::Completed),
+                Duration::from_secs(15)
+            ),
+            "真实 ffmpeg 任务未完成"
+        );
+        let mut after: Option<Option<String>> = None;
+        assert!(
+            wait_until(
+                || {
+                    let snapshot = bridge.snapshot();
+                    if let Some(task) = snapshot.tasks.first()
+                        && task.state == QueueTaskState::Completed
+                    {
+                        after = Some(task.latest_log.clone());
+                        return true;
+                    }
+                    false
+                },
+                Duration::from_secs(3)
+            ),
+            "桥未同步到完成任务快照"
+        );
+        assert_eq!(after, Some(None), "完成后底行应清空");
+        let shutdown = runtime.shutdown(false);
+        assert!(!shutdown.timed_out, "引擎退出超时");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// 回归（用户反馈）：准备文件页「加入编码队列」经桥发送 `AddPresetFiles` 后，

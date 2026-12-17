@@ -24,6 +24,14 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 /// 主界面只渲染首条（最近一次更新），完整历史保留在这里，方便后续追加与追溯。
 const CHANGELOG: &[(&str, &str)] = &[
     (
+        "v0.10.10",
+        "编码队列任务底行在默认或关闭「进度日志保留」时仍显示完整原始 FFmpeg 进度，\
+         后续 handler_name 等普通输出不再覆盖；\
+         队列工具栏任务管理菜单与右侧 7 个按钮增加一致的悬停/按下反馈；\
+         共享表格点击选中项高亮框与表边缘之间的窄空白也会取消选中；\
+         其余内容与上一版本相同。",
+    ),
+    (
         "v0.10.9",
         "修复 Linux 等 Unix 系统上本地时间被按 UTC 显示的问题：输出文件名中的时间戳、\
          质量评测导出时间、队列日志挂钟时间与任务名中的时间等，现按系统本地时区（含夏令时）生成；\
@@ -562,6 +570,16 @@ mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
+    /// 版本 token 匹配：`v0.10.1` 不应匹配 `v0.10.10`（版本后不能紧跟 ASCII 数字或 `.`）。
+    fn text_contains_version_token(text: &str, version: &str) -> bool {
+        text.match_indices(version).any(|(start, _)| {
+            !matches!(
+                text[start + version.len()..].chars().next(),
+                Some(c) if c.is_ascii_digit() || c == '.'
+            )
+        })
+    }
+
     fn texts_with_pos(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
@@ -804,6 +822,11 @@ mod tests {
         // 形如版本号的路径片段（例如检出目录名带 v0.10.3），不能把整页文本当更新栏。
         let panel_texts = &texts[panel_start + 1..];
         let has = |needle: &str| panel_texts.iter().any(|(text, _)| text.contains(needle));
+        let has_version = |version: &str| {
+            panel_texts
+                .iter()
+                .any(|(text, _)| text_contains_version_token(text, version))
+        };
         // 标题按整节点（精确相等）判定：正文里偶然出现「变更日志」不算旧标题回归。
         let has_title = |title: &str| texts.iter().any(|(text, _)| text.as_str() == title);
         assert!(
@@ -815,7 +838,7 @@ mod tests {
             "起始页不应再出现旧标题「变更日志」：{texts:#?}"
         );
         assert!(
-            has(latest.0),
+            has_version(latest.0),
             "起始页最近更新栏缺少最新版本「{}」：{texts:#?}",
             latest.0
         );
@@ -825,7 +848,7 @@ mod tests {
         );
         for (version, text) in CHANGELOG.iter().skip(1) {
             assert!(
-                !has(version),
+                !has_version(version),
                 "起始页最近更新栏不应再显示更早版本「{version}」：{texts:#?}"
             );
             assert!(
@@ -833,6 +856,15 @@ mod tests {
                 "起始页最近更新栏不应再显示更早版本「{version}」的正文：{texts:#?}"
             );
         }
+    }
+
+    #[test]
+    fn version_token_matching_avoids_prefix_false_positives() {
+        assert!(!text_contains_version_token("v0.10.10", "v0.10.1"));
+        assert!(text_contains_version_token("v0.10.1", "v0.10.1"));
+        assert!(text_contains_version_token("v0.10.1（最新）", "v0.10.1"));
+        assert!(!text_contains_version_token("v0.10.1.2", "v0.10.1"));
+        assert!(!text_contains_version_token("v0.10.110", "v0.10.1"));
     }
 
     #[test]
