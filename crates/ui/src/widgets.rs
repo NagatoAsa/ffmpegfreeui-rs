@@ -9231,7 +9231,7 @@ mod tests {
         );
         let stored_a = map_after_a
             .get(&key_a)
-            .map(&parse_widths)
+            .map(parse_widths)
             .expect("释放后应写入表 A 的独立键");
         assert_eq!(stored_a.len(), 3);
         for (index, (stored, actual)) in stored_a.iter().zip(saved_a.iter()).enumerate() {
@@ -9279,12 +9279,12 @@ mod tests {
         let map_after_b = crate::ui_layout::load_raw(&root).expect("布局文件应可读");
         let stored_a_after_b = map_after_b
             .get(&key_a)
-            .map(&parse_widths)
+            .map(parse_widths)
             .expect("表 A 键应保留");
         assert_eq!(stored_a_after_b, stored_a, "拖表 B 不得改写表 A 的列宽");
         let stored_b = map_after_b
             .get(&key_b)
-            .map(&parse_widths)
+            .map(parse_widths)
             .expect("表 B 应写入自己的键");
         assert_eq!(stored_b.len(), 3);
         for (index, (stored, actual)) in stored_b.iter().zip(saved_b.iter()).enumerate() {

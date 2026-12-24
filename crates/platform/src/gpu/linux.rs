@@ -161,11 +161,10 @@ fn enumerate_adapters_in(drm_root: &Path, ids_path: Option<&Path>) -> Vec<LinuxA
     sort_adapters(&mut adapters);
     for (index, adapter) in adapters.iter_mut().enumerate() {
         adapter.info.index = index;
-        adapter.info.id = adapter.bdf.map_or_else(
-            // 没有可解析 PCI BDF 时用回退序号（本次枚举内稳定）。
-            || GpuAdapterId::Fallback(index as u32),
-            PciBdf::to_adapter_id,
-        );
+        // 没有可解析 PCI BDF 时用回退序号（本次枚举内稳定）。
+        adapter.info.id = adapter
+            .bdf
+            .map_or(GpuAdapterId::Fallback(index as u32), PciBdf::to_adapter_id);
     }
     adapters
 }

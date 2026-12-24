@@ -2316,7 +2316,7 @@ mod tests {
             let mut code_glyph_rect = egui::Rect::NOTHING;
             for row in &galley.rows {
                 for glyph in &row.glyphs {
-                    if matches!(glyph.chr, 'a' | 'b' | 'c') {
+                    if matches!(glyph.chr, 'a'..='c') {
                         let left = row.pos.x + glyph.pos.x;
                         let top = row.pos.y + glyph.pos.y - glyph.font_ascent;
                         code_glyph_rect |= egui::Rect::from_min_max(
