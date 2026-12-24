@@ -59,6 +59,8 @@ pub struct UiQueueBridge {
     generation: AtomicU64,
     /// 快照构建发布次数（测试计数：N 条事件批处理只 publish 一次）。
     publish_count: AtomicU64,
+    /// 批量结果事件的可选隔离 sink（测试注入；生产为 `None`，走全局 UI sink）。
+    batch_event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
     /// 分段冲突校验次数（测试计数：批量只校验一次，失败零枚举）。
     #[cfg(test)]
     segment_conflict_checks: AtomicUsize,
@@ -266,7 +268,11 @@ struct BatchWorker {
 }
 
 impl BatchWorker {
-    fn spawn(queue: QueueWiring, event_tx: Sender<AppEvent>) -> Self {
+    fn spawn(
+        queue: QueueWiring,
+        event_tx: Sender<AppEvent>,
+        event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -284,6 +290,7 @@ impl BatchWorker {
                     queue,
                     event_tx,
                     worker_expanded_batches,
+                    event_sink,
                 );
             })
             .map_err(|error| {
@@ -357,6 +364,7 @@ fn batch_worker_loop(
     queue: QueueWiring,
     event_tx: Sender<AppEvent>,
     expanded_batches: Arc<AtomicUsize>,
+    event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
 ) {
     while let Ok(request) = rx.recv() {
         if stop.load(Ordering::Acquire) {
@@ -371,6 +379,7 @@ fn batch_worker_loop(
             {
                 emit_batch_result(
                     &event_tx,
+                    event_sink.as_deref(),
                     request.request_id,
                     request.origin,
                     QueueBatchAddOutcome::MissingFile {
@@ -414,6 +423,7 @@ fn batch_worker_loop(
         if count == 0 {
             emit_batch_result(
                 &event_tx,
+                event_sink.as_deref(),
                 request.request_id,
                 request.origin,
                 QueueBatchAddOutcome::Added { count: 0 },
@@ -434,6 +444,7 @@ fn batch_worker_loop(
             // 引擎命令通道已关闭：如实报告失败，不谎报 Added。
             emit_batch_result(
                 &event_tx,
+                event_sink.as_deref(),
                 request.request_id,
                 request.origin,
                 QueueBatchAddOutcome::Failed {
@@ -444,6 +455,7 @@ fn batch_worker_loop(
         }
         emit_batch_result(
             &event_tx,
+            event_sink.as_deref(),
             request.request_id,
             request.origin,
             QueueBatchAddOutcome::Added { count },
@@ -455,11 +467,13 @@ fn batch_worker_loop(
 /// 推送批量结果到 UI 事件 sink；sink 未安装（无 UI 环境）时降级为旧通知事件。
 fn emit_batch_result(
     event_tx: &Sender<AppEvent>,
+    event_sink: Option<&crate::ui_event_sink::AppUiEventSink>,
     request_id: u64,
     origin: QueueBatchOrigin,
     outcome: QueueBatchAddOutcome,
 ) {
-    if let Some(sink) = crate::ui_event_sink::ui_event_sink() {
+    let sink = event_sink.or_else(|| crate::ui_event_sink::ui_event_sink().map(Arc::as_ref));
+    if let Some(sink) = sink {
         sink.push(AppUiEvent::QueueBatchAddFinished {
             request_id,
             origin,
@@ -791,7 +805,20 @@ impl UiQueueBridge {
         log_keep: Arc<AtomicUsize>,
         log_performance: Arc<AtomicBool>,
     ) -> Self {
-        let batch_worker = BatchWorker::spawn(queue.clone(), event_tx.clone());
+        Self::with_batch_event_sink(queue, event_tx, log_keep, log_performance, None)
+    }
+
+    /// 以可选的隔离批量事件 sink 创建桥（生产传 `None`，测试可注入独立 sink 防止
+    /// 其它测试/运行时的全局 UI 事件污染断言）。
+    fn with_batch_event_sink(
+        queue: QueueWiring,
+        event_tx: Sender<AppEvent>,
+        log_keep: Arc<AtomicUsize>,
+        log_performance: Arc<AtomicBool>,
+        batch_event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
+    ) -> Self {
+        let batch_worker =
+            BatchWorker::spawn(queue.clone(), event_tx.clone(), batch_event_sink.clone());
         let size_worker = SizeWorker::spawn();
         Self {
             queue,
@@ -805,9 +832,21 @@ impl UiQueueBridge {
             published: Mutex::new(None),
             generation: AtomicU64::new(1),
             publish_count: AtomicU64::new(0),
+            batch_event_sink,
             #[cfg(test)]
             segment_conflict_checks: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn new_with_batch_event_sink(
+        queue: QueueWiring,
+        event_tx: Sender<AppEvent>,
+        log_keep: Arc<AtomicUsize>,
+        log_performance: Arc<AtomicBool>,
+        sink: Arc<crate::ui_event_sink::AppUiEventSink>,
+    ) -> Self {
+        Self::with_batch_event_sink(queue, event_tx, log_keep, log_performance, Some(sink))
     }
 
     /// 事件转发线程调用：维护任务日志/进度缓存。
@@ -919,6 +958,7 @@ impl UiQueueBridge {
             // 不另推 ShowErrorDialog/通知（避免同时弹模态与错误提示）。
             emit_batch_result(
                 &self.event_tx,
+                self.batch_event_sink.as_deref(),
                 request_id,
                 origin,
                 QueueBatchAddOutcome::Rejected {
@@ -957,6 +997,7 @@ impl UiQueueBridge {
     fn emit_batch_failed(&self, request_id: u64, origin: QueueBatchOrigin, message: String) {
         emit_batch_result(
             &self.event_tx,
+            self.batch_event_sink.as_deref(),
             request_id,
             origin,
             QueueBatchAddOutcome::Failed { message },
@@ -4202,19 +4243,25 @@ mod tests {
     /// 零任务、零目录枚举、不通知成功；无冲突预设仍执行输出后缀检查。
     #[test]
     fn bridge_rejects_segment_conflict_before_suffix_check_with_zero_tasks() {
-        let _guard = batch_test_lock();
         let root = temp_root("segment-conflict-bridge");
         let paths = DataPaths::from_root(&root);
         paths.ensure_dirs().expect("创建数据目录");
         let bus = AppBus::new();
         let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
-        let sink = batch_test_sink();
+        // 独立 sink：只观察本桥的批量结果事件，不读取进程级全局 UI sink（其它测试/
+        // 运行时的自恢复提示等事件会并发进入全局 sink，造成测试间串扰）。
+        let sink = Arc::new(crate::ui_event_sink::AppUiEventSink::new());
+        let bridge = UiQueueBridge::new_with_batch_event_sink(
+            runtime.queue.clone(),
+            bus.event_sender(),
+            Arc::new(AtomicUsize::new(500)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&sink),
+        );
         // 目录里有文件：若错误地先展开目录，就会产生任务。
         let input_dir = root.join("输入目录");
         std::fs::create_dir_all(&input_dir).expect("创建输入目录");
         std::fs::write(input_dir.join("会展开的输入.mp4"), b"media").expect("写输入");
-        while UiEventSink::try_recv(&**sink).is_some() {}
 
         // 同时满足「剪辑区间冲突」与「常规输出模式缺后缀」：必须先报分段冲突。
         let mut conflict_preset = segment_bridge_preset();
@@ -4228,7 +4275,7 @@ mod tests {
             false,
             81,
         ));
-        let capture = collect_batch_ui_events(sink, Duration::from_secs(3), 81);
+        let capture = collect_batch_ui_events(sink.as_ref(), Duration::from_secs(3), 81);
         let expected = ffmpegfreeui_rs_core::segment::SegmentConflict::ClipRange.message();
         assert!(
             capture.dialog.is_none(),
@@ -4276,7 +4323,7 @@ mod tests {
             false,
             82,
         ));
-        let capture = collect_batch_ui_events(sink, Duration::from_secs(3), 82);
+        let capture = collect_batch_ui_events(sink.as_ref(), Duration::from_secs(3), 82);
         assert!(
             capture.dialog.is_none(),
             "输出后缀检查保持现有通知通道，不弹分段错误模态：{:?}",

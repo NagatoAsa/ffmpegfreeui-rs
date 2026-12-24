@@ -1178,6 +1178,20 @@ mod tests {
         predicate()
     }
 
+    /// 关闭自恢复应删除的全部缓存路径：主队列、备份与两个历史旧 pending 位置。
+    ///
+    /// 删除由 Writer 线程按主文件 → 备份 → 旧 pending 顺序逐个执行；测试必须等待
+    /// **全部缓存**消失后再断言，不能只看主/备份消失（否则会与后续 pending 删除竞态）。
+    fn self_recovery_cache_paths(paths: &DataPaths) -> Vec<PathBuf> {
+        let queue_path = ffmpegfreeui_rs_core::queue::queue_file_path(paths);
+        let mut all = vec![
+            queue_path.clone(),
+            ffmpegfreeui_rs_core::queue::queue_backup_path(&queue_path),
+        ];
+        all.extend(cache::legacy_pending_cache_paths(paths));
+        all
+    }
+
     /// 需要本机 ffmpeg 可解析；解析失败时跳过（CI 无声环境）。
     fn can_start() -> bool {
         let table =
@@ -1892,6 +1906,7 @@ mod tests {
             "初始保存应写主备"
         );
         let pending_paths = cache::legacy_pending_cache_paths(&paths);
+        let cache_paths = self_recovery_cache_paths(&paths);
         for pending_path in &pending_paths {
             std::fs::create_dir_all(pending_path.parent().expect("父目录"))
                 .expect("创建旧缓存目录");
@@ -1902,10 +1917,10 @@ mod tests {
         queue.reload_settings(&settings);
         assert!(
             wait_until(
-                || !queue_path.exists() && !backup_path.exists(),
-                Duration::from_secs(3)
+                || cache_paths.iter().all(|path| !path.exists()),
+                Duration::from_secs(5)
             ),
-            "设置保存同步关闭后应删除主/备缓存（未删除则开关未同步到引擎）"
+            "设置保存同步关闭后应删除主/备与旧 pending 缓存（未删除则开关未同步到引擎或删除未完成）"
         );
         for pending_path in &pending_paths {
             assert!(!pending_path.exists(), "关闭时应删除旧 pending 缓存");
@@ -1968,6 +1983,7 @@ mod tests {
         assert!(!shutdown.timed_out);
         assert!(queue_path.is_file() && backup_path.is_file());
         let pending_paths = cache::legacy_pending_cache_paths(&paths);
+        let cache_paths = self_recovery_cache_paths(&paths);
         for pending_path in &pending_paths {
             std::fs::create_dir_all(pending_path.parent().expect("父目录"))
                 .expect("创建旧缓存目录");
@@ -1980,14 +1996,18 @@ mod tests {
         let runtime2 = QueueRuntime::start(&settings, &paths, &bus2).expect("启动队列引擎");
         assert!(
             wait_until(
-                || !queue_path.exists() && !backup_path.exists(),
-                Duration::from_secs(3)
+                || cache_paths.iter().all(|path| !path.exists()),
+                Duration::from_secs(5)
             ),
-            "启动关闭必须删除主/备缓存"
+            "启动关闭必须删除主/备与旧 pending 缓存（删除未完成）"
         );
         for pending_path in &pending_paths {
             assert!(!pending_path.exists(), "启动关闭必须删除旧 pending 缓存");
         }
+        assert!(
+            !queue_path.exists() && !backup_path.exists(),
+            "启动关闭必须删除主/备缓存"
+        );
         runtime2.queue.save_now().expect("关闭状态立即保存直接成功");
         assert!(runtime2.queue.snapshot().is_empty(), "启动关闭不得恢复任务");
         assert!(
