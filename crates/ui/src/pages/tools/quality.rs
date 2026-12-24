@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::quality::{
     QualityCandidate, QualityCommand, QualityJob, QualityMetric, QualityResult, VmafModel,
@@ -2291,8 +2292,34 @@ fn keyboard_move_target(len: usize, from: usize, up: bool) -> Option<usize> {
     }
 }
 
+/// 仅当页面确实容纳不下时才启用整页纵向滚动（2.0 压缩窗等）；默认 100% 不出现
+/// 整页滚动条。宽内容（默认 100% 正文约 734×579）上方不折行，完整首屏约需 577；
+/// 窄内容（150% 正文 616×585）上方多一行换行，完整首屏约需 615，因此 150% 与
+/// 2.0 压缩窗由 ScrollArea 在内容确实超出时提供滚动（底部按钮可达）。
+const PAGE_SCROLL_NARROW_WIDTH: f32 = 700.0;
+const PAGE_SCROLL_MIN_FIT_HEIGHT_WIDE: f32 = 577.0;
+const PAGE_SCROLL_MIN_FIT_HEIGHT_NARROW: f32 = 615.0;
+
 /// 渲染质量评测页。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
+    let viewport_height = ui.available_height();
+    let viewport_width = ui.available_width();
+    let min_fit_height = if viewport_width < PAGE_SCROLL_NARROW_WIDTH {
+        PAGE_SCROLL_MIN_FIT_HEIGHT_NARROW
+    } else {
+        PAGE_SCROLL_MIN_FIT_HEIGHT_WIDE
+    };
+    if viewport_height.is_finite() && viewport_height < min_fit_height {
+        widgets::page_scroll(ui, "tools-quality-page", |ui| {
+            render_page(app, ui, page);
+        });
+    } else {
+        render_page(app, ui, page);
+    }
+}
+
+/// 质量评测页正文（布局与原 3FUI 对齐，见模块文档）。
+fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let theme = theme::current(ui.ctx());
 
     let run_state = current_host().and_then(|host| host.quality_run_state());
@@ -2722,11 +2749,27 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                 page.selected_rows.insert(to);
             }
         }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.set_min_height(42.0);
-            let button_width = ((ui.available_width() - 60.0) / 7.0).max(70.0);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let gap = 10.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            // 2.0 压缩窗（960 逻辑宽）内容宽放不下 7 个 4 字按钮；按 4+3 两行排布并
+            // 让按钮均分整行。150% 及更宽窗保持原 7 按钮单行、宽度均分。
+            let available_width = ui.available_width();
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(
+                    "开始评测".to_owned(),
+                    egui::FontId::proportional(theme.font_button),
+                    theme.text,
+                )
+                .size()
+                .x;
+            let min_button_width = label_width + ui.spacing().button_padding.x * 2.0;
+            // 亚像素取整余量：150% 内容宽 616 恰好等于 7×按钮固有宽+6×间距，不能误判成两行。
+            let two_rows = available_width + 0.5 < 7.0 * min_button_width + 6.0 * gap;
+            let columns = if two_rows { 4.0 } else { 7.0 };
+            let button_width = ((available_width - gap * (columns - 1.0)) / columns).max(70.0);
             let start_label = if running {
                 "取消评测"
             } else {
@@ -2788,6 +2831,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     }
                 }
                 page.selected_rows.clear();
+            }
+            if two_rows {
+                ui.end_row();
             }
             let remove_all = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "移除全部", widgets::ButtonTone::Danger, button_width)
@@ -3293,33 +3339,14 @@ fn render_model_selector(
                     .width(model_width)
                     .show(|ui| {
                         ui.set_min_width(model_width);
-                        egui::ScrollArea::vertical()
-                            .max_height(320.0)
-                            .show(ui, |ui| {
-                                let (base_indices, other_indices) =
-                                    popup_model_indices(&page.model_items);
-                                for index in base_indices {
-                                    let item = &page.model_items[index];
-                                    let selected = page.model_index == index;
-                                    if model_popup_row(ui, item, selected, model_width, theme) {
-                                        page.model_index = index;
-                                        page.model_note.clear();
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("浏览本地模型文件 …").clicked() {
-                                    open_local = true;
-                                    ui.close();
-                                }
-                                if ui.button("本地 FFmpeg 的其他 VMAF 模型").clicked() {
-                                    start_model_check(page);
-                                    ui.close();
-                                }
-                                // 3FUI：验证通过的其他模型插入「检查入口」之后（列表末尾），按原名显示。
-                                if !other_indices.is_empty() {
-                                    ui.separator();
-                                    for index in other_indices {
+                        let popup_row_height = 26.0 + ui.spacing().item_spacing.y;
+                        let popup_scroll =
+                            egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    let (base_indices, other_indices) =
+                                        popup_model_indices(&page.model_items);
+                                    for index in base_indices {
                                         let item = &page.model_items[index];
                                         let selected = page.model_index == index;
                                         if model_popup_row(ui, item, selected, model_width, theme) {
@@ -3328,8 +3355,41 @@ fn render_model_selector(
                                             ui.close();
                                         }
                                     }
-                                }
-                            });
+                                    ui.separator();
+                                    if ui.button("浏览本地模型文件 …").clicked() {
+                                        open_local = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("本地 FFmpeg 的其他 VMAF 模型").clicked() {
+                                        start_model_check(page);
+                                        ui.close();
+                                    }
+                                    // 3FUI：验证通过的其他模型插入「检查入口」之后（列表末尾），按原名显示。
+                                    if !other_indices.is_empty() {
+                                        ui.separator();
+                                        for index in other_indices {
+                                            let item = &page.model_items[index];
+                                            let selected = page.model_index == index;
+                                            if model_popup_row(
+                                                ui,
+                                                item,
+                                                selected,
+                                                model_width,
+                                                theme,
+                                            ) {
+                                                page.model_index = index;
+                                                page.model_note.clear();
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                        crate::wheel::record_scroll_target(
+                            ui,
+                            &popup_scroll,
+                            crate::wheel::TargetKind::Rows,
+                            popup_row_height,
+                        );
                     });
             });
         });
@@ -3630,7 +3690,7 @@ fn start_quality_run(
         };
         let host = current_host().ok_or_else(|| "工具运行器不可用".to_owned())?;
         let reference_media = host
-            .probe_media(Path::new(&reference))
+            .probe_media(FfmpegFeature::Quality, Path::new(&reference))
             .map_err(|error| format!("读取原视频媒体信息失败：{error}"))?;
         let reference_video = reference_media
             .primary_video()
@@ -3649,7 +3709,7 @@ fn start_quality_run(
         let mut candidates = Vec::with_capacity(pending_candidates.len());
         for candidate in pending_candidates {
             let media = host
-                .probe_media(Path::new(&candidate.path))
+                .probe_media(FfmpegFeature::Quality, Path::new(&candidate.path))
                 .map_err(|error| {
                     format!("读取对比文件媒体信息失败（{}）：{error}", candidate.path)
                 })?;
@@ -4295,6 +4355,168 @@ mod tests {
             walk(&clipped.shape, &mut texts);
         }
         texts
+    }
+
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn render_quality_texts(
+        ctx: &egui::Context,
+        app: &AppState,
+        page: &mut QualityPageState,
+        width: f32,
+        height: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                events,
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render(app, ui, page),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        collect_text_rects(&output)
+    }
+
+    /// 默认 100%（734×579 正文）底部 7 按钮初始可见、单行且不出现整页滚动；
+    /// 150%（616×585 正文）与 2.0 压缩窗（510×458 正文）初始放不下，整页滚动到底后
+    /// 7 按钮全部可见且不超宽；150% 保持单行、2.0 按 4+3 折成两行。
+    #[test]
+    fn bottom_action_row_reachable_at_100_150_and_200_percent() {
+        let app = test_app();
+        let labels = [
+            "开始评测",
+            "清除记录",
+            "清除全部",
+            "移除文件",
+            "移除全部",
+            "导出记录",
+            "图表窗口",
+        ];
+        for (width, height, need_scroll, two_rows) in [
+            (734.0_f32, 579.0_f32, false, false),
+            (616.0, 585.0, true, false),
+            (510.0, 458.0, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            let mut theme = theme::Theme::dark();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let mut page = QualityPageState::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                texts = render_quality_texts(&ctx, &app, &mut page, width, height, Vec::new());
+            }
+            let find = |texts: &[(String, egui::Rect)], needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("{width}×{height} 缺少文本「{needle}」：{texts:#?}"))
+            };
+            let all_visible = |texts: &[(String, egui::Rect)]| -> bool {
+                labels.iter().all(|label| {
+                    texts
+                        .iter()
+                        .find(|(text, _)| text == label)
+                        .is_some_and(|(_, rect)| {
+                            rect.left() >= -0.5
+                                && rect.right() <= width + 0.5
+                                && rect.top() >= -0.5
+                                && rect.bottom() <= height + 0.5
+                        })
+                })
+            };
+            if need_scroll {
+                assert!(
+                    !all_visible(&texts),
+                    "{width}×{height} 初始应容纳不下底部按钮（需页面滚动）"
+                );
+                let wheel = vec![
+                    egui::Event::PointerMoved(egui::pos2(width * 0.5, height * 0.5)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -100_000.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ];
+                for _ in 0..5 {
+                    texts =
+                        render_quality_texts(&ctx, &app, &mut page, width, height, wheel.clone());
+                }
+            }
+            let mut rects = Vec::new();
+            for label in labels {
+                let rect = find(&texts, label);
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 0.5,
+                    "{width}×{height} 按钮「{label}」超出水平范围：{rect:?}"
+                );
+                assert!(
+                    rect.top() >= -0.5 && rect.bottom() <= height + 0.5,
+                    "{width}×{height} 按钮「{label}」不可见：{rect:?}"
+                );
+                rects.push(rect);
+            }
+            if two_rows {
+                for pair in rects[..4].windows(2) {
+                    assert!(
+                        (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                        "2.0 下前 4 个按钮应同行：{rects:?}"
+                    );
+                }
+                for pair in rects[4..].windows(2) {
+                    assert!(
+                        (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                        "2.0 下后 3 个按钮应同行：{rects:?}"
+                    );
+                }
+                assert!(
+                    rects[4].center().y > rects[0].center().y + 10.0,
+                    "2.0 下底部按钮应折成两行：{rects:?}"
+                );
+            } else {
+                for pair in rects.windows(2) {
+                    assert!(
+                        (pair[1].center().y - pair[0].center().y).abs() <= 2.0,
+                        "{width}×{height} 下 7 个按钮应保持同行：{rects:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -5089,13 +5311,14 @@ mod tests {
 
     struct QualityTestHost {
         run: Arc<QualityRunState>,
+        probed: Arc<std::sync::Mutex<Vec<FfmpegFeature>>>,
     }
 
     impl ToolsHost for QualityTestHost {
-        fn ffmpeg_display(&self) -> String {
+        fn ffmpeg_display(&self, _feature: FfmpegFeature) -> String {
             "ffmpeg".to_owned()
         }
-        fn ffprobe_display(&self) -> String {
+        fn ffprobe_display(&self, _feature: FfmpegFeature) -> String {
             "ffprobe".to_owned()
         }
         fn capabilities(&self) -> Option<FfmpegCapabilities> {
@@ -5104,7 +5327,8 @@ mod tests {
         fn vmaf_filter_help(&self) -> Option<String> {
             None
         }
-        fn probe_media(&self, _path: &Path) -> Result<MediaInfo, String> {
+        fn probe_media(&self, feature: FfmpegFeature, _path: &Path) -> Result<MediaInfo, String> {
+            self.probed.lock().expect("记录探测功能").push(feature);
             Err("测试宿主不探测媒体".to_owned())
         }
         fn submit_queue(&self, _request: crate::pages::tools::ToolRunRequest) {}
@@ -5131,12 +5355,50 @@ mod tests {
         }
     }
 
-    fn install_quality_test_host(run: &Arc<QualityRunState>) -> TestHostGuard {
+    fn install_quality_test_host_with_probe(
+        run: &Arc<QualityRunState>,
+    ) -> (TestHostGuard, Arc<std::sync::Mutex<Vec<FfmpegFeature>>>) {
+        let probed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let host: Arc<dyn ToolsHost> = Arc::new(QualityTestHost {
             run: Arc::clone(run),
+            probed: Arc::clone(&probed),
         });
         TEST_HOST.with(|slot| *slot.borrow_mut() = Some(host));
-        TestHostGuard
+        (TestHostGuard, probed)
+    }
+
+    fn install_quality_test_host(run: &Arc<QualityRunState>) -> TestHostGuard {
+        install_quality_test_host_with_probe(run).0
+    }
+
+    #[test]
+    fn quality_uses_quality_feature() {
+        let root = quality_test_root("quality-feature");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mp4");
+        let candidate = dummy_file(&root, "cand.mp4");
+        let (guard, probed) = install_quality_test_host_with_probe(&QualityRunState::new());
+        let mut page = QualityPageState {
+            reference,
+            candidates: vec![QualityCandidateUi { path: candidate }],
+            ..QualityPageState::default()
+        };
+        let snapshot = QualityRunSnapshot::default();
+        let theme = crate::theme::Theme::dark();
+        start_quality_run(&app, &mut page, &snapshot, &theme);
+        let features = probed.lock().expect("读取探测功能").clone();
+        assert!(
+            !features.is_empty(),
+            "质量评测应调用宿主探测媒体（测试宿主记录功能）"
+        );
+        assert!(
+            features
+                .iter()
+                .all(|feature| *feature == FfmpegFeature::Quality),
+            "质量评测的媒体探测必须使用「质量评测」功能：{features:?}"
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn collect_text_geometries(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
@@ -6171,7 +6433,7 @@ mod tests {
         assert_eq!(cell.frames, vec![(0, 96.0)]);
         assert_eq!(cell.summary, Some(96.0));
 
-        // 兼容评审前保存的 v2 文档：evaluation 无顶层 frame_step，但指标 cell 已有 frame_step。
+        // 兼容旧版保存的 v2 文档：evaluation 无顶层 frame_step，但指标 cell 已有 frame_step。
         let mut legacy = doc;
         legacy["evaluation"]
             .as_object_mut()
@@ -7179,5 +7441,163 @@ mod tests {
             page.selected_rows
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- 图表滚轮跟随 Page 目标（严格原版） ----
+
+    use ffmpegfreeui_rs_platform::input::WheelScrollLines;
+
+    fn quality_chart_raw(ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport")
+            .native_pixels_per_point = Some(ppp);
+        raw
+    }
+
+    fn quality_wheel_notch(dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run_quality_chart_wheel_frame(
+        ctx: &egui::Context,
+        policy: WheelScrollLines,
+        ppp: f32,
+        events: Vec<egui::Event>,
+        zoom: &mut f32,
+        offset: &mut f32,
+        chart_theme: theme::Theme,
+    ) -> Vec<egui::Event> {
+        let mut raw = quality_chart_raw(ppp, events);
+        crate::app::apply_wheel_raw_input(ctx, &mut raw, policy);
+        let seen: Vec<egui::Event> = raw
+            .events
+            .iter()
+            .filter(|event| matches!(event, egui::Event::MouseWheel { .. }))
+            .cloned()
+            .collect();
+        let series: &[ChartSeries] = &[];
+        let mut out = ctx.run_ui(raw, |ui| {
+            widgets::page_scroll(ui, "quality-chart-wheel-page", |ui| {
+                multi_line_chart(ui, series, QualityMetric::Psnr, chart_theme, zoom, offset);
+            });
+        });
+        out.textures_delta.clear();
+        seen
+    }
+
+    #[test]
+    fn charts_keep_zoom_on_page_target_under_system_disabled_0() {
+        let chart_theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        chart_theme.apply(&ctx, 1.0);
+        let pos = egui::pos2(300.0, 120.0);
+        let mut zoom = 1.0_f32;
+        let mut offset = 0.0_f32;
+        for _ in 0..2 {
+            let _ = run_quality_chart_wheel_frame(
+                &ctx,
+                WheelScrollLines::Unknown,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                &mut zoom,
+                &mut offset,
+                chart_theme,
+            );
+        }
+        assert!((zoom - 1.0).abs() < 1e-6, "初始缩放应为 1");
+        let events = run_quality_chart_wheel_frame(
+            &ctx,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![egui::Event::PointerMoved(pos), quality_wheel_notch(1.0)],
+            &mut zoom,
+            &mut offset,
+            chart_theme,
+        );
+        assert_eq!(events.len(), 1, "系统 0 下 Page 目标仍应保留图表滚轮");
+        match &events[0] {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } => {
+                assert_eq!(*unit, egui::MouseWheelUnit::Point);
+                assert!(
+                    (delta.y - 40.0).abs() < 1e-4,
+                    "Page 固定 40 设备像素/ppp，实际 {}",
+                    delta.y
+                );
+                assert_eq!(*modifiers, egui::Modifiers::NONE);
+            }
+            other => panic!("期望 MouseWheel，实际 {other:?}"),
+        }
+        assert!(
+            (zoom - 1.15).abs() < 0.01,
+            "系统 Disabled(0) 下图表仍应跟随 Page 目标缩放到 1.15×，实际 {zoom}"
+        );
+    }
+
+    #[test]
+    fn charts_zoom_once_per_notch_under_page_fixed_40_device_px() {
+        let chart_theme = theme::Theme::dark();
+        for ppp in [1.0_f32, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            chart_theme.apply(&ctx, 1.0);
+            let pos = egui::pos2(300.0, 120.0);
+            let mut zoom = 1.0_f32;
+            let mut offset = 0.0_f32;
+            for _ in 0..2 {
+                let _ = run_quality_chart_wheel_frame(
+                    &ctx,
+                    WheelScrollLines::Page,
+                    ppp,
+                    vec![egui::Event::PointerMoved(pos)],
+                    &mut zoom,
+                    &mut offset,
+                    chart_theme,
+                );
+            }
+            let events = run_quality_chart_wheel_frame(
+                &ctx,
+                WheelScrollLines::Page,
+                ppp,
+                vec![egui::Event::PointerMoved(pos), quality_wheel_notch(1.0)],
+                &mut zoom,
+                &mut offset,
+                chart_theme,
+            );
+            assert_eq!(events.len(), 1, "ppp={ppp}");
+            match &events[0] {
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    assert_eq!(*unit, egui::MouseWheelUnit::Point, "ppp={ppp}");
+                    assert!(
+                        (delta.y - 40.0 / ppp).abs() < 1e-4,
+                        "ppp={ppp}: Page 固定 40 设备像素应为 40/ppp 逻辑点，实际 {}",
+                        delta.y
+                    );
+                }
+                other => panic!("期望 MouseWheel，实际 {other:?}"),
+            }
+            assert!(
+                (zoom - 1.15).abs() < 0.01,
+                "ppp={ppp}: 单格应只缩放一步（1.15×），实际 {zoom}"
+            );
+        }
     }
 }

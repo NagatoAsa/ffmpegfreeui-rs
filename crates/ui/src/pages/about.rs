@@ -1,4 +1,5 @@
 //! 关于页：产品信息、版本、许可、第三方依赖、运行环境与快捷键。
+//! 不展示全局 ffmpeg 就绪状态/单一版本；FFmpeg 版本与功能分配指向「设置 → FFmpeg 版本管理」。
 
 use std::sync::mpsc::Sender;
 
@@ -77,11 +78,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             } else {
                 "release"
             };
-            let ffmpeg_status = match &state.capabilities {
-                Some(capabilities) => format!("已就绪（{}）", capabilities.version),
-                None if state.capabilities_probing => "正在探测…".to_owned(),
-                None => "未就绪".to_owned(),
-            };
             for (label, value) in [
                 ("产品", ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned()),
                 ("版本", ffmpegfreeui_rs_core::VERSION.to_owned()),
@@ -91,15 +87,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "项目主页",
                     "https://github.com/NagatoAsa/ffmpegfreeui-rs".to_owned(),
                 ),
-                ("ffmpeg 状态", ffmpeg_status),
+                (
+                    "FFmpeg 版本管理",
+                    "请在「设置 → FFmpeg 版本管理」中按功能配置".to_owned(),
+                ),
                 ("数据目录", state.data.root.display().to_string()),
             ] {
                 widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
                     widgets::wrapped_label(ui, value.clone(), theme.text, theme.font_small);
                 });
-            }
-            if let Some(error) = &state.capabilities_error {
-                widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
             }
         });
         ui.add_space(10.0);
@@ -212,6 +208,23 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("ffmpegfreeui-rs-about-test-{}", std::process::id()));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        // 即使全局能力探测有结果，关于页也不得再展示全局 ffmpeg 已就绪/单一版本/路径。
+        state.capabilities = Some(ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities {
+            version: ffmpegfreeui_rs_platform::ffmpeg::FfmpegVersion::new(9, 9, 9),
+            raw_version: "ffmpeg version 9.9.9".to_owned(),
+            encoders: Default::default(),
+            filters: Default::default(),
+            hwaccels: Default::default(),
+            formats: Default::default(),
+            probed_at: 1,
+            executable: std::path::PathBuf::from("/global/ffmpeg"),
+        });
+        state.ffmpeg_paths = Some(ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: std::path::PathBuf::from("/global/ffmpeg"),
+            ffprobe: std::path::PathBuf::from("/global/ffprobe"),
+            ffplay: None,
+        });
+        state.capabilities_error = Some("全局探测错误".to_owned());
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
         let mut texts = Vec::new();
@@ -242,10 +255,25 @@ mod tests {
             "ffmpeg / ffprobe / ffplay",
             "快捷键",
             "数据目录",
+            "FFmpeg 版本管理",
         ] {
             assert!(
                 texts.iter().any(|text| text.contains(needle)),
                 "关于页应渲染「{needle}」，实际：{texts:#?}"
+            );
+        }
+        for forbidden in [
+            "ffmpeg 状态",
+            "已就绪",
+            "未就绪",
+            "正在探测",
+            "9.9.9",
+            "/global/ffmpeg",
+            "全局探测错误",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text.contains(forbidden)),
+                "关于页不应出现全局 ffmpeg 状态/单一版本/路径「{forbidden}」：{texts:#?}"
             );
         }
         // 不得展示全仓未实现的快捷键（旧「F5 重新探测 ffmpeg 能力」已删除）。

@@ -4,8 +4,9 @@
 //! - 操作栏：打开 70×32 → 完成 70×32 → 裁剪参数 168×32 → 预览时间戳 150×32 →
 //!   裁剪比例 100×32 → 居中复选；
 //! - 「打开」选择视频/图片（系统原生选择器），也支持拖放文件；图片直接解码显示，
-//!   视频用**会话级** ffmpeg 路径（`AppState` 会话解析结果 / `runtime_ffmpeg_executable`，
-//!   兼容兜底 `FFMPEGFREEUI_RS_FFMPEG`）抽取指定时间戳的一帧（后台线程 + 20 秒超时；临时 PNG 用后删除）；
+//!   视频用「主要编码任务」功能解析的 ffmpeg 路径（`AppState` 运行时路径表 /
+//!   `runtime_ffmpeg_executable`，测试钩子兜底 `FFMPEGFREEUI_RS_FFMPEG`）抽取指定时间戳的一帧
+//!   （后台线程 + 20 秒超时；临时 PNG 用后删除）；
 //! - 预览区按等比适配显示真实画面，鼠标拖拽创建/移动/右下角缩放选区；
 //!   选区与 `宽:高:左上X:左上Y` 文本双向同步，越界按 3FUI 规则约束到图像；
 //! - 预览时间戳（默认第 10 秒/第一帧/1/2/3/5/10 分钟/自定义）、裁剪比例
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
+use crate::image_scale::{display_pixels, downscale_cubic, fit_within};
 use crate::theme;
 use crate::widgets;
 
@@ -33,6 +35,12 @@ use super::{dialog_button, hint, record_layout, record_marker};
 
 /// 预览纹理最长边（超出时等比缩小纹理，选区仍使用原始图像坐标）。
 const MAX_PREVIEW_SIDE: u32 = 2048;
+/// 预览显示纹理目标尺寸量化步长（向上取整到 32px，抑制逐帧重采样）。
+const TEXTURE_TARGET_QUANTUM: u32 = 32;
+/// 新目标超过缓存 25% 时重采样；迟滞区间内沿用旧纹理（GPU LINEAR 过渡缩放）。
+const RESAMPLE_GROW_RATIO: f32 = 1.25;
+/// 新目标小于缓存 75% 时重采样。
+const RESAMPLE_SHRINK_RATIO: f32 = 0.75;
 /// 3FUI `PPB_画面区域预览` 设计尺寸（732×462）作为预览区上限。
 const PREVIEW_MAX_WIDTH: f32 = 732.0;
 /// 预览区最大高度(Designer 462)。
@@ -472,17 +480,13 @@ fn build_preview(dynamic: image::DynamicImage, via_ffmpeg: bool) -> PreviewImage
     let width = dynamic.width().max(1);
     let height = dynamic.height().max(1);
     let rgba = dynamic.to_rgba8();
-    let (pixels_width, pixels_height) = fit_pixel_size(width, height, MAX_PREVIEW_SIDE);
+    let [pixels_width, pixels_height] = fit_within([width, height], MAX_PREVIEW_SIDE);
     let pixels = if pixels_width == width && pixels_height == height {
         rgba.into_raw()
     } else {
-        image::imageops::resize(
-            &rgba,
-            pixels_width,
-            pixels_height,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_raw()
+        downscale_cubic(&rgba, [pixels_width, pixels_height])
+            .into_owned()
+            .into_raw()
     };
     PreviewImage {
         generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -493,20 +497,6 @@ fn build_preview(dynamic: image::DynamicImage, via_ffmpeg: bool) -> PreviewImage
         rgba: pixels,
         via_ffmpeg,
     }
-}
-
-/// 等比缩放到最长边不超过 `max_side`。
-fn fit_pixel_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
-    let width = width.max(1);
-    let height = height.max(1);
-    if width <= max_side && height <= max_side {
-        return (width, height);
-    }
-    let scale = max_side as f32 / width.max(height) as f32;
-    (
-        ((width as f32 * scale).round() as u32).max(1),
-        ((height as f32 * scale).round() as u32).max(1),
-    )
 }
 
 /// 3FUI `提取媒体画面` 的参数顺序：`[-ss 时间戳] -i 文件 -frames:v 1 -q:v 1 输出 -y`。
@@ -551,7 +541,7 @@ fn extract_frame(
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
         format!(
-            "无法启动 ffmpeg（{}）：{error}；请在「设置 → 功能设定」确认 ffmpeg 路径",
+            "无法启动 ffmpeg（{}）：{error}；请在「设置 → FFmpeg 版本管理」中确认「主要编码任务」的 ffmpeg 路径",
             ffmpeg.display()
         )
     })?;
@@ -598,8 +588,8 @@ fn extract_frame(
     Ok(())
 }
 
-/// 预览用 ffmpeg：会话路径优先（`--ffmpeg`/`--data-dir`/设置解析结果），
-/// 仅在无会话结果时兼容 `FFMPEGFREEUI_RS_FFMPEG`，最后回退 PATH 命令名 `ffmpeg`。
+/// 预览用 ffmpeg：调用方传入的 Primary 解析结果优先（来源为「FFmpeg 版本管理」），
+/// 仅在无会话结果时兼容 `FFMPEGFREEUI_RS_FFMPEG`（测试钩子），最后回退 PATH 命令名 `ffmpeg`。
 fn resolve_preview_ffmpeg(session: Option<&Path>, env_override: Option<&OsStr>) -> PathBuf {
     if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
         return path.to_path_buf();
@@ -611,8 +601,8 @@ fn resolve_preview_ffmpeg(session: Option<&Path>, env_override: Option<&OsStr>) 
 }
 
 /// 解析预览 ffmpeg（UI 线程调用；结果移入后台线程）：
-/// 会话路径（`AppState` 传入）→ 本次运行已发布的会话解析结果
-/// (`state::runtime_ffmpeg_executable`)→ 兼容环境变量 → PATH 命令名。
+/// 调用方传入的 Primary 解析结果 → 本次运行已发布的 Primary 解析结果
+/// (`state::runtime_ffmpeg_executable`) → 测试钩子环境变量 → PATH 命令名。
 fn preview_ffmpeg(session: Option<&Path>) -> PathBuf {
     if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
         return path.to_path_buf();
@@ -673,7 +663,8 @@ enum DragMode {
 #[derive(Clone)]
 struct CropState {
     image: Option<Arc<PreviewImage>>,
-    texture: Option<(u64, egui::TextureHandle)>,
+    /// 显示纹理缓存：按预览 generation + 量化后的显示物理目标尺寸失效。
+    texture: Option<PreviewTextureCache>,
     selection: Option<CropRect>,
     drag: Option<DragState>,
     timestamp: String,
@@ -692,6 +683,14 @@ struct CropState {
     ///
     /// 便携版：运行时临时文件只写数据目录，不写系统 `%TEMP%`；预览线程据此建临时 PNG。
     preview_tmp_dir: PathBuf,
+}
+
+/// 预览显示纹理缓存项。
+#[derive(Clone)]
+struct PreviewTextureCache {
+    generation: u64,
+    target: [u32; 2],
+    handle: egui::TextureHandle,
 }
 
 impl Default for CropState {
@@ -1016,7 +1015,7 @@ fn apply_center(state: &mut CropState, preset: &mut PresetV6) {
 
 /// 渲染画面裁剪弹窗内容（直接编辑当前预设；`close` 由调用方关闭弹窗）。
 ///
-/// `session_ffmpeg`：`AppState` 的会话级 ffmpeg 路径（已含 `--ffmpeg`/`--data-dir`/设置解析；
+/// `session_ffmpeg`：`AppState` 按「主要编码任务」功能解析的 ffmpeg 路径（版本管理设置解析；
 /// 无会话结果时由 [`preview_ffmpeg`] 回退环境变量/PATH）。
 /// `preview_tmp_dir`：预览截帧临时目录（便携版为 `<data>/tmp/crop-preview`，不写系统 TEMP）。
 pub fn show(
@@ -1198,7 +1197,6 @@ fn preview_area(
         return;
     };
 
-    let texture = ensure_texture(ui.ctx(), state, &image);
     let available = ui.available_size();
     let max_width = available.x.clamp(160.0, PREVIEW_MAX_WIDTH);
     let max_height = available.y.clamp(120.0, PREVIEW_MAX_HEIGHT);
@@ -1217,32 +1215,89 @@ fn preview_area(
     state.preview_rect = image_rect;
     state.preview_id = Some(response.id);
     record_marker("preview", "画面区域预览");
+    let desired = display_pixels(
+        [image_rect.width(), image_rect.height()],
+        ui.ctx().pixels_per_point(),
+        [image.pixels_width, image.pixels_height],
+        MAX_PREVIEW_SIDE,
+    );
+    let texture = ensure_texture(ui.ctx(), state, &image, desired);
 
     interact_preview(ui, state, preset, &response, image_rect, &image);
     paint_preview(ui, state, theme, &texture, image_rect, &image, &response);
 }
 
-/// 创建/复用预览纹理（按 generation 失效）。
+/// 将期望显示物理尺寸量化到 32px 向上取整，并封顶到中间图尺寸（不 CPU 放大）。
+fn quantized_texture_target(desired: [u32; 2], intermediate: [u32; 2]) -> [u32; 2] {
+    let quantize = |value: u32, cap: u32| {
+        let quantized = value.max(1).div_ceil(TEXTURE_TARGET_QUANTUM) * TEXTURE_TARGET_QUANTUM;
+        quantized.min(cap.max(1))
+    };
+    [
+        quantize(desired[0], intermediate[0]),
+        quantize(desired[1], intermediate[1]),
+    ]
+}
+
+/// 新目标是否仍在缓存尺寸的 ±25% 迟滞区间内（在区间内不重采样）。
+fn within_resample_hysteresis(cached: [u32; 2], desired: [u32; 2]) -> bool {
+    let within = |cached: u32, desired: u32| -> bool {
+        let cached = cached.max(1) as f32;
+        let desired = desired as f32;
+        desired <= cached * RESAMPLE_GROW_RATIO && desired >= cached * RESAMPLE_SHRINK_RATIO
+    };
+    within(cached[0], desired[0]) && within(cached[1], desired[1])
+}
+
+/// 从中间图按 CatmullRom 缩小到目标尺寸；目标 >= 中间图时直接返回中间图（不放大）。
+fn resample_preview_rgba(image: &PreviewImage, target: [u32; 2]) -> (u32, u32, Vec<u8>) {
+    let width = target[0].clamp(1, image.pixels_width.max(1));
+    let height = target[1].clamp(1, image.pixels_height.max(1));
+    if width == image.pixels_width && height == image.pixels_height {
+        return (width, height, image.rgba.clone());
+    }
+    let intermediate = image::RgbaImage::from_raw(
+        image.pixels_width.max(1),
+        image.pixels_height.max(1),
+        image.rgba.clone(),
+    )
+    .expect("预览中间图 RGBA 尺寸应与像素数一致");
+    let resized = downscale_cubic(&intermediate, [width, height]);
+    (width, height, resized.into_owned().into_raw())
+}
+
+/// 创建/复用预览显示纹理（按 generation 与量化后的显示物理目标尺寸缓存）。
+///
+/// 目标在迟滞区间内沿用旧纹理（GPU LINEAR 过渡缩放），避免窗口/弹窗缩放时逐帧 CPU 重采样；
+/// 目标超过中间图时封顶到中间图尺寸，不做 CPU 放大。
 fn ensure_texture(
     ctx: &egui::Context,
     state: &mut CropState,
     image: &PreviewImage,
+    desired: [u32; 2],
 ) -> egui::TextureHandle {
-    if let Some((generation, texture)) = &state.texture
-        && *generation == image.generation
+    let target = quantized_texture_target(desired, [image.pixels_width, image.pixels_height]);
+    if let Some(cached) = &state.texture
+        && cached.generation == image.generation
+        && (cached.target == target || within_resample_hysteresis(cached.target, target))
     {
-        return texture.clone();
+        return cached.handle.clone();
     }
-    let pixels = egui::ColorImage::from_rgba_unmultiplied(
-        [image.pixels_width as usize, image.pixels_height as usize],
-        &image.rgba,
-    );
+    let (width, height, rgba) = resample_preview_rgba(image, target);
+    let pixels = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
     let texture = ctx.load_texture(
-        format!("ffmpegfreeui-rs-crop-preview-{}", image.generation),
+        format!(
+            "ffmpegfreeui-rs-crop-preview-{}-{width}x{height}",
+            image.generation
+        ),
         pixels,
         egui::TextureOptions::LINEAR,
     );
-    state.texture = Some((image.generation, texture.clone()));
+    state.texture = Some(PreviewTextureCache {
+        generation: image.generation,
+        target: [width, height],
+        handle: texture.clone(),
+    });
     texture
 }
 
@@ -1856,7 +1911,7 @@ mod tests {
     fn preview_ffmpeg_prefers_session_then_env_then_path() {
         let session = Path::new("/session/ffmpeg");
         let env = OsStr::new("/env/ffmpeg");
-        // 会话路径（--ffmpeg/--data-dir/设置解析）优先。
+        // Primary 功能解析路径优先。
         assert_eq!(
             resolve_preview_ffmpeg(Some(session), Some(env)),
             PathBuf::from("/session/ffmpeg")
@@ -2234,5 +2289,124 @@ mod tests {
         assert_eq!((image.width, image.height), (40, 30));
         assert!(image.via_ffmpeg, "应走会话 ffmpeg 截帧路径");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn patterned_rgba(width: u32, height: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((y * 5 + x) % 256) as u8,
+                ((x * 13 + y * 11) % 256) as u8,
+                255,
+            ])
+        })
+    }
+
+    #[test]
+    fn crop_preview_build_uses_cubic_intermediate_and_keeps_small_images() {
+        // >2048 的合成图：2048 中间图使用 CatmullRom（与参考一致，区别于 Triangle）。
+        let source = patterned_rgba(2200, 1100);
+        let preview = build_preview(image::DynamicImage::ImageRgba8(source.clone()), false);
+        assert_eq!((preview.width, preview.height), (2200, 1100));
+        assert_eq!((preview.pixels_width, preview.pixels_height), (2048, 1024));
+        let catmull =
+            image::imageops::resize(&source, 2048, 1024, image::imageops::FilterType::CatmullRom);
+        let triangle =
+            image::imageops::resize(&source, 2048, 1024, image::imageops::FilterType::Triangle);
+        assert_eq!(preview.rgba, catmull.into_raw());
+        assert_ne!(preview.rgba, triangle.into_raw());
+
+        // 原图 <=2048：中间图保持原图，不重采样。
+        let small = patterned_rgba(40, 30);
+        let preview = build_preview(image::DynamicImage::ImageRgba8(small.clone()), false);
+        assert_eq!((preview.width, preview.height), (40, 30));
+        assert_eq!((preview.pixels_width, preview.pixels_height), (40, 30));
+        assert_eq!(preview.rgba, small.into_raw());
+    }
+
+    #[test]
+    fn crop_preview_resample_uses_cubic_from_intermediate() {
+        let source = patterned_rgba(1024, 768);
+        let preview = build_preview(image::DynamicImage::ImageRgba8(source), false);
+        let (width, height, rgba) = resample_preview_rgba(&preview, [512, 384]);
+        assert_eq!((width, height), (512, 384));
+        let intermediate = image::RgbaImage::from_raw(
+            preview.pixels_width,
+            preview.pixels_height,
+            preview.rgba.clone(),
+        )
+        .expect("中间图 RGBA");
+        let catmull = image::imageops::resize(
+            &intermediate,
+            512,
+            384,
+            image::imageops::FilterType::CatmullRom,
+        );
+        let triangle = image::imageops::resize(
+            &intermediate,
+            512,
+            384,
+            image::imageops::FilterType::Triangle,
+        );
+        assert_eq!(rgba, catmull.into_raw());
+        assert_ne!(rgba, triangle.into_raw());
+
+        // 目标等于/大于中间图时不放大，直接返回中间图像素。
+        let (width, height, rgba) = resample_preview_rgba(&preview, [2048, 1536]);
+        assert_eq!((width, height), (1024, 768));
+        assert_eq!(rgba, preview.rgba);
+    }
+
+    #[test]
+    fn crop_preview_resamples_on_target_size_change_and_debounces() {
+        let ctx = test_context();
+        let mut state = CropState::default();
+        let preview = build_preview(
+            image::DynamicImage::ImageRgba8(patterned_rgba(1024, 768)),
+            false,
+        );
+
+        // 目标尺寸按 32px 向上取整后缓存。
+        let first = ensure_texture(&ctx, &mut state, &preview, [500, 375]);
+        let cached = state.texture.as_ref().expect("应缓存预览纹理");
+        assert_eq!(cached.generation, preview.generation);
+        assert_eq!(cached.target, [512, 384]);
+        assert_eq!(first.size_vec2(), egui::vec2(512.0, 384.0));
+
+        // 小幅变化（±25% 迟滞内）不重采样：沿用旧纹理，GPU LINEAR 过渡缩放。
+        let second = ensure_texture(&ctx, &mut state, &preview, [560, 420]);
+        let cached = state.texture.as_ref().expect("应复用缓存");
+        assert_eq!(cached.target, [512, 384]);
+        assert_eq!(second.id(), first.id());
+
+        // 超过 +25%：重采样到新目标。
+        let third = ensure_texture(&ctx, &mut state, &preview, [704, 528]);
+        let cached = state.texture.as_ref().expect("应重采样");
+        assert_eq!(cached.target, [704, 544]);
+        assert_ne!(third.id(), first.id());
+        assert_eq!(third.size_vec2(), egui::vec2(704.0, 544.0));
+
+        // 小于 -25%：同样重采样。
+        let fourth = ensure_texture(&ctx, &mut state, &preview, [400, 300]);
+        let cached = state.texture.as_ref().expect("应重采样");
+        assert_eq!(cached.target, [416, 320]);
+        assert_ne!(fourth.id(), third.id());
+
+        // 目标超过中间图时不 CPU 放大：封顶到中间图尺寸。
+        let fifth = ensure_texture(&ctx, &mut state, &preview, [2048, 1536]);
+        let cached = state.texture.as_ref().expect("应封顶");
+        assert_eq!(cached.target, [1024, 768]);
+        assert_ne!(fifth.id(), fourth.id());
+
+        // 新预览（generation 变化）即使目标相同也重新上传纹理。
+        let next_preview = build_preview(
+            image::DynamicImage::ImageRgba8(patterned_rgba(1024, 768)),
+            false,
+        );
+        let sixth = ensure_texture(&ctx, &mut state, &next_preview, [512, 384]);
+        let cached = state.texture.as_ref().expect("新图应重采样");
+        assert_eq!(cached.generation, next_preview.generation);
+        assert_eq!(cached.target, [512, 384]);
+        assert_ne!(sixth.id(), fifth.id());
     }
 }

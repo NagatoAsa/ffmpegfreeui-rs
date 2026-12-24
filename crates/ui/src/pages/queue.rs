@@ -22,10 +22,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 use ffmpegfreeui_rs_core::settings::Settings;
 use ffmpegfreeui_rs_platform::paths::{RevealOutcome, reveal_many};
 
-use crate::events::{NotificationLevel, UiCommand};
+use crate::components::menu;
+use crate::events::{ConfirmAction, ConfirmDialog, NotificationLevel, UiCommand};
+pub use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
 use crate::pages::{queue_log, queue_view_params};
 use crate::state::{AppState, TaskSummaryState};
 use crate::table_layout::{ColumnLayoutState, ColumnSpec};
@@ -101,6 +104,26 @@ pub fn running_or_paused_count(tasks: &[QueueTaskUi]) -> usize {
     tasks.iter().filter(|task| task.state.is_active()).count()
 }
 
+/// 任务失败瞬态摘要（UI 侧类型；由桥从核心 `TaskFailureSummary` 机械映射）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueFailureUi {
+    /// 启动进程失败（缺失 ffmpeg/ffprobe 引导）。
+    SpawnFailed,
+    /// FFmpeg/ffprobe 阶段非零退出。
+    StageExit {
+        /// 退出码（被信号结束时为 `None`）。
+        exit_code: Option<i32>,
+        /// 处理建议。
+        advice: String,
+        /// 命中的关键日志原文。
+        key_log: Option<String>,
+        /// 阶段显示名。
+        stage_display: String,
+        /// 是否 ffprobe 阶段。
+        is_probe: bool,
+    },
+}
+
 /// 单任务 UI 快照（适配层从 `core::queue::Task` 生成）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueueTaskUi {
@@ -154,8 +177,10 @@ pub struct QueueTaskUi {
     pub output_path: Option<String>,
     /// 实际命令行快照（复制命令行 / 查看参数窗口）。
     pub command_line: String,
-    /// 参数总览文本（查看参数窗口）。
-    pub parameter_overview: String,
+    /// 参数总览文档（查看参数窗口；显示/复制同源于 `OverviewDocument::text()`）。
+    pub parameter_overview: OverviewDocument,
+    /// 失败阶段瞬态摘要（不持久化；由任务快照透传）。
+    pub failure: Option<QueueFailureUi>,
 }
 
 /// 队列统计（顶部计数）。
@@ -365,6 +390,48 @@ pub enum QueueUiCommand {
     CloseLog,
 }
 
+/// 批量添加预设文件请求（由准备页/队列页经 [`QueueBridge::add_preset_files`] 发送）。
+///
+/// `request_id` 为 `0` 时由桥侧生成；结果经 [`crate::events::AppUiEvent::QueueBatchAddFinished`]
+/// 异步返回，调用方据此解除 pending/提示/清表切页。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueBatchAddRequest {
+    /// 文件路径（字符串，适配层转 `PathBuf`）。
+    pub paths: Vec<String>,
+    /// `PresetV6` 的 JSON 序列化。
+    pub preset_json: String,
+    /// 来源（准备页/队列页）。
+    pub origin: QueueBatchOrigin,
+    /// 是否在展开前按输入顺序检查第一个缺失文件（目录也视为缺失）。
+    pub check_missing: bool,
+    /// 请求编号；`0` 表示由桥生成。
+    pub request_id: u64,
+}
+
+impl QueueBatchAddRequest {
+    /// 新建请求（请求编号为 `0`，由桥侧生成）。
+    pub fn new(
+        paths: Vec<String>,
+        preset_json: String,
+        origin: QueueBatchOrigin,
+        check_missing: bool,
+    ) -> Self {
+        Self {
+            paths,
+            preset_json,
+            origin,
+            check_missing,
+            request_id: 0,
+        }
+    }
+
+    /// 指定请求编号（UI 侧 pending 关联用）。
+    pub fn with_request_id(mut self, request_id: u64) -> Self {
+        self.request_id = request_id;
+        self
+    }
+}
+
 /// 队列页面 ↔ 引擎桥（app 侧 适配层实现）。
 ///
 /// 约定：
@@ -374,8 +441,27 @@ pub enum QueueUiCommand {
 pub trait QueueBridge: Send + Sync {
     /// 当前队列快照。
     fn snapshot(&self) -> QueueUiSnapshot;
+    /// 共享只读快照：已预构建的 `Arc<QueueUiSnapshot>` 直接复用，避免逐帧深克隆。
+    ///
+    /// 默认实现用 `Arc::new(self.snapshot())` 包装，兼容演示/截图/测试假桥；
+    /// app 适配层覆盖为返回事件转发线程预构建发布、按代次失效的 Arc。
+    fn snapshot_shared(&self) -> Arc<QueueUiSnapshot> {
+        Arc::new(self.snapshot())
+    }
     /// 发送 UI 命令。
     fn send(&self, command: QueueUiCommand);
+    /// 异步批量添加预设文件（默认退化为旧 `AddPresetFiles` 命令，兼容假桥）。
+    ///
+    /// 实现应非阻塞地把浏览器批请求交给单个 FIFO worker；结果经事件 sink 的
+    /// `QueueBatchAddFinished` 返回（或按桥的通知降级）。
+    fn add_preset_files(&self, request: QueueBatchAddRequest) {
+        self.send(QueueUiCommand::AddPresetFiles {
+            paths: request.paths,
+            preset_json: request.preset_json,
+        });
+    }
+    /// 立即把编码队列自恢复开关下发给运行时（默认空实现；app 适配层覆盖）。
+    fn set_self_recovery(&self, _enabled: bool) {}
     /// 设置保存后重载队列运行时设置（并发/自动开始/日志等即时生效）。
     ///
     /// 默认空实现：演示/截图等未接线环境忽略即可；app 适配层转发给
@@ -437,8 +523,8 @@ pub struct QueuePageState {
     pub name_buffer: String,
     /// 最近一次快照时间（节流）。
     last_snapshot_at: Option<Instant>,
-    /// 快照缓存（节流窗口内复用）。
-    cached_snapshot: Option<QueueUiSnapshot>,
+    /// 共享快照缓存（节流窗口内复用桥发布的同一 `Arc`，不逐帧深克隆）。
+    cached_snapshot: Option<Arc<QueueUiSnapshot>>,
     /// 拖动排序中的任务 id。
     pub dragging: Option<String>,
     /// 上一帧表格整体矩形（拖文件命中测试）。
@@ -453,6 +539,8 @@ pub struct QueuePageState {
     log_synced_selection: Option<String>,
     /// 正在后台定位（防重入：同一时刻只允许一个批量定位任务）。
     pub locate_in_flight: bool,
+    /// 等待用户确认的输出模式回退定位（跨帧保留；`None` = 无未决确认）。
+    pub locate_confirm: Option<LocateConfirm>,
     /// 后台定位完成信号：线程结束（或发送失败）时页面轮询清除防重入标记。
     locate_done: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// 键盘无障碍：上一帧持有焦点的任务行号。
@@ -603,16 +691,37 @@ pub fn selected_ids(tasks: &[QueueTaskUi], selection: &HashSet<String>) -> Vec<S
         .collect()
 }
 
-// ---- / 纯逻辑：批量定位分类 / 复制命令行格式 / 右键选择 ----
+// ---- / 纯逻辑：批量定位分类 / 回退确认 / 复制命令行格式 / 右键选择 ----
 
-/// 批量定位分类结果（上游 3FUI 6.6.0：输出存在→定位输出；否则回退输入；都缺只计数）。
+/// 定位模式（上游 `定位任务文件(仅定位输入)`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocateMode {
+    /// 定位输出：未开始任务不定位输出；其余输出存在→定位输出，否则回退输入。
+    #[default]
+    Outputs,
+    /// 定位输入：直接收集存在的输入文件，不看输出与任务状态。
+    Inputs,
+}
+
+impl LocateMode {
+    /// 定位通知/确认模态标题（`定位输出` / `定位输入`）。
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Outputs => "定位输出",
+            Self::Inputs => "定位输入",
+        }
+    }
+}
+
+/// 批量定位分类结果（输出存在→定位输出；未开始任务不定位输出；否则回退输入；都缺只计数）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocateTargets {
-    /// 可定位的输出文件（输出存在）。
+    /// 可定位的输出文件（非未开始任务且输出存在）。
     pub outputs: Vec<String>,
-    /// 回退定位的输入文件（输出缺失但输入存在）。
+    /// 回退/直接定位的输入文件（输出缺失或未开始时输入存在）。
     pub inputs: Vec<String>,
-    /// 输出与输入都缺失的任务数。
+    /// 没有可定位文件的任务数（输出模式为输出与输入均缺失；输入模式为输入缺失）。
     pub missing: usize,
     /// 参与分类的任务数（同一输出被多个任务引用时仍按任务计数）。
     pub tasks: usize,
@@ -642,12 +751,107 @@ impl LocateTargets {
     }
 }
 
-/// 多选批量定位分类：按任务顺序，输出文件存在→定位输出；否则输入存在→回退输入；
+/// 回退确认提示（复用共享确认模态；`ConfirmDialog` 由调用方组装）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatePrompt {
+    /// 正文。
+    pub message: String,
+    /// 确认按钮文字。
+    pub confirm_text: String,
+    /// 取消按钮文字。
+    pub cancel_text: String,
+}
+
+/// 等待用户确认的输出模式回退定位（确认后才后台定位；模态关闭前保留）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocateConfirm {
+    /// 定位模式（等待确认的仅输出模式回退）。
+    pub mode: LocateMode,
+    /// 已分类结果（输出 + 回退输入 + 缺失）。
+    pub targets: LocateTargets,
+    /// 回退任务数（多选提示中的 K；按任务计数，不受输入路径去重影响）。
+    pub fallback_count: usize,
+    /// 提示文案与按钮。
+    pub prompt: LocatePrompt,
+    /// 触发工具条按钮/菜单项矩形（通知锚点）。
+    pub anchor: Option<egui::Rect>,
+    /// 单选任务是否未开始（决定单选提示文案；多选为 `false`）。
+    pub single_pending: bool,
+}
+
+/// 定位请求的纯逻辑决策（分类 / 询问 / 后台定位）。
+#[derive(Debug, Clone, PartialEq)]
+enum LocatePlan {
+    /// 不弹确认，直接给通知（无选中 / 无目标）。
+    Notice {
+        /// 通知等级。
+        level: NotificationLevel,
+        /// 通知文本。
+        message: String,
+    },
+    /// 输出模式存在回退输入：先确认再定位。
+    Confirm(LocateConfirm),
+    /// 直接后台定位。
+    Spawn(LocateTargets),
+}
+
+/// 单任务定位候选（分类与回退任务计数共用同一判断，避免两处条件漂移）。
+enum LocateCandidate {
+    /// 可定位输出路径。
+    Output(String),
+    /// 可定位/回退输入路径。
+    Input(String),
+    /// 没有可定位文件。
+    Missing,
+}
+
+/// 按定位模式判定单个任务的候选；不做路径去重。
+fn locate_candidate(
+    snapshot: &QueueUiSnapshot,
+    task: &QueueTaskUi,
+    mode: LocateMode,
+    exists: &impl Fn(&str) -> bool,
+) -> LocateCandidate {
+    let input = || {
+        task_input_path(snapshot, &task.id)
+            .filter(|path| !path.is_empty())
+            .filter(|path| exists(path.as_str()))
+    };
+    if mode == LocateMode::Inputs {
+        return match input() {
+            Some(input) => LocateCandidate::Input(input),
+            None => LocateCandidate::Missing,
+        };
+    }
+    // 未开始任务即使磁盘上存在同名输出也不定位输出（走输入回退）。
+    let output = if matches!(task.state, QueueTaskState::Pending) {
+        None
+    } else {
+        task.output_path
+            .as_deref()
+            .filter(|path| !path.is_empty() && exists(path))
+    };
+    match output {
+        Some(output) => LocateCandidate::Output(output.to_owned()),
+        None => match input() {
+            Some(input) => LocateCandidate::Input(input),
+            None => LocateCandidate::Missing,
+        },
+    }
+}
+
+/// 多选批量定位分类：按任务顺序，非未开始任务输出存在→定位输出；否则输入存在→回退输入；
 /// 两者都不存在→`missing` 只计数（`exists` 可注入，便于单测）。
+///
+/// - 输出模式：仅当任务不是未开始（`QueueTaskState::Pending`）且输出存在才收集输出；
+///   未开始任务即使磁盘上存在同名输出也不定位输出，按输入回退/缺失处理；
+/// - 输入模式：只看输入是否存在，`outputs` 恒空；
+/// - 去重：按路径去重（`seen` 集合；输出优先、输入其次），`tasks`/`missing` 按任务计数。
 #[must_use]
 pub fn classify_locate_targets(
     snapshot: &QueueUiSnapshot,
     ids: &[String],
+    mode: LocateMode,
     exists: impl Fn(&str) -> bool,
 ) -> LocateTargets {
     let mut targets = LocateTargets::default();
@@ -657,25 +861,137 @@ pub fn classify_locate_targets(
             continue;
         };
         targets.tasks += 1;
-        if let Some(output) = task.output_path.as_deref().filter(|path| !path.is_empty())
-            && exists(output)
-        {
-            if seen.insert(output.to_owned()) {
-                targets.outputs.push(output.to_owned());
+        match locate_candidate(snapshot, task, mode, &exists) {
+            LocateCandidate::Output(path) => {
+                if seen.insert(path.clone()) {
+                    targets.outputs.push(path);
+                }
             }
-            continue;
-        }
-        if let Some(input) = task_input_path(snapshot, id).filter(|path| !path.is_empty())
-            && exists(&input)
-        {
-            if seen.insert(input.clone()) {
-                targets.inputs.push(input);
+            LocateCandidate::Input(path) => {
+                if seen.insert(path.clone()) {
+                    targets.inputs.push(path);
+                }
             }
-            continue;
+            LocateCandidate::Missing => targets.missing += 1,
         }
-        targets.missing += 1;
     }
     targets
+}
+
+/// 输出模式回退确认提示（纯逻辑）。
+///
+/// - `candidate_count`：选中候选任务数（决定单选/多选文案）；
+/// - `fallback_count`：回退任务数（多选文案中的 K；按任务计数）；
+/// - `missing`：缺失任务数（多选时追加一行说明）；
+/// - `single_pending`：单选任务是否未开始（`Some(true)` 未开始 / `Some(false)` 非未开始）。
+///
+/// 不存在回退输入（`fallback_count == 0`）时返回 `None`，不弹确认（缺失随结果通知体现）。
+#[must_use]
+pub fn locate_fallback_prompt(
+    candidate_count: usize,
+    fallback_count: usize,
+    missing: usize,
+    single_pending: Option<bool>,
+) -> Option<LocatePrompt> {
+    if fallback_count == 0 {
+        return None;
+    }
+    let cancel_text = "取消".to_owned();
+    if candidate_count <= 1 {
+        let (message, confirm_text) = if single_pending.unwrap_or(false) {
+            (
+                "该任务尚未开始，没有可定位的输出文件。是否改为定位输入文件？",
+                "定位输入",
+            )
+        } else {
+            ("未找到输出文件，是否改为定位输入文件？", "定位输入")
+        };
+        return Some(LocatePrompt {
+            message: message.to_owned(),
+            confirm_text: confirm_text.to_owned(),
+            cancel_text,
+        });
+    }
+    let mut message =
+        format!("{fallback_count} 个任务没有可定位的输出文件。是否同时定位这些任务的输入文件？");
+    if missing > 0 {
+        message.push_str(&format!("\n另有 {missing} 个任务没有可定位的文件。"));
+    }
+    Some(LocatePrompt {
+        message,
+        confirm_text: "一并定位".to_owned(),
+        cancel_text,
+    })
+}
+
+/// 无目标时的信息提示文案（输入 / 输出模式）。
+#[must_use]
+pub fn locate_empty_message(mode: LocateMode) -> &'static str {
+    match mode {
+        LocateMode::Inputs => "未找到可定位的输入文件",
+        LocateMode::Outputs => "没有可定位的输出文件，输入文件也不存在",
+    }
+}
+
+/// 定位请求的纯逻辑决策：无选中/无目标→提示；输出模式有回退输入→确认；其余→后台定位。
+fn plan_locate(
+    snapshot: &QueueUiSnapshot,
+    ids: &[String],
+    mode: LocateMode,
+    exists: impl Fn(&str) -> bool,
+) -> LocatePlan {
+    if ids.is_empty() {
+        return LocatePlan::Notice {
+            level: NotificationLevel::Info,
+            message: "请先选择任务".to_owned(),
+        };
+    }
+    let targets = classify_locate_targets(snapshot, ids, mode, &exists);
+    if targets.is_empty() {
+        return LocatePlan::Notice {
+            level: NotificationLevel::Info,
+            message: locate_empty_message(mode).to_owned(),
+        };
+    }
+    if mode == LocateMode::Outputs {
+        // 确认文案的 K 按「回退任务数」统计（多个任务共用同一输入时仍各自计数）；
+        // 实际定位路径仍按路径去重（`targets.inputs`）。
+        let fallback_count = ids
+            .iter()
+            .filter_map(|id| task_by_id(snapshot, id))
+            .filter(|task| {
+                matches!(
+                    locate_candidate(snapshot, task, mode, &exists),
+                    LocateCandidate::Input(_)
+                )
+            })
+            .count();
+        if fallback_count > 0 {
+            let single_pending = if targets.tasks == 1 {
+                ids.iter()
+                    .find_map(|id| task_by_id(snapshot, id))
+                    .map(|task| task.state == QueueTaskState::Pending)
+            } else {
+                None
+            };
+            if let Some(prompt) = locate_fallback_prompt(
+                targets.tasks,
+                fallback_count,
+                targets.missing,
+                single_pending,
+            ) {
+                return LocatePlan::Confirm(LocateConfirm {
+                    mode,
+                    targets,
+                    fallback_count,
+                    prompt,
+                    anchor: None,
+                    single_pending: single_pending.unwrap_or(false),
+                });
+            }
+        }
+    }
+    LocatePlan::Spawn(targets)
 }
 
 /// 复制命令行文本：非空行按任务顺序以**单换行** `\n` 连接。
@@ -708,9 +1024,13 @@ pub fn selection_for_context_click(selected: &HashSet<String>, task_id: &str) ->
     }
 }
 
-/// 批量定位结果 → 通知文本（含成功/回退/缺失/失败明细）。
+/// 批量定位结果 → 通知文本（含成功/回退/缺失/失败明细；按定位模式区分缺失措辞）。
 #[must_use]
-pub fn locate_notice_text(targets: &LocateTargets, outcome: &RevealOutcome) -> String {
+pub fn locate_notice_text(
+    targets: &LocateTargets,
+    outcome: &RevealOutcome,
+    mode: LocateMode,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !outcome.selected.is_empty() {
         parts.push(format!("已定位 {} 个文件", outcome.selected.len()));
@@ -718,11 +1038,23 @@ pub fn locate_notice_text(targets: &LocateTargets, outcome: &RevealOutcome) -> S
     if !outcome.opened_dirs.is_empty() {
         parts.push(format!("已打开 {} 个目录", outcome.opened_dirs.len()));
     }
-    if !targets.inputs.is_empty() {
-        parts.push(format!("{} 个任务回退定位输入文件", targets.inputs.len()));
-    }
-    if targets.missing > 0 {
-        parts.push(format!("{} 个任务输出与输入均缺失", targets.missing));
+    match mode {
+        LocateMode::Outputs => {
+            if !targets.inputs.is_empty() {
+                parts.push(format!("{} 个任务回退定位输入文件", targets.inputs.len()));
+            }
+            if targets.missing > 0 {
+                parts.push(format!("{} 个任务输出与输入均缺失", targets.missing));
+            }
+        }
+        LocateMode::Inputs => {
+            if targets.missing > 0 {
+                parts.push(format!(
+                    "另有 {} 个任务没有可定位的输入文件",
+                    targets.missing
+                ));
+            }
+        }
     }
     if !outcome.failures.is_empty() {
         let details: Vec<String> = outcome
@@ -1195,7 +1527,8 @@ pub fn snapshot_from_app_state(state: &AppState) -> QueueUiSnapshot {
             can_sort: !queue_state.is_active(),
             output_path: None,
             command_line: String::new(),
-            parameter_overview: String::new(),
+            parameter_overview: OverviewDocument::default(),
+            failure: None,
         });
     }
     let stats = QueueStats::from_tasks(&tasks);
@@ -1227,6 +1560,8 @@ struct Pending {
     copy_count: Option<usize>,
     /// 待批量定位的任务 id（工具条/右键；多选）。
     locate_ids: Option<Vec<String>>,
+    /// 定位模式（右键「定位输入」为 Inputs；工具条「定位」/「定位输出」为 Outputs）。
+    locate_mode: LocateMode,
     /// 「定位」触发控件矩形（ExFloatingTip 锚点：工具条按钮/右键菜单项）。
     locate_anchor: Option<egui::Rect>,
     open_log: Option<String>,
@@ -1258,6 +1593,8 @@ fn snapshot_interval(settings: &ffmpegfreeui_rs_core::settings::Settings) -> Dur
 
 /// 编码队列页入口（由 `pages::render_page` 调用）。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) {
+    // 事件丢失兜底——超时解除队列来源 pending，避免添加/拖入永久禁用。
+    state.expire_batch_add_pending();
     let ctx = ui.ctx().clone();
     let theme = theme::current(&ctx);
     let mut page = take_page_state(&ctx);
@@ -1291,45 +1628,63 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                 &mut pending,
                 show_latest_log,
             );
+            // 记录队列表格矩形，供批量添加结果提示锚定（共享通知）。
+            state.queue_list_anchor = page.table_rect;
             if snapshot.tasks.iter().any(|task| task.disconnected) {
                 ui.add_space(4.0);
                 render_disconnected_hint(ui, &theme);
             }
-            handle_shortcuts(&ctx, &snapshot, &mut page, &mut pending);
-            handle_dropped_files(&ctx, &mut page, &mut pending, &state.preset);
+            // 定位回退确认模态打开期间阻断键盘快捷键/拖放，避免与模态并发触发。
+            if page.locate_confirm.is_none() {
+                handle_shortcuts(&ctx, &snapshot, &mut page, &mut pending);
+                handle_dropped_files(&ctx, &mut page, state);
+            }
         });
 
     poll_locate_completion(&mut page);
     apply_pending(state, &ctx, &mut page, pending, &snapshot, cmd_tx);
     sync_log_selection(&mut page, &snapshot);
     render_windows(&ctx, &theme, &snapshot, &mut page, state);
+    render_locate_confirm(state, &ctx, &mut page, cmd_tx);
     put_page_state(&ctx, page);
 
     // 3FUI 队列页按设置刷新速度定时刷新；有运行任务时保持该节奏。
     ctx.request_repaint_after(interval);
 }
 
-/// 获取快照（按设置间隔节流；未接线时用 AppState 占位数据）。
+/// 获取快照（按设置间隔节流；读取共享 `Arc<QueueUiSnapshot>`，间隔内复用）。
+///
+/// 未接线时用 AppState 占位数据（同样缓存为 `Arc`，间隔内不重建）。
 fn obtain_snapshot(
     page: &mut QueuePageState,
     state: &AppState,
     interval: Duration,
-) -> QueueUiSnapshot {
-    let now = Instant::now();
+) -> Arc<QueueUiSnapshot> {
+    obtain_snapshot_with(page, state, interval, Instant::now(), &bridge)
+}
+
+/// 可注入时钟/桥获取器的快照读取实现（供 `obtain_snapshot` 与单测使用）。
+fn obtain_snapshot_with(
+    page: &mut QueuePageState,
+    state: &AppState,
+    interval: Duration,
+    now: Instant,
+    bridge_provider: &dyn Fn() -> Option<Arc<dyn QueueBridge>>,
+) -> Arc<QueueUiSnapshot> {
     let due = page
         .last_snapshot_at
-        .is_none_or(|at| now.duration_since(at) >= interval);
+        .is_none_or(|at| now.saturating_duration_since(at) >= interval);
     if due {
-        let snapshot = match bridge() {
-            Some(bridge) => bridge.snapshot(),
-            None => snapshot_from_app_state(state),
+        let snapshot = match bridge_provider() {
+            Some(bridge) => bridge.snapshot_shared(),
+            None => Arc::new(snapshot_from_app_state(state)),
         };
         page.last_snapshot_at = Some(now);
         page.cached_snapshot = Some(snapshot);
     }
     page.cached_snapshot
         .clone()
-        .unwrap_or_else(|| snapshot_from_app_state(state))
+        .unwrap_or_else(|| Arc::new(snapshot_from_app_state(state)))
 }
 
 /// 3FUI 任务日志窗口 `同步选择`（多 Tab 适配）：
@@ -1412,7 +1767,7 @@ fn render_engine_banner(ui: &mut egui::Ui, theme: Theme) {
                 widgets::wrapped_label(
                     ui,
                     "队列引擎当前不可用（通常因未找到 ffmpeg）：任务列表可能为空、操作不会生效，\
-                     请检查「软件设置 → 功能设定」中的 ffmpeg 路径后重启。",
+                     请检查「设置 → FFmpeg 版本管理」中的 ffmpeg 功能分配后重启。",
                     theme.text_secondary,
                     theme.font_small,
                 );
@@ -1549,8 +1904,9 @@ fn toolbar_buttons(
     }
     let locate = queue_toolbar_button(ui, "定位", 60.0);
     if locate.clicked() {
-        // 多选批量定位（输出优先、输入回退；空选择由执行阶段提示）。
+        // 多选批量定位（输出模式；未开始任务不定位输出，回退输入前先确认；空选择由执行阶段提示）。
         pending.locate_ids = Some(selected.clone());
+        pending.locate_mode = LocateMode::Outputs;
         pending.locate_anchor = Some(locate.rect);
     }
 }
@@ -1604,7 +1960,14 @@ fn render_task_menu(
 ) {
     ui.set_min_width(250.0);
     let selected = selected_ids(&snapshot.tasks, &page.selected);
-    if ui.button("添加文件到队列").clicked() {
+    // 队列来源异步添加；pending 时禁用菜单项并给出原因（共享菜单项）。
+    let add_files = menu::menu_item(
+        ui,
+        "添加文件到队列",
+        !state.queue_add_pending(),
+        Some(crate::state::BATCH_ADD_PENDING_TIP),
+    );
+    if add_files.clicked() {
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter("所有文件", &["*"])
             .set_title("添加文件到队列")
@@ -1614,8 +1977,8 @@ fn render_task_menu(
                 .into_iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
-            if let Ok(preset_json) = serde_json::to_string(&state.preset) {
-                pending.command(QueueUiCommand::AddPresetFiles { paths, preset_json });
+            if !paths.is_empty() {
+                let _ = submit_queue_batch(state, paths);
             }
         }
         ui.close();
@@ -2002,21 +2365,33 @@ fn queue_row_context_menu(
     page: &mut QueuePageState,
     pending: &mut Pending,
 ) {
-    // 3FUI 右键菜单四项均作用于「当前选中任务」（`获取选中任务ID`）。
+    // 3FUI 右键菜单五项均作用于「当前选中任务」（`获取选中任务ID`）；顺序与上游一致：
+    // 打开任务日志 → 定位输入 → 定位输出 → 复制命令行 → 查看任务参数（无分隔线）。
+    // 右键与 Shift+F10/菜单键共用本函数；菜单项始终可用（不因状态/缺失预禁用），
+    // 点击后按分类给出提示、确认或定位。
     let context_selected = selected_ids(&snapshot.tasks, selected);
     ui.set_min_width(170.0);
-    if ui.button("打开任务日志").clicked() {
+    if menu::menu_item(ui, "打开任务日志", true, None).clicked() {
         open_log_for_selection(page, pending, &context_selected);
         ui.close();
     }
-    let locate = ui.button("定位输出");
-    if locate.clicked() {
-        // 右键菜单同样支持多选批量定位。
+    let locate_input = menu::menu_item(ui, "定位输入", true, None);
+    if locate_input.clicked() {
+        // 输入模式：直接定位存在的输入文件（不看输出与状态）。
         pending.locate_ids = Some(context_selected.clone());
-        pending.locate_anchor = Some(locate.rect);
+        pending.locate_mode = LocateMode::Inputs;
+        pending.locate_anchor = Some(locate_input.rect);
         ui.close();
     }
-    let copy_command = ui.button("复制命令行");
+    let locate_output = menu::menu_item(ui, "定位输出", true, None);
+    if locate_output.clicked() {
+        // 右键菜单同样支持多选批量定位（输出模式；回退输入前先确认）。
+        pending.locate_ids = Some(context_selected.clone());
+        pending.locate_mode = LocateMode::Outputs;
+        pending.locate_anchor = Some(locate_output.rect);
+        ui.close();
+    }
+    let copy_command = menu::menu_item(ui, "复制命令行", true, None);
     if copy_command.clicked() {
         let lines: Vec<String> = context_selected
             .iter()
@@ -2031,7 +2406,7 @@ fn queue_row_context_menu(
         }
         ui.close();
     }
-    if ui.button("查看任务参数").clicked() {
+    if menu::menu_item(ui, "查看任务参数", true, None).clicked() {
         if let Some(id) = context_selected.first() {
             pending.open_params = Some(id.clone());
         }
@@ -2081,7 +2456,8 @@ fn render_table(
             .max(1.0))
     .floor() as usize)
         .max(1);
-    if name_editing.is_none() {
+    // 定位回退确认模态打开期间不接收表格键盘导航/快捷键，避免 Esc/Enter 等被后台表格抢先消费。
+    if name_editing.is_none() && page.locate_confirm.is_none() {
         let kb_active = page
             .kb_focused_id
             .is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)));
@@ -2186,8 +2562,8 @@ fn render_table(
         visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
     }
     // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先按 egui_extras 的同一口径
-    // 扣除 `scroll.allocated_width()`（本主题 bar 8 + inner margin 2 = 10px，不是仅 8px），
-    // 否则计划列宽、首帧推定 band_cells 与真实 remainder 末列会相差 2px。
+    // 扣除 `scroll.allocated_width()`（本主题 bar 8 + 全局内容间距 8 = 16px，不是仅 8px），
+    // 否则计划列宽、首帧推定 band_cells 与真实 remainder 末列会相差 8px。
     // `table_area.right()` 是队列表格/界面右缘：表头背景带与底线一直铺到这里，
     // 最后的竖线由下面的 `header_trailing_edge_rect(band)` 锚定在这个右缘。
     let table_area = ui.available_rect_before_wrap();
@@ -2724,6 +3100,12 @@ fn render_table(
             }
         });
     });
+    crate::wheel::record_scroll_target(
+        ui,
+        &body_output,
+        crate::wheel::TargetKind::Rows,
+        theme.table_row_height,
+    );
     // ScrollArea 的 inner_rect 才是扣除滚动槽后的真实表体命中区；空白单击清选用它，
     // 表头/滚动条/表外区域不触发。框选仍使用同一可见内容区。
     let body_rect = body_output.inner_rect.intersect(egui::Rect::from_min_max(
@@ -2985,13 +3367,69 @@ fn handle_shortcuts(
     }
 }
 
-/// 拖文件到队列表格 → `AddPresetFiles`（用当前预设直接建任务；无法序列化预设时降级为 `AddFiles`）。
-fn handle_dropped_files(
-    ctx: &egui::Context,
-    page: &mut QueuePageState,
-    pending: &mut Pending,
-    preset: &ffmpegfreeui_rs_core::preset::PresetV6,
-) {
+/// 队列来源异步批量提交：任务管理菜单/队列表格拖放/窗口拖入共用。
+///
+/// - 已存在队列来源 pending（`state.queue_add_pending()`）时消费本次操作但不重复提交，
+///   仅提示稍候（防重入；菜单项/拖放同时禁用）；
+/// - 无桥时返回 `false` 且不提示（调用方决定回退准备列表/提示引擎不可用）；
+/// - 路径为空返回 `false`；预设无法序列化等失败展示共享错误提示并返回 `true`
+///   （已消费，避免误入准备列表）。
+pub(crate) fn submit_queue_batch_with(
+    state: &mut AppState,
+    bridge: Option<&dyn QueueBridge>,
+    paths: Vec<String>,
+) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    if state.queue_add_pending() {
+        let anchor = state.queue_list_anchor;
+        state.notify_timed_at(
+            NotificationLevel::Info,
+            anchor,
+            crate::state::BATCH_ADD_PENDING_TIP,
+            crate::state::BATCH_ADD_PENDING_TIP_TTL,
+        );
+        return true;
+    }
+    let Some(bridge) = bridge else {
+        return false;
+    };
+    match state.start_batch_add(bridge, QueueBatchOrigin::Queue, paths, false) {
+        Ok(_) => true,
+        Err(message) => {
+            let anchor = state.queue_list_anchor;
+            state.notify_timed_at(
+                NotificationLevel::Error,
+                anchor,
+                crate::state::batch_add_failure_tip(&message),
+                crate::state::BATCH_ADD_FAILURE_TIP_TTL,
+            );
+            true
+        }
+    }
+}
+
+/// 队列来源异步提交（取全局桥；无桥时提示队列引擎不可用）。
+fn submit_queue_batch(state: &mut AppState, paths: Vec<String>) -> bool {
+    let bridge_handle = bridge();
+    if bridge_handle.is_none() {
+        let anchor = state.queue_list_anchor;
+        state.notify_timed_at(
+            NotificationLevel::Error,
+            anchor,
+            crate::state::BATCH_ADD_ENGINE_UNAVAILABLE_TIP,
+            crate::state::BATCH_ADD_FAILURE_TIP_TTL,
+        );
+        return false;
+    }
+    submit_queue_batch_with(state, bridge_handle.as_deref(), paths)
+}
+
+/// 拖文件到队列表格 → 异步批量提交（Queue 来源）。
+///
+/// 正常应用窗口拖放先由 app 层 `drop_into_queue` 消费；此路径用于嵌入/直接渲染场景。
+fn handle_dropped_files(ctx: &egui::Context, page: &mut QueuePageState, state: &mut AppState) {
     let dropped = ctx.input(|input| input.raw.dropped_files.clone());
     if dropped.is_empty() {
         return;
@@ -3008,13 +3446,12 @@ fn handle_dropped_files(
         .map(|file| file.path().to_path_buf())
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
-    if !paths.is_empty() {
-        match serde_json::to_string(preset) {
-            Ok(preset_json) => {
-                pending.command(QueueUiCommand::AddPresetFiles { paths, preset_json })
-            }
-            Err(_) => pending.command(QueueUiCommand::AddFiles { paths }),
-        }
+    if paths.is_empty() {
+        return;
+    }
+    // 无桥（截图/演示/嵌入）时不提示：完整应用里 app 已回退到准备列表路径。
+    if let Some(bridge_handle) = bridge() {
+        let _ = submit_queue_batch_with(state, Some(bridge_handle.as_ref()), paths);
         page.invalidate_snapshot();
     }
 }
@@ -3045,12 +3482,13 @@ fn apply_pending(
         state.info(message);
     }
     if let Some(ids) = pending.locate_ids {
-        start_locate(
+        request_locate(
             state,
             ctx,
             page,
             snapshot,
             ids,
+            pending.locate_mode,
             cmd_tx,
             pending.locate_anchor,
         );
@@ -3074,67 +3512,187 @@ fn apply_pending(
         if send_command(command) {
             page.invalidate_snapshot();
         } else {
-            state.info("队列引擎不可用：操作未发送，请检查 ffmpeg 路径设置后重启");
+            state.info(crate::state::BATCH_ADD_ENGINE_UNAVAILABLE_TIP);
         }
     }
 }
 
-/// 启动后台批量定位（输出存在→输出；否则输入回退；都缺只计数）。
+/// 响应定位请求（工具条「定位」/右键「定位输入」「定位输出」）。
 ///
 /// - 分类在 UI 线程完成（只做 `is_file` 判断，轻量）；
-/// - `reveal_many` 在后台线程执行（D-Bus/打开目录可能慢），结果用**现有**
-///   `UiCommand::Notify` 回填并请求重绘；
-/// - `locate_in_flight` 防重入，完成后由 [`poll_locate_completion`] 清除；
+/// - 无选中/无目标/进行中/未决确认期间直接给提示或忽略（未决确认期间新请求忽略，
+///   避免覆盖确认状态与叠加模态）；
+/// - 输出模式存在回退输入时先设 [`QueuePageState::locate_confirm`]，由
+///   [`render_locate_confirm`] 等用户确认后再定位；输入模式或无需回退时直接后台定位；
 /// - `anchor`：触发「定位」的按钮/菜单项矩形（ExFloatingTip 锚点；`None` = 无触发控件）。
-fn start_locate(
+#[allow(clippy::too_many_arguments)]
+fn request_locate(
     state: &mut AppState,
     ctx: &egui::Context,
     page: &mut QueuePageState,
     snapshot: &QueueUiSnapshot,
     ids: Vec<String>,
+    mode: LocateMode,
     cmd_tx: &Sender<UiCommand>,
     anchor: Option<egui::Rect>,
 ) {
-    let info = |state: &mut AppState, text: String| match anchor {
-        Some(rect) => state.info_at(rect, text),
-        None => state.info(text),
-    };
     if page.locate_in_flight {
-        info(state, "正在定位，请稍候".to_owned());
+        notify_locate(
+            state,
+            anchor,
+            NotificationLevel::Info,
+            "正在定位，请稍候".to_owned(),
+        );
         return;
     }
-    if ids.is_empty() {
-        info(state, "请先选择任务".to_owned());
+    if page.locate_confirm.is_some() {
         return;
     }
-    let targets =
-        classify_locate_targets(snapshot, &ids, |path| std::path::Path::new(path).is_file());
+    let plan = plan_locate(snapshot, &ids, mode, |path| {
+        std::path::Path::new(path).is_file()
+    });
+    match plan {
+        LocatePlan::Notice { level, message } => notify_locate(state, anchor, level, message),
+        LocatePlan::Confirm(mut confirm) => {
+            confirm.anchor = anchor;
+            page.locate_confirm = Some(confirm);
+        }
+        LocatePlan::Spawn(targets) => {
+            spawn_locate(state, ctx, page, targets, mode, anchor, cmd_tx);
+        }
+    }
+}
+
+/// 锚定到触发控件（有锚点）或普通通知（无触发控件）。
+fn notify_locate(
+    state: &mut AppState,
+    anchor: Option<egui::Rect>,
+    level: NotificationLevel,
+    message: String,
+) {
+    match anchor {
+        Some(rect) => state.notify_at(level, rect, message),
+        None => state.notify(level, message),
+    }
+}
+
+/// 取出/结算等待中的定位确认：确认→输出+回退输入；取消→仅已有输出
+/// （为空则不定位、不再提示）。返回 `None` 表示不启动定位。
+fn take_locate_confirm(
+    page: &mut QueuePageState,
+    confirmed: bool,
+) -> Option<(LocateTargets, LocateMode, Option<egui::Rect>)> {
+    let confirm = page.locate_confirm.take()?;
+    let targets = if confirmed {
+        confirm.targets
+    } else {
+        LocateTargets {
+            inputs: Vec::new(),
+            ..confirm.targets
+        }
+    };
     if targets.is_empty() {
-        let message = if targets.missing > 0 {
-            format!("没有可定位的输出或输入文件（{} 个任务）", targets.missing)
-        } else {
-            "没有可定位的文件".to_owned()
-        };
-        info(state, message);
+        None
+    } else {
+        Some((targets, confirm.mode, confirm.anchor))
+    }
+}
+
+/// 每帧渲染输出模式回退确认（复用共享 [`widgets::show_confirm_modal`]；`ConfirmAction::None`，
+/// 在队列页本地处理返回值，不依赖全局确认分发）。
+///
+/// 全局确认/错误/信息模态同帧存在时让位（共享模态使用固定 Id，避免同帧叠加）。
+fn render_locate_confirm(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    page: &mut QueuePageState,
+    cmd_tx: &Sender<UiCommand>,
+) {
+    let Some((title, prompt)) = page
+        .locate_confirm
+        .as_ref()
+        .map(|confirm| (confirm.mode.title().to_owned(), confirm.prompt.clone()))
+    else {
+        return;
+    };
+    if state.confirm.is_some()
+        || state.error_dialog.is_some()
+        || state.message_dialog.is_some()
+        || state.notice_guide.is_some()
+    {
         return;
     }
+    let dialog = ConfirmDialog {
+        title,
+        message: prompt.message,
+        confirm_text: prompt.confirm_text,
+        cancel_text: prompt.cancel_text,
+        danger: false,
+        action: ConfirmAction::None,
+    };
+    let Some(confirmed) = widgets::show_confirm_modal(ctx, &dialog) else {
+        return;
+    };
+    if let Some((targets, mode, anchor)) = take_locate_confirm(page, confirmed)
+        && !page.locate_in_flight
+    {
+        spawn_locate(state, ctx, page, targets, mode, anchor, cmd_tx);
+    }
+}
+
+/// 后台定位线程创建失败文案（`定位输入失败：…` / `定位输出失败：…`）。
+fn locate_spawn_failed(mode: LocateMode, error: &std::io::Error) -> String {
+    format!("{}失败：{error}", mode.title())
+}
+
+/// 后台批量定位：`reveal_many` 在线程执行（D-Bus/打开目录可能慢），结果用现有
+/// `UiCommand::Notify` 回填并请求重绘；`locate_in_flight` 防重入，完成后由
+/// [`poll_locate_completion`] 清除；线程创建失败立即通知并复位（避免静默）。
+fn spawn_locate(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    page: &mut QueuePageState,
+    targets: LocateTargets,
+    mode: LocateMode,
+    anchor: Option<egui::Rect>,
+    cmd_tx: &Sender<UiCommand>,
+) {
     let paths = targets.paths();
+    if paths.is_empty() {
+        notify_locate(
+            state,
+            anchor,
+            NotificationLevel::Info,
+            "没有可定位的文件".to_owned(),
+        );
+        return;
+    }
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    page.locate_in_flight = true;
-    page.locate_done = Some(Arc::new(Mutex::new(done_rx)));
     let ctx = ctx.clone();
     let cmd_tx = cmd_tx.clone();
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("ffmpegfreeui-rs-queue-locate".to_owned())
         .spawn(move || {
             let outcome = reveal_many(&paths);
-            let text = locate_notice_text(&targets, &outcome);
+            let text = locate_notice_text(&targets, &outcome, mode);
             let level = locate_notice_level(&targets, &outcome);
             let _ = cmd_tx.send(locate_result_command(level, anchor, text));
             // 完成信号（发送失败也不影响：线程结束时通道断开同样被视为完成）。
             let _ = done_tx.send(());
             ctx.request_repaint();
         });
+    match spawned {
+        Ok(_) => {
+            page.locate_in_flight = true;
+            page.locate_done = Some(Arc::new(Mutex::new(done_rx)));
+        }
+        Err(error) => {
+            page.locate_in_flight = false;
+            page.locate_done = None;
+            let message = locate_spawn_failed(mode, &error);
+            notify_locate(state, anchor, NotificationLevel::Warning, message);
+        }
+    }
 }
 
 /// 定位完成的回填命令：有触发控件（工具条「定位」/右键「定位输出」）时带锚点。
@@ -4166,7 +4724,7 @@ mod tests {
                 "/out/a.mkv" | "/in/a.mkv" | "/in/b.mkv" | "/in/c.mkv" | "/in/e.mkv"
             )
         };
-        let targets = classify_locate_targets(&snapshot, &ids, exists);
+        let targets = classify_locate_targets(&snapshot, &ids, LocateMode::Outputs, exists);
         assert_eq!(targets.outputs, vec!["/out/a.mkv"], "输出存在优先且去重");
         assert_eq!(
             targets.inputs,
@@ -4189,7 +4747,8 @@ mod tests {
     #[test]
     fn classify_locate_all_missing_is_empty_targets() {
         let snapshot = snapshot_with(vec![task("a", QueueTaskState::Pending)], &[]);
-        let targets = classify_locate_targets(&snapshot, &["a".to_owned()], |_| false);
+        let targets =
+            classify_locate_targets(&snapshot, &["a".to_owned()], LocateMode::Outputs, |_| false);
         assert!(targets.is_empty());
         assert_eq!(targets.missing, 1);
         assert_eq!(targets.task_count(), 1);
@@ -4243,7 +4802,7 @@ mod tests {
                 error: "无法打开文件管理器".to_owned(),
             }],
         };
-        let text = locate_notice_text(&targets, &outcome);
+        let text = locate_notice_text(&targets, &outcome, LocateMode::Outputs);
         assert!(text.contains("已定位 1 个文件"), "{text}");
         assert!(text.contains("1 个任务回退定位输入文件"), "{text}");
         assert!(text.contains("1 个任务输出与输入均缺失"), "{text}");
@@ -4264,7 +4823,7 @@ mod tests {
             opened_dirs: Vec::new(),
             failures: Vec::new(),
         };
-        let ok_text = locate_notice_text(&ok_targets, &ok_outcome);
+        let ok_text = locate_notice_text(&ok_targets, &ok_outcome, LocateMode::Outputs);
         assert!(ok_text.contains("已定位 2 个文件"), "{ok_text}");
         assert!(!ok_text.contains("失败"), "{ok_text}");
         assert_eq!(
@@ -4285,6 +4844,887 @@ mod tests {
         poll_locate_completion(&mut page);
         assert!(!page.locate_in_flight, "完成后应清除防重入标记");
         assert!(page.locate_done.is_none());
+    }
+
+    fn temp_locate_file(tag: &str, name: &str) -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-locate-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("应能创建定位测试临时目录");
+        let path = root.join(name);
+        std::fs::write(&path, b"x").expect("应能写入定位测试临时文件");
+        (root, path.to_string_lossy().into_owned())
+    }
+
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    const LOCATE_MENU_ITEMS: [&str; 5] = [
+        "打开任务日志",
+        "定位输入",
+        "定位输出",
+        "复制命令行",
+        "查看任务参数",
+    ];
+
+    fn menu_items_in_order(rects: &[(String, egui::Rect)]) -> Vec<String> {
+        let mut items: Vec<(f32, String)> = rects
+            .iter()
+            .filter(|(text, _)| LOCATE_MENU_ITEMS.contains(&text.as_str()))
+            .map(|(text, rect)| (rect.top(), text.clone()))
+            .collect();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        items.into_iter().map(|(_, text)| text).collect()
+    }
+
+    fn click_press(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_release(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn secondary_press(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn secondary_release(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn queue_menu_has_five_items_with_locate_input() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let tasks = vec![
+            task("a", QueueTaskState::Pending),
+            task("b", QueueTaskState::Running),
+            task("c", QueueTaskState::Completed),
+        ];
+        let snapshot = QueueUiSnapshot {
+            tasks,
+            ..QueueUiSnapshot::default()
+        };
+        let mut page = QueuePageState::default();
+        let mut pending = Pending::default();
+        let frame = |page: &mut QueuePageState,
+                     pending: &mut Pending,
+                     events: Vec<egui::Event>|
+         -> Vec<(String, egui::Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 700.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render_table(ui, &theme, &snapshot, page, pending, false);
+            });
+            let rects = collect_text_rects(&output);
+            output.textures_delta.clear();
+            rects
+        };
+        for _ in 0..2 {
+            let _ = frame(&mut page, &mut pending, Vec::new());
+        }
+        let row = page.table_row_rects[0];
+        page.selected = set(&["a", "c"]);
+        page.anchor = Some("a".to_owned());
+        let pos = row.center();
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = frame(&mut page, &mut pending, vec![secondary_press(pos)]);
+        let _ = frame(&mut page, &mut pending, vec![secondary_release(pos)]);
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            rects = frame(&mut page, &mut pending, Vec::new());
+        }
+        assert_eq!(
+            menu_items_in_order(&rects),
+            LOCATE_MENU_ITEMS.to_vec(),
+            "右键菜单应固定为 5 项且顺序与上游一致：{rects:?}"
+        );
+        // 点击「定位输入」：携带多选 ids（按任务顺序）、输入模式与菜单项锚点。
+        let item = rects
+            .iter()
+            .find(|(text, _)| text == "定位输入")
+            .expect("右键菜单应渲染「定位输入」");
+        let click = item.1.center();
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        let _ = frame(&mut page, &mut pending, vec![click_press(click)]);
+        pending = Pending::default();
+        let _ = frame(&mut page, &mut pending, vec![click_release(click)]);
+        assert_eq!(
+            pending.locate_ids,
+            Some(vec!["a".to_owned(), "c".to_owned()]),
+            "定位输入应作用于当前选中任务集合（按任务顺序）"
+        );
+        assert_eq!(pending.locate_mode, LocateMode::Inputs);
+        let anchor = pending.locate_anchor.expect("菜单项应提供定位锚点");
+        assert!(
+            anchor.contains(click),
+            "定位锚点应为被点击菜单项矩形：anchor={anchor:?} click={click:?}"
+        );
+        assert_eq!(
+            page.selected,
+            set(&["a", "c"]),
+            "右键已选中行应保留多选，不得被菜单点击清选"
+        );
+    }
+
+    #[test]
+    fn menu_keyboard_path_shares_items() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let tasks = vec![
+            task("a", QueueTaskState::Pending),
+            task("b", QueueTaskState::Pending),
+            task("c", QueueTaskState::Pending),
+        ];
+        let snapshot = QueueUiSnapshot {
+            tasks,
+            ..QueueUiSnapshot::default()
+        };
+        let mut page = QueuePageState::default();
+        let mut pending = Pending::default();
+        let frame = |page: &mut QueuePageState,
+                     pending: &mut Pending,
+                     events: Vec<egui::Event>|
+         -> Vec<(String, egui::Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 700.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                render_table(ui, &theme, &snapshot, page, pending, false);
+            });
+            let rects = collect_text_rects(&output);
+            output.textures_delta.clear();
+            rects
+        };
+        for _ in 0..2 {
+            let _ = frame(&mut page, &mut pending, Vec::new());
+        }
+        // 点击首行 → Tab 聚焦 → ↓ 到第二行 → Shift+F10 打开同一行菜单。
+        let pos = page.table_row_rects[0].center();
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = frame(&mut page, &mut pending, vec![click_press(pos)]);
+        let _ = frame(&mut page, &mut pending, vec![click_release(pos)]);
+        assert_eq!(page.selected, set(&["a"]), "点击首行应选中 a");
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let _ = frame(&mut page, &mut pending, Vec::new());
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![keyboard_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(page.selected, set(&["b"]), "↓ 应聚焦并单选 b");
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                keyboard_event(egui::Key::F10, egui::Modifiers::SHIFT),
+            ],
+        );
+        assert!(
+            page.kb_menu_row.is_some(),
+            "Shift+F10 应在键盘焦点行打开行上下文菜单"
+        );
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            rects = frame(&mut page, &mut pending, Vec::new());
+        }
+        assert_eq!(
+            menu_items_in_order(&rects),
+            LOCATE_MENU_ITEMS.to_vec(),
+            "键盘菜单应与右键菜单共用同一 5 项内容：{rects:?}"
+        );
+        // 键盘菜单同样能触发「定位输入」（证明共用 queue_row_context_menu）。
+        let item = rects
+            .iter()
+            .find(|(text, _)| text == "定位输入")
+            .expect("键盘菜单应渲染「定位输入」");
+        let click = item.1.center();
+        let _ = frame(
+            &mut page,
+            &mut pending,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        let _ = frame(&mut page, &mut pending, vec![click_press(click)]);
+        pending = Pending::default();
+        let _ = frame(&mut page, &mut pending, vec![click_release(click)]);
+        assert_eq!(pending.locate_ids, Some(vec!["b".to_owned()]));
+        assert_eq!(pending.locate_mode, LocateMode::Inputs);
+    }
+
+    #[test]
+    fn locate_output_skips_pending_and_asks_before_input_fallback() {
+        // 1) 分类：未开始任务即使输出存在也不定位输出；非未开始任务输出存在→输出。
+        let mut pending_task = task("pending", QueueTaskState::Pending);
+        pending_task.output_path = Some("/out/pending.mkv".to_owned());
+        let mut pending_no_input = task("pending-no-input", QueueTaskState::Pending);
+        pending_no_input.output_path = Some("/out/pending-no-input.mkv".to_owned());
+        let mut running = task("running", QueueTaskState::Running);
+        running.output_path = Some("/out/running.mkv".to_owned());
+        let mut paused = task("paused", QueueTaskState::Paused);
+        paused.output_path = Some("/out/paused.mkv".to_owned());
+        let mut stopped = task("stopped", QueueTaskState::Stopped);
+        stopped.output_path = Some("/out/stopped.mkv".to_owned());
+        let mut error = task("error", QueueTaskState::Error);
+        error.output_path = Some("/out/error.mkv".to_owned());
+        let mut completed = task("completed", QueueTaskState::Completed);
+        completed.output_path = Some("/out/completed.mkv".to_owned());
+        let snapshot = snapshot_with(
+            vec![
+                pending_task,
+                pending_no_input,
+                running,
+                paused,
+                stopped,
+                error,
+                completed,
+            ],
+            &[
+                ("pending", "/in/pending.mkv"),
+                ("pending-no-input", "/in/missing.mkv"),
+                ("running", "/in/running.mkv"),
+                ("paused", "/in/paused.mkv"),
+                ("stopped", "/in/stopped.mkv"),
+                ("error", "/in/error.mkv"),
+                ("completed", "/in/completed.mkv"),
+            ],
+        );
+        let all = ids(&snapshot.tasks);
+        let exists = |path: &str| {
+            matches!(
+                path,
+                "/out/pending.mkv"
+                    | "/out/pending-no-input.mkv"
+                    | "/out/running.mkv"
+                    | "/out/paused.mkv"
+                    | "/out/stopped.mkv"
+                    | "/out/error.mkv"
+                    | "/out/completed.mkv"
+                    | "/in/pending.mkv"
+            )
+        };
+        let targets = classify_locate_targets(&snapshot, &all, LocateMode::Outputs, exists);
+        assert_eq!(
+            targets.outputs,
+            vec![
+                "/out/running.mkv",
+                "/out/paused.mkv",
+                "/out/stopped.mkv",
+                "/out/error.mkv",
+                "/out/completed.mkv"
+            ],
+            "未开始任务不得进入输出目标；其它状态输出存在→输出"
+        );
+        assert_eq!(
+            targets.inputs,
+            vec!["/in/pending.mkv"],
+            "未开始任务即使输出存在也应走输入回退"
+        );
+        assert_eq!(targets.missing, 1, "未开始任务输出存在但输入缺失应计入缺失");
+        assert_eq!(targets.task_count(), 7);
+
+        // 2) 回退确认文案（纯函数）。
+        let pending_prompt = locate_fallback_prompt(1, 1, 0, Some(true)).expect("单选未开始应询问");
+        assert_eq!(
+            pending_prompt.message,
+            "该任务尚未开始，没有可定位的输出文件。是否改为定位输入文件？"
+        );
+        assert_eq!(pending_prompt.confirm_text, "定位输入");
+        assert_eq!(pending_prompt.cancel_text, "取消");
+        let other_prompt =
+            locate_fallback_prompt(1, 1, 0, Some(false)).expect("单选非未开始应询问");
+        assert_eq!(
+            other_prompt.message,
+            "未找到输出文件，是否改为定位输入文件？"
+        );
+        let multi = locate_fallback_prompt(3, 2, 1, None).expect("多选应询问");
+        assert_eq!(
+            multi.message,
+            "2 个任务没有可定位的输出文件。是否同时定位这些任务的输入文件？\n另有 1 个任务没有可定位的文件。"
+        );
+        assert_eq!(multi.confirm_text, "一并定位");
+        assert_eq!(multi.cancel_text, "取消");
+        assert!(
+            locate_fallback_prompt(6, 0, 1, Some(false)).is_none(),
+            "不存在回退输入时不得弹确认；缺失随结果通知体现"
+        );
+
+        // 3) 计划：输出模式存在回退输入 → 确认，不直接定位。
+        let plan = plan_locate(
+            &snapshot,
+            &["pending".to_owned()],
+            LocateMode::Outputs,
+            exists,
+        );
+        match plan {
+            LocatePlan::Confirm(confirm) => {
+                assert_eq!(confirm.mode, LocateMode::Outputs);
+                assert!(confirm.targets.outputs.is_empty());
+                assert_eq!(confirm.targets.inputs, vec!["/in/pending.mkv"]);
+                assert_eq!(confirm.fallback_count, 1);
+                assert!(confirm.single_pending);
+                assert_eq!(confirm.prompt.message, pending_prompt.message);
+            }
+            other => panic!("存在回退输入应进入确认，实际：{other:?}"),
+        }
+
+        // 4) 流程：真实临时文件 → 未决确认；未决期间新请求忽略；确认/取消目标集合。
+        let (root, input_path) = temp_locate_file("fallback-flow", "input.mkv");
+        let output_path = root.join("output.mkv").to_string_lossy().into_owned();
+        std::fs::write(&output_path, b"x").expect("应能写入临时输出文件");
+        let mut flow_task = task("p", QueueTaskState::Pending);
+        flow_task.output_path = Some(output_path.clone());
+        let flow_snapshot = snapshot_with(vec![flow_task], &[("p", &input_path)]);
+        let ctx = egui::Context::default();
+        let mut state = app_state();
+        let mut page = QueuePageState::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(60.0, 35.0));
+        request_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &flow_snapshot,
+            vec!["p".to_owned()],
+            LocateMode::Outputs,
+            &cmd_tx,
+            Some(anchor),
+        );
+        let confirm = page
+            .locate_confirm
+            .as_ref()
+            .expect("存在回退输入时应先询问");
+        assert!(!page.locate_in_flight, "询问阶段不得启动后台定位线程");
+        assert_eq!(confirm.mode, LocateMode::Outputs);
+        assert_eq!(confirm.anchor, Some(anchor));
+        assert!(
+            confirm.targets.outputs.is_empty(),
+            "未开始任务不得定位既有输出"
+        );
+        assert_eq!(confirm.targets.inputs, vec![input_path.clone()]);
+        assert!(
+            confirm.prompt.message.contains("尚未开始"),
+            "实际：{}",
+            confirm.prompt.message
+        );
+        assert!(
+            state.notifications.is_empty(),
+            "询问阶段不应额外弹空目标提示：{:?}",
+            state.notifications
+        );
+        let before = page.locate_confirm.clone();
+        request_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &flow_snapshot,
+            vec!["p".to_owned()],
+            LocateMode::Inputs,
+            &cmd_tx,
+            Some(anchor),
+        );
+        assert_eq!(page.locate_confirm, before, "未决确认期间新请求不得覆盖");
+        assert!(!page.locate_in_flight, "被忽略的请求不得启动定位");
+        // 确认：输出 + 回退输入都作为目标（此处无输出，仅回退输入）。
+        let (targets, mode, got_anchor) =
+            take_locate_confirm(&mut page, true).expect("确认应产生目标");
+        assert_eq!(mode, LocateMode::Outputs);
+        assert_eq!(got_anchor, Some(anchor));
+        assert_eq!(
+            targets.paths(),
+            vec![PathBuf::from(&input_path)],
+            "确认后应定位回退输入"
+        );
+        assert!(page.locate_confirm.is_none());
+        // 取消且没有可定位输出：不产生定位，也不再提示。
+        let notices_before = state.notifications.len();
+        request_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &flow_snapshot,
+            vec!["p".to_owned()],
+            LocateMode::Outputs,
+            &cmd_tx,
+            Some(anchor),
+        );
+        assert!(page.locate_confirm.is_some());
+        assert!(
+            take_locate_confirm(&mut page, false).is_none(),
+            "取消且无输出时不应产生定位"
+        );
+        assert!(page.locate_confirm.is_none());
+        assert_eq!(
+            state.notifications.len(),
+            notices_before,
+            "取消且无输出时不应再弹提示"
+        );
+
+        // 5) 批量混合：确认并入回退输入；取消只保留已有输出；缺失说明进确认提示与结果通知。
+        let mut done = task("done", QueueTaskState::Completed);
+        done.output_path = Some("/out/done.mkv".to_owned());
+        let mut pending_mix = task("pending", QueueTaskState::Pending);
+        pending_mix.output_path = Some("/out/pending.mkv".to_owned());
+        let error_mix = task("missing", QueueTaskState::Error);
+        let mix_snapshot = snapshot_with(
+            vec![done, pending_mix, error_mix],
+            &[
+                ("done", "/in/done.mkv"),
+                ("pending", "/in/pending.mkv"),
+                ("missing", "/in/missing.mkv"),
+            ],
+        );
+        let mix_ids = ids(&mix_snapshot.tasks);
+        let mix_exists = |path: &str| {
+            matches!(
+                path,
+                "/out/done.mkv" | "/out/pending.mkv" | "/in/pending.mkv"
+            )
+        };
+        let LocatePlan::Confirm(confirm_plan) =
+            plan_locate(&mix_snapshot, &mix_ids, LocateMode::Outputs, mix_exists)
+        else {
+            panic!("批量混合应进入确认");
+        };
+        assert_eq!(
+            confirm_plan.prompt.message,
+            "1 个任务没有可定位的输出文件。是否同时定位这些任务的输入文件？\n另有 1 个任务没有可定位的文件。"
+        );
+        assert_eq!(confirm_plan.fallback_count, 1);
+        assert_eq!(confirm_plan.targets.outputs, vec!["/out/done.mkv"]);
+        assert_eq!(confirm_plan.targets.inputs, vec!["/in/pending.mkv"]);
+        let mut page = QueuePageState {
+            locate_confirm: Some(confirm_plan.clone()),
+            ..QueuePageState::default()
+        };
+        let (confirmed, _, _) = take_locate_confirm(&mut page, true).expect("确认应产生目标");
+        assert_eq!(confirmed.outputs, vec!["/out/done.mkv"]);
+        assert_eq!(confirmed.inputs, vec!["/in/pending.mkv"]);
+        let mut page = QueuePageState {
+            locate_confirm: Some(confirm_plan),
+            ..QueuePageState::default()
+        };
+        let (cancelled, _, _) =
+            take_locate_confirm(&mut page, false).expect("取消仍应定位已有输出");
+        assert_eq!(cancelled.outputs, vec!["/out/done.mkv"]);
+        assert!(cancelled.inputs.is_empty(), "取消后不得包含回退输入");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locate_inputs_targets_inputs_directly() {
+        let mut a = task("a", QueueTaskState::Pending);
+        a.output_path = Some("/out/a.mkv".to_owned());
+        let mut b = task("b", QueueTaskState::Completed);
+        b.output_path = Some("/out/b.mkv".to_owned());
+        let c = task("c", QueueTaskState::Running);
+        let mut d = task("d", QueueTaskState::Stopped);
+        d.output_path = Some("/out/d.mkv".to_owned());
+        let snapshot = snapshot_with(
+            vec![a, b, c, d],
+            &[
+                ("a", "/in/a.mkv"),
+                ("b", "/in/a.mkv"),
+                ("c", "/in/missing.mkv"),
+                ("d", "/in/d.mkv"),
+            ],
+        );
+        let exists = |path: &str| {
+            matches!(
+                path,
+                "/out/a.mkv" | "/out/b.mkv" | "/out/d.mkv" | "/in/a.mkv" | "/in/d.mkv"
+            )
+        };
+        let all = ids(&snapshot.tasks);
+        let input_targets = classify_locate_targets(&snapshot, &all, LocateMode::Inputs, exists);
+        assert!(input_targets.outputs.is_empty(), "输入模式 outputs 恒空");
+        assert_eq!(
+            input_targets.inputs,
+            vec!["/in/a.mkv", "/in/d.mkv"],
+            "输入存在即收集（按路径去重）；输出存在不影响分类"
+        );
+        assert_eq!(input_targets.missing, 1, "输入缺失只计数");
+        assert_eq!(input_targets.task_count(), 4, "去重后仍按任务数计数");
+        let plan = plan_locate(&snapshot, &all, LocateMode::Inputs, exists);
+        match plan {
+            LocatePlan::Spawn(targets) => {
+                assert_eq!(targets.inputs, vec!["/in/a.mkv", "/in/d.mkv"]);
+                assert!(targets.outputs.is_empty());
+                assert_eq!(targets.missing, 1);
+            }
+            other => panic!("输入模式应直接定位，不进入确认：{other:?}"),
+        }
+        // 输入模式全部缺失 → 无目标提示，不弹确认。
+        let missing_plan = plan_locate(&snapshot, &["c".to_owned()], LocateMode::Inputs, exists);
+        match missing_plan {
+            LocatePlan::Notice { level, message } => {
+                assert_eq!(level, NotificationLevel::Info);
+                assert_eq!(message, "未找到可定位的输入文件");
+            }
+            other => panic!("输入模式无目标应提示：{other:?}"),
+        }
+        assert_eq!(
+            locate_empty_message(LocateMode::Inputs),
+            "未找到可定位的输入文件"
+        );
+        assert_eq!(
+            locate_empty_message(LocateMode::Outputs),
+            "没有可定位的输出文件，输入文件也不存在"
+        );
+        // 输入模式请求：全部缺失时只提示，不设确认、不启动线程。
+        let mut state = app_state();
+        let mut page = QueuePageState::default();
+        let ctx = egui::Context::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let anchor = egui::Rect::from_min_size(egui::pos2(1.0, 2.0), egui::vec2(60.0, 35.0));
+        request_locate(
+            &mut state,
+            &ctx,
+            &mut page,
+            &snapshot,
+            vec!["c".to_owned()],
+            LocateMode::Inputs,
+            &cmd_tx,
+            Some(anchor),
+        );
+        assert!(page.locate_confirm.is_none(), "输入模式不弹回退确认");
+        assert!(!page.locate_in_flight, "无目标不得启动后台定位");
+        let notice = state.notifications.back().expect("无目标应给提示");
+        assert_eq!(notice.text, "未找到可定位的输入文件");
+        assert_eq!(notice.anchor, Some(anchor));
+    }
+
+    #[test]
+    fn locate_fallback_count_uses_task_count_with_duplicate_inputs() {
+        // 两个未开始任务共用同一输入路径：定位路径仍按路径去重，但确认文案的 K 按任务数。
+        let mut a = task("a", QueueTaskState::Pending);
+        a.output_path = Some("/out/a.mkv".to_owned());
+        let mut b = task("b", QueueTaskState::Pending);
+        b.output_path = Some("/out/b.mkv".to_owned());
+        let mut c = task("c", QueueTaskState::Completed);
+        c.output_path = Some("/out/c.mkv".to_owned());
+        let snapshot = snapshot_with(
+            vec![a, b, c],
+            &[
+                ("a", "/in/shared.mkv"),
+                ("b", "/in/shared.mkv"),
+                ("c", "/in/missing-c.mkv"),
+            ],
+        );
+        let all = ids(&snapshot.tasks);
+        let exists = |path: &str| path == "/in/shared.mkv";
+        let targets = classify_locate_targets(&snapshot, &all, LocateMode::Outputs, exists);
+        assert!(targets.outputs.is_empty());
+        assert_eq!(
+            targets.inputs,
+            vec!["/in/shared.mkv"],
+            "定位路径仍按路径去重（a、b 共用同一输入只收集一次）"
+        );
+        assert_eq!(targets.missing, 1, "c 输出不存在且输入不存在→缺失");
+        assert_eq!(targets.task_count(), 3);
+        match plan_locate(&snapshot, &all, LocateMode::Outputs, exists) {
+            LocatePlan::Confirm(confirm) => {
+                assert_eq!(
+                    confirm.fallback_count, 2,
+                    "回退任务数应按任务计数（a、b），不是去重后的输入路径数 1"
+                );
+                assert_eq!(
+                    confirm.targets.inputs,
+                    vec!["/in/shared.mkv"],
+                    "去重后的定位路径保持不变"
+                );
+                assert_eq!(
+                    confirm.prompt.message,
+                    "2 个任务没有可定位的输出文件。是否同时定位这些任务的输入文件？\n另有 1 个任务没有可定位的文件。"
+                );
+                assert_eq!(confirm.prompt.confirm_text, "一并定位");
+            }
+            other => panic!("应进入回退确认：{other:?}"),
+        }
+
+        // 仅两个重复输入任务、无缺失：K 仍为 2，确认后只定位一次去重路径。
+        let snapshot_dup = snapshot_with(
+            vec![
+                task("a", QueueTaskState::Pending),
+                task("b", QueueTaskState::Pending),
+            ],
+            &[("a", "/in/shared.mkv"), ("b", "/in/shared.mkv")],
+        );
+        let exists_dup = |path: &str| path == "/in/shared.mkv";
+        let LocatePlan::Confirm(confirm) = plan_locate(
+            &snapshot_dup,
+            &ids(&snapshot_dup.tasks),
+            LocateMode::Outputs,
+            exists_dup,
+        ) else {
+            panic!("重复输入应进入确认");
+        };
+        assert_eq!(confirm.fallback_count, 2);
+        assert_eq!(
+            confirm.prompt.message,
+            "2 个任务没有可定位的输出文件。是否同时定位这些任务的输入文件？"
+        );
+        assert_eq!(confirm.targets.inputs, vec!["/in/shared.mkv"]);
+        let mut page = QueuePageState {
+            locate_confirm: Some(confirm),
+            ..QueuePageState::default()
+        };
+        let (confirmed, _, _) = take_locate_confirm(&mut page, true).expect("确认应产生目标");
+        assert_eq!(
+            confirmed.paths(),
+            vec![PathBuf::from("/in/shared.mkv")],
+            "重复输入路径只定位一次"
+        );
+
+        // 输出模式既有语义不变：非未开始任务输出存在→定位输出，不被重复输入影响。
+        let mut d = task("d", QueueTaskState::Completed);
+        d.output_path = Some("/out/d.mkv".to_owned());
+        let snapshot_out = snapshot_with(vec![d], &[("d", "/in/shared.mkv")]);
+        let output_targets = classify_locate_targets(
+            &snapshot_out,
+            &["d".to_owned()],
+            LocateMode::Outputs,
+            |path| matches!(path, "/out/d.mkv" | "/in/shared.mkv"),
+        );
+        assert_eq!(output_targets.outputs, vec!["/out/d.mkv"]);
+        assert!(output_targets.inputs.is_empty());
+    }
+
+    #[test]
+    fn locate_batch_and_failure_notifications() {
+        use ffmpegfreeui_rs_platform::paths::RevealFailure;
+
+        // 输出模式：回退 + 缺失 + 失败（≤3 条明细，超出「等」）。
+        let targets = LocateTargets {
+            outputs: vec!["/out/a.mkv".to_owned(), "/out/b.mkv".to_owned()],
+            inputs: vec!["/in/c.mkv".to_owned(), "/in/d.mkv".to_owned()],
+            missing: 2,
+            tasks: 6,
+        };
+        let failures: Vec<RevealFailure> = (1..=4)
+            .map(|index| RevealFailure {
+                path: PathBuf::from(format!("/out/f{index}.mkv")),
+                error: "无法打开文件管理器".to_owned(),
+            })
+            .collect();
+        let outcome = RevealOutcome {
+            selected: vec![
+                PathBuf::from("/out/a.mkv"),
+                PathBuf::from("/out/b.mkv"),
+                PathBuf::from("/in/c.mkv"),
+                PathBuf::from("/in/d.mkv"),
+            ],
+            opened_dirs: vec![PathBuf::from("/out")],
+            failures,
+        };
+        let text = locate_notice_text(&targets, &outcome, LocateMode::Outputs);
+        assert!(text.contains("已定位 4 个文件"), "{text}");
+        assert!(text.contains("已打开 1 个目录"), "{text}");
+        assert!(text.contains("2 个任务回退定位输入文件"), "{text}");
+        assert!(text.contains("2 个任务输出与输入均缺失"), "{text}");
+        assert!(
+            text.contains(
+                "失败 4 个：/out/f1.mkv（无法打开文件管理器）；/out/f2.mkv（无法打开文件管理器）；/out/f3.mkv（无法打开文件管理器） 等"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("/out/f4.mkv"), "失败明细最多 3 条：{text}");
+        assert_eq!(
+            locate_notice_level(&targets, &outcome),
+            NotificationLevel::Warning
+        );
+
+        // 输入模式：不出现回退/输出缺失措辞，缺失用输入模式文案。
+        let input_targets = LocateTargets {
+            outputs: Vec::new(),
+            inputs: vec!["/in/a.mkv".to_owned(), "/in/b.mkv".to_owned()],
+            missing: 2,
+            tasks: 4,
+        };
+        let input_outcome = RevealOutcome {
+            selected: vec![PathBuf::from("/in/a.mkv"), PathBuf::from("/in/b.mkv")],
+            opened_dirs: Vec::new(),
+            failures: Vec::new(),
+        };
+        let input_text = locate_notice_text(&input_targets, &input_outcome, LocateMode::Inputs);
+        assert!(input_text.contains("已定位 2 个文件"), "{input_text}");
+        assert!(
+            input_text.contains("另有 2 个任务没有可定位的输入文件"),
+            "{input_text}"
+        );
+        assert!(!input_text.contains("回退定位输入文件"), "{input_text}");
+        assert!(!input_text.contains("输出与输入均缺失"), "{input_text}");
+        assert_eq!(
+            locate_notice_level(&input_targets, &input_outcome),
+            NotificationLevel::Warning
+        );
+        // 全部成功 → Success。
+        let ok_targets = LocateTargets {
+            outputs: Vec::new(),
+            inputs: vec!["/in/a.mkv".to_owned()],
+            missing: 0,
+            tasks: 1,
+        };
+        let ok_outcome = RevealOutcome {
+            selected: vec![PathBuf::from("/in/a.mkv")],
+            opened_dirs: Vec::new(),
+            failures: Vec::new(),
+        };
+        assert_eq!(
+            locate_notice_level(&ok_targets, &ok_outcome),
+            NotificationLevel::Success
+        );
+        assert!(!locate_notice_text(&ok_targets, &ok_outcome, LocateMode::Inputs).contains("回退"));
+        // 空结果（不应到达）。
+        let empty = LocateTargets::default();
+        let empty_outcome = RevealOutcome {
+            selected: Vec::new(),
+            opened_dirs: Vec::new(),
+            failures: Vec::new(),
+        };
+        assert_eq!(
+            locate_notice_text(&empty, &empty_outcome, LocateMode::Outputs),
+            "没有可定位的文件"
+        );
+        // 线程创建失败文案（静态分支；实际 spawn 失败无法在本机单测注入）。
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            locate_spawn_failed(LocateMode::Inputs, &error),
+            "定位输入失败：denied"
+        );
+        assert_eq!(
+            locate_spawn_failed(LocateMode::Outputs, &error),
+            "定位输出失败：denied"
+        );
+    }
+
+    #[test]
+    fn locate_confirm_modal_renders_prompt_through_shared_modal() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        Theme::dark().apply(&ctx, 1.0);
+        let mut state = app_state();
+        let mut page = QueuePageState {
+            locate_confirm: Some(LocateConfirm {
+                mode: LocateMode::Outputs,
+                targets: LocateTargets {
+                    outputs: Vec::new(),
+                    inputs: vec!["/in/p.mkv".to_owned()],
+                    missing: 0,
+                    tasks: 1,
+                },
+                fallback_count: 1,
+                prompt: locate_fallback_prompt(1, 1, 0, Some(true)).expect("应生成提示"),
+                anchor: None,
+                single_pending: true,
+            }),
+            ..QueuePageState::default()
+        };
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| {
+                render_locate_confirm(&mut state, &ctx, &mut page, &cmd_tx);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        assert!(
+            texts.iter().any(|text| text == "定位输出"),
+            "模态标题应为定位输出：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| {
+                text == "该任务尚未开始，没有可定位的输出文件。是否改为定位输入文件？"
+            }),
+            "模态应展示共享确认提示文案：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "定位输入"),
+            "确认按钮文案应为定位输入：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "取消"),
+            "取消按钮文案：{texts:?}"
+        );
+        assert!(page.locate_confirm.is_some(), "未点击时确认保持未决");
+        assert!(!page.locate_in_flight, "未点击时不得启动后台定位");
     }
 
     fn keyboard_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
@@ -4461,6 +5901,10 @@ mod tests {
             menu_texts.iter().any(|text| text == "打开任务日志"),
             "键盘菜单应渲染与右键一致的菜单项，实际文本：{menu_texts:?}"
         );
+        assert!(
+            menu_texts.iter().any(|text| text == "定位输入"),
+            "键盘菜单应包含新增的「定位输入」，实际文本：{menu_texts:?}"
+        );
         // Esc：释放表格焦点（不形成键盘陷阱）。
         let _ = frame(
             &mut page,
@@ -4495,28 +5939,271 @@ mod tests {
         let mut page = QueuePageState::default();
         let snapshot = QueueUiSnapshot::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
-        start_locate(
+        request_locate(
             &mut state,
             &ctx,
             &mut page,
             &snapshot,
             Vec::new(),
+            LocateMode::Outputs,
             &cmd_tx,
             Some(anchor),
         );
         let notice = state.notifications.back().expect("未选择任务时应提示");
         assert_eq!(notice.anchor, Some(anchor));
         // 无锚点路径（例如内部调用）保持普通通知。
-        start_locate(
+        request_locate(
             &mut state,
             &ctx,
             &mut page,
             &snapshot,
             Vec::new(),
+            LocateMode::Outputs,
             &cmd_tx,
             None,
         );
         assert_eq!(state.notifications.back().unwrap().anchor, None);
+    }
+
+    /// 队列页快照读取必须直接复用桥发布的 `Arc<QueueUiSnapshot>`，
+    /// 刷新间隔内不重新取快照/不深克隆；失效或到期后才再次读取。
+    #[test]
+    fn ui_renders_shared_snapshot_without_rebuild() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SharedSnapshotBridge {
+            shared: Arc<QueueUiSnapshot>,
+            snapshot_calls: AtomicUsize,
+            shared_calls: AtomicUsize,
+        }
+
+        impl QueueBridge for SharedSnapshotBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                (*self.shared).clone()
+            }
+
+            fn snapshot_shared(&self) -> Arc<QueueUiSnapshot> {
+                self.shared_calls.fetch_add(1, Ordering::SeqCst);
+                Arc::clone(&self.shared)
+            }
+
+            fn send(&self, _command: QueueUiCommand) {}
+        }
+
+        let shared_snapshot = Arc::new(QueueUiSnapshot {
+            tasks: vec![task("shared", QueueTaskState::Pending)],
+            ..QueueUiSnapshot::default()
+        });
+        let bridge_impl = Arc::new(SharedSnapshotBridge {
+            shared: Arc::clone(&shared_snapshot),
+            snapshot_calls: AtomicUsize::new(0),
+            shared_calls: AtomicUsize::new(0),
+        });
+        let bridge_handle: Arc<dyn QueueBridge> = bridge_impl.clone();
+        let provider = || Some(Arc::clone(&bridge_handle));
+        let state = app_state();
+        let mut page = QueuePageState::default();
+        let interval = Duration::from_millis(1000);
+        let t0 = Instant::now();
+
+        let first = obtain_snapshot_with(&mut page, &state, interval, t0, &provider);
+        assert!(
+            Arc::ptr_eq(&first, &shared_snapshot),
+            "UI 应直接拿到桥发布的共享 Arc，而不是重建快照"
+        );
+        assert_eq!(first.tasks.len(), 1);
+        assert_eq!(first.tasks[0].id, "shared");
+        assert_eq!(
+            bridge_impl.shared_calls.load(Ordering::SeqCst),
+            1,
+            "首次到期读取共享快照一次"
+        );
+        assert_eq!(
+            bridge_impl.snapshot_calls.load(Ordering::SeqCst),
+            0,
+            "不得走 owned snapshot 重建/深克隆"
+        );
+        assert!(
+            page.cached_snapshot
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &shared_snapshot)),
+            "页面缓存应为同一 Arc"
+        );
+
+        // 刷新间隔内复用缓存 Arc，不再次取快照。
+        let second = obtain_snapshot_with(
+            &mut page,
+            &state,
+            interval,
+            t0 + Duration::from_millis(999),
+            &provider,
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            bridge_impl.shared_calls.load(Ordering::SeqCst),
+            1,
+            "刷新间隔内不得重新读取共享快照"
+        );
+
+        // 到期后只读取一次共享快照，仍为同一发布的 Arc。
+        let third = obtain_snapshot_with(&mut page, &state, interval, t0 + interval, &provider);
+        assert!(Arc::ptr_eq(&third, &shared_snapshot));
+        assert_eq!(bridge_impl.shared_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(bridge_impl.snapshot_calls.load(Ordering::SeqCst), 0);
+
+        // 页面失效（发送命令后）会触发下一次重新读取。
+        page.invalidate_snapshot();
+        let fourth = obtain_snapshot_with(
+            &mut page,
+            &state,
+            interval,
+            t0 + interval + Duration::from_millis(1),
+            &provider,
+        );
+        assert!(Arc::ptr_eq(&fourth, &shared_snapshot));
+        assert_eq!(bridge_impl.shared_calls.load(Ordering::SeqCst), 3);
+
+        // 无桥回退路径同样按间隔复用 Arc（不逐帧重建占位快照）。
+        let mut fallback_page = QueuePageState::default();
+        let fallback_bridge = || None;
+        let fallback_first =
+            obtain_snapshot_with(&mut fallback_page, &state, interval, t0, &fallback_bridge);
+        let fallback_second = obtain_snapshot_with(
+            &mut fallback_page,
+            &state,
+            interval,
+            t0 + Duration::from_millis(10),
+            &fallback_bridge,
+        );
+        assert!(Arc::ptr_eq(&fallback_first, &fallback_second));
+
+        // 真实 render 路径：同一刷新间隔内连续两帧复用同一缓存快照 Arc（无桥占位路径）。
+        let ctx = egui::Context::default();
+        let mut render_state = app_state();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let run_frame = |state: &mut AppState, ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| render(state, ui, &cmd_tx));
+            output.textures_delta.clear();
+        };
+        run_frame(&mut render_state, &ctx);
+        let first_cached = ctx
+            .data(|data| data.get_temp::<QueuePageState>(page_state_id()))
+            .expect("render 应写回页面状态")
+            .cached_snapshot
+            .expect("render 应缓存快照 Arc");
+        run_frame(&mut render_state, &ctx);
+        let second_cached = ctx
+            .data(|data| data.get_temp::<QueuePageState>(page_state_id()))
+            .expect("render 应写回页面状态")
+            .cached_snapshot
+            .expect("render 应缓存快照 Arc");
+        assert!(
+            Arc::ptr_eq(&first_cached, &second_cached),
+            "刷新间隔内 render 应复用同一快照 Arc，不逐帧重建"
+        );
+    }
+
+    /// 队列页拖放/菜单共用异步批量提交：登记 Queue 来源 pending、一次请求、
+    /// 不查缺失、不触碰准备列表；pending 期间防重入并提示。
+    #[test]
+    fn queue_drop_submits_async_batch_and_blocks_reentry() {
+        use crate::state::PreparedFile;
+
+        struct CaptureBridge {
+            requests: Mutex<Vec<QueueBatchAddRequest>>,
+        }
+
+        impl QueueBridge for CaptureBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                QueueUiSnapshot::default()
+            }
+
+            fn send(&self, _command: QueueUiCommand) {}
+
+            fn add_preset_files(&self, request: QueueBatchAddRequest) {
+                self.requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request);
+            }
+        }
+
+        let bridge = CaptureBridge {
+            requests: Mutex::new(Vec::new()),
+        };
+        let mut state = app_state();
+        state.prepared_files = vec![PreparedFile::from_path(PathBuf::from("/videos/keep.mp4"))];
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(600.0, 300.0));
+        state.queue_list_anchor = Some(anchor);
+
+        assert!(submit_queue_batch_with(
+            &mut state,
+            Some(&bridge),
+            vec![
+                "/videos/drop.mp4".to_owned(),
+                "/videos/drop2.mkv".to_owned()
+            ],
+        ));
+        assert!(state.queue_add_pending(), "拖入后应进入队列来源 pending");
+        let requests = bridge
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 1, "一次拖入只提交一个批量请求");
+        assert_eq!(requests[0].origin, QueueBatchOrigin::Queue);
+        assert!(!requests[0].check_missing, "队列来源不做缺失检查");
+        assert_ne!(requests[0].request_id, 0);
+        assert_eq!(
+            requests[0].paths,
+            vec![
+                "/videos/drop.mp4".to_owned(),
+                "/videos/drop2.mkv".to_owned()
+            ]
+        );
+        assert_eq!(
+            state.prepared_files.len(),
+            1,
+            "队列页批量提交不得触碰准备列表"
+        );
+
+        // pending 期间再次拖入：被消费但不再发请求，提示稍候。
+        assert!(submit_queue_batch_with(
+            &mut state,
+            Some(&bridge),
+            vec!["/videos/again.mp4".to_owned()],
+        ));
+        assert_eq!(
+            bridge
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "pending 期间不得重复提交"
+        );
+        let notice = state.notifications.back().expect("应有 pending 提示");
+        assert_eq!(notice.level, NotificationLevel::Info);
+        assert_eq!(notice.text, crate::state::BATCH_ADD_PENDING_TIP);
+        assert_eq!(notice.anchor, Some(anchor));
+
+        // 无桥：不登记 pending、不提示（由调用方决定回退准备列表）。
+        let mut idle = app_state();
+        assert!(!submit_queue_batch_with(
+            &mut idle,
+            None,
+            vec!["/videos/x.mp4".to_owned()],
+        ));
+        assert!(!idle.queue_add_pending());
+        assert!(idle.notifications.is_empty());
     }
 }
 
@@ -5699,7 +7386,7 @@ mod row_alignment_tests {
     }
 
     /// 表头/数据文字沿用 `列左缘 + 8px`；首列额外加与卡片一致的稳定 `side_inset`，
-    /// 使标题、名称首行、最新日志都从卡片左缘 + 8px 起绘（当前 18 + 8 = 26px）。
+    /// 使标题、名称首行、最新日志都从卡片左缘 + 8px 起绘（当前滚动槽 inset 16 + 8 = 24px）。
     #[test]
     fn queue_header_and_cells_use_the_same_left_padding() {
         let theme = Theme::dark();
@@ -5718,9 +7405,10 @@ mod row_alignment_tests {
             .scroll
             .allocated_width()
             .max(0.0);
+        let expected_inset = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
         assert!(
-            (side_inset - 10.0).abs() <= 0.01,
-            "首列内容应使用与卡片相同的稳定滚动槽 inset=10，实际 {side_inset:.2}"
+            (side_inset - expected_inset).abs() <= 0.01,
+            "首列内容应使用与卡片相同的稳定滚动槽 inset={expected_inset}（bar + 全局内容间距），实际 {side_inset:.2}"
         );
         let rects = column_rects(&frame.page).to_vec();
         assert_eq!(rects.len(), 8, "队列表格应有 8 列");
@@ -5963,8 +7651,8 @@ mod row_alignment_tests {
         );
     }
 
-    /// 计划列宽必须扣除 egui_extras 实际使用的 `scroll.allocated_width()`（8+2=10px），
-    /// 不能只扣主题 `bar_width=8`，否则首帧推定表头带与真实 remainder 末列相差 2px。
+    /// 计划列宽必须扣除 egui_extras 实际使用的 `scroll.allocated_width()`（bar 8 + 全局内容间距 8 = 16px），
+    /// 不能只扣主题 `bar_width=8`，否则首帧推定表头带与真实 remainder 末列相差 8px。
     #[test]
     fn queue_table_width_uses_allocated_scroll_reserve() {
         let theme = Theme::dark();
@@ -5974,9 +7662,12 @@ mod row_alignment_tests {
             .spacing
             .scroll
             .allocated_width();
+        let expected = (theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN).max(0.0);
         assert!(
-            (reserve - 10.0).abs() <= 0.01,
-            "本主题 solid 滚动条总预留应为 bar 8px + inner margin 2px = 10px，实际 {reserve:.2}"
+            (reserve - expected).abs() <= 0.01,
+            "本主题 solid 滚动条总预留应为 bar {}px + 全局内容间距 {}px = {expected:.2}px，实际 {reserve:.2}",
+            theme.scrollbar_width,
+            crate::theme::SCROLLBAR_CONTENT_MARGIN
         );
         assert!(
             (theme.scrollbar_width - 8.0).abs() <= 0.01,
@@ -7028,9 +8719,10 @@ mod row_alignment_tests {
             let table_right = size.x - 8.0;
             let last_column_right = column_rects(&frame.page)[7].right();
             let right_gutter = table_right - last_column_right;
+            let reserve = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
             assert!(
-                (right_gutter - 10.0).abs() <= 0.5,
-                "{tag}：右侧滚动条槽应留 10px，实际 {right_gutter:.2}"
+                (right_gutter - reserve).abs() <= 0.5,
+                "{tag}：右侧滚动条槽应留 {reserve}px（bar + 全局内容间距），实际 {right_gutter:.2}"
             );
             for (index, row) in rows.iter().enumerate() {
                 let left_gutter = row.left() - table_left;
@@ -7174,6 +8866,7 @@ mod row_alignment_tests {
         let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
         let dims = [size.x as usize, size.y as usize];
         for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let reserve = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
             let snapshot = scenario_snapshot();
             // 选中 running、悬停 paused：两张卡片都有名称标题和 latest log。
             let probe_frame =
@@ -7196,8 +8889,8 @@ mod row_alignment_tests {
                 let row = rows[index];
                 let left_gutter = row.left() - table_left;
                 assert!(
-                    left_gutter > 0.0 && (left_gutter - 10.0).abs() <= 0.5,
-                    "{tag}：{state}行 {index} 左 gutter 应保持 10px，实际 {left_gutter:.2}"
+                    left_gutter > 0.0 && (left_gutter - reserve).abs() <= 0.5,
+                    "{tag}：{state}行 {index} 左 gutter 应保持滚动槽 inset {reserve}px，实际 {left_gutter:.2}"
                 );
                 let x_start = table_left.floor().max(0.0) as usize;
                 let x_end = row.left().floor().max(0.0) as usize;
@@ -8019,11 +9712,17 @@ mod row_alignment_tests {
                 }
             };
         let menu_blank_item = |probes: &[TextProbe]| -> egui::Pos2 {
-            let item = ["打开任务日志", "定位输出", "复制命令行", "查看任务参数"]
-                .iter()
-                .filter_map(|label| probes.iter().find(|probe| probe.text == *label))
-                .max_by(|a, b| a.bottom.total_cmp(&b.bottom))
-                .expect("右键后应渲染行上下文菜单文本");
+            let item = [
+                "打开任务日志",
+                "定位输入",
+                "定位输出",
+                "复制命令行",
+                "查看任务参数",
+            ]
+            .iter()
+            .filter_map(|label| probes.iter().find(|probe| probe.text == *label))
+            .max_by(|a, b| a.bottom.total_cmp(&b.bottom))
+            .expect("右键后应渲染行上下文菜单文本");
             let pos = egui::pos2(
                 (item.left + item.right) * 0.5,
                 (item.top + item.bottom) * 0.5,
@@ -8892,6 +10591,11 @@ mod row_alignment_tests {
                     Some(surface.rect),
                     "定位锚点应为被点击按钮的矩形"
                 );
+                assert_eq!(
+                    pending.locate_mode,
+                    LocateMode::Outputs,
+                    "工具条「定位」保持输出模式"
+                );
             } else {
                 let expected = expected_toolbar_command(label).expect("已知操作按钮");
                 assert_eq!(
@@ -9180,5 +10884,58 @@ mod row_alignment_tests {
             "侧边空白拖动释放不得触发行重排：{:?}",
             pending_release.commands
         );
+    }
+
+    /// `QueueBridge` 新增默认方法（`snapshot_shared`/`set_self_recovery`/
+    /// 批量 `add_preset_files`）保持假桥/演示桥向后兼容。
+    #[test]
+    fn queue_bridge_trait_defaults_compatible_with_fake_bridge() {
+        use std::sync::Mutex;
+
+        struct FakeBridge {
+            commands: Mutex<Vec<QueueUiCommand>>,
+        }
+        impl QueueBridge for FakeBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                QueueUiSnapshot::default()
+            }
+            fn send(&self, command: QueueUiCommand) {
+                self.commands
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(command);
+            }
+        }
+
+        let bridge = FakeBridge {
+            commands: Mutex::new(Vec::new()),
+        };
+        // 默认 snapshot_shared 包装 snapshot（假桥无需实现新方法）。
+        let shared = bridge.snapshot_shared();
+        assert_eq!(*shared, QueueUiSnapshot::default());
+        // 默认 set_self_recovery 为无操作。
+        bridge.set_self_recovery(true);
+        // 默认批量接口退化为旧 AddPresetFiles 命令（把请求转交 send）。
+        let request = QueueBatchAddRequest::new(
+            vec!["/videos/输入.mp4".to_owned()],
+            "{\"output_container\":\"mkv\"}".to_owned(),
+            QueueBatchOrigin::Prepare,
+            true,
+        )
+        .with_request_id(7);
+        assert_eq!(request.request_id, 7);
+        bridge.add_preset_files(request);
+        let commands = bridge
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(commands.len(), 1, "默认批量接口应转发一条命令");
+        match &commands[0] {
+            QueueUiCommand::AddPresetFiles { paths, preset_json } => {
+                assert_eq!(paths, &vec!["/videos/输入.mp4".to_owned()]);
+                assert_eq!(preset_json, "{\"output_container\":\"mkv\"}");
+            }
+            other => panic!("默认批量接口应发送 AddPresetFiles：{other:?}"),
+        }
     }
 }

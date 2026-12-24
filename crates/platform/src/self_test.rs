@@ -17,20 +17,21 @@
 //!
 //! 这是产品内可保留的诊断模式：缺少 ffmpeg/编码器/滤镜时**明确失败**（自检就是要验证真实环境）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::engine_adapter::{platform_planner, platform_runner};
+use crate::engine_adapter::{platform_feature_planner, platform_runner};
 use crate::ffmpeg::{self, FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::preset::{PresetV6, QualityControlMode, VideoEncoderType};
 use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
 use ffmpegfreeui_rs_core::queue::{
     EngineConfig, QueueCommand, QueueEngine, QueueEvent, TaskId, TaskState, TaskSummary,
 };
-use ffmpegfreeui_rs_core::settings::{DataPaths, PathSettings};
+use ffmpegfreeui_rs_core::settings::{DataPaths, FfmpegVersionSettings};
 use ffmpegfreeui_rs_core::tools::bitrate::{self, BitratePrecision, BitrateView};
 use ffmpegfreeui_rs_core::tools::extract::{self, ExtractTarget};
 use ffmpegfreeui_rs_core::tools::mux::{self, MuxDefaults, MuxInput};
@@ -148,6 +149,27 @@ const MEDIA_HEIGHT: u32 = 540;
 const MEDIA_FPS: u32 = 30;
 const MEDIA_SECONDS: f64 = 2.0;
 
+/// 分段自检源素材：1 fps、61 秒（> 1 分钟，产生两个分段），带音频。
+const SEGMENT_SOURCE_FRAMES: u64 = 61;
+const SEGMENT_SOURCE_SECONDS: f64 = 61.0;
+const SEGMENT_SOURCE_FPS: u32 = 1;
+const SEGMENT_SOURCE_NAME: &str = "分段 源片.mp4";
+const SEGMENT_OUTPUT_NAME: &str = "分段 输出.mkv";
+
+/// 自检报告段标题（顺序与 `run`/摘要输出一致；e2e required 依赖 `segmented`）。
+const SELF_TEST_SECTION_TITLES: [(&str, &str); 10] = [
+    ("data-root", "数据目录归属"),
+    ("workdir", "工作目录"),
+    ("environment", "环境探测"),
+    ("prepare", "测试素材"),
+    ("queue", "编码队列（3 任务 / 并发 2 / 暂停恢复）"),
+    ("quality", "质量评测（PSNR/SSIM）"),
+    ("bitrate", "比特率分析"),
+    ("mux", "混流"),
+    ("extract", "抽流"),
+    ("segmented", "分段编码（真实 ffmpeg，临时目录）"),
+];
+
 // ---------------------------------------------------------------------------
 // 环境
 // ---------------------------------------------------------------------------
@@ -194,14 +216,24 @@ struct Environment {
     audio_encoder_name: &'static str,
 }
 
+/// 自检使用的路径解析：始终按「主要编码任务」功能解析（使用默认设置，不读用户设置）。
+fn resolve_self_test_paths(settings: &FfmpegVersionSettings, exe_dir: &Path) -> FfmpegPaths {
+    ffmpeg::resolve_feature(settings, exe_dir, FfmpegFeature::PrimaryEncode)
+}
+
 fn detect_environment(work_dir: &Path) -> Result<Environment, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| work_dir.to_path_buf());
-    let paths = ffmpeg::resolve(&PathSettings::default(), &exe_dir).map_err(|error| {
-        format!("未找到可用的 ffmpeg/ffprobe（自检要求真实环境，不静默跳过）：{error}")
-    })?;
+    let paths = resolve_self_test_paths(&FfmpegVersionSettings::default(), &exe_dir);
+    if !ffmpeg::is_executable_file(&paths.ffmpeg) || !ffmpeg::is_executable_file(&paths.ffprobe) {
+        return Err(format!(
+            "未找到可用的 ffmpeg/ffprobe（自检要求真实环境，不静默跳过）：ffmpeg={}；ffprobe={}",
+            paths.ffmpeg.display(),
+            paths.ffprobe.display()
+        ));
+    }
     let caps = ffmpeg::probe(&paths).map_err(|error| format!("ffmpeg 能力探测失败：{error}"))?;
     for filter in ["psnr", "ssim"] {
         if !caps.filters.contains(filter) {
@@ -370,6 +402,10 @@ impl SelfTest {
         let started = Instant::now();
         let result = self.run_extract();
         self.record("extract", started, result);
+        // 8) 分段编码（真实 ffmpeg：分段/校验/复用/合并与清理；独立临时目录）。
+        let started = Instant::now();
+        let result = self.run_segmented();
+        self.record("segmented", started, result);
 
         self.finish()
     }
@@ -435,18 +471,7 @@ impl SelfTest {
         lines.push("ffmpegfreeui-rs 自检（无窗口端到端）".to_owned());
         lines.push(format!("工作目录：{}", self.work_dir.display()));
         lines.push(String::new());
-        let titles = [
-            ("data-root", "数据目录归属"),
-            ("workdir", "工作目录"),
-            ("environment", "环境探测"),
-            ("prepare", "测试素材"),
-            ("queue", "编码队列（3 任务 / 并发 2 / 暂停恢复）"),
-            ("quality", "质量评测（PSNR/SSIM）"),
-            ("bitrate", "比特率分析"),
-            ("mux", "混流"),
-            ("extract", "抽流"),
-        ];
-        for (key, title) in titles {
+        for (key, title) in SELF_TEST_SECTION_TITLES {
             let Some(section) = self.sections.get(key) else {
                 continue;
             };
@@ -509,7 +534,7 @@ impl SelfTest {
     }
 
     fn skip_remaining(&mut self, reason: &str) {
-        for name in ["quality", "bitrate", "mux", "extract"] {
+        for name in ["quality", "bitrate", "mux", "extract", "segmented"] {
             if self.sections.contains_key(name) {
                 continue;
             }
@@ -601,15 +626,16 @@ impl SelfTest {
         // 队列数据固定放 `<dir>/self-test/data`（与用户数据目录不同名）；
         // 目录归属校验 + 上次残留队列清理见 `prepare_self_test_data_root`。
         let data = prepare_self_test_data_root(&self.work_dir)?;
-        let config = EngineConfig::new(
-            platform_runner(),
-            platform_planner(&environment.paths),
-            data,
-        )
-        .with_programs(
+        let programs = FeatureProgramsTable::all_same(
             environment.paths.ffmpeg.clone(),
             environment.paths.ffprobe.clone(),
+        );
+        let config = EngineConfig::new(
+            platform_runner(),
+            platform_feature_planner(programs.clone()),
+            data,
         )
+        .with_feature_programs(programs)
         // concurrency_setting=1 → 并发上限 clamp(1+1,1,10)=2（3FUI 公式）。
         .with_concurrency_setting(1)
         .with_tick(Duration::from_millis(20));
@@ -1111,20 +1137,260 @@ impl SelfTest {
             "command": command.display(),
         }))
     }
+
+    // ---- 8) 分段编码（真实 ffmpeg，临时目录，不静默跳过）----
+
+    fn run_segmented(&mut self) -> Result<Value, String> {
+        let environment = self.environment()?.clone();
+        let dir = segment_work_dir(&self.work_dir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("无法创建分段自检目录 {}：{error}", dir.display()))?;
+        // 只清理本自检子目录内上次运行可能留下的检查点残留（工作目录为自检专用临时目录）。
+        clean_segment_residues(&dir);
+        let source = dir.join(SEGMENT_SOURCE_NAME);
+        let output = dir.join(SEGMENT_OUTPUT_NAME);
+        // 1 fps / 61 秒 / 带音频的源素材：>1 分钟才能产生两个真实分段。
+        let source_args = vec![
+            "-hide_banner".to_owned(),
+            "-nostdin".to_owned(),
+            "-y".to_owned(),
+            "-f".to_owned(),
+            "lavfi".to_owned(),
+            "-i".to_owned(),
+            format!(
+                "testsrc2=size=64x64:rate={SEGMENT_SOURCE_FPS}:duration={SEGMENT_SOURCE_SECONDS}"
+            ),
+            "-f".to_owned(),
+            "lavfi".to_owned(),
+            "-i".to_owned(),
+            "sine=frequency=440:duration=62".to_owned(),
+            "-c:v".to_owned(),
+            "mpeg4".to_owned(),
+            "-q:v".to_owned(),
+            "3".to_owned(),
+            "-c:a".to_owned(),
+            "aac".to_owned(),
+            "-shortest".to_owned(),
+            source.to_string_lossy().into_owned(),
+        ];
+        run_checked(
+            &environment.paths.ffmpeg,
+            &source_args,
+            "生成分段自检源素材",
+        )?;
+        let source_media = probe_media(&environment, &source)?;
+        let source_duration = source_media
+            .duration_seconds()
+            .ok_or_else(|| format!("分段自检源素材 {} 缺少时长", source.display()))?;
+        if (source_duration - SEGMENT_SOURCE_SECONDS).abs() > 0.5 {
+            return Err(format!(
+                "分段自检源素材时长异常：{source_duration:.3}s（期望 {SEGMENT_SOURCE_SECONDS}s）"
+            ));
+        }
+        let source_frames = count_video_frames(&environment, &source)?;
+        if source_frames != SEGMENT_SOURCE_FRAMES {
+            return Err(format!(
+                "分段自检源素材帧数异常：{source_frames}（期望 {SEGMENT_SOURCE_FRAMES}）"
+            ));
+        }
+
+        // 独立数据目录（不使用 self-test/data，更不碰用户数据目录）。
+        let data = DataPaths::from_root(dir.join("data"));
+        data.ensure_dirs()
+            .map_err(|error| format!("无法创建分段自检数据目录：{error}"))?;
+        // 分段自检独占该子目录：清掉上次运行可能残留的队列文件（否则旧任务会被恢复）。
+        let queue_file = ffmpegfreeui_rs_core::queue::queue_file_path(&data);
+        let queue_backup = ffmpegfreeui_rs_core::queue::persistence::queue_backup_path(&queue_file);
+        for path in [&queue_file, &queue_backup] {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "无法清理分段自检残留队列 {}：{error}",
+                    path.display()
+                ));
+            }
+        }
+        let programs = FeatureProgramsTable::all_same(
+            environment.paths.ffmpeg.clone(),
+            environment.paths.ffprobe.clone(),
+        );
+        let config = EngineConfig::new(
+            platform_runner(),
+            platform_feature_planner(programs.clone()),
+            data,
+        )
+        .with_feature_programs(programs)
+        .with_tick(Duration::from_millis(20));
+        let (commands, events) = QueueEngine::start(config);
+        let preset = build_segment_preset(&environment);
+        let video_encoder = preset.video_encoder_codec.clone();
+        let audio_encoder = preset.audio_encoder_id.clone();
+        commands
+            .send(QueueCommand::AddPreset {
+                name: "分段自检".to_owned(),
+                input: source.clone(),
+                output: output.clone(),
+                output_auto_named: false,
+                preset: Box::new(preset),
+                allow_auto_start: true,
+            })
+            .map_err(|error| format!("发送分段自检 AddPreset 失败：{error}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut latest: Vec<TaskSummary> = Vec::new();
+        let mut log_text = String::new();
+        loop {
+            if Instant::now() >= deadline {
+                let _ = commands.send(QueueCommand::Shutdown { stop_running: true });
+                return Err(format!(
+                    "分段自检超时；最后快照：{}；日志尾部：{}",
+                    summarize_snapshot(&latest),
+                    log_text_tail(&log_text)
+                ));
+            }
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    QueueEvent::Snapshot(summaries) => latest = summaries,
+                    QueueEvent::TaskLog { entries, reset, .. } => {
+                        if reset {
+                            log_text.clear();
+                        }
+                        for entry in entries {
+                            log_text.push_str(&entry.text);
+                            log_text.push('\n');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(failed) = latest.iter().find(|task| task.state == TaskState::Error) {
+                let _ = commands.send(QueueCommand::Shutdown { stop_running: true });
+                return Err(format!(
+                    "分段自检任务失败：{}（{}）；日志尾部：{}",
+                    failed.name,
+                    failed.step_display,
+                    log_text_tail(&log_text)
+                ));
+            }
+            if let Some(stopped) = latest.iter().find(|task| task.state == TaskState::Stopped) {
+                let _ = commands.send(QueueCommand::Shutdown { stop_running: true });
+                return Err(format!(
+                    "分段自检任务被意外停止：{}（{}）",
+                    stopped.name, stopped.step_display
+                ));
+            }
+            if !latest.is_empty()
+                && latest.iter().all(|task| task.state == TaskState::Completed)
+                && log_text.contains("任务完成")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 收尾：关闭引擎并等待 Finished。
+        commands
+            .send(QueueCommand::Shutdown {
+                stop_running: false,
+            })
+            .map_err(|error| format!("发送分段自检 Shutdown 失败：{error}"))?;
+        let shutdown_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < shutdown_deadline {
+            if let Ok(QueueEvent::Finished { .. }) = events.recv_timeout(Duration::from_millis(50))
+            {
+                break;
+            }
+        }
+
+        // 输出/帧数/音频/时长断言。
+        if !output.is_file() {
+            return Err(format!("分段输出不存在：{}", output.display()));
+        }
+        let size_bytes = std::fs::metadata(&output)
+            .map_err(|error| format!("读取分段输出大小失败（{}）：{error}", output.display()))?
+            .len();
+        if size_bytes == 0 {
+            return Err(format!("分段输出为空：{}", output.display()));
+        }
+        let output_media = probe_media(&environment, &output)?;
+        let output_duration = output_media
+            .duration_seconds()
+            .ok_or_else(|| format!("分段输出 {} 缺少时长", output.display()))?;
+        if (output_duration - source_duration).abs() > 1.0 {
+            return Err(format!(
+                "分段输出时长异常：{output_duration:.3}s（源 {source_duration:.3}s）"
+            ));
+        }
+        let output_frames = count_video_frames(&environment, &output)?;
+        if output_frames != source_frames {
+            return Err(format!(
+                "分段输出帧数异常：{output_frames}（源 {source_frames} 帧）"
+            ));
+        }
+        let has_video = output_media.primary_video().is_some();
+        let has_audio = output_media.audio_streams().next().is_some();
+        if !has_video {
+            return Err(format!("分段输出 {} 没有视频流", output.display()));
+        }
+        if !has_audio {
+            return Err(format!("分段输出 {} 没有音频流", output.display()));
+        }
+        if !log_text.contains("任务完成") {
+            return Err(format!(
+                "分段任务日志缺少正常完成信息：{}",
+                log_text_tail(&log_text)
+            ));
+        }
+        // 成功输出后不得残留 `.3fui-*` 检查点或 `writing.mp4`。
+        let residual = collect_segment_residues(&dir);
+        let checkpoint_clean = !residual.iter().any(|path| {
+            Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".3fui-"))
+        });
+        let writing_clean = !residual.iter().any(|path| {
+            Path::new(path).file_name().and_then(|name| name.to_str()) == Some("writing.mp4")
+        });
+        if !residual.is_empty() {
+            return Err(format!("分段成功输出后存在残留：{residual:?}"));
+        }
+
+        Ok(json!({
+            "source": source.display().to_string(),
+            "output": output.display().to_string(),
+            "outputSizeBytes": size_bytes,
+            "videoEncoder": video_encoder,
+            "audioEncoder": audio_encoder,
+            "ffmpegVersion": environment.caps.version.to_string(),
+            "sourceDurationSecs": round_to(source_duration, 3),
+            "outputDurationSecs": round_to(output_duration, 3),
+            "expectedFrames": SEGMENT_SOURCE_FRAMES,
+            "sourceFrames": source_frames,
+            "frames": output_frames,
+            "hasVideo": has_video,
+            "hasAudio": has_audio,
+            "logHasCompletion": true,
+            "checkpointClean": checkpoint_clean,
+            "writingMp4Clean": writing_clean,
+            "residualEntries": residual,
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 工具函数
 // ---------------------------------------------------------------------------
 
-/// 构造自检用预设：指定输出容器/编码器/质量控制方式。
-fn build_preset(environment: &Environment) -> PresetV6 {
+/// 构造自检用预设（指定视频编码器）：输出容器/编码器/质量控制方式。
+fn build_preset_with_video(environment: &Environment, video: VideoEncoderChoice) -> PresetV6 {
     let mut preset = PresetV6::default();
     preset.output_container = "mkv".to_owned();
     preset.video_encoder_type = VideoEncoderType::Video;
-    preset.video_encoder_codec = environment.video.display_name.to_owned();
-    preset.video_encoder_preset = environment.video.preset.to_owned();
-    if environment.video.supports_crf {
+    preset.video_encoder_codec = video.display_name.to_owned();
+    preset.video_encoder_preset = video.preset.to_owned();
+    if video.supports_crf {
         preset.video_quality_control_mode = QualityControlMode::Crf;
         preset.video_quality_param_name = "-crf".to_owned();
         // CRF 40：自检用高速/低质量档，PSNR/SSIM 仍应有有效数值。
@@ -1134,6 +1400,131 @@ fn build_preset(environment: &Environment) -> PresetV6 {
     }
     preset.audio_encoder_id = environment.audio_encoder_id.to_owned();
     preset
+}
+
+/// 构造自检用预设：使用环境选择的视频编码器。
+fn build_preset(environment: &Environment) -> PresetV6 {
+    build_preset_with_video(environment, environment.video)
+}
+
+/// 分段自检视频编码器选择：libx264 可用时优先，否则沿用环境选择的编码器。
+///
+/// 不静默跳过：若最终编码器/容器组合不支持分段，`run_segmented` 会失败并报告。
+fn segment_video_encoder(
+    encoders: &HashSet<String>,
+    fallback: VideoEncoderChoice,
+) -> VideoEncoderChoice {
+    if encoders.contains("libx264")
+        && let Some(choice) = VIDEO_ENCODER_CANDIDATES
+            .into_iter()
+            .find(|candidate| candidate.display_name == "libx264")
+    {
+        return choice;
+    }
+    fallback
+}
+
+/// 分段自检预设：正常输出 + 分段 1 分钟 + 输入要求「任何长度」+ 选定音视频编码器。
+fn build_segment_preset(environment: &Environment) -> PresetV6 {
+    let video = segment_video_encoder(&environment.caps.encoders, environment.video);
+    let mut preset = build_preset_with_video(environment, video);
+    preset.output_container = "mkv".to_owned();
+    preset.video_segment_minutes = 1;
+    preset.video_segment_min_minutes = 0;
+    preset
+}
+
+/// 分段自检工作子目录（`<work_dir>/segmented`）。
+fn segment_work_dir(work_dir: &Path) -> PathBuf {
+    work_dir.join("segmented")
+}
+
+/// 递归收集分段残留：检查点目录 `.3fui-*` 与临时段 `writing.mp4`。
+fn collect_segment_residues(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, depth: usize, output: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_residue = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".3fui-") || name == "writing.mp4");
+            if is_residue {
+                output.push(path.to_string_lossy().into_owned());
+            }
+            if path.is_dir() {
+                walk(&path, depth + 1, output);
+            }
+        }
+    }
+    let mut residues = Vec::new();
+    walk(dir, 0, &mut residues);
+    residues.sort();
+    residues
+}
+
+/// 清理分段自检子目录内上次运行留下的检查点/临时段（仅本自检专用子目录）。
+fn clean_segment_residues(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_residue = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".3fui-") || name == "writing.mp4");
+        if !is_residue {
+            continue;
+        }
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// ffprobe 统计视频帧数（`-count_frames`；输出与源帧数比对用）。
+fn count_video_frames(environment: &Environment, path: &Path) -> Result<u64, String> {
+    let argv = vec![
+        "-v".to_owned(),
+        "error".to_owned(),
+        "-select_streams".to_owned(),
+        "v:0".to_owned(),
+        "-count_frames".to_owned(),
+        "-show_entries".to_owned(),
+        "stream=nb_read_frames".to_owned(),
+        "-of".to_owned(),
+        "default=noprint_wrappers=1:nokey=1".to_owned(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = run_checked(
+        &environment.paths.ffprobe,
+        &argv,
+        &format!("ffprobe 统计帧数 {}", path.display()),
+    )?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find_map(|line| line.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            format!(
+                "ffprobe 帧数输出无法解析（{}）：{}",
+                path.display(),
+                text.trim()
+            )
+        })
+}
+
+/// 日志尾部若干行（错误诊断用）。
+fn log_text_tail(text: &str) -> String {
+    let tail: Vec<&str> = text.lines().rev().take(12).collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
 /// 执行命令并检查退出码；失败时给出 stderr 尾部。
@@ -1315,6 +1706,26 @@ fn summarize_section(key: &str, details: &Value) -> Option<String> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         )),
+        "segmented" => Some(format!(
+            "{} 帧/音频={}（{} + {}，FFmpeg {}），检查点/临时段残留=0",
+            details.get("frames").and_then(Value::as_u64).unwrap_or(0),
+            details
+                .get("hasAudio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            details
+                .get("videoEncoder")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            details
+                .get("audioEncoder")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            details
+                .get("ffmpegVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        )),
         _ => None,
     }
 }
@@ -1342,6 +1753,43 @@ mod self_test_data_root_tests {
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_test_uses_feature_table() {
+        use super::resolve_self_test_paths;
+        use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
+        use ffmpegfreeui_rs_core::settings::FfmpegVersionSettings;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("feature-table");
+        let primary = root.join("primary");
+        let other = root.join("other");
+        for dir in [&primary, &other] {
+            std::fs::create_dir_all(dir).expect("创建目录");
+            for name in ["ffmpeg", "ffprobe"] {
+                let path = dir.join(name);
+                std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("写假可执行文件");
+                let mut permissions = std::fs::metadata(&path).expect("元数据").permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(&path, permissions).expect("设置权限");
+            }
+        }
+        let primary_text = primary.to_string_lossy().into_owned();
+        let other_text = other.to_string_lossy().into_owned();
+        let mut settings = FfmpegVersionSettings::default();
+        settings.set_feature_dir(FfmpegFeature::PrimaryEncode, Some(&primary_text));
+        settings.set_feature_dir(FfmpegFeature::MediaInfo, Some(&other_text));
+        let paths = resolve_self_test_paths(&settings, &root);
+        assert_eq!(paths.ffmpeg, primary.join("ffmpeg"));
+        assert_eq!(paths.ffprobe, primary.join("ffprobe"));
+        let source = include_str!("self_test.rs");
+        assert!(
+            source.contains("resolve_feature"),
+            "自检必须走按功能解析（Primary）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1451,5 +1899,118 @@ mod self_test_data_root_tests {
             "拒绝时不得给外来目录写归属标记"
         );
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// 自检 `segmented` 段的结构与纯逻辑（e2e 运行真实 ffmpeg 验证整段）。
+    #[test]
+    fn self_test_segmented_section() {
+        use super::{
+            Environment, SEGMENT_SOURCE_FRAMES, SEGMENT_SOURCE_SECONDS, SELF_TEST_SECTION_TITLES,
+            VideoEncoderChoice, build_segment_preset, collect_segment_residues,
+            segment_video_encoder, segment_work_dir,
+        };
+        use crate::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+        use ffmpegfreeui_rs_core::preset::{EditMethod, OutputFileParamUsage};
+        use std::collections::HashSet;
+
+        // 报告标题必须包含 segmented（e2e required 与摘要输出依赖它）。
+        assert!(
+            SELF_TEST_SECTION_TITLES
+                .iter()
+                .any(|(key, _)| *key == "segmented"),
+            "自检段标题必须包含 segmented：{SELF_TEST_SECTION_TITLES:?}"
+        );
+        // 源素材必须长于 1 分钟，才能触发真实分段（>60s）。
+        assert_eq!(SEGMENT_SOURCE_FRAMES, 61);
+        assert_eq!(SEGMENT_SOURCE_SECONDS, 61.0);
+
+        let fallback = VideoEncoderChoice {
+            display_name: "libsvtav1",
+            preset: "4",
+            supports_crf: true,
+        };
+        let encoders = |names: &[&str]| -> HashSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        // libx264 可用时优先；否则回退环境选择的编码器（不静默更换/跳过）。
+        assert_eq!(
+            segment_video_encoder(&encoders(&["libx264"]), fallback).display_name,
+            "libx264",
+            "libx264 可用时应优先用于分段自检"
+        );
+        assert_eq!(
+            segment_video_encoder(&encoders(&["libsvtav1"]), fallback).display_name,
+            "libsvtav1",
+            "libx264 不可用时必须沿用环境选择的编码器"
+        );
+
+        let environment = Environment {
+            paths: FfmpegPaths {
+                ffmpeg: std::path::PathBuf::from("/tools/ffmpeg"),
+                ffprobe: std::path::PathBuf::from("/tools/ffprobe"),
+                ffplay: None,
+            },
+            caps: FfmpegCapabilities {
+                version: FfmpegVersion::new(9, 0, 0),
+                raw_version: String::new(),
+                encoders: encoders(&["libx264", "aac"]),
+                filters: HashSet::new(),
+                hwaccels: HashSet::new(),
+                formats: HashSet::new(),
+                probed_at: 0,
+                executable: std::path::PathBuf::from("/tools/ffmpeg"),
+            },
+            video: fallback,
+            audio_encoder_id: "aac.native",
+            audio_encoder_name: "aac",
+        };
+        let preset = build_segment_preset(&environment);
+        assert_eq!(preset.video_segment_minutes, 1, "自检分段时长 = 1 分钟");
+        assert_eq!(
+            preset.video_segment_min_minutes, 0,
+            "自检输入要求 = 任何长度"
+        );
+        assert_eq!(
+            preset.output_file_param_usage,
+            OutputFileParamUsage::Normal,
+            "自检必须是正常输出（单次标准编码）"
+        );
+        assert_eq!(preset.output_container, "mkv");
+        assert_eq!(preset.video_encoder_codec, "libx264");
+        assert_eq!(preset.audio_encoder_id, "aac.native");
+        assert_eq!(preset.clip_method, EditMethod::UnknownMethod);
+        assert!(
+            ffmpegfreeui_rs_core::segment::conflict(&preset).is_none(),
+            "自检分段预设不得存在冲突"
+        );
+
+        // 残留检测：以 `.3fui-*` 与 `writing.mp4` 为准，成功任务不应有任何残留。
+        let root = temp_dir("segmented-residue");
+        let work = segment_work_dir(&root);
+        std::fs::create_dir_all(&work).expect("创建分段自检目录");
+        assert!(
+            collect_segment_residues(&work).is_empty(),
+            "干净目录不应报告残留"
+        );
+        let checkpoint = work.join(".3fui-0123456789ABCDEF0123456789ABCDEF");
+        std::fs::create_dir_all(&checkpoint).expect("创建检查点目录");
+        std::fs::write(checkpoint.join("writing.mp4"), b"partial").expect("写临时段");
+        let residues = collect_segment_residues(&work);
+        assert!(
+            residues
+                .iter()
+                .any(|path| path.contains(".3fui-0123456789ABCDEF")),
+            "必须识别 .3fui-* 残留：{residues:?}"
+        );
+        assert!(
+            residues.iter().any(|path| path.ends_with("writing.mp4")),
+            "必须识别 writing.mp4 残留：{residues:?}"
+        );
+        std::fs::remove_dir_all(&checkpoint).expect("删除检查点目录");
+        assert!(
+            collect_segment_residues(&work).is_empty(),
+            "清理后不应报告残留"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

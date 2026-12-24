@@ -9,28 +9,124 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use ffmpegfreeui_rs_core::ffmpeg::{
+    ALL_FFMPEG_FEATURES, FeaturePrograms, FeatureProgramsTable, FfmpegFeature,
+};
 use ffmpegfreeui_rs_core::preset::PresetV6;
-use ffmpegfreeui_rs_core::settings::{DataPaths, PathSettings, Settings};
-use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_core::settings::{DataPaths, FfmpegVersionSettings, Settings};
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, resolve_feature};
 use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
 use crate::benchmark::BenchmarkState;
 use crate::events::{
     ConfirmAction, ConfirmDialog, ErrorDialog, ErrorGuide, MessageDialog, Notification,
-    NotificationLevel,
+    NotificationLevel, QueueBatchAddOutcome, QueueBatchOrigin, UiCommand,
 };
 use crate::pages::preset_panel::stream_selector::StreamSelectorState;
 use crate::pages::queue::{
-    QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, QueueTaskState, QueueTaskUi,
+    QueueBatchAddRequest, QueueBridge, QueueLogEntryUi, QueueLogLevel, QueueLogUi,
+    QueuePerformanceUi, QueueTaskState, QueueTaskUi,
 };
 use crate::pages::queue_log::LogWindowState;
 use crate::pages::queue_view_params::ParamsViewState;
+use crate::pages::settings_ffmpeg_versions::FfmpegVersionsPageState;
 use crate::theme::Theme;
 
 /// 可「不再提示」通知的存活时长（比普通 2s 提示更长，给用户点击按钮的时间）。
 pub const DISMISSIBLE_NOTICE_TTL: Duration = Duration::from_secs(6);
+
+/// 异步批量添加等待结果的超时兜底（结果事件丢失时按钮不会永久禁用）。
+pub const BATCH_ADD_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+/// UI 批量请求编号起点：避开桥内部为旧 `AddPresetFiles` 命令生成的编号空间（从 1 开始）。
+pub const UI_BATCH_REQUEST_ID_BASE: u64 = 1 << 32;
+/// 批量添加成功提示时长（上游约 1.2s；文案独立重写）。
+pub const BATCH_ADD_SUCCESS_TIP_TTL: Duration = Duration::from_millis(1200);
+/// 缺失文件提示时长（上游约 2.6s）。
+pub const BATCH_ADD_MISSING_TIP_TTL: Duration = Duration::from_millis(2600);
+/// 批量添加失败提示时长（上游约 3s）。
+pub const BATCH_ADD_FAILURE_TIP_TTL: Duration = Duration::from_millis(3000);
+/// 空列表提示时长（上游约 1.8s）。
+pub const BATCH_ADD_EMPTY_TIP_TTL: Duration = Duration::from_millis(1800);
+/// pending 期间重复触发提示时长。
+pub const BATCH_ADD_PENDING_TIP_TTL: Duration = Duration::from_millis(1200);
+/// 空准备列表提示文案。
+pub const BATCH_ADD_EMPTY_TIP: &str = "还没有准备文件，请先添加文件";
+/// pending 期间重复触发提示文案。
+pub const BATCH_ADD_PENDING_TIP: &str = "正在添加文件，请稍候";
+/// 队列引擎未接线提示文案。
+pub const BATCH_ADD_ENGINE_UNAVAILABLE_TIP: &str =
+    "队列引擎不可用：操作未发送，请检查「设置 → FFmpeg 版本管理」中的 ffmpeg 功能分配后重启";
+
+/// 批量添加成功提示文案（独立重写，语义同上游「已添加 N 个任务」）。
+#[must_use]
+pub fn batch_add_success_tip(count: usize) -> String {
+    format!("已将 {count} 个文件加入编码队列")
+}
+
+/// 批量添加缺失文件提示文案（独立重写，语义同上游「文件不存在：路径」）。
+#[must_use]
+pub fn batch_add_missing_tip(path: &str) -> String {
+    format!("找不到文件：{path}")
+}
+
+/// 批量添加失败提示文案（独立重写，语义同上游「添加任务失败：原因」）。
+#[must_use]
+pub fn batch_add_failure_tip(reason: &str) -> String {
+    format!("加入编码队列失败：{reason}")
+}
+
+/// 一条等待结果的异步批量添加请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchAddPending {
+    /// 请求编号（对应 `QueueBatchAddFinished.request_id`）。
+    pub request_id: u64,
+    /// 来源（准备页/队列页）。
+    pub origin: QueueBatchOrigin,
+    /// 发起时刻（超时兜底）。
+    pub started_at: Instant,
+}
+
+/// 批量添加结果应展示的共享通知（由 app 转换为 `state.notifications`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchAddTip {
+    /// 通知等级。
+    pub level: NotificationLevel,
+    /// 文案。
+    pub text: String,
+    /// 存活时长（成功/缺失/失败按时长语义）。
+    pub ttl: Duration,
+    /// 锚定区域。
+    pub anchor: BatchAddTipAnchor,
+}
+
+/// 批量添加提示的锚定区域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchAddTipAnchor {
+    /// 准备文件列表。
+    PrepareList,
+    /// 编码队列表格。
+    QueueList,
+}
+
+/// 批量添加结果结算结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchAddCompletion {
+    /// 未知/重复/来源不匹配的结果：忽略。
+    Ignored,
+    /// 已处理，需要展示提示。
+    Notice(BatchAddTip),
+    /// 已处理但无需提示（空批 `Added(0)`）。
+    Quiet,
+    /// 已处理，需要展示阻塞式错误模态（不额外通知；用于前置校验拒绝）。
+    ErrorDialog {
+        /// 模态标题。
+        title: String,
+        /// 模态正文。
+        message: String,
+    },
+}
 
 // ---------------------------------------------------------------------------
 // 页面路由
@@ -302,6 +398,10 @@ pub const PARAM_NAV: &[NavEntry<ParamPage>] = &[
 /// 设置子页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsPage {
+    /// FFmpeg 版本管理（多版本扫描、按功能分配）。
+    FfmpegVersions,
+    /// 编码队列自恢复（3FUI 6.6.11：开关、说明与强警示）。
+    QueueRecovery,
     /// 界面显示。
     Interface,
     /// 性能调度。
@@ -317,6 +417,8 @@ impl SettingsPage {
     #[must_use]
     pub fn id(self) -> &'static str {
         match self {
+            SettingsPage::FfmpegVersions => "ffmpeg-versions",
+            SettingsPage::QueueRecovery => "queue-recovery",
             SettingsPage::Interface => "interface",
             SettingsPage::Schedule => "schedule",
             SettingsPage::Behavior => "behavior",
@@ -328,6 +430,8 @@ impl SettingsPage {
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
+            SettingsPage::FfmpegVersions => "FFmpeg 版本管理",
+            SettingsPage::QueueRecovery => "编码队列自恢复",
             SettingsPage::Interface => "界面显示",
             SettingsPage::Schedule => "性能调度",
             SettingsPage::Behavior => "功能设定",
@@ -340,6 +444,8 @@ impl SettingsPage {
     pub fn from_id(id: &str) -> Option<SettingsPage> {
         let id = id.trim().to_ascii_lowercase();
         [
+            SettingsPage::FfmpegVersions,
+            SettingsPage::QueueRecovery,
             SettingsPage::Interface,
             SettingsPage::Schedule,
             SettingsPage::Behavior,
@@ -350,8 +456,10 @@ impl SettingsPage {
     }
 }
 
-/// 设置二级导航：仅保留本项目的设置页面（顺序沿用既有页面顺序）。
+/// 设置二级导航：FFmpeg 版本管理 → 编码队列自恢复 → 界面显示（对应上游标签顺序）。
 pub const SETTINGS_NAV: &[NavEntry<SettingsPage>] = &[
+    NavEntry::Page(SettingsPage::FfmpegVersions),
+    NavEntry::Page(SettingsPage::QueueRecovery),
     NavEntry::Page(SettingsPage::Interface),
     NavEntry::Page(SettingsPage::Schedule),
     NavEntry::Page(SettingsPage::Behavior),
@@ -696,91 +804,21 @@ pub enum PlatformBackend {
     Wayland,
 }
 
-/// 会话级 ffmpeg 路径覆盖(CLI `--ffmpeg` / `--ffprobe` / `--ffplay`)。
-///
-/// 覆盖只在**本次运行**生效：不写入 `Settings.json`，未覆盖项保持设置原值。
-/// 队列引擎、工具宿主与 UI 能力探测/播放器都应使用 [`AppState::session_paths`]
-/// 或 `main` 侧合并后的会话设置，而不是直接读设置文件里的路径。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FfmpegPathOverrides {
-    /// `--ffmpeg` 覆盖（`None` = 保持设置值）。
-    pub ffmpeg: Option<PathBuf>,
-    /// `--ffprobe` 覆盖（`None` = 保持设置值）。
-    pub ffprobe: Option<PathBuf>,
-    /// `--ffplay` 覆盖（`None` = 保持设置值）。
-    pub ffplay: Option<PathBuf>,
-}
-
-impl FfmpegPathOverrides {
-    /// 由三路可选路径构造（通常来自 CLI 解析）。
-    pub fn new(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, ffplay: Option<PathBuf>) -> Self {
-        Self {
-            ffmpeg,
-            ffprobe,
-            ffplay,
-        }
-    }
-
-    /// 是否没有任何覆盖。
-    pub fn is_empty(&self) -> bool {
-        self.ffmpeg.is_none() && self.ffprobe.is_none() && self.ffplay.is_none()
-    }
-
-    /// 覆盖优先合并到路径设置：未覆盖字段保持原值，工作目录不变。
-    ///
-    /// **只修改传入副本**；[`AppState::settings`] 保持原值，因此保存设置不会持久化覆盖。
-    pub fn apply_to(&self, paths: &mut PathSettings) {
-        if let Some(path) = &self.ffmpeg {
-            paths.ffmpeg = path.to_string_lossy().into_owned();
-        }
-        if let Some(path) = &self.ffprobe {
-            paths.ffprobe = path.to_string_lossy().into_owned();
-        }
-        if let Some(path) = &self.ffplay {
-            paths.ffplay = path.to_string_lossy().into_owned();
-        }
-    }
-
-    /// 返回应用覆盖后的路径设置副本（不修改设置本体）。
-    pub fn merged(&self, paths: &PathSettings) -> PathSettings {
-        let mut merged = paths.clone();
-        self.apply_to(&mut merged);
-        merged
-    }
-
-    /// 日志/诊断用摘要（只列覆盖项）。
-    pub fn summary(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(path) = &self.ffmpeg {
-            parts.push(format!("ffmpeg={}", path.display()));
-        }
-        if let Some(path) = &self.ffprobe {
-            parts.push(format!("ffprobe={}", path.display()));
-        }
-        if let Some(path) = &self.ffplay {
-            parts.push(format!("ffplay={}", path.display()));
-        }
-        parts.join(" ")
-    }
-}
-
-/// 本次运行解析出的 ffmpeg/ffprobe/ffplay 路径（进程级只读快照）。
+/// 本次运行 Primary（主要编码任务）解析出的 ffmpeg/ffprobe/ffplay 路径（进程级快照）。
 ///
 /// 背景：`AppState` 只在 UI 主循环可达；部分页面/弹窗在启动早期或后台线程里**独立**
-/// 解析 ffmpeg（例如画面区域预览），既读不到 `--data-dir` 加载的设置，也拿不到
-/// CLI `--ffmpeg/--ffprobe/--ffplay` 的会话级覆盖。UI 启动时（及每次能力探测成功/失败）
-/// 把“本次运行的真实解析结果”发布到这里；这类调用方应优先使用
-/// [`runtime_ffmpeg_executable`]，而不是再用 `DataPaths::resolve(None)` 猜默认目录。
+/// 解析 ffmpeg（例如画面区域预览）。启动时与 `ffmpeg_versions` 设置变化时把 Primary
+/// 的解析结果发布到这里；这类调用方应优先使用 [`runtime_ffmpeg_executable`]。
 ///
 /// 典型调用方：`pages::preset_panel::filters_dialogs::crop` 的画面区域预览
-/// （`resolve_ffmpeg_executable` 应先读本模块的运行时路径，再回退环境变量/设置探测）。
+/// （`preview_ffmpeg` 应先读本模块的运行时路径，再回退环境变量/PATH 探测）。
 static RUNTIME_FFMPEG_PATHS: OnceLock<Mutex<Option<FfmpegPaths>>> = OnceLock::new();
 
 fn runtime_ffmpeg_slot() -> &'static Mutex<Option<FfmpegPaths>> {
     RUNTIME_FFMPEG_PATHS.get_or_init(|| Mutex::new(None))
 }
 
-/// 发布本次运行的 ffmpeg 解析结果（UI 启动与能力探测成功时调用；含 CLI 会话覆盖）。
+/// 发布本次运行的 Primary 解析结果（启动与版本设置变化时调用）。
 pub fn install_runtime_ffmpeg_paths(paths: FfmpegPaths) {
     if let Ok(mut slot) = runtime_ffmpeg_slot().lock() {
         *slot = Some(paths);
@@ -806,7 +844,7 @@ pub fn runtime_ffmpeg_paths() -> Option<FfmpegPaths> {
 /// 本次运行应使用的 ffmpeg 可执行文件（供拿不到 [`AppState`] 的弹窗/后台线程使用）。
 ///
 /// 调用方应优先使用本函数；返回 `None` 时再自行回退到 `FFMPEGFREEUI_RS_FFMPEG`/
-/// 设置/PATH 探测。
+/// PATH 探测。
 #[must_use]
 pub fn runtime_ffmpeg_executable() -> Option<PathBuf> {
     runtime_ffmpeg_paths().map(|paths| paths.ffmpeg)
@@ -817,6 +855,71 @@ pub fn runtime_ffmpeg_executable() -> Option<PathBuf> {
 pub(crate) fn runtime_ffmpeg_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 8 个功能当前解析出的 FFmpeg 路径表（UI 运行时缓存；工具宿主/调用点消费）。
+///
+/// 由 [`AppState::apply_ffmpeg_version_settings`] 按当前 `settings.ffmpeg_versions`
+/// 写入；`AppState::feature_paths(feature)` 在缓存缺失时即时解析回退。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaturePathsTable([FfmpegPaths; 8]);
+
+impl FeaturePathsTable {
+    /// 按当前版本设置与可执行文件目录解析 8 个功能（`resolve_feature` 永不失败）。
+    #[must_use]
+    pub fn from_settings(settings: &FfmpegVersionSettings, exe_dir: &Path) -> Self {
+        let paths: [FfmpegPaths; 8] = std::array::from_fn(|index| {
+            resolve_feature(settings, exe_dir, ALL_FFMPEG_FEATURES[index])
+        });
+        Self(paths)
+    }
+
+    /// 测试用：按任意解析函数构造 8 功能路径表。
+    #[cfg(test)]
+    #[must_use]
+    pub fn from_resolver(resolve: impl Fn(FfmpegFeature) -> FfmpegPaths) -> Self {
+        let paths: [FfmpegPaths; 8] =
+            std::array::from_fn(|index| resolve(ALL_FFMPEG_FEATURES[index]));
+        Self(paths)
+    }
+
+    /// 取某功能的解析结果。
+    #[must_use]
+    pub fn get(&self, feature: FfmpegFeature) -> FfmpegPaths {
+        self.0[feature as usize].clone()
+    }
+
+    /// 全部 8 个功能的解析结果（按 [`ALL_FFMPEG_FEATURES`] 顺序）。
+    #[must_use]
+    pub fn all(&self) -> &[FfmpegPaths; 8] {
+        &self.0
+    }
+
+    /// 队列/引擎端口使用的 ffmpeg/ffprobe 表（丢弃 ffplay）。
+    #[must_use]
+    pub fn programs(&self) -> FeatureProgramsTable {
+        let mut table =
+            FeatureProgramsTable::all_same(PathBuf::from("ffmpeg"), PathBuf::from("ffprobe"));
+        for (index, feature) in ALL_FFMPEG_FEATURES.iter().enumerate() {
+            let paths = &self.0[index];
+            table.set(
+                *feature,
+                FeaturePrograms {
+                    ffmpeg: paths.ffmpeg.clone(),
+                    ffprobe: paths.ffprobe.clone(),
+                },
+            );
+        }
+        table
+    }
+}
+
+/// 当前可执行文件所在目录；失败回退 `.`。
+fn current_exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// UI 线程持有的全部可变状态。
@@ -870,10 +973,15 @@ pub struct AppState {
     // ---- 探测 / 监控 ----
     /// ffmpeg 能力探测结果（未完成/失败时为 `None`）。
     pub capabilities: Option<FfmpegCapabilities>,
-    /// 探测到的 ffmpeg/ffprobe/ffplay 路径。
+    /// Primary（主要编码任务）当前解析出的 ffmpeg/ffprobe/ffplay 路径。
+    ///
+    /// 这是 `start` / 视频编码器页 / 能力卡片等既有页面使用的 Primary 解析结果；
+    /// 由 [`AppState::apply_ffmpeg_version_settings`] 写入（不随版本设置变化删除）。
     pub ffmpeg_paths: Option<FfmpegPaths>,
-    /// 会话级 CLI 路径覆盖（不写回设置；见 [`FfmpegPathOverrides`]）。
-    pub ffmpeg_path_overrides: FfmpegPathOverrides,
+    /// 8 个功能的运行时解析路径表（工具宿主/调用点消费）。
+    pub ffmpeg_feature_paths: Option<FeaturePathsTable>,
+    /// FFmpeg 版本管理页状态（条目/选中/扫描代次/取消/错误/拖动等）。
+    pub ffmpeg_versions: FfmpegVersionsPageState,
     /// 能力探测失败原因（UI 展示）。
     pub capabilities_error: Option<String>,
     /// 是否正在后台探测。
@@ -896,6 +1004,16 @@ pub struct AppState {
     pub prepared_selected: Option<usize>,
     /// 准备文件页排序方式。
     pub prepare_sort: PrepareSort,
+    /// 准备文件列表最近一帧矩形（提示锚点）。
+    pub prepare_list_anchor: Option<egui::Rect>,
+    /// 编码队列表格最近一帧矩形（提示锚点）。
+    pub queue_list_anchor: Option<egui::Rect>,
+    /// 等待结果的异步批量添加请求。
+    batch_add_pending: VecDeque<BatchAddPending>,
+    /// 已超时、仍接受一次迟到结果的请求。
+    batch_add_expired: VecDeque<BatchAddPending>,
+    /// 下一个 UI 批量请求编号。
+    next_batch_request_id: u64,
     /// 准备文件页的内置文件/文件夹选择器。
     pub file_picker: Option<crate::file_picker::FilePicker>,
     /// 系统原生文件选择器（rfd → XDG Portal / Windows / macOS；非阻塞轮询结果）。
@@ -971,7 +1089,8 @@ impl AppState {
             preset_export_path: String::new(),
             capabilities: None,
             ffmpeg_paths: None,
-            ffmpeg_path_overrides: FfmpegPathOverrides::default(),
+            ffmpeg_feature_paths: None,
+            ffmpeg_versions: FfmpegVersionsPageState::default(),
             capabilities_error: None,
             capabilities_probing: false,
             sample: None,
@@ -982,6 +1101,11 @@ impl AppState {
             prepared_files: Vec::new(),
             prepared_selected: None,
             prepare_sort: PrepareSort::ListAsc,
+            prepare_list_anchor: None,
+            queue_list_anchor: None,
+            batch_add_pending: VecDeque::new(),
+            batch_add_expired: VecDeque::new(),
+            next_batch_request_id: UI_BATCH_REQUEST_ID_BASE,
             file_picker: None,
             native_picker: None,
             dropped_paths: Vec::new(),
@@ -1002,22 +1126,69 @@ impl AppState {
         }
     }
 
-    /// 设置会话级 CLI 路径覆盖（启动时由 `main` 传入；不写回设置）。
-    pub fn with_ffmpeg_path_overrides(mut self, overrides: FfmpegPathOverrides) -> Self {
-        self.ffmpeg_path_overrides = overrides;
-        self
+    /// 按当前 `settings.ffmpeg_versions` 与可执行文件目录解析 8 功能路径表。
+    #[must_use]
+    pub fn resolved_feature_paths(&self) -> FeaturePathsTable {
+        FeaturePathsTable::from_settings(&self.settings.ffmpeg_versions, &current_exe_dir())
     }
 
-    /// 合并会话覆盖后的路径设置（设置本体保持不变 → 保存设置不会持久化覆盖）。
-    pub fn session_paths(&self) -> PathSettings {
-        self.ffmpeg_path_overrides.merged(&self.settings.paths)
+    /// 某功能当前解析出的 ffmpeg/ffprobe/ffplay 路径。
+    ///
+    /// 优先返回缓存表；缓存缺失时按当前设置即时解析（不写缓存）。
+    #[must_use]
+    pub fn feature_paths(&self, feature: FfmpegFeature) -> FfmpegPaths {
+        match &self.ffmpeg_feature_paths {
+            Some(table) => table.get(feature),
+            None => resolve_feature(&self.settings.ffmpeg_versions, &current_exe_dir(), feature),
+        }
     }
 
-    /// 合并会话覆盖后的完整设置副本（队列运行期热重载等使用；不写回磁盘）。
-    pub fn session_settings(&self) -> Settings {
-        let mut settings = self.settings.clone();
-        settings.paths = self.session_paths();
-        settings
+    /// 保存 8 功能运行时路径表，并同步 Primary 结果与进程级运行时路径。
+    pub fn set_feature_paths(&mut self, table: FeaturePathsTable) {
+        let primary = table.get(FfmpegFeature::PrimaryEncode);
+        install_runtime_ffmpeg_paths(primary.clone());
+        self.ffmpeg_paths = Some(primary);
+        self.ffmpeg_feature_paths = Some(table);
+    }
+
+    /// 应用 `settings.ffmpeg_versions` 到运行时路径表。
+    ///
+    /// - 写入 `ffmpeg_feature_paths`、`ffmpeg_paths`（Primary 结果）并发布 Primary 到运行时全局；
+    /// - 工具宿主已安装时下发新功能表（宿主按 Primary/Quality 变化失效缓存）；
+    /// - Primary 的 ffmpeg 或 ffprobe 变化时清空能力结果/错误并停止旧探测标记，
+    ///   返回 `true`（调用方应发送 [`UiCommand::RecheckFfmpeg`] 重新探测）；
+    /// - 其它功能变化返回 `false`，不重探 Primary 能力。
+    pub fn apply_ffmpeg_version_settings(&mut self) -> bool {
+        let table = self.resolved_feature_paths();
+        let programs = table.programs();
+        let primary = table.get(FfmpegFeature::PrimaryEncode);
+        let primary_changed = self.ffmpeg_paths.as_ref().is_none_or(|current| {
+            current.ffmpeg != primary.ffmpeg || current.ffprobe != primary.ffprobe
+        });
+        self.set_feature_paths(table);
+        if let Some(host) = crate::pages::tools::host() {
+            host.apply_feature_paths(programs);
+        }
+        if primary_changed {
+            self.capabilities = None;
+            self.capabilities_error = None;
+            self.capabilities_probing = false;
+        }
+        primary_changed
+    }
+
+    /// 版本管理页可见性同步：进入时按需启动后台扫描，离开时取消扫描。
+    ///
+    /// 返回需要在 UI 关闭本帧后发送给应用层的扫描命令（仅新启动扫描时有值）。
+    pub fn sync_ffmpeg_versions_visibility(&mut self, visible: bool) -> Option<UiCommand> {
+        if visible {
+            self.ffmpeg_versions
+                .begin_scan_if_needed()
+                .map(|generation| UiCommand::ScanFfmpegVersions { generation })
+        } else {
+            self.ffmpeg_versions.leave();
+            None
+        }
     }
 
     /// 切换主页面（记录上一个页面）。
@@ -1265,6 +1436,181 @@ impl AppState {
         self.notify(NotificationLevel::Error, text);
     }
 
+    /// 推入指定存活时长/可选锚点的通知（复用共享 `show_notifications` 渲染）。
+    pub fn notify_timed_at(
+        &mut self,
+        level: NotificationLevel,
+        anchor: Option<egui::Rect>,
+        text: impl Into<String>,
+        ttl: Duration,
+    ) {
+        let mut notification = Notification::new(level, text);
+        if let Some(rect) = anchor {
+            notification = notification.with_anchor(rect);
+        }
+        notification = notification.with_ttl(ttl);
+        self.notifications.push_back(notification);
+        while self.notifications.len() > 8 {
+            self.notifications.pop_front();
+        }
+    }
+
+    /// 当前是否有准备页来源的批量添加正在等待结果（按钮禁用依据）。
+    #[must_use]
+    pub fn prepare_join_pending(&self) -> bool {
+        self.batch_add_pending_for(QueueBatchOrigin::Prepare)
+    }
+
+    /// 当前是否有队列页来源（添加/拖放）的批量添加正在等待结果。
+    #[must_use]
+    pub fn queue_add_pending(&self) -> bool {
+        self.batch_add_pending_for(QueueBatchOrigin::Queue)
+    }
+
+    fn batch_add_pending_for(&self, origin: QueueBatchOrigin) -> bool {
+        self.batch_add_pending
+            .iter()
+            .any(|pending| pending.origin == origin)
+    }
+
+    /// 发起一次异步批量添加：登记 pending 并交给共享桥的批量 worker。
+    ///
+    /// 同一来源已有 pending 时拒绝（防重入；UI 同时禁用按钮）；空路径/预设无法序列化
+    /// 时返回用户可见原因且不登记 pending。
+    pub fn start_batch_add(
+        &mut self,
+        bridge: &dyn QueueBridge,
+        origin: QueueBatchOrigin,
+        paths: Vec<String>,
+        check_missing: bool,
+    ) -> Result<u64, String> {
+        if self.batch_add_pending_for(origin) {
+            return Err(BATCH_ADD_PENDING_TIP.to_owned());
+        }
+        if paths.is_empty() {
+            return Err("没有可添加的文件".to_owned());
+        }
+        let preset_json = serde_json::to_string(&self.preset)
+            .map_err(|error| format!("预设序列化失败：{error}"))?;
+        let request_id = self.next_batch_request_id;
+        self.next_batch_request_id = self
+            .next_batch_request_id
+            .wrapping_add(1)
+            .max(UI_BATCH_REQUEST_ID_BASE);
+        self.batch_add_pending.push_back(BatchAddPending {
+            request_id,
+            origin,
+            started_at: Instant::now(),
+        });
+        bridge.add_preset_files(
+            QueueBatchAddRequest::new(paths, preset_json, origin, check_missing)
+                .with_request_id(request_id),
+        );
+        Ok(request_id)
+    }
+
+    /// 超时解除 pending（兜底）：超过 [`BATCH_ADD_PENDING_TIMEOUT`] 的请求移到
+    /// 「迟到结果」区，按钮恢复可用；返回本次超时数量。
+    pub fn expire_batch_add_pending(&mut self) -> usize {
+        self.expire_batch_add_pending_at(Instant::now(), BATCH_ADD_PENDING_TIMEOUT)
+    }
+
+    /// 可注入时钟/超时的超时处理（单测用）。
+    pub fn expire_batch_add_pending_at(&mut self, now: Instant, timeout: Duration) -> usize {
+        let mut expired = 0usize;
+        let mut index = 0usize;
+        while index < self.batch_add_pending.len() {
+            let pending = self.batch_add_pending[index];
+            if now.saturating_duration_since(pending.started_at) >= timeout {
+                self.batch_add_pending.remove(index);
+                self.batch_add_expired.push_back(pending);
+                expired += 1;
+            } else {
+                index += 1;
+            }
+        }
+        while self.batch_add_expired.len() > 32 {
+            self.batch_add_expired.pop_front();
+        }
+        expired
+    }
+
+    /// 结算一次异步批量添加结果：解除 pending、清表/切页并返回共享提示。
+    ///
+    /// - 只接受已登记 pending 或已超时但仍在等待迟到结果的同一 `(request_id, origin)`；
+    ///   重复/未知/来源不匹配结果返回 [`BatchAddCompletion::Ignored`]，不重复提示或误清状态；
+    /// - Prepare + Added(count>0)：清空准备列表/选择并切到队列页；
+    /// - Prepare + MissingFile/Failed：保留列表与当前页；
+    /// - 任意来源 + Rejected：解除 pending、保留列表/当前页，返回错误模态数据（不弹通知）；
+    /// - Added(0)：只解除 pending（不切页/不清表/不提示）。
+    pub fn complete_batch_add(
+        &mut self,
+        request_id: u64,
+        origin: QueueBatchOrigin,
+        outcome: QueueBatchAddOutcome,
+    ) -> BatchAddCompletion {
+        let mut matched = false;
+        if let Some(index) = self
+            .batch_add_pending
+            .iter()
+            .position(|pending| pending.request_id == request_id && pending.origin == origin)
+        {
+            self.batch_add_pending.remove(index);
+            matched = true;
+        } else if let Some(index) = self
+            .batch_add_expired
+            .iter()
+            .position(|pending| pending.request_id == request_id && pending.origin == origin)
+        {
+            self.batch_add_expired.remove(index);
+            matched = true;
+        }
+        if !matched {
+            return BatchAddCompletion::Ignored;
+        }
+        match outcome {
+            QueueBatchAddOutcome::Added { count: 0 } => BatchAddCompletion::Quiet,
+            QueueBatchAddOutcome::Added { count } => {
+                let anchor = match origin {
+                    QueueBatchOrigin::Prepare => {
+                        self.prepared_files.clear();
+                        self.prepared_selected = None;
+                        self.navigate(Page::Queue);
+                        BatchAddTipAnchor::QueueList
+                    }
+                    QueueBatchOrigin::Queue => BatchAddTipAnchor::QueueList,
+                };
+                BatchAddCompletion::Notice(BatchAddTip {
+                    level: NotificationLevel::Success,
+                    text: batch_add_success_tip(count),
+                    ttl: BATCH_ADD_SUCCESS_TIP_TTL,
+                    anchor,
+                })
+            }
+            QueueBatchAddOutcome::MissingFile { path } => BatchAddCompletion::Notice(BatchAddTip {
+                level: NotificationLevel::Warning,
+                text: batch_add_missing_tip(&path),
+                ttl: BATCH_ADD_MISSING_TIP_TTL,
+                anchor: match origin {
+                    QueueBatchOrigin::Prepare => BatchAddTipAnchor::PrepareList,
+                    QueueBatchOrigin::Queue => BatchAddTipAnchor::QueueList,
+                },
+            }),
+            QueueBatchAddOutcome::Failed { message } => BatchAddCompletion::Notice(BatchAddTip {
+                level: NotificationLevel::Error,
+                text: batch_add_failure_tip(&message),
+                ttl: BATCH_ADD_FAILURE_TIP_TTL,
+                anchor: match origin {
+                    QueueBatchOrigin::Prepare => BatchAddTipAnchor::PrepareList,
+                    QueueBatchOrigin::Queue => BatchAddTipAnchor::QueueList,
+                },
+            }),
+            QueueBatchAddOutcome::Rejected { title, message } => {
+                BatchAddCompletion::ErrorDialog { title, message }
+            }
+        }
+    }
+
     /// 弹出确认对话框。
     pub fn confirm(&mut self, dialog: ConfirmDialog) {
         self.confirm = Some(dialog);
@@ -1311,7 +1657,38 @@ impl AppState {
 
     /// 请求退出程序：有运行/暂停任务时弹 3FUI 逐字确认框（无任务由 app 直接退出）。
     pub fn request_quit(&mut self, running_or_paused: usize) {
-        self.confirm(quit_confirm_dialog(running_or_paused));
+        self.confirm(quit_confirm_dialog(
+            running_or_paused,
+            self.settings.queue.self_recovery_enabled,
+        ));
+    }
+
+    /// 尝试展示编码队列自恢复启动说明（3FUI `FormMain_v6_Shown`）：
+    ///
+    /// 条件：自恢复开启、未被「不再提示」抑制、且当前没有错误/信息/确认模态（错误模态优先，
+    /// 关闭后由调用方下一帧再试）。返回是否已展示。
+    pub fn maybe_show_self_recovery_startup_notice(&mut self) -> bool {
+        if !self.settings.queue.self_recovery_enabled
+            || self
+                .settings
+                .is_notice_silenced(crate::events::QUEUE_SELF_RECOVERY_NOTICE_KEY)
+            || self.error_dialog.is_some()
+            || self.message_dialog.is_some()
+            || self.confirm.is_some()
+        {
+            return false;
+        }
+        self.confirm(self_recovery_startup_notice_dialog());
+        true
+    }
+
+    /// 启动说明选择「不再提示」：写入 `suppressed_notices` 并清理同 key 定时免打扰；
+    /// 返回设置是否有变化（调用方负责立即持久化）。
+    pub fn suppress_self_recovery_startup_notice(&mut self) -> bool {
+        let key = crate::events::QUEUE_SELF_RECOVERY_NOTICE_KEY;
+        let suppressed = self.settings.suppress_notice(key);
+        let cleared = self.settings.clear_notice_snooze(key);
+        suppressed || cleared
     }
 
     /// 应用 app 侧传入的剪辑区间面板补丁（启动参数请求）。
@@ -1394,21 +1771,51 @@ pub fn nav_filter_matches(filter: &str, title: &str) -> bool {
         .all(|term| title.contains(&term))
 }
 
-/// 3FUI `其他初始化.vb:166-179` 退出确认框（标题/文案/按钮逐字）。
+/// 3FUI `其他初始化.vb:166-179` 退出确认框（标题/文案/按钮逐字；6.6.11 按自恢复开关切换正文）。
 ///
-/// 标题「确认退出」、正文「当前仍有 {n} 个任务正在运行或暂停。确认退出吗？重启后队列会自动
-/// 恢复，但无法重新连接这些进程的输入输出。」、按钮 是/否。
+/// 标题「确认退出」、按钮 是/否；正文：
+/// - 开启：「当前仍有 {n} 个任务正在运行或暂停。确认退出吗？重启后队列会自动恢复，
+///   但无法重新连接这些进程的输入输出。」
+/// - 关闭：「当前仍有 {n} 个任务正在运行或暂停。确认退出吗？编码队列自恢复已关闭，
+///   重启后不会恢复队列。」
 #[must_use]
-pub fn quit_confirm_dialog(running_or_paused: usize) -> ConfirmDialog {
+pub fn quit_confirm_dialog(running_or_paused: usize, self_recovery_enabled: bool) -> ConfirmDialog {
+    let recovery = if self_recovery_enabled {
+        "重启后队列会自动恢复，但无法重新连接这些进程的输入输出。"
+    } else {
+        "编码队列自恢复已关闭，重启后不会恢复队列。"
+    };
     ConfirmDialog {
         title: "确认退出".to_owned(),
         message: format!(
-            "当前仍有 {running_or_paused} 个任务正在运行或暂停。确认退出吗？重启后队列会自动恢复，但无法重新连接这些进程的输入输出。"
+            "当前仍有 {running_or_paused} 个任务正在运行或暂停。确认退出吗？{recovery}"
         ),
         confirm_text: "是".to_owned(),
         cancel_text: "否".to_owned(),
         danger: false,
         action: ConfirmAction::Quit,
+    }
+}
+
+/// 启动说明模态（3FUI `FormMain_v6_Shown` 的“编码队列自恢复机制说明”）：
+/// 标题「编码队列自恢复机制说明」；两按钮左到右「稍后再说」「不再提示」，默认「不再提示」
+/// （对应 `show_confirm_modal` 的取消/确认按钮；确认 = 写入免打扰并立即保存）。
+/// 文案为独立重写，语义与上游一致。
+#[must_use]
+pub fn self_recovery_startup_notice_dialog() -> ConfirmDialog {
+    ConfirmDialog {
+        title: "编码队列自恢复机制说明".to_owned(),
+        message:
+            "程序会持续把编码队列状态写入磁盘，用于应对断电、进程被强杀或意外退出等意外情况。\n\
+                  建议将程序放在快速、稳定的固态硬盘（SSD）上，以尽量保证恢复数据的可靠性。\n\
+                  该机制已经过优化，正常使用不会影响硬盘的健康度。\n\n\
+                  重启后可以继续监视仍在运行的旧进程，但无法重新连接它们的输入输出。\n\
+                  任务日志不会随队列保存，中断的编码无法从断点续跑。"
+                .to_owned(),
+        confirm_text: "不再提示".to_owned(),
+        cancel_text: "稍后再说".to_owned(),
+        danger: false,
+        action: ConfirmAction::SuppressQueueSelfRecoveryNotice,
     }
 }
 
@@ -1557,10 +1964,17 @@ pub fn demo_queue_params_task() -> QueueTaskUi {
             "默认预设",
             ffmpegfreeui_rs_core::preset::PresetV6::default(),
         ));
-    let overview_lines = ffmpegfreeui_rs_core::preset::overview::render_overview(&preset, true);
-    let parameter_overview = format!(
-        "预设：{preset_name}\n\n{}",
-        ffmpegfreeui_rs_core::preset::overview::overview_text(&overview_lines)
+    // 查看参数窗口使用结构化总览（保留类别着色、警告与行号）；
+    // 不插入空行：共享 OverviewView 按逻辑行编号，空行会显示带行号的空白行。
+    let mut overview_lines = vec![ffmpegfreeui_rs_core::preset::overview::OverviewLine::plain(
+        format!("预设：{preset_name}"),
+    )];
+    overview_lines.extend(ffmpegfreeui_rs_core::preset::overview::render_overview(
+        &preset, true,
+    ));
+    let parameter_overview = ffmpegfreeui_rs_core::preset::overview::OverviewDocument::from_lines(
+        overview_lines,
+        "未设置参数",
     );
     let command_line = ffmpegfreeui_rs_core::preset::overview::render_command_template(
         &preset,
@@ -1597,6 +2011,7 @@ pub fn demo_queue_params_task() -> QueueTaskUi {
         output_path: Some("/media/samples/样例任务 01 —— 动画电影片段.av1.mkv".to_owned()),
         command_line,
         parameter_overview,
+        failure: None,
     }
 }
 
@@ -1647,6 +2062,128 @@ mod tests {
         assert!(!state.notify_dismissible("  ", NotificationLevel::Info, "x"));
         // 其它 key 正常入队（可用于回归/干扰检查）。
         assert!(state.notify_dismissible("notice.other", NotificationLevel::Info, "y"));
+    }
+
+    /// 等待超时测试假桥：只记录批量请求。
+    struct BatchTimeoutBridge {
+        requests: std::sync::Mutex<Vec<crate::pages::queue::QueueBatchAddRequest>>,
+    }
+
+    impl BatchTimeoutBridge {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<crate::pages::queue::QueueBatchAddRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl crate::pages::queue::QueueBridge for BatchTimeoutBridge {
+        fn snapshot(&self) -> crate::pages::queue::QueueUiSnapshot {
+            crate::pages::queue::QueueUiSnapshot::default()
+        }
+
+        fn send(&self, _command: crate::pages::queue::QueueUiCommand) {}
+
+        fn add_preset_files(&self, request: crate::pages::queue::QueueBatchAddRequest) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+        }
+    }
+
+    /// 结果事件丢失时 pending 超时解除（按钮不得永久禁用）；
+    /// 超时后允许重新提交，旧请求的迟到结果仍处理一次且不误清新的 pending。
+    #[test]
+    fn pending_timeout_does_not_stick() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = state();
+        let bridge = BatchTimeoutBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+        let started = state
+            .batch_add_pending
+            .front()
+            .expect("应有 pending")
+            .started_at;
+        assert!(state.prepare_join_pending());
+        assert_eq!(bridge.requests().len(), 1);
+        assert!(
+            request_id >= UI_BATCH_REQUEST_ID_BASE,
+            "UI 请求编号应避开桥内部计数空间：{request_id}"
+        );
+
+        // 未到超时：pending 保持，按钮继续禁用。
+        assert_eq!(
+            state.expire_batch_add_pending_at(
+                started + Duration::from_millis(29_000),
+                BATCH_ADD_PENDING_TIMEOUT,
+            ),
+            0
+        );
+        assert!(state.prepare_join_pending());
+
+        // 到超时：解除 pending，按钮恢复可用（不得永久卡住）。
+        assert_eq!(
+            state.expire_batch_add_pending_at(
+                started + BATCH_ADD_PENDING_TIMEOUT,
+                BATCH_ADD_PENDING_TIMEOUT,
+            ),
+            1
+        );
+        assert!(!state.prepare_join_pending());
+
+        // 超时后允许重新提交（新编号），旧请求的迟到结果仍处理一次且不清新 pending。
+        let retry_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned()],
+                true,
+            )
+            .expect("超时后应允许重试");
+        let requests = bridge.requests();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(retry_id, request_id);
+        assert!(state.prepare_join_pending());
+        assert_eq!(requests[1].request_id, retry_id);
+
+        let late = state.complete_batch_add(
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::MissingFile {
+                path: "/videos/old.mp4".to_owned(),
+            },
+        );
+        assert!(
+            matches!(late, BatchAddCompletion::Notice(_)),
+            "迟到结果仍应处理一次：{late:?}"
+        );
+        assert!(state.prepare_join_pending(), "旧结果不得清除新请求 pending");
+        assert!(matches!(
+            state.complete_batch_add(
+                request_id,
+                QueueBatchOrigin::Prepare,
+                QueueBatchAddOutcome::MissingFile {
+                    path: "/videos/old.mp4".to_owned(),
+                },
+            ),
+            BatchAddCompletion::Ignored
+        ));
     }
 
     #[test]
@@ -1705,7 +2242,7 @@ mod tests {
     #[test]
     fn error_guide_dedupes_and_respects_permanent_or_timed_silence() {
         let mut state = state();
-        let guide = ErrorGuide::queue_task_failed("示例任务");
+        let guide = ErrorGuide::queue_task_failed(Some("1"), "示例处理建议");
         assert!(state.show_error_guide(guide.clone()));
         assert_eq!(state.notice_guide.as_ref(), Some(&guide));
         // 已有一条引导未关闭：同类/其它引导不再叠加（并发失败不刷屏）。
@@ -1746,8 +2283,8 @@ mod tests {
     }
 
     #[test]
-    fn quit_confirm_dialog_matches_3fui_verbatim() {
-        let dialog = quit_confirm_dialog(3);
+    fn exit_confirm_two_bodies() {
+        let dialog = quit_confirm_dialog(3, true);
         assert_eq!(dialog.title, "确认退出");
         assert_eq!(
             dialog.message,
@@ -1764,6 +2301,153 @@ mod tests {
         assert_eq!(dialog.title, "确认退出");
         assert!(dialog.message.starts_with("当前仍有 2 个任务"));
         assert_eq!(dialog.action, ConfirmAction::Quit);
+
+        // 自恢复关闭：退出确认正文改为不再承诺重启恢复（3FUI 6.6.11）。
+        let disabled = quit_confirm_dialog(3, false);
+        assert_eq!(disabled.title, "确认退出");
+        assert_eq!(
+            disabled.message,
+            "当前仍有 3 个任务正在运行或暂停。确认退出吗？编码队列自恢复已关闭，重启后不会恢复队列。"
+        );
+        assert_eq!(disabled.confirm_text, "是");
+        assert_eq!(disabled.cancel_text, "否");
+        assert_eq!(disabled.action, ConfirmAction::Quit);
+        let mut disabled_state = super::tests::state();
+        disabled_state.settings.queue.self_recovery_enabled = false;
+        disabled_state.request_quit(2);
+        let dialog = disabled_state.confirm.expect("应有退出确认框");
+        assert_eq!(
+            dialog.message,
+            "当前仍有 2 个任务正在运行或暂停。确认退出吗？编码队列自恢复已关闭，重启后不会恢复队列。"
+        );
+    }
+
+    #[test]
+    fn self_recovery_default_true_and_ui_nav() {
+        use crate::state::{NavEntry, SETTINGS_NAV};
+
+        assert_eq!(SettingsPage::QueueRecovery.id(), "queue-recovery");
+        assert_eq!(SettingsPage::QueueRecovery.title(), "编码队列自恢复");
+        assert_eq!(
+            SettingsPage::from_id("queue-recovery"),
+            Some(SettingsPage::QueueRecovery)
+        );
+        let pages: Vec<SettingsPage> = SETTINGS_NAV
+            .iter()
+            .filter_map(|entry| match entry {
+                NavEntry::Page(page) => Some(*page),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            vec![
+                SettingsPage::FfmpegVersions,
+                SettingsPage::QueueRecovery,
+                SettingsPage::Interface,
+                SettingsPage::Schedule,
+                SettingsPage::Behavior,
+                SettingsPage::Advanced,
+            ],
+            "导航顺序：FFmpeg 版本管理 → 编码队列自恢复 → 界面显示"
+        );
+        let state = state();
+        assert!(
+            state.settings.queue.self_recovery_enabled,
+            "自恢复开关默认必须开启"
+        );
+    }
+
+    #[test]
+    fn startup_notice_condition_buttons_and_persistence() {
+        let key = crate::events::QUEUE_SELF_RECOVERY_NOTICE_KEY;
+        assert_eq!(key, "notice.queue.self_recovery");
+
+        // 默认开启且未抑制、无其它模态：显示可抑制启动说明。
+        let mut noticed_state = state();
+        assert!(noticed_state.maybe_show_self_recovery_startup_notice());
+        let dialog = noticed_state.confirm.take().expect("应显示启动说明模态");
+        assert_eq!(dialog.title, "编码队列自恢复机制说明");
+        assert_eq!(dialog.confirm_text, "不再提示");
+        assert_eq!(dialog.cancel_text, "稍后再说");
+        assert_eq!(
+            dialog.action,
+            ConfirmAction::SuppressQueueSelfRecoveryNotice
+        );
+        for needle in [
+            "断电",
+            "强杀",
+            "固态硬盘",
+            "硬盘",
+            "旧进程",
+            "输入输出",
+            "任务日志",
+            "断点续跑",
+        ] {
+            assert!(
+                dialog.message.contains(needle),
+                "启动说明应包含「{needle}」：{}",
+                dialog.message
+            );
+        }
+
+        // 开关关闭 → 不显示。
+        let mut disabled_state = state();
+        disabled_state.settings.queue.self_recovery_enabled = false;
+        assert!(!disabled_state.maybe_show_self_recovery_startup_notice());
+        assert!(disabled_state.confirm.is_none());
+
+        // 已永久抑制 → 不显示。
+        let mut suppressed_state = state();
+        assert!(suppressed_state.settings.suppress_notice(key));
+        assert!(!suppressed_state.maybe_show_self_recovery_startup_notice());
+        assert!(suppressed_state.confirm.is_none());
+
+        // 启动错误模态优先；关闭错误模态后可显示启动说明（不叠加模态）。
+        let mut modal_state = state();
+        modal_state.show_error_dialog("编码队列自恢复", "恢复编码队列失败：坏文件");
+        assert!(
+            !modal_state.maybe_show_self_recovery_startup_notice(),
+            "错误模态时应延后启动说明"
+        );
+        assert!(modal_state.confirm.is_none());
+        modal_state.dismiss_error_dialog();
+        assert!(modal_state.maybe_show_self_recovery_startup_notice());
+
+        // “不再提示”写 suppressed_notices 并跨会话生效；仅取消（稍后再说）不持久化。
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-startup-notice-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().expect("创建数据目录");
+        let mut persisted = AppState::new(paths.clone(), Settings::default());
+        assert!(persisted.maybe_show_self_recovery_startup_notice());
+        persisted.confirm = None; // 模拟「稍后再说」：只关闭，不记忆。
+        persisted
+            .data
+            .save_atomic(&persisted.settings)
+            .expect("保存设置");
+        let mut reopened = AppState::new(paths.clone(), paths.load_or_default());
+        assert!(
+            reopened.maybe_show_self_recovery_startup_notice(),
+            "「稍后再说」不得持久化抑制"
+        );
+        reopened.confirm = None;
+        assert!(reopened.suppress_self_recovery_startup_notice());
+        assert!(reopened.settings.is_notice_suppressed(key));
+        reopened
+            .data
+            .save_atomic(&reopened.settings)
+            .expect("保存设置");
+        let mut restarted = AppState::new(paths.clone(), paths.load_or_default());
+        assert!(
+            !restarted.maybe_show_self_recovery_startup_notice(),
+            "「不再提示」后跨会话不得再显示"
+        );
+        assert!(restarted.confirm.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1936,42 +2620,172 @@ mod tests {
     }
 
     #[test]
-    fn session_path_overrides_win_over_settings_and_keep_untouched_fields() {
+    fn version_manager_visibility_triggers_and_cancels_scan() {
         let mut state = state();
-        state.settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
-        state.settings.paths.ffprobe = "/settings/ffprobe".to_owned();
-        state.settings.paths.ffplay = "/settings/ffplay".to_owned();
-        state.settings.paths.work_dir = "/work".to_owned();
-        state.ffmpeg_path_overrides = FfmpegPathOverrides::new(
-            Some(PathBuf::from("/cli/ffmpeg")),
+        assert_eq!(state.ffmpeg_versions.generation, 0);
+        assert!(matches!(
+            state.sync_ffmpeg_versions_visibility(true),
+            Some(UiCommand::ScanFfmpegVersions { generation: 1 })
+        ));
+        assert!(state.ffmpeg_versions.scanning && state.ffmpeg_versions.scan_started);
+        assert_eq!(
+            state.sync_ffmpeg_versions_visibility(true),
             None,
-            Some(PathBuf::from("/cli/ffplay")),
+            "可见期间不重复发起扫描"
         );
+        assert!(state.sync_ffmpeg_versions_visibility(false).is_none());
+        assert!(!state.ffmpeg_versions.scanning && !state.ffmpeg_versions.scan_started);
+        assert!(matches!(
+            state.sync_ffmpeg_versions_visibility(true),
+            Some(UiCommand::ScanFfmpegVersions { generation: 2 })
+        ));
+        state.sync_ffmpeg_versions_visibility(false);
+    }
 
-        let paths = state.session_paths();
-        assert_eq!(paths.ffmpeg, "/cli/ffmpeg", "覆盖优先于设置");
-        assert_eq!(paths.ffprobe, "/settings/ffprobe", "未覆盖项保持设置值");
-        assert_eq!(paths.ffplay, "/cli/ffplay");
-        assert_eq!(paths.work_dir, "/work", "工作目录不受覆盖影响");
+    fn write_tool_file(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).expect("创建工具目录");
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("写测试脚本");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).expect("元数据").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).expect("设置可执行权限");
+        }
+    }
 
-        // 设置本体保持原值；会话设置副本才带覆盖（保存设置不会持久化覆盖）。
-        assert_eq!(state.settings.paths.ffmpeg, "/settings/ffmpeg");
-        assert_eq!(state.settings.paths.ffplay, "/settings/ffplay");
-        let session = state.session_settings();
-        assert_eq!(session.paths.ffmpeg, "/cli/ffmpeg");
-        assert_eq!(session.paths.ffprobe, "/settings/ffprobe");
+    fn write_tools(dir: &Path) {
+        for component in [
+            ffmpegfreeui_rs_core::ffmpeg::FfmpegComponent::Ffmpeg,
+            ffmpegfreeui_rs_core::ffmpeg::FfmpegComponent::Ffprobe,
+            ffmpegfreeui_rs_core::ffmpeg::FfmpegComponent::Ffplay,
+        ] {
+            write_tool_file(dir, component.file_name());
+        }
+    }
+
+    #[test]
+    fn ffmpeg_paths_preserved_as_primary_resolution() {
+        let _guard = runtime_ffmpeg_test_lock();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-state-primary-{}-{nanos}",
+            std::process::id()
+        ));
+        let primary = root.join("primary");
+        let other = root.join("other");
+        write_tools(&primary);
+        write_tools(&other);
+        let primary_text = primary.to_string_lossy().into_owned();
+        let other_text = other.to_string_lossy().into_owned();
+
+        let mut state = AppState::new(DataPaths::from_root(root.join("data")), Settings::default());
+        assert!(state.ffmpeg_feature_paths.is_none());
+        // 缓存缺失时按当前设置即时解析回退。
         assert_eq!(
-            session.paths.work_dir, state.settings.paths.work_dir,
-            "会话设置副本同样保留工作目录"
+            state.feature_paths(FfmpegFeature::PrimaryEncode),
+            state
+                .resolved_feature_paths()
+                .get(FfmpegFeature::PrimaryEncode)
         );
 
-        // 空覆盖 = 原样返回；摘要只列覆盖项。
-        assert_eq!(
-            state.ffmpeg_path_overrides.summary(),
-            "ffmpeg=/cli/ffmpeg ffplay=/cli/ffplay"
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::PrimaryEncode, Some(&primary_text));
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::Mux, Some(&other_text));
+        assert!(
+            state.apply_ffmpeg_version_settings(),
+            "首次应用 Primary 变化"
         );
-        state.ffmpeg_path_overrides = FfmpegPathOverrides::default();
-        assert!(state.ffmpeg_path_overrides.is_empty());
-        assert_eq!(state.session_paths(), state.settings.paths);
+        // AppState.ffmpeg_paths 即 Primary 当前解析结果（供 start/video_encoder/能力卡片等既有页面）。
+        assert_eq!(
+            state.ffmpeg_paths,
+            Some(state.feature_paths(FfmpegFeature::PrimaryEncode))
+        );
+        assert_eq!(
+            state.feature_paths(FfmpegFeature::PrimaryEncode).ffmpeg,
+            primary.join("ffmpeg")
+        );
+        assert_eq!(
+            state.feature_paths(FfmpegFeature::Mux).ffmpeg,
+            other.join("ffmpeg")
+        );
+        assert_eq!(
+            state.feature_paths(FfmpegFeature::Mux).ffprobe,
+            other.join("ffprobe")
+        );
+        assert_eq!(
+            runtime_ffmpeg_executable(),
+            Some(primary.join("ffmpeg")),
+            "运行时全局 Primary 路径应更新"
+        );
+        let table = state
+            .ffmpeg_feature_paths
+            .clone()
+            .expect("8 功能路径表应写入");
+        assert_eq!(
+            table.get(FfmpegFeature::PrimaryEncode),
+            state.ffmpeg_paths.clone().unwrap()
+        );
+        assert_eq!(
+            table.programs().get(FfmpegFeature::Mux).ffmpeg,
+            other.join("ffmpeg"),
+            "队列/引擎端口表应与 UI 功能表同源"
+        );
+
+        // 仅非 Primary 功能变化：不重探 Primary 能力、不清空已有能力状态。
+        state.capabilities_error = Some("keep".to_owned());
+        state.capabilities_probing = true;
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::Concat, Some(&other_text));
+        assert!(!state.apply_ffmpeg_version_settings());
+        assert_eq!(state.capabilities_error.as_deref(), Some("keep"));
+        assert!(state.capabilities_probing);
+        assert_eq!(
+            state.ffmpeg_paths,
+            Some(state.feature_paths(FfmpegFeature::PrimaryEncode))
+        );
+
+        // Primary 变化：清空能力结果/错误并停止旧探测标记，返回 true（调用方重探）。
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::PrimaryEncode, Some(&other_text));
+        assert!(state.apply_ffmpeg_version_settings());
+        assert!(state.capabilities.is_none());
+        assert!(state.capabilities_error.is_none());
+        assert!(!state.capabilities_probing);
+        assert_eq!(
+            state.ffmpeg_paths,
+            Some(state.feature_paths(FfmpegFeature::PrimaryEncode))
+        );
+        assert_eq!(runtime_ffmpeg_executable(), Some(other.join("ffmpeg")));
+
+        // 缓存缺失时 feature_paths 仍按当前设置即时解析。
+        state.ffmpeg_feature_paths = None;
+        assert_eq!(
+            state.feature_paths(FfmpegFeature::PrimaryEncode).ffmpeg,
+            other.join("ffmpeg")
+        );
+        let table = FeaturePathsTable::from_settings(&state.settings.ffmpeg_versions, &root);
+        state.set_feature_paths(table.clone());
+        assert_eq!(
+            state.ffmpeg_paths,
+            Some(table.get(FfmpegFeature::PrimaryEncode))
+        );
+        assert_eq!(runtime_ffmpeg_executable(), Some(other.join("ffmpeg")));
+
+        clear_runtime_ffmpeg_paths();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

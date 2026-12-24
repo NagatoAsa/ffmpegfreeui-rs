@@ -9,10 +9,13 @@
 
 pub mod command;
 pub mod encoder;
+pub mod ffmpeg;
+pub mod ffmpeg_time;
 pub mod portable_temp;
 pub mod preset;
 pub mod probe;
 pub mod queue;
+pub mod segment;
 pub mod settings;
 pub mod tools;
 

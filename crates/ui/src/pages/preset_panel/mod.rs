@@ -466,7 +466,7 @@ pub fn format_number(value: f64, decimals: usize) -> String {
 // 参数总览 / 命令行模板（core::preset::overview 实现，UI 只做适配）
 // ---------------------------------------------------------------------------
 
-/// 一行参数总览文本（core `OverviewLine` 的 UI 别名；`danger` = 红色警告行）。
+/// 一行参数总览文本（core `OverviewLine` 的 UI 别名；类别/名称前缀长度/警告由 core 生成）。
 pub use ffmpegfreeui_rs_core::preset::overview::OverviewLine as PreviewLine;
 
 /// 生成参数总览行（调用 core `render_overview`；`dry_run = true` 跳过文件存在性检查，

@@ -9,7 +9,7 @@
 //! - `fullscreen`：无边框最大化启动(3FUI `FormBorderStyle.None` + `WindowState.Maximized`)。
 //!
 //! 队列引擎：启动时由 [`queue_wiring::QueueRuntime`] 接入 `AppBus`；
-//! 启动恢复由引擎静默完成（：`QueueTasks.json` → 断开判定/旧缓存迁移，无用户提示）
+//! 启动恢复由引擎静默完成（v3 `QueueTasks.json` → 断开判定/修复；旧格式不读取，无用户提示）
 //! 启动参数/单实例请求转换为队列命令，`QueueEvent` 转发为 `AppEvent`；
 //! 退出时按 3FUI `FormClosing` 语义（`其他初始化.vb:135-179`）：UI 先确认并立即保存队列
 //! （失败可取消退出），然后引擎 **Detach**（默认不杀运行中任务，重启后恢复为断开）。
@@ -31,8 +31,9 @@ mod ui_event_sink;
 use std::path::Path;
 use std::process::ExitCode;
 
+use ffmpegfreeui_rs_core::ffmpeg::{ALL_FFMPEG_FEATURES, FfmpegFeature};
 use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
-use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegPaths, resolve_feature, resolve_queue_programs};
 
 use bus::AppBus;
 use single_instance::{AcquireOutcome, SingleInstanceListener};
@@ -82,21 +83,6 @@ fn main() -> ExitCode {
         }
     }
 
-    // --ffmpeg/--ffprobe/--ffplay：会话级路径覆盖（不写回设置；显式覆盖必须可用，否则启动即失败）。
-    // 非法覆盖在打印前先接回父控制台：发布版 Windows 使用 GUI 子系统（无控制台），
-    // 交互终端里直接 eprintln 不可见；GUI 主路径（覆盖合法）不接回控制台，
-    // 避免进程挂在终端名下（关闭终端会连带结束进程）。
-    // 该错误可见性仍需 Windows 交互终端实机复核（当前开发环境为 Linux，未实机验证）。
-    let path_overrides = match cli.ffmpeg_path_overrides() {
-        Ok(overrides) => overrides,
-        Err(message) => {
-            #[cfg(windows)]
-            ffmpegfreeui_rs_platform::console::prepare_stdio();
-            eprintln!("[ffmpegfreeui-rs][错误] {message}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     // 数据目录优先级：--data-dir > FFMPEGFREEUI_RS_DATA_DIR > 可执行文件目录/data。
     let paths = DataPaths::resolve(cli.data_dir.as_deref());
     if let Err(err) = paths.ensure_dirs() {
@@ -128,16 +114,6 @@ fn main() -> ExitCode {
     let prepared_window_backend =
         ffmpegfreeui_rs_platform::window_env::prepare_window_backend(settings.ui.linux_backend);
 
-    // 会话级设置副本：CLI 路径覆盖优先，未覆盖项保持设置原值；原设置对象不被修改，
-    // 因此在 UI 保存设置/退出兜底保存时不会把会话覆盖持久化到 Settings.json。
-    let session_settings = settings_with_path_overrides(&settings, &path_overrides);
-    if !path_overrides.is_empty() {
-        eprintln!(
-            "[ffmpegfreeui-rs] CLI 路径覆盖仅本次运行（不写入设置）：{}",
-            path_overrides.summary()
-        );
-    }
-
     // 应用级事件总线：启动参数、单实例转发与后台错误都汇总到这里。
     let app_bus = AppBus::new();
 
@@ -160,39 +136,46 @@ fn main() -> ExitCode {
         eprintln!("[ffmpegfreeui-rs][警告] UI 事件 sink 已安装，跳过重复安装");
     }
 
-    // ffmpeg 路径（队列引擎内部也会解析一次；这里保留一份供工具宿主/日志使用）。
-    let resolved_ffmpeg_paths = {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            .unwrap_or_default();
-        resolve_ffmpeg(&session_settings.paths, &exe_dir).ok()
-    };
+    // FFmpeg 路径：按「设置 → FFmpeg 版本管理」的功能分配解析（Primary 供工具宿主/日志使用；
+    // 队列引擎内部使用同一 `settings.ffmpeg_versions` 解析 8 功能表）。解析永不失败。
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let resolved_ffmpeg_paths: FfmpegPaths = resolve_feature(
+        &settings.ffmpeg_versions,
+        &exe_dir,
+        FfmpegFeature::PrimaryEncode,
+    );
     // 启动日志记录实际解析结果：从桌面启动时可在 journalctl 中确认用的是哪个 ffmpeg
     // （自动探测可能命中发行版裁剪版，如 Fedora 的 ffmpeg-free）。
-    match &resolved_ffmpeg_paths {
-        Some(paths) => eprintln!(
-            "[ffmpegfreeui-rs] ffmpeg：{}；ffprobe：{}{}",
+    eprintln!(
+        "[ffmpegfreeui-rs] Primary（主要编码任务）ffmpeg：{}；ffprobe：{}",
+        resolved_ffmpeg_paths.ffmpeg.display(),
+        resolved_ffmpeg_paths.ffprobe.display(),
+    );
+    for feature in ALL_FFMPEG_FEATURES {
+        let paths = resolve_feature(&settings.ffmpeg_versions, &exe_dir, feature);
+        let assignment = settings
+            .ffmpeg_versions
+            .assigned_dir(feature)
+            .unwrap_or("（回退/系统查找）");
+        eprintln!(
+            "[ffmpegfreeui-rs] 功能「{}」：分配={}；ffmpeg={}；ffprobe={}",
+            feature.title(),
+            assignment,
             paths.ffmpeg.display(),
             paths.ffprobe.display(),
-            if session_settings.paths.ffmpeg.trim().is_empty() {
-                "（ffmpeg 路径留空，自动探测）"
-            } else {
-                ""
-            }
-        ),
-        None => eprintln!("[ffmpegfreeui-rs][警告] 未找到可用的 ffmpeg / ffprobe"),
+        );
     }
+    // 工具宿主消费同一份按功能解析路径表（ffmpeg/ffprobe；ffplay 由 UI 播放器按功能表获取）。
+    let feature_programs = resolve_queue_programs(&settings.ffmpeg_versions, &exe_dir);
 
     // 队列引擎接线：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
     // 启动恢复由引擎 `startup` 静默完成（3FUI `FormMain_v6_Shown → 恢复持久化队列`
     // 无询问/无提示；坏文件由 `QueueLoadFailed` → UI 错误模态「恢复编码队列失败：…」）。
-    let mut queue_runtime = start_queue_engine_if_allowed(
-        !single_instance.exit_now,
-        &session_settings,
-        &paths,
-        &app_bus,
-    );
+    let mut queue_runtime =
+        start_queue_engine_if_allowed(!single_instance.exit_now, &settings, &paths, &app_bus);
     if let Some(runtime) = &queue_runtime {
         eprintln!("[ffmpegfreeui-rs] 队列引擎已启动");
         // 队列页桥必须在 UI 启动前全局安装一次（ui::pages::queue 每帧读取）。
@@ -200,10 +183,10 @@ fn main() -> ExitCode {
             eprintln!("[ffmpegfreeui-rs][警告] 队列页桥已安装，跳过重复安装");
         }
         // 集成工具宿主（工具页执行/探测/加入队列）。
-        if let Some(paths) = resolved_ffmpeg_paths.clone() {
+        {
             let queue_handle = runtime.queue.clone();
             let tools_host = std::sync::Arc::new(tool_host::AppToolsHost::new(
-                paths,
+                feature_programs.clone(),
                 app_bus.clone(),
                 Some(queue_handle),
             ));
@@ -226,12 +209,11 @@ fn main() -> ExitCode {
     }
     // 启动 UI（既有 CLI/截图行为保持不变；新增 fullscreen 启动参数）。
     let data_root = paths.root.clone();
-    let result = ffmpegfreeui_rs_ui::run_app_with_prepared_session_options(
+    let result = ffmpegfreeui_rs_ui::app::run_app_with_prepared_options(
         data_root,
         cli.screenshot,
         cli.page.clone(),
         fullscreen,
-        path_overrides,
         prepared_window_backend,
     );
 
@@ -344,18 +326,6 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
             exit_now: true,
         },
     }
-}
-
-/// 会话级设置副本：应用 CLI 路径覆盖（不修改原设置 → 不会被保存设置持久化）。
-///
-/// 覆盖优先于设置路径；未覆盖项保持原值（含工作目录）。
-fn settings_with_path_overrides(
-    settings: &Settings,
-    overrides: &ffmpegfreeui_rs_ui::FfmpegPathOverrides,
-) -> Settings {
-    let mut session = settings.clone();
-    session.paths = overrides.merged(&settings.paths);
-    session
 }
 
 /// 按单实例判定启动队列引擎；`allowed=false`（第二实例转发路径）时**不启动引擎**。
@@ -704,38 +674,22 @@ mod tests {
         );
     }
 
-    /// CLI 路径覆盖只作用于会话设置副本，不修改原设置（保存设置不会持久化覆盖）。
+    /// v0.11.0：main 不再解析/合并 CLI 路径覆盖，改用版本管理功能解析。
     #[test]
-    fn session_settings_apply_cli_overrides_without_mutating_settings() {
-        let mut settings = Settings::default();
-        settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
-        settings.paths.ffprobe = "/settings/ffprobe".to_owned();
-        settings.paths.work_dir = "/work".to_owned();
-        let overrides = ffmpegfreeui_rs_ui::FfmpegPathOverrides::new(
-            Some(std::path::PathBuf::from("/cli/ffmpeg")),
-            None,
-            Some(std::path::PathBuf::from("/cli/ffplay")),
-        );
-
-        let session = settings_with_path_overrides(&settings, &overrides);
-        assert_eq!(session.paths.ffmpeg, "/cli/ffmpeg", "覆盖优先于设置路径");
-        assert_eq!(
-            session.paths.ffprobe, "/settings/ffprobe",
-            "未覆盖项保持设置原值"
-        );
-        assert_eq!(session.paths.ffplay, "/cli/ffplay");
-        assert_eq!(session.paths.work_dir, "/work", "工作目录不受覆盖影响");
-
-        // 原设置对象完全不变（会话级；保存设置不会持久化覆盖）。
-        assert_eq!(settings.paths.ffmpeg, "/settings/ffmpeg");
-        assert_eq!(settings.paths.ffprobe, "/settings/ffprobe");
-        assert!(settings.paths.ffplay.is_empty());
-
-        // 空覆盖等价于原设置。
-        let empty = ffmpegfreeui_rs_ui::FfmpegPathOverrides::default();
-        assert_eq!(
-            settings_with_path_overrides(&settings, &empty).paths,
-            settings.paths
-        );
+    fn main_uses_feature_resolution_without_cli_path_overrides() {
+        let source = include_str!("main.rs");
+        for needle in [
+            concat!("ffmpeg_path", "_overrides"),
+            concat!("settings_with_path", "_overrides"),
+            concat!("resolve_ffmpeg", "("),
+            concat!("run_app_with_prepared", "_session_options"),
+        ] {
+            assert!(
+                !source.contains(needle),
+                "main.rs 不应残留 CLI 路径覆盖/旧会话入口：{needle}"
+            );
+        }
+        assert!(source.contains("resolve_feature"));
+        assert!(source.contains("run_app_with_prepared_options"));
     }
 }

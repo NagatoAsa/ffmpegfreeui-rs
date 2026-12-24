@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_core::tools::extract::{
@@ -355,7 +356,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
             widgets::list_shell_frame(&theme).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(list_width, list_height));
                 ui.set_max_width(list_width);
-                egui::ScrollArea::vertical()
+                let extract_scroll = egui::ScrollArea::vertical()
                     .id_salt("extract-list")
                     .max_height(list_height)
                     .auto_shrink([false, false])
@@ -396,6 +397,12 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
                             });
                         }
                     });
+                crate::wheel::record_scroll_target(
+                    ui,
+                    &extract_scroll,
+                    crate::wheel::TargetKind::Rows,
+                    32.0 + ui.spacing().item_spacing.y,
+                );
             });
         },
     );
@@ -464,7 +471,7 @@ fn probe_source(page: &mut ExtractPageState) {
         page.status = "工具运行器不可用，无法用 ffprobe 读取流".to_owned();
         return;
     };
-    match host.probe_media(Path::new(&source)) {
+    match host.probe_media(FfmpegFeature::Extract, Path::new(&source)) {
         Ok(media) => {
             page.rows = build_rows(&media, &source);
             page.selected = page

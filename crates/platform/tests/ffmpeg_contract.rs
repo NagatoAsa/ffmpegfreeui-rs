@@ -9,10 +9,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ffmpegfreeui_rs_core::settings::PathSettings;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
+use ffmpegfreeui_rs_core::settings::FfmpegVersionSettings;
 use ffmpegfreeui_rs_platform::ffmpeg::{
-    CapabilitiesCache, FfmpegCapabilities, FfmpegError, FfmpegVersion, parse_encoders_output,
-    parse_filters_output, parse_formats_output, parse_hwaccels_output, resolve,
+    CapabilitiesCache, FfmpegCapabilities, FfmpegVersion, parse_encoders_output,
+    parse_filters_output, parse_formats_output, parse_hwaccels_output, resolve_feature,
 };
 
 // ---------------------------------------------------------------------------
@@ -240,92 +241,6 @@ Formats:
 }
 
 // ---------------------------------------------------------------------------
-// 定位优先级
-// ---------------------------------------------------------------------------
-
-#[cfg(unix)]
-#[test]
-fn resolve_prefers_program_dir_over_path() {
-    let exe_dir = TempDir::new("exe-dir");
-    let fake_ffmpeg = write_fake_exe(exe_dir.path(), "ffmpeg");
-    let fake_ffprobe = write_fake_exe(exe_dir.path(), "ffprobe");
-    let settings = PathSettings::default();
-
-    let paths =
-        resolve(&settings, exe_dir.path()).expect("程序目录里有伪造 ffmpeg/ffprobe，应能解析");
-    assert_eq!(paths.ffmpeg, fake_ffmpeg);
-    assert_eq!(paths.ffprobe, fake_ffprobe);
-    // 程序目录优先级高于 PATH（本机 PATH 通常含 /usr/bin/ffmpeg）。
-    if let Ok(from_path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&from_path) {
-            let candidate = dir.join("ffmpeg");
-            if candidate.is_file() {
-                assert_ne!(paths.ffmpeg, candidate, "程序目录应优先于 PATH");
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn resolve_prefers_ffmpeg_subdir_and_companion_ffprobe() {
-    let exe_dir = TempDir::new("exe-subdir");
-    let sub = exe_dir.path().join("ffmpeg");
-    std::fs::create_dir_all(&sub).unwrap();
-    let fake_ffmpeg = write_fake_exe(&sub, "ffmpeg");
-    let fake_ffprobe = write_fake_exe(&sub, "ffprobe");
-    let paths =
-        resolve(&PathSettings::default(), exe_dir.path()).expect("应优先使用 ffmpeg/ 子目录");
-    assert_eq!(paths.ffmpeg, fake_ffmpeg);
-    // ffprobe 先取 ffmpeg 同目录。
-    assert_eq!(paths.ffprobe, fake_ffprobe);
-}
-
-#[cfg(unix)]
-#[test]
-fn resolve_uses_explicit_settings_paths_first() {
-    let settings_dir = TempDir::new("settings");
-    let exe_dir = TempDir::new("exe-dir");
-    let explicit_ffmpeg = write_fake_exe(settings_dir.path(), "my-ffmpeg");
-    let explicit_ffprobe = write_fake_exe(settings_dir.path(), "my-ffprobe");
-    // 程序目录里也放了（优先级更低）。
-    let _ = write_fake_exe(exe_dir.path(), "ffmpeg");
-    let _ = write_fake_exe(exe_dir.path(), "ffprobe");
-
-    let settings = PathSettings {
-        ffmpeg: explicit_ffmpeg.to_string_lossy().into_owned(),
-        ffprobe: explicit_ffprobe.to_string_lossy().into_owned(),
-        ffplay: String::new(),
-        work_dir: String::new(),
-    };
-    let paths = resolve(&settings, exe_dir.path()).expect("设置里的显式路径应优先");
-    assert_eq!(paths.ffmpeg, explicit_ffmpeg);
-    assert_eq!(paths.ffprobe, explicit_ffprobe);
-}
-
-#[cfg(unix)]
-#[test]
-fn resolve_invalid_explicit_settings_reports_readable_error() {
-    let exe_dir = TempDir::new("exe-dir");
-    let settings = PathSettings {
-        ffmpeg: "/不存在的目录/ffmpeg".to_string(),
-        ffprobe: String::new(),
-        ffplay: String::new(),
-        work_dir: String::new(),
-    };
-    let err = resolve(&settings, exe_dir.path()).expect_err("显式路径不存在时应报错");
-    assert!(
-        matches!(err, FfmpegError::NotExecutable { .. }),
-        "错误类型: {err:?}"
-    );
-    let message = err.to_string();
-    assert!(
-        message.contains("ffmpeg") || message.contains("可执行"),
-        "错误应为中文可读: {message}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // 能力缓存
 // ---------------------------------------------------------------------------
 
@@ -393,16 +308,22 @@ fn legacy_notice_for_old_ffmpeg() {
 #[test]
 fn resolve_system_ffmpeg_if_available() {
     let empty = TempDir::new("empty-exe-dir");
-    match resolve(&PathSettings::default(), empty.path()) {
-        Ok(paths) => {
-            assert!(paths.ffmpeg.is_file(), "解析出的 ffmpeg 应是文件");
-            assert!(paths.ffprobe.is_file(), "解析出的 ffprobe 应是文件");
-            eprintln!(
-                "[真实环境] ffmpeg={:?} ffprobe={:?}",
-                paths.ffmpeg, paths.ffprobe
-            );
-        }
-        Err(err) => eprintln!("[跳过] 本机未找到可用 ffmpeg：{err}"),
+    let paths = resolve_feature(
+        &FfmpegVersionSettings::default(),
+        empty.path(),
+        FfmpegFeature::PrimaryEncode,
+    );
+    if paths.ffmpeg.is_file() && paths.ffprobe.is_file() {
+        eprintln!(
+            "[真实环境] ffmpeg={:?} ffprobe={:?}",
+            paths.ffmpeg, paths.ffprobe
+        );
+    } else {
+        eprintln!(
+            "[跳过] 本机未找到可用 ffmpeg/ffprobe：ffmpeg={} ffprobe={}",
+            paths.ffmpeg.display(),
+            paths.ffprobe.display()
+        );
     }
 }
 
@@ -411,7 +332,17 @@ fn resolve_system_ffmpeg_if_available() {
 #[ignore = "需要本机真实 ffmpeg（手动运行 --ignored 验证能力探测）"]
 fn probe_real_ffmpeg() {
     let empty = TempDir::new("real-probe");
-    let paths = resolve(&PathSettings::default(), empty.path()).expect("本机应能找到 ffmpeg");
+    let paths = resolve_feature(
+        &FfmpegVersionSettings::default(),
+        empty.path(),
+        FfmpegFeature::PrimaryEncode,
+    );
+    assert!(
+        paths.ffmpeg.is_file() && paths.ffprobe.is_file(),
+        "本机应能找到 ffmpeg/ffprobe：ffmpeg={} ffprobe={}",
+        paths.ffmpeg.display(),
+        paths.ffprobe.display()
+    );
     let caps = ffmpegfreeui_rs_platform::ffmpeg::probe(&paths).expect("真实能力探测应成功");
     assert_eq!(caps.executable, paths.ffmpeg);
     assert!(

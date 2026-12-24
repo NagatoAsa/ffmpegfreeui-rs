@@ -7,17 +7,18 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
-use crate::events::UiCommand;
+use crate::events::{NotificationLevel, QueueBatchOrigin, UiCommand};
 use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode, FilePickerOutcome};
 use crate::native_picker::{NativePickMode, NativePickOutcome, NativePicker};
-use crate::pages::queue::{QueueUiCommand, bridge};
+use crate::pages::queue::{QueueBridge, bridge};
 use crate::state::{
-    AppState, Page, PlatformBackend, PrepareSort, PreparedFile, TaskSummary, TaskSummaryState,
+    AppState, BATCH_ADD_EMPTY_TIP, BATCH_ADD_EMPTY_TIP_TTL, BATCH_ADD_FAILURE_TIP_TTL,
+    BATCH_ADD_PENDING_TIP, Page, PlatformBackend, PrepareSort, PreparedFile, TaskSummary,
+    TaskSummaryState, batch_add_failure_tip,
 };
 use crate::table_layout::{ColumnLayoutState, ColumnSpec};
 use crate::theme::Theme;
 use crate::widgets;
-use ffmpegfreeui_rs_core::preset::PresetV6;
 
 /// 3FUI 工具条按钮宽度（对照 1200×700 的 3FUI 截图实测：加入编码队列 130 /
 /// 添加文件 100 / 添加文件夹及子目录 170 / 移除选中 100 / 移除全部 100）。
@@ -142,6 +143,16 @@ fn placeholder_text_color(theme: &Theme) -> egui::Color32 {
 
 /// 3FUI 工具条按钮：30px 高、圆角 8、统一表面色、无描边（Designer BorderSize=0）。
 fn sized_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
+    sized_button_enabled(ui, text, width, true)
+}
+
+/// 3FUI 工具条按钮（带启用状态）：pending 期间禁用并给出共享禁用原因 tooltip。
+fn sized_button_enabled(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
     let button = egui::Button::new(egui::RichText::new(text).size(theme.font_button))
         .min_size(egui::vec2(width, TOOLBAR_BUTTON_HEIGHT))
@@ -149,7 +160,12 @@ fn sized_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
         // 3FUI 工具条按钮统一用控件表面色 RGB(64,64,64)（截图实测），没有强调色按钮。
         .fill(surface(&theme))
         .stroke(egui::Stroke::NONE);
-    ui.add(button)
+    let response = ui.add_enabled(enabled, button);
+    if enabled {
+        response
+    } else {
+        response.on_disabled_hover_text(BATCH_ADD_PENDING_TIP)
+    }
 }
 
 /// 3FUI 表格行高：`UltraDetailListView` 无固定行高，按 `文本高度 + ItemPadding.Vertical`
@@ -532,7 +548,7 @@ fn prepare_table(
             }
         }
 
-        // LakeUI UltraDetailListView 没有交替行属性（内部规格：无斑马纹），保持纯表面色。
+        // LakeUI UltraDetailListView 没有交替行属性（无斑马纹），保持纯表面色。
         let table_layer = ui.layer_id();
         let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
         let mut builder = TableBuilder::new(ui)
@@ -744,6 +760,12 @@ fn prepare_table(
                 }
             });
         });
+        crate::wheel::record_scroll_target(
+            ui,
+            &body_output,
+            crate::wheel::TargetKind::Rows,
+            row_height,
+        );
         // 表体空白区：内容右缘止于滚动槽左侧；左侧在无外侧留白时与既有行为一致
         // （交集于表体内），有表壳内边距时把高亮卡与表壳边缘之间的窄条纳入。
         let outer_side_padding = outer_side_padding.max(0.0);
@@ -815,6 +837,8 @@ fn prepare_table(
 }
 
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+    // 事件丢失兜底——超时解除 pending，避免按钮永久禁用。
+    state.expire_batch_add_pending();
     let theme = state.theme;
     // 本页列宽落盘目录：直接 render（测试/嵌入）时同样能写入 `<数据目录>/ui-layout.json`。
     crate::table_layout::set_persisted_table_root(ui.ctx(), Some(state.data.root.as_path()));
@@ -846,7 +870,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
         ui.horizontal_wrapped(|ui| {
             // 3FUI 截图里 5 个按钮同底色（RGB(64,64,64)），没有强调色主按钮。
-            if sized_button(ui, "加入编码队列", BTN_ADD_TO_QUEUE_WIDTH).clicked() {
+            // 异步提交等待结果期间禁用「加入编码队列」（防重入；上游 MB_加入编码队列.Enabled=False）。
+            if sized_button_enabled(
+                ui,
+                "加入编码队列",
+                BTN_ADD_TO_QUEUE_WIDTH,
+                !state.prepare_join_pending(),
+            )
+            .clicked()
+            {
                 add_to_queue(state);
             }
             if sized_button(ui, "添加文件", BTN_ADD_FILES_WIDTH).clicked() {
@@ -929,7 +961,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let table_width = ui.available_width();
     let scroll_reserve = ui.spacing().scroll.allocated_width();
     let mut table_outcome = PrepareTableOutcome::default();
-    egui::Frame::NONE
+    let table_frame = egui::Frame::NONE
         .fill(surface(&theme))
         .corner_radius(egui::CornerRadius::same(theme.radius_lg))
         .show(ui, |ui| {
@@ -954,6 +986,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     );
                 });
         });
+    // 记录准备列表矩形，供缺失/失败/空列表共享提示锚定（共享通知）。
+    state.prepare_list_anchor = Some(table_frame.response.rect);
     // 表头底部 2px 分隔线：从左侧 10px 内边距起，连续铺到真实内容右缘（不含滚动槽）。
     let separator_y = table_origin.y + theme.table_header_height - 1.0;
     let content_right = table_origin.x
@@ -1317,52 +1351,62 @@ fn remove_selected(state: &mut AppState) {
     }
 }
 
-/// 用当前预设把准备文件变成队列任务。
+/// 用当前预设把准备文件变成队列任务（异步批量）。
 ///
-/// 正常运行时通过 [`QueueUiCommand::AddPresetFiles`] 交给 app 侧桥接层（真正创建引擎任务）；
-/// 仅在没有安装引擎桥的预览/演示环境才退化为本地占位任务（否则会出现
-/// 「待处理文件消失但队列没有任务」的用户可见缺陷）。
+/// 正常运行时经 [`QueueBridge::add_preset_files`] 交给 app 侧 FIFO 批量 worker，点击后
+/// 立即返回并进入 pending（按钮禁用；结果经 `QueueBatchAddFinished` 异步提示：成功清表
+/// 切页、缺失/失败保留列表）；仅在没有安装引擎桥的预览/演示环境才退化为本地占位任务
+/// （否则会出现「待处理文件消失但队列没有任务」的用户可见缺陷）。
 fn add_to_queue(state: &mut AppState) {
-    let command = match queue_command_for_prepared(&state.prepared_files, &state.preset) {
-        Ok(command) => command,
-        Err(message) => {
-            state.error(message);
-            return;
-        }
-    };
+    let bridge = bridge();
+    add_to_queue_with(state, bridge.as_deref());
+}
+
+/// 可注入桥的异步提交实现（单测用；正式路径取全局桥）。
+fn add_to_queue_with(state: &mut AppState, bridge: Option<&dyn QueueBridge>) {
+    if state.prepare_join_pending() {
+        return;
+    }
+    if state.prepared_files.is_empty() {
+        let anchor = state.prepare_list_anchor;
+        state.notify_timed_at(
+            NotificationLevel::Info,
+            anchor,
+            BATCH_ADD_EMPTY_TIP,
+            BATCH_ADD_EMPTY_TIP_TTL,
+        );
+        return;
+    }
     let count = state.prepared_files.len();
-    match bridge() {
+    let paths: Vec<String> = state
+        .prepared_files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    match bridge {
         Some(bridge) => {
-            bridge.send(command);
-            state.info(format!("已提交 {count} 个任务到编码队列（使用当前预设）"));
+            if let Err(message) =
+                state.start_batch_add(bridge, QueueBatchOrigin::Prepare, paths, true)
+            {
+                let anchor = state.prepare_list_anchor;
+                state.notify_timed_at(
+                    NotificationLevel::Error,
+                    anchor,
+                    batch_add_failure_tip(&message),
+                    BATCH_ADD_FAILURE_TIP_TTL,
+                );
+            }
         }
         None => {
             add_placeholder_tasks(state);
             state.info(format!(
                 "已加入编码队列：{count} 个任务（未连接编码引擎，仅本地预览）"
             ));
+            state.prepared_files.clear();
+            state.prepared_selected = None;
+            state.navigate(Page::Queue);
         }
     }
-    state.prepared_files.clear();
-    state.prepared_selected = None;
-    state.navigate(Page::Queue);
-}
-
-/// 把准备文件列表转换为带当前预设的队列命令（纯函数，便于回归测试）。
-fn queue_command_for_prepared(
-    files: &[PreparedFile],
-    preset: &PresetV6,
-) -> Result<QueueUiCommand, String> {
-    if files.is_empty() {
-        return Err("准备文件列表为空：请先添加文件".to_owned());
-    }
-    let paths: Vec<String> = files
-        .iter()
-        .map(|file| file.path.to_string_lossy().into_owned())
-        .collect();
-    let preset_json =
-        serde_json::to_string(preset).map_err(|error| format!("预设序列化失败：{error}"))?;
-    Ok(QueueUiCommand::AddPresetFiles { paths, preset_json })
 }
 
 /// 无引擎桥时的本地占位任务（仅用于浏览队列页；不参与编码）。
@@ -1461,6 +1505,7 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::queue::{QueueBatchAddRequest, QueueUiCommand};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use table_interaction_probe::{CellProbe, RowProbe, Snapshot};
 
@@ -2061,35 +2106,173 @@ mod tests {
         PreparedFile::from_path(PathBuf::from(path))
     }
 
-    /// 回归（用户反馈）：准备文件页「加入编码队列」必须生成带当前预设的
-    /// `AddPresetFiles` 命令（由 app 侧桥接层真正建任务），而不是只写 UI 本地占位状态。
+    /// 准备页异步批量提交的假桥：只记录请求，不启动 worker/不改全局桥。
+    struct BatchTestBridge {
+        requests: std::sync::Mutex<Vec<QueueBatchAddRequest>>,
+    }
+
+    impl BatchTestBridge {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<QueueBatchAddRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl crate::pages::queue::QueueBridge for BatchTestBridge {
+        fn snapshot(&self) -> crate::pages::queue::QueueUiSnapshot {
+            crate::pages::queue::QueueUiSnapshot::default()
+        }
+
+        fn send(&self, _command: QueueUiCommand) {}
+
+        fn add_preset_files(&self, request: QueueBatchAddRequest) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+        }
+    }
+
+    fn batch_state_with_files(files: Vec<PreparedFile>) -> AppState {
+        let mut state = AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(unique_prepare_test_root()),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        );
+        state.prepared_files = files;
+        state.page = Page::Prepare;
+        state
+    }
+
+    fn render_sized_button(enabled: bool) -> bool {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 400.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut button_enabled = !enabled;
+        let mut output = ctx.run_ui(input, |ui| {
+            button_enabled = sized_button_enabled(ui, "加入编码队列", 130.0, enabled).enabled();
+        });
+        output.textures_delta.clear();
+        button_enabled
+    }
+
+    /// 准备页「加入编码队列」异步提交后进入 pending（禁用/防重入），
+    /// 结果经 `QueueBatchAddFinished` 报告；缺失结果保留列表并展示共享提示。
     #[test]
-    fn queue_command_carries_preset_and_all_paths() {
+    fn prepare_add_pending_disables_and_reports_results() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
         let preset = PresetV6 {
             output_container: "mkv".to_owned(),
             video_encoder_codec: "libsvtav1".to_owned(),
             ..PresetV6::default()
         };
-        let files = vec![
+        let mut state = batch_state_with_files(vec![
             prepared("/videos/输入 一.mp4"),
             prepared("/videos/输入 二.mkv"),
-        ];
-        let command = queue_command_for_prepared(&files, &preset).expect("应生成队列命令");
-        match command {
-            QueueUiCommand::AddPresetFiles { paths, preset_json } => {
-                assert_eq!(paths.len(), 2);
-                assert!(paths[0].contains("输入 一.mp4"));
-                let parsed: PresetV6 =
-                    serde_json::from_str(&preset_json).expect("预设 JSON 可解析");
-                assert_eq!(parsed, preset);
-            }
-            other => panic!("期望 AddPresetFiles，实际：{other:?}"),
-        }
+        ]);
+        state.preset = preset.clone();
+        state.prepare_list_anchor = Some(egui::Rect::from_min_size(
+            egui::pos2(10.0, 100.0),
+            egui::vec2(600.0, 300.0),
+        ));
+        let bridge = BatchTestBridge::new();
+
+        add_to_queue_with(&mut state, Some(&bridge));
+
+        assert!(state.prepare_join_pending(), "提交后应进入 pending");
+        let requests = bridge.requests();
+        assert_eq!(requests.len(), 1, "一次点击只提交一个批量请求");
+        let request = &requests[0];
+        assert_eq!(request.origin, QueueBatchOrigin::Prepare);
+        assert!(request.check_missing, "准备来源必须检查缺失文件");
+        assert_ne!(request.request_id, 0, "UI 必须提供请求编号用于匹配结果");
+        assert_eq!(request.paths.len(), 2);
+        assert!(request.paths[0].contains("输入 一.mp4"));
+        assert!(request.paths[1].contains("输入 二.mkv"));
+        let parsed: PresetV6 =
+            serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
+        assert_eq!(parsed, preset);
+
+        // 结果到达前不得提前清表/切页（旧同步流程会立即清空并切页）。
+        assert_eq!(state.prepared_files.len(), 2);
+        assert_eq!(state.page, Page::Prepare);
+        assert!(state.notifications.is_empty());
+
+        // 防重入：pending 期间再次触发不再发送请求、不清表、不切页。
+        add_to_queue_with(&mut state, Some(&bridge));
+        assert_eq!(bridge.requests().len(), 1, "pending 期间不得重复提交");
+        assert_eq!(state.prepared_files.len(), 2);
+        assert_eq!(state.page, Page::Prepare);
+
+        // 异步结果（缺失）经 app 处理：解除 pending、保留列表、共享提示。
+        assert!(crate::app::apply_queue_batch_add_finished(
+            &mut state,
+            request.request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::MissingFile {
+                path: "/videos/缺失.mp4".to_owned(),
+            },
+        ));
+        assert!(!state.prepare_join_pending());
+        assert_eq!(
+            state.prepared_files.len(),
+            2,
+            "缺失文件结果必须保留准备列表"
+        );
+        assert_eq!(state.page, Page::Prepare);
+        let notice = state.notifications.back().expect("应有缺失提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Warning);
+        assert_eq!(notice.text, "找不到文件：/videos/缺失.mp4");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_MISSING_TIP_TTL);
+        assert_eq!(notice.anchor, state.prepare_list_anchor);
+
+        // 重复结果不得重复提示/改变状态。
+        assert!(!crate::app::apply_queue_batch_add_finished(
+            &mut state,
+            request.request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::MissingFile {
+                path: "/videos/缺失.mp4".to_owned(),
+            },
+        ));
+        assert_eq!(state.notifications.len(), 1);
+
+        // 禁用态与启用态的共享按钮响应：pending 时按钮必须为 disabled。
+        assert!(!render_sized_button(false), "pending 时按钮应禁用");
+        assert!(render_sized_button(true), "空闲时按钮应可点击");
     }
 
+    /// 空准备列表只给共享提示，不进入 pending、不提交、不切页（文案重写但语义一致）。
     #[test]
-    fn queue_command_empty_file_list_is_rejected() {
-        assert!(queue_command_for_prepared(&[], &PresetV6::default()).is_err());
+    fn prepare_empty_list_tips_without_pending() {
+        let mut state = batch_state_with_files(Vec::new());
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(600.0, 300.0));
+        state.prepare_list_anchor = Some(anchor);
+        let bridge = BatchTestBridge::new();
+
+        add_to_queue_with(&mut state, Some(&bridge));
+
+        assert!(bridge.requests().is_empty());
+        assert!(!state.prepare_join_pending());
+        assert_eq!(state.page, Page::Prepare);
+        let notice = state.notifications.back().expect("应有空列表提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Info);
+        assert_eq!(notice.text, "还没有准备文件，请先添加文件");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_EMPTY_TIP_TTL);
+        assert_eq!(notice.anchor, Some(anchor));
     }
 
     /// 用户反馈 4：新增「按后缀名」排序——大小写不敏感，同后缀保持原有次序（稳定排序）。

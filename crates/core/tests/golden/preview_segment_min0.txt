@@ -1,0 +1,85 @@
+== stage 0: FFprobe获取时长 (ffprobe) ==
+needs_duration: false
+note: 检查原片帧时间戳
+display: -v error -select_streams v:0 -show_entries packet=pts_time:stream=r_frame_rate:format=start_time,duration -of default=nw=1 <输入文件>
+argv:
+  "-v"
+  "error"
+  "-select_streams"
+  "v:0"
+  "-show_entries"
+  "packet=pts_time:stream=r_frame_rate:format=start_time,duration"
+  "-of"
+  "default=nw=1"
+  "<输入文件>"
+filter_graph: ""
+map_args: ""
+output_filter_args: ""
+
+== stage 1: 普通单次 (ffmpeg) ==
+needs_duration: false
+note: 视频分段
+display: -hide_banner -y -xerror -ss <起点秒> -i <输入文件> -map 0:v:0 -an -sn -dn -map_chapters -1 -vf "setpts=PTS-STARTPTS" -c:v:0 libx264 -preset:v:0 medium -crf:v:0 23 -r <帧率> -frames:v <帧数> -video_track_timescale <时间基分母> "<分段>.mp4"
+argv:
+  "-hide_banner"
+  "-y"
+  "-xerror"
+  "-ss"
+  "<起点秒>"
+  "-i"
+  "<输入文件>"
+  "-map"
+  "0:v:0"
+  "-an"
+  "-sn"
+  "-dn"
+  "-map_chapters"
+  "-1"
+  "-vf"
+  "setpts=PTS-STARTPTS"
+  "-c:v:0"
+  "libx264"
+  "-preset:v:0"
+  "medium"
+  "-crf:v:0"
+  "23"
+  "-r"
+  "<帧率>"
+  "-frames:v"
+  "<帧数>"
+  "-video_track_timescale"
+  "<时间基分母>"
+  "<分段>.mp4"
+filter_graph: ""
+map_args: "-map 0:v:0"
+output_filter_args: ""
+
+== stage 2: 普通单次 (ffmpeg) ==
+needs_duration: false
+display: -hide_banner -y -i <输入文件> -f concat -safe 0 -i "<分段清单>.ffconcat" -map 1:v:0 -map 0:a:0? -c:v:0 copy -c:a:0 aac -b:a:0 192k <输出文件>
+argv:
+  "-hide_banner"
+  "-y"
+  "-i"
+  "<输入文件>"
+  "-f"
+  "concat"
+  "-safe"
+  "0"
+  "-i"
+  "<分段清单>.ffconcat"
+  "-map"
+  "1:v:0"
+  "-map"
+  "0:a:0?"
+  "-c:v:0"
+  "copy"
+  "-c:a:0"
+  "aac"
+  "-b:a:0"
+  "192k"
+  "<输出文件>"
+filter_graph: ""
+map_args: "-map 1:v:0 -map 0:a:0?"
+output_filter_args: ""
+

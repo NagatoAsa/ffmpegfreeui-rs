@@ -5,7 +5,8 @@
 //!
 //! 关键语义（§5）：
 //! - 进度日志 1000ms 节流，错误日志不节流；
-//! - 错误关键字命中即归为「错误」类别；
+//! - 错误判定委托 `queue::diagnostics` 规则分类器（无状态入口 [`is_error_output`]）；
+//! - 引擎进程输出经 [`LogBuffer::append_process`] 写入权威诊断结论，不再被日志层二次猜测；
 //! - `version` 每次追加 +1，`structure_version` 在清空/裁剪时 +1（UI 据此增量刷新）；
 //! - 非进度日志永不裁剪；进度日志可设独立上限（0 = 关闭，默认关闭），并受总软上限约束；
 //! - 最近一条完整进度行独立于「进度日志保留」设置单独记录（[`LogBuffer::latest_progress`]），
@@ -24,23 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 
 use crate::command::output::local_utc_offset_seconds;
+use crate::queue::diagnostics;
 use crate::queue::progress::is_progress_line;
-
-/// 错误关键字表（VB `错误输出匹配字符串列表`，原样，忽略大小写匹配）。
-pub const ERROR_KEYWORDS: &[&str] = &[
-    "Error",
-    "Invalid",
-    "cannot",
-    "failed",
-    "not supported",
-    "require",
-    "must be",
-    "Could not",
-    "is experimental",
-    "if you want to use it",
-    "Nothing was written",
-    "Unable to choose",
-];
 
 /// 进度日志默认节流间隔（3FUI：1000ms）。
 pub const DEFAULT_PROGRESS_THROTTLE: Duration = Duration::from_millis(1000);
@@ -53,6 +39,9 @@ pub const MAX_LOG_LINE_CHARS: usize = 16 * 1024;
 
 /// 单条**进度**日志的最大字符数（3FUI `单条进度日志最大字符数 = 256`）。
 pub const MAX_PROGRESS_LINE_CHARS: usize = 256;
+
+/// 单行高亮最大长度（UTF-16 代码单元，对应上游 `String.Length` 的 16 KiB 守卫）。
+pub const MAX_HIGHLIGHT_LINE_UTF16: usize = 16 * 1024;
 
 /// 日志类别（3FUI `编码任务日志类别_v6`：系统=0 / 输出=1 / 进度=2 / 错误=3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -153,7 +142,7 @@ pub struct LogEntry {
     pub text: String,
     /// 类别。
     pub category: LogCategory,
-    /// 是否错误（错误关键字/强制错误/错误类别）。
+    /// 是否错误（诊断分类/强制错误/错误类别）。
     pub is_error: bool,
 }
 
@@ -340,7 +329,7 @@ impl LogBuffer {
         self.trim()
     }
 
-    /// 追加一条日志（由文本内容推断类别：错误关键字 → 错误；`[ffmpegfreeui-rs]` 前缀 → 系统；
+    /// 追加一条日志（由文本内容推断类别：诊断分类器命中 → 错误；`[ffmpegfreeui-rs]` 前缀 → 系统；
     /// 进度行 → 进度；其余 → 输出）。
     ///
     /// 进度日志受节流限制；错误日志永不节流。空文本被忽略。
@@ -358,10 +347,14 @@ impl LogBuffer {
         } else {
             LogCategory::Output
         };
-        self.append_with_category(stage, text, category, forced_error);
+        let is_error = forced_error || category == LogCategory::Error;
+        self.append_classified(stage, text, category, is_error);
     }
 
-    /// 显式指定类别追加（引擎系统消息等使用）。
+    /// 显式指定类别追加（内部系统/错误行等使用）。
+    ///
+    /// 显式类别不会被无状态分类器再次升级；若文本实际为错误行，调用方必须以
+    /// [`LogCategory::Error`] 或 `forced_error` 显式写入。
     pub fn append_with_category(
         &mut self,
         stage: &str,
@@ -373,13 +366,45 @@ impl LogBuffer {
         if text.is_empty() {
             return;
         }
-        let is_error = forced_error || category == LogCategory::Error || is_error_output(&text);
+        let is_error = forced_error || category == LogCategory::Error;
         let category = if is_error {
             LogCategory::Error
         } else {
             category
         };
+        self.append_classified(stage, text, category, is_error);
+    }
 
+    /// 引擎进程输出专用入口：接受诊断会话给出的权威错误结论，日志层不再二次猜测。
+    ///
+    /// 进度行（且结论非错误）归为进度（仍受节流）；否则结论为错误时归为错误；
+    /// 其余按系统前缀 / 普通输出归类。空文本被忽略。
+    pub fn append_process(&mut self, stage: &str, text: impl Into<String>, diagnostic_error: bool) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        let category = if is_progress_line(&text) && !diagnostic_error {
+            LogCategory::Progress
+        } else if diagnostic_error {
+            LogCategory::Error
+        } else if text.starts_with("[ffmpegfreeui-rs]") {
+            LogCategory::System
+        } else {
+            LogCategory::Output
+        };
+        let is_error = diagnostic_error || category == LogCategory::Error;
+        self.append_classified(stage, text, category, is_error);
+    }
+
+    /// 已确定类别与错误标记后的统一写入路径。
+    fn append_classified(
+        &mut self,
+        stage: &str,
+        text: String,
+        category: LogCategory,
+        is_error: bool,
+    ) {
         // 进度日志 1s 节流；错误日志不节流（VB：If 类别 = 进度 AndAlso Not isError）。
         if category == LogCategory::Progress && !is_error {
             let now = Instant::now();
@@ -548,7 +573,7 @@ impl LogBuffer {
 ///
 /// 按 Unicode 标量（Rust `char`）截断，天然落在 UTF-8 边界；与 3FUI
 /// `限制日志长度` 的 surrogate 检查等价（不会切出半个字符）。
-fn truncate_log_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_log_line(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -565,14 +590,9 @@ fn truncate_log_line(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// 是否错误输出（VB `是否错误输出`：错误关键字表，忽略大小写）。
+/// 是否错误输出（委托诊断分类器；日志分类、仅错误模式与整行高亮的唯一入口）。
 pub fn is_error_output(line: &str) -> bool {
-    if line.is_empty() {
-        return false;
-    }
-    ERROR_KEYWORDS
-        .iter()
-        .any(|keyword| contains_ascii_case_insensitive(line, keyword))
+    diagnostics::is_error_output(line)
 }
 
 /// 是否告警输出（VB 高亮器：包含 `warning` 或 `deprecated` 整行标黄）。
@@ -581,7 +601,7 @@ pub fn is_warning_output(line: &str) -> bool {
         || contains_ascii_case_insensitive(line, "deprecated")
 }
 
-/// ASCII 大小写不敏感子串查找（用于错误关键字，避免 Unicode 折叠导致字节偏移错位）。
+/// ASCII 大小写不敏感子串查找（用于高亮片段，避免 Unicode 折叠导致字节偏移错位）。
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -684,7 +704,7 @@ pub fn highlight_spans(text: &str) -> Vec<ColorSpan> {
     if text.is_empty() {
         return Vec::new();
     }
-    // 整行着色优先：错误 → 红；warning/deprecated → 黄。
+    // 整行着色优先：错误 → 红（错误判定在长度守卫之前，超长错误行仍整行红色）。
     if is_error_output(text) {
         return vec![ColorSpan {
             start: 0,
@@ -692,6 +712,11 @@ pub fn highlight_spans(text: &str) -> Vec<ColorSpan> {
             kind: TokenKind::Error,
         }];
     }
+    // 超长命令行/调试转储保留完整原文，不生成海量高亮片段（按 UTF-16 代码单元计）。
+    if text.encode_utf16().count() > MAX_HIGHLIGHT_LINE_UTF16 {
+        return Vec::new();
+    }
+    // warning/deprecated → 整行黄（位于长度守卫之后，故超长 warning 行不高亮）。
     if is_warning_output(text) {
         return vec![ColorSpan {
             start: 0,
@@ -751,7 +776,6 @@ pub fn highlight_spans(text: &str) -> Vec<ColorSpan> {
     add_regex_matches(&mut spans, text, &VALUE_UNIT_RE, TokenKind::Value, 0);
     add_regex_matches(&mut spans, text, &FORMAT_RE, TokenKind::Format, 0);
 
-    spans.sort_by_key(|span| span.start);
     spans
 }
 
@@ -795,18 +819,25 @@ fn add_regex_matches(
 }
 
 /// 添加不重叠片段（VB `添加片段`：与已有片段重叠则跳过，"先到先得"）。
+///
+/// 片段始终按起始位置有序保存（等价于旧实现先追加、末尾全局排序），
+/// 此处按起始位置二分定位后只检查前后相邻片段，避免密集片段时的最坏 O(n²) 重叠检查。
 fn push_span(spans: &mut Vec<ColorSpan>, start: usize, len: usize, kind: TokenKind) {
     if len == 0 || start > usize::MAX - len {
         return;
     }
     let end = start + len;
+    let index = spans.partition_point(|existing| existing.start < start);
+    if index > 0 && spans[index - 1].end() > start {
+        return;
+    }
     if spans
-        .iter()
-        .any(|existing| existing.start < end && start < existing.end())
+        .get(index)
+        .is_some_and(|existing| existing.start < end)
     {
         return;
     }
-    spans.push(ColorSpan { start, len, kind });
+    spans.insert(index, ColorSpan { start, len, kind });
 }
 
 /// `^\s*(Input|Output)\s+#\d+`（VB `输入输出标题正则`；group 1 = Input/Output）。
@@ -829,9 +860,10 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(Chapter|Program)\s+#\d+(?::\d+)?").expect("章节正则必须有效")
 });
 
-/// `^\s{2,}([A-Za-z0-9_. -]+?)\s*:`（VB `键名正则`；group 1 = 键名）。
-static KEY_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s{2,}([A-Za-z0-9_. -]+?)\s*:").expect("键名正则必须有效"));
+/// `^\s{2,}([A-Za-z0-9_.-][A-Za-z0-9_. -]*):`（VB `键名正则`；group 1 = 键名，无尾部 `\s*`）。
+static KEY_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s{2,}([A-Za-z0-9_.-][A-Za-z0-9_. -]*):").expect("键名正则必须有效")
+});
 
 /// `'[^']*'|"[^"]*"`（VB `引号内容正则`）。
 static QUOTED_RE: LazyLock<Regex> =

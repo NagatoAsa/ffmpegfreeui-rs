@@ -1,5 +1,5 @@
 //! 视频参数 | 编码器：媒体类型 → 编码标准 → 编码器三级联动 + 通用设置/特定选项/
-//! 基准测试三组，以及编码器基准测试卡片与 GPU/线程说明。
+//! 分段编码 & 断点续编/基准测试四组，以及编码器基准测试卡片与 GPU/线程说明。
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -12,6 +12,7 @@ use ffmpegfreeui_rs_core::encoder::{
     video_encoders_in_category,
 };
 use ffmpegfreeui_rs_core::preset::VideoEncoderType;
+use ffmpegfreeui_rs_core::segment::{MIN_INPUT_OPTIONS, MINUTE_OPTIONS};
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 
 use crate::benchmark::{
@@ -28,10 +29,6 @@ use crate::widgets::RowLabel;
 use super::inline_text::{self, NamedAccent, Piece};
 use super::prefixed_field;
 
-/// 视频编码器页右侧额外安全留白（与参数面板外框 20px 共同构成右缘呼吸空间）。
-const VIDEO_ENCODER_RIGHT_GUTTER: f32 = 16.0;
-/// 极窄内容宽度下取消额外留白，避免挤坏最小可用控件。
-const VIDEO_ENCODER_MIN_GUTTER_WIDTH: f32 = 336.0;
 /// 通用设置三行的右侧说明（3FUI `HCL_编码预设/配置文件/场景优化`）。
 const PRESET_NOTE: &str = "控制压缩度和速度，往上越慢，往下越快";
 const PROFILE_NOTE: &str = "控制要支持怎样的技术规格和功能，一般不用指定";
@@ -55,6 +52,36 @@ const GPU_FIELD_WIDTH: f32 = 100.0;
 const THREADS_FIELD_WIDTH: f32 = 120.0;
 /// 基准测试分辨率下拉宽度（3FUI `MCB_选择分辨率以开始测试` 180）。
 const BENCHMARK_RESOLUTION_WIDTH: f32 = 180.0;
+/// 分段编码分组标题（3FUI `Form_v6_参数面板_视频编码器`）。
+const SEGMENT_GROUP_TITLE: &str = "分段编码 & 断点续编";
+/// 分段编码分组说明。
+const SEGMENT_GROUP_NOTE: &str = "仅支持标准编码任务 + 恒定帧率，不支持剪辑区间";
+/// 分段两个前缀下拉宽度（3FUI Designer 220）。
+const SEGMENT_OPTION_WIDTH: f32 = 220.0;
+/// 分段两个下拉的 Designer 间距（`JustEmptyControl3` 10）。
+const SEGMENT_OPTION_GAP: f32 = 10.0;
+/// 分段时长下拉标签（与 `core::segment::MINUTE_OPTIONS` 同序）。
+const SEGMENT_DURATION_LABELS: [&str; 10] = [
+    "关闭",
+    "每 1 分钟",
+    "每 2 分钟",
+    "每 3 分钟",
+    "每 5 分钟",
+    "每 10 分钟",
+    "每 15 分钟",
+    "每 20 分钟",
+    "每 30 分钟",
+    "每 1 小时",
+];
+/// 输入要求下拉标签（第 0 项空白；其余与 `core::segment::MIN_INPUT_OPTIONS` 同序）。
+const SEGMENT_MIN_INPUT_LABELS: [&str; 6] = [
+    "",
+    "任何长度都使用",
+    "原片 ≥ 10 分钟",
+    "原片 ≥ 20 分钟",
+    "原片 ≥ 30 分钟",
+    "原片 ≥ 1 小时",
+];
 
 /// 测试用：编码器选择行三个控件的矩形（行对齐断言）。
 #[cfg(test)]
@@ -68,6 +95,56 @@ fn kind_of(encoder_type: VideoEncoderType) -> Option<EncoderKind> {
         VideoEncoderType::Image => Some(EncoderKind::Image),
         VideoEncoderType::NotSelected | VideoEncoderType::Unknown(_) => None,
     }
+}
+
+/// 分段时长值 → 显示索引（非法/未在选项内按关闭 0）。
+pub(crate) fn duration_index(minutes: i32) -> usize {
+    MINUTE_OPTIONS
+        .iter()
+        .position(|option| *option == minutes)
+        .unwrap_or(0)
+}
+
+/// 分段时长显示索引 → 写回值（越界按 0）。
+pub(crate) fn duration_value(index: usize) -> i32 {
+    MINUTE_OPTIONS.get(index).copied().unwrap_or(0)
+}
+
+/// 输入要求值 + 当前分段时长 → 显示索引：关闭态恒为空白 0；启用态合法值
+/// 位置 + 1（任何长度=0 → 1），非法值落回空白 0（不自动改写原值）。
+pub(crate) fn min_index(min_minutes: i32, duration_minutes: i32) -> usize {
+    if duration_minutes == 0 {
+        return 0;
+    }
+    MIN_INPUT_OPTIONS
+        .iter()
+        .position(|option| *option == min_minutes)
+        .map(|position| position + 1)
+        .unwrap_or(0)
+}
+
+/// 输入要求显示索引 → 写回值（空白 0 与任何长度 1 均写 0；越界按 0）。
+pub(crate) fn min_value(index: usize) -> i32 {
+    if index == 0 {
+        0
+    } else {
+        MIN_INPUT_OPTIONS.get(index - 1).copied().unwrap_or(0)
+    }
+}
+
+/// 分段时长选项变化：关闭 → 输入要求强制空白；从关闭打开且输入要求当前为
+/// 空白 → 自动切到「任何长度都使用」（索引 1）；启用态改时长保持原选择。
+pub(crate) fn handle_duration_changed(old_index: usize, new_index: usize, min_index: &mut usize) {
+    if new_index == 0 {
+        *min_index = 0;
+    } else if old_index == 0 && *min_index == 0 {
+        *min_index = 1;
+    }
+}
+
+/// 输入要求选项变化：仅启用态接受新选择；关闭态强制空白。
+pub(crate) fn handle_min_changed(duration_index: usize, new_index: usize, min_index: &mut usize) {
+    *min_index = if duration_index == 0 { 0 } else { new_index };
 }
 
 /// 视频编码器页。
@@ -92,8 +169,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     widgets::page_scroll(ui, "param-video-encoder", |ui| {
-        let gutter = video_encoder_right_gutter(ui.available_width());
-        let content_width = (ui.available_width() - gutter).max(1.0);
+        // 内容占满滚动区可用宽；与滚动条的间距由全局 `bar_inner_margin` 统一提供。
+        let content_width = ui.available_width().max(1.0);
         ui.allocate_ui_with_layout(
             egui::vec2(content_width, 0.0),
             egui::Layout::top_down(egui::Align::Min),
@@ -449,6 +526,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 );
             });
         });
+        ui.add_space(6.0);
+
+        // ---- 分段编码 & 断点续编：分段时长 + 输入要求（3FUI Designer 分组）----
+        widgets::param_flat_card(ui, |ui| {
+            widgets::inline_title_description(ui, SEGMENT_GROUP_TITLE, SEGMENT_GROUP_NOTE);
+            ui.add_space(4.0);
+            render_segment_options(ui, state);
+        });
         ui.add_space(10.0);
 
         // ---- 基准测试 ----
@@ -460,23 +545,107 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     render_benchmark_confirm(state, ui);
 }
 
-/// 视频编码器页右侧留白：内容充足时保留 16px，极窄窗口回退为 0。
-fn video_encoder_right_gutter(available_width: f32) -> f32 {
-    if available_width > VIDEO_ENCODER_MIN_GUTTER_WIDTH {
-        VIDEO_ENCODER_RIGHT_GUTTER
-    } else {
-        0.0
-    }
+/// 3FUI 42px 参数行：行内并排多列（间距走共享 token；窄窗自动换行，不撑出视口）。
+fn multi_column_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    multi_column_row_with_gap(ui, widgets::FORM_LABEL_GAP, add_contents);
 }
 
-/// 3FUI 42px 参数行：行内并排多列（间距 10；窄窗自动换行，不撑出视口）。
-fn multi_column_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// 同 [`multi_column_row`]，但使用指定列间距（分段行按 Designer `JustEmptyControl3` 用 10）。
+fn multi_column_row_with_gap(
+    ui: &mut egui::Ui,
+    gap: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let theme = crate::theme::current(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         // 行内「标签 → 控件」与「控件 → 标签」统一走 token（此前写死 10）。
-        ui.spacing_mut().item_spacing.x = widgets::FORM_LABEL_GAP;
+        ui.spacing_mut().item_spacing.x = gap;
         ui.set_min_height(theme.row_height);
         add_contents(ui);
+    });
+}
+
+/// 分段编码分组：分段时长与输入要求两个前缀下拉；常规宽度同一行
+/// （220 + 10 + 220），窄窗换成上下两行，保留控件顺序与前缀。
+fn render_segment_options(ui: &mut egui::Ui, state: &mut AppState) {
+    if ui.available_width() >= SEGMENT_OPTION_WIDTH * 2.0 + SEGMENT_OPTION_GAP {
+        multi_column_row_with_gap(ui, SEGMENT_OPTION_GAP, |ui| {
+            render_segment_fields(ui, state);
+        });
+    } else {
+        ui.vertical(|ui| {
+            render_segment_fields(ui, state);
+        });
+    }
+}
+
+/// 分段编码两个下拉的联动/写回：仅「输入要求」随分段时长禁用；修改时写回
+/// `state.preset` 两个分段字段并标记 `preset_modified`，不触碰其它预设字段。
+fn render_segment_fields(ui: &mut egui::Ui, state: &mut AppState) {
+    let theme = state.theme;
+    let orange = inline_text::named(&theme, NamedAccent::Orange);
+    let duration_idx = duration_index(state.preset.video_segment_minutes);
+    let mut min_idx = min_index(
+        state.preset.video_segment_min_minutes,
+        duration_value(duration_idx),
+    );
+    let mut selected_duration = SEGMENT_DURATION_LABELS
+        .get(duration_idx)
+        .copied()
+        .unwrap_or(SEGMENT_DURATION_LABELS[0])
+        .to_owned();
+
+    let duration_field = prefixed_field::prefixed_select(
+        ui,
+        "encoder-segment-minutes",
+        "分段时长",
+        orange,
+        &mut selected_duration,
+        &SEGMENT_DURATION_LABELS,
+        SEGMENT_OPTION_WIDTH,
+        None,
+    );
+    if duration_field.changed() {
+        let new_idx = SEGMENT_DURATION_LABELS
+            .iter()
+            .position(|label| *label == selected_duration)
+            .unwrap_or(0);
+        handle_duration_changed(duration_idx, new_idx, &mut min_idx);
+        state.preset.video_segment_minutes = duration_value(new_idx);
+        state.preset.video_segment_min_minutes = min_value(min_idx);
+        state.preset_modified = true;
+    }
+
+    let min_enabled = duration_index(state.preset.video_segment_minutes) != 0;
+    let mut selected_min = SEGMENT_MIN_INPUT_LABELS
+        .get(min_idx)
+        .copied()
+        .unwrap_or("")
+        .to_owned();
+    ui.add_enabled_ui(min_enabled, |ui| {
+        let min_field = prefixed_field::prefixed_select(
+            ui,
+            "encoder-segment-min-minutes",
+            "输入要求",
+            orange,
+            &mut selected_min,
+            &SEGMENT_MIN_INPUT_LABELS,
+            SEGMENT_OPTION_WIDTH,
+            None,
+        );
+        if min_field.changed() {
+            let new_idx = SEGMENT_MIN_INPUT_LABELS
+                .iter()
+                .position(|label| *label == selected_min)
+                .unwrap_or(0);
+            handle_min_changed(
+                duration_index(state.preset.video_segment_minutes),
+                new_idx,
+                &mut min_idx,
+            );
+            state.preset.video_segment_min_minutes = min_value(min_idx);
+            state.preset_modified = true;
+        }
     });
 }
 
@@ -847,7 +1016,7 @@ fn gpu_vendor_color(vendor: GpuVendor, theme: &Theme) -> egui::Color32 {
 fn benchmark_start_block(state: &AppState) -> Option<String> {
     if state.ffmpeg_paths.is_none() {
         return Some(
-            "尚未检测到可用的 ffmpeg：请等待能力探测完成，或在「设置 → 功能设定」指定 ffmpeg 路径。"
+            "尚未检测到可用的 ffmpeg：请等待能力探测完成，或在「设置 → FFmpeg 版本管理」中为主要编码任务指定 ffmpeg 路径。"
                 .to_owned(),
         );
     }
@@ -915,11 +1084,10 @@ fn render_benchmark_confirm(state: &mut AppState, ui: &egui::Ui) {
 
 /// 生成基准测试命令并启动（预设快照；之后的参数改动不影响本次测试）。
 fn start_benchmark(state: &mut AppState) {
-    let Some(paths) = state.ffmpeg_paths.as_ref() else {
-        state.benchmark.cancel_confirm();
-        return;
-    };
-    let program: PathBuf = paths.ffmpeg.clone();
+    // 基准测试使用「主要编码任务」功能解析的 ffmpeg。
+    let program: PathBuf = state
+        .feature_paths(ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature::PrimaryEncode)
+        .ffmpeg;
     let resolution = state.benchmark.resolution();
     let preset = state.preset.clone();
     match generate_benchmark_stage(&preset, resolution.width, resolution.height) {
@@ -1062,6 +1230,7 @@ fn reset_codec(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{Receiver, Sender};
 
     /// 收集一帧里所有文字标签（用于无头渲染结构断言）。
     fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -1084,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn video_encoder_page_renders_three_groups_and_benchmark_card() {
+    fn video_encoder_page_renders_four_groups_and_benchmark_card() {
         use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
         let root = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-video-encoder-render-{}",
@@ -1112,6 +1281,10 @@ mod tests {
             "编码标准",
             "通用设置",
             "特定选项",
+            "分段编码 & 断点续编",
+            "仅支持标准编码任务 + 恒定帧率，不支持剪辑区间",
+            "分段时长  关闭",
+            "输入要求",
             "基准测试",
             "当前配置：无",
             "测试分辨率",
@@ -1495,20 +1668,34 @@ mod tests {
         (max_right, texts)
     }
 
-    /// 回归（用户反馈）：视频编码器页内容需与右侧边缘保留额外留白；
-    /// 中等与宽内容宽度都缩进 16px，极窄宽度放弃留白避免挤坏控件。
+    /// 回归（用户反馈 + 统一滚动条间距）：视频编码器页不再额外加本页右留白，
+    /// 内容使用滚动区可用宽（与滚动条的间距由全局 `bar_inner_margin` 提供）；
+    /// 中等/宽/极窄宽度都不得横向溢出。
     #[test]
-    fn video_encoder_keeps_right_edge_gutter_and_safe_narrow_layout() {
+    fn video_encoder_uses_full_width_without_horizontal_overflow() {
         for width in [944.0_f32, 734.0] {
             let (max_right, texts) = render_video_encoder_extent(width);
             assert!(
-                max_right <= width - 16.0 + 0.75,
-                "内容右缘 {max_right} 应至少距视口右缘 16px（内容宽 {width}）"
+                max_right <= width + 0.75,
+                "内容右缘 {max_right} 不应越出视口（内容宽 {width}）"
             );
             assert!(
                 texts.iter().any(|(text, _)| text.contains("基准测试")),
                 "缩进后仍应完整渲染基准测试说明"
             );
+            let duration = texts
+                .iter()
+                .find(|(text, _)| text.starts_with("分段时长"))
+                .unwrap_or_else(|| panic!("缺少分段时长前缀：{texts:?}"));
+            let min = texts
+                .iter()
+                .find(|(text, _)| text.starts_with("输入要求"))
+                .unwrap_or_else(|| panic!("缺少输入要求前缀：{texts:?}"));
+            assert!(
+                (duration.1.top() - min.1.top()).abs() < 8.0,
+                "常规宽度两个分段下拉应同一行：{duration:?} {min:?}"
+            );
+            assert!(duration.1.left() < min.1.left(), "分段下拉顺序应为左→右");
         }
         let narrow_width = 300.0;
         let (max_right, texts) = render_video_encoder_extent(narrow_width);
@@ -1524,5 +1711,916 @@ mod tests {
             texts.iter().any(|(text, _)| text.contains("媒体类型")),
             "窄窗仍应保留核心控件标签"
         );
+        let duration = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("分段时长"))
+            .unwrap_or_else(|| panic!("窄窗缺少分段时长前缀：{texts:?}"));
+        let min = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("输入要求"))
+            .unwrap_or_else(|| panic!("窄窗缺少输入要求前缀：{texts:?}"));
+        assert!(
+            min.1.top() > duration.1.top() + 20.0,
+            "极窄窗口输入要求应换行且不丢控件顺序：{duration:?} {min:?}"
+        );
+        assert!(
+            (duration.1.left() - min.1.left()).abs() < 1.0,
+            "换行后的两个分段下拉应左对齐：{duration:?} {min:?}"
+        );
+    }
+
+    // ---- 分段编码 & 断点续编页面测试辅助 ----
+
+    const SEGMENT_DURATION_ID: &str = "encoder-segment-minutes";
+    const SEGMENT_MIN_ID: &str = "encoder-segment-min-minutes";
+    const SEGMENT_DURATION_OPTIONS: [&str; 10] = [
+        "关闭",
+        "每 1 分钟",
+        "每 2 分钟",
+        "每 3 分钟",
+        "每 5 分钟",
+        "每 10 分钟",
+        "每 15 分钟",
+        "每 20 分钟",
+        "每 30 分钟",
+        "每 1 小时",
+    ];
+    const SEGMENT_MIN_OPTIONS: [&str; 6] = [
+        "（空）",
+        "任何长度都使用",
+        "原片 ≥ 10 分钟",
+        "原片 ≥ 20 分钟",
+        "原片 ≥ 30 分钟",
+        "原片 ≥ 1 小时",
+    ];
+
+    fn segment_state(tag: &str) -> AppState {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-video-encoder-segment-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(&root),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        );
+        state.preset.video_encoder_type = VideoEncoderType::Video;
+        state.preset.video_encoder_category = "H.264/AVC".to_owned();
+        state.preset.video_encoder_codec = "libx264".to_owned();
+        state
+    }
+
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn text_rect(texts: &[(String, egui::Rect)], needle: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text == needle)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| {
+                panic!(
+                    "页面缺少文本「{needle}」：{:?}",
+                    texts
+                        .iter()
+                        .map(|(text, _)| text.as_str())
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    struct SegmentHarness {
+        ctx: egui::Context,
+        cmd_tx: Sender<UiCommand>,
+        _cmd_rx: Receiver<UiCommand>,
+        screen: egui::Rect,
+        time: f64,
+    }
+
+    impl SegmentHarness {
+        fn new(width: f32, height: f32) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            crate::theme::Theme::dark().apply(&ctx, 1.0);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            Self {
+                ctx,
+                cmd_tx,
+                _cmd_rx: cmd_rx,
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
+                time: 0.0,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            state: &mut AppState,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, Vec<crate::layout_probe::ControlRecord>) {
+            self.time += 0.1;
+            crate::layout_probe::reset();
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(self.screen),
+                    time: Some(self.time),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| render(state, ui, &self.cmd_tx),
+            );
+            output.textures_delta.clear();
+            let records = crate::layout_probe::take();
+            (output, records)
+        }
+
+        fn texts(&mut self, state: &mut AppState) -> Vec<(String, egui::Rect)> {
+            let (output, _) = self.frame(state, Vec::new());
+            collect_text_rects(&output)
+        }
+    }
+
+    fn combo_rect(records: &[crate::layout_probe::ControlRecord], id: &str) -> egui::Rect {
+        records
+            .iter()
+            .find(|record| {
+                record.kind == crate::layout_probe::KIND_EDITABLE_COMBO && record.label.contains(id)
+            })
+            .map(|record| record.rect)
+            .unwrap_or_else(|| {
+                panic!(
+                    "缺少分段下拉「{id}」：{:?}",
+                    records
+                        .iter()
+                        .map(|record| &record.label)
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn open_combo(
+        harness: &mut SegmentHarness,
+        state: &mut AppState,
+        id: &str,
+        popup_marker: &str,
+    ) -> (egui::Rect, Vec<(String, egui::Rect)>) {
+        let (_, records) = harness.frame(state, Vec::new());
+        let control = combo_rect(&records, id);
+        let center = control.center();
+        let _ = harness.frame(state, vec![egui::Event::PointerMoved(center)]);
+        let _ = harness.frame(state, vec![pointer_button(center, true)]);
+        let _ = harness.frame(state, vec![pointer_button(center, false)]);
+        let mut last_texts = Vec::new();
+        for _ in 0..6 {
+            let (output, _) = harness.frame(state, Vec::new());
+            last_texts = collect_text_rects(&output);
+            if last_texts
+                .iter()
+                .any(|(text, rect)| text == popup_marker && rect.top() >= control.bottom() - 1.0)
+            {
+                return (control, last_texts);
+            }
+        }
+        panic!(
+            "下拉「{id}」未打开或弹层缺少「{popup_marker}」；控制={control:?} 文本={last_texts:?}"
+        );
+    }
+
+    fn click_popup_option(
+        harness: &mut SegmentHarness,
+        state: &mut AppState,
+        control: egui::Rect,
+        texts: &[(String, egui::Rect)],
+        option_text: &str,
+    ) {
+        let option = texts
+            .iter()
+            .find(|(text, rect)| text == option_text && rect.top() >= control.bottom() - 1.0)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| {
+                panic!(
+                    "下拉弹层缺少选项「{option_text}」：{:?}",
+                    texts
+                        .iter()
+                        .filter(|(_, rect)| rect.top() >= control.bottom() - 1.0)
+                        .map(|(text, _)| text.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let pos = option.center();
+        let _ = harness.frame(state, vec![egui::Event::PointerMoved(pos)]);
+        let _ = harness.frame(state, vec![pointer_button(pos, true)]);
+        let _ = harness.frame(state, vec![pointer_button(pos, false)]);
+        let _ = harness.frame(state, Vec::new());
+        let _ = harness.frame(state, Vec::new());
+    }
+
+    fn select_combo_option(
+        harness: &mut SegmentHarness,
+        state: &mut AppState,
+        id: &str,
+        popup_marker: &str,
+        option_text: &str,
+    ) {
+        let (control, texts) = open_combo(harness, state, id, popup_marker);
+        click_popup_option(harness, state, control, &texts, option_text);
+    }
+
+    /// 下拉弹层受共享 `ComboBox` 的 `combo_height` 限制需要滚动；按可见顺序收集全部候选。
+    fn popup_options(
+        harness: &mut SegmentHarness,
+        state: &mut AppState,
+        control: egui::Rect,
+        opened_texts: Vec<(String, egui::Rect)>,
+        expected: &[&str],
+    ) -> Vec<String> {
+        fn collect(
+            texts: &[(String, egui::Rect)],
+            control: egui::Rect,
+            expected: &[&str],
+            collected: &mut Vec<String>,
+        ) {
+            let mut visible: Vec<(&str, f32)> = texts
+                .iter()
+                .filter(|(text, rect)| {
+                    rect.top() >= control.bottom() - 1.0 && expected.contains(&text.as_str())
+                })
+                .map(|(text, rect)| (text.as_str(), rect.top()))
+                .collect();
+            visible.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            for (label, _) in visible {
+                if !collected.iter().any(|existing| existing == label) {
+                    collected.push(label.to_owned());
+                }
+            }
+        }
+        let mut collected = Vec::new();
+        collect(&opened_texts, control, expected, &mut collected);
+        let pointer = egui::pos2(control.center().x, control.bottom() + 40.0);
+        for _ in 0..10 {
+            if collected.len() == expected.len() {
+                break;
+            }
+            let _ = harness.frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            );
+            for _ in 0..2 {
+                let (output, _) = harness.frame(state, vec![egui::Event::PointerMoved(pointer)]);
+                collect(
+                    &collect_text_rects(&output),
+                    control,
+                    expected,
+                    &mut collected,
+                );
+            }
+        }
+        collected
+    }
+
+    #[test]
+    fn segment_group_sits_between_specific_options_and_benchmark_with_disabled_defaults() {
+        let mut state = segment_state("group-default");
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let _ = harness.frame(&mut state, Vec::new());
+        let texts = harness.texts(&mut state);
+        let specific = text_rect(&texts, "特定选项");
+        let group = text_rect(&texts, "分段编码 & 断点续编");
+        let benchmark = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("基准测试"))
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("缺少基准测试标题：{texts:?}"));
+        assert!(
+            specific.top() < group.top(),
+            "分段分组应在特定选项之后：{specific:?} {group:?}"
+        );
+        assert!(
+            group.top() < benchmark.top(),
+            "分段分组应在基准测试之前：{group:?} {benchmark:?}"
+        );
+        let note = text_rect(&texts, "仅支持标准编码任务 + 恒定帧率，不支持剪辑区间");
+        assert!(
+            (note.top() - group.top()).abs() < 24.0,
+            "说明应与标题同行/紧随：{note:?} {group:?}"
+        );
+        let duration = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("分段时长"))
+            .unwrap_or_else(|| panic!("缺少分段时长前缀：{texts:?}"));
+        let min = texts
+            .iter()
+            .find(|(text, _)| text.trim() == "输入要求")
+            .unwrap_or_else(|| panic!("缺少输入要求前缀：{texts:?}"));
+        assert_eq!(duration.0, "分段时长  关闭");
+        assert_eq!(min.0, "输入要求  ");
+        assert!(duration.1.top() > group.top() && min.1.top() > group.top());
+        assert!(
+            min.1.left() > duration.1.left(),
+            "常规宽度两个下拉应同一行且左→右"
+        );
+        assert!(
+            (duration.1.top() - min.1.top()).abs() < 8.0,
+            "常规宽度两个分段下拉应同一行：{duration:?} {min:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.contains("任何长度都使用") || text.contains("原片 ≥")),
+            "关闭态不应显示输入要求选项值：{texts:?}"
+        );
+        assert_eq!(state.preset.video_segment_minutes, 0);
+        assert_eq!(state.preset.video_segment_min_minutes, 0);
+        assert!(!state.preset_modified, "默认渲染不应标记预设已修改");
+    }
+
+    #[test]
+    fn segment_duration_options_render_in_spec_order() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("option-order");
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let (control, texts) =
+            open_combo(&mut harness, &mut state, SEGMENT_DURATION_ID, "每 5 分钟");
+        let labels = popup_options(
+            &mut harness,
+            &mut state,
+            control,
+            texts,
+            &SEGMENT_DURATION_OPTIONS,
+        );
+        assert_eq!(
+            labels,
+            SEGMENT_DURATION_OPTIONS.to_vec(),
+            "分段时长选项顺序应与规格一致"
+        );
+    }
+
+    #[test]
+    fn segment_min_options_render_in_spec_order() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("min-option-order");
+        state.preset.video_segment_minutes = 5;
+        assert_eq!(state.preset.video_segment_minutes, 5);
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let (control, texts) =
+            open_combo(&mut harness, &mut state, SEGMENT_MIN_ID, "任何长度都使用");
+        let labels = popup_options(
+            &mut harness,
+            &mut state,
+            control,
+            texts,
+            &SEGMENT_MIN_OPTIONS,
+        );
+        assert_eq!(
+            labels,
+            SEGMENT_MIN_OPTIONS.to_vec(),
+            "输入要求选项顺序应与规格一致"
+        );
+    }
+
+    #[test]
+    fn segment_duration_selection_enables_min_and_writes_back() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("duration-writeback");
+        let before = state.preset.clone();
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let _ = harness.frame(&mut state, Vec::new());
+
+        // 重新选择当前项不写回、不标记修改。
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_DURATION_ID,
+            "每 5 分钟",
+            "关闭",
+        );
+        assert_eq!(state.preset, before);
+        assert!(!state.preset_modified, "重新选择当前项不应标记预设已修改");
+
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_DURATION_ID,
+            "每 5 分钟",
+            "每 5 分钟",
+        );
+        let mut expected = before.clone();
+        expected.video_segment_minutes = 5;
+        expected.video_segment_min_minutes = 0;
+        assert_eq!(
+            state.preset, expected,
+            "选择分段时长只应写回两个分段字段，不改变其它预设字段"
+        );
+        assert!(state.preset_modified);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts.iter().any(|(text, _)| text == "分段时长  每 5 分钟"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  任何长度都使用"),
+            "启用后输入要求应自动切到任何长度：{texts:?}"
+        );
+
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_MIN_ID,
+            "任何长度都使用",
+            "原片 ≥ 20 分钟",
+        );
+        expected.video_segment_min_minutes = 20;
+        assert_eq!(state.preset, expected, "选择输入要求只应写回最低分钟");
+        assert!(state.preset_modified);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  原片 ≥ 20 分钟"),
+            "{texts:?}"
+        );
+
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_DURATION_ID,
+            "每 5 分钟",
+            "关闭",
+        );
+        assert_eq!(
+            state.preset, before,
+            "切回关闭应丢弃输入要求并把两个分段字段写回 0"
+        );
+        assert!(state.preset_modified);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts.iter().any(|(text, _)| text == "分段时长  关闭"),
+            "{texts:?}"
+        );
+        let min_texts: Vec<&String> = texts
+            .iter()
+            .filter(|(text, _)| text.contains("输入要求"))
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(min_texts.len(), 1, "{texts:?}");
+        assert_eq!(
+            min_texts[0].trim(),
+            "输入要求",
+            "关闭态输入要求应显示空白：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.contains("任何长度都使用") || text.contains("原片 ≥")),
+            "关闭后不应保留输入要求值：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn segment_min_is_disabled_while_duration_off_and_resets_on_disable() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("min-disabled");
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let (_, records) = harness.frame(&mut state, Vec::new());
+        let min_control = combo_rect(&records, SEGMENT_MIN_ID);
+        let center = min_control.center();
+        let _ = harness.frame(&mut state, vec![egui::Event::PointerMoved(center)]);
+        let _ = harness.frame(&mut state, vec![pointer_button(center, true)]);
+        let _ = harness.frame(&mut state, vec![pointer_button(center, false)]);
+        for _ in 0..4 {
+            let texts = harness.texts(&mut state);
+            let popup: Vec<&String> = texts
+                .iter()
+                .filter(|(text, rect)| {
+                    rect.top() >= min_control.bottom() - 1.0
+                        && (text == "任何长度都使用"
+                            || text == "（空）"
+                            || text.starts_with("原片 ≥"))
+                })
+                .map(|(text, _)| text)
+                .collect();
+            assert!(
+                popup.is_empty(),
+                "关闭态输入要求禁用，不应打开弹层：{popup:?}"
+            );
+        }
+        assert!(!state.preset_modified);
+        assert_eq!(state.preset.video_segment_minutes, 0);
+        assert_eq!(state.preset.video_segment_min_minutes, 0);
+
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_DURATION_ID,
+            "每 5 分钟",
+            "每 5 分钟",
+        );
+        assert_eq!(state.preset.video_segment_minutes, 5);
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_MIN_ID,
+            "任何长度都使用",
+            "原片 ≥ 10 分钟",
+        );
+        assert_eq!(state.preset.video_segment_min_minutes, 10);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  原片 ≥ 10 分钟"),
+            "{texts:?}"
+        );
+
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_DURATION_ID,
+            "每 5 分钟",
+            "关闭",
+        );
+        assert_eq!(state.preset.video_segment_minutes, 0);
+        assert_eq!(state.preset.video_segment_min_minutes, 0);
+        let texts = harness.texts(&mut state);
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.contains("原片 ≥ 10 分钟") || text.contains("任何长度都使用")),
+            "{texts:?}"
+        );
+        let (_, records) = harness.frame(&mut state, Vec::new());
+        let min_control = combo_rect(&records, SEGMENT_MIN_ID);
+        let center = min_control.center();
+        let _ = harness.frame(&mut state, vec![egui::Event::PointerMoved(center)]);
+        let _ = harness.frame(&mut state, vec![pointer_button(center, true)]);
+        let _ = harness.frame(&mut state, vec![pointer_button(center, false)]);
+        for _ in 0..3 {
+            let texts = harness.texts(&mut state);
+            let popup: Vec<&String> = texts
+                .iter()
+                .filter(|(text, rect)| {
+                    rect.top() >= min_control.bottom() - 1.0
+                        && (text == "任何长度都使用"
+                            || text == "（空）"
+                            || text.starts_with("原片 ≥"))
+                })
+                .map(|(text, _)| text)
+                .collect();
+            assert!(popup.is_empty(), "切回关闭后输入要求应再次禁用：{popup:?}");
+        }
+        assert_eq!(state.preset.video_segment_minutes, 0);
+        assert_eq!(state.preset.video_segment_min_minutes, 0);
+    }
+
+    #[test]
+    fn segment_blank_min_option_saves_zero_like_any_length() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("blank-min");
+        state.preset.video_segment_minutes = 5;
+        state.preset.video_segment_min_minutes = 0;
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  任何长度都使用"),
+            "{texts:?}"
+        );
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_MIN_ID,
+            "任何长度都使用",
+            "（空）",
+        );
+        assert_eq!(state.preset.video_segment_minutes, 5);
+        assert_eq!(
+            state.preset.video_segment_min_minutes, 0,
+            "空白项与任何长度都应保存为 0"
+        );
+        assert!(state.preset_modified, "从任何长度切到空白项应视为修改");
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  任何长度都使用"),
+            "显示映射应优先任何长度都使用：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text.trim() == "输入要求"),
+            "启用态不应显示空白项：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn segment_preset_load_maps_valid_and_invalid_values() {
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let mut check = |tag: &str,
+                         minutes: i32,
+                         min_minutes: i32,
+                         duration_text: &str,
+                         min_text: &str|
+         -> (i32, i32) {
+            let mut state = segment_state(tag);
+            state.preset.video_segment_minutes = minutes;
+            state.preset.video_segment_min_minutes = min_minutes;
+            let expected_preset = state.preset.clone();
+            let _ = harness.frame(&mut state, Vec::new());
+            let texts = harness.texts(&mut state);
+            assert!(
+                texts.iter().any(|(text, _)| text == duration_text),
+                "tag={tag} 期望时长显示「{duration_text}」：{texts:?}"
+            );
+            let min_texts: Vec<&String> = texts
+                .iter()
+                .filter(|(text, _)| text.contains("输入要求"))
+                .map(|(text, _)| text)
+                .collect();
+            assert_eq!(min_texts.len(), 1, "tag={tag} 输入要求文本数量：{texts:?}");
+            assert_eq!(
+                min_texts[0].trim(),
+                min_text.trim(),
+                "tag={tag} 输入要求显示不匹配：{texts:?}"
+            );
+            if min_text.trim() == "输入要求" {
+                assert!(
+                    !texts.iter().any(|(text, _)| text.contains("任何长度都使用")
+                        || text.contains("原片 ≥")),
+                    "tag={tag} 空白项不应显示任何要求值：{texts:?}"
+                );
+            }
+            assert_eq!(
+                state.preset, expected_preset,
+                "tag={tag} 加载渲染不应改写预设"
+            );
+            assert!(!state.preset_modified, "tag={tag} 加载渲染不应标记已修改");
+            (
+                state.preset.video_segment_minutes,
+                state.preset.video_segment_min_minutes,
+            )
+        };
+        assert_eq!(
+            check("load-off", 0, 0, "分段时长  关闭", "输入要求"),
+            (0, 0)
+        );
+        assert_eq!(
+            check("load-off-stale-min", 0, 20, "分段时长  关闭", "输入要求"),
+            (0, 20),
+            "关闭态加载旧最低分钟不应被自动改写"
+        );
+        assert_eq!(
+            check(
+                "load-1",
+                1,
+                0,
+                "分段时长  每 1 分钟",
+                "输入要求  任何长度都使用"
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            check(
+                "load-10-20",
+                10,
+                20,
+                "分段时长  每 10 分钟",
+                "输入要求  原片 ≥ 20 分钟"
+            ),
+            (10, 20)
+        );
+        assert_eq!(
+            check(
+                "load-30-30",
+                30,
+                30,
+                "分段时长  每 30 分钟",
+                "输入要求  原片 ≥ 30 分钟"
+            ),
+            (30, 30)
+        );
+        assert_eq!(
+            check(
+                "load-60-60",
+                60,
+                60,
+                "分段时长  每 1 小时",
+                "输入要求  原片 ≥ 1 小时"
+            ),
+            (60, 60)
+        );
+        assert_eq!(
+            check("load-invalid-min", 5, 15, "分段时长  每 5 分钟", "输入要求"),
+            (5, 15),
+            "非法最低分钟应显示空白并保留原值，不自动改为合法值"
+        );
+        assert_eq!(
+            check("load-invalid-duration", 4, 15, "分段时长  关闭", "输入要求"),
+            (4, 15),
+            "非法分段时长应按关闭显示并保留原值"
+        );
+    }
+
+    #[test]
+    fn segment_invalid_loaded_min_saves_as_zero_when_requirement_changes() {
+        let _probe = crate::layout_probe::enable();
+        let mut state = segment_state("invalid-min-save");
+        state.preset.video_segment_minutes = 5;
+        state.preset.video_segment_min_minutes = 15;
+        let mut harness = SegmentHarness::new(1400.0, 1800.0);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "输入要求"),
+            "非法最低分钟启用态应显示空白：{texts:?}"
+        );
+        assert_eq!(state.preset.video_segment_min_minutes, 15);
+        assert!(!state.preset_modified);
+        select_combo_option(
+            &mut harness,
+            &mut state,
+            SEGMENT_MIN_ID,
+            "任何长度都使用",
+            "任何长度都使用",
+        );
+        assert_eq!(state.preset.video_segment_minutes, 5);
+        assert_eq!(
+            state.preset.video_segment_min_minutes, 0,
+            "非法最低分钟保存时应按映射写回 0"
+        );
+        assert!(state.preset_modified);
+        let texts = harness.texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "输入要求  任何长度都使用"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn segment_row_matches_3fui_columns_and_wraps_in_narrow_windows() {
+        let _probe = crate::layout_probe::enable();
+        let reserve =
+            crate::theme::Theme::dark().scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
+        for width in [944.0_f32, 734.0] {
+            let mut state = segment_state(&format!("row-{width}"));
+            let mut harness = SegmentHarness::new(width, 1800.0);
+            let _ = harness.frame(&mut state, Vec::new());
+            let (_, records) = harness.frame(&mut state, Vec::new());
+            let duration = combo_rect(&records, SEGMENT_DURATION_ID);
+            let min = combo_rect(&records, SEGMENT_MIN_ID);
+            for (name, rect) in [("分段时长", duration), ("输入要求", min)] {
+                assert!(
+                    (rect.width() - 220.0).abs() < 2.5,
+                    "{name} 宽应为 220，实际 {}",
+                    rect.width()
+                );
+                assert!(
+                    (rect.height() - 32.0).abs() < 1.0,
+                    "{name} 高应为 32，实际 {}",
+                    rect.height()
+                );
+                assert!(
+                    rect.right() <= width - reserve + 0.75,
+                    "{name} 右缘 {} 不应越过滚动槽总宽 {reserve}（宽 {width}）",
+                    rect.right()
+                );
+            }
+            assert!(duration.left() < min.left(), "列顺序应为左→右");
+            assert!(
+                (duration.top() - min.top()).abs() < 1.0,
+                "常规宽度应同一行：{duration:?} {min:?}"
+            );
+            assert!(
+                ((min.left() - duration.right()) - 10.0).abs() < 1.5,
+                "两个下拉间距应为 10，实际 {}",
+                min.left() - duration.right()
+            );
+        }
+
+        let width = 300.0_f32;
+        let mut state = segment_state("row-narrow");
+        let mut harness = SegmentHarness::new(width, 1800.0);
+        let _ = harness.frame(&mut state, Vec::new());
+        let (_, records) = harness.frame(&mut state, Vec::new());
+        let duration = combo_rect(&records, SEGMENT_DURATION_ID);
+        let min = combo_rect(&records, SEGMENT_MIN_ID);
+        assert!(
+            (duration.width() - 220.0).abs() < 2.5,
+            "窄窗分段时长仍应 220"
+        );
+        assert!((min.width() - 220.0).abs() < 2.5, "窄窗输入要求仍应 220");
+        assert!(
+            (duration.left() - min.left()).abs() < 1.0,
+            "换行后的两个分段下拉应左对齐：{duration:?} {min:?}"
+        );
+        assert!(
+            min.top() > duration.bottom() + 1.0,
+            "窄窗应换行且不重叠：{duration:?} {min:?}"
+        );
+        for (name, rect) in [("分段时长", duration), ("输入要求", min)] {
+            assert!(
+                rect.left() >= -0.75 && rect.right() <= width + 0.75,
+                "{name} 不应溢出窄视口：{rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_option_mapping_and_linkage_helpers() {
+        for (index, minutes) in [0, 1, 2, 3, 5, 10, 15, 20, 30, 60].into_iter().enumerate() {
+            assert_eq!(duration_index(minutes), index);
+            assert_eq!(duration_value(index), minutes);
+        }
+        for invalid in [-1, 4, 7, 16, 61, i32::MIN, i32::MAX] {
+            assert_eq!(
+                duration_index(invalid),
+                0,
+                "非法分段时长 {invalid} 应按关闭显示"
+            );
+        }
+        assert_eq!(duration_value(10), 0);
+        assert_eq!(duration_value(usize::MAX), 0);
+
+        assert_eq!(min_value(0), 0);
+        assert_eq!(min_value(1), 0);
+        assert_eq!(min_value(2), 10);
+        assert_eq!(min_value(3), 20);
+        assert_eq!(min_value(4), 30);
+        assert_eq!(min_value(5), 60);
+        assert_eq!(min_value(6), 0);
+        assert_eq!(min_value(usize::MAX), 0);
+
+        assert_eq!(min_index(0, 0), 0);
+        assert_eq!(min_index(20, 0), 0);
+        assert_eq!(min_index(15, 0), 0);
+        assert_eq!(min_index(0, 5), 1);
+        assert_eq!(min_index(10, 5), 2);
+        assert_eq!(min_index(20, 5), 3);
+        assert_eq!(min_index(30, 5), 4);
+        assert_eq!(min_index(60, 5), 5);
+        assert_eq!(min_index(15, 5), 0);
+        assert_eq!(min_index(-10, 5), 0);
+        assert_eq!(min_index(50, 60), 0);
+
+        let mut min = 0;
+        handle_duration_changed(0, 4, &mut min);
+        assert_eq!(min, 1, "从关闭打开时空白输入要求应自动切到任何长度");
+        let mut min = 3;
+        handle_duration_changed(0, 4, &mut min);
+        assert_eq!(min, 3, "从关闭打开时已有的输入要求不应被覆盖");
+        let mut min = 3;
+        handle_duration_changed(4, 5, &mut min);
+        assert_eq!(min, 3, "启用态改时长不应改变输入要求");
+        let mut min = 4;
+        handle_duration_changed(4, 0, &mut min);
+        assert_eq!(min, 0, "切回关闭应重置输入要求为空白");
+        let mut min = 2;
+        handle_duration_changed(0, 0, &mut min);
+        assert_eq!(min, 0);
+
+        let mut min = 2;
+        handle_min_changed(4, 3, &mut min);
+        assert_eq!(min, 3);
+        let mut min = 3;
+        handle_min_changed(0, 2, &mut min);
+        assert_eq!(min, 0, "关闭态输入要求不能离开空白");
     }
 }

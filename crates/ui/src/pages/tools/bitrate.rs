@@ -1291,4 +1291,156 @@ mod tests {
         let text = ffmpegfreeui_rs_core::tools::bitrate::stream_selection_text(&media, &selected);
         assert!(text.starts_with('v'), "选择符文本：{text}");
     }
+
+    // ---- 图表滚轮跟随 Page 目标（严格原版） ----
+
+    use ffmpegfreeui_rs_platform::input::WheelScrollLines;
+
+    fn wheel_chart_raw(ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport")
+            .native_pixels_per_point = Some(ppp);
+        raw
+    }
+
+    fn chart_wheel_notch(dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run_bitrate_chart_wheel_frame(
+        ctx: &egui::Context,
+        policy: WheelScrollLines,
+        ppp: f32,
+        events: Vec<egui::Event>,
+        page: &mut BitratePageState,
+        chart_theme: theme::Theme,
+    ) -> Vec<egui::Event> {
+        let mut raw = wheel_chart_raw(ppp, events);
+        crate::app::apply_wheel_raw_input(ctx, &mut raw, policy);
+        let seen: Vec<egui::Event> = raw
+            .events
+            .iter()
+            .filter(|event| matches!(event, egui::Event::MouseWheel { .. }))
+            .cloned()
+            .collect();
+        let mut out = ctx.run_ui(raw, |ui| {
+            widgets::page_scroll(ui, "bitrate-chart-wheel-page", |ui| {
+                bitrate_chart(ui, page, &[], chart_theme);
+            });
+        });
+        out.textures_delta.clear();
+        seen
+    }
+
+    #[test]
+    fn charts_keep_zoom_on_page_target_under_system_disabled_0() {
+        let chart_theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        chart_theme.apply(&ctx, 1.0);
+        let pos = egui::pos2(300.0, 120.0);
+        let mut page = BitratePageState::default();
+        for _ in 0..2 {
+            let _ = run_bitrate_chart_wheel_frame(
+                &ctx,
+                WheelScrollLines::Unknown,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                &mut page,
+                chart_theme,
+            );
+        }
+        assert!((page.chart_zoom - 1.0).abs() < 1e-6, "初始缩放应为 1");
+        let events = run_bitrate_chart_wheel_frame(
+            &ctx,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![egui::Event::PointerMoved(pos), chart_wheel_notch(1.0)],
+            &mut page,
+            chart_theme,
+        );
+        assert_eq!(events.len(), 1, "系统 0 下 Page 目标仍应保留图表滚轮");
+        match &events[0] {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } => {
+                assert_eq!(*unit, egui::MouseWheelUnit::Point);
+                assert!(
+                    (delta.y - 40.0).abs() < 1e-4,
+                    "Page 固定 40 设备像素/ppp，实际 {}",
+                    delta.y
+                );
+                assert_eq!(*modifiers, egui::Modifiers::NONE);
+            }
+            other => panic!("期望 MouseWheel，实际 {other:?}"),
+        }
+        assert!(
+            (page.chart_zoom - 1.15).abs() < 0.01,
+            "系统 Disabled(0) 下图表仍应跟随 Page 目标缩放到 1.15×，实际 {}",
+            page.chart_zoom
+        );
+    }
+
+    #[test]
+    fn charts_zoom_once_per_notch_under_page_fixed_40_device_px() {
+        let chart_theme = theme::Theme::dark();
+        for ppp in [1.0_f32, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            chart_theme.apply(&ctx, 1.0);
+            let pos = egui::pos2(300.0, 120.0);
+            let mut page = BitratePageState::default();
+            for _ in 0..2 {
+                let _ = run_bitrate_chart_wheel_frame(
+                    &ctx,
+                    WheelScrollLines::Page,
+                    ppp,
+                    vec![egui::Event::PointerMoved(pos)],
+                    &mut page,
+                    chart_theme,
+                );
+            }
+            let events = run_bitrate_chart_wheel_frame(
+                &ctx,
+                WheelScrollLines::Page,
+                ppp,
+                vec![egui::Event::PointerMoved(pos), chart_wheel_notch(1.0)],
+                &mut page,
+                chart_theme,
+            );
+            assert_eq!(events.len(), 1, "ppp={ppp}");
+            match &events[0] {
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    assert_eq!(*unit, egui::MouseWheelUnit::Point, "ppp={ppp}");
+                    assert!(
+                        (delta.y - 40.0 / ppp).abs() < 1e-4,
+                        "ppp={ppp}: Page 固定 40 设备像素应为 40/ppp 逻辑点，实际 {}",
+                        delta.y
+                    );
+                }
+                other => panic!("期望 MouseWheel，实际 {other:?}"),
+            }
+            assert!(
+                (page.chart_zoom - 1.15).abs() < 0.01,
+                "ppp={ppp}: 单格应只缩放一步（1.15×），实际 {}",
+                page.chart_zoom
+            );
+        }
+    }
 }

@@ -270,7 +270,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     .min_size(egui::vec2(kind.min_size()[0], kind.min_size()[1]))
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
-        egui::ScrollArea::vertical()
+        let dialog_scroll = egui::ScrollArea::vertical()
             .id_salt(("filter-dialog-scroll", kind.env_key()))
             .max_height(kind.default_size()[1] - 110.0)
             .auto_shrink([false, true])
@@ -285,6 +285,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                     &crop_preview_tmp,
                 );
             });
+        crate::wheel::record_scroll_target(ui, &dialog_scroll, crate::wheel::TargetKind::Page, 0.0);
         // 画面区域选择窗口的「完成」在 3FUI 操作栏内（面板_操作栏 Dock=Left），
         // 由 `crop::show` 渲染；其余子窗体即时生效，egui 模态补一个关闭入口。
         if kind != FilterDialogKind::Crop {
@@ -467,24 +468,14 @@ fn apply_demo_patch(kind: FilterDialogKind, preset: &mut PresetV6) {
     }
 }
 
-/// 会话级 ffmpeg 路径：优先使用已由会话解析的 `state.ffmpeg_paths`，否则取 `session_paths`
-/// 的显式设置（已合并 `--ffmpeg`/`--data-dir`）；两者都为空时返回 `None`，由 crop 兜底环境变量/PATH。
+/// 画面预览/裁剪使用的 ffmpeg：取「主要编码任务」功能当前解析结果
+/// （版本管理设置变化后由 `AppState` 运行时路径表即时更新）。
 fn session_ffmpeg_path(state: &AppState) -> Option<PathBuf> {
-    if let Some(paths) = state.ffmpeg_paths.as_ref() {
-        return Some(paths.ffmpeg.clone());
-    }
-    // 启动时 `run_app_with_session_options` 已按会话设置（含 CLI 覆盖/--data-dir）同步发布；
-    // 能力探测成功后会覆盖为同一来源的解析结果。
-    if let Some(path) = crate::state::runtime_ffmpeg_executable() {
-        return Some(path);
-    }
-    let session = state.session_paths();
-    let configured = session.ffmpeg.trim();
-    if configured.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(configured))
-    }
+    Some(
+        state
+            .feature_paths(ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature::PrimaryEncode)
+            .ffmpeg,
+    )
 }
 
 fn show_dialog_body(
@@ -1088,63 +1079,32 @@ mod tests {
     }
 
     #[test]
-    fn session_ffmpeg_path_prefers_resolved_then_session_settings() {
+    fn session_ffmpeg_path_uses_primary_feature() {
+        use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
         use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
-        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
-
-        use crate::state::FfmpegPathOverrides;
 
         let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-session-ffmpeg-test-{}",
+            "ffmpegfreeui-rs-preview-ffmpeg-test-{}",
             std::process::id()
         ));
         let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
-        // 运行时路径是进程级全局状态；测试串行并清空，避免其他用例影响。
-        let _guard = crate::state::runtime_ffmpeg_test_lock();
-        crate::state::clear_runtime_ffmpeg_paths();
-
-        // 无会话结果：由 crop 兜底环境变量/PATH。
-        assert_eq!(session_ffmpeg_path(&state), None);
-
-        // 启动时发布的本次运行解析结果（含 --data-dir/--ffmpeg）优先于原始设置。
-        crate::state::install_runtime_ffmpeg_paths(FfmpegPaths {
-            ffmpeg: PathBuf::from("/runtime/ffmpeg"),
-            ffprobe: PathBuf::from("/runtime/ffprobe"),
-            ffplay: None,
-        });
-        assert_eq!(
-            session_ffmpeg_path(&state),
-            Some(PathBuf::from("/runtime/ffmpeg"))
-        );
-        crate::state::clear_runtime_ffmpeg_paths();
-        assert_eq!(session_ffmpeg_path(&state), None);
-
-        // 会话设置（含 --data-dir 设置）作为次选。
-        state.settings.paths.ffmpeg = "/settings/ffmpeg".to_owned();
-        assert_eq!(
-            session_ffmpeg_path(&state),
-            Some(PathBuf::from("/settings/ffmpeg"))
-        );
-
-        // 会话 CLI 覆盖优先于设置（session_paths 合并）。
-        state.ffmpeg_path_overrides =
-            FfmpegPathOverrides::new(Some(PathBuf::from("/cli/ffmpeg")), None, None);
-        assert_eq!(
-            session_ffmpeg_path(&state),
-            Some(PathBuf::from("/cli/ffmpeg"))
-        );
-
-        // 已由会话解析出的 ffmpeg_paths 最优先（含 ffprobe/ffplay 解析结果）。
-        state.ffmpeg_paths = Some(FfmpegPaths {
-            ffmpeg: PathBuf::from("/resolved/ffmpeg"),
-            ffprobe: PathBuf::from("/resolved/ffprobe"),
-            ffplay: None,
-        });
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::PrimaryEncode, Some("/resolved"));
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::Mux, Some("/mux"));
         assert_eq!(
             session_ffmpeg_path(&state),
             Some(PathBuf::from("/resolved/ffmpeg"))
         );
-        crate::state::clear_runtime_ffmpeg_paths();
+        // 其它功能分配不影响画面预览（始终使用主要编码任务）。
+        assert_ne!(
+            session_ffmpeg_path(&state),
+            Some(PathBuf::from("/mux/ffmpeg"))
+        );
     }
 
     #[test]

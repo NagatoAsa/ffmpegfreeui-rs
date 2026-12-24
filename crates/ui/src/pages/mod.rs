@@ -13,6 +13,8 @@ pub mod queue;
 pub mod queue_log;
 pub mod queue_view_params;
 pub mod settings;
+pub mod settings_ffmpeg_versions;
+pub mod settings_queue_recovery;
 pub mod start;
 pub mod tools;
 
@@ -69,7 +71,7 @@ pub fn sub_nav<T: Copy + PartialEq>(
     title_of: impl Fn(T) -> &'static str,
 ) -> Option<T> {
     let mut clicked = None;
-    egui::ScrollArea::vertical()
+    let scroll_output = egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -91,6 +93,12 @@ pub fn sub_nav<T: Copy + PartialEq>(
                 }
             }
         });
+    crate::wheel::record_scroll_target(
+        ui,
+        &scroll_output,
+        crate::wheel::TargetKind::Rows,
+        crate::theme::current(ui.ctx()).item_height,
+    );
     clicked
 }
 
@@ -313,7 +321,8 @@ pub fn render_widgets_demo(state: &mut AppState, ui: &mut egui::Ui) {
                 if widgets::danger_button(ui, "错误通知").clicked() {
                     pending_notice = Some((
                         crate::events::NotificationLevel::Error,
-                        "错误：未找到 ffmpeg，请在「软件设置 → 功能设定」中指定路径。".to_owned(),
+                        "错误：未找到 ffmpeg，请在「设置 → FFmpeg 版本管理」中为相关功能指定路径。"
+                            .to_owned(),
                     ));
                 }
                 if widgets::primary_button(ui, "打开确认模态").clicked() {
@@ -511,10 +520,60 @@ mod light_render_tests {
     #[test]
     fn light_start_page_renders_headless() {
         let texts = render_light_page("start", |state| state.page = Page::Start);
-        // 起始页三栏：文档与资源 / 版本与 ffmpeg / 最近更新。
+        // 起始页三栏：文档与资源 / 版本与数据 / 最近更新。
         assert!(texts.iter().any(|text| text.contains("文档与资源")));
         assert!(texts.iter().any(|text| text.contains("最近更新")));
-        assert!(texts.iter().any(|text| text.contains("版本与 ffmpeg")));
+        assert!(texts.iter().any(|text| text.contains("版本与数据")));
+        assert!(texts.iter().any(|text| text.contains("FFmpeg 版本管理")));
+        assert!(!texts.iter().any(|text| text.contains("ffmpeg 已就绪")));
+    }
+
+    #[test]
+    fn start_and_about_pages_hide_global_ffmpeg_status() {
+        use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+        // 即使全局能力探测有结果（就绪/单一版本/路径/错误），起始页与关于页也不得展示。
+        for (tag, page) in [("start", Page::Start), ("about", Page::About)] {
+            let texts = render_light_page(tag, |state| {
+                state.page = page;
+                state.capabilities = Some(FfmpegCapabilities {
+                    version: FfmpegVersion::new(9, 9, 9),
+                    raw_version: "ffmpeg version 9.9.9".to_owned(),
+                    encoders: Default::default(),
+                    filters: Default::default(),
+                    hwaccels: Default::default(),
+                    formats: Default::default(),
+                    probed_at: 1,
+                    executable: std::path::PathBuf::from("/global/ffmpeg"),
+                });
+                state.ffmpeg_paths = Some(FfmpegPaths {
+                    ffmpeg: std::path::PathBuf::from("/global/ffmpeg"),
+                    ffprobe: std::path::PathBuf::from("/global/ffprobe"),
+                    ffplay: None,
+                });
+                state.capabilities_error = Some("全局探测错误".to_owned());
+                state.capabilities_probing = true;
+            });
+            for forbidden in [
+                "ffmpeg 已就绪",
+                "ffmpeg 未就绪",
+                "ffmpeg 状态",
+                "ffmpeg 路径",
+                "重新探测 ffmpeg",
+                "正在探测 ffmpeg",
+                "9.9.9",
+                "/global/ffmpeg",
+                "全局探测错误",
+            ] {
+                assert!(
+                    !texts.iter().any(|text| text.contains(forbidden)),
+                    "{tag} 页不应出现全局 ffmpeg 状态/单一版本/路径「{forbidden}」：{texts:#?}"
+                );
+            }
+            assert!(
+                texts.iter().any(|text| text.contains("FFmpeg 版本管理")),
+                "{tag} 页应指向「FFmpeg 版本管理」：{texts:#?}"
+            );
+        }
     }
 
     #[test]
@@ -549,5 +608,45 @@ mod light_render_tests {
             state.tools_page = ToolsPage::Quality;
         });
         assert!(!texts.is_empty());
+    }
+
+    #[test]
+    fn old_functional_settings_path_copy_removed() {
+        // v0.11.0：旧功能设定路径文案全部迁移到「设置 → FFmpeg 版本管理」/功能分配。
+        let old_copy = [
+            ["设置 → ", "功能设定"].concat(),
+            ["设置→", "功能设定"].concat(),
+            ["软件设置 → ", "功能设定"].concat(),
+            ["软件设置→", "功能设定"].concat(),
+        ];
+        for (name, source) in [
+            ("start.rs", include_str!("start.rs")),
+            (
+                "preset_panel/video_encoder.rs",
+                include_str!("preset_panel/video_encoder.rs"),
+            ),
+            (
+                "preset_panel/filters_dialogs/crop.rs",
+                include_str!("preset_panel/filters_dialogs/crop.rs"),
+            ),
+            (
+                "preset_panel/filters_dialogs/mod.rs",
+                include_str!("preset_panel/filters_dialogs/mod.rs"),
+            ),
+            ("queue.rs", include_str!("queue.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+        ] {
+            for needle in &old_copy {
+                assert!(
+                    !source.contains(needle.as_str()),
+                    "{name} 仍包含旧功能设定路径文案：{needle}"
+                );
+            }
+        }
+        // 新文案指向 FFmpeg 版本管理/功能分配。
+        assert!(include_str!("queue.rs").contains("FFmpeg 版本管理"));
+        assert!(include_str!("preset_panel/video_encoder.rs").contains("FFmpeg 版本管理"));
+        assert!(include_str!("preset_panel/filters_dialogs/crop.rs").contains("FFmpeg 版本管理"));
     }
 }

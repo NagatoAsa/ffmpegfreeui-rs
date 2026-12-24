@@ -47,6 +47,8 @@ PAGES=(
   tools/bitrate
   tools/whisper
   settings
+  settings/ffmpeg-versions
+  settings/queue-recovery
   settings/interface
   settings/behavior
   settings/schedule

@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::ffmpeg_time::MAX_TIMESPAN_SECONDS;
 use crate::preset::PresetV6;
 use crate::preset::enums::EditMethod;
 
@@ -34,12 +35,6 @@ static SIZE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `time=\s*(?<value>\d+:\d{2}:\d{2}(?:\.\d+)?)`（VB `TimePattern`）。
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("time=\\s*{TIME_CLOCK_PATTERN}")).expect("time 正则必须有效")
-});
-
-/// `^(?<hours>\d+):(?<minutes>[0-5]\d):(?<seconds>[0-5]\d(?:\.\d+)?)$`（VB `ClockPattern`）。
-static CLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?<hours>\d+):(?<minutes>[0-5]\d):(?<seconds>[0-5]\d(?:\.\d+)?)$")
-        .expect("时钟正则必须有效")
 });
 
 /// `q=\s*(?<value>[\d.\-]+)`（VB `QPattern`）。
@@ -68,9 +63,6 @@ static PROGRESS_KEY_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("progress 键值正则必须有效")
 });
-
-/// 3FUI `TimeSpan.MaxValue.TotalSeconds`，用于格式化时防溢出。
-const MAX_TIMESPAN_SECONDS: f64 = 922_337_203_685.477_5;
 
 /// 3FUI `最低有效速度`：低于该值的 speed 不用于 ETA。
 const MIN_VALID_SPEED: f64 = 0.01;
@@ -106,6 +98,15 @@ impl MediaDurationHint {
     }
 }
 
+/// 规范化起点偏移：非有限值按 0。
+fn normalize_offset(offset_seconds: f64) -> f64 {
+    if offset_seconds.is_finite() {
+        offset_seconds
+    } else {
+        0.0
+    }
+}
+
 /// 剪辑方法（与 3FUI `剪辑方法` 枚举中影响总时长公式的语义对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClipMethod {
@@ -125,9 +126,9 @@ pub enum ClipMethod {
 pub struct ClipInfo<'a> {
     /// 剪辑方法。
     pub method: ClipMethod,
-    /// 入点文本（秒数或 `H:MM:SS`）。
+    /// 入点文本（秒数或 `[时:]分:秒`）。
     pub start: &'a str,
-    /// 出点文本（秒数或 `H:MM:SS`）。
+    /// 出点文本（秒数或 `[时:]分:秒`）。
     pub end: &'a str,
 }
 
@@ -212,6 +213,11 @@ pub struct ProgressParser {
     progress: Progress,
     media_hint: MediaDurationHint,
     effective_total: Option<f64>,
+    /// 分段进度起点偏移（秒；默认 0；不序列化/不进入任务快照）。
+    ///
+    /// 分段编码阶段当前时间 = `offset + 解析值`；`Duration:`/`total_size`/`bitrate`/`speed`
+    /// 等其它字段不加偏移；`reset` 保留 offset（引擎每阶段显式设置，合并阶段为 0）。
+    offset_seconds: f64,
 }
 
 impl ProgressParser {
@@ -226,6 +232,25 @@ impl ProgressParser {
             media_hint: MediaDurationHint::from_seconds(seconds),
             ..Self::default()
         }
+    }
+
+    /// 带当前段起点偏移新建（分段编码阶段；默认 0，非有限值按 0）。
+    pub fn with_offset(offset_seconds: f64) -> Self {
+        Self {
+            offset_seconds: normalize_offset(offset_seconds),
+            ..Self::default()
+        }
+    }
+
+    /// 设置当前段起点偏移（秒；非有限值按 0）。后续 `time=`/`out_time`/`out_time_us`/
+    /// `out_time_ms` 解析结果都会加上该偏移。
+    pub fn set_offset(&mut self, offset_seconds: f64) {
+        self.offset_seconds = normalize_offset(offset_seconds);
+    }
+
+    /// 当前段起点偏移（秒）。
+    pub fn offset_seconds(&self) -> f64 {
+        self.offset_seconds
     }
 
     /// 当前进度。
@@ -306,7 +331,7 @@ impl ProgressParser {
             && let Some(value) = captures.name("value")
             && let Some(seconds) = parse_time_seconds(value.as_str())
         {
-            self.progress.current_seconds = seconds;
+            self.progress.current_seconds = seconds + self.offset_seconds;
             recognized = true;
         }
 
@@ -378,7 +403,7 @@ impl ProgressParser {
         match key {
             "out_time" => {
                 if let Some(seconds) = parse_time_seconds(value) {
-                    self.progress.current_seconds = seconds;
+                    self.progress.current_seconds = seconds + self.offset_seconds;
                 }
                 true
             }
@@ -387,7 +412,8 @@ impl ProgressParser {
                 if let Ok(microseconds) = value.parse::<i64>()
                     && (0..=i64::MAX / 10).contains(&microseconds)
                 {
-                    self.progress.current_seconds = microseconds as f64 / 1_000_000.0;
+                    self.progress.current_seconds =
+                        microseconds as f64 / 1_000_000.0 + self.offset_seconds;
                 }
                 true
             }
@@ -555,7 +581,8 @@ pub fn calculate_effective_total(
                 return original;
             }
             if !start_text.is_empty() && !end_text.is_empty() {
-                (original - (end - start).max(0.0)).max(0.0)
+                let removed = (original.min(end) - start).max(0.0);
+                (original - removed).max(0.0)
             } else if !start_text.is_empty() {
                 original.min(start.max(0.0))
             } else if !end_text.is_empty() {
@@ -566,7 +593,7 @@ pub fn calculate_effective_total(
         }
         ClipMethod::Other => {
             if !end_text.is_empty() {
-                (end - start).max(0.0)
+                (end.min(original) - start).max(0.0)
             } else if !start_text.is_empty() && original > 0.0 {
                 (original - start).max(0.0)
             } else {
@@ -576,30 +603,11 @@ pub fn calculate_effective_total(
     }
 }
 
-/// 解析时间文本为秒（VB `转换时间`）：纯数字按「秒」解析，其次 `H:MM:SS(.fff)`。
+/// 解析时间文本为秒（VB `转换时间`）：委托共享 FFmpeg 时间语义解析器。
 ///
-/// 无效/负数/非有限返回 `None`。注意：不做 `MM:SS` 猜测，双方言要求写成 `0:MM:SS`。
+/// 纯数字按秒；支持 `mm:ss` 与 `hh:mm:ss`（可带小数）。无效/负数/非有限返回 `None`。
 pub fn parse_time_seconds(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = trimmed.parse::<f64>() {
-        if seconds.is_finite() && (0.0..MAX_TIMESPAN_SECONDS).contains(&seconds) {
-            return Some(seconds);
-        }
-        return None;
-    }
-    let captures = CLOCK_RE.captures(trimmed)?;
-    let hours: f64 = captures.name("hours")?.as_str().parse().ok()?;
-    let minutes: f64 = captures.name("minutes")?.as_str().parse().ok()?;
-    let seconds: f64 = captures.name("seconds")?.as_str().parse().ok()?;
-    let total = hours * 3600.0 + minutes * 60.0 + seconds;
-    if total.is_finite() && (0.0..MAX_TIMESPAN_SECONDS).contains(&total) {
-        Some(total)
-    } else {
-        None
-    }
+    crate::ffmpeg_time::parse_time_seconds(text)
 }
 
 /// 计算 ETA 文本（VB ETA 分支：`最大剩余 = max(30 天, 总时长*100)`）。
@@ -707,4 +715,84 @@ fn convert_to_kb(value: u64, unit: &str) -> u64 {
         _ => 1,
     };
     value.saturating_mul(multiplier)
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    #[test]
+    fn offset_applies_to_time_and_progress_keys_but_not_duration() {
+        let mut parser = ProgressParser::with_offset(60.0);
+        parser.set_effective_total(61.0);
+        parser.progress_mut().stage = "视频分段 2".to_owned();
+
+        // 老式 stats 行 `time=`：当前时间 = 起点 60 + 解析 0.5 = 60.5。
+        assert!(parser.parse_line(
+            "frame=  1 fps=1 q=20.0 size=    8kB time=00:00:00.50 bitrate= 128.0kbits/s speed=1x"
+        ));
+        assert_eq!(parser.progress().current_seconds, 60.5);
+        assert!((parser.progress().percent - 60.5 / 61.0).abs() < 1e-9);
+        assert_eq!(parser.progress().total_seconds, 61.0);
+
+        // `out_time` 键值行同样加偏移。
+        assert!(parser.parse_line("out_time=00:00:00.75"));
+        assert_eq!(parser.progress().current_seconds, 60.75);
+
+        // `out_time_us`/`out_time_ms` 为微秒，同样加偏移。
+        assert!(parser.parse_line("out_time_us=500000"));
+        assert_eq!(parser.progress().current_seconds, 60.5);
+        assert!(parser.parse_line("out_time_ms=250000"));
+        assert_eq!(parser.progress().current_seconds, 60.25);
+
+        // `Duration:` 只作为总时长兜底，不加偏移；当前时间保持。
+        let before = parser.progress().current_seconds;
+        let mut fresh = ProgressParser::with_offset(30.0);
+        assert!(fresh.parse_line("  Duration: 00:02:00.00, start: 0.000000, bitrate: 1000 kb/s"));
+        assert_eq!(fresh.progress().total_seconds, 120.0);
+        assert_eq!(fresh.progress().current_seconds, 0.0);
+        assert_eq!(parser.progress().current_seconds, before);
+    }
+
+    #[test]
+    fn offset_speed_eta_uses_shifted_current_and_reset_keeps_offset() {
+        let mut parser = ProgressParser::with_offset(60.0);
+        parser.set_effective_total(120.0);
+
+        // speed=2x、当前 60+30=90 → 剩余 (120-90)/2=15s。
+        assert!(parser.parse_line(
+            "frame=  1 fps=1 q=20.0 size=    8kB time=00:00:30.00 bitrate= 128.0kbits/s speed=2x"
+        ));
+        assert_eq!(parser.progress().current_seconds, 90.0);
+        assert_eq!(parser.progress().percent, 0.75);
+        assert_eq!(parser.progress().eta_text, "15s");
+
+        // reset 保留 offset（合并阶段由引擎显式设为 0）。
+        parser.reset();
+        assert_eq!(parser.offset_seconds(), 60.0);
+        parser.set_effective_total(120.0);
+        assert!(parser.parse_line(
+            "frame=  1 fps=1 q=20.0 size=    8kB time=00:00:10.00 bitrate= 128.0kbits/s speed=1x"
+        ));
+        assert_eq!(parser.progress().current_seconds, 70.0);
+        assert_eq!(parser.progress().eta_text, "50s");
+    }
+
+    #[test]
+    fn offset_defaults_to_zero_and_invalid_times_do_not_shift() {
+        let mut parser = ProgressParser::new();
+        assert_eq!(parser.offset_seconds(), 0.0);
+        parser.set_effective_total(10.0);
+        assert!(parser.parse_line(
+            "frame=  1 fps=1 q=20.0 size=    8kB time=00:00:02.00 bitrate= 128.0kbits/s speed=1x"
+        ));
+        assert_eq!(parser.progress().current_seconds, 2.0);
+        let mut parser = ProgressParser::with_offset(60.0);
+        assert!(parser.parse_line("out_time=N/A"));
+        assert_eq!(parser.progress().current_seconds, 0.0);
+        assert!(parser.parse_line("out_time_us=bogus"));
+        assert_eq!(parser.progress().current_seconds, 0.0);
+        parser.set_offset(f64::NAN);
+        assert_eq!(parser.offset_seconds(), 0.0);
+    }
 }

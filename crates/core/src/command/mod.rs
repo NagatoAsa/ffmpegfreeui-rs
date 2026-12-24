@@ -18,6 +18,7 @@ pub mod frameserver;
 pub mod graph;
 pub mod naming;
 pub mod output;
+pub mod segment;
 
 pub use crate::preset::CommandStage;
 pub use benchmark::generate_benchmark_stage;
@@ -28,7 +29,9 @@ use crate::command::args::{Placeholders, tokenize_windows};
 use crate::command::encoders::{audio_codec_args, decode_args, second_pass_args, video_codec_args};
 use crate::command::extras::build_extras;
 use crate::command::filters::format_seconds;
-use crate::command::graph::{build_graph_with_io, output_container_suffix};
+use crate::command::graph::{
+    build_graph_with_io, build_merge_graph_with_io, output_container_suffix,
+};
 use crate::command::naming::without_extension_keep_separator;
 use crate::encoder::container::capabilities;
 use crate::encoder::{find_audio_encoder, find_video_encoder};
@@ -122,6 +125,11 @@ pub fn generate_plan(
     )
 }
 
+/// 入点或出点去除空白后是否非空（空剪辑区间不需要总时长，也不插 FFprobe 阶段）。
+fn has_clip_range(preset: &PresetV6) -> bool {
+    !preset.clip_start.trim().is_empty() || !preset.clip_end.trim().is_empty()
+}
+
 /// 生成阶段化命令计划（可覆盖视频 only / 单阶段 / 输入格式等特殊场景行为）。
 pub fn generate_plan_with_options(
     preset: &PresetV6,
@@ -151,10 +159,12 @@ pub fn generate_plan_with_options(
         return CommandPlan { stages };
     }
 
-    let needs_duration = matches!(
-        working.clip_method,
-        EditMethod::CutBothEnds | EditMethod::RemoveMiddle
-    ) && duration_text.trim().is_empty();
+    let needs_duration = has_clip_range(&working)
+        && matches!(
+            working.clip_method,
+            EditMethod::CutBothEnds | EditMethod::RemoveMiddle
+        )
+        && duration_text.trim().is_empty();
     if needs_duration && !options.force_single_stage {
         stages.push(generate_stage(
             &working,
@@ -287,10 +297,75 @@ fn generate_stage(
     stage: CommandStage,
     options: &GenerateOptions,
 ) -> GeneratedStage {
+    generate_stage_internal(
+        preset,
+        input_file,
+        output_file,
+        duration_text,
+        script_suffix,
+        stage,
+        &StageGenerationOptions {
+            options,
+            merge_concat_manifest: None,
+        },
+    )
+}
+
+/// 单阶段生成的附加选项（普通阶段默认无合并；基准测试/分段合并只覆盖必要项）。
+struct StageGenerationOptions<'a> {
+    options: &'a GenerateOptions,
+    merge_concat_manifest: Option<&'a str>,
+}
+
+/// 生成合并分段阶段。
+///
+/// 单阶段普通单次：主输入仍为原片（输入 0），追加的 concat 输入位于附加输入之后，
+/// 视频来自合并输入并固定 `-c:v:0 copy`，视频滤镜链清空；音频/字幕/章节/元数据/附件
+/// 仍按原片输入 0 与既有逻辑处理；不插入时长探测/二压，输出固定正常写入。
+pub(crate) fn generate_merge_stage(
+    preset: &PresetV6,
+    input: &Path,
+    output: &Path,
+    concat_manifest: &Path,
+    script_suffix: &str,
+) -> GeneratedStage {
+    let mut working = preset.clone();
+    normalize(&mut working);
+    let input_text = input.to_string_lossy().into_owned();
+    let output_text = output.to_string_lossy().into_owned();
+    let concat_text = concat_manifest.to_string_lossy().into_owned();
+    let default_options = GenerateOptions::default();
+    generate_stage_internal(
+        &working,
+        &input_text,
+        &output_text,
+        "",
+        script_suffix,
+        CommandStage::NormalSingle,
+        &StageGenerationOptions {
+            options: &default_options,
+            merge_concat_manifest: Some(&concat_text),
+        },
+    )
+}
+
+fn generate_stage_internal(
+    preset: &PresetV6,
+    input_file: &str,
+    output_file: &str,
+    duration_text: &str,
+    script_suffix: &str,
+    stage: CommandStage,
+    stage_options: &StageGenerationOptions<'_>,
+) -> GeneratedStage {
+    let options = stage_options.options;
+    let merge_concat_manifest = stage_options.merge_concat_manifest;
+    let merge_concat = merge_concat_manifest.is_some();
     if stage == CommandStage::ProbeDuration {
         return probe_duration_command(Path::new(input_file));
     }
-    if !preset.custom_full_command.trim().is_empty() {
+    // 合并分段防御：完全自己写被冲突检查排除，但仍不短路合并阶段。
+    if !merge_concat && !preset.custom_full_command.trim().is_empty() {
         let placeholders = Placeholders {
             input: input_file,
             output: output_file,
@@ -340,54 +415,133 @@ fn generate_stage(
         }
     }
 
-    let clip = generate_clip_parameters(preset, stage, duration_text);
+    let clip = if merge_concat {
+        // 合并阶段防御：剪辑区间被冲突检查排除，不生成剪辑/探测参数。
+        ClipParameters {
+            input_before: String::new(),
+            output_before: String::new(),
+            needs_duration: false,
+        }
+    } else {
+        generate_clip_parameters(preset, stage, duration_text)
+    };
     let mut leading: Vec<String> = Vec::new();
     let mut input_before: Vec<String> = Vec::new();
     let mut input_after: Vec<String> = Vec::new();
-    let mut extra_inputs: Vec<String> = Vec::new();
     let mut output_before: Vec<String> = Vec::new();
     let mut output_after: Vec<String> = Vec::new();
 
-    push_clean(
-        &mut leading,
-        &placeholders.apply(&preset.custom_leading_params),
-    );
-    push_clean(
-        &mut input_after,
-        &placeholders.apply(&preset.custom_before_input_params),
-    );
-    push_clean(
-        &mut output_after,
-        &placeholders.apply(&preset.custom_trailing_params),
-    );
+    // 合并分段防御：指定位置参数被冲突检查排除，合并阶段不写入。
+    if !merge_concat {
+        push_clean(
+            &mut leading,
+            &placeholders.apply(&preset.custom_leading_params),
+        );
+        push_clean(
+            &mut input_after,
+            &placeholders.apply(&preset.custom_before_input_params),
+        );
+        push_clean(
+            &mut output_after,
+            &placeholders.apply(&preset.custom_trailing_params),
+        );
+    }
     push_clean(&mut input_before, &clip.input_before);
     push_clean(&mut input_before, &decode_args(preset).join(" "));
-    let main_input = generate_main_input(
-        preset,
-        input_file,
-        script_suffix,
-        options.input_format.as_deref(),
-    );
+    let main_input = if merge_concat {
+        // 原片固定为输入 0；合并阶段不使用帧服务器脚本。
+        vec!["-i".to_owned(), quote_value(input_file)]
+    } else {
+        generate_main_input(
+            preset,
+            input_file,
+            script_suffix,
+            options.input_format.as_deref(),
+        )
+    };
     let video_only = stage == CommandStage::TwoPassFirst || options.video_only;
 
-    let graph = build_graph_with_io(preset, video_only, input_file, output_file, false);
+    let graph = if merge_concat {
+        build_merge_graph_with_io(preset, input_file, output_file, false)
+    } else {
+        build_graph_with_io(preset, video_only, input_file, output_file, false)
+    };
+
+    // 附加输入/映射先于输出桶构建：concat 索引决定 `<分段输入>` 替换值。
+    let mut map_args: Vec<String> = graph.map_args.clone();
+    let mut extra_inputs: Vec<String> = Vec::new();
+    let mut default_map_args: Vec<String> = Vec::new();
+    let mut extras: Option<crate::command::extras::ExtraFragments> = None;
+    if !video_only {
+        let mut built = build_extras(
+            preset,
+            input_file,
+            output_file,
+            graph.counts.video,
+            graph.counts.subtitle,
+        );
+        if !merge_concat && built.explicit_map && graph.map_args.is_empty() {
+            let suffix = output_container_suffix(preset, output_file);
+            let caps = capabilities(&suffix);
+            let resolved_video = find_video_encoder(&preset.video_encoder_codec);
+            let video_encoder = resolved_video.data();
+            let audio_encoder = find_audio_encoder(&preset.audio_encoder_id);
+            let add_video = !video_encoder.is_disabled && caps.default_map_main_video;
+            let add_audio =
+                !audio_encoder.is_some_and(|data| data.is_disabled) && caps.default_map_main_audio;
+            if add_video {
+                default_map_args.push("-map 0:v:0?".to_owned());
+            }
+            if add_audio {
+                default_map_args.push("-map 0:a:0?".to_owned());
+            }
+            if built.cover_count > 0 {
+                built.renumber_cover_video_streams(if add_video { 1 } else { 0 });
+            }
+            if built.autosub_count > 0 {
+                built.renumber_autosub_streams(0);
+            }
+        }
+        extra_inputs.extend(built.extra_inputs.clone());
+        if let Some(manifest) = merge_concat_manifest {
+            // 3FUI：原片固定输入 0，附加输入索引不变；concat 追加在附加输入之后。
+            let concat_index = 1 + extra_inputs
+                .iter()
+                .filter(|entry| entry.as_str() == "-i")
+                .count() as i32;
+            extra_inputs.push("-f concat -safe 0 -i".to_owned());
+            extra_inputs.push(quote_value(manifest));
+            let replacement = concat_index.to_string();
+            map_args = map_args
+                .into_iter()
+                .map(|entry| entry.replace("<分段输入>", &replacement))
+                .collect();
+        }
+        extras = Some(built);
+    }
+
     push_clean(&mut output_before, &clip.output_before);
     if !graph.graph.is_empty() {
         output_before.push(format!("-filter_complex {}", quote_value(&graph.graph)));
     }
-    push_clean(&mut output_before, &graph.map_args.join(" "));
+    push_clean(&mut output_before, &map_args.join(" "));
     push_clean(&mut output_before, &graph.output_filter_args.join(" "));
 
     let mut encoding: Vec<String> = Vec::new();
-    encoding.extend(video_codec_args(
-        preset,
-        &graph.video_selectors,
-        graph.requests.video,
-        graph.from_filter.video,
-        stage,
-    ));
-    if !preset.custom_video_params.trim().is_empty() {
-        encoding.push(placeholders.apply(&preset.custom_video_params));
+    if merge_concat {
+        // 合并阶段视频固定复制；跳过视频编码器/附加参数/自定义视频参数/二压。
+        encoding.push("-c:v:0 copy".to_owned());
+    } else {
+        encoding.extend(video_codec_args(
+            preset,
+            &graph.video_selectors,
+            graph.requests.video,
+            graph.from_filter.video,
+            stage,
+        ));
+        if !preset.custom_video_params.trim().is_empty() {
+            encoding.push(placeholders.apply(&preset.custom_video_params));
+        }
     }
     if !video_only {
         encoding.extend(audio_codec_args(
@@ -400,64 +554,41 @@ fn generate_stage(
     if !preset.custom_audio_params.trim().is_empty() {
         encoding.push(placeholders.apply(&preset.custom_audio_params));
     }
-    encoding.extend(second_pass_args(
-        preset,
-        Path::new(input_file),
-        Path::new(output_file),
-        stage,
-    ));
+    if !merge_concat {
+        encoding.extend(second_pass_args(
+            preset,
+            Path::new(input_file),
+            Path::new(output_file),
+            stage,
+        ));
+    }
     push_clean(&mut output_before, &encoding.join(" "));
     if video_only {
         output_before.push("-an".to_owned());
     }
 
-    if !video_only {
-        let mut extras = build_extras(
-            preset,
-            input_file,
-            output_file,
-            graph.counts.video,
-            graph.counts.subtitle,
-        );
-        if extras.explicit_map && graph.map_args.is_empty() {
-            let suffix = output_container_suffix(preset, output_file);
-            let caps = capabilities(&suffix);
-            let resolved_video = find_video_encoder(&preset.video_encoder_codec);
-            let video_encoder = resolved_video.data();
-            let audio_encoder = find_audio_encoder(&preset.audio_encoder_id);
-            let add_video = !video_encoder.is_disabled && caps.default_map_main_video;
-            let add_audio =
-                !audio_encoder.is_some_and(|data| data.is_disabled) && caps.default_map_main_audio;
-            if add_video {
-                output_before.push("-map 0:v:0?".to_owned());
-            }
-            if add_audio {
-                output_before.push("-map 0:a:0?".to_owned());
-            }
-            if extras.cover_count > 0 {
-                extras.renumber_cover_video_streams(if add_video { 1 } else { 0 });
-            }
-            if extras.autosub_count > 0 {
-                extras.renumber_autosub_streams(0);
-            }
-        }
-        extra_inputs.extend(extras.extra_inputs);
+    // 默认主映射位于编码参数之后、附加片段之前（既有行为）。
+    output_before.extend(default_map_args);
+    if let Some(extras) = extras {
         output_before.extend(extras.output_args);
     }
     // 3FUI `预设命令行核心_v6.vb:192-195`：非丢弃输出、勾选 MP4 索引前置且容器为 `.mp4`
     // 时在「输出前」桶追加 `-movflags +faststart`（位于附加片段之后、之后参数之前）。
-    let discard_output = stage == CommandStage::TwoPassFirst
-        || preset.output_file_param_usage == OutputFileParamUsage::DeclareDiscardOutput;
+    let discard_output = !merge_concat
+        && (stage == CommandStage::TwoPassFirst
+            || preset.output_file_param_usage == OutputFileParamUsage::DeclareDiscardOutput);
     if !discard_output
         && preset.output_mp4_faststart
         && preset.output_container.trim().to_lowercase() == ".mp4"
     {
         output_before.push("-movflags +faststart".to_owned());
     }
-    push_clean(
-        &mut output_before,
-        &placeholders.apply(&preset.custom_after_params),
-    );
+    if !merge_concat {
+        push_clean(
+            &mut output_before,
+            &placeholders.apply(&preset.custom_after_params),
+        );
+    }
 
     // 输出目标三态。
     let mut command: Vec<String> = Vec::new();
@@ -493,7 +624,7 @@ fn generate_stage(
         // 3FUI 写 `-f null NUL`；Unix 用 `-f null -`。
         command.push("-f null".to_owned());
         command.push("-".to_owned());
-    } else if preset.output_file_param_usage != OutputFileParamUsage::NoAttach {
+    } else if merge_concat || preset.output_file_param_usage != OutputFileParamUsage::NoAttach {
         command.push(quote_value(output_file));
     }
     command.extend(
@@ -512,7 +643,7 @@ fn generate_stage(
         argv: tokenize_windows(&display).unwrap_or_default(),
         display,
         filter_graph: graph.graph,
-        map_args: graph.map_args.join(" "),
+        map_args: map_args.join(" "),
         output_filter_args: graph.output_filter_args.join(" "),
         needs_duration: clip.needs_duration,
         note,
@@ -676,27 +807,30 @@ fn regular_clip(start: &str, end: &str) -> String {
     parts.join(" ")
 }
 
-/// 3FUI `生成掐头去尾参数`。
-fn cut_both_ends(start: &str, end: &str, _duration_text: &str) -> String {
+/// 3FUI `生成掐头去尾参数`：出点可解析时按媒体总时长封顶，再按入点计算 `-t`。
+fn cut_both_ends(start: &str, end: &str, duration_text: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !start.is_empty() {
         parts.push(format!("-ss {start}"));
     }
-    let start_seconds = crate::command::filters::parse_time_seconds_public(start);
-    if !end.is_empty() {
-        if let Some(end_seconds) = crate::command::filters::parse_time_seconds_public(end) {
-            if let Some(start_seconds) = start_seconds {
-                parts.push(format!(
-                    "-t {}",
-                    format_seconds((end_seconds - start_seconds).max(0.0))
-                ));
-            } else {
-                parts.push(format!("-t {}", format_seconds(end_seconds.max(0.0))));
-            }
-        } else {
-            parts.push(format!("-t {end}"));
-        }
+    if end.is_empty() {
+        return parts.join(" ");
     }
+    let Some(mut end_seconds) = crate::command::filters::parse_time_seconds_public(end) else {
+        parts.push(format!("-t {end}"));
+        return parts.join(" ");
+    };
+    if let Some(duration) = crate::command::filters::parse_time_seconds_public(duration_text)
+        && duration > 0.0
+    {
+        end_seconds = end_seconds.min(duration);
+    }
+    let start_seconds = crate::command::filters::parse_time_seconds_public(start);
+    let output_duration = match start_seconds {
+        Some(start_seconds) => (end_seconds - start_seconds).max(0.0),
+        None => end_seconds.max(0.0),
+    };
+    parts.push(format!("-t {}", format_seconds(output_duration)));
     parts.join(" ")
 }
 
@@ -708,6 +842,22 @@ mod tests {
 
     fn path(value: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(value)
+    }
+
+    fn cut_both_ends_display(start: &str, end: &str, duration: Option<f64>) -> String {
+        let mut preset = PresetV6::default();
+        preset.video_encoder_codec = "libx264".to_owned();
+        preset.clip_method = EditMethod::CutBothEnds;
+        preset.clip_start = start.to_owned();
+        preset.clip_end = end.to_owned();
+        let plan = generate_plan(
+            &preset,
+            &path("/videos/in.mp4"),
+            &path("/outputs/out.mkv"),
+            duration,
+            "",
+        );
+        plan.stages.last().expect("应生成阶段").display.clone()
     }
 
     #[test]
@@ -825,6 +975,149 @@ mod tests {
         );
         assert_eq!(plan.len(), 1);
         assert_eq!(plan.stages[0].stage, CommandStage::NormalSingle);
+    }
+
+    #[test]
+    fn trim_out_is_clamped_to_media_duration() {
+        // 裸数字按秒：10/20 → -t 10。
+        let display = cut_both_ends_display("10", "20", Some(100.0));
+        assert!(display.contains("-ss 10 -t 10"), "{display}");
+
+        // mm:ss 语义：1:30=90 秒、2:00=120 秒。
+        let display = cut_both_ends_display("1:30", "2:00", Some(120.0));
+        assert!(display.contains("-ss 1:30 -t 30"), "{display}");
+
+        // 出点超过媒体总时长：总时长 2、入 0.5、出 10 → -t 1.5。
+        let display = cut_both_ends_display("0.5", "10", Some(2.0));
+        assert!(display.contains("-ss 0.5"), "{display}");
+        assert!(display.contains("-t 1.5"), "{display}");
+        assert!(!display.contains("-t 9.5"), "{display}");
+
+        // 总时长 100、入 10、出 200 → 出点封顶 100，-t 90。
+        let display = cut_both_ends_display("10", "200", Some(100.0));
+        assert!(display.contains("-t 90"), "{display}");
+
+        // 出点非法（1:60）时不解析、原样传递。
+        let display = cut_both_ends_display("10", "1:60", Some(100.0));
+        assert!(display.contains("-t 1:60"), "{display}");
+
+        // 入点非法（-5）时按仅出点计算，入点原样传给 -ss。
+        let display = cut_both_ends_display("-5", "10", Some(100.0));
+        assert!(display.contains("-ss -5"), "{display}");
+        assert!(display.contains("-t 10"), "{display}");
+    }
+
+    #[test]
+    fn empty_clip_range_does_not_add_probe_stage() {
+        for method in [EditMethod::CutBothEnds, EditMethod::RemoveMiddle] {
+            for (start, end) in [("", ""), ("  ", "\t")] {
+                let mut preset = PresetV6::default();
+                preset.video_encoder_codec = "libx264".to_owned();
+                preset.clip_method = method;
+                preset.clip_start = start.to_owned();
+                preset.clip_end = end.to_owned();
+                let plan = generate_plan(
+                    &preset,
+                    &path("/videos/in.mp4"),
+                    &path("/outputs/out.mkv"),
+                    None,
+                    "",
+                );
+                assert_eq!(plan.len(), 1, "{method:?} {start:?} {end:?}");
+                assert_eq!(plan.stages[0].stage, CommandStage::NormalSingle);
+                assert_eq!(plan.stages[0].program, ProcessProgram::Ffmpeg);
+                assert!(
+                    !plan
+                        .stages
+                        .iter()
+                        .any(|stage| stage.program == ProcessProgram::Ffprobe),
+                    "空剪辑区间不应插入 FFprobe 阶段"
+                );
+            }
+
+            // 任一端非空且总时长未知 → 仍插入 FFprobe 阶段。
+            let mut preset = PresetV6::default();
+            preset.video_encoder_codec = "libx264".to_owned();
+            preset.clip_method = method;
+            preset.clip_start = "10".to_owned();
+            let plan = generate_plan(
+                &preset,
+                &path("/videos/in.mp4"),
+                &path("/outputs/out.mkv"),
+                None,
+                "",
+            );
+            assert_eq!(plan.len(), 2, "{method:?}");
+            assert_eq!(plan.stages[0].stage, CommandStage::ProbeDuration);
+            assert_eq!(plan.stages[0].program, ProcessProgram::Ffprobe);
+
+            // 总时长已知 → 不需要探测。
+            let plan = generate_plan(
+                &preset,
+                &path("/videos/in.mp4"),
+                &path("/outputs/out.mkv"),
+                Some(100.0),
+                "",
+            );
+            assert_eq!(plan.len(), 1, "{method:?}");
+            assert_eq!(plan.stages[0].stage, CommandStage::NormalSingle);
+        }
+    }
+
+    #[test]
+    fn decode_back_uses_seconds() {
+        let mut preset = PresetV6::default();
+        preset.video_encoder_codec = "libx264".to_owned();
+        preset.clip_method = EditMethod::PreciseSeek;
+
+        // 1:30=90 秒、向前解码 20 秒、出点 2:00=120 秒：
+        // 输入前 seek 90-20=70；输出前 -ss 20、-to 120-70=50。
+        preset.clip_start = "1:30".to_owned();
+        preset.clip_decode_seconds = "20".to_owned();
+        preset.clip_end = "2:00".to_owned();
+        let plan = generate_plan(
+            &preset,
+            &path("/videos/in.mp4"),
+            &path("/outputs/out.mkv"),
+            Some(120.0),
+            "",
+        );
+        assert_eq!(plan.len(), 1);
+        let display = &plan.stages[0].display;
+        assert!(display.contains("-ss 70"), "{display}");
+        assert!(display.contains("-ss 20 -to 50"), "{display}");
+
+        // 裸数字也按秒：10/5/20 → 输入 seek 5、输出 -ss 5 -to 15。
+        preset.clip_start = "10".to_owned();
+        preset.clip_decode_seconds = "5".to_owned();
+        preset.clip_end = "20".to_owned();
+        let plan = generate_plan(
+            &preset,
+            &path("/videos/in.mp4"),
+            &path("/outputs/out.mkv"),
+            Some(100.0),
+            "",
+        );
+        let display = &plan.stages[0].display;
+        assert!(display.contains("-ss 5"), "{display}");
+        assert!(display.contains("-ss 5 -to 15"), "{display}");
+
+        // 向前解码秒数为 0 或非法 → 退回普通剪辑（原样 -ss/-to）。
+        for decode_back in ["0", "abc"] {
+            preset.clip_start = "1:30".to_owned();
+            preset.clip_decode_seconds = decode_back.to_owned();
+            preset.clip_end = "2:00".to_owned();
+            let plan = generate_plan(
+                &preset,
+                &path("/videos/in.mp4"),
+                &path("/outputs/out.mkv"),
+                Some(120.0),
+                "",
+            );
+            let display = &plan.stages[0].display;
+            assert!(display.contains("-ss 1:30 -to 2:00"), "{display}");
+            assert!(!display.contains("-ss 70"), "{display}");
+        }
     }
 
     #[test]
@@ -989,5 +1282,17 @@ mod tests {
         let text = display_plan(&plan, "ffmpeg", "ffprobe");
         assert!(text.contains("\n\n"), "{text}");
         assert!(text.starts_with("ffprobe -v error"), "{text}");
+
+        // 已有总时长时：无 ffprobe，直接按新语义生成 -ss 10 -t 10。
+        let plan = generate_plan(
+            &preset,
+            &path("/videos/in.mp4"),
+            &path("/outputs/out.mkv"),
+            Some(100.0),
+            "",
+        );
+        let text = display_plan(&plan, "ffmpeg", "ffprobe");
+        assert!(!text.contains("ffprobe"), "{text}");
+        assert!(text.contains("-ss 10 -t 10"), "{text}");
     }
 }

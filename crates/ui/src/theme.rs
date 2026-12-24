@@ -1,7 +1,8 @@
 //! 主题与视觉 token（`` §6、``）。
 //!
 //! 颜色全部来自两套**显式**调色板 [`DARK`]/[`LIGHT`]（169 项 3FUI/LakeUI token
-//! + 9 项修复槽位 `queue_status_*`/`window_border*`/`gauge_track`）。
+//! + 9 项修复槽位 `queue_status_*`/`window_border*`/`gauge_track`
+//! + 4 项总览语义 token `overview_*`）。
 //!
 //! 不在运行时把深色“转浅”。[`Theme`] 只持有 `&'static Palette` + 共享几何/字体/动画，
 //! 页面与控件按语义槽位取色，不硬编码颜色。
@@ -12,8 +13,15 @@
 
 use eframe::egui;
 
+/// 滚动条与滚动内容之间的统一逻辑间距（逻辑点）。
+///
+/// 唯一来源：由 [`Theme::apply_to_style`] 写入 `spacing.scroll.bar_inner_margin`，
+/// 所有 `ScrollArea`/`TableBuilder`/虚拟化滚动区继承同一值；页面不得再覆盖
+/// `ScrollStyle` 或额外添加右侧留白来模拟滚动条间距。
+pub const SCROLLBAR_CONTENT_MARGIN: f32 = 8.0;
+
 /// 语义调色板：深/浅两套**显式**颜色 token（Palette token 表 169 项
-/// + 9 项修复槽位 + 10 项交互叠层）。
+/// + 9 项修复槽位 + 10 项交互叠层 + 4 项总览语义 token `overview_*`）。
 ///
 /// 设计原则：不在运行时把深色“转浅”（3FUI 的 `转换为浅色()` 只用于迁移），
 /// 而是两套静态调色板；页面/控件只按语义槽位取色。`ca` 为 unmultiplied 常量构造。
@@ -334,6 +342,14 @@ pub struct Palette {
     pub log_option: egui::Color32,
     /// `log_progress`。
     pub log_progress: egui::Color32,
+    /// `overview_video`：参数总览视频区段名称前缀色（对 `list_surface` ≥ 4.5:1）。
+    pub overview_video: egui::Color32,
+    /// `overview_audio`：参数总览音频区段名称前缀色（对 `list_surface` ≥ 4.5:1）。
+    pub overview_audio: egui::Color32,
+    /// `overview_other`：参数总览其它/未设定区段名称前缀色（对 `list_surface` ≥ 4.5:1）。
+    pub overview_other: egui::Color32,
+    /// `overview_warning`：参数总览警告整行色（独立于 `error`，对 `list_surface` ≥ 4.5:1）。
+    pub overview_warning: egui::Color32,
     /// `accent`。
     pub accent: egui::Color32,
     /// `accent_hover`。
@@ -622,6 +638,10 @@ pub static DARK: Palette = Palette {
     log_path: c(198, 199, 205),
     log_option: c(176, 158, 225),
     log_progress: c(140, 201, 236),
+    overview_video: c(140, 201, 236),
+    overview_audio: c(142, 205, 156),
+    overview_other: c(196, 159, 220),
+    overview_warning: c(236, 128, 128),
     accent: c(30, 144, 255),
     accent_hover: c(30, 115, 200),
     accent_pressed: c(0, 75, 155),
@@ -841,6 +861,10 @@ pub static LIGHT: Palette = Palette {
     log_path: c(75, 85, 93),
     log_option: c(96, 64, 153),
     log_progress: c(0, 90, 168),
+    overview_video: c(0, 90, 168),
+    overview_audio: c(0, 97, 55),
+    overview_other: c(113, 54, 143),
+    overview_warning: c(158, 64, 64),
     accent: c(0, 95, 184),
     accent_hover: c(30, 115, 200),
     accent_pressed: c(0, 75, 155),
@@ -1299,6 +1323,10 @@ impl Theme {
     /// - 同时把主题写入 egui Context 的临时数据，页面/控件可用 [`current`] 读取。
     pub fn apply(&self, ctx: &egui::Context, scale: f32) {
         let scale = sanitize_scale(scale);
+        // 缩放不变量：关闭 egui 自带的 Cmd/Ctrl + ±/0 键盘缩放，避免绕过设置与窗口缩放
+        // 协调器（缩放只经设置滑块提交 → state.scale → Theme::apply）。每次应用主题都恢复
+        // 该不变量，防止运行时被其它代码重新打开。
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         if (ctx.zoom_factor() - scale).abs() > f32::EPSILON {
             ctx.set_zoom_factor(scale);
         }
@@ -1366,7 +1394,7 @@ impl Theme {
         spacing.scroll = egui::style::ScrollStyle::solid();
         spacing.scroll.bar_width = self.scrollbar_width;
         spacing.scroll.handle_min_length = self.scrollbar_min_thumb;
-        spacing.scroll.bar_inner_margin = 2.0;
+        spacing.scroll.bar_inner_margin = SCROLLBAR_CONTENT_MARGIN;
         spacing.scroll.bar_outer_margin = 0.0;
 
         style.interaction.tooltip_delay = self.tooltip_delay;
@@ -2240,9 +2268,46 @@ mod tests {
         assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::ZERO);
         assert!((style.interaction.tooltip_delay - 0.25).abs() < f32::EPSILON);
         assert_eq!(style.spacing.scroll.bar_width, 8.0);
+        assert_eq!(
+            style.spacing.scroll.bar_inner_margin,
+            SCROLLBAR_CONTENT_MARGIN
+        );
         assert_eq!(style.spacing.icon_width, 22.0);
         assert_eq!(style.visuals.panel_fill, egui::Color32::WHITE);
         assert_eq!(style.visuals.window_fill, theme.dropdown_bg);
+    }
+
+    #[test]
+    fn scroll_bars_inherit_the_shared_content_margin_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut style = egui::Style::default();
+            theme.apply_to_style(&mut style);
+            assert_eq!(
+                style.spacing.scroll.bar_inner_margin, SCROLLBAR_CONTENT_MARGIN,
+                "主题必须写入全局滚动条内容间距"
+            );
+            assert_eq!(style.spacing.scroll.bar_outer_margin, 0.0);
+            assert_eq!(style.spacing.scroll.bar_width, theme.scrollbar_width);
+            assert!(
+                (style.spacing.scroll.allocated_width()
+                    - (theme.scrollbar_width + SCROLLBAR_CONTENT_MARGIN))
+                    .abs()
+                    < f32::EPSILON,
+                "滚动条总占宽应为 bar_width + 统一内容间距"
+            );
+        }
+
+        // 上下文应用（深/浅两套 Style）也必须继承同一间距，不能有任何回落默认值。
+        let ctx = egui::Context::default();
+        Theme::dark().apply(&ctx, 1.0);
+        for preference in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(preference);
+            assert_eq!(
+                style.spacing.scroll.bar_inner_margin, SCROLLBAR_CONTENT_MARGIN,
+                "{preference:?} 样式未继承全局滚动条内容间距"
+            );
+            assert_eq!(style.spacing.scroll.bar_outer_margin, 0.0);
+        }
     }
 
     #[test]
@@ -2288,6 +2353,66 @@ mod tests {
         assert_eq!(sanitize_scale(0.5), 0.75);
         assert_eq!(sanitize_scale(3.0), 2.0);
         assert_eq!(sanitize_scale(1.25), 1.25);
+    }
+
+    #[test]
+    fn keyboard_zoom_disabled() {
+        let ctx = egui::Context::default();
+        assert!(
+            ctx.options(|options| options.zoom_with_keyboard),
+            "egui 默认开启键盘缩放（前置条件）"
+        );
+        Theme::dark().apply(&ctx, 1.25);
+        assert!(
+            !ctx.options(|options| options.zoom_with_keyboard),
+            "Theme::apply 必须关闭 zoom_with_keyboard 不变量"
+        );
+        // 模拟 Cmd/Ctrl + =（浏览器式放大）：zoom 不得被 egui 自带处理器改写。
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Equals,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.label("键盘缩放不变量");
+        });
+        output.textures_delta.clear();
+        assert!(
+            (ctx.zoom_factor() - 1.25).abs() < f32::EPSILON,
+            "Ctrl/Cmd + = 不得改变 zoom：{}",
+            ctx.zoom_factor()
+        );
+        // Ctrl/Cmd + - 与 Ctrl/Cmd + 0 同理。
+        for key in [egui::Key::Minus, egui::Key::Num0] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.label("键盘缩放不变量");
+            });
+            output.textures_delta.clear();
+            assert!(
+                (ctx.zoom_factor() - 1.25).abs() < f32::EPSILON,
+                "{key:?} 不得改变 zoom：{}",
+                ctx.zoom_factor()
+            );
+        }
+        // 其他人重新打开选项后，再次应用主题会恢复关闭状态（不变量持续保持）。
+        ctx.options_mut(|options| options.zoom_with_keyboard = true);
+        Theme::dark().apply(&ctx, 1.25);
+        assert!(!ctx.options(|options| options.zoom_with_keyboard));
     }
 
     /// sRGB 相对亮度（WCAG 2.x）。
@@ -2353,6 +2478,51 @@ mod tests {
         assert_eq!(
             theme.table_row_selected,
             egui::Color32::from_rgb(0xD6, 0xDE, 0xE6)
+        );
+    }
+
+    #[test]
+    fn theme_overview_tokens_contrast_light_and_dark() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        // 深/浅总览四 token 数值（项目自选，不照抄上游 RGB）。
+        assert_eq!(dark.overview_video, egui::Color32::from_rgb(140, 201, 236));
+        assert_eq!(dark.overview_audio, egui::Color32::from_rgb(142, 205, 156));
+        assert_eq!(dark.overview_other, egui::Color32::from_rgb(196, 159, 220));
+        assert_eq!(
+            dark.overview_warning,
+            egui::Color32::from_rgb(236, 128, 128)
+        );
+        assert_eq!(light.overview_video, egui::Color32::from_rgb(0, 90, 168));
+        assert_eq!(light.overview_audio, egui::Color32::from_rgb(0, 97, 55));
+        assert_eq!(light.overview_other, egui::Color32::from_rgb(113, 54, 143));
+        assert_eq!(light.overview_warning, egui::Color32::from_rgb(158, 64, 64));
+        assert_eq!(dark.list_surface, egui::Color32::from_rgb(54, 54, 54));
+        assert_eq!(light.list_surface, egui::Color32::from_rgb(236, 243, 250));
+        for (name, theme) in [("dark", dark), ("light", light)] {
+            for (token, label) in [
+                (theme.overview_video, "overview_video"),
+                (theme.overview_audio, "overview_audio"),
+                (theme.overview_other, "overview_other"),
+                (theme.overview_warning, "overview_warning"),
+            ] {
+                let ratio = contrast_ratio(token, theme.list_surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} {label} 对 list_surface 对比度 {ratio:.2}:1 低于 WCAG AA 4.5:1"
+                );
+            }
+        }
+        // 总览警告不复用主题 error（深色 error 对 list_surface 仅约 3.87:1）。
+        assert_ne!(dark.overview_warning, dark.error);
+        // log_colors() 13 色顺序/值保持不变。
+        assert_eq!(dark.log_colors().len(), 13);
+        assert_eq!(dark.log_colors()[0], egui::Color32::from_rgb(224, 112, 112));
+        assert_eq!(dark.log_colors()[1], egui::Color32::from_rgb(215, 174, 101));
+        assert_eq!(dark.log_colors()[7], egui::Color32::from_rgb(124, 192, 190));
+        assert_eq!(
+            dark.log_colors()[11],
+            egui::Color32::from_rgb(176, 158, 225)
         );
     }
 

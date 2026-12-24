@@ -86,6 +86,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::probe::streams::{
     StreamKind, StreamSelectorData, format_stream_item, parse_ffprobe_stream_output,
@@ -671,6 +672,9 @@ pub fn apply_row_action(
 /// 选择器窗口状态（存放于 [`AppState`]）。
 #[derive(Debug, Default)]
 pub struct StreamSelectorState {
+    /// 当前选择器读取媒体流使用的 FFmpeg 功能（默认主要编码任务；
+    /// 混流等调用方显式传入对应功能）。
+    pub feature: FfmpegFeature,
     /// 窗口是否打开。
     pub open: bool,
     /// 当前读取的媒体文件（3FUI 不显示路径，仅用于拖放/重读）。
@@ -715,8 +719,27 @@ impl StreamSelectorState {
         audio_text: &str,
         subtitle_text: &str,
     ) {
+        self.open_with_for_feature(
+            FfmpegFeature::PrimaryEncode,
+            file_index,
+            video_text,
+            audio_text,
+            subtitle_text,
+        );
+    }
+
+    /// 按指定功能打开窗口（混流等工具显式传功能；默认媒体流选择器使用主要编码任务）。
+    pub fn open_with_for_feature(
+        &mut self,
+        feature: FfmpegFeature,
+        file_index: &str,
+        video_text: &str,
+        audio_text: &str,
+        subtitle_text: &str,
+    ) {
         self.cancel_probe();
         self.open = true;
+        self.feature = feature;
         self.file_path = None;
         self.probe = None;
         self.file_index = if file_index.is_empty() {
@@ -785,7 +808,7 @@ impl StreamSelectorState {
             notice(cmd_tx, "媒体流探测不可用：当前未连接工具运行器");
             return;
         };
-        match host.start_stream_probe(path) {
+        match host.start_stream_probe(self.feature, path) {
             Some(probe) => self.probe = Some(probe),
             None => {
                 self.probe = None;
@@ -987,7 +1010,7 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
                     ui.set_width(STREAM_SELECTOR_LIST_SIZE[0]);
-                    egui::ScrollArea::vertical()
+                    let selector_scroll = egui::ScrollArea::vertical()
                         .id_salt("ffmpegfreeui-rs-stream-selector-list")
                         .max_height(STREAM_SELECTOR_LIST_SIZE[1])
                         .auto_shrink([false, false])
@@ -995,6 +1018,12 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
                             ui.set_width(ui.available_width());
                             render_list(ui, &mut selector, &theme);
                         });
+                    crate::wheel::record_scroll_target(
+                        ui,
+                        &selector_scroll,
+                        crate::wheel::TargetKind::Rows,
+                        theme.table_row_height,
+                    );
                 });
 
             // 底部面板：打开文件 / 重置选择（左） + 确认选择（右）。
@@ -2198,6 +2227,22 @@ mod tests {
         assert!(!selector.open);
         assert!(probe.cancel_requested());
         assert_eq!(probe.snapshot(), StreamProbeSnapshot::Cancelled);
+    }
+
+    #[test]
+    fn bitrate_stream_selector_uses_primary() {
+        // 比特率可视化等未显式传功能的调用点：媒体流选择器默认使用主要编码任务。
+        let mut selector = StreamSelectorState::default();
+        assert_eq!(selector.feature, FfmpegFeature::PrimaryEncode);
+        selector.feature = FfmpegFeature::Mux;
+        selector.open_with("0", "", "", "");
+        assert_eq!(
+            selector.feature,
+            FfmpegFeature::PrimaryEncode,
+            "默认打开入口应回到主要编码任务"
+        );
+        selector.open_with_for_feature(FfmpegFeature::Mux, "0", "", "", "");
+        assert_eq!(selector.feature, FfmpegFeature::Mux);
     }
 
     #[test]

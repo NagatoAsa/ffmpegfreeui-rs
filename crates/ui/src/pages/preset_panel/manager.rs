@@ -20,9 +20,11 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
 use ffmpegfreeui_rs_core::preset::io::PresetStore;
+use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 
+use crate::components::overview::{OverviewSurface, OverviewViewConfig, show_document};
 use crate::events::UiCommand;
-use crate::pages::preset_panel::{PreviewLine, preset_command_preview, preset_overview_lines};
+use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines};
 use crate::state::{AppState, PresetListEntry, PresetSource};
 use crate::theme::Theme;
 use crate::widgets;
@@ -43,6 +45,8 @@ const WATER_NAME: &str = "这里显示选中的预设项名称，主用于显示
 /// 备注输入框水印。
 const WATER_NOTE: &str =
     "这里显示选中的预设项备注，备注会在鼠标移上时显示在侧边，如果有相同的名称则会显示一样的";
+/// 参数总览预览空态/无选择回退文本。
+const PREVIEW_EMPTY_TEXT: &str = "选择预设后显示参数总览";
 
 /// 行 B 名称输入框的最小宽度（再窄就无法辨认完整名称）。
 const NAME_ROW_MIN_WIDTH: f32 = 160.0;
@@ -50,18 +54,10 @@ const NAME_ROW_MIN_WIDTH: f32 = 160.0;
 const NAME_ROW_GAP: f32 = 16.0;
 /// 宽度预算的安全余量（文字 galley 的亚像素取整）。
 const NAME_ROW_SAFETY: f32 = 4.0;
-/// 预设管理滚动内容右侧安全留白（逻辑像素，给面板边界/滚动条槽留呼吸空间）。
-const MANAGER_RIGHT_INSET: f32 = 16.0;
-/// 极窄视口下保证仍有可读内容宽度的最小阈值；不足时自动收缩右留白。
-const MANAGER_MIN_READABLE_WIDTH: f32 = 160.0;
 /// 主区三栏间距（逻辑像素；水平布局已清零 item_spacing，不会重复叠加）。
 const MANAGER_COLUMN_GAP: f32 = 10.0;
 /// 三栏并排的最小栏宽；低于三栏最小总宽时回退为纵向堆叠。
 const MANAGER_MIN_COLUMN_WIDTH: f32 = 180.0;
-
-fn manager_right_inset(available_width: f32) -> f32 {
-    MANAGER_RIGHT_INSET.min((available_width - MANAGER_MIN_READABLE_WIDTH).max(0.0))
-}
 
 /// 3FUI `MCB_预设来源` 三项文案(Designer:418-420)。
 #[must_use]
@@ -202,6 +198,38 @@ fn button_width_for(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
     galley.size().x + padding * 2.0
 }
 
+/// 在折行工具条中放置一项：当前行剩余宽度不足（含前置显式间距）时先 `end_row`。
+///
+/// `add_enabled_ui`/`scope` 内的控件是子 `Ui`，不会触发 `horizontal_wrapped` 的自动折行，
+/// 而是被剩余窄宽度压成竖排文字并撑出右界；窄窗按实测/估算宽度显式折行。
+fn wrapped_row_item<R>(
+    ui: &mut egui::Ui,
+    gap_before: f32,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let left = ui.max_rect().left();
+    let right = ui.max_rect().right();
+    let cursor = ui.cursor().min.x;
+    let at_row_start = cursor <= left + 0.5;
+    if !at_row_start && right - cursor + 0.5 < gap_before + width {
+        ui.end_row();
+    } else if gap_before > 0.0 {
+        ui.add_space(gap_before);
+    }
+    add_contents(ui)
+}
+
+/// 复选框估算宽度（与 `widgets::param_checkbox` 的 size + gap + galley 同口径）。
+fn checkbox_width_for(ui: &egui::Ui, text: &str, theme: &Theme) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(theme.font_body),
+        theme.text,
+    );
+    theme.checkbox_size + widgets::CHECKBOX_TEXT_GAP + galley.size().x
+}
+
 /// 行 B 的「预设名称输入框 + 变更名称按钮」片段（同一行或独立一行复用）。
 fn preset_name_and_rename(
     ui: &mut egui::Ui,
@@ -266,8 +294,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     widgets::page_scroll(ui, "param-manager", |ui| {
         let viewport = ui.available_size();
-        let inset = manager_right_inset(viewport.x);
-        let content_width = (viewport.x - inset).max(1.0);
+        // 内容占满滚动区可用宽；与滚动条的间距由全局 `bar_inner_margin` 统一提供。
+        let content_width = viewport.x.max(1.0);
         ui.allocate_ui_with_layout(
             egui::vec2(content_width, viewport.y.max(1.0)),
             egui::Layout::top_down(egui::Align::Min),
@@ -286,6 +314,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             let builtin = state.preset_source == PresetSource::Builtin;
 
             // 行 A：来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板。
+            // 窄窗口下按剩余宽度整项折行（960×540@2.0 不越界）：`add_enabled_ui`
+            // 内的按钮是子 Ui，不会触发 egui 自动折行，必须显式 `end_row`。
             ui.horizontal_wrapped(|ui| {
                 let mut source = state.preset_source;
                 let sources = [
@@ -296,14 +326,16 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         source_label(PresetSource::Community),
                     ),
                 ];
-                let response = widgets::combo_enum_field(
-                    ui,
-                    "preset-source",
-                    &mut source,
-                    &sources,
-                    150.0,
-                    Some("选择预设来源：开发者内置只读；用户自定义可保存、覆盖与拖拽排序；从社区下载只读"),
-                );
+                let response = wrapped_row_item(ui, 0.0, 150.0, |ui| {
+                    widgets::combo_enum_field(
+                        ui,
+                        "preset-source",
+                        &mut source,
+                        &sources,
+                        150.0,
+                        Some("选择预设来源：开发者内置只读；用户自定义可保存、覆盖与拖拽排序；从社区下载只读"),
+                    )
+                });
                 if response.changed && source != state.preset_source {
                     state.preset_source = source;
                     state.preset_list_dirty = true;
@@ -313,12 +345,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     store_pending(ui, None);
                     clear_preview(ui);
                 }
-                ui.add_space(8.0);
 
                 // 保存新预设（永不覆盖，重名自动避让）。
-                let save_new = ui
-                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "保存新预设"))
-                    .inner;
+                let save_new_width = button_width_for(ui, "保存新预设", theme.font_button);
+                let save_new = wrapped_row_item(ui, 8.0, save_new_width, |ui| {
+                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "保存新预设"))
+                        .inner
+                });
                 let save_new = button_tooltip(
                     save_new,
                     "创建新的用户预设文件：重名自动追加 -2/-3…，绝不覆盖已有文件",
@@ -329,24 +362,28 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 }
 
                 // 额外保存输出位置（复选框语义：是否把输出目录/起始点/机器名写入预设）。
-                let extra = ui
-                    .add_enabled_ui(!builtin, |ui| {
+                let extra_width = checkbox_width_for(ui, "额外保存输出位置", &theme);
+                let extra = wrapped_row_item(ui, 0.0, extra_width, |ui| {
+                    ui.add_enabled_ui(!builtin, |ui| {
                         widgets::param_checkbox(
                             ui,
                             "额外保存输出位置",
                             &mut state.preset.extra_save_output_location,
                         )
                     })
-                    .inner;
+                    .inner
+                });
                 let _ = button_tooltip(
                     extra,
                     "把输出目录、保留子文件夹结构的起始点与计算机名一并写入预设",
                     "内置预设只读：切换到“用户自定义”后可修改",
                 );
 
-                let import = ui
-                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导入"))
-                    .inner;
+                let import_width = button_width_for(ui, "导入", theme.font_button);
+                let import = wrapped_row_item(ui, 0.0, import_width, |ui| {
+                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导入"))
+                        .inner
+                });
                 let import = button_tooltip(
                     import,
                     "从 3FUI 预设 JSON 导入到用户目录（同名自动追加序号，不覆盖）",
@@ -356,9 +393,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     import_preset(state, ui, &store);
                 }
 
-                let export = ui
-                    .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导出"))
-                    .inner;
+                let export_width = button_width_for(ui, "导出", theme.font_button);
+                let export = wrapped_row_item(ui, 0.0, export_width, |ui| {
+                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导出"))
+                        .inner
+                });
                 let export = button_tooltip(
                     export,
                     "把选中的用户/社区预设复制导出为 JSON 文件",
@@ -368,7 +407,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     export_preset(state, &store);
                 }
 
-                let reset = widgets::secondary_button(ui, "重置整个面板");
+                let reset_width = button_width_for(ui, "重置整个面板", theme.font_button);
+                let reset = wrapped_row_item(ui, 0.0, reset_width, |ui| {
+                    widgets::secondary_button(ui, "重置整个面板")
+                });
                 let reset = button_tooltip(
                     reset,
                     "把当前参数面板的全部参数页恢复默认值，并清空预设名称（重置前需确认）",
@@ -610,7 +652,7 @@ fn list_column(
             let list_height = (height - 92.0).max(180.0);
             let mut drag = ui.data(|data| data.get_temp::<DragState>(drag_id()));
             let mut drag_released = false;
-            egui::ScrollArea::vertical()
+            let preset_scroll = egui::ScrollArea::vertical()
                 .id_salt("preset-list")
                 .auto_shrink([false, false])
                 .max_height(list_height)
@@ -704,6 +746,12 @@ fn list_column(
                         }
                     }
                 });
+            crate::wheel::record_scroll_target(
+                ui,
+                &preset_scroll,
+                crate::wheel::TargetKind::Rows,
+                theme.item_height,
+            );
             ui.data_mut(|data| match drag {
                 Some(active) => {
                     data.insert_temp(drag_id(), active);
@@ -752,7 +800,7 @@ fn list_column(
         });
 }
 
-/// 参数总览只读预览栏。
+/// 参数总览只读预览栏：经共享 `components::overview` 渲染（类别着色、无行号、`surface=None`）。
 fn overview_preview_card(
     ui: &mut egui::Ui,
     preview: Option<&PresetPreview>,
@@ -765,29 +813,39 @@ fn overview_preview_card(
             ui.set_min_width(ui.available_width());
             ui.set_min_height((height - 20.0).max(160.0));
             widgets::param_group_title(ui, "参数总览");
-            let Some(preview) = preview else {
-                widgets::wrapped_label(
-                    ui,
-                    "选择预设后显示参数总览",
-                    theme.text_secondary,
-                    theme.font_small,
-                );
-                return;
-            };
-            if let Some(error) = &preview.error {
+            if let Some(error) = preview.and_then(|preview| preview.error.as_ref()) {
                 widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
                 return;
             }
-            egui::ScrollArea::vertical()
-                .id_salt("preset-overview-preview")
-                .auto_shrink([false, false])
-                .max_height((height - 74.0).max(140.0))
-                .show(ui, |ui| {
-                    for line in &preview.lines {
-                        let color = if line.danger { theme.error } else { theme.text };
-                        widgets::wrapped_label(ui, line.text.clone(), color, theme.font_small);
-                    }
-                });
+            let empty = OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT);
+            let document = preview.map_or(&empty, |preview| &preview.overview);
+            let view_height = (height - 74.0).max(140.0);
+            let view_width = ui.available_width().max(1.0);
+            let (view_rect, _) =
+                ui.allocate_exact_size(egui::vec2(view_width, view_height), egui::Sense::hover());
+            let mut view_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("preset-overview-preview-ui")
+                    .max_rect(view_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            view_ui.set_clip_rect(view_rect);
+            let _ = show_document(
+                &mut view_ui,
+                theme,
+                document,
+                "preset-overview-preview",
+                OverviewViewConfig {
+                    show_line_numbers: false,
+                    surface: OverviewSurface::None,
+                    padding: egui::Margin::ZERO,
+                    font: egui::FontId::proportional(theme.font_small),
+                    line_height: None,
+                    wrap: true,
+                    gutter_min_width: 29.0,
+                    gutter_gap: 10.0,
+                },
+            );
         });
 }
 
@@ -818,7 +876,9 @@ fn command_preview_card(
                 return;
             }
             let wrap_width = (ui.available_width() - 8.0).max(120.0);
-            egui::ScrollArea::vertical()
+            let preview_line_height =
+                ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(theme.font_mono)));
+            let preview_scroll = egui::ScrollArea::vertical()
                 .id_salt("preset-command-preview")
                 .auto_shrink([false, false])
                 .max_height((height - 74.0).max(140.0))
@@ -831,6 +891,12 @@ fn command_preview_card(
                     );
                     ui.add(egui::Label::new(job).selectable(true));
                 });
+            crate::wheel::record_scroll_target(
+                ui,
+                &preview_scroll,
+                crate::wheel::TargetKind::Text,
+                preview_line_height,
+            );
         });
 }
 
@@ -839,8 +905,8 @@ fn command_preview_card(
 struct PresetPreview {
     /// 预览对应的预设名（用于判断缓存是否仍匹配选中项）。
     name: String,
-    /// 参数总览行。
-    lines: Vec<PreviewLine>,
+    /// 参数总览文档（行 + 回退文本；类别/警告元数据来自 core）。
+    overview: OverviewDocument,
     /// 命令行预览。
     command: String,
     /// 读取失败原因（成功时为 `None`）。
@@ -887,13 +953,16 @@ fn build_preview(store: &PresetStore, name: &str, source: PresetSource) -> Prese
     match read_preset(store, name, source) {
         Ok(preset) => PresetPreview {
             name: name.to_owned(),
-            lines: preset_overview_lines(&preset),
+            overview: OverviewDocument::from_lines(
+                preset_overview_lines(&preset),
+                PREVIEW_EMPTY_TEXT,
+            ),
             command: preset_command_preview(&preset),
             error: None,
         },
         Err(error) => PresetPreview {
             name: name.to_owned(),
-            lines: Vec::new(),
+            overview: OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT),
             command: String::new(),
             error: Some(format!("读取失败：{error}")),
         },
@@ -904,7 +973,10 @@ fn build_preview(store: &PresetStore, name: &str, source: PresetSource) -> Prese
 fn preview_from_current(state: &AppState, name: &str) -> PresetPreview {
     PresetPreview {
         name: name.to_owned(),
-        lines: preset_overview_lines(&state.preset),
+        overview: OverviewDocument::from_lines(
+            preset_overview_lines(&state.preset),
+            PREVIEW_EMPTY_TEXT,
+        ),
         command: preset_command_preview(&state.preset),
         error: None,
     }
@@ -1704,7 +1776,7 @@ mod tests {
         let preview = build_preview(&store, "损坏", PresetSource::User);
         let error = preview.error.expect("应报告读取失败");
         assert!(error.starts_with("读取失败："), "提示：{error}");
-        assert!(preview.lines.is_empty());
+        assert!(preview.overview.is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1796,7 +1868,7 @@ mod tests {
             select_entry(ui, &mut state, &store, &entry);
             let preview = load_preview(ui).expect("应生成预览");
             assert_eq!(preview.name, "甲");
-            assert!(!preview.lines.is_empty());
+            assert!(!preview.overview.is_empty());
         });
         output.textures_delta.clear();
         assert_eq!(state.preset_name_input, "甲");
@@ -1920,6 +1992,50 @@ mod tests {
             texts.iter().any(|(text, _)| text == WATER_NAME),
             "名称输入框水印应可见（保证名称控件已渲染）"
         );
+    }
+
+    /// 960×540@2.0 等效逻辑宽：工具条按钮整项折行，不压成竖排、不越出右安全区。
+    #[test]
+    fn toolbar_buttons_wrap_inside_at_960_logical_width() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let output = render_manager_shell(theme, 960.0, 1400.0, "dpi200", |_| {});
+            let texts = collect_text_rects(&output);
+            let reserve = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
+            let limit = 960.0 - 20.0 - reserve;
+            let find = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+            };
+            // 底部「变更备注」在 960 宽时因三栏纵向堆叠落到滚动区下方，由
+            // layout_probe 矩阵 B（完整记录控件矩形）覆盖；这里验证首屏工具条按钮。
+            for button in ["保存新预设", "重置整个面板", "变更名称", "导出"] {
+                let rect = find(button);
+                assert!(
+                    rect.right() <= limit,
+                    "按钮「{button}」超出右安全区：{rect:?}（上限 {limit}）"
+                );
+                assert!(
+                    rect.height() <= 30.0,
+                    "按钮「{button}」文字不应被压成竖排多行：{rect:?}"
+                );
+            }
+            // 行 A 在窄窗必须折行：导出/重置整项落到第二行，顺序仍为 导出 → 重置。
+            let save = find("保存新预设");
+            let export = find("导出");
+            let reset = find("重置整个面板");
+            assert!(
+                export.center().y > save.center().y + 10.0,
+                "行 A 应在窄窗折行：{save:?} vs {export:?}"
+            );
+            assert!(
+                (reset.center().y - export.center().y).abs() <= 2.0
+                    && reset.left() > export.right(),
+                "折行后「重置整个面板」应紧随「导出」同行：{export:?} vs {reset:?}"
+            );
+        }
     }
 
     /// 6.6.8 §5.1：行 A「来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板」
@@ -2211,7 +2327,7 @@ mod tests {
         let preview = preview.expect("加载后应写入预览缓存");
         assert_eq!(preview.name, first);
         assert!(
-            !preview.lines.is_empty() || !preview.command.is_empty(),
+            !preview.overview.is_empty() || !preview.command.is_empty(),
             "预览内容应随加载更新：{preview:?}"
         );
     }
@@ -2397,6 +2513,7 @@ mod tests {
     struct ManagerRightGeometry {
         content_right: f32,
         card_rects: Vec<egui::Rect>,
+        scrollbar_rects: Vec<egui::Rect>,
     }
 
     fn manager_right_geometry(
@@ -2422,6 +2539,7 @@ mod tests {
                         && rect.height() >= 20.0
                         && rect.left() >= width - 20.0 - theme.scrollbar_width - 12.0;
                     if is_scrollbar {
+                        out.scrollbar_rects.push(rect);
                         return;
                     }
                     if rect.left() >= 410.0 && rect.top() >= 42.0 {
@@ -2450,19 +2568,30 @@ mod tests {
         out
     }
 
-    /// 回归（用户追加）：预设管理内容右侧保留 16px 安全区；宽窗三栏等宽等高且
-    /// 不再因间距重复叠加顶出右界；按钮/空态/预览内容都留在右安全区内；窄窗纵向堆叠。
+    /// 回归（用户追加）：预设管理内容与滚动条之间只保留全局统一的内容间距
+    /// （已移除页面本地右留白）；宽窗三栏等宽等高且不再因间距重复叠加顶出右界；
+    /// 按钮/空态/预览内容都留在右安全区内；窄窗纵向堆叠。
     #[test]
     fn manager_content_keeps_right_safe_gutter_and_equal_columns() {
         for theme in [Theme::dark(), Theme::light()] {
+            // 关闭滚动条入场动画，确保滚动槽出现时测量到完整的全局内容间距。
+            let mut theme = theme;
+            theme.animations = false;
+            let reserve = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
             for (width, height) in [(1200.0_f32, 700.0_f32), (1184.0, 661.0)] {
                 let output = render_manager_shell(theme, width, height, "empty", |_| {});
                 let geometry = manager_right_geometry(&output, &theme, width);
-                let limit = width - 20.0 - MANAGER_RIGHT_INSET;
+                // 无滚动条时内容可用满页内宽；出现滚动条时只让出滚动槽总宽（bar + 全局间距）。
+                let limit = if geometry.scrollbar_rects.is_empty() {
+                    width - 20.0
+                } else {
+                    width - 20.0 - reserve
+                };
                 assert!(
                     geometry.content_right <= limit + 0.75,
-                    "预设管理内容右缘 {} 应距面板右界至少 {MANAGER_RIGHT_INSET}px（上限 {limit}，{width}×{height} light={}）",
+                    "预设管理内容右缘 {} 应留在上限 {limit} 内（滚动条={}，{width}×{height} light={}）",
                     geometry.content_right,
+                    !geometry.scrollbar_rects.is_empty(),
                     theme.is_light()
                 );
                 assert_eq!(
@@ -2504,10 +2633,18 @@ mod tests {
         }
 
         // 窄窗：三栏无法并排时纵向堆叠，宽度收缩且所有内容仍留在右安全区内。
-        let narrow_width = 1024.0;
-        let narrow = render_manager_shell(Theme::dark(), narrow_width, 640.0, "narrow", |_| {});
-        let geometry = manager_right_geometry(&narrow, &Theme::dark(), narrow_width);
-        let limit = narrow_width - 20.0 - MANAGER_RIGHT_INSET;
+        // 移除本页右留白后 1024 宽已可并排三栏（见下方不变量），此处用更窄的 1000 宽触发堆叠。
+        let narrow_width = 1000.0;
+        let mut narrow_theme = Theme::dark();
+        narrow_theme.animations = false;
+        let narrow = render_manager_shell(narrow_theme, narrow_width, 640.0, "narrow", |_| {});
+        let geometry = manager_right_geometry(&narrow, &narrow_theme, narrow_width);
+        let narrow_reserve = narrow_theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
+        let limit = if geometry.scrollbar_rects.is_empty() {
+            narrow_width - 20.0
+        } else {
+            narrow_width - 20.0 - narrow_reserve
+        };
         assert!(
             geometry.content_right <= limit + 0.75,
             "窄窗内容右缘 {} 超出安全区上限 {limit}；栏={:?}",
@@ -2527,25 +2664,213 @@ mod tests {
             );
             assert!((pair[1].width() - pair[0].width()).abs() <= 1.0);
         }
-        assert_eq!(manager_right_inset(160.0), 0.0);
-
         // 有列表与预览内容（内置来源 + 选中首项）时，三栏内部文本/命令也守右安全区。
         let first_builtin = builtin_entries(1)
             .into_iter()
             .next()
             .expect("应有内置预设")
             .name;
-        let populated = render_manager_shell(Theme::dark(), 1200.0, 700.0, "preview", |state| {
+        let mut populated_theme = Theme::dark();
+        populated_theme.animations = false;
+        let populated = render_manager_shell(populated_theme, 1200.0, 700.0, "preview", |state| {
             state.preset_source = PresetSource::Builtin;
             state.preset_list_dirty = true;
             state.selected_preset_name = Some(first_builtin);
         });
-        let geometry = manager_right_geometry(&populated, &Theme::dark(), 1200.0);
+        let geometry = manager_right_geometry(&populated, &populated_theme, 1200.0);
+        let populated_reserve =
+            populated_theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
+        let populated_limit = if geometry.scrollbar_rects.is_empty() {
+            1200.0 - 20.0
+        } else {
+            1200.0 - 20.0 - populated_reserve
+        };
         assert!(
-            geometry.content_right <= 1200.0 - 20.0 - MANAGER_RIGHT_INSET + 0.75,
-            "预览内容超出右安全区：{}",
+            geometry.content_right <= populated_limit + 0.75,
+            "预览内容超出右安全区上限 {populated_limit}：{}",
             geometry.content_right
         );
         assert_eq!(geometry.card_rects.len(), 3, "{:?}", geometry.card_rects);
+    }
+
+    /// 绘制文本：全文、`LayoutJob` 分段（片段文本, 颜色）与矩形。
+    type RenderedTextSections = (String, Vec<(String, egui::Color32)>, egui::Rect);
+
+    /// 收集绘制文本及其 `LayoutJob` 分段与矩形。
+    fn collect_text_sections(output: &egui::FullOutput) -> Vec<RenderedTextSections> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<RenderedTextSections>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let sections = text
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|section| {
+                            let range = section.byte_range.start.0..section.byte_range.end.0;
+                            (
+                                text.galley
+                                    .job
+                                    .text
+                                    .get(range)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                section.format.color,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    out.push((
+                        text.galley.text().to_owned(),
+                        sections,
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    ));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// 预设管理预览：左栏类别着色 + 无行号（surface=None），右栏命令行保持纯文本。
+    #[test]
+    fn manager_preview_colors_overview_by_category_and_keeps_command_plain() {
+        use ffmpegfreeui_rs_core::preset::overview::OverviewCategory;
+
+        let preset = PresetV6 {
+            output_container: String::new(),
+            video_encoder_codec: "libx264".to_owned(),
+            ..PresetV6::default()
+        };
+        let expected_lines = preset_overview_lines(&preset);
+        let expected_command = preset_command_preview(&preset);
+        let video_line = expected_lines
+            .iter()
+            .find(|line| {
+                line.category == OverviewCategory::Video && line.label_len > 0 && !line.warning
+            })
+            .expect("预设总览应包含视频类别的前缀行");
+        let warning_line = expected_lines
+            .iter()
+            .find(|line| line.warning)
+            .expect("空输出容器应产生警告行");
+        assert!(!expected_command.is_empty(), "预设应生成命令行预览");
+
+        for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let output = render_manager_shell(
+                theme,
+                1200.0,
+                700.0,
+                &format!("preview-colors-{theme_name}"),
+                |state| {
+                    let store = PresetStore::new(state.data.preset_dir.clone());
+                    store.save("预览色", &preset).expect("保存预览测试预设");
+                    state.preset_source = PresetSource::User;
+                    state.preset_list_dirty = true;
+                    state.selected_preset_name = Some("预览色".to_owned());
+                },
+            );
+            let texts = collect_text_sections(&output);
+            let shapes = &output.shapes;
+            let card_rects = {
+                fn walk(shape: &egui::Shape, theme: &Theme, cards: &mut Vec<egui::Rect>) {
+                    match shape {
+                        egui::Shape::Rect(rect) => {
+                            if rect.fill == theme.list_surface
+                                && rect.rect.left() >= 420.0
+                                && rect.rect.width() > 120.0
+                                && rect.rect.height() > 150.0
+                            {
+                                cards.push(rect.rect);
+                            }
+                        }
+                        egui::Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                walk(shape, theme, cards);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut cards = Vec::new();
+                for clipped in shapes {
+                    walk(&clipped.shape, &theme, &mut cards);
+                }
+                cards.sort_by(|left, right| left.left().total_cmp(&right.left()));
+                cards
+            };
+            assert_eq!(
+                card_rects.len(),
+                3,
+                "{theme_name} 预设管理应有三栏卡片：{card_rects:?}"
+            );
+            let overview_card = card_rects[1];
+            let command_card = card_rects[2];
+
+            let (_, video_sections, video_rect) = texts
+                .iter()
+                .find(|(text, _, _)| text == &video_line.text)
+                .unwrap_or_else(|| panic!("{theme_name} 左栏缺少总览行「{}」", video_line.text));
+            assert!(
+                overview_card.contains(video_rect.center()),
+                "{theme_name} 类别行应位于参数总览卡片内：{video_rect:?} vs {overview_card:?}"
+            );
+            let prefix = &video_line.text[..video_line.label_len];
+            let rest = &video_line.text[video_line.label_len..];
+            assert_eq!(
+                video_sections,
+                &vec![
+                    (
+                        prefix.to_owned(),
+                        crate::components::overview::category_color(&theme, video_line.category),
+                    ),
+                    (rest.to_owned(), theme.text),
+                ],
+                "{theme_name} 管理预览左栏应按类别给名称前缀着色"
+            );
+
+            let (_, warning_sections, warning_rect) = texts
+                .iter()
+                .find(|(text, _, _)| text == &warning_line.text)
+                .unwrap_or_else(|| panic!("{theme_name} 左栏缺少警告行「{}」", warning_line.text));
+            assert!(overview_card.contains(warning_rect.center()));
+            assert_eq!(
+                warning_sections,
+                &vec![(
+                    warning_line.text.clone(),
+                    crate::components::overview::warning_color(&theme)
+                )],
+                "{theme_name} 管理预览警告行应整行使用共享警告色"
+            );
+
+            assert!(
+                !texts.iter().any(|(text, _, rect)| {
+                    overview_card.contains(rect.center()) && text.parse::<usize>().is_ok()
+                }),
+                "{theme_name} 管理预览左栏不得显示行号"
+            );
+
+            let (_, command_sections, command_rect) = texts
+                .iter()
+                .find(|(text, _, _)| text == &expected_command)
+                .unwrap_or_else(|| panic!("{theme_name} 右栏缺少命令行预览"));
+            assert!(
+                command_card.contains(command_rect.center()),
+                "{theme_name} 命令行应位于命令行预览卡片内：{command_rect:?} vs {command_card:?}"
+            );
+            assert_eq!(
+                command_sections,
+                &vec![(expected_command.clone(), theme.text)],
+                "{theme_name} 管理预览右栏命令行必须保持纯文本（不高亮分段）"
+            );
+        }
     }
 }

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 mod log_view;
 
 use eframe::egui;
-use ffmpegfreeui_rs_core::queue::log::{ColorSpan, TokenKind, highlight_spans};
+use ffmpegfreeui_rs_core::queue::log::{ColorSpan, highlight_spans};
 
 use crate::pages::queue::{
     PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueLogEntryUi, QueueLogLevel, QueueLogUi,
@@ -883,62 +883,6 @@ fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bo
     (clicked, closed)
 }
 
-/// 把语法高亮片段拼进 `LayoutJob`（片段之间的普通文本用默认色补全，避免丢字）。
-fn append_highlighted(
-    job: &mut egui::text::LayoutJob,
-    text: &str,
-    spans: &[ffmpegfreeui_rs_core::queue::log::ColorSpan],
-    mono: &egui::FontId,
-    theme: Theme,
-) {
-    let mut cursor = 0usize;
-    for span in spans {
-        let end = span.end().min(text.len());
-        if span.start < cursor
-            || span.start >= end
-            || !text.is_char_boundary(span.start)
-            || !text.is_char_boundary(end)
-        {
-            continue;
-        }
-        if cursor < span.start {
-            job.append(
-                &text[cursor..span.start],
-                0.0,
-                egui::TextFormat {
-                    font_id: mono.clone(),
-                    color: theme.text,
-                    ..Default::default()
-                },
-            );
-        }
-        job.append(
-            &text[span.start..end],
-            0.0,
-            egui::TextFormat {
-                font_id: mono.clone(),
-                color: span_color(theme, span.kind),
-                ..Default::default()
-            },
-        );
-        cursor = end;
-        if cursor >= text.len() {
-            break;
-        }
-    }
-    if cursor < text.len() {
-        job.append(
-            &text[cursor..],
-            0.0,
-            egui::TextFormat {
-                font_id: mono.clone(),
-                color: theme.text,
-                ..Default::default()
-            },
-        );
-    }
-}
-
 /// 日志行颜色：错误红、警告黄、系统蓝、进度弱化、普通文字（整行优先级）。
 pub fn log_line_color(theme: Theme, entry: &QueueLogEntryUi) -> egui::Color32 {
     if entry.is_error || entry.level == QueueLogLevel::Error {
@@ -951,26 +895,6 @@ pub fn log_line_color(theme: Theme, entry: &QueueLogEntryUi) -> egui::Color32 {
         QueueLogLevel::System => theme.accent,
         QueueLogLevel::Progress => theme.text_weak,
         QueueLogLevel::Output | QueueLogLevel::Error => theme.text,
-    }
-}
-
-/// 语法高亮 token 颜色（`FFmpeg输出语法高亮器_v6.vb:9-20,116-131`；13 色深/浅成对）。
-pub fn span_color(theme: Theme, kind: TokenKind) -> egui::Color32 {
-    let colors = theme.log_colors();
-    match kind {
-        TokenKind::Error => colors[0],
-        TokenKind::Warning => colors[1],
-        TokenKind::System => colors[2],
-        TokenKind::Input => colors[3],
-        TokenKind::Output => colors[4],
-        TokenKind::StreamNumber => colors[5],
-        TokenKind::StreamType => colors[6],
-        TokenKind::Key => colors[7],
-        TokenKind::Value => colors[8],
-        TokenKind::Format => colors[9],
-        TokenKind::Path => colors[10],
-        TokenKind::Option => colors[11],
-        TokenKind::Progress => colors[12],
     }
 }
 
@@ -1161,6 +1085,124 @@ mod tests {
             LogDisplayMode::from_label("不存在的模式"),
             LogDisplayMode::NonProgress
         );
+    }
+
+    /// 新诊断分类下的「仅错误信息」/高亮回归：UI 只消费共享分类结果（`is_error`/级别 +
+    /// `core::queue::log::highlight_spans`），不另写关键词表；三条系统错误行与原始错误行
+    /// 全部显示并整行红，元数据/警告/进度行不进入仅错误模式。
+    #[test]
+    fn errors_only_filter_and_highlight_follow_new_classifier() {
+        use ffmpegfreeui_rs_core::queue::DiagnosticSession;
+        use ffmpegfreeui_rs_core::queue::log::{LogBuffer, LogCategory, TokenKind};
+
+        let mut session = DiagnosticSession::new();
+        let mut buffer = LogBuffer::new(64);
+        let mut feed = |line: &str| {
+            let is_error = session.accept(line);
+            buffer.append_process("编码", line, is_error);
+        };
+        feed("Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':");
+        feed(
+            "frame=   10 fps= 25 q=28.0 size=       1KiB time=00:00:01.00 bitrate=   1.0kbits/s speed=1x",
+        );
+        feed("[warning] deprecated pixel format used");
+        let raw_error = "Error opening output file out.mp4: Invalid argument";
+        feed(raw_error);
+        // 引擎失败阶段写入的三条系统错误行（退出码/关键日志/处理建议）。
+        buffer.append_with_category(
+            "编码",
+            "[ffmpegfreeui-rs] 阶段 编码 退出码 1",
+            LogCategory::Error,
+            true,
+        );
+        buffer.append_with_category(
+            "编码",
+            format!("[ffmpegfreeui-rs] 关键日志：{raw_error}"),
+            LogCategory::Error,
+            true,
+        );
+        buffer.append_with_category(
+            "编码",
+            "[ffmpegfreeui-rs] 处理建议：请检查输出路径与写入权限。",
+            LogCategory::Error,
+            true,
+        );
+
+        // 与桥接层一致：级别/错误标记只由共享分类结果映射，不重新判定文本。
+        let entries: Vec<QueueLogEntryUi> = buffer
+            .entries
+            .iter()
+            .map(|entry| {
+                let level = match entry.category {
+                    LogCategory::System => QueueLogLevel::System,
+                    LogCategory::Progress => QueueLogLevel::Progress,
+                    LogCategory::Error => QueueLogLevel::Error,
+                    _ => QueueLogLevel::Output,
+                };
+                QueueLogEntryUi {
+                    time_text: entry.time_text(),
+                    stage: entry.stage.clone(),
+                    text: entry.text.clone(),
+                    level,
+                    is_error: entry.is_error || entry.category == LogCategory::Error,
+                }
+            })
+            .collect();
+        assert_eq!(entries.len(), 7);
+        assert_eq!(entries[0].level, QueueLogLevel::Output);
+        assert_eq!(entries[1].level, QueueLogLevel::Progress);
+        assert!(!entries[2].is_error, "警告行不是错误");
+        assert_eq!(entries[3].level, QueueLogLevel::Error);
+        assert!(entries[3].is_error);
+
+        let kept: Vec<&QueueLogEntryUi> = entries
+            .iter()
+            .filter(|entry| LogDisplayMode::ErrorsOnly.keeps(entry, Some("编码")))
+            .collect();
+        assert_eq!(kept.len(), 4, "仅错误模式应保留原始错误行与三条系统错误行");
+        for entry in &kept {
+            assert!(entry.is_error, "保留行必须带错误标记：{}", entry.text);
+            assert_eq!(
+                log_line_color(Theme::dark(), entry),
+                Theme::dark().error,
+                "错误行应整行使用主题错误色：{}",
+                entry.text
+            );
+            let spans = highlight_spans(&entry.text);
+            assert_eq!(
+                spans,
+                vec![ColorSpan {
+                    start: 0,
+                    len: entry.text.len(),
+                    kind: TokenKind::Error,
+                }],
+                "错误行应整行红色高亮（含关键日志/处理建议系统行）：{}",
+                entry.text
+            );
+        }
+        // 元数据/警告/进度行不进入仅错误模式，也不被错误高亮。
+        for entry in &entries {
+            if entry.is_error {
+                continue;
+            }
+            assert!(
+                !LogDisplayMode::ErrorsOnly.keeps(entry, Some("编码")),
+                "非错误行不应进入仅错误模式：{}",
+                entry.text
+            );
+            assert!(
+                highlight_spans(&entry.text)
+                    .iter()
+                    .all(|span| span.kind != TokenKind::Error),
+                "非错误行不应出现错误色片段：{}",
+                entry.text
+            );
+        }
+        // 其它模式行为不变：进度行仍只在 All/Progress 中。
+        let progress = &entries[1];
+        assert!(LogDisplayMode::All.keeps(progress, Some("编码")));
+        assert!(!LogDisplayMode::NonProgress.keeps(progress, Some("编码")));
+        assert!(LogDisplayMode::Progress.keeps(progress, Some("编码")));
     }
 
     #[test]
@@ -1395,48 +1437,6 @@ mod tests {
             1.0,
             &records,
         );
-    }
-
-    #[test]
-    fn syntax_highlight_spans_and_colors() {
-        use ffmpegfreeui_rs_core::queue::log::TokenKind;
-        let theme = Theme::dark();
-        assert_eq!(
-            span_color(theme, TokenKind::Warning),
-            egui::Color32::from_rgb(215, 174, 101)
-        );
-        assert_eq!(
-            span_color(theme, TokenKind::Option),
-            egui::Color32::from_rgb(176, 158, 225)
-        );
-        let spans = highlight_spans("Stream #0:0: Video: h264, yuv420p, 1920x1080");
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.kind == TokenKind::StreamNumber)
-        );
-        assert!(spans.iter().any(|span| span.kind == TokenKind::StreamType));
-        assert!(spans.iter().any(|span| span.kind == TokenKind::Format));
-        // 错误整行优先。
-        let error_spans = highlight_spans("Error while decoding");
-        assert_eq!(error_spans.len(), 1);
-        assert_eq!(error_spans[0].kind, TokenKind::Error);
-    }
-
-    #[test]
-    fn highlighted_layout_keeps_full_raw_text() {
-        let theme = Theme::dark();
-        let text = "Stream #0:0: Video: h264, yuv420p, 1920x1080";
-        let spans = highlight_spans(text);
-        let mut job = egui::text::LayoutJob::default();
-        append_highlighted(
-            &mut job,
-            text,
-            &spans,
-            &egui::FontId::monospace(12.0),
-            theme,
-        );
-        assert_eq!(job.text, text, "高亮片段间文本不得丢失");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! 2. [`CorePlanProvider`] 实现 `ffmpegfreeui_rs_core::queue::PlanProvider`：`plan` 调
 //!    `core::command::generate_plan`，`probe_duration` 调
 //!    `core::command::probe_duration_command`，并把 `command::GeneratedStage` 映射为
-//!    引擎端口 `queue::GeneratedStage`（补上 ffmpeg/ffprobe 绝对路径）。
+//!    引擎端口 `queue::GeneratedStage`（按任务功能补上 ffmpeg/ffprobe 路径）。
 //!
 //! app 组装示例：
 //! ```no_run
@@ -17,11 +17,12 @@
 //! # use ffmpegfreeui_rs_core::settings::DataPaths;
 //! # use ffmpegfreeui_rs_core::queue::EngineConfig;
 //! # use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
-//! # use ffmpegfreeui_rs_platform::engine_adapter::{platform_planner, platform_runner};
+//! # use ffmpegfreeui_rs_platform::engine_adapter::{platform_feature_planner, platform_runner};
 //! # let paths = FfmpegPaths { ffmpeg: "/usr/bin/ffmpeg".into(), ffprobe: "/usr/bin/ffprobe".into(), ffplay: None };
 //! # let data = DataPaths::resolve(None);
-//! let config = EngineConfig::new(platform_runner(), platform_planner(&paths), data)
-//!     .with_programs(paths.ffmpeg.clone(), paths.ffprobe.clone());
+//! let programs = ffmpegfreeui_rs_core::ffmpeg::FeatureProgramsTable::all_same(paths.ffmpeg.clone(), paths.ffprobe.clone());
+//! let config = EngineConfig::new(platform_runner(), platform_feature_planner(programs.clone()), data)
+//!     .with_feature_programs(programs);
 //! // let (commands, events) = ffmpegfreeui_rs_core::queue::QueueEngine::start(config);
 //! ```
 
@@ -33,6 +34,7 @@ use std::time::Duration;
 use ffmpegfreeui_rs_core::command::{
     GeneratedStage as CommandGeneratedStage, ProcessProgram, generate_plan, probe_duration_command,
 };
+use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_core::queue::{
     ChildHandle as QueueChildHandle, CommandPlan as QueueCommandPlan, ExitInfo as QueueExitInfo,
@@ -59,6 +61,11 @@ pub fn platform_runner() -> Arc<dyn QueueProcessRunner> {
 /// 启动队列引擎线程所需的计划端口（生产实现，使用给定 ffmpeg/ffprobe 路径）。
 pub fn platform_planner(paths: &FfmpegPaths) -> Arc<dyn PlanProvider> {
     Arc::new(CorePlanProvider::new(paths))
+}
+
+/// 按功能表启动的计划端口（生产实现；队列/自检使用 resolver 产出的 8 功能表）。
+pub fn platform_feature_planner(programs: FeatureProgramsTable) -> Arc<dyn PlanProvider> {
+    Arc::new(CorePlanProvider::from_feature_table(programs))
 }
 
 // ---------------------------------------------------------------------------
@@ -271,22 +278,13 @@ fn forward_events(
 
 /// 命令计划的生产实现：调用 `core::command::generate_plan` 并映射为引擎端口类型。
 ///
-/// 路径放在 [`RwLock`] 中，支持设置页运行中修改 ffmpeg 路径后由引擎
-/// [`PlanProvider::update_programs`] 热更新；否则后续任务仍会启动旧二进制。
+/// 8 功能路径表放在 [`RwLock`] 中，支持设置页运行中修改分配后由引擎
+/// [`PlanProvider::update_feature_programs`] 热更新；否则后续任务仍会启动旧二进制。
 #[derive(Debug, Clone)]
 pub struct CorePlanProvider {
-    programs: Arc<RwLock<ProgramPaths>>,
+    programs: Arc<RwLock<FeatureProgramsTable>>,
     /// 帧服务器脚本后缀（3FUI `生成脚本文件名` 语义）。
     pub script_suffix: String,
-}
-
-/// 计划端口当前写入各阶段的程序路径。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProgramPaths {
-    /// ffmpeg 可执行文件路径（写入每个 ffmpeg 阶段的 `program`）。
-    ffmpeg: std::path::PathBuf,
-    /// ffprobe 可执行文件路径（写入 ProbeDuration 阶段的 `program`）。
-    ffprobe: std::path::PathBuf,
 }
 
 impl CorePlanProvider {
@@ -300,11 +298,13 @@ impl CorePlanProvider {
         ffmpeg: impl Into<std::path::PathBuf>,
         ffprobe: impl Into<std::path::PathBuf>,
     ) -> Self {
+        Self::from_feature_table(FeatureProgramsTable::all_same(ffmpeg, ffprobe))
+    }
+
+    /// 由 8 功能路径表构造。
+    pub fn from_feature_table(programs: FeatureProgramsTable) -> Self {
         Self {
-            programs: Arc::new(RwLock::new(ProgramPaths {
-                ffmpeg: ffmpeg.into(),
-                ffprobe: ffprobe.into(),
-            })),
+            programs: Arc::new(RwLock::new(programs)),
             script_suffix: DEFAULT_SCRIPT_SUFFIX.to_string(),
         }
     }
@@ -325,6 +325,7 @@ impl CorePlanProvider {
         self.programs
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(FfmpegFeature::PrimaryEncode)
             .ffmpeg
             .clone()
     }
@@ -334,16 +335,27 @@ impl CorePlanProvider {
         self.programs
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(FfmpegFeature::PrimaryEncode)
             .ffprobe
             .clone()
     }
 
     /// 把 `command::GeneratedStage` 映射为引擎端口 `GeneratedStage`。
     pub fn map_stage(&self, stage: &CommandGeneratedStage) -> QueueGeneratedStage {
+        self.map_stage_for(FfmpegFeature::PrimaryEncode, stage)
+    }
+
+    /// 把某功能的 `command::GeneratedStage` 映射为引擎端口 `GeneratedStage`。
+    pub fn map_stage_for(
+        &self,
+        feature: FfmpegFeature,
+        stage: &CommandGeneratedStage,
+    ) -> QueueGeneratedStage {
         let programs = self
             .programs
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let programs = programs.get(feature);
         map_command_stage(stage, &programs.ffmpeg, &programs.ffprobe)
     }
 }
@@ -380,6 +392,25 @@ impl PlanProvider for CorePlanProvider {
         media_duration_seconds: Option<f64>,
         script_suffix: &str,
     ) -> QueueCommandPlan {
+        self.plan_with_scripts_for(
+            FfmpegFeature::PrimaryEncode,
+            preset,
+            input,
+            output,
+            media_duration_seconds,
+            script_suffix,
+        )
+    }
+
+    fn plan_with_scripts_for(
+        &self,
+        feature: FfmpegFeature,
+        preset: &PresetV6,
+        input: &Path,
+        output: &Path,
+        media_duration_seconds: Option<f64>,
+        script_suffix: &str,
+    ) -> QueueCommandPlan {
         let plan = generate_plan(preset, input, output, media_duration_seconds, script_suffix);
         let scripts = ffmpegfreeui_rs_core::command::frameserver::frameserver_script_paths(
             preset,
@@ -389,7 +420,7 @@ impl PlanProvider for CorePlanProvider {
         let mut stages: Vec<QueueGeneratedStage> = plan
             .stages
             .iter()
-            .map(|stage| self.map_stage(stage))
+            .map(|stage| self.map_stage_for(feature, stage))
             .collect();
         // 帧服务器脚本是任务级临时产物（3FUI `编码任务_v6.vb:541,922-928` 在任务结束时删除）：
         // 挂到实际引用脚本的阶段，由引擎 `register_plan_temp` 登记到任务级 `TempCleanup`。
@@ -411,13 +442,23 @@ impl PlanProvider for CorePlanProvider {
         self.map_stage(&probe_duration_command(input))
     }
 
+    fn probe_duration_for(&self, feature: FfmpegFeature, input: &Path) -> QueueGeneratedStage {
+        self.map_stage_for(feature, &probe_duration_command(input))
+    }
+
     fn update_programs(&self, ffmpeg: &Path, ffprobe: &Path) {
-        let mut programs = self
+        *self
             .programs
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        programs.ffmpeg = ffmpeg.to_path_buf();
-        programs.ffprobe = ffprobe.to_path_buf();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            FeatureProgramsTable::all_same(ffmpeg.to_path_buf(), ffprobe.to_path_buf());
+    }
+
+    fn update_feature_programs(&self, programs: &FeatureProgramsTable) {
+        *self
+            .programs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = programs.clone();
     }
 }
 
@@ -460,6 +501,7 @@ pub fn map_command_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpegfreeui_rs_core::ffmpeg::{FeaturePrograms, FfmpegFeature};
     use ffmpegfreeui_rs_core::preset::{CommandStage, EditMethod, PresetV6};
     use std::path::PathBuf;
     // 仅 Unix 测试（真实 `sh` 子进程 + /proc 状态）使用。
@@ -680,11 +722,101 @@ mod tests {
     }
 
     #[test]
+    fn planner_uses_feature_programs_for_plan_and_probe() {
+        let mut table =
+            FeatureProgramsTable::all_same("/usr/bin/primary-ffmpeg", "/usr/bin/primary-ffprobe");
+        table.set(
+            FfmpegFeature::Mux,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/mux/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/mux/ffprobe"),
+            },
+        );
+        table.set(
+            FfmpegFeature::Quality,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/quality/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/quality/ffprobe"),
+            },
+        );
+        let provider = CorePlanProvider::from_feature_table(table.clone());
+        let preset = PresetV6::default();
+        let input = Path::new("/videos/in.mkv");
+        let output = Path::new("/out.mkv");
+
+        let mux = provider.plan_with_scripts_for(
+            FfmpegFeature::Mux,
+            &preset,
+            input,
+            output,
+            Some(1.0),
+            "task-id",
+        );
+        assert_eq!(
+            mux.stages[0].program,
+            PathBuf::from("/opt/mux/ffmpeg"),
+            "合并功能任务应使用合并功能的 ffmpeg"
+        );
+        let primary = provider.plan_with_scripts_for(
+            FfmpegFeature::PrimaryEncode,
+            &preset,
+            input,
+            output,
+            Some(1.0),
+            "task-id",
+        );
+        assert_eq!(
+            primary.stages[0].program,
+            PathBuf::from("/usr/bin/primary-ffmpeg"),
+            "主要编码任务应使用 Primary 的 ffmpeg"
+        );
+        assert_eq!(
+            provider
+                .probe_duration_for(FfmpegFeature::Quality, input)
+                .program,
+            PathBuf::from("/opt/quality/ffprobe"),
+            "质量评测任务的 ffprobe 阶段应使用质量评测功能的 ffprobe"
+        );
+        assert_eq!(
+            provider
+                .probe_duration_for(FfmpegFeature::PrimaryEncode, input)
+                .program,
+            PathBuf::from("/usr/bin/primary-ffprobe")
+        );
+
+        let mut updated = table;
+        updated.set(
+            FfmpegFeature::Mux,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/new-mux/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/new-mux/ffprobe"),
+            },
+        );
+        provider.update_feature_programs(&updated);
+        let mux = provider.plan_with_scripts_for(
+            FfmpegFeature::Mux,
+            &preset,
+            input,
+            output,
+            Some(1.0),
+            "task-id",
+        );
+        assert_eq!(mux.stages[0].program, PathBuf::from("/opt/new-mux/ffmpeg"));
+        assert_eq!(
+            provider.ffmpeg(),
+            PathBuf::from("/usr/bin/primary-ffmpeg"),
+            "仅非 Primary 功能变化不改变 Primary 兼容访问器"
+        );
+    }
+
+    #[test]
     fn planner_inserts_probe_duration_stage() {
         let provider = CorePlanProvider::from_programs("/usr/bin/ffmpeg", "/usr/bin/ffprobe");
         // 掐头去尾需要媒体总时长；未提供时长 → 计划应插入 ffprobe 阶段。
         let preset = PresetV6 {
             clip_method: EditMethod::CutBothEnds,
+            clip_start: "1".to_owned(),
+            clip_end: "2".to_owned(),
             ..PresetV6::default()
         };
         let plan = provider.plan(
@@ -739,7 +871,13 @@ mod tests {
             Arc::new(provider),
             ffmpegfreeui_rs_core::settings::DataPaths::resolve(None),
         );
-        assert_eq!(config.ffmpeg, PathBuf::from("ffmpeg"));
+        assert_eq!(
+            config
+                .feature_programs
+                .get(FfmpegFeature::PrimaryEncode)
+                .ffmpeg,
+            PathBuf::from("ffmpeg")
+        );
         // 端口 trait 对象可放入 Arc（EngineConfig 字段类型）。
         let _runner: Arc<dyn QueueProcessRunner> = config.runner;
         let _planner: Arc<dyn PlanProvider> = config.planner;

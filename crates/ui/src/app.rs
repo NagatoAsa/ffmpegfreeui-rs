@@ -16,13 +16,15 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::settings::{
-    DataPaths, NoticeSnoozeSpan, PathSettings, SystemStateWhileRunning, WindowChromeMode,
+    DataPaths, NoticeSnoozeSpan, SystemStateWhileRunning, WindowChromeMode,
 };
 // Linux 后端枚举只在 Linux 上使用（非 Linux 不参与后端探测）。
 #[cfg(target_os = "linux")]
 use ffmpegfreeui_rs_core::settings::LinuxBackend;
 use ffmpegfreeui_rs_platform::ffmpeg;
+use ffmpegfreeui_rs_platform::input::WheelScrollLines;
 use ffmpegfreeui_rs_platform::monitor::{GpuSnapshot, Monitor};
 use ffmpegfreeui_rs_platform::power::{self, PowerMode};
 #[cfg(target_os = "linux")]
@@ -30,19 +32,21 @@ use ffmpegfreeui_rs_platform::window_env::LinuxWindowBackend;
 use ffmpegfreeui_rs_platform::window_env::{PreparedWindowBackend, prepare_window_backend};
 
 use crate::background::Background;
-use crate::events::{self, ConfirmAction, UiCommand, UiEvent};
-use crate::pages::queue::QueueUiCommand;
+use crate::events::{
+    self, ConfirmAction, FfmpegVersionScanResult, QueueBatchAddOutcome, QueueBatchOrigin,
+    UiCommand, UiEvent,
+};
+use crate::pages::queue::{QueueFailureUi, QueueTaskState, QueueTaskUi};
 use crate::screenshot::ScreenshotHarness;
-use crate::state::{AppState, FfmpegPathOverrides, NavEntry, PlatformBackend, PreparedFile};
+use crate::state::{AppState, NavEntry, PlatformBackend, PreparedFile, SettingsPage};
 use crate::ui_layout::{self, WindowLayout};
 use crate::widgets;
+use crate::window_scale::{
+    self, ScaleAction, ScaleRequest, ViewportMetrics, WindowMode, WindowScale,
+};
 
 /// 窗口边框模式环境变量（`auto` / `custom` / `system`，优先于设置）。
 const WINDOW_CHROME_ENV: &str = "FFMPEGFREEUI_RS_WINDOW_CHROME";
-/// 3FUI 主窗口客户区默认尺寸（`FormMain_v6.Designer.vb:160` ClientSize=1184×661）。
-const DEFAULT_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
-/// 最小内尺寸：按 3FUI 外框 1200×700 的客户区语义实现为 1184×661。
-const MIN_INNER_SIZE: [f32; 2] = [1184.0, 661.0];
 /// ThisIsYourWindow `CaptionPadding=5`。
 const CAPTION_PADDING: f32 = 5.0;
 /// `IconSize=24` / `IconPadding=4,0,0,0`。
@@ -78,38 +82,16 @@ pub fn run_app_with_options(
     page: Option<String>,
     fullscreen: bool,
 ) -> eframe::Result<()> {
-    run_app_with_session_options(
-        data_dir,
-        screenshot,
-        page,
-        fullscreen,
-        FfmpegPathOverrides::default(),
-    )
-}
-
-/// 启动 UI（带会话级 ffmpeg 路径覆盖）。
-///
-/// `path_overrides` 来自 CLI `--ffmpeg/--ffprobe/--ffplay`：只影响本次运行，
-/// **不写入 `Settings.json`**；未覆盖项沿用设置值。能力探测、播放器与队列热重载
-/// 都使用合并后的会话路径，因此 UI 重新加载设置也不会丢失覆盖。
-pub fn run_app_with_session_options(
-    data_dir: PathBuf,
-    screenshot: Option<PathBuf>,
-    page: Option<String>,
-    fullscreen: bool,
-    path_overrides: FfmpegPathOverrides,
-) -> eframe::Result<()> {
     let configured_backend = DataPaths::from_root(data_dir.clone())
         .load_or_default()
         .ui
         .linux_backend;
     let prepared_window_backend = prepare_window_backend(configured_backend);
-    run_app_with_prepared_session_options(
+    run_app_with_prepared_options(
         data_dir,
         screenshot,
         page,
         fullscreen,
-        path_overrides,
         prepared_window_backend,
     )
 }
@@ -119,31 +101,44 @@ pub fn run_app_with_session_options(
 /// `prepared_window_backend` 由 [`prepare_window_backend`] 在进程启动早期生成；
 /// 本函数只消费结果，不修改进程环境；Linux 的 X11 强制通过 eframe/winit 的
 /// `event_loop_builder` 调用 `with_x11()` 完成。
-pub fn run_app_with_prepared_session_options(
+pub fn run_app_with_prepared_options(
     data_dir: PathBuf,
     screenshot: Option<PathBuf>,
     page: Option<String>,
     fullscreen: bool,
-    path_overrides: FfmpegPathOverrides,
     prepared_window_backend: PreparedWindowBackend,
 ) -> eframe::Result<()> {
-    // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按 3FUI 客户区 1184×661。
+    // 截图模式用更高的窗口，确保整页内容一次截全；普通运行按逻辑工作区 1184×661。
     let screenshot_mode = screenshot.is_some();
-    let inner_size = if screenshot_mode {
-        // 调试/验收：允许缩小截图窗口，检查小窗口布局是否溢出。
-        std::env::var("FFMPEGFREEUI_RS_SCREENSHOT_SIZE")
+    let paths = DataPaths::from_root(data_dir.clone());
+    let startup_settings = paths.load_or_default();
+    // 窗口布局在构造 NativeOptions 前读取：启动缩放与保存布局一起决定初始/最小尺寸
+    // （窗口在 creator 设置 zoom 之前创建，必须预乘启动缩放，见 window_scale::startup_plan）。
+    let startup_layout = ui_layout::load(&data_dir);
+    let startup_plan =
+        WindowScale::startup_plan(startup_layout, startup_settings.ui.scale, screenshot_mode);
+    let (inner_size, min_inner_size) = if screenshot_mode {
+        // 调试/验收：允许缩小截图窗口，检查小窗口布局是否溢出；截图模式不预乘、不接管窗口。
+        let screenshot_size = std::env::var("FFMPEGFREEUI_RS_SCREENSHOT_SIZE")
             .ok()
             .and_then(|value| {
                 let (width, height) = value.split_once('x')?;
-                Some([width.trim().parse().ok()?, height.trim().parse().ok()?])
+                Some([
+                    width.trim().parse::<f32>().ok()?,
+                    height.trim().parse::<f32>().ok()?,
+                ])
             })
-            .unwrap_or([1280.0, 960.0])
+            .unwrap_or([1280.0, 960.0]);
+        (
+            egui::vec2(screenshot_size[0], screenshot_size[1]),
+            window_scale::MIN_WORKSPACE,
+        )
     } else {
-        DEFAULT_INNER_SIZE
+        (
+            startup_plan.builder_inner_size(),
+            startup_plan.builder_min_size(),
+        )
     };
-
-    let paths = DataPaths::from_root(data_dir.clone());
-    let startup_settings = paths.load_or_default();
     // Linux 后端决定已由 `prepare_window_backend` 在启动早期完成（只读环境，不改进程环境）；
     // 这里只消费结果并保留原有诊断日志。非 Linux 平台不涉及后端探测，启动日志继续使用
     // 各自平台标签，避免 Windows/macOS 谎报「X11/XWayland」。
@@ -217,9 +212,10 @@ pub fn run_app_with_prepared_session_options(
     let launch = window_launch_mode(system_chrome, screenshot_mode, fullscreen);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            // 自绘标题栏 42px 在客户区内；最小内尺寸按 3FUI 外框 1200×700 的客户区语义。
+            // 普通运行：逻辑工作区/最小逻辑工作区已按启动缩放预乘（creator 设 zoom 后逻辑区
+            // 仍为 1184×661）；截图模式保持既有物理窗口尺寸与最小尺寸语义。
             .with_inner_size(inner_size)
-            .with_min_inner_size(MIN_INNER_SIZE)
+            .with_min_inner_size(min_inner_size)
             // Wayland 默认交给 KWin 等服务端装饰；X11 / 自绘模式去掉系统装饰。
             .with_decorations(launch.decorations)
             .with_maximized(launch.maximized)
@@ -249,15 +245,12 @@ pub fn run_app_with_prepared_session_options(
         "ffmpegfreeui-rs",
         options,
         Box::new(move |creation| {
-            // 发布本次运行的真实 ffmpeg 路径（设置 + CLI 会话覆盖，优先于 PATH 探测）。
-            // 供拿不到 AppState 的弹窗/后台使用（例如画面区域预览的截帧）。
-            publish_runtime_ffmpeg_paths(&path_overrides.merged(&startup_settings.paths));
-
             // 数据目录：main.rs 传入的是 `DataPaths::root`。
-            // 会话级 CLI 路径覆盖随状态带入，能力探测/播放器不重新读磁盘设置，避免丢失覆盖。
-            let mut state =
-                AppState::new(paths, startup_settings).with_ffmpeg_path_overrides(path_overrides);
+            // 启动即按 `settings.ffmpeg_versions` 解析 8 功能路径表并发布 Primary 到运行时全局
+            // （供拿不到 AppState 的弹窗/后台使用，例如画面区域预览的截帧）。
+            let mut state = AppState::new(paths, startup_settings);
             state.platform_backend = platform_backend;
+            state.apply_ffmpeg_version_settings();
             if let Some(page_id) = page.as_deref()
                 && !state.apply_page_id(page_id)
             {
@@ -279,6 +272,7 @@ pub fn run_app_with_prepared_session_options(
                 screenshot,
                 page_for_demo,
                 system_chrome,
+                startup_layout,
             )))
         }),
     )
@@ -438,8 +432,17 @@ fn save_settings(
         Some(anchor) => state.info_at(anchor, "设置已保存到 Settings.json"),
         None => state.info("设置已保存到 Settings.json"),
     }
-    // 队列热重载同样使用会话路径（CLI 覆盖优先）；保存的仍是未覆盖的设置。
-    crate::pages::settings::reload_queue_settings(queue_bridge, &state.session_settings());
+    // 队列热重载使用当前设置（无 CLI 覆盖；FFmpeg 版本分配来自 settings.ffmpeg_versions）。
+    crate::pages::settings::reload_queue_settings(queue_bridge, &state.settings);
+}
+
+/// 立即把自恢复开关（连同设置）下发给队列运行时：不等 Settings.json 写盘成功，
+/// 保证设置写入失败时内存/运行时开关仍按用户选择生效（3FUI `Finally 保存设置` 语义）。
+fn apply_queue_self_recovery(
+    state: &AppState,
+    queue_bridge: Option<std::sync::Arc<dyn crate::pages::queue::QueueBridge>>,
+) {
+    crate::pages::settings::reload_queue_settings(queue_bridge, &state.settings);
 }
 
 /// 主应用：持有 UI 状态、背景、截图流程与后台事件/命令通道。
@@ -457,6 +460,14 @@ struct FfmpegFreeuiRsApp {
     cmd_rx: Receiver<UiCommand>,
     /// 最近一次应用的主题缩放（用于设置变化后重应用）。
     applied_scale: f32,
+    /// 窗口缩放协调器：缩放生效后的窗口/最小尺寸、最大化还原、工作区夹紧与持久化。
+    window_scale: WindowScale,
+    /// 主窗口原生句柄（Windows HWND；仅用于 `platform::window_area` 工作区查询）。
+    native_window_handle: Option<isize>,
+    /// 上一帧的物理像素/点：eframe 在本帧 prepare 时用上一 pass 的 zoom 计算 `viewport` 矩形，
+    /// 本帧 `pixels_per_point` 已切到新 zoom；用它把 viewport 点值换算到当前 zoom 后再交给
+    /// 协调器（避免缩放生效首帧的位置/装饰换算偏差）。
+    viewport_rect_ppp: Option<f32>,
     /// 队列引擎状态监听（跨页面通知：任务完成/错误时弹通知，不依赖队列页）。
     queue_watch: QueueWatcher,
     /// 是否使用系统标题栏（启动时解析设置/环境变量/会话类型，运行中不切换）。
@@ -476,8 +487,6 @@ struct FfmpegFreeuiRsApp {
     stream_selector_demo_env_warned: bool,
     /// `close_requested` 去重门（logic/ui 两条路径共用）。
     close_gate: CloseRequestGate,
-    /// 启动时读取的窗口几何（`data/ui-layout.json`）：首帧下发一次后置 `None`。
-    layout_restore: Option<WindowLayout>,
     /// 最近一次落盘的窗口几何（1px 阈值去抖，避免每帧写盘）。
     layout_saved: Option<WindowLayout>,
     /// 最近一次窗口几何落盘时间（拖动/缩放过程中限制写盘频率）。
@@ -486,28 +495,114 @@ struct FfmpegFreeuiRsApp {
     layout_save_failed: bool,
     /// 是否已尝试安装原生拖放钩子（Windows UIPI；只做一次）。
     native_drop_installed: bool,
+    /// 启动说明（编码队列自恢复机制说明）是否尚未尝试展示（每会话一次；
+    /// 截图模式跳过，避免遮挡验收截图）。
+    startup_notice_pending: bool,
+    /// 启动说明的启动宽限帧数：让启动时 `QueueLoadFailed` 等错误模态事件先到达 UI，
+    /// 避免说明模态与启动错误模态叠加（错误模态优先，关闭后再显示说明）。
+    startup_notice_grace_frames: u8,
 }
 
-/// 任务失败时把最近若干行日志写到 stderr（journald/终端可回看；UI 日志窗口仍保留全量）。
+/// 组装任务失败时的 stderr 回显文本（journald/终端可回看；UI 日志窗口仍保留全量）。
 ///
-/// 只在运行中/暂停 → 错误的转变时调用一次；限制行数与单行长度，避免刷屏。
-fn log_failed_task_to_stderr(name: &str, latest_log: Option<&str>) {
+/// - 阶段非零退出：优先输出 `failure.key_log` 原文与处理建议（关键日志只在
+///   日志窗口与 stderr，不进弹窗）；
+/// - 启动失败/其它失败（无 key_log/advice，或 `failure=None`）：回退到既有 `latest_log`
+///   最近若干行输出；
+/// - 限制行数（40）与单行长度（500 字符），避免超长 ffmpeg 行占满 journald。
+fn failed_task_stderr_text(
+    name: &str,
+    failure: Option<&QueueFailureUi>,
+    latest_log: Option<&str>,
+) -> Option<String> {
     /// 最多输出的日志行数。
     const MAX_LINES: usize = 40;
     /// 单行最大字符数（防止超长 ffmpeg 行占满 journald）。
     const MAX_LINE_CHARS: usize = 500;
 
-    let Some(log) = latest_log else {
-        return;
-    };
-    let lines: Vec<&str> = log.lines().collect();
-    if lines.is_empty() {
-        return;
+    let truncate = |line: &str| -> String { line.chars().take(MAX_LINE_CHARS).collect() };
+    let mut text = format!("[ffmpegfreeui-rs][队列] 任务失败：{name}");
+    match failure {
+        Some(QueueFailureUi::StageExit {
+            key_log, advice, ..
+        }) => {
+            let key_log = key_log
+                .as_deref()
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            if let Some(key_log) = key_log {
+                let lines: Vec<&str> = key_log.lines().collect();
+                for (index, line) in lines
+                    .iter()
+                    .skip(lines.len().saturating_sub(MAX_LINES))
+                    .enumerate()
+                {
+                    if index == 0 {
+                        text.push_str(&format!(
+                            "\n[ffmpegfreeui-rs][队列]   关键日志：{}",
+                            truncate(line)
+                        ));
+                    } else {
+                        text.push_str(&format!("\n[ffmpegfreeui-rs][队列]   {}", truncate(line)));
+                    }
+                }
+            }
+            let advice = advice.trim();
+            if !advice.is_empty() {
+                text.push_str(&format!(
+                    "\n[ffmpegfreeui-rs][队列]   处理建议：{}",
+                    truncate(advice)
+                ));
+            }
+            Some(text)
+        }
+        _ => {
+            let log = latest_log?;
+            let lines: Vec<&str> = log.lines().collect();
+            if lines.is_empty() {
+                return None;
+            }
+            for line in lines.iter().skip(lines.len().saturating_sub(MAX_LINES)) {
+                text.push_str(&format!("\n[ffmpegfreeui-rs][队列]   {}", truncate(line)));
+            }
+            Some(text)
+        }
     }
-    eprintln!("[ffmpegfreeui-rs][队列] 任务失败：{name}");
-    for line in lines.iter().skip(lines.len().saturating_sub(MAX_LINES)) {
-        let truncated: String = line.chars().take(MAX_LINE_CHARS).collect();
-        eprintln!("[ffmpegfreeui-rs][队列]   {truncated}");
+}
+
+/// 把任务失败 stderr 回显写到标准错误（只在运行中/暂停 → 错误转变时调用一次）。
+fn log_failed_task_to_stderr(
+    name: &str,
+    failure: Option<&QueueFailureUi>,
+    latest_log: Option<&str>,
+) {
+    if let Some(text) = failed_task_stderr_text(name, failure, latest_log) {
+        eprintln!("{text}");
+    }
+}
+
+/// 根据任务失败瞬态摘要决定要展示的引导：
+/// - `StageExit` 且非 probe 阶段 → 编码失败弹窗（退出码 + 建议 + 日志指引）；
+/// - `SpawnFailed` → 缺失 ffmpeg/ffprobe 引导（保留现有 detail 展示）；
+/// - `None` / probe 阶段退出 → 不弹引导（只保留通知/日志与 stderr 回显）。
+fn failure_guide_for(task: &QueueTaskUi) -> Option<events::ErrorGuide> {
+    match task.failure.as_ref()? {
+        QueueFailureUi::StageExit {
+            exit_code,
+            advice,
+            is_probe: false,
+            ..
+        } => {
+            let exit_code_text = exit_code.map(|code| code.to_string());
+            Some(events::ErrorGuide::queue_task_failed(
+                exit_code_text.as_deref(),
+                advice,
+            ))
+        }
+        QueueFailureUi::SpawnFailed => Some(events::ErrorGuide::ffmpeg_missing(
+            task.latest_log.as_deref(),
+        )),
+        QueueFailureUi::StageExit { is_probe: true, .. } => None,
     }
 }
 
@@ -622,6 +717,55 @@ impl QueueWatcher {
         }
     }
 
+    /// 处理一轮任务状态变化：完成/错误/停止通知、失败 stderr 回显与失败引导。
+    ///
+    /// 只有「非 Error → Error」的转换才视为新的失败；恢复队列后已是 Error 的任务首见不弹窗。
+    fn sync_queue(&mut self, state: &mut AppState, tasks: &[QueueTaskUi]) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for task in tasks {
+            seen.insert(task.id.clone());
+            let previous = self.last_states.insert(task.id.clone(), task.state);
+            let Some(previous) = previous else { continue };
+            if previous == task.state {
+                continue;
+            }
+            match task.state {
+                QueueTaskState::Completed => {
+                    state.notify(
+                        crate::events::NotificationLevel::Success,
+                        format!("编码任务已完成：{}", task.name),
+                    );
+                }
+                QueueTaskState::Error => {
+                    state.notify(
+                        crate::events::NotificationLevel::Error,
+                        format!("编码任务出错：{}", task.name),
+                    );
+                    // 失败时把关键日志/建议写到 stderr：从桌面启动时 journald 可查，
+                    // 便于用户反馈「界面已关闭但任务失败」时定位 ffmpeg 真正报错。
+                    log_failed_task_to_stderr(
+                        &task.name,
+                        task.failure.as_ref(),
+                        task.latest_log.as_deref(),
+                    );
+                    // 失败引导只按失败瞬态摘要触发；免打扰/单模态去重由 AppState 处理。
+                    if let Some(guide) = failure_guide_for(task) {
+                        state.show_error_guide(guide);
+                    }
+                }
+                QueueTaskState::Stopped if previous.is_active() => {
+                    state.notify(
+                        crate::events::NotificationLevel::Warning,
+                        format!("编码任务已停止：{}", task.name),
+                    );
+                }
+                _ => {}
+            }
+        }
+        // 清掉已移除任务的状态缓存，避免 id 复用/内存增长。
+        self.last_states.retain(|id, _| seen.contains(id));
+    }
+
     /// 轮询队列快照（节流 500ms），对「运行中/暂停 → 完成/错误」的转变发通知。
     fn poll(&mut self, state: &mut AppState) {
         let now = std::time::Instant::now();
@@ -637,62 +781,13 @@ impl QueueWatcher {
             self.sync_power(state, false, 0);
             return;
         };
-        let snapshot = bridge.snapshot();
+        // 轮询直接读取事件转发线程预构建发布的共享 Arc，
+        // 不触发全量快照构建/深克隆。
+        let snapshot = bridge.snapshot_shared();
         // 3FUI「有任务时系统保持状态」：随运行/暂停任务数与设置实时切换（平台层幂等）。
         let running_or_paused = crate::pages::queue::running_or_paused_count(&snapshot.tasks);
         self.sync_power(state, true, running_or_paused);
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for task in &snapshot.tasks {
-            seen.insert(task.id.clone());
-            let previous = self.last_states.insert(task.id.clone(), task.state);
-            let Some(previous) = previous else { continue };
-            if previous == task.state {
-                continue;
-            }
-            match task.state {
-                crate::pages::queue::QueueTaskState::Completed => {
-                    state.notify(
-                        crate::events::NotificationLevel::Success,
-                        format!("编码任务已完成：{}", task.name),
-                    );
-                }
-                crate::pages::queue::QueueTaskState::Error => {
-                    state.notify(
-                        crate::events::NotificationLevel::Error,
-                        format!("编码任务出错：{}", task.name),
-                    );
-                    // 失败时把最近日志写到 stderr：从桌面启动时 journald 可查，
-                    // 便于用户反馈「界面已关闭但任务失败」时定位 ffmpeg 真正报错。
-                    log_failed_task_to_stderr(&task.name, task.latest_log.as_deref());
-                    // 3FUI 6.6.2 新手引导：队列失败时说明日志入口/ffmpeg 路径入口，
-                    // 并支持今日/本月/永久免打扰（已有引导或已免打扰时自动忽略）。
-                    // 启动进程失败（spawn 失败，常见于 ffmpeg 路径失效）改用缺失引导，
-                    // 直接给出安装/指定路径说明；其余失败给通用日志入口引导。
-                    let spawn_failed = task
-                        .latest_log
-                        .as_deref()
-                        .is_some_and(|text| text.contains("启动进程失败"));
-                    let guide = if spawn_failed {
-                        events::ErrorGuide::ffmpeg_missing(task.latest_log.as_deref())
-                    } else {
-                        events::ErrorGuide::queue_task_failed_with_log(
-                            &task.name,
-                            task.latest_log.as_deref(),
-                        )
-                    };
-                    state.show_error_guide(guide);
-                }
-                crate::pages::queue::QueueTaskState::Stopped if previous.is_active() => {
-                    state.notify(
-                        crate::events::NotificationLevel::Warning,
-                        format!("编码任务已停止：{}", task.name),
-                    );
-                }
-                _ => {}
-            }
-        }
-        // 清掉已移除任务的状态缓存，避免 id 复用/内存增长。
-        self.last_states.retain(|id, _| seen.contains(id));
+        self.sync_queue(state, &snapshot.tasks);
     }
 }
 
@@ -785,6 +880,35 @@ fn apply_quiet_app_ui_event(
     }
 }
 
+/// 处理批量添加结果事件：结算 pending、清表/切页并展示共享通知或错误模态。
+///
+/// - 通知复用 `state.notifications` → `widgets::show_notifications`，锚定到准备列表或
+///   编码队列表格最近一帧矩形；文案/时长见 `state::batch_add_*`；
+/// - 重复/未知/来源不匹配结果返回 `false` 并被忽略（不乱清 pending/不重复提示）。
+pub(crate) fn apply_queue_batch_add_finished(
+    state: &mut AppState,
+    request_id: u64,
+    origin: QueueBatchOrigin,
+    outcome: QueueBatchAddOutcome,
+) -> bool {
+    match state.complete_batch_add(request_id, origin, outcome) {
+        crate::state::BatchAddCompletion::Ignored => false,
+        crate::state::BatchAddCompletion::Quiet => true,
+        crate::state::BatchAddCompletion::ErrorDialog { title, message } => {
+            state.show_error_dialog(title, message);
+            true
+        }
+        crate::state::BatchAddCompletion::Notice(tip) => {
+            let anchor = match tip.anchor {
+                crate::state::BatchAddTipAnchor::PrepareList => state.prepare_list_anchor,
+                crate::state::BatchAddTipAnchor::QueueList => state.queue_list_anchor,
+            };
+            state.notify_timed_at(tip.level, anchor, tip.text, tip.ttl);
+            true
+        }
+    }
+}
+
 /// 退出路径规划：无运行/暂停任务直接退出，否则先弹确认（3FUI `确认退出方式`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuitPlan {
@@ -822,7 +946,9 @@ fn quit_transition(action: ConfirmAction, save_result: Result<(), String>) -> Qu
             Err(error) => QuitTransition::PromptSaveFailure(error),
         },
         ConfirmAction::QuitIgnoreSaveError => QuitTransition::Close,
-        ConfirmAction::FreeMemory | ConfirmAction::None => QuitTransition::Cancel,
+        ConfirmAction::FreeMemory
+        | ConfirmAction::SuppressQueueSelfRecoveryNotice
+        | ConfirmAction::None => QuitTransition::Cancel,
     }
 }
 
@@ -879,6 +1005,7 @@ impl FfmpegFreeuiRsApp {
         screenshot: Option<PathBuf>,
         startup_page: Option<String>,
         system_chrome: bool,
+        startup_layout: Option<WindowLayout>,
     ) -> Self {
         let (ui_tx, ui_rx) = events::ui_event_channel();
         let (cmd_tx, cmd_rx) = events::ui_command_channel();
@@ -886,8 +1013,16 @@ impl FfmpegFreeuiRsApp {
         // 系统监控线程（每 1s 采样一次；/proc 读取 + 可选 GPU 数据源，放在后台避免卡 UI）。
         spawn_monitor_thread(ui_tx.clone());
         // 启动即后台探测 ffmpeg（版本/编码器/滤镜/硬件加速）。
-        // 能力探测使用合并后的会话路径（CLI 覆盖优先，未覆盖项保持设置值）。
-        spawn_capability_probe(ui_tx.clone(), state.session_paths(), executable_dir());
+        // 能力探测使用「FFmpeg 版本管理」中 Primary（主要编码任务）的解析结果。
+        let mut state = state;
+        if state.ffmpeg_feature_paths.is_none() {
+            state.apply_ffmpeg_version_settings();
+        }
+        let primary_paths = state
+            .ffmpeg_paths
+            .clone()
+            .unwrap_or_else(|| state.feature_paths(FfmpegFeature::PrimaryEncode));
+        spawn_capability_probe(ui_tx.clone(), primary_paths);
 
         let mut background = Background::new();
         background.set_opacity(0.55);
@@ -899,7 +1034,6 @@ impl FfmpegFreeuiRsApp {
         let stream_selector_demo_allowed =
             stream_selector_demo_allowed(screenshot.is_some(), startup_page.as_deref());
 
-        let mut state = state;
         // 截图模式：若当前是空预设，载入一个内置预设，保证参数页截图有真实内容。
         if state.screenshot.is_some()
             && state.selected_preset_name.is_none()
@@ -920,8 +1054,10 @@ impl FfmpegFreeuiRsApp {
         }
         state.capabilities_probing = true;
         let applied_scale = state.scale;
-        // 窗口尺寸/位置持久化：启动时只读一次，首帧下发（截图模式不下发，见 apply_window_layout）。
-        let layout_restore = ui_layout::load(&state.data.root);
+        let screenshot_mode = screenshot.is_some();
+        let startup_notice_pending = screenshot.is_none() && state.screenshot.is_none();
+        // 窗口尺寸/位置持久化与启动恢复：协调器持有启动布局，首帧按策略校准/恢复位置。
+        let window_scale = WindowScale::new(startup_layout, state.scale, screenshot_mode);
         Self {
             state,
             background,
@@ -931,6 +1067,9 @@ impl FfmpegFreeuiRsApp {
             cmd_tx,
             cmd_rx,
             applied_scale,
+            window_scale,
+            native_window_handle: None,
+            viewport_rect_ppp: None,
             queue_watch: QueueWatcher::default(),
             system_chrome,
             system_title_sent: false,
@@ -940,11 +1079,12 @@ impl FfmpegFreeuiRsApp {
             stream_selector_demo_allowed,
             stream_selector_demo_env_warned: false,
             close_gate: CloseRequestGate::default(),
-            layout_restore,
-            layout_saved: layout_restore,
+            layout_saved: startup_layout,
             layout_saved_at: None,
             layout_save_failed: false,
             native_drop_installed: false,
+            startup_notice_pending,
+            startup_notice_grace_frames: 3,
         }
     }
 
@@ -975,7 +1115,9 @@ impl FfmpegFreeuiRsApp {
     /// 当前运行中/暂停任务数量（3FUI `获取进行中任务数量`；断开任务状态沿用两者，也计入）。
     fn running_or_paused_tasks(&self) -> usize {
         crate::pages::queue::bridge()
-            .map(|bridge| crate::pages::queue::running_or_paused_count(&bridge.snapshot().tasks))
+            .map(|bridge| {
+                crate::pages::queue::running_or_paused_count(&bridge.snapshot_shared().tasks)
+            })
             .unwrap_or(0)
     }
 
@@ -1040,6 +1182,14 @@ impl FfmpegFreeuiRsApp {
                     Some(rect) => self.state.notify_at(level, rect, text),
                     None => self.state.notify(level, text),
                 },
+                UiEvent::FfmpegVersionScan { generation, result } => {
+                    if let Some(error) =
+                        self.state.ffmpeg_versions.handle_result(generation, result)
+                    {
+                        // 过期/取消结果静默丢弃；失败时保留旧列表并显示错误。
+                        self.state.error(error);
+                    }
+                }
                 UiEvent::Capabilities {
                     paths,
                     capabilities,
@@ -1061,11 +1211,47 @@ impl FfmpegFreeuiRsApp {
                 UiCommand::RecheckFfmpeg => {
                     if !self.state.capabilities_probing {
                         self.state.capabilities_probing = true;
-                        spawn_capability_probe(
-                            self.ui_tx.clone(),
-                            self.state.session_paths(),
-                            executable_dir(),
-                        );
+                        let paths = self.state.ffmpeg_paths.clone().unwrap_or_else(|| {
+                            self.state.feature_paths(FfmpegFeature::PrimaryEncode)
+                        });
+                        spawn_capability_probe(self.ui_tx.clone(), paths);
+                    }
+                }
+                UiCommand::ScanFfmpegVersions { generation } => {
+                    if generation == self.state.ffmpeg_versions.generation
+                        && self.state.ffmpeg_versions.scan_started
+                    {
+                        let settings = self.state.settings.ffmpeg_versions.clone();
+                        let context =
+                            ffmpegfreeui_rs_platform::ffmpeg_versions::ScanContext::from_env();
+                        let cancel = self.state.ffmpeg_versions.cancel.clone();
+                        let tx = self.ui_tx.clone();
+                        let spawn = std::thread::Builder::new()
+                            .name("ffmpeg-versions-scan".to_owned())
+                            .spawn(move || {
+                                let result = match ffmpegfreeui_rs_platform::ffmpeg_versions::scan(
+                                    &settings,
+                                    &context,
+                                    cancel.as_deref(),
+                                ) {
+                                    Ok(entries) => FfmpegVersionScanResult::Entries(entries),
+                                    Err(ffmpegfreeui_rs_platform::ffmpeg_versions::ScanError::Cancelled) => {
+                                        FfmpegVersionScanResult::Cancelled
+                                    }
+                                    Err(ffmpegfreeui_rs_platform::ffmpeg_versions::ScanError::Worker(message)) => {
+                                        FfmpegVersionScanResult::Failed(message)
+                                    }
+                                };
+                                let _ = tx.send(UiEvent::FfmpegVersionScan { generation, result });
+                            });
+                        if let Err(error) = spawn {
+                            let _ = self.ui_tx.send(UiEvent::FfmpegVersionScan {
+                                generation,
+                                result: FfmpegVersionScanResult::Failed(format!(
+                                    "无法启动扫描线程：{error}"
+                                )),
+                            });
+                        }
                     }
                 }
                 UiCommand::Notify {
@@ -1078,6 +1264,10 @@ impl FfmpegFreeuiRsApp {
                 },
                 UiCommand::SaveSettings => {
                     save_settings(&mut self.state, crate::pages::queue::bridge());
+                }
+                UiCommand::ApplyQueueSelfRecovery => {
+                    // 不等待设置写盘：队列运行时开关立即生效（写失败时仍保持引擎侧状态）。
+                    apply_queue_self_recovery(&self.state, crate::pages::queue::bridge());
                 }
             }
         }
@@ -1114,6 +1304,18 @@ impl FfmpegFreeuiRsApp {
                 crate::events::AppUiEvent::ShowInfoDialog { title, message } => {
                     self.state.show_message_dialog(title, message);
                 }
+                crate::events::AppUiEvent::QueueBatchAddFinished {
+                    request_id,
+                    origin,
+                    outcome,
+                } => {
+                    let _ = apply_queue_batch_add_finished(
+                        &mut self.state,
+                        request_id,
+                        origin,
+                        outcome,
+                    );
+                }
                 // 其余（内部事件）已在上面消费；保留兜底避免未来新增变体漏处理。
                 _ => {}
             }
@@ -1122,15 +1324,21 @@ impl FfmpegFreeuiRsApp {
 
     /// 处理拖入窗口的文件：按当前页面分流。
     ///
-    /// - `Page::Queue`：直接把文件加入编码队列并开始（复用准备页「加入编码队列」的
-    ///   [`QueueUiCommand::AddPresetFiles`]；引擎在队列空闲时会立即调度新任务），
-    ///   **不**写入「准备文件」、也**不**弹「已加入准备文件」提示（提示由适配层给出
-    ///   「已添加 N 个任务」）；
+    /// - `Page::Queue`：经队列页异步批量提交（pending 防重入、结果由
+    ///   `QueueBatchAddFinished` 提示），引擎在队列空闲时会立即调度新任务，
+    ///   **不**写入「准备文件」、也**不**弹「已加入准备文件」提示；
     /// - 其它页面：追加到「准备文件」列表（原行为）。
     ///
     /// 可视化媒体流选择器打开时，拖放归选择器消费（3FUI 选择器绑定窗体/控件拖放）。
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         if self.state.stream_selector.open {
+            return;
+        }
+        // FFmpeg 版本管理页自行消费拖入的目录/文件（按目录识别规则登记自定义 FFmpeg）；
+        // 不再把同一拖放同时加入「准备文件」。
+        if self.state.page == crate::state::Page::Settings
+            && self.state.settings_page == SettingsPage::FfmpegVersions
+        {
             return;
         }
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
@@ -1182,6 +1390,7 @@ impl FfmpegFreeuiRsApp {
 
     /// 队列页拖放：用当前参数面板预设直接建任务（= 开始），返回是否已交给队列。
     ///
+    /// 走与队列页添加/拖放相同的异步批量提交与 pending 防重入；
     /// 队列桥未接线（截图/演示环境）时返回 `false`，调用方回退到「准备文件」路径，
     /// 保证文件不会因为页面处于队列页而丢失。
     fn drop_into_queue(&mut self, paths: &[PathBuf]) -> bool {
@@ -1192,64 +1401,123 @@ impl FfmpegFreeuiRsApp {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        match serde_json::to_string(&self.state.preset) {
-            Ok(preset_json) => bridge.send(QueueUiCommand::AddPresetFiles { paths, preset_json }),
-            // 预设无法序列化时降级为「仅路径」命令（适配层会提示失败原因）。
-            Err(_) => bridge.send(QueueUiCommand::AddFiles { paths }),
-        }
-        true
+        crate::pages::queue::submit_queue_batch_with(&mut self.state, Some(bridge.as_ref()), paths)
     }
 
-    /// 首帧把上次退出时的窗口尺寸/位置下发给 winit（只下发一次，之后尊重用户拖动）。
+    /// 采集本帧窗口几何/缩放，交给窗口缩放协调器。
     ///
-    /// 截图模式（尺寸由验收矩阵/`FFMPEGFREEUI_RS_SCREENSHOT_SIZE` 决定）与启动即最大化
-    /// 时不覆盖当前几何，避免污染截图基线或覆盖 `--fullscreen` 启动参数。
-    fn apply_window_layout(&mut self, ctx: &egui::Context) {
-        let Some(layout) = self.layout_restore.take() else {
+    /// eframe 在本帧 prepare（`begin_pass` 之前）用上一 pass 的 zoom 计算 `viewport` 点值；
+    /// 本帧 `pixels_per_point` 已切到新 zoom。这里用上一帧缓存的 `viewport_rect_ppp` 把
+    /// viewport 点值换算到当前 zoom：内/外框尺寸与显示器尺寸乘 `current/rect_ppp`，外框位置
+    /// 用 `rect_ppp` 还原为物理像素。否则缩放生效首帧的位置/装饰/显示器物理换算会偏移。
+    fn viewport_metrics(&mut self, ctx: &egui::Context) -> ViewportMetrics {
+        let (viewport, current_ppp) =
+            ctx.input(|input| (input.viewport().clone(), input.pixels_per_point));
+        let native_ppp = viewport
+            .native_pixels_per_point
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0);
+        let rect_ppp = self
+            .viewport_rect_ppp
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(native_ppp);
+        let rect_scale = if current_ppp.is_finite() && current_ppp > 0.0 {
+            current_ppp / rect_ppp
+        } else {
+            1.0
+        };
+        let zoom = ctx.zoom_factor();
+        let mode = if viewport.fullscreen == Some(true) {
+            WindowMode::Fullscreen
+        } else if viewport.maximized == Some(true) {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Normal
+        };
+        let inner_points = viewport
+            .inner_rect
+            .map(|rect| rect.size() * rect_scale)
+            .unwrap_or_else(|| ctx.viewport_rect().size());
+        let outer_size_points = viewport.outer_rect.map(|rect| rect.size() * rect_scale);
+        let outer_origin_physical = viewport
+            .outer_rect
+            .map(|rect| rect.min.to_vec2() * rect_ppp);
+        let monitor_points = viewport.monitor_size.map(|size| size * rect_scale);
+        let work_area_physical =
+            ffmpegfreeui_rs_platform::window_area::work_area_physical(self.native_window_handle)
+                .map(|area| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(area.left as f32, area.top as f32),
+                        egui::pos2(area.right as f32, area.bottom as f32),
+                    )
+                });
+        self.viewport_rect_ppp = Some(current_ppp);
+        ViewportMetrics {
+            inner_points,
+            outer_size_points,
+            outer_origin_physical,
+            ppp: current_ppp,
+            native_ppp,
+            zoom,
+            mode,
+            monitor_points,
+            work_area_physical,
+        }
+    }
+
+    /// 执行协调器返回的窗口命令（先 `InnerSize`，再 `MinInnerSize`，需要时补偿 `OuterPosition`）。
+    fn apply_scale_action(&self, ctx: &egui::Context, action: ScaleAction) {
+        let ScaleAction::ApplyWindow {
+            inner_points,
+            min_points,
+            outer_origin_physical,
+        } = action
+        else {
             return;
         };
-        if self.state.screenshot.is_some() {
-            return;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner_points));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_points));
+        if let Some(origin) = outer_origin_physical {
+            let ppp = ctx.pixels_per_point();
+            if ppp.is_finite() && ppp > 0.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    origin.x / ppp,
+                    origin.y / ppp,
+                )));
+            }
         }
-        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-        if maximized {
-            return;
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-            layout.w, layout.h,
-        )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-            layout.x, layout.y,
-        )));
+        ctx.request_repaint();
     }
 
     /// 窗口尺寸/位置变化超过 1px 时落盘 `data/ui-layout.json`（节流 500ms，拖动不刷盘）。
     ///
-    /// 最小化/被平台隐藏的帧拿不到 `inner_rect`，直接跳过，避免把 0×0 写进布局文件。
-    fn persist_window_layout(&mut self, ctx: &egui::Context) {
-        let (inner, outer) = ctx.input(|input| {
-            let viewport = input.viewport();
-            (viewport.inner_rect, viewport.outer_rect)
-        });
-        let Some(inner) = inner else {
+    /// 只在协调器判定普通、稳定、非过渡时写入：最大化/全屏、过渡帧与截图模式不写，
+    /// 避免把最大化尺寸或中间状态写成普通布局。尺寸写逻辑工作区；位置写外框左上角物理像素
+    /// （Wayland 等无外框位置时只更新尺寸、保留旧 `x/y`）。
+    fn persist_window_layout(&mut self, metrics: &ViewportMetrics) {
+        let Some((workspace, origin)) = self.window_scale.persistable(metrics) else {
             return;
         };
-        if !inner.width().is_finite() || !inner.height().is_finite() {
+        if !workspace.x.is_finite() || !workspace.y.is_finite() {
             return;
         }
-        let (w, h) = (inner.width(), inner.height());
-        let pos = outer.map(|rect| (rect.min.x, rect.min.y));
+        let pos = origin
+            .filter(|origin| origin.x.is_finite() && origin.y.is_finite())
+            .map(|origin| (origin.x, origin.y));
         let current = WindowLayout {
-            w,
-            h,
+            w: workspace.x,
+            h: workspace.y,
             x: pos.map_or(0.0, |(x, _)| x),
             y: pos.map_or(0.0, |(_, y)| y),
+            pos_physical: true,
         };
         if let Some(saved) = self.layout_saved {
             let same_size = (saved.w - current.w).abs() < 1.0 && (saved.h - current.h).abs() < 1.0;
             let same_pos =
                 pos.is_none_or(|(x, y)| (saved.x - x).abs() < 1.0 && (saved.y - y).abs() < 1.0);
-            if same_size && same_pos {
+            // 旧文件位置是 egui 点：数值碰巧相同也要写一次升级为物理单位（拿不到位置时除外）。
+            let same_unit = saved.pos_physical || pos.is_none();
+            if same_size && same_pos && same_unit {
                 return;
             }
         }
@@ -1260,7 +1528,7 @@ impl FfmpegFreeuiRsApp {
         {
             return;
         }
-        match ui_layout::save_window(&self.state.data.root, (w, h), pos) {
+        match ui_layout::save_window(&self.state.data.root, (workspace.x, workspace.y), pos) {
             Ok(()) => {
                 self.layout_saved = Some(current);
                 self.layout_saved_at = Some(now);
@@ -1290,7 +1558,10 @@ impl FfmpegFreeuiRsApp {
             if let Ok(handle) = frame.window_handle()
                 && let RawWindowHandle::Win32(win32) = handle.as_raw()
             {
-                ffmpegfreeui_rs_platform::window_drag::install(win32.hwnd.get());
+                let hwnd = win32.hwnd.get();
+                // 记录主窗口句柄：窗口缩放协调器的平台工作区查询（MonitorFromWindow）使用。
+                self.native_window_handle = Some(hwnd);
+                ffmpegfreeui_rs_platform::window_drag::install(hwnd);
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -1452,7 +1723,6 @@ impl FfmpegFreeuiRsApp {
             .show(ui, |ui| {
                 // 3FUI：搜索框 180×30 @ (10,10)，然后 10px 间距后首项 y=50。
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.spacing_mut().scroll.bar_width = 8.0;
                 widgets::search_field(
                     ui,
                     "nav-search",
@@ -1461,7 +1731,7 @@ impl FfmpegFreeuiRsApp {
                     180.0,
                 );
                 ui.add_space(10.0);
-                egui::ScrollArea::vertical()
+                let nav_scroll = egui::ScrollArea::vertical()
                     .id_salt("ffmpegfreeui-rs-main-nav")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1482,6 +1752,12 @@ impl FfmpegFreeuiRsApp {
                             }
                         }
                     });
+                crate::wheel::record_scroll_target(
+                    ui,
+                    &nav_scroll,
+                    crate::wheel::TargetKind::Rows,
+                    theme.item_height,
+                );
             });
     }
 
@@ -1611,6 +1887,12 @@ impl FfmpegFreeuiRsApp {
                             ctx.forget_all_images();
                             self.state.info("已清理图像/纹理缓存");
                         }
+                        ConfirmAction::SuppressQueueSelfRecoveryNotice => {
+                            // “不再提示”：写入 suppressed_notices 并立即持久化设置。
+                            if self.state.suppress_self_recovery_startup_notice() {
+                                persist_settings(&mut self.state);
+                            }
+                        }
                         ConfirmAction::None => {}
                     }
                 }
@@ -1715,7 +1997,34 @@ impl FfmpegFreeuiRsApp {
     }
 }
 
+/// 本帧滚轮策略：仅当原始输入含滚轮事件时读取平台设置（避免无滚轮帧无谓系统调用）。
+fn wheel_policy_for_raw_input(raw_input: &egui::RawInput) -> WheelScrollLines {
+    if raw_input
+        .events
+        .iter()
+        .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
+    {
+        ffmpegfreeui_rs_platform::input::wheel_scroll_lines()
+    } else {
+        WheelScrollLines::Unknown
+    }
+}
+
+/// 应用滚轮策略与目标改写（`App::raw_input_hook` 的接线实现；无头测试复用同一入口）。
+pub(crate) fn apply_wheel_raw_input(
+    ctx: &egui::Context,
+    raw_input: &mut egui::RawInput,
+    policy: WheelScrollLines,
+) {
+    crate::wheel::process_raw_input(ctx, raw_input, policy);
+}
+
 impl eframe::App for FfmpegFreeuiRsApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let policy = wheel_policy_for_raw_input(raw_input);
+        apply_wheel_raw_input(ctx, raw_input, policy);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe 在最小化/遮挡时只调用 `logic`（不调用 `ui`）：关闭拦截必须两处都处理，
         // 否则窗口关闭会绕过退出确认/队列保存直接退出（shared 去重门避免同帧重复处理）。
@@ -1723,6 +2032,7 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // 最小化/遮挡时任务仍在跑：队列轮询（通知 + 系统休眠抑制）也要继续跟随状态，
         // 否则任务结束/暂停后 inhibitor 会一直保留；节流保证同帧只执行一次。
         self.queue_watch.poll(&mut self.state);
+        self.state.expire_batch_add_pending();
         // 隐藏时 eframe 不再调用 `ui`，由 `logic` 主动安排下一次轮询：任务结束/暂停后
         // 及时释放 inhibitor（3FUI WinForms 消息泵在最小化时同样处理任务事件）。
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -1731,6 +2041,8 @@ impl eframe::App for FfmpegFreeuiRsApp {
     fn on_exit(&mut self) {
         // eframe 关窗兜底：释放系统休眠抑制，避免遗留 systemd-inhibit/caffeinate 子进程。
         power::shutdown();
+        // 应用退出时取消仍在运行的 FFmpeg 版本扫描（后台线程尽快结束子进程/回收）。
+        self.state.ffmpeg_versions.leave();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1745,25 +2057,87 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // 先处理窗口关闭请求（取消关闭 + 退出确认），再渲染本帧。
         self.handle_close_request(&ctx);
 
-        // 首帧：恢复上次退出时的窗口尺寸/位置，并安装 Windows 原生拖放钩子（UIPI）。
-        self.apply_window_layout(&ctx);
+        // 安装 Windows 原生拖放钩子（UIPI）并记录主窗口句柄（窗口工作区查询用）。
         self.install_native_drop_hook(frame);
         // 所有表格（prepare/dyn_table）的列宽拖动提交统一落盘到 `<数据目录>/ui-layout.json`。
         crate::table_layout::set_persisted_table_root(&ctx, Some(self.state.data.root.as_path()));
 
         // 缩放/动画/主题模式/系统主题变化时重新解析并应用主题。
         let desired = crate::theme::Theme::for_mode_ctx(&ctx, self.state.settings.ui.theme);
-        if (self.state.scale - self.applied_scale).abs() > f32::EPSILON
+        let scale_pending = (self.state.scale - self.applied_scale).abs() > f32::EPSILON;
+        // 运行时 zoom 与设置不一致（键盘缩放/注入等）：按设置重施主题并协调一次窗口。
+        let zoom_drift = (ctx.zoom_factor() - self.state.scale).abs() > f32::EPSILON;
+        if scale_pending
+            || zoom_drift
             || desired.palette != self.state.theme.palette
             || self.state.settings.ui.animations != self.state.theme.animations
         {
             self.apply_theme(&ctx);
         }
+        if scale_pending || zoom_drift {
+            // 设置提交/漂移纠正：normal workspace 保持不变，只记录目标 zoom；新 zoom 在下一
+            // pass 生效后才由协调器发窗口命令（绝不在 set_zoom_factor 当帧用旧 ppp 发尺寸）。
+            self.window_scale.request_scale(ScaleRequest {
+                workspace: self.window_scale.normal_workspace(),
+                target_zoom: self.state.scale,
+            });
+        }
+
+        // 窗口缩放协调：最大化/全屏延迟到还原；普通窗口在 zoom 生效后校准/套用目标工作区；
+        // 启动首帧同时恢复保存位置（旧逻辑点位置按当前 ppp 换算一次）。
+        let hidden = ctx.input(|input| {
+            let viewport = input.viewport();
+            viewport.minimized == Some(true) || viewport.occluded == Some(true)
+        });
+        let mut metrics = None;
+        if !hidden {
+            let current = self.viewport_metrics(&ctx);
+            let action = self.window_scale.observe(
+                current,
+                self.state.scale,
+                self.state.screenshot.is_some(),
+            );
+            self.apply_scale_action(&ctx, action);
+            if self.window_scale.take_min_workspace_conflict() {
+                eprintln!(
+                    "[ffmpegfreeui-rs][窗口] 当前显示器工作区无法容纳最小逻辑工作区（1184×661）：\
+                     保持最小逻辑工作区并允许窗口超出工作区"
+                );
+            }
+            metrics = Some(current);
+        }
 
         self.background.ensure_textures(&ctx);
+        // FFmpeg 版本管理页可见性：进入/离开驱动后台扫描（代次/取消由页面状态机管理）。
+        let version_manager_visible = self.state.page == crate::state::Page::Settings
+            && self.state.settings_page == SettingsPage::FfmpegVersions;
+        if let Some(command) = self
+            .state
+            .sync_ffmpeg_versions_visibility(version_manager_visible)
+        {
+            let _ = self.cmd_tx.send(command);
+        }
         self.drain_events();
         self.drain_commands();
         self.drain_app_ui_events(&ctx);
+        self.state.expire_batch_add_pending();
+        // 启动说明模态（3FUI `FormMain_v6_Shown`）：开关开启、未抑制、无其它模态时显示一次；
+        // 启动错误模态优先，关闭后下一帧再尝试。截图模式/关闭状态不显示。
+        if self.startup_notice_pending {
+            if self.startup_notice_grace_frames > 0 {
+                self.startup_notice_grace_frames -= 1;
+            } else if !self.state.settings.queue.self_recovery_enabled
+                || self
+                    .state
+                    .settings
+                    .is_notice_silenced(crate::events::QUEUE_SELF_RECOVERY_NOTICE_KEY)
+            {
+                // 启动时开关关闭/已抑制：本会话不再显示（之后即使重新开启也要下次启动才提示）。
+                self.startup_notice_pending = false;
+            } else if self.state.maybe_show_self_recovery_startup_notice() {
+                self.startup_notice_pending = false;
+            }
+        }
         self.handle_dropped_files(&ctx);
         self.queue_watch.poll(&mut self.state);
 
@@ -1793,12 +2167,17 @@ impl eframe::App for FfmpegFreeuiRsApp {
         // 2px 强调色焦点环（Foreground 层、不参与交互、不抢焦点）。
         crate::widgets::paint_keyboard_focus_ring(&ctx, &self.state.theme);
 
-        // 窗口尺寸/位置持久化：变化超过 1px 才写盘（节流 500ms）。
-        self.persist_window_layout(&ctx);
+        // 窗口尺寸/位置持久化：只写普通、稳定、非过渡帧（变化超过 1px，节流 500ms）。
+        if let Some(metrics) = metrics.as_ref() {
+            self.persist_window_layout(metrics);
+        }
 
         // 截图模式：渲染稳定后截图并退出；普通模式周期性重绘以接收监控事件。
         if self.screenshot.is_active() {
             self.screenshot.tick(&ctx);
+            ctx.request_repaint();
+        } else if self.window_scale.is_busy() {
+            // resize 过渡/等待 apply：尽快重绘以收敛（最多 TRANSITION_FRAMES 帧）。
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1862,7 +2241,14 @@ fn apply_capability_event(
     capabilities: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities>,
     error: Option<String>,
 ) {
-    // 3FUI 6.6.2：ffmpeg/ffprobe 缺失或路径失效时给出「怎么装/去哪设置路径」引导。
+    // 过期探测结果（Primary 在探测期间被改变）丢弃，避免旧构建的能力覆盖新选择。
+    if let Some(event_paths) = &paths
+        && let Some(current) = state.ffmpeg_paths.as_ref()
+        && (event_paths.ffmpeg != current.ffmpeg || event_paths.ffprobe != current.ffprobe)
+    {
+        return;
+    }
+    // 3FUI 6.6.2：ffmpeg/ffprobe 缺失或路径失效时给出「怎么装/去哪设置」引导。
     // 仅探测失败触发；已有引导或已免打扰时 `show_error_guide` 自动忽略（不刷屏）。
     let guide = if capabilities.is_none() {
         error
@@ -1871,13 +2257,12 @@ fn apply_capability_event(
     } else {
         None
     };
-    // 发布/清除本次运行的运行时路径：拿不到 AppState 的弹窗（画面区域预览等）读取同一份结果。
-    match &paths {
-        Some(paths) => crate::state::install_runtime_ffmpeg_paths(paths.clone()),
-        None => crate::state::clear_runtime_ffmpeg_paths(),
-    }
     state.capabilities_probing = false;
-    state.ffmpeg_paths = paths;
+    // `ffmpeg_paths` 是 Primary 当前解析结果（由版本设置写入）；仅在尚未应用版本设置时
+    // 用探测路径兜底，探测失败不清空 Primary 结果与运行时路径（供旧页面兼容）。
+    if state.ffmpeg_paths.is_none() && paths.is_some() {
+        state.ffmpeg_paths = paths;
+    }
     state.capabilities = capabilities;
     state.capabilities_error = error;
     if let Some(guide) = guide {
@@ -2105,31 +2490,6 @@ fn paint_window_button(
 // ---------------------------------------------------------------------------
 
 /// 可执行文件所在目录（ffmpeg 探测的「程序目录」优先级之一）。
-fn executable_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// 解析并发布本次运行的 ffmpeg 路径（启动时与能力探测共用；含 CLI 会话覆盖）。
-///
-/// 发布到 [`crate::state::runtime_ffmpeg_paths`]：没有 `AppState` 的页面/弹窗
-/// （例如画面区域预览）应优先读取它，而不是重新按 `DataPaths::resolve(None)` 猜目录。
-fn publish_runtime_ffmpeg_paths(path_settings: &PathSettings) -> Option<ffmpeg::FfmpegPaths> {
-    match ffmpeg::resolve(path_settings, &executable_dir()) {
-        Ok(paths) => {
-            crate::state::install_runtime_ffmpeg_paths(paths.clone());
-            Some(paths)
-        }
-        Err(error) => {
-            eprintln!("[ffmpegfreeui-rs][警告] UI 启动解析 ffmpeg 失败：{error}");
-            crate::state::clear_runtime_ffmpeg_paths();
-            None
-        }
-    }
-}
-
 /// 后台系统监控线程（每 1s 采样一次，发送 [`UiEvent::SystemSample`]）。
 fn spawn_monitor_thread(tx: Sender<UiEvent>) {
     std::thread::spawn(move || {
@@ -2149,23 +2509,21 @@ fn spawn_monitor_thread(tx: Sender<UiEvent>) {
     });
 }
 
-/// 后台 ffmpeg 能力探测线程。
+/// 后台 ffmpeg 能力探测线程（使用 Primary 解析快照）。
 fn spawn_capability_probe(
     tx: Sender<UiEvent>,
-    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
-    exe_dir: PathBuf,
+    paths: ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths,
 ) {
     std::thread::spawn(move || {
-        let result = ffmpeg::resolve(&path_settings, &exe_dir)
-            .and_then(|paths| ffmpeg::probe(&paths).map(|capabilities| (paths, capabilities)));
-        let event = match result {
-            Ok((paths, capabilities)) => UiEvent::Capabilities {
+        let event = match ffmpeg::probe(&paths) {
+            Ok(capabilities) => UiEvent::Capabilities {
                 paths: Some(paths),
                 capabilities: Some(capabilities),
                 error: None,
             },
             Err(error) => UiEvent::Capabilities {
-                paths: None,
+                // 失败也带探测路径：应用层据此识别过期探测。
+                paths: Some(paths),
                 capabilities: None,
                 error: Some(error.to_string()),
             },
@@ -2348,6 +2706,366 @@ mod tests {
         assert!(state.notifications.is_empty());
     }
 
+    /// 批量结果测试的假桥：只记录请求，不启动 worker/不改全局桥。
+    struct BatchTestBridge {
+        requests: std::sync::Mutex<Vec<crate::pages::queue::QueueBatchAddRequest>>,
+    }
+
+    impl BatchTestBridge {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<crate::pages::queue::QueueBatchAddRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl crate::pages::queue::QueueBridge for BatchTestBridge {
+        fn snapshot(&self) -> crate::pages::queue::QueueUiSnapshot {
+            crate::pages::queue::QueueUiSnapshot::default()
+        }
+
+        fn send(&self, _command: crate::pages::queue::QueueUiCommand) {}
+
+        fn add_preset_files(&self, request: crate::pages::queue::QueueBatchAddRequest) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+        }
+    }
+
+    fn batch_app_state(tag: &str) -> AppState {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-app-batch-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        AppState::new(DataPaths::from_root(root), Settings::default())
+    }
+
+    fn batch_anchor(x: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, 40.0), egui::vec2(600.0, 300.0))
+    }
+
+    /// 准备页成功结果（count>0）→ 清空准备列表/选择、切到队列页、共享成功提示。
+    #[test]
+    fn prepare_success_clears_and_switches() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("prepare-success");
+        state.navigate(Page::Prepare);
+        state.prepared_files = vec![
+            crate::state::PreparedFile::from_path(PathBuf::from("/videos/a.mp4")),
+            crate::state::PreparedFile::from_path(PathBuf::from("/videos/b.mkv")),
+        ];
+        state.prepared_selected = Some(1);
+        state.prepare_list_anchor = Some(batch_anchor(10.0));
+        state.queue_list_anchor = Some(batch_anchor(20.0));
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned(), "/videos/b.mkv".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+        assert!(state.prepare_join_pending());
+
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::Added { count: 2 },
+        ));
+
+        assert!(!state.prepare_join_pending(), "结果到达后必须解除 pending");
+        assert!(state.prepared_files.is_empty(), "成功后必须清空准备列表");
+        assert!(state.prepared_selected.is_none(), "成功后必须清空选择");
+        assert_eq!(state.page, Page::Queue, "成功后必须切到编码队列页");
+        let notice = state.notifications.back().expect("应有成功提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Success);
+        assert_eq!(notice.text, "已将 2 个文件加入编码队列");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_SUCCESS_TIP_TTL);
+        assert_eq!(notice.anchor, state.queue_list_anchor);
+        assert_eq!(bridge.requests().len(), 1);
+    }
+
+    /// 准备页缺失结果 → 保留列表/选择/页面，展示共享缺失提示（约 2.6s）。
+    #[test]
+    fn prepare_missing_keeps_list() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("prepare-missing");
+        state.navigate(Page::Prepare);
+        state.prepared_files = vec![
+            crate::state::PreparedFile::from_path(PathBuf::from("/videos/a.mp4")),
+            crate::state::PreparedFile::from_path(PathBuf::from("/videos/missing.mp4")),
+        ];
+        state.prepared_selected = Some(0);
+        state.prepare_list_anchor = Some(batch_anchor(10.0));
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned(), "/videos/missing.mp4".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::MissingFile {
+                path: "/videos/missing.mp4".to_owned(),
+            },
+        ));
+
+        assert!(!state.prepare_join_pending());
+        assert_eq!(state.prepared_files.len(), 2, "缺失结果必须保留准备列表");
+        assert_eq!(state.prepared_selected, Some(0), "缺失结果不得清空选择");
+        assert_eq!(state.page, Page::Prepare, "缺失结果不得切页");
+        let notice = state.notifications.back().expect("应有缺失提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Warning);
+        assert_eq!(notice.text, "找不到文件：/videos/missing.mp4");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_MISSING_TIP_TTL);
+        assert_eq!(notice.anchor, state.prepare_list_anchor);
+    }
+
+    /// 准备页失败结果 → 保留列表/页面，展示错误提示（约 3s）。
+    #[test]
+    fn prepare_failure_keeps_list_and_tip() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("prepare-failed");
+        state.navigate(Page::Prepare);
+        state.prepared_files = vec![crate::state::PreparedFile::from_path(PathBuf::from(
+            "/videos/a.mp4",
+        ))];
+        state.prepare_list_anchor = Some(batch_anchor(10.0));
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::Failed {
+                message: "预设数据无效".to_owned(),
+            },
+        ));
+
+        assert!(!state.prepare_join_pending());
+        assert_eq!(state.prepared_files.len(), 1, "失败结果必须保留准备列表");
+        assert_eq!(state.page, Page::Prepare, "失败结果不得切页");
+        let notice = state.notifications.back().expect("应有失败提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Error);
+        assert_eq!(notice.text, "加入编码队列失败：预设数据无效");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_FAILURE_TIP_TTL);
+        assert_eq!(notice.anchor, state.prepare_list_anchor);
+    }
+
+    /// 前置校验拒绝（如分段冲突）：只展示一次阻塞式错误模态；解除 pending、
+    /// 保留准备列表/页面、不额外弹通知；重复结果不再弹模态。
+    #[test]
+    fn prepare_rejected_shows_modal_once_and_clears_pending() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("prepare-rejected");
+        state.navigate(Page::Prepare);
+        state.prepared_files = vec![crate::state::PreparedFile::from_path(PathBuf::from(
+            "/videos/a.mp4",
+        ))];
+        state.prepare_list_anchor = Some(batch_anchor(10.0));
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+        assert!(state.prepare_join_pending());
+
+        let rejected = QueueBatchAddOutcome::Rejected {
+            title: "无法分段编码".to_owned(),
+            message: "分段编码不能同时设置剪辑区间。".to_owned(),
+        };
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            rejected.clone(),
+        ));
+
+        assert!(!state.prepare_join_pending(), "结果到达后必须解除 pending");
+        assert_eq!(state.prepared_files.len(), 1, "拒绝必须保留准备列表");
+        assert_eq!(state.page, Page::Prepare, "拒绝不得切页");
+        assert!(
+            state.notifications.is_empty(),
+            "拒绝只展示错误模态，不得再弹通知：{:?}",
+            state.notifications
+        );
+        let dialog = state.error_dialog.as_ref().expect("应展示阻塞式错误模态");
+        assert_eq!(dialog.title, "无法分段编码");
+        assert_eq!(dialog.message, "分段编码不能同时设置剪辑区间。");
+        assert_eq!(state.notifications.len(), 0);
+
+        // 重复结果被忽略：不得再次弹模态/通知。
+        assert!(!apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            rejected,
+        ));
+        assert_eq!(
+            state.error_dialog.as_ref().map(|d| d.title.as_str()),
+            Some("无法分段编码")
+        );
+        assert!(state.notifications.is_empty());
+    }
+
+    /// 队列来源成功结果只提示，不清空准备列表、不切页。
+    #[test]
+    fn queue_add_result_tip() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("queue-added");
+        state.navigate(Page::Queue);
+        state.prepared_files = vec![crate::state::PreparedFile::from_path(PathBuf::from(
+            "/videos/keep.mp4",
+        ))];
+        state.queue_list_anchor = Some(batch_anchor(20.0));
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Queue,
+                vec!["/videos/drop.mp4".to_owned()],
+                false,
+            )
+            .expect("应登记 pending");
+        assert!(state.queue_add_pending());
+
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Queue,
+            QueueBatchAddOutcome::Added { count: 3 },
+        ));
+
+        assert!(!state.queue_add_pending());
+        assert_eq!(state.prepared_files.len(), 1, "队列来源不得清空准备列表");
+        assert_eq!(state.page, Page::Queue);
+        let notice = state.notifications.back().expect("应有成功提示");
+        assert_eq!(notice.level, crate::events::NotificationLevel::Success);
+        assert_eq!(notice.text, "已将 3 个文件加入编码队列");
+        assert_eq!(notice.ttl, crate::state::BATCH_ADD_SUCCESS_TIP_TTL);
+        assert_eq!(notice.anchor, state.queue_list_anchor);
+    }
+
+    /// 空批 `Added(0)` 只解除 pending，不切页、不清表、不提示。
+    #[test]
+    fn batch_added_zero_only_clears_pending() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("added-zero");
+        state.navigate(Page::Prepare);
+        state.prepared_files = vec![crate::state::PreparedFile::from_path(PathBuf::from(
+            "/videos/a.mp4",
+        ))];
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Prepare,
+                vec!["/videos/a.mp4".to_owned()],
+                true,
+            )
+            .expect("应登记 pending");
+
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::Added { count: 0 },
+        ));
+
+        assert!(!state.prepare_join_pending());
+        assert_eq!(state.prepared_files.len(), 1);
+        assert_eq!(state.page, Page::Prepare);
+        assert!(state.notifications.is_empty(), "空批不提示");
+    }
+
+    /// 重复结果、来源不匹配与未知编号结果被忽略，不会重复提示或误清 pending。
+    #[test]
+    fn batch_add_result_duplicate_unknown_and_origin_mismatch_ignored() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let mut state = batch_app_state("duplicate");
+        state.navigate(Page::Queue);
+        let bridge = BatchTestBridge::new();
+        let request_id = state
+            .start_batch_add(
+                &bridge,
+                QueueBatchOrigin::Queue,
+                vec!["/videos/a.mp4".to_owned()],
+                false,
+            )
+            .expect("应登记 pending");
+
+        // 未知编号：忽略。
+        assert!(!apply_queue_batch_add_finished(
+            &mut state,
+            request_id + 999,
+            QueueBatchOrigin::Queue,
+            QueueBatchAddOutcome::Added { count: 1 },
+        ));
+        // 来源不匹配：忽略且不得清除 pending。
+        assert!(!apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::Added { count: 1 },
+        ));
+        assert!(state.queue_add_pending());
+        assert!(state.notifications.is_empty());
+
+        // 正确结果处理一次。
+        assert!(apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Queue,
+            QueueBatchAddOutcome::Added { count: 1 },
+        ));
+        assert_eq!(state.notifications.len(), 1);
+        // 重复结果：忽略，不重复提示。
+        assert!(!apply_queue_batch_add_finished(
+            &mut state,
+            request_id,
+            QueueBatchOrigin::Queue,
+            QueueBatchAddOutcome::Added { count: 1 },
+        ));
+        assert_eq!(state.notifications.len(), 1);
+    }
+
     #[test]
     fn capability_events_do_not_create_notifications() {
         // 运行时 ffmpeg 路径是进程级全局状态，本测试与相关测试需串行。
@@ -2358,7 +3076,7 @@ mod tests {
         // 3FUI 6.6.2：探测失败给出可免打扰的新手引导（不是通知）。
         let guide = state.notice_guide.as_ref().expect("应显示 ffmpeg 缺失引导");
         assert_eq!(guide.key, crate::events::ERROR_GUIDE_FFMPEG_MISSING_KEY);
-        assert!(guide.message.contains("功能设定"));
+        assert!(guide.message.contains("FFmpeg 版本管理"));
         assert_eq!(state.capabilities_error.as_deref(), Some("未找到 ffmpeg"));
         assert!(!state.capabilities_probing);
 
@@ -2446,6 +3164,384 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 失败引导触发测试用的最小任务快照。
+    fn failure_task(
+        id: &str,
+        state: crate::pages::queue::QueueTaskState,
+    ) -> crate::pages::queue::QueueTaskUi {
+        crate::pages::queue::QueueTaskUi {
+            id: id.to_owned(),
+            name: format!("任务 {id}"),
+            state,
+            ..crate::pages::queue::QueueTaskUi::default()
+        }
+    }
+
+    /// 阶段非零退出失败摘要（app 只消费桥透传的瞬态字段）。
+    fn stage_exit_failure(
+        exit_code: Option<i32>,
+        is_probe: bool,
+    ) -> crate::pages::queue::QueueFailureUi {
+        crate::pages::queue::QueueFailureUi::StageExit {
+            exit_code,
+            advice: "请检查输入文件路径与权限。".to_owned(),
+            key_log: Some(
+                "Error opening input file demo.mp4: No such file or directory".to_owned(),
+            ),
+            stage_display: "编码".to_owned(),
+            is_probe,
+        }
+    }
+
+    /// 模拟「运行中 → 错误」一次状态转换并返回本轮后的状态。
+    fn fail_running_task(
+        watcher: &mut QueueWatcher,
+        state: &mut AppState,
+        task_id: &str,
+        failure: Option<crate::pages::queue::QueueFailureUi>,
+        latest_log: Option<&str>,
+    ) {
+        let running = failure_task(task_id, crate::pages::queue::QueueTaskState::Running);
+        watcher.sync_queue(state, &[running]);
+        let mut failed = failure_task(task_id, crate::pages::queue::QueueTaskState::Error);
+        failed.failure = failure;
+        failed.latest_log = latest_log.map(str::to_owned);
+        failed.log_is_error = latest_log.is_some();
+        watcher.sync_queue(state, &[failed]);
+    }
+
+    /// 收集绘制出的文本及其可见矩形（与裁剪矩形相交后），用于弹窗不裁切断言。
+    fn collect_visible_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect.intersect(clip)));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn stage_exit_failure_shows_advice_and_log_guide() {
+        let mut state = test_state();
+        let mut watcher = QueueWatcher::default();
+        fail_running_task(
+            &mut watcher,
+            &mut state,
+            "stage",
+            Some(stage_exit_failure(Some(7), false)),
+            Some("[ffmpegfreeui-rs] 处理建议：请检查输入文件路径与权限。"),
+        );
+        let guide = state
+            .notice_guide
+            .as_ref()
+            .expect("非 probe 阶段退出应弹失败引导");
+        assert_eq!(guide.key, crate::events::ERROR_GUIDE_QUEUE_TASK_FAILED_KEY);
+        assert_eq!(guide.title, "编码失败（退出码 7）");
+        assert!(guide.message.starts_with("请检查输入文件路径与权限。"));
+        assert!(
+            guide
+                .message
+                .contains("双击队列中失败的任务，或右键打开任务日志")
+        );
+        // 关键日志原文只在日志窗口/底行，不进入弹窗；旧硬件/解码器启发式已删除。
+        assert!(!guide.message.contains("Error opening input file"));
+        assert!(!guide.message.contains("硬件"));
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|notification| notification.text == "编码任务出错：任务 stage"),
+            "失败通知仍保留"
+        );
+    }
+
+    #[test]
+    fn probe_failure_does_not_show_guide() {
+        let mut state = test_state();
+        let mut watcher = QueueWatcher::default();
+        fail_running_task(
+            &mut watcher,
+            &mut state,
+            "probe",
+            Some(stage_exit_failure(Some(1), true)),
+            Some("[ffmpegfreeui-rs] 处理建议：请检查输入文件路径与权限。"),
+        );
+        assert!(
+            state.notice_guide.is_none(),
+            "ffprobe 阶段退出只写日志/通知，不弹编码失败弹窗"
+        );
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|notification| notification.text == "编码任务出错：任务 probe")
+        );
+    }
+
+    #[test]
+    fn spawn_failure_shows_missing_guide() {
+        let mut state = test_state();
+        let mut watcher = QueueWatcher::default();
+        let detail = "启动进程失败：No such file or directory (os error 2)";
+        fail_running_task(
+            &mut watcher,
+            &mut state,
+            "spawn",
+            Some(crate::pages::queue::QueueFailureUi::SpawnFailed),
+            Some(detail),
+        );
+        let guide = state.notice_guide.as_ref().expect("启动失败应弹缺失引导");
+        assert_eq!(guide.key, crate::events::ERROR_GUIDE_FFMPEG_MISSING_KEY);
+        assert_eq!(guide.title, "未找到 ffmpeg / ffprobe");
+        assert!(guide.message.contains("设置 → FFmpeg 版本管理"));
+        assert!(guide.message.contains(detail), "应保留现有 detail 展示");
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|notification| notification.text == "编码任务出错：任务 spawn")
+        );
+    }
+
+    #[test]
+    fn failure_none_no_guide() {
+        for (tag, latest_log) in [
+            (
+                "probe-empty-duration",
+                "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长。",
+            ),
+            (
+                "prepare-failed",
+                "[ffmpegfreeui-rs] 启动准备失败：输出文件被占用",
+            ),
+            ("wait-failed", "[ffmpegfreeui-rs] 等待进程失败：句柄无效"),
+        ] {
+            let mut state = test_state();
+            let mut watcher = QueueWatcher::default();
+            fail_running_task(&mut watcher, &mut state, tag, None, Some(latest_log));
+            assert!(
+                state.notice_guide.is_none(),
+                "{tag}: failure=None 的失败路径不得弹失败弹窗"
+            );
+            assert!(
+                state
+                    .notifications
+                    .iter()
+                    .any(|notification| notification.text == format!("编码任务出错：任务 {tag}")),
+                "{tag}: 仍保留瞬时错误通知"
+            );
+        }
+    }
+
+    #[test]
+    fn restored_error_on_first_sight_does_not_show_guide() {
+        let mut state = test_state();
+        let mut watcher = QueueWatcher::default();
+        let mut restored = failure_task("restored", crate::pages::queue::QueueTaskState::Error);
+        restored.failure = Some(stage_exit_failure(Some(1), false));
+        restored.latest_log = Some("[ffmpegfreeui-rs] 处理建议：示例".to_owned());
+        watcher.sync_queue(&mut state, &[restored]);
+        assert!(
+            state.notice_guide.is_none(),
+            "恢复队列后已是 Error 的任务首见不视为失败转换"
+        );
+        assert!(state.notifications.is_empty());
+    }
+
+    #[test]
+    fn single_modal_dedupes() {
+        use crate::pages::queue::QueueTaskState;
+
+        let mut state = test_state();
+        let mut watcher = QueueWatcher::default();
+        watcher.sync_queue(
+            &mut state,
+            &[
+                failure_task("a", QueueTaskState::Running),
+                failure_task("b", QueueTaskState::Running),
+            ],
+        );
+        let mut first = failure_task("a", QueueTaskState::Error);
+        first.failure = Some(stage_exit_failure(Some(1), false));
+        let mut second = failure_task("b", QueueTaskState::Error);
+        second.failure = Some(stage_exit_failure(Some(2), false));
+        watcher.sync_queue(&mut state, &[first, second]);
+        let guide = state.notice_guide.as_ref().expect("首个失败应弹引导");
+        assert_eq!(guide.title, "编码失败（退出码 1）");
+        assert_eq!(
+            state
+                .notifications
+                .iter()
+                .filter(|notification| notification.text.contains("编码任务出错"))
+                .count(),
+            2,
+            "单模态去重只影响弹窗，两个失败仍各自通知"
+        );
+
+        // 关闭后可再次触发下一次失败转换。
+        state.dismiss_error_guide();
+        watcher.sync_queue(
+            &mut state,
+            &[
+                failure_task("a", QueueTaskState::Running),
+                failure_task("b", QueueTaskState::Error),
+            ],
+        );
+        let mut again = failure_task("a", QueueTaskState::Error);
+        again.failure = Some(stage_exit_failure(Some(3), false));
+        let mut still_b = failure_task("b", QueueTaskState::Error);
+        still_b.failure = Some(stage_exit_failure(Some(2), false));
+        watcher.sync_queue(&mut state, &[again, still_b]);
+        assert_eq!(
+            state
+                .notice_guide
+                .as_ref()
+                .map(|guide| guide.title.as_str()),
+            Some("编码失败（退出码 3）"),
+            "关闭弹窗后的新失败转换可再次弹窗"
+        );
+    }
+
+    #[test]
+    fn failed_task_stderr_uses_key_log_and_advice() {
+        let failure = stage_exit_failure(Some(1), false);
+        let text = failed_task_stderr_text(
+            "示例任务",
+            Some(&failure),
+            Some("[ffmpegfreeui-rs] 处理建议：请检查输入文件路径与权限。"),
+        )
+        .expect("阶段失败应输出 stderr 回显");
+        assert!(text.starts_with("[ffmpegfreeui-rs][队列] 任务失败：示例任务"));
+        assert!(
+            text.contains("关键日志：Error opening input file demo.mp4: No such file or directory"),
+            "stderr 应包含 failure.key_log 原文：{text}"
+        );
+        assert!(
+            text.contains("处理建议：请检查输入文件路径与权限。"),
+            "stderr 应包含处理建议：{text}"
+        );
+        assert_eq!(
+            text.matches("处理建议：").count(),
+            1,
+            "使用 failure 字段时不再重复打印 latest_log：{text}"
+        );
+
+        // 无关键日志命中时仍输出建议。
+        let no_key = crate::pages::queue::QueueFailureUi::StageExit {
+            exit_code: Some(1),
+            advice: "请检查输出目录。".to_owned(),
+            key_log: None,
+            stage_display: "编码".to_owned(),
+            is_probe: false,
+        };
+        let text = failed_task_stderr_text("示例任务", Some(&no_key), None).expect("建议仍应输出");
+        assert!(!text.contains("关键日志："));
+        assert!(text.contains("处理建议：请检查输出目录。"));
+
+        // SpawnFailed/其它失败回退到 latest_log 既有行为。
+        let spawn = crate::pages::queue::QueueFailureUi::SpawnFailed;
+        let text = failed_task_stderr_text(
+            "示例任务",
+            Some(&spawn),
+            Some("启动进程失败：未找到 ffmpeg"),
+        )
+        .expect("SpawnFailed 回显最近日志");
+        assert!(text.contains("启动进程失败：未找到 ffmpeg"));
+        assert!(failed_task_stderr_text("示例任务", None, None).is_none());
+
+        // 超长关键日志按单行 500 字符截断，避免刷屏。
+        let long = "x".repeat(600);
+        let long_failure = crate::pages::queue::QueueFailureUi::StageExit {
+            exit_code: Some(1),
+            advice: "建议".to_owned(),
+            key_log: Some(long),
+            stage_display: "编码".to_owned(),
+            is_probe: false,
+        };
+        let text = failed_task_stderr_text("示例任务", Some(&long_failure), None)
+            .expect("超长关键日志仍输出");
+        assert!(text.contains(&"x".repeat(500)));
+        assert!(!text.contains(&"x".repeat(501)));
+    }
+
+    #[test]
+    fn queue_failure_modal_renders_long_advice_without_clipping() {
+        // 260+ 字符长建议 + 指引：100%/150% 与最小逻辑工作区下标题、建议正文、四按钮全部可见。
+        let advice = "请检查输入文件是否存在且路径正确，并确认文件没有被其它程序占用。".repeat(12);
+        assert!(advice.chars().count() >= 260);
+        let guide = events::ErrorGuide::queue_task_failed(Some("1"), &advice);
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            crate::theme::Theme::dark().apply(&ctx, scale);
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, crate::window_scale::MIN_WORKSPACE);
+            let mut visible = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..egui::RawInput::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    ui.label("背景");
+                    let _ = crate::widgets::show_error_guide_modal(ui.ctx(), &guide);
+                });
+                visible = collect_visible_texts(&output);
+                output.drop_without_applying_deltas();
+            }
+            let names: Vec<&str> = visible.iter().map(|(text, _)| text.as_str()).collect();
+            assert!(
+                names.iter().any(|text| *text == guide.title),
+                "scale {scale}: 标题未完整绘制：{names:?}"
+            );
+            for choice in [
+                events::NoticeSnoozeChoice::Close,
+                events::NoticeSnoozeChoice::Today,
+                events::NoticeSnoozeChoice::ThisMonth,
+                events::NoticeSnoozeChoice::Forever,
+            ] {
+                assert!(
+                    names.iter().any(|text| *text == choice.label()),
+                    "scale {scale}: 缺少按钮「{}」：{names:?}",
+                    choice.label()
+                );
+            }
+            let rendered: String = names
+                .concat()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            let expected: String = advice.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                rendered.contains(&expected),
+                "scale {scale}: 长建议正文未完整绘制（被省略/裁切）"
+            );
+            for (text, rect) in &visible {
+                assert!(
+                    rect.width() > 0.0 && rect.height() > 0.0,
+                    "scale {scale}: 文本 {text:?} 可见区域为空（被裁切）"
+                );
+                assert!(
+                    screen.contains_rect(*rect),
+                    "scale {scale}: 文本 {text:?} 超出可见屏幕 {rect:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn titlebar_status_without_sample() {
         let state = test_state();
@@ -2490,12 +3586,6 @@ mod tests {
         state.sample = Some(sample_with(0.0, 0, 0, GpuSnapshot::Unavailable));
         let text = titlebar_status_text(&state);
         assert!(text.contains("GPU --"));
-    }
-
-    #[test]
-    fn executable_dir_is_absolute() {
-        let dir = executable_dir();
-        assert!(!dir.as_os_str().is_empty());
     }
 
     #[test]
@@ -2636,6 +3726,48 @@ mod tests {
     }
 
     #[test]
+    fn startup_notice_suppression_persists_across_sessions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-app-startup-notice-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = DataPaths::from_root(root.clone());
+        paths.ensure_dirs().expect("创建数据目录");
+
+        // “稍后再说”：只关闭模态，不写抑制。
+        let mut state = AppState::new(paths.clone(), Settings::default());
+        assert!(state.maybe_show_self_recovery_startup_notice());
+        state.confirm = None;
+        assert!(persist_settings(&mut state));
+        let mut reopened = AppState::new(paths.clone(), paths.load_or_default());
+        assert!(
+            reopened.maybe_show_self_recovery_startup_notice(),
+            "稍后再说不得跨会话抑制"
+        );
+        reopened.confirm = None;
+
+        // “不再提示”：写 suppressed_notices 并立即持久化。
+        assert!(reopened.suppress_self_recovery_startup_notice());
+        assert!(persist_settings(&mut reopened));
+        let loaded = paths.load_or_default();
+        assert!(
+            loaded.is_notice_suppressed(crate::events::QUEUE_SELF_RECOVERY_NOTICE_KEY),
+            "Settings.json 应持久化启动说明免打扰 key"
+        );
+        let mut restarted = AppState::new(paths.clone(), loaded);
+        assert!(
+            !restarted.maybe_show_self_recovery_startup_notice(),
+            "不再提示后跨会话不得显示启动说明"
+        );
+        assert!(restarted.confirm.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn save_settings_success_reloads_queue_bridge_and_failure_does_not() {
         // SaveSettings 成功 → 下发 QueueWiring::reload_settings
         // 保存失败（磁盘/目录错误）不下发。
@@ -2704,6 +3836,60 @@ mod tests {
         );
         let _ = std::fs::remove_file(&file_root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_queue_self_recovery_syncs_runtime_even_when_settings_save_fails() {
+        // 自恢复开关选择后先经 ApplyQueueSelfRecovery 下发运行时开关，再写 Settings.json；
+        // 写盘失败时仍必须把内存/运行时开关同步到队列引擎（3FUI Finally 保存设置语义）。
+        use crate::pages::queue::{QueueBridge, QueueUiCommand, QueueUiSnapshot};
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBridge {
+            reloads: Mutex<Vec<Settings>>,
+        }
+        impl QueueBridge for RecordingBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                QueueUiSnapshot::default()
+            }
+            fn send(&self, _command: QueueUiCommand) {}
+            fn reload_settings(&self, settings: &Settings) {
+                self.reloads.lock().expect("锁可用").push(settings.clone());
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let file_root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-app-recovery-blocker-{nanos}"));
+        std::fs::write(&file_root, b"x").expect("写临时文件");
+        let mut state = AppState::new(DataPaths::from_root(file_root.clone()), Settings::default());
+        state.settings.queue.self_recovery_enabled = false;
+        let recording = Arc::new(RecordingBridge {
+            reloads: Mutex::new(Vec::new()),
+        });
+        let bridge: Arc<dyn QueueBridge> = recording.clone();
+
+        // 写设置失败：常规 SaveSettings 不重载其它运行时设置（既有约定）。
+        save_settings(&mut state, Some(bridge.clone()));
+        assert!(recording.reloads.lock().expect("锁可用").is_empty());
+
+        // 自恢复即时下发：即使写盘失败也必须同步开关到运行时。
+        apply_queue_self_recovery(&state, Some(bridge));
+        let reloads = recording.reloads.lock().expect("锁可用");
+        assert_eq!(
+            reloads.len(),
+            1,
+            "ApplyQueueSelfRecovery 必须同步运行时设置"
+        );
+        assert!(
+            !reloads[0].queue.self_recovery_enabled,
+            "运行时开关应为用户选择的关闭状态"
+        );
+        drop(reloads);
+        let _ = std::fs::remove_file(&file_root);
     }
 
     fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -2928,6 +4114,11 @@ mod tests {
             quit_transition(ConfirmAction::None, Ok(())),
             QuitTransition::Cancel
         );
+        assert_eq!(
+            quit_transition(ConfirmAction::SuppressQueueSelfRecoveryNotice, Ok(())),
+            QuitTransition::Cancel,
+            "启动说明“不再提示”不是退出动作"
+        );
     }
 
     #[test]
@@ -2937,6 +4128,9 @@ mod tests {
         assert!(quit_cancel_resets_flow(ConfirmAction::QuitIgnoreSaveError));
         assert!(!quit_cancel_resets_flow(ConfirmAction::FreeMemory));
         assert!(!quit_cancel_resets_flow(ConfirmAction::None));
+        assert!(!quit_cancel_resets_flow(
+            ConfirmAction::SuppressQueueSelfRecoveryNotice
+        ));
     }
 
     #[test]
@@ -2966,7 +4160,7 @@ mod tests {
 
     #[test]
     fn quit_confirmation_dialog_renders_3fui_verbatim_text() {
-        let dialog = crate::state::quit_confirm_dialog(2);
+        let dialog = crate::state::quit_confirm_dialog(2, true);
         let texts = render_dialog_texts(&dialog);
         assert!(
             texts.iter().any(|text| text == "确认退出"),
@@ -2975,6 +4169,17 @@ mod tests {
         assert!(
             texts.iter().any(|text| text
                 == "当前仍有 2 个任务正在运行或暂停。确认退出吗？重启后队列会自动恢复，但无法重新连接这些进程的输入输出。"),
+            "实际：{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "是"));
+        assert!(texts.iter().any(|text| text == "否"));
+
+        // 自恢复关闭：正文改为“编码队列自恢复已关闭，重启后不会恢复队列。”
+        let disabled = crate::state::quit_confirm_dialog(2, false);
+        let texts = render_dialog_texts(&disabled);
+        assert!(
+            texts.iter().any(|text| text
+                == "当前仍有 2 个任务正在运行或暂停。确认退出吗？编码队列自恢复已关闭，重启后不会恢复队列。"),
             "实际：{texts:?}"
         );
         assert!(texts.iter().any(|text| text == "是"));
@@ -3037,7 +4242,8 @@ mod tests {
     #[test]
     fn settings_and_tools_nav_match_independent_scope() {
         use crate::state::{NavEntry, SETTINGS_NAV, SettingsPage, TOOLS_NAV, ToolsPage};
-        // 设置导航只保留本项目的 4 页（关于页由主导航统一提供，不再重复）。
+        // 设置导航为 6 页：FFmpeg 版本管理 + 编码队列自恢复 + 本项目原有 4 页
+        // （关于页由主导航统一提供）。
         let settings_titles: Vec<&str> = SETTINGS_NAV
             .iter()
             .filter_map(|entry| match entry {
@@ -3047,7 +4253,14 @@ mod tests {
             .collect();
         assert_eq!(
             settings_titles,
-            ["界面显示", "性能调度", "功能设定", "高级"]
+            [
+                "FFmpeg 版本管理",
+                "编码队列自恢复",
+                "界面显示",
+                "性能调度",
+                "功能设定",
+                "高级"
+            ]
         );
         let settings_sections = SETTINGS_NAV
             .iter()
@@ -3060,6 +4273,14 @@ mod tests {
         assert_eq!(settings_sections, 0, "设置导航不再有原项目分组头");
         assert_eq!(settings_separators, 1);
         assert!(SettingsPage::from_id("interface").is_some());
+        assert_eq!(
+            SettingsPage::from_id("ffmpeg-versions"),
+            Some(SettingsPage::FfmpegVersions)
+        );
+        assert_eq!(
+            SettingsPage::from_id("queue-recovery"),
+            Some(SettingsPage::QueueRecovery)
+        );
         // v0.6.4：转译辅助页已删除，旧页面 id 不再可路由。
         assert!(SettingsPage::from_id("transcode").is_none());
         assert!(SettingsPage::from_id("lakeui-performance").is_none());
@@ -3104,168 +4325,1197 @@ mod tests {
         assert_eq!(titlebar_border_color(&light, false), light.window_border);
     }
 
-    /// CLI 路径覆盖必须真正作用于 ffmpeg 解析（优先于设置路径），且不改设置本体。
-    #[cfg(unix)]
     #[test]
-    fn session_path_overrides_take_priority_in_ffmpeg_resolution() {
-        use std::os::unix::fs::PermissionsExt;
+    fn settings_nav_has_ffmpeg_versions_first() {
+        use crate::state::{NavEntry, SETTINGS_NAV, SettingsPage};
+        assert_eq!(SettingsPage::FfmpegVersions.id(), "ffmpeg-versions");
+        assert_eq!(SettingsPage::FfmpegVersions.title(), "FFmpeg 版本管理");
+        assert_eq!(
+            SETTINGS_NAV.first(),
+            Some(&NavEntry::Page(SettingsPage::FfmpegVersions)),
+            "FFmpeg 版本管理必须是设置导航第一项（在界面显示之前）"
+        );
+        assert_eq!(
+            SETTINGS_NAV.get(1),
+            Some(&NavEntry::Page(SettingsPage::QueueRecovery)),
+            "编码队列自恢复必须位于 FFmpeg 版本管理之后、界面显示之前"
+        );
+        assert_eq!(
+            SETTINGS_NAV.get(2),
+            Some(&NavEntry::Page(SettingsPage::Interface))
+        );
+        assert_eq!(SettingsPage::QueueRecovery.id(), "queue-recovery");
+        assert_eq!(SettingsPage::QueueRecovery.title(), "编码队列自恢复");
+        let mut state = test_state();
+        assert_eq!(
+            state.settings_page,
+            SettingsPage::Interface,
+            "默认设置页仍为界面显示"
+        );
+        assert!(state.apply_page_id("settings/ffmpeg-versions"));
+        assert_eq!(state.page, Page::Settings);
+        assert_eq!(state.settings_page, SettingsPage::FfmpegVersions);
+        assert!(state.apply_page_id("settings/queue-recovery"));
+        assert_eq!(state.page, Page::Settings);
+        assert_eq!(state.settings_page, SettingsPage::QueueRecovery);
+    }
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-override-resolution-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("建临时目录");
-        let override_ffmpeg = root.join("ffmpeg-override");
-        let override_ffprobe = root.join("ffprobe-override");
-        for path in [&override_ffmpeg, &override_ffprobe] {
-            std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("写覆盖可执行文件");
-            let mut permissions = std::fs::metadata(path).expect("元数据").permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).expect("设置可执行权限");
+    /// 保存设置持久化新的 FFmpeg 版本模型，并按当前设置（无 CLI 覆盖）热重载队列。
+    #[test]
+    fn save_settings_persists_ffmpeg_versions_and_reloads_without_session_override() {
+        use crate::pages::queue::{QueueBridge, QueueUiCommand, QueueUiSnapshot};
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBridge {
+            reloads: Mutex<Vec<Settings>>,
         }
-        // 设置里的路径不存在：若覆盖不生效，解析会失败。
-        let settings_ffmpeg = root.join("settings-ffmpeg");
-        let mut settings = Settings::default();
-        settings.paths.ffmpeg = settings_ffmpeg.to_string_lossy().into_owned();
-        settings.paths.ffprobe = settings_ffmpeg.to_string_lossy().into_owned();
+        impl QueueBridge for RecordingBridge {
+            fn snapshot(&self) -> QueueUiSnapshot {
+                QueueUiSnapshot::default()
+            }
+            fn send(&self, _command: QueueUiCommand) {}
+            fn reload_settings(&self, settings: &Settings) {
+                self.reloads.lock().expect("锁可用").push(settings.clone());
+            }
+        }
 
-        let state = AppState::new(DataPaths::from_root(&root), settings)
-            .with_ffmpeg_path_overrides(FfmpegPathOverrides::new(
-                Some(override_ffmpeg.clone()),
-                Some(override_ffprobe.clone()),
-                None,
-            ));
-        let resolved = ffmpegfreeui_rs_platform::ffmpeg::resolve(&state.session_paths(), &root)
-            .expect("会话覆盖路径应可解析");
-        assert_eq!(
-            resolved.ffmpeg, override_ffmpeg,
-            "ffmpeg 覆盖优先于设置路径"
-        );
-        assert_eq!(
-            resolved.ffprobe, override_ffprobe,
-            "ffprobe 覆盖优先于设置路径"
-        );
-        // 设置本体未被覆盖改写（保存设置不会持久化覆盖）。
-        assert_eq!(
-            state.settings.paths.ffmpeg,
-            settings_ffmpeg.to_string_lossy()
-        );
-        assert_eq!(
-            state.settings.paths.ffprobe,
-            settings_ffmpeg.to_string_lossy()
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 保存设置不得把会话级 CLI 路径覆盖写入 `Settings.json`。
-    #[test]
-    fn save_settings_does_not_persist_session_path_overrides() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-override-save-{}-{nanos}",
+            "ffmpegfreeui-rs-versions-save-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).expect("建临时目录");
-        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default())
-            .with_ffmpeg_path_overrides(FfmpegPathOverrides::new(
-                Some(PathBuf::from("/cli/ffmpeg")),
-                Some(PathBuf::from("/cli/ffprobe")),
-                None,
-            ));
-        // 修改一个与路径无关的设置，确保保存确实发生。
-        state.settings.queue.concurrency = 3;
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        state
+            .settings
+            .ffmpeg_versions
+            .add_custom_dir("/opt/custom/ffmpeg");
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::Mux, Some("/opt/custom/ffmpeg"));
+        let recording = Arc::new(RecordingBridge {
+            reloads: Mutex::new(Vec::new()),
+        });
+        let bridge: Arc<dyn QueueBridge> = recording.clone();
+        save_settings(&mut state, Some(bridge));
 
-        save_settings(&mut state, None);
-        assert!(
-            state.data.settings_file.is_file(),
-            "保存成功后应写入 Settings.json"
-        );
         let saved = state.data.load_or_default();
-        assert!(
-            saved.paths.ffmpeg.is_empty(),
-            "会话覆盖不得持久化：{:?}",
-            saved.paths.ffmpeg
-        );
-        assert!(saved.paths.ffprobe.is_empty(), "会话覆盖不得持久化");
-        assert_eq!(saved.queue.concurrency, 3, "其它设置应正常保存");
         assert_eq!(
-            state.session_paths().ffmpeg,
-            "/cli/ffmpeg",
-            "内存中的会话覆盖仍生效"
+            saved.ffmpeg_versions.custom_dirs,
+            vec!["/opt/custom/ffmpeg".to_owned()],
+            "FFmpeg 自定义目录应持久化"
         );
+        assert_eq!(
+            saved.ffmpeg_versions.assigned_dir(FfmpegFeature::Mux),
+            Some("/opt/custom/ffmpeg"),
+            "功能分配应持久化"
+        );
+        let saved_json = saved.to_json_pretty().expect("序列化设置");
+        assert!(
+            !saved_json.contains("\"paths\""),
+            "旧手动路径字段不再写出/迁移"
+        );
+        let reloads = recording.reloads.lock().expect("锁可用");
+        assert_eq!(reloads.len(), 1, "保存成功后应下发一次运行时设置");
+        assert_eq!(
+            reloads[0].ffmpeg_versions, state.settings.ffmpeg_versions,
+            "队列热重载使用当前设置，不合并 CLI 会话覆盖"
+        );
+        assert_eq!(reloads[0], state.settings);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 能力探测结果发布为运行时 ffmpeg 路径；失败时清除，避免弹窗用过期路径。
+    /// 能力探测结果只用于当前 Primary 路径：过期探测丢弃、失败不清空 Primary/运行时路径。
     #[test]
-    fn capability_events_publish_and_clear_runtime_ffmpeg_paths() {
+    fn capability_events_keep_primary_runtime_and_drop_stale_results() {
+        use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+
         let _guard = crate::state::runtime_ffmpeg_test_lock();
         let mut state = test_state();
-        let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
-            ffmpeg: PathBuf::from("/opt/session-ffmpeg"),
-            ffprobe: PathBuf::from("/opt/session-ffprobe"),
+        let primary = FfmpegPaths {
+            ffmpeg: PathBuf::from("/opt/primary/ffmpeg"),
+            ffprobe: PathBuf::from("/opt/primary/ffprobe"),
             ffplay: None,
         };
-        apply_capability_event(&mut state, Some(paths.clone()), None, None);
-        assert_eq!(
-            crate::state::runtime_ffmpeg_executable(),
-            Some(PathBuf::from("/opt/session-ffmpeg")),
-            "探测成功应发布运行时 ffmpeg 路径"
-        );
-        assert_eq!(crate::state::runtime_ffmpeg_paths(), Some(paths));
+        state.ffmpeg_paths = Some(primary.clone());
+        crate::state::install_runtime_ffmpeg_paths(primary.clone());
+        state.capabilities_probing = true;
 
-        apply_capability_event(&mut state, None, None, Some("未找到 ffmpeg".to_owned()));
+        let capabilities = |executable: &str| FfmpegCapabilities {
+            version: FfmpegVersion::new(9, 0, 0),
+            raw_version: "ffmpeg version 9.0.0".to_owned(),
+            encoders: Default::default(),
+            filters: Default::default(),
+            hwaccels: Default::default(),
+            formats: Default::default(),
+            probed_at: 1,
+            executable: PathBuf::from(executable),
+        };
+        let old = FfmpegPaths {
+            ffmpeg: PathBuf::from("/opt/old/ffmpeg"),
+            ffprobe: PathBuf::from("/opt/old/ffprobe"),
+            ffplay: None,
+        };
+        // Primary 已变更后到达的旧探测结果：丢弃（不覆盖能力、不结束当前探测标记）。
+        apply_capability_event(
+            &mut state,
+            Some(old),
+            Some(capabilities("/opt/old/ffmpeg")),
+            None,
+        );
+        assert!(state.capabilities.is_none(), "过期探测能力应丢弃");
+        assert!(state.capabilities_probing, "过期结果不应结束当前探测状态");
+
+        // 匹配当前 Primary 的成功结果：写入能力。
+        apply_capability_event(
+            &mut state,
+            Some(primary.clone()),
+            Some(capabilities("/opt/primary/ffmpeg")),
+            None,
+        );
+        assert!(state.capabilities.is_some());
+        assert!(!state.capabilities_probing);
+
+        // 失败：显示缺失引导，但保留 Primary 解析结果与运行时路径（不清理）。
+        apply_capability_event(
+            &mut state,
+            Some(primary.clone()),
+            None,
+            Some("未找到 ffmpeg".to_owned()),
+        );
+        assert!(state.capabilities.is_none());
+        assert_eq!(state.capabilities_error.as_deref(), Some("未找到 ffmpeg"));
+        assert_eq!(state.ffmpeg_paths, Some(primary.clone()));
+        assert_eq!(crate::state::runtime_ffmpeg_paths(), Some(primary.clone()));
+        let guide = state.notice_guide.as_ref().expect("失败应显示缺失引导");
+        assert!(guide.message.contains("FFmpeg 版本管理"));
+        crate::state::clear_runtime_ffmpeg_paths();
+    }
+
+    // ---- 应用接线与滚轮目标登记（严格原版） ----
+
+    use crate::wheel::{self, TargetKind};
+    use ffmpegfreeui_rs_core::preset::overview::{OverviewDocument, OverviewLine};
+    use ffmpegfreeui_rs_platform::input::WheelScrollLines;
+
+    fn wheel_pointer() -> egui::Pos2 {
+        egui::pos2(300.0, 60.0)
+    }
+
+    fn wheel_test_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0))
+    }
+
+    fn wheel_raw(ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(wheel_test_screen()),
+            events,
+            predicted_dt: 0.1,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport")
+            .native_pixels_per_point = Some(ppp);
+        raw
+    }
+
+    fn wheel_line(dy: f32, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        }
+    }
+
+    fn wheel_events(raw: &egui::RawInput) -> Vec<egui::Event> {
+        raw.events
+            .iter()
+            .filter(|event| matches!(event, egui::Event::MouseWheel { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn assert_wheel_point(event: &egui::Event, dy: f32, what: &str) {
+        match event {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } => {
+                assert_eq!(*unit, egui::MouseWheelUnit::Point, "{what}: unit");
+                assert!(
+                    (delta.x - 0.0).abs() < 1e-4,
+                    "{what}: dx 应保持 0，实际 {}",
+                    delta.x
+                );
+                assert!(
+                    (delta.y - dy).abs() < 1e-3,
+                    "{what}: dy 实际 {}，期望 {dy}",
+                    delta.y
+                );
+                assert_eq!(*modifiers, egui::Modifiers::NONE, "{what}: modifiers");
+            }
+            other => panic!("{what}: 期望 MouseWheel，实际 {other:?}"),
+        }
+    }
+
+    /// 以真实 app 接线函数（与 `App::raw_input_hook` 同源）驱动无头 egui 帧。
+    struct WheelHarness {
+        ctx: egui::Context,
+    }
+
+    impl WheelHarness {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::Theme::dark().apply(&ctx, 1.0);
+            let mut raw = wheel_raw(1.0, Vec::new());
+            apply_wheel_raw_input(&ctx, &mut raw, WheelScrollLines::Unknown);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.label("warmup");
+            });
+            out.textures_delta.clear();
+            Self { ctx }
+        }
+
+        fn tick(
+            &self,
+            policy: WheelScrollLines,
+            ppp: f32,
+            events: Vec<egui::Event>,
+            draw: impl FnMut(&mut egui::Ui),
+        ) -> egui::RawInput {
+            let mut raw = wheel_raw(ppp, events);
+            apply_wheel_raw_input(&self.ctx, &mut raw, policy);
+            let seen = raw.clone();
+            let mut out = self.ctx.run_ui(raw, draw);
+            out.textures_delta.clear();
+            seen
+        }
+
+        fn tick_page(
+            &self,
+            policy: WheelScrollLines,
+            ppp: f32,
+            events: Vec<egui::Event>,
+            id_salt: &'static str,
+            content_height: f32,
+        ) -> (egui::RawInput, f32) {
+            let mut scroll_id = egui::Id::NULL;
+            let seen = self.tick(policy, ppp, events, |ui| {
+                scroll_id = ui.make_persistent_id(egui::IdSalt::new(id_salt));
+                widgets::page_scroll(ui, id_salt, |ui| {
+                    ui.add_space(content_height);
+                });
+            });
+            let offset = egui::scroll_area::State::load(&self.ctx, scroll_id)
+                .map_or(0.0, |state| state.clamped_offset().y);
+            (seen, offset)
+        }
+
+        fn settle_page(
+            &self,
+            policy: WheelScrollLines,
+            ppp: f32,
+            id_salt: &'static str,
+            content_height: f32,
+            frames: usize,
+        ) -> f32 {
+            let mut offset = 0.0;
+            for _ in 0..frames {
+                (_, offset) = self.tick_page(policy, ppp, Vec::new(), id_salt, content_height);
+            }
+            offset
+        }
+    }
+
+    fn overview_doc(lines: usize) -> OverviewDocument {
+        OverviewDocument::from_lines(
+            (0..lines)
+                .map(|index| OverviewLine::plain(format!("行 {index}: 参数总览测试内容")))
+                .collect(),
+            "",
+        )
+    }
+
+    fn tick_overview(
+        harness: &WheelHarness,
+        policy: WheelScrollLines,
+        ppp: f32,
+        events: Vec<egui::Event>,
+        doc: &OverviewDocument,
+        id_salt: &'static str,
+    ) -> (egui::RawInput, f32) {
+        let mut scroll_id = egui::Id::NULL;
+        let seen = harness.tick(policy, ppp, events, |ui| {
+            let output = crate::components::overview::show_document(
+                ui,
+                crate::theme::Theme::dark(),
+                doc,
+                id_salt,
+                crate::components::overview::OverviewViewConfig::default(),
+            );
+            scroll_id = output.scroll_id;
+        });
+        let offset = egui::scroll_area::State::load(&harness.ctx, scroll_id)
+            .map_or(0.0, |state| state.clamped_offset().y);
+        (seen, offset)
+    }
+
+    fn settle_overview(
+        harness: &WheelHarness,
+        policy: WheelScrollLines,
+        ppp: f32,
+        doc: &OverviewDocument,
+        id_salt: &'static str,
+        frames: usize,
+    ) -> f32 {
+        let mut offset = 0.0;
+        for _ in 0..frames {
+            (_, offset) = tick_overview(harness, policy, ppp, Vec::new(), doc, id_salt);
+        }
+        offset
+    }
+
+    fn tick_rows(
+        harness: &WheelHarness,
+        policy: WheelScrollLines,
+        ppp: f32,
+        events: Vec<egui::Event>,
+        id_salt: &'static str,
+    ) -> (egui::RawInput, f32) {
+        let mut scroll_id = egui::Id::NULL;
+        let mut items: Vec<String> = (0..30).map(|index| format!("列表项 {index}")).collect();
+        let mut selected = None;
+        let seen = harness.tick(policy, ppp, events, |ui| {
+            scroll_id = ui.make_persistent_id(egui::IdSalt::new(id_salt));
+            let _ = widgets::editable_list(ui, id_salt, &mut items, &mut selected, 120.0);
+        });
+        let offset = egui::scroll_area::State::load(&harness.ctx, scroll_id)
+            .map_or(0.0, |state| state.clamped_offset().y);
+        (seen, offset)
+    }
+
+    fn settle_rows(
+        harness: &WheelHarness,
+        policy: WheelScrollLines,
+        ppp: f32,
+        id_salt: &'static str,
+        frames: usize,
+    ) -> f32 {
+        let mut offset = 0.0;
+        for _ in 0..frames {
+            (_, offset) = tick_rows(harness, policy, ppp, Vec::new(), id_salt);
+        }
+        offset
+    }
+
+    fn assert_close(actual: f32, expected: f32, what: &str, tolerance: f32) {
         assert!(
-            crate::state::runtime_ffmpeg_paths().is_none(),
-            "探测失败应清除运行时路径"
+            (actual - expected).abs() < tolerance,
+            "{what}: 实际 {actual}，期望 {expected}（容差 {tolerance}）"
         );
     }
 
-    /// UI 启动发布运行时路径：必须来自“设置 + 会话覆盖”（供画面区域预览等弹窗使用）。
-    #[cfg(unix)]
     #[test]
-    fn startup_publishes_runtime_ffmpeg_paths_from_session_settings() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _guard = crate::state::runtime_ffmpeg_test_lock();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-runtime-publish-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("建临时目录");
-        let ffmpeg = root.join("session-ffmpeg");
-        let ffprobe = root.join("session-ffprobe");
-        for path in [&ffmpeg, &ffprobe] {
-            std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("写可执行文件");
-            let mut permissions = std::fs::metadata(path).expect("元数据").permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).expect("设置可执行权限");
+    fn page_fixed_40_device_px_ignores_system_policy() {
+        let pos = wheel_pointer();
+        for policy in [
+            WheelScrollLines::Unknown,
+            WheelScrollLines::Disabled,
+            WheelScrollLines::Page,
+            WheelScrollLines::Lines(3),
+        ] {
+            for ppp in [1.0_f32, 1.5, 2.0] {
+                let harness = WheelHarness::new();
+                let id = "wheel-page-fixed-40";
+                let _ = harness.tick_page(
+                    policy,
+                    ppp,
+                    vec![egui::Event::PointerMoved(pos)],
+                    id,
+                    4000.0,
+                );
+                let (seen, offset) = harness.tick_page(
+                    policy,
+                    ppp,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        wheel_line(-1.0, egui::Modifiers::NONE),
+                    ],
+                    id,
+                    4000.0,
+                );
+                let events = wheel_events(&seen);
+                assert_eq!(events.len(), 1, "policy={policy:?} ppp={ppp}");
+                assert_wheel_point(
+                    &events[0],
+                    -40.0 / ppp,
+                    &format!("Page 固定 40 设备像素/ppp（policy={policy:?} ppp={ppp}）"),
+                );
+                let target = wheel::hover_target(&harness.ctx, pos).expect("应命中 Page 目标");
+                assert_eq!(target.kind, TargetKind::Page);
+                assert_close(
+                    target.line_height,
+                    42.0,
+                    "Page 的 hover_line_height 仍是主题行高 42（用于界面缩放折算）",
+                    1e-4,
+                );
+                assert!(
+                    offset > 0.0,
+                    "Page 必须实际滚动（policy={policy:?} ppp={ppp}）"
+                );
+                let total = harness.settle_page(policy, ppp, id, 4000.0, 100);
+                assert_close(
+                    total,
+                    40.0 / ppp,
+                    &format!("Page 单格总滚动量应为 40 设备像素（policy={policy:?} ppp={ppp}）"),
+                    0.05,
+                );
+            }
         }
-        let path_settings = PathSettings {
-            ffmpeg: ffmpeg.to_string_lossy().into_owned(),
-            ffprobe: ffprobe.to_string_lossy().into_owned(),
-            ..PathSettings::default()
-        };
-        let resolved = publish_runtime_ffmpeg_paths(&path_settings).expect("应解析成功");
-        assert_eq!(resolved.ffmpeg, ffmpeg);
-        assert_eq!(
-            crate::state::runtime_ffmpeg_executable(),
-            Some(ffmpeg.clone()),
-            "启动发布后弹窗可读取同一份运行时 ffmpeg 路径"
+    }
+
+    #[test]
+    fn disabled_0_still_scrolls_page_but_blocks_text_rows() {
+        let pos = wheel_pointer();
+
+        let page = WheelHarness::new();
+        let page_id = "wheel-disabled-page";
+        let _ = page.tick_page(
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            page_id,
+            2000.0,
         );
-        crate::state::clear_runtime_ffmpeg_paths();
-        assert!(crate::state::runtime_ffmpeg_executable().is_none());
-        let _ = std::fs::remove_dir_all(&root);
+        let (seen, _) = page.tick_page(
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(pos),
+                wheel_line(-1.0, egui::Modifiers::NONE),
+            ],
+            page_id,
+            2000.0,
+        );
+        let events = wheel_events(&seen);
+        assert_eq!(events.len(), 1, "系统 0 时 Page 仍保留滚轮事件");
+        assert_wheel_point(&events[0], -40.0, "系统 0 下 Page 仍固定 40 设备像素");
+        let total = page.settle_page(WheelScrollLines::Disabled, 1.0, page_id, 2000.0, 100);
+        assert_close(total, 40.0, "系统 0 下页面仍应滚动 40 设备像素", 0.05);
+
+        let doc = overview_doc(120);
+        let text = WheelHarness::new();
+        let text_id = "wheel-disabled-text";
+        let _ = tick_overview(
+            &text,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            &doc,
+            text_id,
+        );
+        let (seen, _) = tick_overview(
+            &text,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(pos),
+                wheel_line(1.0, egui::Modifiers::NONE),
+            ],
+            &doc,
+            text_id,
+        );
+        assert!(
+            wheel_events(&seen).is_empty(),
+            "系统 0 下 Text 目标必须移除无修饰纯垂直滚轮"
+        );
+        let total = settle_overview(&text, WheelScrollLines::Disabled, 1.0, &doc, text_id, 10);
+        assert_eq!(total, 0.0, "系统 0 下 Text 目标不得滚动");
+        assert_eq!(
+            wheel::hover_target(&text.ctx, pos).expect("Text 目标").kind,
+            TargetKind::Text
+        );
+
+        let rows = WheelHarness::new();
+        let rows_id = "wheel-disabled-rows";
+        let _ = tick_rows(
+            &rows,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            rows_id,
+        );
+        let (seen, _) = tick_rows(
+            &rows,
+            WheelScrollLines::Disabled,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(pos),
+                wheel_line(1.0, egui::Modifiers::NONE),
+            ],
+            rows_id,
+        );
+        assert!(
+            wheel_events(&seen).is_empty(),
+            "系统 0 下 Rows 目标必须移除无修饰纯垂直滚轮"
+        );
+        let total = settle_rows(&rows, WheelScrollLines::Disabled, 1.0, rows_id, 10);
+        assert_eq!(total, 0.0, "系统 0 下 Rows 目标不得滚动");
+        assert_eq!(
+            wheel::hover_target(&rows.ctx, pos).expect("Rows 目标").kind,
+            TargetKind::Rows
+        );
+    }
+
+    #[test]
+    fn text_rows_lines_n_and_system_page_use_target_heights() {
+        let pos = wheel_pointer();
+        let doc = overview_doc(120);
+
+        // Text：总览固定 20px 行距。
+        for policy in [WheelScrollLines::Lines(3), WheelScrollLines::Page] {
+            let harness = WheelHarness::new();
+            let id = "wheel-text-target-height";
+            let _ = tick_overview(
+                &harness,
+                policy,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                &doc,
+                id,
+            );
+            let (seen, _) = tick_overview(
+                &harness,
+                policy,
+                1.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    wheel_line(-1.0, egui::Modifiers::NONE),
+                ],
+                &doc,
+                id,
+            );
+            let target = wheel::hover_target(&harness.ctx, pos).expect("Text 目标");
+            assert_eq!(target.kind, TargetKind::Text);
+            assert_close(target.line_height, 20.0, "总览文本行高 20", 1e-4);
+            let expected = match policy {
+                WheelScrollLines::Lines(n) => f32::from(n) * target.line_height,
+                WheelScrollLines::Page => target.page_height,
+                other => panic!("unexpected policy {other:?}"),
+            };
+            let events = wheel_events(&seen);
+            assert_eq!(events.len(), 1, "policy={policy:?}");
+            assert_wheel_point(
+                &events[0],
+                -expected,
+                &format!("Text 目标按行高/视口高换算（policy={policy:?}）"),
+            );
+            let total = settle_overview(&harness, policy, 1.0, &doc, id, 120);
+            assert_close(
+                total,
+                expected,
+                &format!("Text 目标总滚动量（policy={policy:?}）"),
+                0.5,
+            );
+        }
+
+        // Rows：可编辑列表实际行高（26 控件 + 上下 3px 边距 + 默认行距 6 = 38）。
+        for policy in [WheelScrollLines::Lines(3), WheelScrollLines::Page] {
+            let harness = WheelHarness::new();
+            let id = "wheel-rows-target-height";
+            let _ = tick_rows(
+                &harness,
+                policy,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                id,
+            );
+            let (seen, _) = tick_rows(
+                &harness,
+                policy,
+                1.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    wheel_line(-1.0, egui::Modifiers::NONE),
+                ],
+                id,
+            );
+            let target = wheel::hover_target(&harness.ctx, pos).expect("Rows 目标");
+            assert_eq!(target.kind, TargetKind::Rows);
+            assert_close(target.line_height, 38.0, "可编辑列表实际行高", 1e-4);
+            let expected = match policy {
+                WheelScrollLines::Lines(n) => f32::from(n) * target.line_height,
+                WheelScrollLines::Page => target.page_height,
+                other => panic!("unexpected policy {other:?}"),
+            };
+            let events = wheel_events(&seen);
+            assert_eq!(events.len(), 1, "policy={policy:?}");
+            assert_wheel_point(
+                &events[0],
+                -expected,
+                &format!("Rows 目标按行高/视口高换算（policy={policy:?}）"),
+            );
+            let total = settle_rows(&harness, policy, 1.0, id, 120);
+            assert_close(
+                total,
+                expected,
+                &format!("Rows 目标总滚动量（policy={policy:?}）"),
+                0.5,
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_policy_preserves_egui_defaults_for_text_rows() {
+        let pos = wheel_pointer();
+        let doc = overview_doc(120);
+
+        let text = WheelHarness::new();
+        let text_id = "wheel-unknown-text";
+        let _ = tick_overview(
+            &text,
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            &doc,
+            text_id,
+        );
+        let original = wheel_line(-1.0, egui::Modifiers::NONE);
+        let (seen, _) = tick_overview(
+            &text,
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos), original.clone()],
+            &doc,
+            text_id,
+        );
+        assert_eq!(
+            wheel_events(&seen),
+            vec![original.clone()],
+            "Unknown 下 Text 目标必须原样交还 egui"
+        );
+        let total = settle_overview(&text, WheelScrollLines::Unknown, 1.0, &doc, text_id, 120);
+        assert_close(total, 40.0, "Unknown 下 Text 保持 egui 默认 40 点/格", 0.5);
+
+        let rows = WheelHarness::new();
+        let rows_id = "wheel-unknown-rows";
+        let _ = tick_rows(
+            &rows,
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            rows_id,
+        );
+        let (seen, _) = tick_rows(
+            &rows,
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos), original.clone()],
+            rows_id,
+        );
+        assert_eq!(
+            wheel_events(&seen),
+            vec![original],
+            "Unknown 下 Rows 目标必须原样交还 egui"
+        );
+        let total = settle_rows(&rows, WheelScrollLines::Unknown, 1.0, rows_id, 120);
+        assert_close(total, 40.0, "Unknown 下 Rows 保持 egui 默认 40 点/格", 0.5);
+    }
+
+    fn tick_page_with_unregistered_popup(
+        harness: &WheelHarness,
+        policy: WheelScrollLines,
+        ppp: f32,
+        events: Vec<egui::Event>,
+        popup_rect: egui::Rect,
+    ) -> (egui::RawInput, f32) {
+        let mut scroll_id = egui::Id::NULL;
+        let seen = harness.tick(policy, ppp, events, |ui| {
+            scroll_id = ui.make_persistent_id(egui::IdSalt::new("wheel-popup-under-page"));
+            widgets::page_scroll(ui, "wheel-popup-under-page", |ui| {
+                ui.add_space(2000.0);
+            });
+            let ctx = ui.ctx().clone();
+            egui::Area::new(egui::Id::unique("ffmpegfreeui-rs-wheel-unregistered-popup"))
+                .fixed_pos(popup_rect.min)
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    ui.allocate_exact_size(popup_rect.size(), egui::Sense::hover());
+                });
+        });
+        let offset = egui::scroll_area::State::load(&harness.ctx, scroll_id)
+            .map_or(0.0, |state| state.clamped_offset().y);
+        (seen, offset)
+    }
+
+    #[test]
+    fn unregistered_popup_falls_back_to_text() {
+        let popup_rect =
+            egui::Rect::from_min_size(egui::pos2(350.0, 150.0), egui::vec2(240.0, 200.0));
+        let pos = popup_rect.center();
+        for policy in [
+            WheelScrollLines::Unknown,
+            WheelScrollLines::Disabled,
+            WheelScrollLines::Page,
+            WheelScrollLines::Lines(3),
+        ] {
+            let harness = WheelHarness::new();
+            for _ in 0..2 {
+                let _ = tick_page_with_unregistered_popup(
+                    &harness,
+                    policy,
+                    1.0,
+                    vec![egui::Event::PointerMoved(pos)],
+                    popup_rect,
+                );
+            }
+            let original = wheel_line(1.0, egui::Modifiers::NONE);
+            let (seen, offset) = tick_page_with_unregistered_popup(
+                &harness,
+                policy,
+                1.0,
+                vec![egui::Event::PointerMoved(pos), original.clone()],
+                popup_rect,
+            );
+            assert!(
+                wheel::hover_target(&harness.ctx, pos).is_none(),
+                "未登记弹层所在层无目标，不得回退下层 Page（policy={policy:?}）"
+            );
+            assert_eq!(
+                wheel::hover_target(&harness.ctx, egui::pos2(50.0, 50.0))
+                    .expect("弹层外的 Page 目标仍在")
+                    .kind,
+                TargetKind::Page
+            );
+            let events = wheel_events(&seen);
+            match policy {
+                WheelScrollLines::Unknown => {
+                    assert_eq!(events, vec![original], "Unknown：未登记弹层原样交还 egui");
+                }
+                WheelScrollLines::Disabled => {
+                    assert!(events.is_empty(), "Disabled：未登记弹层移除滚轮");
+                }
+                WheelScrollLines::Page => {
+                    assert_eq!(events.len(), 1);
+                    assert_wheel_point(&events[0], 700.0, "未登记弹层按主视口高翻页");
+                }
+                WheelScrollLines::Lines(3) => {
+                    assert_eq!(events.len(), 1);
+                    let base = wheel::base_line_height(&harness.ctx);
+                    assert_wheel_point(&events[0], 3.0 * base, "未登记弹层按正文行高 N 行");
+                    assert!(
+                        (3.0 * base - 40.0).abs() > 0.5 && (3.0 * base - 3.0 * 42.0).abs() > 0.5,
+                        "未登记回退不得误用 Page 固定 40 或主题行高 42：base={base}"
+                    );
+                }
+                WheelScrollLines::Lines(_) => unreachable!(),
+            }
+            assert_eq!(
+                offset, 0.0,
+                "指针在未登记弹层上时底层 Page 不得被双滚（policy={policy:?}）"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_target_selection_by_layer_and_seq() {
+        let pos = egui::pos2(300.0, 100.0);
+        let harness = WheelHarness::new();
+        let mut items: Vec<String> = (0..10).map(|index| format!("嵌套项 {index}")).collect();
+        let mut selected = None;
+        let mut draw_nested = |ui: &mut egui::Ui| {
+            widgets::page_scroll(ui, "wheel-nested-outer", |ui| {
+                ui.add_space(40.0);
+                let _ = widgets::editable_list(
+                    ui,
+                    "wheel-nested-inner",
+                    &mut items,
+                    &mut selected,
+                    100.0,
+                );
+            });
+        };
+        let _ = harness.tick(
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            &mut draw_nested,
+        );
+        let _ = harness.tick(
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+            &mut draw_nested,
+        );
+        let inner = wheel::hover_target(&harness.ctx, pos).expect("嵌套内层应命中 Rows");
+        assert_eq!(inner.kind, TargetKind::Rows, "内层 Rows 优先于外层 Page");
+        assert_close(inner.line_height, 38.0, "嵌套内层行高", 1e-4);
+        let outer =
+            wheel::hover_target(&harness.ctx, egui::pos2(900.0, 650.0)).expect("外层应命中 Page");
+        assert_eq!(outer.kind, TargetKind::Page, "内层以外仍是 Page");
+
+        // 同层同矩形：后登记（seq 更大）优先。
+        let seq_harness = WheelHarness::new();
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(400.0, 300.0));
+        let seq_pos = rect.center();
+        let _ = seq_harness.tick(
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(seq_pos)],
+            |ui| {
+                wheel::record_scroll_target_rect(ui, rect, TargetKind::Text, 17.0, rect.height());
+                wheel::record_scroll_target_rect(ui, rect, TargetKind::Rows, 23.0, rect.height());
+            },
+        );
+        let _ = seq_harness.tick(
+            WheelScrollLines::Unknown,
+            1.0,
+            vec![egui::Event::PointerMoved(seq_pos)],
+            |ui| {
+                ui.label("promote");
+            },
+        );
+        let hit = wheel::hover_target(&seq_harness.ctx, seq_pos).expect("同层同矩形应命中");
+        assert_eq!(hit.kind, TargetKind::Rows, "同层同矩形取后登记");
+        assert_close(hit.line_height, 23.0, "同层同矩形 seq 最大", 1e-4);
+
+        // 二级导航/参数页共用辅助：param_page_scroll 也登记 Page。
+        let helper_harness = WheelHarness::new();
+        let helper_pos = wheel_pointer();
+        for _ in 0..2 {
+            let _ = helper_harness.tick(
+                WheelScrollLines::Unknown,
+                1.0,
+                vec![egui::Event::PointerMoved(helper_pos)],
+                |ui| {
+                    widgets::param_page_scroll(ui, "wheel-param-page-helper", |ui| {
+                        ui.add_space(200.0);
+                    });
+                },
+            );
+        }
+        let helper_target = wheel::hover_target(&helper_harness.ctx, helper_pos)
+            .expect("param_page_scroll 应登记 Page 目标");
+        assert_eq!(helper_target.kind, TargetKind::Page);
+        assert_close(
+            helper_target.line_height,
+            42.0,
+            "Page 行高归一主题 42",
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn modifier_wheels_unchanged() {
+        let pos = wheel_pointer();
+        let shift = wheel_line(1.0, egui::Modifiers::SHIFT);
+        let ctrl = wheel_line(1.0, egui::Modifiers::CTRL);
+        let alt = wheel_line(1.0, egui::Modifiers::ALT);
+        let horizontal = wheel_line(1.0, egui::Modifiers::NONE);
+        let horizontal = match horizontal {
+            egui::Event::MouseWheel {
+                unit,
+                phase,
+                source,
+                modifiers,
+                ..
+            } => egui::Event::MouseWheel {
+                unit,
+                delta: egui::vec2(1.0, 1.0),
+                phase,
+                source,
+                modifiers,
+            },
+            other => other,
+        };
+        let non_wheel = egui::Event::Text("保留事件".to_owned());
+        let events = vec![
+            egui::Event::PointerMoved(pos),
+            shift,
+            ctrl,
+            alt,
+            horizontal,
+            non_wheel,
+        ];
+
+        for policy in [
+            WheelScrollLines::Unknown,
+            WheelScrollLines::Disabled,
+            WheelScrollLines::Page,
+            WheelScrollLines::Lines(3),
+        ] {
+            let page = WheelHarness::new();
+            let page_id = "wheel-modifier-page";
+            let _ = page.tick_page(
+                policy,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                page_id,
+                1000.0,
+            );
+            let seen = page
+                .tick_page(policy, 1.0, events.clone(), page_id, 1000.0)
+                .0;
+            assert_eq!(
+                seen.events, events,
+                "Page 目标下修饰键/横向/非滚轮事件必须原样保留（policy={policy:?}）"
+            );
+
+            let doc = overview_doc(60);
+            let text = WheelHarness::new();
+            let text_id = "wheel-modifier-text";
+            let _ = tick_overview(
+                &text,
+                policy,
+                1.0,
+                vec![egui::Event::PointerMoved(pos)],
+                &doc,
+                text_id,
+            );
+            let (seen, _) = tick_overview(&text, policy, 1.0, events.clone(), &doc, text_id);
+            assert_eq!(
+                seen.events, events,
+                "Text 目标下修饰键/横向/非滚轮事件必须原样保留（policy={policy:?}）"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_call_sites_record_targets() {
+        fn production_prefix(source: &str) -> &str {
+            let mut offset = 0usize;
+            let mut previous_was_cfg_test = false;
+            for line in source.split_inclusive('\n') {
+                let trimmed = line.trim();
+                if previous_was_cfg_test
+                    && (trimmed.starts_with("mod tests")
+                        || trimmed.starts_with("pub(crate) mod tests")
+                        || trimmed.starts_with("pub mod tests"))
+                {
+                    return &source[..offset];
+                }
+                previous_was_cfg_test = trimmed == "#[cfg(test)]";
+                offset += line.len();
+            }
+            source
+        }
+
+        fn collect_rs(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("读取源码目录")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                if entry.is_dir() {
+                    collect_rs(&entry, files);
+                } else if entry.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(entry);
+                }
+            }
+        }
+
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_root, &mut files);
+        let mut violations = Vec::new();
+        for file in files {
+            let relative = file
+                .strip_prefix(&src_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = std::fs::read_to_string(&file).expect("读取源码");
+            let production = production_prefix(&source);
+            let mut calls: Vec<(usize, &str)> = Vec::new();
+            let mut offset = 0usize;
+            for line in production.split_inclusive('\n') {
+                let trimmed = line.trim_start();
+                if !trimmed.starts_with("//") {
+                    for pattern in ["ScrollArea::", "TableBuilder::new("] {
+                        if let Some(found) = line.find(pattern) {
+                            calls.push((offset + found, pattern));
+                            break;
+                        }
+                    }
+                }
+                offset += line.len();
+            }
+            for (index, (start, pattern)) in calls.iter().enumerate() {
+                let next_call = calls.get(index + 1).map_or(production.len(), |(at, _)| *at);
+                let followed = production[*start..next_call].contains("record_scroll_target");
+                if followed {
+                    continue;
+                }
+                // 仅横向滚动的 ScrollArea 不登记垂直目标。
+                if relative == "pages/queue_log.rs" && *pattern == "ScrollArea::" {
+                    let line_end = production[*start..]
+                        .find('\n')
+                        .map_or(production.len(), |at| *start + at);
+                    if production[*start..line_end].contains("ScrollArea::horizontal") {
+                        continue;
+                    }
+                }
+                violations.push(format!(
+                    "{relative}: {pattern} @ byte {start} 后没有 record_scroll_target"
+                ));
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "以下 ScrollArea/TableBuilder 生产调用点缺少滚轮目标登记：{violations:#?}"
+        );
+    }
+
+    #[test]
+    fn scroll_style_is_owned_by_theme_without_local_overrides() {
+        fn production_prefix(source: &str) -> &str {
+            let mut offset = 0usize;
+            let mut previous_was_cfg_test = false;
+            for line in source.split_inclusive('\n') {
+                let trimmed = line.trim();
+                if previous_was_cfg_test
+                    && (trimmed.starts_with("mod tests")
+                        || trimmed.starts_with("pub(crate) mod tests")
+                        || trimmed.starts_with("pub mod tests"))
+                {
+                    return &source[..offset];
+                }
+                previous_was_cfg_test = trimmed == "#[cfg(test)]";
+                offset += line.len();
+            }
+            source
+        }
+
+        fn collect_rs(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("读取源码目录")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                if entry.is_dir() {
+                    collect_rs(&entry, files);
+                } else if entry.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(entry);
+                }
+            }
+        }
+
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_root, &mut files);
+        let mut violations = Vec::new();
+        for file in files {
+            let relative = file
+                .strip_prefix(&src_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "theme.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&file).expect("读取源码");
+            let production = production_prefix(&source);
+            for (line_number, line) in production.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for pattern in [
+                    "spacing_mut().scroll",
+                    "spacing.scroll =",
+                    ".scroll.bar_width =",
+                    ".scroll.bar_inner_margin =",
+                    ".scroll.bar_outer_margin =",
+                ] {
+                    if line.contains(pattern) {
+                        violations.push(format!(
+                            "{relative}:{}: 本地滚动条样式覆盖「{pattern}」",
+                            line_number + 1
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "滚动条样式（bar_width/bar_inner_margin/bar_outer_margin）必须仅由 theme.rs 统一设置：{violations:#?}"
+        );
+    }
+
+    #[test]
+    fn page_targets_cover_secondary_windows_and_tools_pages() {
+        // 二级窗口（如质量图表窗口）：内容区按 Page 目标登记，窗口内图表/滚轮跟随 Page。
+        let window_harness = WheelHarness::new();
+        let mut theme = crate::theme::Theme::dark();
+        theme.animations = false;
+        theme.apply(&window_harness.ctx, 1.0);
+        let window_pos = egui::pos2(500.0, 350.0);
+        for _ in 0..2 {
+            let _ = window_harness.tick(
+                WheelScrollLines::Unknown,
+                1.0,
+                vec![egui::Event::PointerMoved(window_pos)],
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    let _ = widgets::secondary_window(
+                        egui::Id::unique("wheel-page-secondary-window"),
+                        "滚轮 Page 目标测试窗口",
+                    )
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(&ctx, |ui| {
+                        ui.allocate_exact_size(egui::vec2(400.0, 300.0), egui::Sense::hover());
+                    });
+                },
+            );
+        }
+        let window_target = wheel::hover_target(&window_harness.ctx, window_pos)
+            .expect("二级窗口内容区应登记 Page 目标");
+        assert_eq!(window_target.kind, TargetKind::Page);
+        assert_close(
+            window_target.line_height,
+            42.0,
+            "Page 行高归一主题 42",
+            1e-4,
+        );
+
+        // 工具页内容区（比特率图表所在页）：登记 Page 目标。
+        let tools_harness = WheelHarness::new();
+        let tools_pos = egui::pos2(600.0, 500.0);
+        let mut state = test_state();
+        state.tools_page = crate::state::ToolsPage::Bitrate;
+        let (cmd_tx, _cmd_rx) = crate::events::ui_command_channel();
+        for _ in 0..2 {
+            let _ = tools_harness.tick(
+                WheelScrollLines::Unknown,
+                1.0,
+                vec![egui::Event::PointerMoved(tools_pos)],
+                |ui| {
+                    crate::pages::tools::show(&mut state, ui, &cmd_tx);
+                },
+            );
+        }
+        let tools_target = wheel::hover_target(&tools_harness.ctx, tools_pos)
+            .expect("工具页内容区应登记 Page 目标");
+        assert_eq!(tools_target.kind, TargetKind::Page);
+        assert_close(
+            tools_target.line_height,
+            42.0,
+            "工具页 Page 行高归一主题 42",
+            1e-4,
+        );
     }
 }

@@ -24,6 +24,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::ToolCommand;
@@ -73,6 +74,8 @@ pub(crate) fn tmp_dir(data: &DataPaths) -> PathBuf {
 /// 一次「加入编码队列」请求（3FUI 工具入队：任务名 + 输入/输出 + 命令 + 辅助文件）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRunRequest {
+    /// 队列任务使用的 FFmpeg 功能（合并=Concat、混流=Mux、Whisper=Primary）。
+    pub feature: FfmpegFeature,
     /// 队列任务名（3FUI 如 `混流任务 HHmmss`）。
     pub task_name: String,
     /// 队列任务输入文件（混流/合并为第一个输入，Whisper 为输入媒体）。
@@ -88,10 +91,12 @@ pub struct ToolRunRequest {
 
 /// 工具页数据/执行宿主（app 侧实现）。
 pub trait ToolsHost: Send + Sync {
-    /// 显示用 ffmpeg 路径。
-    fn ffmpeg_display(&self) -> String;
-    /// 显示用 ffprobe 路径。
-    fn ffprobe_display(&self) -> String;
+    /// 下发 8 功能当前解析路径表（宿主按路径变化失效能力/VMAF 缓存）。
+    fn apply_feature_paths(&self, _table: FeatureProgramsTable) {}
+    /// 显示用 ffmpeg 路径（按功能）。
+    fn ffmpeg_display(&self, feature: FfmpegFeature) -> String;
+    /// 显示用 ffprobe 路径（按功能）。
+    fn ffprobe_display(&self, feature: FfmpegFeature) -> String;
     /// 本机 ffmpeg 能力（未探测时 `None`）。
     fn capabilities(&self) -> Option<FfmpegCapabilities>;
     /// `ffmpeg -h filter=libvmaf` 输出（VMAF 默认模型探测用；不可用时 `None`）。
@@ -102,13 +107,14 @@ pub trait ToolsHost: Send + Sync {
     fn vmaf_model_names(&self) -> Vec<String> {
         Vec::new()
     }
-    /// 用 ffprobe 探测媒体信息（同步；宿主可内部缓存）。
-    fn probe_media(&self, path: &Path) -> Result<MediaInfo, String>;
+    /// 用对应功能的 ffprobe 探测媒体信息（同步；宿主可内部缓存）。
+    fn probe_media(&self, feature: FfmpegFeature, path: &Path) -> Result<MediaInfo, String>;
     /// 启动媒体流选择器的后台探测（3FUI `ffprobe -hide_banner <file>`，30s 超时/可取消）。
     ///
     /// 返回共享状态供 UI 每帧轮询；宿主未实现返回 `None`（UI 提示不可用）。
     fn start_stream_probe(
         &self,
+        _feature: FfmpegFeature,
         _path: PathBuf,
     ) -> Option<Arc<crate::pages::preset_panel::stream_selector::StreamProbeState>> {
         None
@@ -269,6 +275,7 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
             // 工具内容最大 848px，且不超过去掉 20px 内边距后的实际可用宽度。
             let content_width = ui.available_width().min(848.0);
             ui.set_max_width(content_width);
+            let tool_page_rect = ui.available_rect_before_wrap();
             if !host_installed() {
                 render_host_banner(ui, theme);
             }
@@ -296,6 +303,15 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
                     whisper::render(state, ui, page_state);
                 }),
             }
+            // 工具页内容区登记为 Page 目标（严格原版）：图表等页面内滚轮消费者
+            // 跟随所在 Page（系统 0 下仍按 40 设备像素缩放），内部 Rows/Page 滚动区优先。
+            crate::wheel::record_scroll_target_rect(
+                ui,
+                tool_page_rect,
+                crate::wheel::TargetKind::Page,
+                0.0,
+                tool_page_rect.height(),
+            );
         });
 }
 
@@ -546,21 +562,28 @@ pub fn editable_paths(
 }
 
 /// 提交入队请求（未接线返回 `false`）。
-pub fn submit_queue(task_name: &str, input: Option<PathBuf>, commands: Vec<ToolCommand>) -> bool {
-    submit_queue_with_files(task_name, input, commands, Vec::new(), false)
-}
-
-/// 提交允许参与自动调度的入队请求(3FUI Whisper)。
-pub fn submit_queue_scheduled(
+pub fn submit_queue(
+    feature: FfmpegFeature,
     task_name: &str,
     input: Option<PathBuf>,
     commands: Vec<ToolCommand>,
 ) -> bool {
-    submit_queue_with_files(task_name, input, commands, Vec::new(), true)
+    submit_queue_with_files(feature, task_name, input, commands, Vec::new(), false)
+}
+
+/// 提交允许参与自动调度的入队请求(3FUI Whisper)。
+pub fn submit_queue_scheduled(
+    feature: FfmpegFeature,
+    task_name: &str,
+    input: Option<PathBuf>,
+    commands: Vec<ToolCommand>,
+) -> bool {
+    submit_queue_with_files(feature, task_name, input, commands, Vec::new(), true)
 }
 
 /// 提交带辅助文件的入队请求（如 concat 清单）。
 pub fn submit_queue_with_files(
+    feature: FfmpegFeature,
     task_name: &str,
     input: Option<PathBuf>,
     commands: Vec<ToolCommand>,
@@ -571,6 +594,7 @@ pub fn submit_queue_with_files(
         return false;
     };
     host.submit_queue(ToolRunRequest {
+        feature,
         task_name: task_name.to_owned(),
         input,
         commands,

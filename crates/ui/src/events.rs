@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_platform::ffmpeg_versions::FfmpegVersionEntry;
 use ffmpegfreeui_rs_platform::monitor::{ProcessSnapshot, SystemSample};
 
 use crate::theme::Theme;
@@ -157,6 +158,8 @@ impl Notification {
 pub const ERROR_GUIDE_QUEUE_TASK_FAILED_KEY: &str = "notice.queue.task_failed";
 /// ffmpeg/ffprobe 缺失或路径失效引导的持久化 key。
 pub const ERROR_GUIDE_FFMPEG_MISSING_KEY: &str = "notice.ffmpeg.missing";
+/// 编码队列自恢复机制启动说明的持久化 key（「不再提示」写入 `suppressed_notices`）。
+pub const QUEUE_SELF_RECOVERY_NOTICE_KEY: &str = "notice.queue.self_recovery";
 
 /// 错误引导模态的按钮选择（3 个免打扰档 + 关闭）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,7 +186,7 @@ impl NoticeSnoozeChoice {
     }
 }
 
-/// 报错新手引导（模态；说明去哪看完整日志、去哪设置 ffmpeg 路径）。
+/// 报错新手引导（模态；说明失败原因/处理建议、去哪看完整日志或去哪管理 FFmpeg 版本）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorGuide {
     /// 持久化/去重 key（[`Settings::is_notice_silenced`](ffmpegfreeui_rs_core::settings::Settings::is_notice_silenced)）。
@@ -209,71 +212,24 @@ impl ErrorGuide {
         }
     }
 
-    /// 队列任务失败引导：怎么找完整日志 + ffmpeg 缺失时怎么装/怎么设路径。
+    /// 队列任务失败引导（FFmpeg 阶段非零退出）：退出码标题 + 处理建议 + 日志入口指引。
+    ///
+    /// `exit_code_text` 为退出码文本；`None`/空白时标题显示「未知」。`advice` 为诊断规则
+    /// 重写建议或未知建议；关键日志原文不放入弹窗（只在任务日志窗口可见）。
     #[must_use]
-    pub fn queue_task_failed(task_name: &str) -> Self {
+    pub fn queue_task_failed(exit_code_text: Option<&str>, advice: &str) -> Self {
+        let code = exit_code_text
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .unwrap_or("未知");
         Self::new(
             ERROR_GUIDE_QUEUE_TASK_FAILED_KEY,
-            "编码任务出错",
+            format!("编码失败（退出码 {code}）"),
             format!(
-                "任务「{task_name}」执行失败。\n\n\
-                 查看完整日志：在编码队列中双击错误任务，或右键选择「打开任务日志」，\
-                 在日志窗口向上滚动并复制全部输出。\n\n\
-                 如果日志提示找不到 ffmpeg 或 ffprobe：\n\
-                 • Linux：用发行版包管理器安装 FFmpeg（如 sudo apt install ffmpeg、\
-                 sudo dnf install ffmpeg、sudo pacman -S ffmpeg）。\n\
-                 • macOS：安装 FFmpeg（如 brew install ffmpeg）。\n\
-                 • 或打开「设置 → 功能设定」页，在 ffmpeg 路径 / ffprobe 路径栏手动指定可执行文件。"
+                "{}\n\n双击队列中失败的任务，或右键打开任务日志，可查看完整输出。",
+                advice.trim()
             ),
         )
-    }
-
-    /// 队列任务失败引导（带最近日志）：在通用日志入口之外，对硬件编码/解码初始化失败
-    /// 追加一条跨平台提示（QSV/VAAPI/CUDA 等），避免用户只看到「Invalid argument」。
-    ///
-    /// 「缺少解码器」与「硬件初始化失败」分开提示：前者通常是 ffmpeg 构建被裁剪
-    /// （如 Fedora 的 ffmpeg-free 不含 HEVC 解码器）或仍指向旧二进制，给硬件驱动建议
-    /// 会误导用户；日志里出现 `av1_qsv`/`vaapi` 等编码器名也不等于硬件初始化失败。
-    #[must_use]
-    pub fn queue_task_failed_with_log(task_name: &str, latest_log: Option<&str>) -> Self {
-        let mut guide = Self::queue_task_failed(task_name);
-        let raw_log = latest_log.unwrap_or_default();
-        if let Some(codec) = missing_decoder_codec(raw_log) {
-            guide.message.push_str(&format!(
-                "\n\n检测到当前 ffmpeg 缺少 `{codec}` 解码器（常见于发行版裁剪版 ffmpeg，\
-                 如 Fedora 的 ffmpeg-free，或 ffmpeg 路径仍指向旧二进制）：\n                 \
-                 • 打开「设置 → 功能设定」，在 ffmpeg 路径 / ffprobe 路径指定完整构建的 \
-                 ffmpeg（含所需解码器），保存后重新开始任务；\n                 \
-                 • 编码队列会即时使用新路径；工具页与探测需重启 ffmpegfreeui-rs 后生效；\n                 \
-                 • 可用 `ffmpeg -hide_banner -decoders | grep {codec}` 验证该二进制是否\
-                 包含对应解码器。"
-            ));
-            return guide;
-        }
-        let log = raw_log.to_ascii_lowercase();
-        let hardware_failure = [
-            "failed to create a vaapi device",
-            "failed to initialise vaapi",
-            "failed to initialize vaapi",
-            "cannot load libcuda",
-            "no device available",
-            "device creation failed",
-            "failed to create a qsv device",
-            "error initializing an internal mfx session",
-            "libmfx",
-            "cannot load nvencodeapi",
-            "failed to create nvenc",
-            "amf failed",
-            "amfinitializ",
-        ]
-        .iter()
-        .any(|needle| log.contains(needle));
-        if hardware_failure {
-            guide.message.push_str(
-                "\n\n检测到硬件编码/解码器初始化失败：\n                 • 确认显卡驱动、对应硬件编码器（Intel QSV / NVIDIA NVENC / AMD AMF）已安装并可用；\n                 • Linux 需要可访问 `/dev/dri`（当前用户属于 `video`/`render` 组）；容器/沙箱可能未暴露 GPU；\n                 • 可先改用软件编码器（如 libsvtav1 / libaom-av1 / libx264 / libx265）验证流程；\n                 • 详细错误以上方完整日志为准。",
-            );
-        }
-        guide
     }
 
     /// ffmpeg/ffprobe 缺失或路径失效引导（能力探测失败 / 启动进程失败）。
@@ -284,7 +240,7 @@ impl ErrorGuide {
              • Linux：用发行版包管理器安装 FFmpeg（Ubuntu/Debian：sudo apt install ffmpeg；\
              Fedora：sudo dnf install ffmpeg；Arch：sudo pacman -S ffmpeg）。\n\
              • macOS：安装 FFmpeg（如 brew install ffmpeg）。\n\
-             • 或打开「设置 → 功能设定」页，在 ffmpeg 路径 / ffprobe 路径栏指定可执行文件的绝对路径。\n\n\
+             • 打开「设置 → FFmpeg 版本管理」，为需要执行的功能（「主要编码任务」「媒体信息」「调试播放器」「合并」「混流」「抽流」「质量评测」「比特率可视化」）指定包含所需组件的 FFmpeg 目录/版本；未指定功能的版本时，先回退到「主要编码任务」，再回退到系统自动查找。\n\n\
              队列任务失败时，可在队列页双击错误任务查看完整日志。",
         );
         if let Some(detail) = detail.map(str::trim).filter(|detail| !detail.is_empty()) {
@@ -296,26 +252,6 @@ impl ErrorGuide {
             "未找到 ffmpeg / ffprobe",
             message,
         )
-    }
-}
-
-/// 从 ffmpeg 日志提取「缺少解码器」的编码名。
-///
-/// 对应 FFmpeg 输出：`Decoding requested, but no decoder found for: hevc`。
-/// 返回小写编码名（如 `hevc`）；日志不含该错误或编码名异常时返回 `None`。
-fn missing_decoder_codec(log: &str) -> Option<String> {
-    const MARKER: &str = "no decoder found for:";
-    let lower = log.to_ascii_lowercase();
-    let start = lower.find(MARKER)? + MARKER.len();
-    let codec: String = log[start..]
-        .trim_start()
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-        .collect();
-    if codec.is_empty() || codec.len() > 32 {
-        None
-    } else {
-        Some(codec.to_ascii_lowercase())
     }
 }
 
@@ -332,6 +268,8 @@ pub enum ConfirmAction {
     QuitIgnoreSaveError,
     /// 清理内存（释放纹理/字体缓存）。
     FreeMemory,
+    /// 编码队列自恢复启动说明选择「不再提示」（写入 `suppressed_notices` 并立即保存）。
+    SuppressQueueSelfRecoveryNotice,
     /// 不做任何事（仅关闭对话框）。
     None,
 }
@@ -400,10 +338,11 @@ impl MessageDialog {
 
 /// 错误模态框（Critical，单「确定」按钮；文案由调用方逐字传入）。
 ///
-/// 用于 3FUI 等价 Critical 弹窗场景（如启动恢复队列失败：`界面 v6 主页面/FormMain_v6.vb:57-61`）。
+/// 用于 3FUI 等价 Critical 弹窗场景（如启动恢复队列失败：标题「编码队列自恢复」，
+/// 3FUI 6.6.11 `FormMain_v6.vb:89-91`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorDialog {
-    /// 标题（如「恢复失败」）。
+    /// 标题（如「编码队列自恢复」）。
     pub title: String,
     /// 正文（多行；如「恢复编码队列失败：{err}」）。
     pub message: String,
@@ -427,6 +366,17 @@ impl ErrorDialog {
 // 后台 → UI 事件
 // ---------------------------------------------------------------------------
 
+/// FFmpeg 版本后台扫描结果（[`UiCommand::ScanFfmpegVersions`] 的异步回复）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfmpegVersionScanResult {
+    /// 扫描成功：全部候选目录条目（已按分组/自定义顺序排序）。
+    Entries(Vec<FfmpegVersionEntry>),
+    /// 扫描被取消（离开页面/重启扫描）；调用方静默丢弃。
+    Cancelled,
+    /// 扫描失败（工作线程创建失败等）；调用方显示错误。
+    Failed(String),
+}
+
 /// 后台线程发回 UI 的事件。
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -438,6 +388,13 @@ pub enum UiEvent {
         text: String,
         /// 触发控件矩形（ExFloatingTip 锚点；`None` = 无触发控件/应用级事件）。
         anchor: Option<egui::Rect>,
+    },
+    /// FFmpeg 版本扫描完成（按代次区分过期结果）。
+    FfmpegVersionScan {
+        /// 发起扫描时的页面代次。
+        generation: u64,
+        /// 扫描结果。
+        result: FfmpegVersionScanResult,
     },
     /// ffmpeg 能力探测完成（成功或失败）。
     Capabilities {
@@ -504,6 +461,42 @@ pub struct PanelPatch {
     pub clip_edit_method: EditMethod,
 }
 
+/// 批量添加任务的来源（准备文件页 / 队列页/拖放）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueueBatchOrigin {
+    /// 准备文件页「加入编码队列」（需要先做缺失检查；成功后清表并切到队列页）。
+    Prepare,
+    /// 队列页添加/拖放（不做缺失检查）。
+    Queue,
+}
+
+/// 批量添加任务的结果（与上游 `添加来自参数面板的文件` 结果语义一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueBatchAddOutcome {
+    /// 已加入队列的任务数量（`0` = 空批/目录内无文件，不发布）。
+    Added {
+        /// 任务数量。
+        count: usize,
+    },
+    /// 准备来源检查到的第一个缺失文件（目录也视为不在原位置的文件）。
+    MissingFile {
+        /// 缺失路径。
+        path: String,
+    },
+    /// 失败原因（预设无效/输出后缀缺失/worker/队列已关闭等）。
+    Failed {
+        /// 原因文本。
+        message: String,
+    },
+    /// 前置校验拒绝（如分段冲突）：UI 仅展示一次阻塞式错误模态，不额外通知。
+    Rejected {
+        /// 模态标题（如「无法分段编码」）。
+        title: String,
+        /// 模态正文（冲突语义）。
+        message: String,
+    },
+}
+
 /// app → UI 的桥事件（UI 关心的 `AppEvent` 子集）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppUiEvent {
@@ -539,6 +532,18 @@ pub enum AppUiEvent {
         title: String,
         /// 正文（如「哔哔」）。
         message: String,
+    },
+    /// 批量添加任务完成（由桥的批量 worker 经 UI 事件 sink 推送）。
+    ///
+    /// `request_id` 用于匹配 UI 侧 pending 请求；`origin` 决定成功/缺失/失败后的
+    /// 用户可见行为（准备页清表切页、保持列表、提示等由页面消费）。
+    QueueBatchAddFinished {
+        /// 请求编号（桥生成或 UI 传入）。
+        request_id: u64,
+        /// 请求来源。
+        origin: QueueBatchOrigin,
+        /// 结果。
+        outcome: QueueBatchAddOutcome,
     },
 }
 
@@ -632,6 +637,11 @@ pub fn drain_ui_events() -> Vec<AppUiEvent> {
 pub enum UiCommand {
     /// 重新探测 ffmpeg（能力/版本/编码器/过滤器）。
     RecheckFfmpeg,
+    /// 后台扫描 FFmpeg 版本（版本管理页进入/添加/移除/排序时触发）。
+    ScanFfmpegVersions {
+        /// 发起扫描时的页面代次。
+        generation: u64,
+    },
     /// 发送一条通知（页面无 `AppState` 可变引用时使用）。
     Notify {
         /// 等级。
@@ -643,6 +653,8 @@ pub enum UiCommand {
     },
     /// 保存设置（应用层原子写入 Settings.json）。
     SaveSettings,
+    /// 立即把当前自恢复开关下发给队列引擎（不等设置写盘：写盘失败时内存/运行时开关也已生效）。
+    ApplyQueueSelfRecovery,
 }
 
 impl UiCommand {
@@ -792,6 +804,92 @@ mod tests {
         assert_eq!(sink.len(), 256, "sink 有界");
     }
 
+    /// 批量结果事件类型经 UI sink 往返（app 批量 worker → UI 线程）。
+    #[test]
+    fn queue_batch_add_finished_event_roundtrip() {
+        let sink = MemoryUiEventSink::new();
+        for (request_id, origin, outcome) in [
+            (
+                1,
+                QueueBatchOrigin::Prepare,
+                QueueBatchAddOutcome::Added { count: 3 },
+            ),
+            (
+                2,
+                QueueBatchOrigin::Prepare,
+                QueueBatchAddOutcome::MissingFile {
+                    path: "/videos/缺失.mp4".to_owned(),
+                },
+            ),
+            (
+                3,
+                QueueBatchOrigin::Queue,
+                QueueBatchAddOutcome::Failed {
+                    message: "预设数据无效".to_owned(),
+                },
+            ),
+        ] {
+            sink.push(AppUiEvent::QueueBatchAddFinished {
+                request_id,
+                origin,
+                outcome,
+            });
+        }
+        assert_eq!(sink.len(), 3);
+        assert_eq!(
+            sink.try_recv(),
+            Some(AppUiEvent::QueueBatchAddFinished {
+                request_id: 1,
+                origin: QueueBatchOrigin::Prepare,
+                outcome: QueueBatchAddOutcome::Added { count: 3 },
+            })
+        );
+        assert_eq!(
+            sink.try_recv(),
+            Some(AppUiEvent::QueueBatchAddFinished {
+                request_id: 2,
+                origin: QueueBatchOrigin::Prepare,
+                outcome: QueueBatchAddOutcome::MissingFile {
+                    path: "/videos/缺失.mp4".to_owned(),
+                },
+            })
+        );
+        match sink.try_recv() {
+            Some(AppUiEvent::QueueBatchAddFinished {
+                request_id: 3,
+                origin: QueueBatchOrigin::Queue,
+                outcome: QueueBatchAddOutcome::Failed { message },
+            }) => assert_eq!(message, "预设数据无效"),
+            other => panic!("意外批量结果事件：{other:?}"),
+        }
+        assert!(sink.try_recv().is_none());
+    }
+
+    #[test]
+    fn queue_batch_add_rejected_event_roundtrip() {
+        let sink = MemoryUiEventSink::new();
+        sink.push(AppUiEvent::QueueBatchAddFinished {
+            request_id: 4,
+            origin: QueueBatchOrigin::Prepare,
+            outcome: QueueBatchAddOutcome::Rejected {
+                title: "无法分段编码".to_owned(),
+                message: "分段编码不能同时设置剪辑区间。".to_owned(),
+            },
+        });
+        match sink.try_recv() {
+            Some(AppUiEvent::QueueBatchAddFinished {
+                request_id: 4,
+                origin: QueueBatchOrigin::Prepare,
+                outcome: QueueBatchAddOutcome::Rejected { title, message },
+            }) => {
+                assert_eq!(title, "无法分段编码");
+                assert_eq!(message, "分段编码不能同时设置剪辑区间。");
+            }
+            other => panic!("意外批量拒绝事件：{other:?}"),
+        }
+        assert!(sink.try_recv().is_none());
+    }
+
     #[test]
     fn panel_patch_constructs_and_maps() {
         let patch = PanelPatch {
@@ -807,47 +905,104 @@ mod tests {
     }
 
     #[test]
-    fn queue_task_failure_guide_adds_hardware_hint_only_when_relevant() {
-        let generic = ErrorGuide::queue_task_failed_with_log("任务", Some("普通错误：文件不存在"));
-        assert!(!generic.message.contains("硬件编码/解码器初始化失败"));
-        assert!(!generic.message.contains("缺少"));
-        let qsv = ErrorGuide::queue_task_failed_with_log(
-            "任务",
-            Some("Failed to create a VAAPI device.\nError while opening encoder"),
+    fn queue_task_failed_guide_title_and_body() {
+        let advice = "请检查输入文件是否存在、路径是否正确，并确认文件没有被其它程序占用。";
+        let guide = ErrorGuide::queue_task_failed(Some("1"), advice);
+        assert_eq!(guide.key, ERROR_GUIDE_QUEUE_TASK_FAILED_KEY);
+        assert_eq!(guide.title, "编码失败（退出码 1）");
+        assert_eq!(
+            guide.message,
+            format!("{advice}\n\n双击队列中失败的任务，或右键打开任务日志，可查看完整输出。")
         );
-        assert!(qsv.message.contains("硬件编码/解码器初始化失败"));
-        assert!(qsv.message.contains("libsvtav1"));
-        // 日志里出现编码器名(av1_qsv)不等于硬件初始化失败，不能误导用户去查驱动。
-        let encoder_name_only = ErrorGuide::queue_task_failed_with_log(
-            "任务",
-            Some("-c:v:0 av1_qsv -global_quality:v:0 25\nInvalid argument"),
+        // 标题不写任务名、不含旧硬件/解码器启发式或安装说明。
+        assert!(!guide.title.contains("任务"));
+        assert!(!guide.message.contains("硬件编码"));
+        assert!(!guide.message.contains("缺少"));
+        assert!(!guide.message.contains("FFmpeg 版本管理"));
+        assert!(!guide.message.contains("sudo apt"));
+
+        // 退出码未知/空白时标题显示「未知」。
+        for code_text in [None, Some(""), Some("   ")] {
+            let unknown = ErrorGuide::queue_task_failed(code_text, advice);
+            assert_eq!(unknown.key, ERROR_GUIDE_QUEUE_TASK_FAILED_KEY);
+            assert_eq!(unknown.title, "编码失败（退出码 未知）");
+        }
+        // 任意数字退出码按原样显示。
+        let code = ErrorGuide::queue_task_failed(Some("137"), advice);
+        assert_eq!(code.title, "编码失败（退出码 137）");
+    }
+
+    #[test]
+    fn snooze_choice_keys_unchanged() {
+        // 旧用户已写入的免打扰 key/四按钮标签保持兼容，不因弹窗升级重新打扰。
+        assert_eq!(
+            ERROR_GUIDE_QUEUE_TASK_FAILED_KEY,
+            "notice.queue.task_failed"
         );
-        assert!(
-            !encoder_name_only
-                .message
-                .contains("硬件编码/解码器初始化失败")
+        assert_eq!(ERROR_GUIDE_FFMPEG_MISSING_KEY, "notice.ffmpeg.missing");
+        assert_eq!(NoticeSnoozeChoice::Close.label(), "关闭");
+        assert_eq!(NoticeSnoozeChoice::Today.label(), "今日不再提示");
+        assert_eq!(NoticeSnoozeChoice::ThisMonth.label(), "本月不再提示");
+        assert_eq!(NoticeSnoozeChoice::Forever.label(), "永久不再提示");
+        assert_eq!(
+            ErrorGuide::queue_task_failed(Some("1"), "建议").key,
+            "notice.queue.task_failed"
+        );
+        assert_eq!(
+            ErrorGuide::ffmpeg_missing(None).key,
+            "notice.ffmpeg.missing"
         );
     }
 
     #[test]
-    fn queue_task_failure_guide_explains_missing_decoder() {
-        let hevc = ErrorGuide::queue_task_failed_with_log(
-            "任务",
-            Some(
-                "[vist#0:1/hevc] Decoding requested, but no decoder found for: hevc\n\
-                  Error opening output files: Invalid argument",
-            ),
+    fn ffmpeg_missing_mentions_version_manager() {
+        let detail = "未找到可执行文件 ffmpeg";
+        let guide = ErrorGuide::ffmpeg_missing(Some(detail));
+        assert_eq!(guide.key, ERROR_GUIDE_FFMPEG_MISSING_KEY);
+        assert_eq!(guide.title, "未找到 ffmpeg / ffprobe");
+        assert!(guide.message.contains("设置 → FFmpeg 版本管理"));
+        assert!(guide.message.contains(&format!("探测错误：{detail}")));
+        for feature in [
+            "主要编码任务",
+            "媒体信息",
+            "调试播放器",
+            "合并",
+            "混流",
+            "抽流",
+            "质量评测",
+            "比特率可视化",
+        ] {
+            assert!(
+                guide.message.contains(feature),
+                "缺失引导应列出功能「{feature}」：{}",
+                guide.message
+            );
+        }
+        assert!(
+            guide
+                .message
+                .contains("先回退到「主要编码任务」，再回退到系统自动查找")
         );
-        assert!(hevc.message.contains("缺少 `hevc` 解码器"));
-        assert!(hevc.message.contains("ffmpeg-free"));
-        assert!(!hevc.message.contains("硬件编码/解码器初始化失败"));
-        assert!(!hevc.message.contains("/dev/dri"));
-        // 大小写/标点不影响编码名提取。
-        assert_eq!(
-            missing_decoder_codec("DECODING REQUESTED, BUT NO DECODER FOUND FOR: HEVC.").as_deref(),
-            Some("hevc")
+        assert!(guide.message.contains("双击错误任务查看完整日志"));
+        // 已移除的旧路径/工作目录设置不得再出现在引导中。
+        for old in ["功能设定", "ffmpeg 路径", "ffprobe 路径", "工作目录"] {
+            assert!(
+                !guide.message.contains(old),
+                "缺失引导不应再引用旧设置「{old}」：{}",
+                guide.message
+            );
+        }
+        // 空白/缺失 detail 不追加「探测错误：」段。
+        assert!(
+            !ErrorGuide::ffmpeg_missing(None)
+                .message
+                .contains("探测错误：")
         );
-        assert_eq!(missing_decoder_codec("普通错误"), None);
+        assert!(
+            !ErrorGuide::ffmpeg_missing(Some("   "))
+                .message
+                .contains("探测错误：")
+        );
     }
 
     #[test]

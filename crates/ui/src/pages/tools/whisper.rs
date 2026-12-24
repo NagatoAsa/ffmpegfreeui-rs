@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::tools::whisper::{
     WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions, build_whisper_command,
     extension_for_format, validate_whisper_options, with_format_extension,
@@ -382,7 +383,12 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
                 if task_name.is_empty() {
                     return Err("任务名为空".to_owned());
                 }
-                if submit_queue_scheduled(&task_name, Some(options.input.clone()), vec![command]) {
+                if submit_queue_scheduled(
+                    FfmpegFeature::PrimaryEncode,
+                    &task_name,
+                    Some(options.input.clone()),
+                    vec![command],
+                ) {
                     page.status = "已添加到编码队列".to_owned();
                 } else {
                     page.status = "工具运行器不可用：命令未提交".to_owned();

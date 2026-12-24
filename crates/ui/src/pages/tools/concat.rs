@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::tools::concat::{
     build_concat_command, build_concat_list, check_consistency, new_concat_manifest_path,
     new_manifest_id, validate_concat_request,
@@ -19,15 +20,12 @@ use ffmpegfreeui_rs_core::tools::concat::{
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
 use crate::pages::tools::{
-    ExtraFile, host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir,
+    ExtraFile, ToolsHost, host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir,
 };
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
 
-/// 合并页内容相对工具页可用区的额外右留白；叠加工具页外层 20px 内边距后，
-/// 距客户区右缘形成 32px 的统一安全区（只收窄本页内容，不依赖 clip 边界）。
-const CONCAT_CONTENT_RIGHT_INSET: f32 = 12.0;
 /// 底栏两侧按钮宽（3FUI：选择位置 100 / 启动合并 100）。
 const CONCAT_FOOTER_BUTTON_WIDTH: f32 = 100.0;
 /// 底栏按钮与输出框之间的间距。
@@ -135,6 +133,11 @@ fn remove_selected(page: &mut ConcatPageState) {
 
 /// 可选的一致性校验（项目扩展，主界面只保留紧凑次级入口；结果显示在独立窗口）。
 fn run_consistency_check(page: &mut ConcatPageState) {
+    let host = host();
+    run_consistency_check_with(page, host.as_deref());
+}
+
+fn run_consistency_check_with(page: &mut ConcatPageState, host: Option<&dyn ToolsHost>) {
     page.problems.clear();
     let paths = normalized_paths(&page.files);
     if paths.len() < 2 {
@@ -142,7 +145,7 @@ fn run_consistency_check(page: &mut ConcatPageState) {
         page.status = "合并至少需要两个文件".to_owned();
         return;
     }
-    let Some(host) = host() else {
+    let Some(host) = host else {
         page.problems
             .push("工具运行器不可用，暂时不能用 ffprobe 做一致性校验".to_owned());
         page.status = "一致性校验未执行".to_owned();
@@ -150,7 +153,7 @@ fn run_consistency_check(page: &mut ConcatPageState) {
     };
     let mut infos = Vec::with_capacity(paths.len());
     for path in &paths {
-        match host.probe_media(path) {
+        match host.probe_media(FfmpegFeature::Concat, path) {
             Ok(info) => infos.push(info),
             Err(error) => {
                 page.problems = vec![format!("{}：{error}", path.display())];
@@ -204,16 +207,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
         page.status = "已拖入文件".to_owned();
     }
 
-    // 合并页内容（标题、工具栏、列表、底栏与状态）共享同一右安全区；工具页外层已有
-    // 20px 内边距，本页再收窄 12px，距客户区右缘共 32px，避免表格/底栏按钮贴边。
-    egui::Frame::NONE
-        .inner_margin(egui::Margin {
-            left: 0,
-            right: CONCAT_CONTENT_RIGHT_INSET as i8,
-            top: 0,
-            bottom: 0,
-        })
-        .show(ui, |ui| {
+    // 合并页内容占满工具页内容区（工具页外层已有 20px 内边距）；与滚动条的间距由
+    // 全局 `bar_inner_margin` 统一提供，不再额外加本页右留白。
+    egui::Frame::NONE.show(ui, |ui| {
             #[cfg(test)]
             {
                 TEST_CONTENT_RECT.with(|slot| {
@@ -551,6 +547,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                         }];
                         let input = files.first().cloned();
                         if submit_queue_with_files(
+                            FfmpegFeature::Concat,
                             &tool_task_name("合并任务"),
                             input,
                             vec![command],
@@ -637,6 +634,55 @@ mod tests {
             ),
             Settings::default(),
         )
+    }
+
+    struct FeatureRecordingHost {
+        probed: std::sync::Mutex<Vec<FfmpegFeature>>,
+    }
+
+    impl ToolsHost for FeatureRecordingHost {
+        fn ffmpeg_display(&self, _feature: FfmpegFeature) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn ffprobe_display(&self, _feature: FfmpegFeature) -> String {
+            "ffprobe".to_owned()
+        }
+        fn capabilities(&self) -> Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities> {
+            None
+        }
+        fn vmaf_filter_help(&self) -> Option<String> {
+            None
+        }
+        fn probe_media(
+            &self,
+            feature: FfmpegFeature,
+            _path: &Path,
+        ) -> Result<ffmpegfreeui_rs_core::probe::MediaInfo, String> {
+            self.probed.lock().expect("记录探测功能").push(feature);
+            Err("测试宿主不探测媒体".to_owned())
+        }
+        fn submit_queue(&self, _request: crate::pages::tools::ToolRunRequest) {}
+        fn notify(&self, _level: crate::pages::tools::ToolNotifyLevel, _text: String) {}
+    }
+
+    #[test]
+    fn concat_ffprobe_check_uses_concat_feature() {
+        let host = FeatureRecordingHost {
+            probed: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut page = ConcatPageState {
+            files: vec!["/videos/a.mp4".into(), "/videos/b.mp4".into()],
+            ..ConcatPageState::default()
+        };
+        run_consistency_check_with(&mut page, Some(&host));
+        let features = host.probed.lock().expect("读取探测功能").clone();
+        assert_eq!(
+            features,
+            vec![FfmpegFeature::Concat],
+            "合并的可选 ffprobe 一致性校验必须使用「合并」功能"
+        );
+        assert_eq!(page.status, "一致性校验发现问题");
+        assert!(!page.problems.is_empty());
     }
 
     /// 收集一帧中文本（绘制顺序断言用）。
@@ -932,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn concat_content_keeps_uniform_right_inset_for_empty_and_filled_lists() {
+    fn concat_content_fills_available_width_without_extra_right_inset() {
         let width = 750.0_f32;
         let filled = vec![
             "/videos/a.mp4".to_owned(),
@@ -946,9 +992,8 @@ mod tests {
             let (texts, geometry) = render_concat_headless(width, 900.0, files, status);
             let content = geometry.content;
             assert!(
-                (content.right() - (width - CONCAT_CONTENT_RIGHT_INSET)).abs() <= 0.5,
-                "{tag} 内容右缘应距外框 {}，实际 {}",
-                CONCAT_CONTENT_RIGHT_INSET,
+                (content.right() - width).abs() <= 0.5,
+                "{tag} 内容右缘应占满可用宽（不再有本页手工右留白），实际距右 {}",
                 width - content.right()
             );
             assert!(
@@ -983,9 +1028,8 @@ mod tests {
                 content
             );
             assert!(
-                (width - start.right() - CONCAT_CONTENT_RIGHT_INSET).abs() <= 1.0,
-                "{tag} 底栏右缘留白应约 {}，实际 {}",
-                CONCAT_CONTENT_RIGHT_INSET,
+                (width - start.right()).abs() <= 1.0,
+                "{tag} 底栏右缘应贴齐可用宽右缘（无额外留白），实际距右 {}",
                 width - start.right()
             );
             assert!(
@@ -1020,16 +1064,15 @@ mod tests {
     }
 
     #[test]
-    fn concat_narrow_layout_keeps_right_inset_without_horizontal_overflow() {
+    fn concat_narrow_layout_has_no_horizontal_overflow() {
         let files = vec!["/videos/a.mp4".to_owned(), "/videos/b.mp4".to_owned()];
         for width in [420.0_f32, 360.0, 320.0] {
             for (tag, files) in [("空列表", Vec::new()), ("非空列表", files.clone())] {
                 let (texts, geometry) = render_concat_headless(width, 700.0, files, "");
                 let content = geometry.content;
                 assert!(
-                    (content.right() - (width - CONCAT_CONTENT_RIGHT_INSET)).abs() <= 0.5,
-                    "窄窗 {width}（{tag}）内容右缘留白应保持 {}，内容 {:?}",
-                    CONCAT_CONTENT_RIGHT_INSET,
+                    (content.right() - width).abs() <= 0.5,
+                    "窄窗 {width}（{tag}）内容右缘应占满可用宽（无额外右留白），内容 {:?}",
                     content
                 );
                 assert!(
@@ -1041,7 +1084,7 @@ mod tests {
                 );
                 assert!(
                     (geometry.table.right() - content.right()).abs() <= 1.0,
-                    "窄窗 {width}（{tag}）列表仍应占满带右留白的内容区"
+                    "窄窗 {width}（{tag}）列表仍应占满内容区"
                 );
                 let [select, field, start] = geometry.footer;
                 for (name, rect) in [("选择位置", select), ("输出框", field), ("启动合并", start)]
@@ -1080,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn concat_full_tools_page_keeps_32px_client_right_safe_area() {
+    fn concat_full_tools_page_keeps_page_right_padding() {
         use crate::state::{Page, ToolsPage};
 
         let _guard = crate::layout_probe::lock_page_tests();
@@ -1121,8 +1164,8 @@ mod tests {
             content.left()
         );
         assert!(
-            (screen_width - content.right() - 32.0).abs() <= 1.0,
-            "合并页内容右缘距客户区右缘应为 32px（外层 20 + 本页 12），实际 {}",
+            (screen_width - content.right() - 20.0).abs() <= 1.0,
+            "合并页内容右缘距客户区右缘应为工具页外层 20px（本页不再额外右留白），实际 {}",
             screen_width - content.right()
         );
         assert!(

@@ -9,14 +9,19 @@
 //! 右侧 392 起 Dock=Fill），每栏顺序为标题(38)→ 文本区(Fill)→ 底部复制按钮(35)。
 //! egui 用固定左栏 + 右侧填满表达，不逐像素复刻坐标。
 
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, mpsc::Sender};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::preset::PresetV6;
+use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 
+use crate::components::overview::{
+    OverviewSurface, OverviewViewConfig, OverviewViewOutput, show_document,
+};
 use crate::events::UiCommand;
-use crate::pages::preset_panel::{PreviewLine, preset_command_preview, preset_overview_lines};
+use crate::highlight::{HighlightedText, HighlightedTextStyle};
+use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines};
 use crate::state::AppState;
-use crate::widgets;
 
 // ② 回归测试用：最近一帧左侧参数总览滚动区域的 id/矩形（仅 `cfg(test)`）。
 // 线程局部：跨页矩阵会在其他测试线程渲染本页，进程级静态会与页面测试互相覆盖。
@@ -27,9 +32,9 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn record_test_scroll_output<R>(output: &egui::scroll_area::ScrollAreaOutput<R>) {
+fn record_test_scroll_output(output: &OverviewViewOutput) {
     TEST_SCROLL_TARGET.with(|slot| {
-        *slot.borrow_mut() = Some((output.id, output.inner_rect));
+        *slot.borrow_mut() = Some((output.scroll_id, output.inner_rect));
     });
 }
 
@@ -50,33 +55,67 @@ const OVERVIEW_COPY_BUTTON_HEIGHT: f32 = 35.0;
 /// 文本控件内部留白：上下 8/10、右 10；左正文还在槽右另留 `OVERVIEW_LINE_NUMBER_GAP`。
 const OVERVIEW_EDITOR_TOP_PADDING: f32 = 8.0;
 const OVERVIEW_EDITOR_BOTTOM_PADDING: f32 = 10.0;
-const OVERVIEW_EDITOR_RIGHT_PADDING: f32 = 10.0;
+/// 右侧不再由编辑器单独留白：文本与滚动条的间距由全局 `bar_inner_margin` 统一提供。
+const OVERVIEW_EDITOR_RIGHT_PADDING: f32 = 0.0;
 const OVERVIEW_EDITOR_LEFT_PADDING: f32 = 10.0;
 /// 总览与命令行模板所有视觉行（含 CJK 自动换行续行）统一节距（3FUI LineHeight=20）。
 const OVERVIEW_VISUAL_LINE_HEIGHT: f32 = 20.0;
 /// 3FUI 参数总览行号槽宽（默认约 29px）；多位行号按 egui 实测宽度继续扩宽。
 const OVERVIEW_LINE_NUMBER_GUTTER_WIDTH: f32 = 29.0;
-/// 行号在槽内左右保留的最小内边距。
-const OVERVIEW_LINE_NUMBER_H_PADDING: f32 = 4.0;
 /// 行号槽右缘与正文首行之间的固定间隔（原版约 10px）。
 const OVERVIEW_LINE_NUMBER_GAP: f32 = 10.0;
+/// 预设参数总览没有行时的空态/复制回退文本（保留既有预设页文案）。
+const PRESET_OVERVIEW_EMPTY_TEXT: &str = "当前预设尚未设置任何参数。";
 
 /// 左栏宽度：3FUI 固定 370，窗口过窄时按「右侧至少 260」压缩（响应式下限 240）。
 fn overview_left_width(available: f32) -> f32 {
     OVERVIEW_LEFT_WIDTH.min((available - OVERVIEW_RIGHT_MIN_WIDTH).max(240.0))
 }
 
+/// 预设参数总览文档：行 + 空态回退文本（显示与复制共用同一来源）。
+fn preset_overview_document(preset: &PresetV6) -> OverviewDocument {
+    OverviewDocument::from_lines(preset_overview_lines(preset), PRESET_OVERVIEW_EMPTY_TEXT)
+}
+
+/// 命令行模板高亮缓存：页面唯一实例，以 egui 临时数据按稳定 id 保存（不跨页共享）。
+#[derive(Clone, Default)]
+struct CommandHighlightCache(Arc<Mutex<HighlightedText>>);
+
+impl CommandHighlightCache {
+    fn for_page(ui: &egui::Ui) -> Self {
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<Self>(egui::Id::unique(
+                "ffmpegfreeui-rs-preset-overview-command-highlight",
+            ))
+            .clone()
+        })
+    }
+
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        id_salt: &'static str,
+        text: &str,
+        theme: &crate::theme::Theme,
+        style: &HighlightedTextStyle,
+    ) {
+        let mut highlight = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = highlight.show(ui, id_salt, text, theme, style);
+    }
+}
+
 /// 参数总览页（3FUI `Form_v6_参数面板_参数总览`）：透明页面底上左右两栏；
 /// 标题直接在页底，只有只读文本控件自身是圆角 10 独立表面，复制按钮外置在控件下方 10px。
+/// 左栏经共享 `components::overview` 渲染，右栏经共享 `highlight::HighlightedText` 渲染。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
-    let lines = preset_overview_lines(&state.preset);
+    let document = preset_overview_document(&state.preset);
     let command = preset_command_preview(&state.preset);
-    let overview_text = lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let overview_text = document.text();
+    let command_highlight = CommandHighlightCache::for_page(ui);
 
     // 参数总览是双栏全高页面：左右各占满内容高度，各自滚动；不再套外层垂直 ScrollArea，
     // 否则内层 ScrollArea 只能拿到 0 高度（旧 max_height(460) 被压缩成一小块）。
@@ -99,7 +138,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     full_height,
                     "参数总览",
                     |ui, editor_rect| {
-                        show_overview_lines_editor(ui, theme, editor_rect, &lines);
+                        let _ = show_overview_document_editor(ui, theme, editor_rect, &document);
                     },
                 );
                 ui.add_space(OVERVIEW_EDITOR_BUTTON_GAP);
@@ -119,7 +158,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     full_height,
                     "命令行模板",
                     |ui, editor_rect| {
-                        show_command_preview_editor(ui, theme, editor_rect, &command);
+                        show_command_preview_editor(
+                            ui,
+                            theme,
+                            editor_rect,
+                            &command,
+                            &command_highlight,
+                        );
                     },
                 );
                 ui.add_space(OVERVIEW_EDITOR_BUTTON_GAP);
@@ -165,30 +210,13 @@ fn overview_pane(
     add_contents(ui, editor_rect);
 }
 
-/// 左侧只读文本控件：圆角表面 + 固定整高行号槽（chrome 不随内容滚动）+ 滚动正文。
-fn show_overview_lines_editor(
+/// 参数总览编辑区：在目标矩形子 UI 内调用共享 `OverviewView`（行号/类别/警告/20px 行距/滚动）。
+fn show_overview_document_editor(
     ui: &mut egui::Ui,
     theme: crate::theme::Theme,
     editor_rect: egui::Rect,
-    lines: &[PreviewLine],
-) {
-    let radius = theme.corner_lg();
-    ui.painter()
-        .rect_filled(editor_rect, radius, theme.list_surface);
-    let font_id = egui::FontId::proportional(theme.font_body);
-    let gutter_width = overview_number_gutter_width(ui, lines.len(), &font_id, theme.text);
-    let gutter_rect = overview_gutter_rect(editor_rect, gutter_width);
-    ui.painter().with_clip_rect(editor_rect).rect_filled(
-        gutter_rect,
-        overview_gutter_corners(&theme),
-        overview_line_number_gutter_fill(&theme),
-    );
-    let margin = egui::Margin {
-        left: margin_px(gutter_width + OVERVIEW_LINE_NUMBER_GAP),
-        right: margin_px(OVERVIEW_EDITOR_RIGHT_PADDING),
-        top: margin_px(OVERVIEW_EDITOR_TOP_PADDING),
-        bottom: margin_px(OVERVIEW_EDITOR_BOTTOM_PADDING),
-    };
+    document: &OverviewDocument,
+) -> OverviewViewOutput {
     let mut editor_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("overview-lines-editor")
@@ -196,27 +224,39 @@ fn show_overview_lines_editor(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     editor_ui.set_clip_rect(editor_rect);
-    let scroll_output = egui::ScrollArea::vertical()
-        .id_salt("overview-lines")
-        .auto_shrink([false, false])
-        .max_width(editor_rect.width().max(1.0))
-        .max_height(editor_rect.height().max(1.0))
-        .content_margin(margin)
-        .show(&mut editor_ui, |ui| {
-            render_overview_lines(ui, &theme, lines, gutter_rect.left(), gutter_width);
-        });
+    let output = show_document(
+        &mut editor_ui,
+        theme,
+        document,
+        "overview-lines",
+        OverviewViewConfig {
+            show_line_numbers: true,
+            surface: OverviewSurface::List,
+            padding: egui::Margin {
+                left: margin_px(OVERVIEW_EDITOR_LEFT_PADDING),
+                right: margin_px(OVERVIEW_EDITOR_RIGHT_PADDING),
+                top: margin_px(OVERVIEW_EDITOR_TOP_PADDING),
+                bottom: margin_px(OVERVIEW_EDITOR_BOTTOM_PADDING),
+            },
+            font: egui::FontId::proportional(theme.font_body),
+            line_height: Some(OVERVIEW_VISUAL_LINE_HEIGHT),
+            wrap: true,
+            gutter_min_width: OVERVIEW_LINE_NUMBER_GUTTER_WIDTH,
+            gutter_gap: OVERVIEW_LINE_NUMBER_GAP,
+        },
+    );
     #[cfg(test)]
-    record_test_scroll_output(&scroll_output);
-    #[cfg(not(test))]
-    let _ = &scroll_output;
+    record_test_scroll_output(&output);
+    output
 }
 
-/// 右侧只读命令行模板控件：独立圆角表面 + 等宽文本（无行号、无槽）。
+/// 右侧只读命令行模板控件：独立圆角表面 + 共享高亮器等宽文本（无行号、无槽、可选）。
 fn show_command_preview_editor(
     ui: &mut egui::Ui,
     theme: crate::theme::Theme,
     editor_rect: egui::Rect,
     command: &str,
+    highlight: &CommandHighlightCache,
 ) {
     ui.painter()
         .rect_filled(editor_rect, theme.corner_lg(), theme.list_surface);
@@ -233,7 +273,7 @@ fn show_command_preview_editor(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     editor_ui.set_clip_rect(editor_rect);
-    egui::ScrollArea::vertical()
+    let scroll_output = egui::ScrollArea::vertical()
         .id_salt("command-preview")
         .auto_shrink([false, false])
         .max_width(editor_rect.width().max(1.0))
@@ -241,42 +281,26 @@ fn show_command_preview_editor(
         .content_margin(margin)
         .show(&mut editor_ui, |ui| {
             let wrap_width = ui.available_width().max(1.0);
-            let job = overview_text_job(
-                command.to_owned(),
-                egui::FontId::monospace(theme.font_mono),
-                theme.text,
+            let style = HighlightedTextStyle {
+                font: egui::FontId::monospace(theme.font_mono),
+                base_color: theme.text,
                 wrap_width,
-                OVERVIEW_VISUAL_LINE_HEIGHT,
-            );
-            ui.add(egui::Label::new(job).selectable(true));
+                line_height: Some(OVERVIEW_VISUAL_LINE_HEIGHT),
+                selectable: true,
+            };
+            highlight.show(ui, "overview-command", command, &theme, &style);
         });
+    crate::wheel::record_scroll_target(
+        &editor_ui,
+        &scroll_output,
+        crate::wheel::TargetKind::Text,
+        OVERVIEW_VISUAL_LINE_HEIGHT,
+    );
 }
 
 /// 把逻辑像素内留白收敛到 egui `Margin` 的整数点值。
 fn margin_px(value: f32) -> i8 {
     value.round().clamp(0.0, f32::from(i8::MAX)) as i8
-}
-
-/// 左文本控件内的固定行号槽矩形：贴左/顶/底，右侧直边。
-fn overview_gutter_rect(editor_rect: egui::Rect, gutter_width: f32) -> egui::Rect {
-    egui::Rect::from_min_max(
-        editor_rect.min,
-        egui::pos2(
-            (editor_rect.left() + gutter_width).min(editor_rect.right()),
-            editor_rect.bottom(),
-        ),
-    )
-}
-
-/// 行号槽只随文本控件左缘裁左上/左下圆角，右上/右下保持直角。
-fn overview_gutter_corners(theme: &crate::theme::Theme) -> egui::CornerRadius {
-    let radius = theme.corner_lg();
-    egui::CornerRadius {
-        nw: radius.nw,
-        ne: 0,
-        sw: radius.sw,
-        se: 0,
-    }
 }
 
 /// 面板底部的同宽复制按钮（高35，文字居中，位于文本控件外、间隔为页底色）。
@@ -305,129 +329,47 @@ fn pane_copy_button(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: 
     }
 }
 
-/// 统一总览行号与正文的字体度量：两者共用字号、行高与顶对齐语义，
-/// 避免独立控件因默认 `TextFormat::valign` / 字号不同产生轴线漂移。
-fn overview_text_job(
-    text: impl Into<String>,
-    font_id: egui::FontId,
-    color: egui::Color32,
-    wrap_width: f32,
-    line_height: f32,
-) -> egui::text::LayoutJob {
-    let mut job = widgets::cjk_layout_job(text, font_id, color, wrap_width);
-    for section in &mut job.sections {
-        section.format.valign = egui::Align::TOP;
-        section.format.line_height = Some(line_height);
-    }
-    job
-}
-
-/// 总览行号槽底色：深色按审计原值 #505050，浅色在列表底与分隔色间取可读中间色。
-fn overview_line_number_gutter_fill(theme: &crate::theme::Theme) -> egui::Color32 {
-    if theme.is_light() {
-        theme
-            .list_surface
-            .lerp_to_gamma(theme.list_header_separator, 0.25)
-    } else {
-        theme.list_header_separator
-    }
-}
-
-/// 以 egui 实测的最宽行号确定统一行号槽宽；各行共享同一槽宽，正文左缘不随编号位数跳动。
-fn overview_number_gutter_width(
-    ui: &egui::Ui,
-    line_count: usize,
-    font_id: &egui::FontId,
-    color: egui::Color32,
-) -> f32 {
-    let widest = (1..=line_count)
-        .map(|number| {
-            ui.painter()
-                .layout_no_wrap(number.to_string(), font_id.clone(), color)
-                .size()
-                .x
-        })
-        .fold(0.0_f32, f32::max);
-    (widest.ceil() + 2.0 * OVERVIEW_LINE_NUMBER_H_PADDING).max(OVERVIEW_LINE_NUMBER_GUTTER_WIDTH)
-}
-
-/// 绘制滚动层内的行号与正文（CJK 自动换行；危险行红色）。
-///
-/// 行号槽底由视口固定 chrome 单独绘制；这里只画随滚动移动的数字/正文，
-/// 两者共用 20px 视觉行高，每个逻辑行只在首视觉行放一个行号。
-fn render_overview_lines(
-    ui: &mut egui::Ui,
-    theme: &crate::theme::Theme,
-    lines: &[PreviewLine],
-    gutter_left: f32,
-    gutter_width: f32,
-) {
-    if lines.is_empty() {
-        ui.label(
-            egui::RichText::new("当前预设尚未设置任何参数。")
-                .size(theme.font_body)
-                .color(theme.text_secondary),
-        );
-        return;
-    }
-    let font_id = egui::FontId::proportional(theme.font_body);
-    let line_height = OVERVIEW_VISUAL_LINE_HEIGHT;
-    let number_color = theme.text;
-    let content_width = ui.available_width().max(1.0);
-    let body_galleys = lines
-        .iter()
-        .map(|line| {
-            let color = if line.danger { theme.error } else { theme.text };
-            let job = overview_text_job(
-                line.text.clone(),
-                font_id.clone(),
-                color,
-                content_width,
-                line_height,
-            );
-            ui.painter().layout_job(job)
-        })
-        .collect::<Vec<_>>();
-    let number_galleys = (1..=lines.len())
-        .map(|number| {
-            let job = overview_text_job(
-                number.to_string(),
-                font_id.clone(),
-                number_color,
-                f32::INFINITY,
-                line_height,
-            );
-            ui.painter().layout_job(job)
-        })
-        .collect::<Vec<_>>();
-    let content_height = body_galleys
-        .iter()
-        .map(|galley| galley.size().y)
-        .sum::<f32>();
-    let (content_rect, _) = ui.allocate_exact_size(
-        egui::vec2(content_width, content_height),
-        egui::Sense::hover(),
-    );
-    let origin = content_rect.min;
-    let mut y = origin.y;
-    for (line, (number, body)) in lines
-        .iter()
-        .zip(number_galleys.iter().zip(body_galleys.iter()))
-    {
-        let color = if line.danger { theme.error } else { theme.text };
-        let number_x = gutter_left + (gutter_width - number.size().x).max(0.0) * 0.5;
-        ui.painter()
-            .galley(egui::pos2(number_x, y), number.clone(), number_color);
-        ui.painter()
-            .galley(egui::pos2(origin.x, y), body.clone(), color);
-        y += body.size().y;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpegfreeui_rs_core::preset::overview::OverviewLine as PreviewLine;
+    use ffmpegfreeui_rs_core::preset::overview::{
+        OverviewCategory, OverviewDocument, OverviewLine,
+    };
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+
+    /// 行号槽内左右最小内边距（与共享 `components::overview` 既有几何一致）。
+    const TEST_LINE_NUMBER_H_PADDING: f32 = 4.0;
+
+    fn expected_gutter_fill(theme: &crate::theme::Theme) -> egui::Color32 {
+        if theme.is_light() {
+            theme
+                .list_surface
+                .lerp_to_gamma(theme.list_header_separator, 0.25)
+        } else {
+            theme.list_header_separator
+        }
+    }
+
+    fn expected_gutter_corners(theme: &crate::theme::Theme) -> egui::CornerRadius {
+        let radius = theme.corner_lg();
+        egui::CornerRadius {
+            nw: radius.nw,
+            ne: 0,
+            sw: radius.sw,
+            se: 0,
+        }
+    }
+
+    fn expected_gutter_rect(editor_rect: egui::Rect, gutter_width: f32) -> egui::Rect {
+        egui::Rect::from_min_max(
+            editor_rect.min,
+            egui::pos2(
+                (editor_rect.left() + gutter_width).min(editor_rect.right()),
+                editor_rect.bottom(),
+            ),
+        )
+    }
 
     fn render_headless(state: &mut AppState) {
         let ctx = egui::Context::default();
@@ -698,6 +640,8 @@ mod tests {
     #[derive(Debug, Clone)]
     struct RenderedOverviewText {
         text: String,
+        /// 按 `LayoutJob` 切分的（片段文本, 颜色）对；用于断言前缀/正文/警告着色。
+        sections: Vec<(String, egui::Color32)>,
         content_rect: egui::Rect,
         first_row_rect: egui::Rect,
         row_rects: Vec<egui::Rect>,
@@ -776,8 +720,27 @@ mod tests {
                     let color = text
                         .override_text_color
                         .unwrap_or(first_section.format.color);
+                    let sections = text
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|section| {
+                            let range = section.byte_range.start.0..section.byte_range.end.0;
+                            (
+                                text.galley
+                                    .job
+                                    .text
+                                    .get(range)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                section.format.color,
+                            )
+                        })
+                        .collect::<Vec<_>>();
                     texts.push(RenderedOverviewText {
                         text: text.galley.text().to_owned(),
+                        sections,
                         content_rect: text.galley.rect.translate(text.pos.to_vec2()),
                         first_row_rect: first_row,
                         row_rects: rows,
@@ -812,13 +775,13 @@ mod tests {
         RenderedOverview { texts, rects }
     }
 
-    fn full_page_frame(
+    fn run_full_page(
         ctx: &egui::Context,
         state: &mut AppState,
         width: f32,
         height: f32,
         events: Vec<egui::Event>,
-    ) -> RenderedOverview {
+    ) -> egui::FullOutput {
         let theme = state.theme;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -835,6 +798,17 @@ mod tests {
             render(state, ui, &cmd_tx);
         });
         output.textures_delta.clear();
+        output
+    }
+
+    fn full_page_frame(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        width: f32,
+        height: f32,
+        events: Vec<egui::Event>,
+    ) -> RenderedOverview {
+        let output = run_full_page(ctx, state, width, height, events);
         collect_rendered_overview(&output)
     }
 
@@ -856,6 +830,7 @@ mod tests {
         width: f32,
         height: f32,
     ) -> RenderedOverview {
+        let document = OverviewDocument::from_lines(lines.to_vec(), PRESET_OVERVIEW_EMPTY_TEXT);
         let ctx = egui::Context::default();
         theme.apply(&ctx, 1.0);
         let input = egui::RawInput {
@@ -869,11 +844,11 @@ mod tests {
             let mut output = ctx.run_ui(input.clone(), |ui| {
                 ui.painter()
                     .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, theme.bg);
-                show_overview_lines_editor(
+                show_overview_document_editor(
                     ui,
                     theme,
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
-                    lines,
+                    &document,
                 );
             });
             output.textures_delta.clear();
@@ -935,7 +910,7 @@ mod tests {
                 assert_eq!(editor.fill, theme.list_surface);
             }
 
-            let gutter_fill = overview_line_number_gutter_fill(&theme);
+            let gutter_fill = expected_gutter_fill(&theme);
             let gutters = frame.rects_with_fill(gutter_fill);
             assert_eq!(
                 gutters.len(),
@@ -963,7 +938,7 @@ mod tests {
                 0.5,
                 "槽宽 29",
             );
-            let expected_corners = overview_gutter_corners(&theme);
+            let expected_corners = expected_gutter_corners(&theme);
             assert_eq!(gutter.corner_radius, expected_corners);
             assert_eq!(gutter.corner_radius.ne, 0);
             assert_eq!(gutter.corner_radius.se, 0);
@@ -1123,15 +1098,34 @@ mod tests {
 
     #[test]
     fn overview_line_numbers_align_with_first_body_row_and_use_20px_rows() {
+        let video_prefix = "视频编码器：";
+        let audio_prefix = "音频编码器：";
         let lines = vec![
-            PreviewLine::normal("普通首行参数：视频编码器软件编码"),
-            PreviewLine::danger(
-                "危险首行：未指定输出后缀或输出容器，常规输出文件可能无法生成正确扩展名，这条较长警告用于确认真实自动换行时只有首行配一个行号。",
+            OverviewLine {
+                text: format!("{video_prefix}libx264"),
+                category: OverviewCategory::Video,
+                label_len: video_prefix.len(),
+                warning: false,
+            },
+            OverviewLine::warning(
+                "警告：未指定输出后缀或输出容器，常规输出文件可能无法生成正确扩展名，这条较长警告用于确认真实自动换行时只有首行配一个行号。",
             ),
-            PreviewLine::normal(
-                "普通长行：这是一段用于验证中文自动换行的说明，包含足够多文字来确保在窄栏内产生续行，并且续行旁绝不能出现额外行号。",
-            ),
-            PreviewLine::normal("末尾普通行：像素格式与色彩参数"),
+            OverviewLine {
+                text: format!(
+                    "{audio_prefix}这是一段用于验证中文自动换行的说明，包含足够多文字来确保在窄栏内产生续行，并且续行旁绝不能出现额外行号。"
+                ),
+                category: OverviewCategory::Audio,
+                label_len: audio_prefix.len(),
+                warning: false,
+            },
+            // 续行（`label_len=0`）即使带类别也整行正文色，不重复着色、不重复编号。
+            OverviewLine {
+                text: "续行值：不重复着色".to_owned(),
+                category: OverviewCategory::Audio,
+                label_len: 0,
+                warning: false,
+            },
+            PreviewLine::plain("末尾普通行：像素格式与色彩参数"),
         ];
         let editor_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390.0, 534.0));
         for (_theme_name, theme) in [
@@ -1139,12 +1133,12 @@ mod tests {
             ("light", crate::theme::Theme::light()),
         ] {
             let frame = render_left_editor_headless(theme, &lines, 390.0, 534.0);
-            let gutter_fill = overview_line_number_gutter_fill(&theme);
+            let gutter_fill = expected_gutter_fill(&theme);
             let gutters = frame.rects_with_fill(gutter_fill);
             assert_eq!(gutters.len(), 1);
             let gutter = gutters[0];
-            assert_eq!(gutter.rect, overview_gutter_rect(editor_rect, 29.0));
-            assert_eq!(gutter.corner_radius, overview_gutter_corners(&theme));
+            assert_eq!(gutter.rect, expected_gutter_rect(editor_rect, 29.0));
+            assert_eq!(gutter.corner_radius, expected_gutter_corners(&theme));
             assert_close(gutter.rect.top(), editor_rect.top(), 0.5, "槽顶=控件顶");
             assert_close(
                 gutter.rect.bottom(),
@@ -1158,10 +1152,36 @@ mod tests {
                 let body = frame.text(&line.text);
                 assert_eq!(number.row_count, 1);
                 assert_eq!(number.color, theme.text);
-                assert_eq!(
-                    body.color,
-                    if line.danger { theme.error } else { theme.text }
-                );
+                if line.warning {
+                    assert_eq!(
+                        body.sections,
+                        vec![(
+                            line.text.clone(),
+                            crate::components::overview::warning_color(&theme),
+                        )],
+                        "警告行整行用共享警告色"
+                    );
+                } else if line.label_len == 0 {
+                    assert_eq!(
+                        body.sections,
+                        vec![(line.text.clone(), theme.text)],
+                        "续行整行正文色"
+                    );
+                } else {
+                    let prefix = &line.text[..line.label_len];
+                    let rest = &line.text[line.label_len..];
+                    assert_eq!(
+                        body.sections,
+                        vec![
+                            (
+                                prefix.to_owned(),
+                                crate::components::overview::category_color(&theme, line.category)
+                            ),
+                            (rest.to_owned(), theme.text),
+                        ],
+                        "名称前缀用流类别色，值继承正文色"
+                    );
+                }
                 assert_eq!(number.clip_rect, editor_rect);
                 assert_eq!(body.clip_rect, editor_rect);
                 assert_close(
@@ -1243,13 +1263,13 @@ mod tests {
             ("light", crate::theme::Theme::light()),
         ] {
             let frame = render_left_editor_headless(theme, &[], 390.0, 534.0);
-            let gutter_fill = overview_line_number_gutter_fill(&theme);
+            let gutter_fill = expected_gutter_fill(&theme);
             let gutters = frame.rects_with_fill(gutter_fill);
             assert_eq!(gutters.len(), 1, "{theme_name} 空内容仍应有整高槽");
             let gutter = gutters[0];
-            assert_eq!(gutter.rect, overview_gutter_rect(editor_rect, 29.0));
+            assert_eq!(gutter.rect, expected_gutter_rect(editor_rect, 29.0));
             assert_eq!(gutter.rect.height(), editor_rect.height());
-            assert_eq!(gutter.corner_radius, overview_gutter_corners(&theme));
+            assert_eq!(gutter.corner_radius, expected_gutter_corners(&theme));
             assert_eq!(
                 frame.text("当前预设尚未设置任何参数。").content_rect.left(),
                 { editor_rect.left() + 29.0 + OVERVIEW_LINE_NUMBER_GAP }
@@ -1269,9 +1289,9 @@ mod tests {
         let lines = (0..105)
             .map(|index| {
                 if index == 104 {
-                    PreviewLine::danger("末尾危险参数行，用于确认三位数行号仍保留右侧槽位。")
+                    PreviewLine::warning("末尾危险参数行，用于确认三位数行号仍保留右侧槽位。")
                 } else {
-                    PreviewLine::normal(
+                    PreviewLine::plain(
                         "普通参数说明行，用于确认多位行号扩宽后各行正文左缘保持一致。",
                     )
                 }
@@ -1280,13 +1300,13 @@ mod tests {
         let theme = crate::theme::Theme::dark();
         let frame = render_left_editor_headless(theme, &lines, 390.0, 1200.0);
         let gutter = frame
-            .rects_with_fill(overview_line_number_gutter_fill(&theme))
+            .rects_with_fill(expected_gutter_fill(&theme))
             .into_iter()
             .next()
             .expect("应绘制行号槽底");
         let number_105 = frame.text("105");
         let measured_gutter = (number_105.content_rect.width().ceil()
-            + 2.0 * OVERVIEW_LINE_NUMBER_H_PADDING)
+            + 2.0 * TEST_LINE_NUMBER_H_PADDING)
             .max(OVERVIEW_LINE_NUMBER_GUTTER_WIDTH);
         assert_close(
             gutter.rect.width(),
@@ -1296,7 +1316,7 @@ mod tests {
         );
         assert!(gutter.rect.width() > OVERVIEW_LINE_NUMBER_GUTTER_WIDTH);
         assert_close(gutter.rect.height(), 1200.0, 0.5, "扩宽槽仍为整控件高度");
-        assert_eq!(gutter.corner_radius, overview_gutter_corners(&theme));
+        assert_eq!(gutter.corner_radius, expected_gutter_corners(&theme));
         let first_body = frame.text(&lines[0].text);
         let expected_body_left = gutter.rect.right() + OVERVIEW_LINE_NUMBER_GAP;
         assert_close(
@@ -1337,7 +1357,7 @@ mod tests {
             .min_by(|left, right| left.rect.left().total_cmp(&right.rect.left()))
             .expect("应存在左文本控件")
             .rect;
-        let gutter_fill = overview_line_number_gutter_fill(&theme);
+        let gutter_fill = expected_gutter_fill(&theme);
         let initial_gutter = initial
             .rects_with_fill(gutter_fill)
             .into_iter()
@@ -1414,7 +1434,7 @@ mod tests {
             .next()
             .expect("底部仍应有固定槽");
         assert_eq!(bottom_gutter.rect, initial_gutter);
-        assert_eq!(bottom_gutter.corner_radius, overview_gutter_corners(&theme));
+        assert_eq!(bottom_gutter.corner_radius, expected_gutter_corners(&theme));
         assert!(bottom_gutter.rect.bottom() <= left_editor.bottom() + 0.5);
         assert_eq!(gutter_fill, egui::Color32::from_rgb(80, 80, 80));
         let last_line = lines.last().expect("应有多行总览");
@@ -1453,6 +1473,35 @@ mod tests {
             let right_editor = editors[1].rect;
             let preview = frame.text(&command);
             assert_eq!(preview.font_id.family, egui::FontFamily::Monospace);
+            assert_eq!(
+                preview
+                    .sections
+                    .iter()
+                    .map(|(fragment, _)| fragment.as_str())
+                    .collect::<String>(),
+                command,
+                "高亮片段拼回应与原文完全一致，不丢字"
+            );
+            let option_color = crate::highlight::span_color(
+                &theme,
+                ffmpegfreeui_rs_core::queue::log::TokenKind::Option,
+            );
+            assert!(
+                preview
+                    .sections
+                    .iter()
+                    .any(|(fragment, color)| *color == option_color
+                        && fragment.contains("-hide_banner")),
+                "{theme_name} 右栏命令行应由共享高亮器着色（option 段）：{:?}",
+                preview.sections
+            );
+            assert!(
+                preview
+                    .sections
+                    .iter()
+                    .any(|(_, color)| *color != theme.text),
+                "{theme_name} 右栏命令行不得为单色纯文本"
+            );
             assert_close(
                 preview.first_row_rect.left(),
                 right_editor.left() + OVERVIEW_EDITOR_LEFT_PADDING,
@@ -1479,12 +1528,7 @@ mod tests {
                 preview.content_rect.width(),
                 preview.font_id
             );
-            assert_eq!(
-                frame
-                    .rects_with_fill(overview_line_number_gutter_fill(&theme))
-                    .len(),
-                1
-            );
+            assert_eq!(frame.rects_with_fill(expected_gutter_fill(&theme)).len(), 1);
             assert!(
                 !frame
                     .texts
@@ -1528,7 +1572,7 @@ mod tests {
                 );
             }
             let gutter = frame
-                .rects_with_fill(overview_line_number_gutter_fill(&theme))
+                .rects_with_fill(expected_gutter_fill(&theme))
                 .into_iter()
                 .next()
                 .expect("窄窗仍应保留左槽");
@@ -1540,6 +1584,165 @@ mod tests {
                 "窄窗槽整高",
             );
             assert!(gutter.rect.right() < left_editor.right());
+        }
+    }
+
+    /// 真实预设总览：core 生成的类别/警告元数据经共享 `OverviewView` 着色（页面不按文本猜色）。
+    #[test]
+    fn overview_page_real_preset_uses_core_category_and_warning_colors() {
+        let _guard = serial_guard();
+        for (theme_name, theme) in [
+            ("dark", crate::theme::Theme::dark()),
+            ("light", crate::theme::Theme::light()),
+        ] {
+            let mut state = themed_state(&format!("real-colors-{theme_name}"), theme);
+            state.preset.output_container = String::new();
+            state.preset.video_encoder_codec = "libx264".to_owned();
+            let lines = preset_overview_lines(&state.preset);
+            let video_line = lines
+                .iter()
+                .find(|line| {
+                    line.category == OverviewCategory::Video && line.label_len > 0 && !line.warning
+                })
+                .expect("预设总览应包含视频类别前缀行");
+            let warning_line = lines
+                .iter()
+                .find(|line| line.warning)
+                .expect("空输出容器应产生警告行");
+            let frame = render_full_page(theme, &mut state, 750.0, 618.0);
+            let body = frame.text(&video_line.text);
+            let prefix = &video_line.text[..video_line.label_len];
+            let rest = &video_line.text[video_line.label_len..];
+            assert_eq!(
+                body.sections,
+                vec![
+                    (
+                        prefix.to_owned(),
+                        crate::components::overview::category_color(&theme, video_line.category),
+                    ),
+                    (rest.to_owned(), theme.text),
+                ],
+                "{theme_name} 真实预设前缀应按类别着色"
+            );
+            let warning = frame.text(&warning_line.text);
+            assert_eq!(
+                warning.sections,
+                vec![(
+                    warning_line.text.clone(),
+                    crate::components::overview::warning_color(&theme)
+                )],
+                "{theme_name} 真实预设警告行应整行共享警告色"
+            );
+        }
+    }
+
+    /// 复制按钮与 `OverviewDocument::text()` 同源：左栏复制总览（含回退语义），右栏复制原始命令。
+    #[test]
+    fn overview_copy_buttons_copy_document_text_same_source() {
+        let _guard = serial_guard();
+        let press = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (theme_name, theme) in [
+            ("dark", crate::theme::Theme::dark()),
+            ("light", crate::theme::Theme::light()),
+        ] {
+            let mut state = themed_state(&format!("copy-source-{theme_name}"), theme);
+            state.preset.output_container = ".mkv".to_owned();
+            state.preset.video_encoder_codec = "libx264".to_owned();
+            let expected_overview = OverviewDocument::from_lines(
+                preset_overview_lines(&state.preset),
+                PRESET_OVERVIEW_EMPTY_TEXT,
+            )
+            .text();
+            let expected_command = preset_command_preview(&state.preset);
+            assert!(!expected_overview.is_empty());
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let _warm = run_full_page(&ctx, &mut state, 1200.0, 800.0, Vec::new());
+            let frame = run_full_page(&ctx, &mut state, 1200.0, 800.0, Vec::new());
+            let rendered = collect_rendered_overview(&frame);
+            for (label, expected) in [
+                ("复制参数总览", expected_overview.as_str()),
+                ("复制命令行模板", expected_command.as_str()),
+            ] {
+                let center = rendered.text(label).content_rect.center();
+                let _ = run_full_page(
+                    &ctx,
+                    &mut state,
+                    1200.0,
+                    800.0,
+                    vec![egui::Event::PointerMoved(center)],
+                );
+                let _ = run_full_page(&ctx, &mut state, 1200.0, 800.0, vec![press(center)]);
+                let output = run_full_page(&ctx, &mut state, 1200.0, 800.0, vec![release(center)]);
+                let copied =
+                    output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .find_map(|command| match command {
+                            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                            _ => None,
+                        });
+                assert_eq!(
+                    copied.as_deref(),
+                    Some(expected),
+                    "{theme_name}「{label}」应复制与 OverviewDocument 同源的文本"
+                );
+            }
+        }
+    }
+
+    /// 0.75–2.0 缩放与窄窗下，总览页两栏文本/表面均不水平溢出。
+    #[test]
+    fn overview_page_does_not_overflow_across_scales() {
+        let _guard = serial_guard();
+        for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+            for width in [742.0_f32, 420.0] {
+                let theme = crate::theme::Theme::dark();
+                let mut state = themed_state(
+                    &format!("scale-{}-{}", (scale * 100.0) as u32, width as u32),
+                    theme,
+                );
+                state.preset.custom_full_command =
+                    "ffmpeg -hide_banner -y -i <输入文件> -vf eq=brightness=0.1:contrast=1.1 -frames:v 999999 -q:v 2 <输出文件>".to_owned();
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, scale);
+                let _warm = run_full_page(&ctx, &mut state, width, 618.0, Vec::new());
+                let output = run_full_page(&ctx, &mut state, width, 618.0, Vec::new());
+                let frame = collect_rendered_overview(&output);
+                let mut editors = frame.editor_surfaces(&theme);
+                assert_eq!(editors.len(), 2, "缩放 {scale}/宽 {width} 应有两个文本控件");
+                editors.sort_by(|left, right| left.rect.left().total_cmp(&right.rect.left()));
+                assert!(editors[0].rect.left() >= -1.0);
+                assert!(editors[1].rect.right() <= width + 1.0);
+                for shape in &frame.rects {
+                    assert!(
+                        shape.rect.left() >= -1.0 && shape.rect.right() <= width + 1.0,
+                        "缩放 {scale}/宽 {width} 矩形越界：{:?}",
+                        shape.rect
+                    );
+                }
+                for text in &frame.texts {
+                    assert!(
+                        text.content_rect.left() >= -1.0
+                            && text.content_rect.right() <= width + 1.0,
+                        "缩放 {scale}/宽 {width} 文本「{}」越界：{:?}",
+                        text.text,
+                        text.content_rect
+                    );
+                }
+            }
         }
     }
 }

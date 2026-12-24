@@ -1886,7 +1886,8 @@ pub fn editable_list(
 ) -> ListOutcome {
     let theme = theme(ui);
     let mut outcome = ListOutcome::default();
-    egui::ScrollArea::vertical()
+    let list_row_height = 26.0 + 6.0 + ui.spacing().item_spacing.y;
+    let scroll_output = egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .max_height(max_height)
         .auto_shrink([false, true])
@@ -1931,6 +1932,12 @@ pub fn editable_list(
                 });
             }
         });
+    crate::wheel::record_scroll_target(
+        ui,
+        &scroll_output,
+        crate::wheel::TargetKind::Rows,
+        list_row_height,
+    );
     if let Some(ListAction::Select(index)) = outcome.action {
         *selected = Some(index);
     }
@@ -2836,6 +2843,12 @@ fn dyn_table_impl(
                 }
             });
         });
+        crate::wheel::record_scroll_target(
+            ui,
+            &body_output,
+            crate::wheel::TargetKind::Rows,
+            row_height,
+        );
         #[cfg(test)]
         dyn_table_probe::record(body_output.inner_rect, body_output.content_size);
         if outcome.clicked.is_none()
@@ -3265,11 +3278,12 @@ pub fn param_page_scroll<R>(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::ScrollArea::vertical()
+    let output = egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .auto_shrink([false, false])
-        .show(ui, add_contents)
-        .inner
+        .show(ui, add_contents);
+    crate::wheel::record_scroll_target(ui, &output, crate::wheel::TargetKind::Page, 0.0);
+    output.inner
 }
 
 /// 3FUI 平铺分组标题（HtmlColorLabel；无卡片/页头）。
@@ -3328,11 +3342,12 @@ pub fn page_scroll<R>(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::ScrollArea::vertical()
+    let output = egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .auto_shrink([false, false])
-        .show(ui, add_contents)
-        .inner
+        .show(ui, add_contents);
+    crate::wheel::record_scroll_target(ui, &output, crate::wheel::TargetKind::Page, 0.0);
+    output.inner
 }
 
 /// 半透明卡片 Frame（背景图可透出）。
@@ -4641,7 +4656,23 @@ impl<'a> SecondaryWindow<'a> {
             layer_id,
             egui::emath::TSTransform::from_translation(egui::vec2(0.0, entrance.offset_y)),
         );
-        let response = window.show(ctx, add_contents);
+        let response = window.show(ctx, |ui| {
+            let inner = add_contents(ui);
+            // 弹窗/窗口内容区按 Page 目标登记（严格原版：固定 40 设备像素/格，
+            // 不读系统行数；图表等窗口内滚轮消费者跟随所在 Page）。内部 Text/Rows/Page
+            // 滚动区按严格包含关系优先于该外层目标。
+            let content_rect = ui.min_rect();
+            if content_rect.is_positive() {
+                crate::wheel::record_scroll_target_rect(
+                    ui,
+                    content_rect,
+                    crate::wheel::TargetKind::Page,
+                    0.0,
+                    content_rect.height(),
+                );
+            }
+            inner
+        });
         if entrance.offset_y <= f32::EPSILON || response.is_none() {
             ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
         }
@@ -8415,7 +8446,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx, "");
         crate::theme::Theme::dark().apply(&ctx, 1.0);
-        let guide = crate::events::ErrorGuide::queue_task_failed("示例任务");
+        let guide = crate::events::ErrorGuide::queue_task_failed(Some("1"), "示例处理建议");
         let mut texts = Vec::new();
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -8431,14 +8462,16 @@ mod tests {
             texts = collect_texts(&output);
             output.drop_without_applying_deltas();
         }
-        assert!(texts.iter().any(|text| text == "编码任务出错"));
+        assert!(texts.iter().any(|text| text == "编码失败（退出码 1）"));
         assert!(
-            texts.iter().any(|text| text.contains("查看完整日志")),
-            "引导应说明去哪看完整日志：{texts:?}"
+            texts.iter().any(|text| text.contains("示例处理建议")),
+            "失败弹窗应展示处理建议：{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text.contains("功能设定")),
-            "引导应说明去哪设置 ffmpeg 路径：{texts:?}"
+            texts
+                .iter()
+                .any(|text| text.contains("双击队列中失败的任务，或右键打开任务日志")),
+            "失败弹窗应说明去哪看完整日志：{texts:?}"
         );
         for choice in [
             NoticeSnoozeChoice::Close,

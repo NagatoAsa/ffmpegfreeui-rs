@@ -56,7 +56,7 @@ const TITLE_CLIP_MODE: &str = "剪辑模式";
 const NOTE_CLIP_MODE: &str = "仅供简单剪辑，高级需求去用剪辑软件";
 const NOTE_RECODE: &str = "所有模式 必须重编码才能精确到帧，ffmpeg 复制流只能取关键帧";
 const TITLE_TIME_POINT: &str = "时间点";
-const NOTE_TIME_FORMAT: &str = "时间格式：时:分:秒.毫秒";
+const NOTE_TIME_FORMAT: &str = "时间格式：秒、分:秒、时:分:秒（可带小数）";
 const NOTE_ONE_POINT: &str = "可以 只写一个 来表示 从指定时间到末尾 或 从开头到指定时间";
 const TITLE_DECODE: &str = "向前解码";
 const NOTE_DECODE: &str = "仅限快速响应的精简，其他模式无效";
@@ -321,13 +321,25 @@ mod tests {
             "所有模式 必须重编码才能精确到帧，ffmpeg 复制流只能取关键帧"
         );
         assert_eq!(TITLE_TIME_POINT, "时间点");
-        assert_eq!(NOTE_TIME_FORMAT, "时间格式：时:分:秒.毫秒");
         assert_eq!(
             NOTE_ONE_POINT,
             "可以 只写一个 来表示 从指定时间到末尾 或 从开头到指定时间"
         );
         assert_eq!(TITLE_DECODE, "向前解码");
         assert_eq!(NOTE_DECODE, "仅限快速响应的精简，其他模式无效");
+    }
+
+    #[test]
+    fn clip_hint_lists_seconds_and_clock_formats() {
+        assert_eq!(
+            NOTE_TIME_FORMAT,
+            "时间格式：秒、分:秒、时:分:秒（可带小数）"
+        );
+        assert!(NOTE_TIME_FORMAT.contains("秒"));
+        assert!(NOTE_TIME_FORMAT.contains("分:秒"));
+        assert!(NOTE_TIME_FORMAT.contains("时:分:秒"));
+        assert!(NOTE_TIME_FORMAT.contains("可带小数"));
+        assert!(!NOTE_TIME_FORMAT.contains("毫秒"));
     }
 
     fn section_texts(job: &egui::text::LayoutJob) -> Vec<&str> {

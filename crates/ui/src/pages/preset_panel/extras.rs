@@ -248,24 +248,25 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
         let mut path = load_string(ui, META_PATH_ID, || default_path.display().to_string());
         let show_id = egui::Id::unique(META_PATH_SHOW_ID);
         let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
-                ui.menu_button("添加预制项", |ui| {
-                    ui.set_min_width(TABLE_ADD_WIDTH);
-                    for (label, key) in METADATA_PRESETS {
-                        if ui.selectable_label(false, label).clicked() {
-                            state.preset.metadata_items.push(MetadataItem {
-                                field_name: key.to_owned(),
-                                value: String::new(),
-                            });
-                            state.preset_modified = true;
-                            ui.close();
+            wrapped_toolbar_item(ui, 0.0, TABLE_ADD_WIDTH, |ui| {
+                fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
+                    ui.menu_button("添加预制项", |ui| {
+                        ui.set_min_width(TABLE_ADD_WIDTH);
+                        for (label, key) in METADATA_PRESETS {
+                            if ui.selectable_label(false, label).clicked() {
+                                state.preset.metadata_items.push(MetadataItem {
+                                    field_name: key.to_owned(),
+                                    value: String::new(),
+                                });
+                                state.preset_modified = true;
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
             });
-            ui.add_space(TOOLBAR_GAP);
             let buttons = json_buttons(ui);
             if buttons.delete.clicked() {
                 if let Some(index) = load_selected(ui, META_SELECTED_ID) {
@@ -290,17 +291,16 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Metadata, "元数据");
             }
-            ui.add_space(TOOLBAR_GAP);
-            if widgets::secondary_button(
-                ui,
-                if show_path {
-                    "收起路径"
-                } else {
-                    "JSON 路径…"
-                },
-            )
-            .clicked()
-            {
+            let toggle_text = if show_path {
+                "收起路径"
+            } else {
+                "JSON 路径…"
+            };
+            let toggle_width = text_button_width(ui, toggle_text);
+            let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
+                widgets::secondary_button(ui, toggle_text)
+            });
+            if toggle.clicked() {
                 show_path = !show_path;
             }
         });
@@ -428,7 +428,9 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
                 compact_label(ui, "章节文件");
                 let mut path = state.preset.chapter_file_path.clone();
                 let options = [CHAPTER_BROWSE.to_owned()];
-                let width = (ui.available_width() - CHAPTER_TUTORIAL_WIDTH - 12.0).max(200.0);
+                // 960×540@2.0 内容宽下按剩余空间收缩文件下拉（与 editable_combo 下限 120 对齐），
+                // 保证右侧「教程」按钮仍留在内容区内。
+                let width = (ui.available_width() - CHAPTER_TUTORIAL_WIDTH - 12.0).max(120.0);
                 let response = widgets::editable_combo(
                     ui,
                     "extras-chapter-file",
@@ -491,11 +493,17 @@ fn chapter_tutorial_window(ui: &egui::Ui, open: &mut bool) {
     .resizable(true)
     .default_size(egui::vec2(640.0, 420.0))
     .show(ui.ctx(), |ui| {
-        egui::ScrollArea::vertical()
+        let tutorial_scroll = egui::ScrollArea::vertical()
             .max_height(420.0)
             .show(ui, |ui| {
                 render_chapter_tutorial(ui);
             });
+        crate::wheel::record_scroll_target(
+            ui,
+            &tutorial_scroll,
+            crate::wheel::TargetKind::Page,
+            0.0,
+        );
         ui.horizontal(|ui| {
             if widgets::primary_button(ui, "关闭").clicked() {
                 close_clicked = true;
@@ -1017,24 +1025,25 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
         let mut path = load_string(ui, ATTACH_PATH_ID, || default_path.display().to_string());
         let show_id = egui::Id::unique(ATTACH_PATH_SHOW_ID);
         let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
-                ui.menu_button("添加附件", |ui| {
-                    ui.set_min_width(TABLE_ADD_WIDTH);
-                    for (attachment_type, label) in ATTACHMENT_ADD_ITEMS {
-                        if ui.selectable_label(false, label).clicked() {
-                            state.preset.attachment_items.push(AttachmentItem {
-                                attachment_type,
-                                file_path: String::new(),
-                            });
-                            state.preset_modified = true;
-                            ui.close();
+            wrapped_toolbar_item(ui, 0.0, TABLE_ADD_WIDTH, |ui| {
+                fixed_cell(ui, TABLE_ADD_WIDTH, |ui| {
+                    ui.menu_button("添加附件", |ui| {
+                        ui.set_min_width(TABLE_ADD_WIDTH);
+                        for (attachment_type, label) in ATTACHMENT_ADD_ITEMS {
+                            if ui.selectable_label(false, label).clicked() {
+                                state.preset.attachment_items.push(AttachmentItem {
+                                    attachment_type,
+                                    file_path: String::new(),
+                                });
+                                state.preset_modified = true;
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
             });
-            ui.add_space(TOOLBAR_GAP);
             let buttons = json_buttons(ui);
             if buttons.delete.clicked() {
                 if let Some(index) = load_selected(ui, ATTACH_SELECTED_ID) {
@@ -1059,17 +1068,16 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Attachment, "附件");
             }
-            ui.add_space(TOOLBAR_GAP);
-            if widgets::secondary_button(
-                ui,
-                if show_path {
-                    "收起路径"
-                } else {
-                    "JSON 路径…"
-                },
-            )
-            .clicked()
-            {
+            let toggle_text = if show_path {
+                "收起路径"
+            } else {
+                "JSON 路径…"
+            };
+            let toggle_width = text_button_width(ui, toggle_text);
+            let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
+                widgets::secondary_button(ui, toggle_text)
+            });
+            if toggle.clicked() {
                 show_path = !show_path;
             }
         });
@@ -1190,6 +1198,40 @@ fn fixed_cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui
     );
 }
 
+/// 估算带内边距的按钮宽度（与 `secondary_button` / `toolbar_button` 的 galley + padding 同口径）。
+fn text_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let theme = crate::theme::current(ui.ctx());
+    let padding = ui.style().spacing.button_padding.x;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(theme.font_button),
+        theme.text,
+    );
+    galley.size().x + padding * 2.0
+}
+
+/// 折行工具条的一项：当前行剩余宽度不足（含前置显式间距）时先 `end_row`。
+///
+/// 固定宽工具条在 960×540@2.0 下会超出右界；按实测/估算宽度整项折行，
+/// 不改变按钮宽度/顺序/间距（宽窗保持原单行）。
+fn wrapped_toolbar_item<R>(
+    ui: &mut egui::Ui,
+    gap_before: f32,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let left = ui.max_rect().left();
+    let right = ui.max_rect().right();
+    let cursor = ui.cursor().min.x;
+    let at_row_start = cursor <= left + 0.5;
+    if !at_row_start && right - cursor + 0.5 < gap_before + width {
+        ui.end_row();
+    } else if gap_before > 0.0 {
+        ui.add_space(gap_before);
+    }
+    add_contents(ui)
+}
+
 /// 小号常驻标签（3FUI 水印改常驻文本时使用）。
 ///
 /// 标签 → 控件间距由 [`widgets::inline_label_styled`] 统一给出
@@ -1215,13 +1257,22 @@ struct JsonButtons {
 }
 
 fn json_buttons(ui: &mut egui::Ui) -> JsonButtons {
-    let delete = widgets::toolbar_button(ui, "删除所选", TABLE_BUTTON_WIDTH);
-    ui.add_space(TOOLBAR_GAP);
-    let clear = widgets::toolbar_button(ui, "全部清空", TABLE_BUTTON_WIDTH);
-    ui.add_space(TOOLBAR_GAP);
-    let export = widgets::toolbar_button(ui, "导出", JSON_BUTTON_WIDTH);
-    ui.add_space(TOOLBAR_GAP);
-    let import = widgets::toolbar_button(ui, "导入", JSON_BUTTON_WIDTH);
+    let delete_width = text_button_width(ui, "删除所选").max(TABLE_BUTTON_WIDTH);
+    let delete = wrapped_toolbar_item(ui, TOOLBAR_GAP, delete_width, |ui| {
+        widgets::toolbar_button(ui, "删除所选", TABLE_BUTTON_WIDTH)
+    });
+    let clear_width = text_button_width(ui, "全部清空").max(TABLE_BUTTON_WIDTH);
+    let clear = wrapped_toolbar_item(ui, TOOLBAR_GAP, clear_width, |ui| {
+        widgets::toolbar_button(ui, "全部清空", TABLE_BUTTON_WIDTH)
+    });
+    let export_width = text_button_width(ui, "导出").max(JSON_BUTTON_WIDTH);
+    let export = wrapped_toolbar_item(ui, TOOLBAR_GAP, export_width, |ui| {
+        widgets::toolbar_button(ui, "导出", JSON_BUTTON_WIDTH)
+    });
+    let import_width = text_button_width(ui, "导入").max(JSON_BUTTON_WIDTH);
+    let import = wrapped_toolbar_item(ui, TOOLBAR_GAP, import_width, |ui| {
+        widgets::toolbar_button(ui, "导入", JSON_BUTTON_WIDTH)
+    });
     JsonButtons {
         delete,
         clear,
@@ -1791,6 +1842,27 @@ mod tests {
         assert_eq!(TABLE_ADD_WIDTH, 200.0);
         assert_eq!(TABLE_BUTTON_WIDTH, 100.0);
         assert_eq!(JSON_BUTTON_WIDTH, 70.0);
+    }
+
+    /// 960×540@2.0 等效页面宽 550、正文 510：三子页工具条/章节行文字全部留在内容区内。
+    #[test]
+    fn extras_tabs_stay_inside_narrow_960_content() {
+        const PAGE_WIDTH: f32 = 550.0;
+        const CONTENT_RIGHT: f32 = PAGE_WIDTH - 20.0;
+        for tab in ExtrasTab::ALL {
+            let texts = render_extras_texts(tab, PAGE_WIDTH);
+            assert!(!texts.is_empty(), "{tab:?} 子页应渲染文本");
+            for (text, rect) in &texts {
+                assert!(
+                    rect.right() <= CONTENT_RIGHT + 0.5,
+                    "{tab:?} 子页文字「{text}」超出内容区右缘 {CONTENT_RIGHT}：{rect:?}"
+                );
+                assert!(
+                    rect.left() >= 20.0 - 0.5,
+                    "{tab:?} 子页文字「{text}」越过左侧内边距：{rect:?}"
+                );
+            }
+        }
     }
 
     /// 3FUI Panel1：章节来源下拉(150) + 章节文件(Fill)+ 教程(70) 同一行。

@@ -55,8 +55,6 @@ const SUFFIX_BUTTON_WIDTH: f32 = 100.0;
 const SUFFIX_FIELD_WIDTH: f32 = 100.0;
 /// 3FUI `MCB_自动命名方式` 与三个文本输入框宽 350。
 const NAMING_CONTROL_WIDTH: f32 = 350.0;
-/// 输出文件设置页内容右侧留白：与外层 20px 页边距叠加，避免宽控件贴住右侧滚动条。
-const OUTPUT_RIGHT_GUTTER: f32 = 12.0;
 /// 后缀菜单项文字相对 hover 高亮框左缘的内边距（对应 3FUI `ItemPadding.Left = 10`）。
 const SUFFIX_MENU_ITEM_PADDING_X: f32 = 10.0;
 /// 后缀菜单项高度（3FUI `ItemHeight = 28`）。
@@ -77,9 +75,9 @@ pub(crate) static TEST_MP4_CHECKBOX_RECT: std::sync::Mutex<Option<egui::Rect>> =
 /// 当前行剩余可见宽度：以滚动视口右边界裁剪，避免把滚动内容撑宽导致水平越界。
 fn remaining_visible_width(ui: &egui::Ui) -> f32 {
     // ScrollArea 的 content Ui 宽度可能比可视视口多出滚动槽宽度，不能以 available_width
-    // 或 clip_rect.right 直接当右界；以「滚动视口右缘 - 本页右 gutter」为硬上限，
-    // 让输出模式/输出目录/起始点等宽控件与行尾 ⓘ 都真正停在安全区以内。
-    let safe_right = ui.clip_rect().right() - OUTPUT_RIGHT_GUTTER;
+    // 直接当右界；以滚动视口（clip_rect）右缘为硬上限。ScrollArea 的内容 Ui 已按全局
+    // `bar_inner_margin` 让出滚动条间距，因此不再额外减本页 gutter。
+    let safe_right = ui.clip_rect().right();
     (safe_right - ui.cursor().left() - 2.0).max(0.0)
 }
 
@@ -1064,7 +1062,8 @@ mod tests {
                 "{tag}: 输出目录/起始点不应再作为外部 labeled_row 标签渲染"
             );
 
-            // 内容右缘：不低于 12px gutter（直接 render 无外层 20 margin），含输出模式与 ⓘ。
+            // 内容右缘：不应越过滚动视口右缘（直接 render 无外层 20 margin）；与滚动条的
+            // 间距由全局 `bar_inner_margin` 统一提供，不再有本页手工右 gutter。
             // `labeled_row` 的响应矩形是整行透明命中区（受 ScrollArea 内容 Ui 宽度影响），
             // 不代表可见内容；验收量测实际可见控件 + 行尾 ⓘ。
             let visible_records: Vec<_> = records
@@ -1086,14 +1085,14 @@ mod tests {
                 .find(|(text, _, _)| text == "i")
                 .map(|(_, rect, _)| rect.right())
                 .unwrap_or(0.0);
-            let limit = width - OUTPUT_RIGHT_GUTTER;
+            let limit = width - 2.0;
             let offenders: Vec<_> = visible_records
                 .iter()
                 .filter(|(_, _, rect, _)| rect.right() > limit + 0.75)
                 .collect();
             assert!(
                 max_right <= limit + 0.75,
-                "{tag}: 控件最右 {max_right:.2} 应止于内容右界 {limit:.2} 之前（宽度 {width}，gutter {OUTPUT_RIGHT_GUTTER}，越界项={offenders:?}）"
+                "{tag}: 控件最右 {max_right:.2} 应止于内容右界 {limit:.2} 之前（宽度 {width}，越界项={offenders:?}）"
             );
             assert!(
                 info_right <= limit + 0.75,
@@ -1479,8 +1478,8 @@ mod tests {
                 second_option
             );
             assert!(
-                popup_rect.right() <= screen.right() - 8.0 + 0.75,
-                "{tag}: 弹层右缘 {:.2} 应止于窗口右安全区内（screen={screen:?}）",
+                popup_rect.right() <= screen.right() - 2.0 + 0.75,
+                "{tag}: 弹层右缘 {:.2} 应止于滚动视口右缘内（直接 render 无外层页边距；screen={screen:?}）",
                 popup_rect.right()
             );
             assert!(

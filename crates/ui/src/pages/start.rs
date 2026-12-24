@@ -1,9 +1,11 @@
-//! 起始页面：跨平台重实现项目的顶栏 + 三栏（文档与资源 / 版本与 ffmpeg / 最近更新）。
+//! 起始页面：跨平台重实现项目的顶栏 + 三栏（文档与资源 / 版本与数据 / 最近更新）。
 //!
-//! 顶栏保留应用图标、产品名、副标题、ffmpeg 状态与「重新探测 ffmpeg / 清理内存」；
+//! 顶栏保留应用图标、产品名、副标题、版本管理提示与「清理内存」；
+//! 不展示全局 ffmpeg 就绪状态/单一版本/路径（FFmpeg 版本与功能分配由「设置 → FFmpeg 版本管理」
+//! 按功能配置与展示）。
 //! 三栏只包含本项目的通用内容：
 //! - 左：FFmpeg 官方文档、FFmpeg 滤镜文档、egui 项目主页（第三方通用链接）；
-//! - 中：版本、ffmpeg 状态与路径、数据目录；
+//! - 中：产品/版本（含 FFmpeg 版本管理入口提示）、数据目录；
 //! - 右：最近更新（只显示最近一次更新，历史版本保留在常量里便于追溯）。
 
 use std::sync::mpsc::Sender;
@@ -23,6 +25,15 @@ const EGUI_PROJECT_URL: &str = "https://www.egui.rs/";
 ///
 /// 主界面只渲染首条（最近一次更新），完整历史保留在这里，方便后续追加与追溯。
 const CHANGELOG: &[(&str, &str)] = &[
+    (
+        "v0.11.0",
+        "本版为破坏性更新：升级前请完成或清空队列并备份队列、设置与预设。\
+         队列改用新格式，不读旧队列；移除工作目录、手动 FFmpeg 路径与旧命令行路径覆盖，\
+         改在「设置 → FFmpeg 版本管理」按功能配置；\
+         时间输入改为秒/mm:ss/hh:mm:ss，旧预设请核对。\
+         另有队列自恢复、分段编码、错误诊断与 UI 缩放/滚轮改进；\
+         统一了界面内容与滚动条之间的间距。",
+    ),
     (
         "v0.10.10",
         "编码队列任务底行在默认或关闭「进度日志保留」时仍显示完整原始 FFmpeg 进度，\
@@ -350,7 +361,7 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
 }
 
 /// 起始页面。
-pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) {
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
     widgets::page_scroll(ui, "start-page", |ui| {
         let frame = widgets::card_frame(&theme);
@@ -379,57 +390,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                     );
                     ui.label(
                         egui::RichText::new(
-                            "将 ffmpeg、ffplay、ffprobe 加入环境变量或放置于当前目录即可调用",
+                            "FFmpeg 版本与功能分配请在「设置 → FFmpeg 版本管理」中配置",
                         )
                         .size(theme.font_small)
                         .color(theme.text_weak),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if state.capabilities_probing {
-                            crate::widgets::spinner(ui);
-                            ui.label(
-                                egui::RichText::new("正在探测 ffmpeg…")
-                                    .size(theme.font_small)
-                                    .color(theme.text_secondary),
-                            );
-                        } else if let Some(capabilities) = &state.capabilities {
-                            widgets::chip(ui, "ffmpeg 已就绪", theme.success);
-                            widgets::chip(
-                                ui,
-                                &format!("版本 {}", capabilities.version),
-                                theme.accent,
-                            );
-                            if let Some(paths) = &state.ffmpeg_paths {
-                                let text = paths.ffmpeg.display().to_string();
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(text.clone())
-                                            .size(theme.font_small)
-                                            .color(theme.text_secondary),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(text);
-                            }
-                            if capabilities.is_legacy() {
-                                widgets::chip(ui, "低于 8.0，部分特性不可用", theme.warning);
-                            }
-                        } else {
-                            widgets::chip(ui, "ffmpeg 未就绪", theme.error);
-                            let message = state
-                                .capabilities_error
-                                .clone()
-                                .unwrap_or_else(|| "尚未探测 ffmpeg".to_owned());
-                            widgets::wrapped_label(ui, message, theme.error, theme.font_small);
-                        }
-                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.horizontal(|ui| {
-                        if widgets::primary_button(ui, "重新探测 ffmpeg").clicked() {
-                            let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
-                        }
                         if widgets::secondary_button(ui, "清理内存").clicked() {
                             state.confirm(ConfirmDialog {
                                 title: "清理内存".to_owned(),
@@ -501,10 +469,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                         );
                     });
 
-                    // 中栏：版本、ffmpeg 与数据目录。
+                    // 中栏：产品/版本（指向 FFmpeg 版本管理）与数据目录。
                     let ui = &mut columns[1];
                     widgets::card(ui, |ui| {
-                        column_title(ui, "版本与 ffmpeg");
+                        column_title(ui, "版本与数据");
                         info_row(
                             ui,
                             "产品",
@@ -512,31 +480,14 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
                             theme.text_strong,
                         );
                         info_row(ui, "版本", ffmpegfreeui_rs_core::VERSION, theme.text);
-                        let (status, status_color) = if state.capabilities_probing {
-                            ("正在探测…".to_owned(), theme.text_secondary)
-                        } else if let Some(capabilities) = &state.capabilities {
-                            (format!("已就绪 · {}", capabilities.version), theme.success)
-                        } else {
-                            ("未就绪".to_owned(), theme.error)
-                        };
-                        info_row(ui, "ffmpeg 状态", &status, status_color);
-                        let ffmpeg_path = state
-                            .ffmpeg_paths
-                            .as_ref()
-                            .map(|paths| paths.ffmpeg.display().to_string())
-                            .unwrap_or_else(|| "未探测".to_owned());
-                        info_row(ui, "ffmpeg 路径", &ffmpeg_path, theme.text_secondary);
+                        info_row(
+                            ui,
+                            "FFmpeg 版本管理",
+                            "请在「设置 → FFmpeg 版本管理」中按功能配置",
+                            theme.text_secondary,
+                        );
                         let data_dir = state.data.root.display().to_string();
                         info_row(ui, "数据目录", &data_dir, theme.text_secondary);
-                        if let Some(error) = &state.capabilities_error {
-                            ui.add_space(4.0);
-                            widgets::wrapped_label(
-                                ui,
-                                error.clone(),
-                                theme.error,
-                                theme.font_small,
-                            );
-                        }
                     });
 
                     // 右栏：最近更新（只显示最近一次更新，历史保留在 CHANGELOG 常量里）。
@@ -692,10 +643,7 @@ mod tests {
             })
     }
 
-    fn render_start_texts() -> Vec<(String, f32)> {
-        let root =
-            std::env::temp_dir().join(format!("ffmpegfreeui-rs-start-test-{}", std::process::id()));
-        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+    fn render_start_texts_with(state: &mut AppState) -> Vec<(String, f32)> {
         let ctx = egui::Context::default();
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
         let mut texts = Vec::new();
@@ -708,7 +656,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let output = ctx.run_ui(input, |ui| {
-                render(&mut state, ui, &cmd_tx);
+                render(state, ui, &cmd_tx);
             });
             texts = texts_with_pos(&output)
                 .into_iter()
@@ -717,6 +665,13 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         texts
+    }
+
+    fn render_start_texts() -> Vec<(String, f32)> {
+        let root =
+            std::env::temp_dir().join(format!("ffmpegfreeui-rs-start-test-{}", std::process::id()));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        render_start_texts_with(&mut state)
     }
 
     #[test]
@@ -730,7 +685,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("起始页缺少卡片「{title}」，实际：{texts:#?}"))
         };
         let docs = x_of("文档与资源");
-        let version = x_of("版本与 ffmpeg");
+        let version = x_of("版本与数据");
         let latest_update = x_of("最近更新");
         assert!(
             docs < version && version < latest_update,
@@ -753,16 +708,19 @@ mod tests {
             "FFmpeg 官方文档",
             "FFmpeg 滤镜文档",
             "egui 项目主页",
-            "版本与 ffmpeg",
-            "ffmpeg 状态",
+            "版本与数据",
+            "FFmpeg 版本管理",
             "数据目录",
             "最近更新",
             latest_version.as_str(),
-            "重新探测 ffmpeg",
             "清理内存",
         ] {
             assert!(has(needle), "起始页缺少「{needle}」：{texts:#?}");
         }
+        assert!(
+            has("FFmpeg 版本与功能分配请在「设置 → FFmpeg 版本管理」中配置"),
+            "起始页应提示到「设置 → FFmpeg 版本管理」配置版本与功能分配：{texts:#?}"
+        );
         // 变更日志常量仍保留完整历史条目，只是主界面不再全部列出。
         assert!(
             CHANGELOG.iter().any(|(version, _)| *version == "v0.1.x"),
@@ -782,6 +740,51 @@ mod tests {
             assert!(
                 !has(legacy),
                 "起始页不应再出现原项目内容「{legacy}」：{texts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_page_hides_global_ffmpeg_ready_single_version_and_path() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-start-no-global-{}",
+            std::process::id()
+        ));
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.capabilities = Some(ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities {
+            version: ffmpegfreeui_rs_platform::ffmpeg::FfmpegVersion::new(9, 9, 9),
+            raw_version: "ffmpeg version 9.9.9".to_owned(),
+            encoders: Default::default(),
+            filters: Default::default(),
+            hwaccels: Default::default(),
+            formats: Default::default(),
+            probed_at: 1,
+            executable: std::path::PathBuf::from("/global/ffmpeg"),
+        });
+        state.ffmpeg_paths = Some(ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
+            ffmpeg: std::path::PathBuf::from("/global/ffmpeg"),
+            ffprobe: std::path::PathBuf::from("/global/ffprobe"),
+            ffplay: None,
+        });
+        state.capabilities_error = Some("全局探测错误".to_owned());
+        state.capabilities_probing = true;
+        let texts = render_start_texts_with(&mut state);
+        let has = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+        for forbidden in [
+            "ffmpeg 已就绪",
+            "ffmpeg 未就绪",
+            "ffmpeg 状态",
+            "ffmpeg 路径",
+            "重新探测 ffmpeg",
+            "正在探测 ffmpeg",
+            "低于 8.0",
+            "9.9.9",
+            "/global/ffmpeg",
+            "全局探测错误",
+        ] {
+            assert!(
+                !has(forbidden),
+                "起始页不应出现全局 ffmpeg 状态/单一版本/路径「{forbidden}」：{texts:#?}"
             );
         }
     }

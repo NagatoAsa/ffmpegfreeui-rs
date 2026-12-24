@@ -10,8 +10,16 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use crate::image_scale::{downscale_cubic, fit_within};
+
 /// 程序化背景纹理尺寸（16:9；显示时按 cover 裁切）。
 const PROGRAMMATIC_SIZE: [usize; 2] = [768, 432];
+
+/// 用户背景纹理长边上限（加载时用 CatmullRom 缩小到该上限；不放大）。
+///
+/// 当前 UI 尚未把用户背景设置接线（`load_user_image` 暂无调用点），
+/// 后续接线时自动获得高质量缩小；不新增设置项。
+const BACKGROUND_TEXTURE_MAX_SIDE: u32 = 2560;
 
 /// 程序化背景纹理名。
 const PROGRAMMATIC_TEXTURE_NAME: &str = "ffmpegfreeui-rs-background-programmatic";
@@ -171,12 +179,20 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     if width == 0 || height == 0 {
         return Err(format!("背景图尺寸非法：{}", path.display()));
     }
-    let size = [width as usize, height as usize];
-    let pixels = rgba
+    Ok(background_color_image(&rgba))
+}
+
+/// 背景图纯变换：长边超过 [`BACKGROUND_TEXTURE_MAX_SIDE`] 时用 CatmullRom 缩小，
+/// 再按现有约定转成 `ColorImage`（不放大、不改变 alpha 处理）。
+fn background_color_image(rgba: &image::RgbaImage) -> egui::ColorImage {
+    let [width, height] = fit_within([rgba.width(), rgba.height()], BACKGROUND_TEXTURE_MAX_SIDE);
+    let resized = downscale_cubic(rgba, [width, height]);
+    let (width, height) = resized.dimensions();
+    let pixels = resized
         .pixels()
         .map(|pixel| egui::Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3]))
         .collect::<Vec<_>>();
-    Ok(egui::ColorImage::new(size, pixels))
+    egui::ColorImage::new([width as usize, height as usize], pixels)
 }
 
 /// 计算 cover 裁切的 UV（保持图片宽高比，居中裁切）。
@@ -519,5 +535,61 @@ mod tests {
         assert!(background.user_path().is_none());
         assert!(!background.last_error().is_some());
         assert!((0.0..=1.0).contains(&background.opacity));
+    }
+
+    fn color_pixels(rgba: &image::RgbaImage) -> Vec<egui::Color32> {
+        rgba.pixels()
+            .map(|pixel| {
+                egui::Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn background_preview_large_image_path_limited() {
+        // 用户背景加载路径：长边 >2560 时在转 ColorImage 前用 CatmullRom 缩小到 2560。
+        let source = image::RgbaImage::from_fn(3000, 1500, |x, y| {
+            image::Rgba([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((y * 5 + x) % 256) as u8,
+                ((x * 13 + y * 11) % 256) as u8,
+                255,
+            ])
+        });
+        let image = background_color_image(&source);
+        assert_eq!(image.size, [2560, 1280]);
+        let reference =
+            image::imageops::resize(&source, 2560, 1280, image::imageops::FilterType::CatmullRom);
+        assert_eq!(image.pixels, color_pixels(&reference));
+        let triangle =
+            image::imageops::resize(&source, 2560, 1280, image::imageops::FilterType::Triangle);
+        assert_ne!(image.pixels, color_pixels(&triangle));
+
+        // 不超过上限的小图不重采样，颜色/alpha 转换保持现有行为。
+        let small = image::RgbaImage::from_fn(64, 48, |x, y| {
+            image::Rgba([x as u8, y as u8, 128, (x + y) as u8])
+        });
+        let image = background_color_image(&small);
+        assert_eq!(image.size, [64, 48]);
+        assert_eq!(image.pixels, color_pixels(&small));
+
+        // 竖图同样按最长边 2560 等比缩小。
+        let tall = image::RgbaImage::from_pixel(1000, 3000, image::Rgba([9, 8, 7, 255]));
+        let image = background_color_image(&tall);
+        assert_eq!(image.size, [853, 2560]);
+
+        // load_image 走同一纯变换（小图临时文件验证接线）。
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-background-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let path = dir.join("background.png");
+        small.save(&path).expect("写入背景测试图失败");
+        let loaded = load_image(&path).expect("应加载背景图");
+        assert_eq!(loaded.size, [64, 48]);
+        assert_eq!(loaded.pixels, color_pixels(&small));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

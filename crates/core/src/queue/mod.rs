@@ -13,18 +13,25 @@
 //! 不会被自动调度重新启动；本文件保留 3FUI 原始能力公式以便对照。
 
 pub mod cache;
+pub mod diagnostics;
 pub mod engine;
 pub mod log;
+pub mod output_safety;
 pub mod persistence;
 pub mod progress;
+pub mod segment;
+
+pub use diagnostics::{DiagnosticSession, TaskFailureSummary};
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::ffmpeg::FfmpegFeature;
 use crate::preset::{CommandStage, PresetV6};
 use crate::queue::log::LogBuffer;
 use crate::queue::progress::Progress;
@@ -430,10 +437,12 @@ pub struct Task {
     pub output: PathBuf,
     /// 输出文件是否由自动命名生成（重置时决定是否清空）。
     pub output_auto_named: bool,
-    /// 预设（命令行任务为 `None`）。
-    pub preset: Option<PresetV6>,
+    /// 预设（命令行任务为 `None`；同批任务可共享同一不可变快照）。
+    pub preset: Option<Arc<PresetV6>>,
     /// 现成命令行（集成工具生成的任务；`argv` 形式）。
     pub command_line: Option<Vec<String>>,
+    /// FFmpeg 功能（3FUI `FFmpeg功能`；默认主要编码任务，供按功能解析程序路径）。
+    pub ffmpeg_feature: FfmpegFeature,
     /// 任务状态。
     pub state: TaskState,
     /// 编码步骤列表。
@@ -462,6 +471,8 @@ pub struct Task {
     pub input_size: u64,
     /// 媒体总时长（秒，None = 未知）。
     pub media_duration: Option<f64>,
+    /// 失败阶段瞬态摘要（3FUI 失败信息；不参与持久化，开始/重置/替换预设时清空）。
+    pub failure: Option<TaskFailureSummary>,
     /// 任务耗时（暂停时冻结）。
     pub elapsed: TaskTimer,
     /// 当前子进程 PID（VB `当前进程ID`；无活动进程为 `None`）。
@@ -491,6 +502,7 @@ impl Task {
             output_auto_named: false,
             preset: None,
             command_line: None,
+            ffmpeg_feature: FfmpegFeature::PrimaryEncode,
             state: TaskState::Pending,
             steps: Vec::new(),
             current_step: -1,
@@ -504,6 +516,7 @@ impl Task {
             log: LogBuffer::default(),
             input_size: 0,
             media_duration: None,
+            failure: None,
             elapsed: TaskTimer::default(),
             process_id: None,
             revision: 0,
@@ -516,10 +529,13 @@ impl Task {
     }
 
     /// 由「输入文件 + 预设」创建任务（输出路径待自动命名计算）。
-    pub fn new_preset(input: impl Into<PathBuf>, preset: PresetV6) -> Self {
+    ///
+    /// 预设参数接受 [`PresetV6`] 或共享的 `Arc<PresetV6>`：批量/同批任务可用
+    /// `Arc::clone` 传入同一不可变快照，避免逐任务深拷贝。
+    pub fn new_preset(input: impl Into<PathBuf>, preset: impl Into<Arc<PresetV6>>) -> Self {
         let mut task = Self::base();
         task.input = input.into();
-        task.preset = Some(preset);
+        task.preset = Some(preset.into());
         task
     }
 
@@ -641,6 +657,7 @@ impl Task {
         self.executing = true;
         self.ever_started = true;
         self.startup_error = None;
+        self.failure = None;
         self.stop_requested = false;
         self.manual_stop = false;
         self.state = TaskState::Running;
@@ -802,6 +819,7 @@ impl Task {
         self.disconnected = false;
         self.saved_process = None;
         self.saved_elapsed = Duration::ZERO;
+        self.failure = None;
         self.log.clear();
         self.steps.clear();
         self.progress = Progress::default();
@@ -812,11 +830,12 @@ impl Task {
         self.state = TaskState::Pending;
     }
 
-    /// 用参数面板的新预设覆盖任务（3FUI `修改预设任务核心` 的可修改分支）。
+    /// 用共享预设快照整体替换任务预设（3FUI `替换预设快照` 语义）。
     ///
     /// 仅在「未处理且未执行」时生效；自动命名输出会被清空以按新预设重算，
-    /// 步骤/当前步骤/媒体总时长/进度清空，展示修订号 +1。
-    pub fn apply_preset(&mut self, preset: PresetV6) -> bool {
+    /// 步骤/当前步骤/媒体总时长/进度与瞬态失败信息清空，展示修订号 +1。
+    /// 传入的 `Arc` 原样保存（共享快照），不修改或克隆其内容。
+    pub fn replace_preset_snapshot(&mut self, preset: Arc<PresetV6>) -> bool {
         if self.executing || self.state != TaskState::Pending {
             return false;
         }
@@ -829,8 +848,17 @@ impl Task {
         self.current_step = -1;
         self.media_duration = None;
         self.progress = Progress::default();
+        self.failure = None;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// 用参数面板的新预设覆盖任务（3FUI `修改预设任务核心` 的可修改分支）。
+    ///
+    /// 仅替换预设快照的 Arc，不清空/改写快照内容；其余语义同
+    /// [`Task::replace_preset_snapshot`]。
+    pub fn apply_preset(&mut self, preset: Arc<PresetV6>) -> bool {
+        self.replace_preset_snapshot(preset)
     }
 
     /// 当前步骤（越界返回 `None`）。
@@ -852,16 +880,18 @@ impl Task {
 
 // ---- 队列引擎公开接口（在 queue 根导出） ----
 
-pub use cache::{CacheError, PendingTask, PendingTaskCache};
 pub use engine::{
-    ChildHandle, CommandPlan, CorePlanProvider, EngineConfig, ExitInfo, GeneratedStage, LineEvent,
-    PlanProvider, ProcessAffinityError, ProcessControl, ProcessError, ProcessIdentity,
-    ProcessRunner, ProcessSignal, QueueCommand, QueueEngine, QueueEvent, RecycleFn,
-    RuntimeSettings, SavedProcessIdentity, ShutdownMode, SpawnSpec, SystemProcessControl,
-    TaskSummary, TempCleanup, concurrency_limit,
+    BatchPresetSpec, ChildHandle, CommandPlan, CorePlanProvider, EngineConfig, ExitInfo,
+    GeneratedStage, LineEvent, PlanProvider, ProcessAffinityError, ProcessControl, ProcessError,
+    ProcessIdentity, ProcessRunner, ProcessSignal, QueueCommand, QueueEngine, QueueEvent,
+    RecycleFn, RuntimeSettings, SavedProcessIdentity, ShutdownMode, SpawnSpec,
+    SystemProcessControl, TaskSummary, TempCleanup, concurrency_limit,
 };
 pub use persistence::{
-    PersistError, ProgressSnapshot, QUEUE_FILE_NAME, QUEUE_FILE_VERSION, QueueFile,
-    RestoredProcess, StepSnapshot, TaskSnapshot, load_queue, migrate_from_pending_cache,
-    process_identity, queue_file_path, save_queue,
+    BeginWrite, JOURNAL_COMPACT_MIN_BYTES, JOURNAL_COMPACT_RETRY, JOURNAL_FORMAT_LINE, JournalLoad,
+    JournalWriter, JournalWriterCommand, JournalWriterEvent, LoadedJournal, ProgressSnapshot,
+    QUEUE_FILE_NAME, QUEUE_SAVE_DEBOUNCE, QueueFile, RestoredProcess, SnapshotRequest,
+    SnapshotResponse, StepSnapshot, TaskSnapshot, WriteFailure, WriteFinished, WriteKind,
+    WriteSummary, WriterSeed, delete_legacy_pending_caches, legacy_pending_cache_paths,
+    load_journal, process_identity, queue_backup_path, queue_file_path,
 };

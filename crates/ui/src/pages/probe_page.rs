@@ -19,16 +19,17 @@
 //!
 //! 路由 id：`probe`；截图模式可用环境变量 `FFMPEGFREEUI_RS_PROBE_FILE` 指定样本。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::probe::commands::media_info_args;
 use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
-use ffmpegfreeui_rs_platform::ffmpeg::resolve as resolve_ffmpeg;
+use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
 use ffmpegfreeui_rs_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
 
 use crate::events::UiCommand;
@@ -97,15 +98,9 @@ fn line_number_text(index: usize) -> String {
     format!("{:>4}", index + 1)
 }
 
-/// 探测页路径输入：会话级路径设置（合并 `--ffmpeg/--ffprobe/--data-dir` 设置）+
-/// 启动时已按会话设置解析出的缓存路径(`AppState::ffmpeg_paths`)。
-fn probe_path_inputs(
-    state: &AppState,
-) -> (
-    ffmpegfreeui_rs_core::settings::PathSettings,
-    Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
-) {
-    (state.session_paths(), state.ffmpeg_paths.clone())
+/// 媒体信息页按「媒体信息」功能解析当前 ffprobe（启动/设置变化后读取运行时路径表）。
+fn probe_path_inputs(state: &AppState) -> FfmpegPaths {
+    state.feature_paths(FfmpegFeature::MediaInfo)
 }
 
 /// 页面入口：渲染 ffprobe 媒体信息页。
@@ -234,8 +229,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 
     if let Some(path) = requested_path {
-        let (path_settings, cached_paths) = probe_path_inputs(state);
-        start_analysis(&mut page, path, path_settings, cached_paths);
+        let paths = probe_path_inputs(state);
+        start_analysis(&mut page, path, paths);
     }
 }
 
@@ -272,7 +267,10 @@ fn output_box(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(inner_width);
-                    egui::ScrollArea::vertical()
+                    let probe_line_height = ui.fonts_mut(|fonts| {
+                        fonts.row_height(&egui::FontId::monospace(theme.font_mono))
+                    });
+                    let probe_scroll = egui::ScrollArea::vertical()
                         .id_salt("probe-output-scroll")
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
@@ -312,6 +310,12 @@ fn output_box(
                                 });
                             }
                         });
+                    crate::wheel::record_scroll_target(
+                        ui,
+                        &probe_scroll,
+                        crate::wheel::TargetKind::Text,
+                        probe_line_height,
+                    );
                 },
             );
         })
@@ -356,12 +360,7 @@ fn output_layout_job(lines: &[String], theme: &theme::Theme) -> egui::text::Layo
 }
 
 /// 启动后台 ffprobe 线程（清空上一轮输出与错误）。
-fn start_analysis(
-    page: &mut ProbePageState,
-    path: PathBuf,
-    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
-    cached_paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
-) {
+fn start_analysis(page: &mut ProbePageState, path: PathBuf, paths: FfmpegPaths) {
     let slot: WorkerSlot = Arc::new(Mutex::new(None));
     let live: LiveLines = Arc::new(Mutex::new(Vec::new()));
     let thread_slot = Arc::clone(&slot);
@@ -376,19 +375,15 @@ fn start_analysis(
         .name("ffmpegfreeui-rs-ffprobe-page".to_string())
         .spawn(move || {
             let started = Instant::now();
-            let result = run_ffprobe(
-                task_path.clone(),
-                path_settings,
-                cached_paths,
-                Arc::clone(&thread_live),
-            )
-            .map(|(raw, media, ffprobe_path)| ProbeOutcome {
-                path: task_path,
-                raw,
-                media,
-                ffprobe_path,
-                elapsed: started.elapsed(),
-            });
+            let result = run_ffprobe(task_path.clone(), paths, Arc::clone(&thread_live)).map(
+                |(raw, media, ffprobe_path)| ProbeOutcome {
+                    path: task_path,
+                    raw,
+                    media,
+                    ffprobe_path,
+                    elapsed: started.elapsed(),
+                },
+            );
             if let Ok(mut slot) = thread_slot.lock() {
                 *slot = Some(result);
             }
@@ -400,32 +395,14 @@ fn start_analysis(
     }
 }
 
-/// 选择 ffprobe：优先使用启动时按会话设置解析出的缓存路径；
-/// 缓存缺失时按会话路径设置（含 `--ffprobe` 覆盖）重新解析。
-fn select_ffprobe(
-    cached_paths: Option<&ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
-    path_settings: &ffmpegfreeui_rs_core::settings::PathSettings,
-) -> Result<PathBuf, String> {
-    if let Some(paths) = cached_paths {
-        return Ok(paths.ffprobe.clone());
-    }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    resolve_ffmpeg(path_settings, &exe_dir)
-        .map(|paths| paths.ffprobe)
-        .map_err(|error| format!("未找到 ffprobe：{error}"))
-}
-
 /// 后台执行 ffprobe：逐行推入 `live`，返回 （原始输出, MediaInfo, ffprobe 路径）。
 fn run_ffprobe(
     path: PathBuf,
-    path_settings: ffmpegfreeui_rs_core::settings::PathSettings,
-    cached_paths: Option<ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths>,
+    paths: FfmpegPaths,
     live: LiveLines,
 ) -> Result<(String, MediaInfo, PathBuf), String> {
-    let ffprobe = select_ffprobe(cached_paths.as_ref(), &path_settings)?;
+    // 后台线程启动时已快照 MediaInfo 功能的 ffprobe 路径（探测中途设置变化不影响本次）。
+    let ffprobe = paths.ffprobe;
     let runner = SystemProcessRunner;
     let spec = SpawnSpec {
         program: ffprobe.clone(),
@@ -607,6 +584,7 @@ fn append_json_highlighted(job: &mut egui::text::LayoutJob, line: &str, theme: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn fixture_raw() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -874,77 +852,34 @@ mod tests {
     }
 
     #[test]
-    fn probe_path_inputs_use_session_overrides() {
-        use crate::state::FfmpegPathOverrides;
+    fn media_info_uses_media_info_feature() {
         use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
         let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-probe-session-test-{}",
-            std::process::id()
+            "ffmpegfreeui-rs-probe-feature-test-{}-{}",
+            std::process::id(),
+            line!()
         ));
-        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
-        state.settings.paths.ffprobe = "/settings/ffprobe".to_owned();
-
-        // 未覆盖：保持设置值。
-        let (paths, cached) = probe_path_inputs(&state);
-        assert_eq!(paths.ffprobe, "/settings/ffprobe");
-        assert!(cached.is_none());
-
-        // `--ffprobe` 会话覆盖生效（不写回设置）。
-        state.ffmpeg_path_overrides =
-            FfmpegPathOverrides::new(None, Some(PathBuf::from("/cli/ffprobe")), None);
-        let (paths, _) = probe_path_inputs(&state);
-        assert_eq!(paths.ffprobe, "/cli/ffprobe");
-        assert_eq!(state.settings.paths.ffprobe, "/settings/ffprobe");
-
-        // 清空覆盖后回到设置值（未覆盖行为不变）。
-        state.ffmpeg_path_overrides = FfmpegPathOverrides::default();
-        assert_eq!(probe_path_inputs(&state).0.ffprobe, "/settings/ffprobe");
-    }
-
-    #[test]
-    fn select_ffprobe_prefers_cached_session_paths() {
-        use ffmpegfreeui_rs_core::settings::PathSettings;
-        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
-
-        let cached = FfmpegPaths {
-            ffmpeg: PathBuf::from("/cached/ffmpeg"),
-            ffprobe: PathBuf::from("/cached/ffprobe"),
-            ffplay: None,
-        };
+        let mut state = AppState::new(DataPaths::from_root(root.join("data")), Settings::default());
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::MediaInfo, Some("/media/ffmpeg"));
+        state
+            .settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::PrimaryEncode, Some("/primary/ffmpeg"));
+        let paths = probe_path_inputs(&state);
         assert_eq!(
-            select_ffprobe(Some(&cached), &PathSettings::default()).expect("应选缓存路径"),
-            PathBuf::from("/cached/ffprobe")
+            paths.ffprobe,
+            PathBuf::from("/media/ffmpeg/ffprobe"),
+            "媒体信息页必须使用「媒体信息」功能的 ffprobe"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn select_ffprobe_resolves_session_settings_when_cache_missing() {
-        use std::os::unix::fs::PermissionsExt;
-
-        use ffmpegfreeui_rs_core::settings::PathSettings;
-
-        let dir = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-probe-path-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-        for name in ["ffmpeg", "ffprobe"] {
-            let path = dir.join(name);
-            std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("写入测试脚本失败");
-            let mut permissions = std::fs::metadata(&path).expect("脚本元数据").permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&path, permissions).expect("设置可执行位失败");
-        }
-        let settings = PathSettings {
-            ffmpeg: dir.join("ffmpeg").display().to_string(),
-            ffprobe: dir.join("ffprobe").display().to_string(),
-            ..PathSettings::default()
-        };
-        let selected = select_ffprobe(None, &settings).expect("应按会话设置解析 ffprobe");
-        assert_eq!(selected, PathBuf::from(&settings.ffprobe));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(paths.ffmpeg, PathBuf::from("/media/ffmpeg/ffmpeg"));
+        assert_ne!(
+            paths.ffprobe,
+            PathBuf::from("/primary/ffmpeg/ffprobe"),
+            "不得回退到主要编码任务的 ffprobe"
+        );
     }
 }

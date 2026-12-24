@@ -2,7 +2,7 @@
 
 //! 队列引擎真实 ffmpeg 集成测试（默认 `#[ignore]`，由环境变量门控）。
 //!
-//! 运行方式（Lead 验收）：
+//! 运行方式（真实 ffmpeg 集成）：
 //! ```bash
 //! FFMPEGFREEUI_RS_TEST_FFMPEG=1 scripts/cargo.sh test -p ffmpegfreeui-rs-core \
 //!     --test queue_integration -- --ignored --nocapture

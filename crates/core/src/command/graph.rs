@@ -52,6 +52,17 @@ pub fn collect_chains_with_inputs(
     output_file: &str,
     dry_run: bool,
 ) -> FilterChain {
+    collect_chains_internal(preset, video_only, input_file, output_file, dry_run, false)
+}
+
+fn collect_chains_internal(
+    preset: &PresetV6,
+    video_only: bool,
+    input_file: &str,
+    output_file: &str,
+    dry_run: bool,
+    merge_concat: bool,
+) -> FilterChain {
     let mut working = preset.clone();
     normalize(&mut working);
 
@@ -59,8 +70,10 @@ pub fn collect_chains_with_inputs(
     for item in &working.filter_order {
         match item.target_stream_type {
             FilterStreamType::Video => {
-                if let Some(fragment) =
-                    collect_fragment(&working, item, input_file, output_file, dry_run)
+                // 合并分段（3FUI `生成滤镜图` `合并分段`）：清空视频链，视频只来自合并输入。
+                if !merge_concat
+                    && let Some(fragment) =
+                        collect_fragment(&working, item, input_file, output_file, dry_run)
                 {
                     chain.video.push(fragment);
                 }
@@ -299,7 +312,36 @@ pub fn build_graph_with_io(
     output_file: &str,
     dry_run: bool,
 ) -> GraphResult {
-    let chain = collect_chains_with_inputs(preset, video_only, input_file, output_file, dry_run);
+    build_graph_internal(preset, video_only, input_file, output_file, dry_run, false)
+}
+
+/// 构建合并分段滤镜图（3FUI `生成滤镜图(..., 合并分段:=True)`）：
+/// 视频链清空、映射列表开头追加 `-map <分段输入>:v:0`，音频/字幕链按既有逻辑构建。
+pub fn build_merge_graph_with_io(
+    preset: &PresetV6,
+    input_file: &str,
+    output_file: &str,
+    dry_run: bool,
+) -> GraphResult {
+    build_graph_internal(preset, false, input_file, output_file, dry_run, true)
+}
+
+fn build_graph_internal(
+    preset: &PresetV6,
+    video_only: bool,
+    input_file: &str,
+    output_file: &str,
+    dry_run: bool,
+    merge_concat: bool,
+) -> GraphResult {
+    let chain = collect_chains_internal(
+        preset,
+        video_only,
+        input_file,
+        output_file,
+        dry_run,
+        merge_concat,
+    );
     let suffix = output_container_suffix(preset, output_file);
     let video_encoder = find_video_encoder(&preset.video_encoder_codec)
         .data()
@@ -351,7 +393,14 @@ pub fn build_graph_with_io(
         .any(|fragment| !can_be_output_filter_fragment(fragment));
 
     // 视频映射分支
-    if request_video && !keep_other_video && !chain.video.is_empty() && video_chain_has_full_graph {
+    if merge_concat {
+        // 3FUI `生成滤镜图`：合并分段时视频只来自 concat 输入；占位符由命令总装替换为实际索引。
+        map_args.push("-map <分段输入>:v:0".to_owned());
+    } else if request_video
+        && !keep_other_video
+        && !chain.video.is_empty()
+        && video_chain_has_full_graph
+    {
         let mut labels: Vec<String> = Vec::new();
         if add_complete_graph_chain(&mut segments, &chain.video, "vout0", "v0", &mut labels) {
             add_complete_graph_output_maps(&mut map_args, &mut video_selectors, &labels, "v");

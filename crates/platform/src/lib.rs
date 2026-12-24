@@ -10,7 +10,9 @@ pub mod command;
 pub mod console;
 pub mod engine_adapter;
 pub mod ffmpeg;
+pub mod ffmpeg_versions;
 pub mod gpu;
+pub mod input;
 pub mod monitor;
 pub mod paths;
 pub mod player;
@@ -18,11 +20,13 @@ pub mod power;
 pub mod process;
 pub mod self_test;
 pub mod sound;
+pub mod window_area;
 #[cfg(windows)]
 pub mod window_drag;
 pub mod window_env;
 
 pub use engine_adapter::{
-    AdapterChildHandle, CorePlanProvider, map_command_stage, platform_planner, platform_runner,
+    AdapterChildHandle, CorePlanProvider, map_command_stage, platform_feature_planner,
+    platform_planner, platform_runner,
 };
 pub use self_test::{SelfTestReport, run_self_test};

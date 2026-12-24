@@ -69,12 +69,23 @@ struct FilterToolbarResponses {
 /// 工具栏：添加视频滤镜 → 添加音频滤镜 → 删除滤镜（3FUI 顺序），随后是本实现补充的
 /// 上移/下移（3FUI 用拖拽；键盘无障碍需要按钮入口）。
 fn filter_toolbar(ui: &mut egui::Ui, has_selection: bool) -> FilterToolbarResponses {
-    ui.horizontal(|ui| {
+    // 窄窗按组折行（960×540@2.0 不越界）：`add_enabled_ui` 内的子 Ui 不会自动折行。
+    // 删除滤镜(100) + 上移 + 下移 + 间距的保守宽度（960 下整组换行后仍远小于内容宽）。
+    const ACTION_GROUP_WIDTH: f32 = 220.0;
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let add_video = widgets::toolbar_button(ui, "添加自定义视频滤镜", ADD_FILTER_BUTTON_WIDTH);
-        ui.add_space(FILTER_TOOLBAR_GAP);
+        if ui.available_rect_before_wrap().width() < FILTER_TOOLBAR_GAP + ADD_FILTER_BUTTON_WIDTH {
+            ui.end_row();
+        } else {
+            ui.add_space(FILTER_TOOLBAR_GAP);
+        }
         let add_audio = widgets::toolbar_button(ui, "添加自定义音频滤镜", ADD_FILTER_BUTTON_WIDTH);
-        ui.add_space(FILTER_TOOLBAR_GAP);
+        if ui.available_rect_before_wrap().width() < FILTER_TOOLBAR_GAP + ACTION_GROUP_WIDTH {
+            ui.end_row();
+        } else {
+            ui.add_space(FILTER_TOOLBAR_GAP);
+        }
         let (delete, up, down) = ui
             .add_enabled_ui(has_selection, |ui| {
                 let delete = widgets::toolbar_button(ui, "删除滤镜", DELETE_FILTER_BUTTON_WIDTH);
@@ -661,5 +672,67 @@ mod tests {
                 "工具栏按钮顺序错误：{pair:?}"
             );
         }
+    }
+
+    /// 960×540@2.0 等效内容宽：窄窗按组折行，按钮宽度/顺序不变且不超出内容区。
+    #[test]
+    fn toolbar_wraps_inside_narrow_width() {
+        const WIDTH: f32 = 500.0;
+        let ctx = egui::Context::default();
+        crate::theme::Theme::dark().apply(&ctx, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH, 200.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut responses = None;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(WIDTH, 200.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| responses = Some(filter_toolbar(ui, true)),
+                );
+            });
+            output.textures_delta.clear();
+        }
+        let toolbar = responses.expect("工具栏应渲染");
+        let row = [
+            ("添加自定义视频滤镜", &toolbar.add_video),
+            ("添加自定义音频滤镜", &toolbar.add_audio),
+            ("删除滤镜", &toolbar.delete),
+            ("上移", &toolbar.up),
+            ("下移", &toolbar.down),
+        ];
+        for (label, response) in row {
+            assert!(
+                response.rect.left() >= -0.5 && response.rect.right() <= WIDTH + 0.5,
+                "{label} 超出内容区：{:?}",
+                response.rect
+            );
+        }
+        // 宽度不因折行改变。
+        assert!((toolbar.add_video.rect.width() - ADD_FILTER_BUTTON_WIDTH).abs() <= 1.5);
+        assert!((toolbar.add_audio.rect.width() - ADD_FILTER_BUTTON_WIDTH).abs() <= 1.5);
+        assert!((toolbar.delete.rect.width() - DELETE_FILTER_BUTTON_WIDTH).abs() <= 1.5);
+        // 590 总宽在 500 内容区下：前三项（160+10+160）第一行，删除/上移/下移整组第二行。
+        assert!(
+            (toolbar.add_audio.rect.center().y - toolbar.add_video.rect.center().y).abs() <= 2.0,
+            "添加视频/音频应同行"
+        );
+        assert!(
+            toolbar.delete.rect.center().y > toolbar.add_video.rect.center().y + 10.0,
+            "删除/上移/下移应在窄窗整组折到下一行：{:?} vs {:?}",
+            toolbar.add_video.rect,
+            toolbar.delete.rect
+        );
+        let (up, down) = (&toolbar.up, &toolbar.down);
+        assert!(
+            (down.rect.center().y - up.rect.center().y).abs() <= 2.0
+                && down.rect.left() > up.rect.right(),
+            "上移/下移应同行且顺序正确：{up:?} vs {down:?}"
+        );
     }
 }

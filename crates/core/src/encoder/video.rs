@@ -1,14 +1,16 @@
 //! 视频/图片编码器数据库。
 //!
 //! 数据逐条移植自 FFmpegFreeUI 的 `视频编码器数据库_v6.vb`（v6.2.42 基线，
-//! 已同步 6.6.x 的跨平台参数修正；14 个视频分类 57 项 + 16 个图片分类 17 项 = 74 项），
+//! 已同步 6.6.x 的跨平台参数修正；AV2 条目按 6.6.13 同步为 `avmenc`/`libsvtav2`；
+//! 14 个视频分类 57 项 + 16 个图片分类 17 项 = 74 项），
 //! 保留 3FUI 的全部文案、参数候选、默认值与文档字段。
 //!
 //! 与 3FUI 的差异（依据 建议与 修正项）：
-//! - 自定义编码器的 `command_name` 回退为显示名，真正生成 `-c:v`（3FUI 的 bug 是空
-//!   命令行名导致不生成编码器参数）；
 //! - 视频「默认附加参数」按数据意图可转成命令行片段（FFv1 `-level 3`/`-level 1`），
 //!   3FUI 只存不用。
+//!
+//! 未知名称解析为自定义编码器，`command_name` 为空、命令生成层不写 `-c:v`
+//! （与 3FUI 一致，见 [`find_video_encoder`]）。
 //!
 //! 本模块不依赖 `preset` 模块（避免循环依赖）：编码器大类用本模块的 [`EncoderKind`]。
 
@@ -743,8 +745,9 @@ fn build_video_encoders() -> Vec<VideoEncoderData> {
     list.push(venc("-vn", "禁用视频流输出。", "禁用", EncoderKind::Video).with_disabled());
 
     // ---- AV2 ----
-    list.push(venc("av2", "", "AV2", EncoderKind::Video));
+    // 6.6.13（81e7b84）同步：成员为 avmenc、libsvtav2（av2 不再内置）。
     list.push(venc("avmenc", "", "AV2", EncoderKind::Video));
+    list.push(venc("libsvtav2", "", "AV2", EncoderKind::Video));
 
     // ---- H.266/VVC ----
     list.push(
@@ -2315,7 +2318,7 @@ mod tests {
     /// 对照 VB `初始化分类()` 的 30 个分类（14 视频 + 16 图片）与成员顺序。
     const EXPECTED_CATEGORIES: &[(&str, EncoderKind, &[&str])] = &[
         ("复制流", EncoderKind::Video, &["copy"]),
-        ("AV2", EncoderKind::Video, &["av2", "avmenc"]),
+        ("AV2", EncoderKind::Video, &["avmenc", "libsvtav2"]),
         ("H.266/VVC", EncoderKind::Video, &["libvvenc"]),
         (
             "AV1",
@@ -2541,6 +2544,58 @@ mod tests {
         assert_eq!(empty.command_name(), "");
     }
 
+    /// AV2 分类成员为 `avmenc`、`libsvtav2`；旧内置名 `av2` 移除后，
+    /// 旧预设字符串按未知名称解析为自定义编码器（命令行名为空，不写 `-c:v`）。
+    #[test]
+    fn av2_category_matches_upstream_6_6_13() {
+        // 分类成员与顺序（`avmenc` 在前）。
+        assert_eq!(
+            video_encoders_in_category("AV2")
+                .iter()
+                .map(|encoder| encoder.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["avmenc", "libsvtav2"]
+        );
+
+        // 两个内置条目均为 `基础(name, "", AV2, video)`：无预设/像素格式/特殊参数。
+        for name in ["avmenc", "libsvtav2"] {
+            let encoder = find_builtin_video_encoder(name)
+                .unwrap_or_else(|| panic!("缺少 AV2 编码器 {name}"));
+            assert_eq!(encoder.name, name);
+            assert_eq!(encoder.command_name, name);
+            assert_eq!(encoder.description, "");
+            assert_eq!(encoder.category, "AV2");
+            assert_eq!(encoder.kind, EncoderKind::Video);
+            assert!(encoder.preset.is_empty());
+            assert!(encoder.profile.is_empty());
+            assert!(encoder.tune.is_empty());
+            assert!(encoder.pixel_formats.is_empty());
+            assert!(encoder.picture_quality.is_none());
+            assert!(encoder.special.is_empty());
+            assert!(encoder.required.is_empty());
+            assert!(encoder.extra_default.is_empty());
+            assert!(!encoder.is_copy && !encoder.is_disabled);
+        }
+
+        // 旧 `av2` 不再内置；旧预设解析为自定义编码器，命令行名为空（不写 `-c:v`）。
+        assert!(find_builtin_video_encoder("av2").is_none());
+        let legacy = find_video_encoder("av2");
+        assert!(legacy.is_custom());
+        assert!(legacy.builtin().is_none());
+        assert_eq!(legacy.command_name(), "");
+        assert_eq!(legacy.data().name, "av2");
+        assert_eq!(legacy.data().command_name, "");
+        assert_eq!(legacy.data().category, "自定义");
+        assert_eq!(legacy.data().kind, EncoderKind::Video);
+
+        // 新名称按内置解析，命令行名与显示名一致。
+        let builtin = find_video_encoder("libsvtav2");
+        assert!(!builtin.is_custom());
+        assert_eq!(builtin.command_name(), "libsvtav2");
+        assert_eq!(builtin.data().category, "AV2");
+        assert_eq!(builtin.data().kind, EncoderKind::Video);
+    }
+
     #[test]
     fn key_encoder_defaults_match_research() {
         let get = |name: &str| {
@@ -2569,7 +2624,7 @@ mod tests {
         ] {
             assert_eq!(get(name).preset.default, expected, "{name} 默认预设不符");
         }
-        assert_eq!(get("av2").preset.default, "", "av2 无预设参数");
+        assert_eq!(get("libsvtav2").preset.default, "", "libsvtav2 无预设参数");
         assert_eq!(get("libaom-av1").preset.arg, "-cpu-used");
         assert_eq!(get("av1_amf").preset.arg, "-quality");
         assert_eq!(get("av1_nvenc").profile.arg, "");
@@ -2953,8 +3008,8 @@ mod tests {
     const EXPECTED_ENCODER_SHAPE: &[(&str, &str, usize, usize, &str, usize, usize, usize)] = &[
         ("copy", "", 0, 0, "", 0, 0, 0),
         ("-vn", "", 0, 0, "", 0, 0, 0),
-        ("av2", "", 0, 0, "", 0, 0, 0),
         ("avmenc", "", 0, 0, "", 0, 0, 0),
+        ("libsvtav2", "", 0, 0, "", 0, 0, 0),
         ("libvvenc", "-preset", 5, 1, "", 3, 0, 0),
         ("libaom-av1", "-cpu-used", 9, 15, "", 6, 0, 0),
         ("libsvtav1", "-preset", 15, 2, "", 3, 0, 0),

@@ -40,8 +40,14 @@ ok "构建 ffmpegfreeui-rs-app"
 "$BIN" --help >"$ARTIFACTS/help.txt" 2>&1
 expect_grep "$ARTIFACTS/help.txt" '启动参数:' "--help 输出启动参数说明"
 expect_grep "$ARTIFACTS/help.txt" '\-i <文件>' "--help 列出 -i 输入参数"
-expect_grep "$ARTIFACTS/help.txt" '仅本次运行' "--help 说明 CLI 路径覆盖为会话级"
+expect_grep "$ARTIFACTS/help.txt" '\-ffmpeg <参数\.\.\.>' "--help 保留 -ffmpeg 独立命令行任务"
 expect_grep "$ARTIFACTS/help.txt" 'FFMPEGFREEUI_RS_SOCKET_PATH' "--help 输出单实例环境变量说明"
+expect_grep "$ARTIFACTS/help.txt" 'FFmpeg 版本管理' "--help 指向 FFmpeg 版本管理页"
+if grep -qE -- '--ffmpeg|--ffprobe|--ffplay' "$ARTIFACTS/help.txt"; then
+  bad "--help 仍包含已移除的 CLI 路径覆盖选项"
+else
+  ok "--help 不再包含已移除的 --ffmpeg/--ffprobe/--ffplay"
+fi
 if grep -qE 'NO_UDP|UDP 远程调用' "$ARTIFACTS/help.txt"; then
   bad "--help 仍包含已移除的 UDP 选项"
 else
@@ -50,14 +56,21 @@ fi
 "$BIN" --version >"$ARTIFACTS/version.txt" 2>&1
 expect_grep "$ARTIFACTS/version.txt" 'ffmpegfreeui-rs [0-9]+\.[0-9]+\.[0-9]+' "--version 输出版本号"
 
-# 非法 --ffmpeg 覆盖：显式路径不可用时启动即失败并给出中文错误（不静默回退）。
-if "$BIN" --ffmpeg "$ARTIFACTS/missing-ffmpeg" --screenshot "$ARTIFACTS/bad-override.png" \
-  --data-dir "$ARTIFACTS/data-bad-override" >"$ARTIFACTS/bad-override.log" 2>&1; then
-  bad "非法 --ffmpeg 路径应启动失败"
+# 已移除的 --ffmpeg/--ffprobe/--ffplay 路径覆盖：不再作为 CLI 选项，也不影响启动/解析。
+# 以 @ 开头的路径确保旧实现会把它当作“不存在且不可执行”的覆盖而启动失败；新实现忽略这些未知参数。
+"$BIN" --ffmpeg "$ARTIFACTS/@missing-ffmpeg" --ffprobe "$ARTIFACTS/@missing-ffprobe" \
+  --ffplay "$ARTIFACTS/@missing-ffplay" --screenshot "$ARTIFACTS/ignored-override.png" \
+  --data-dir "$ARTIFACTS/data-ignored-override" >"$ARTIFACTS/ignored-override.log" 2>&1
+if [ -s "$ARTIFACTS/ignored-override.png" ]; then
+  ok "已移除的 --ffmpeg/--ffprobe/--ffplay 参数被忽略且启动成功"
 else
-  ok "非法 --ffmpeg 路径启动即失败"
+  bad "已移除的 --ffmpeg/--ffprobe/--ffplay 参数不应阻止启动"
 fi
-expect_grep "$ARTIFACTS/bad-override.log" '不可执行' "非法 --ffmpeg 路径给出中文错误"
+if grep -qE '不可执行|CLI 路径覆盖' "$ARTIFACTS/ignored-override.log"; then
+  bad "已移除的 CLI 路径覆盖仍产生旧错误/提示"
+else
+  ok "已移除的 CLI 路径覆盖不产生旧错误/提示"
+fi
 
 "$BIN" --screenshot "$ARTIFACTS/smoke.png" --page unsupported-page --data-dir "$ARTIFACTS/data-smoke" \
   >"$ARTIFACTS/screenshot.log" 2>&1

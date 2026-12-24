@@ -56,6 +56,8 @@ PAGE_IDS=(
   tools/bitrate
   tools/whisper
   settings
+  settings/ffmpeg-versions
+  settings/queue-recovery
   settings/interface
   settings/behavior
   settings/schedule
@@ -99,6 +101,8 @@ PAGE_FILES=(
   tools-bitrate
   tools-whisper
   page-settings
+  settings-ffmpeg-versions
+  settings-queue-recovery
   settings-interface
   settings-behavior
   settings-schedule

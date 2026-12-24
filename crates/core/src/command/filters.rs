@@ -780,61 +780,9 @@ pub fn aformat_filter(preset: &PresetV6) -> Option<String> {
     }
 }
 
-/// `.NET TimeSpan.TryParse` 兼容的时长解析（时限格式 `[d.]hh:mm:ss[.fffffff]`）。
-fn parse_time_span_seconds(value: &str) -> Option<f64> {
-    if value.is_empty() || value.starts_with('-') {
-        return None;
-    }
-    let pieces: Vec<&str> = value.split(':').collect();
-    if pieces.len() == 1 {
-        // 无冒号：.NET 解释为 `d` 或 `d.hh`（裸数字按「天」！）
-        let piece = pieces[0].trim();
-        if let Some(dot) = piece.find('.') {
-            let days: f64 = piece[..dot].parse().ok()?;
-            let hours: f64 = piece[dot + 1..].parse().ok()?;
-            return Some(days * 86_400.0 + hours * 3_600.0);
-        }
-        let days: f64 = piece.parse().ok()?;
-        return Some(days * 86_400.0);
-    }
-    if pieces.len() > 3 {
-        return None;
-    }
-    let mut days = 0.0;
-    let first = pieces[0].trim();
-    let first_value: f64 = if let Some(dot) = first.find('.') {
-        days = first[..dot].parse().ok()?;
-        first[dot + 1..].parse().ok()?
-    } else {
-        first.parse().ok()?
-    };
-    let mut values = vec![first_value];
-    for piece in &pieces[1..] {
-        values.push(piece.trim().parse().ok()?);
-    }
-    let (hours, minutes, seconds) = match values.len() {
-        1 => (values[0], 0.0, 0.0),
-        2 => (values[0], values[1], 0.0),
-        3 => (values[0], values[1], values[2]),
-        _ => return None,
-    };
-    Some(days * 86_400.0 + hours * 3_600.0 + minutes * 60.0 + seconds)
-}
-
-/// 3FUI `TryParseTimeSeconds`：时间文本 → 秒（`.NET TimeSpan` 语义；裸数字按天）。
+/// 共享 FFmpeg 时间解析入口（纯数字秒 / `mm:ss` / `hh:mm:ss`），实现见 [`crate::ffmpeg_time`]。
 pub fn parse_time_seconds_public(value: &str) -> Option<f64> {
-    parse_time_seconds(value)
-}
-
-fn parse_time_seconds(value: &str) -> Option<f64> {
-    let raw = value.trim();
-    if raw.is_empty() || raw.starts_with('<') {
-        return None;
-    }
-    if let Some(seconds) = parse_time_span_seconds(raw) {
-        return Some(seconds);
-    }
-    raw.parse::<f64>().ok()
+    crate::ffmpeg_time::parse_time_seconds(value)
 }
 
 /// 3FUI `FormatSeconds`：`0.######`（最多 6 位小数、去掉尾随 0）。
@@ -865,7 +813,7 @@ pub fn convert_trim_time_value(value: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    if let Some(seconds) = parse_time_seconds(raw) {
+    if let Some(seconds) = crate::ffmpeg_time::parse_time_seconds(raw) {
         return format_seconds(seconds);
     }
     if raw.contains(':') {
@@ -901,7 +849,7 @@ pub fn trim_filter(preset: &PresetV6, audio: bool) -> Option<String> {
     }
 }
 
-/// select/aselect 滤镜（复刻 `构造剔除中间滤镜`）。
+/// select/aselect 滤镜（复刻 `构造剔除中间滤镜`：双端左闭右开，仅出点保留恰在出点的帧）。
 pub fn select_filter(preset: &PresetV6, audio: bool) -> Option<String> {
     if preset.clip_method != EditMethod::RemoveMiddle {
         return None;
@@ -912,11 +860,11 @@ pub fn select_filter(preset: &PresetV6, audio: bool) -> Option<String> {
         return None;
     }
     let expression = if !start.is_empty() && !end.is_empty() {
-        format!("not(between(t,{start},{end}))")
+        format!("lt(t,{start})+gte(t,{end})")
     } else if !start.is_empty() {
         format!("lt(t,{start})")
     } else {
-        format!("gt(t,{end})")
+        format!("gte(t,{end})")
     };
     if audio {
         Some(format!("aselect='{expression}',asetpts=N/SR/TB"))
@@ -1796,15 +1744,76 @@ mod tests {
         preset.clip_method = EditMethod::RemoveMiddle;
         assert_eq!(
             select_filter(&preset, false).as_deref(),
-            Some("select='not(between(t,10,20))',setpts=N/FRAME_RATE/TB")
+            Some("select='lt(t,10)+gte(t,20)',setpts=N/FRAME_RATE/TB")
         );
         assert_eq!(
             trim_filter(&preset, true).as_deref(),
-            Some("aselect='not(between(t,10,20))',asetpts=N/SR/TB")
+            Some("aselect='lt(t,10)+gte(t,20)',asetpts=N/SR/TB")
         );
 
         preset.clip_method = EditMethod::Rough;
         assert_eq!(trim_filter(&preset, false), None);
+    }
+
+    #[test]
+    fn remove_middle_uses_left_closed_right_open() {
+        let mut preset = base();
+        preset.clip_method = EditMethod::RemoveMiddle;
+
+        // 仅出点：保留恰在出点的帧（gte）。
+        preset.clip_start.clear();
+        preset.clip_end = "00:00:10".to_owned();
+        assert_eq!(
+            select_filter(&preset, false).as_deref(),
+            Some("select='gte(t,10)',setpts=N/FRAME_RATE/TB")
+        );
+        assert_eq!(
+            select_filter(&preset, true).as_deref(),
+            Some("aselect='gte(t,10)',asetpts=N/SR/TB")
+        );
+
+        // 仅入点：保留恰在入点的帧（lt 前段）。
+        preset.clip_start = "10".to_owned();
+        preset.clip_end.clear();
+        assert_eq!(
+            select_filter(&preset, false).as_deref(),
+            Some("select='lt(t,10)',setpts=N/FRAME_RATE/TB")
+        );
+
+        // 双端使用 FFmpeg 时间语义：`1:30`=90 秒、`2:00`=120 秒。
+        preset.clip_start = "1:30".to_owned();
+        preset.clip_end = "2:00".to_owned();
+        assert_eq!(
+            select_filter(&preset, false).as_deref(),
+            Some("select='lt(t,90)+gte(t,120)',setpts=N/FRAME_RATE/TB")
+        );
+
+        // 两端原文本非空但转换后均空：不生成非法滤镜表达式。
+        preset.clip_start = "1:60".to_owned();
+        preset.clip_end = "1:60:00".to_owned();
+        assert_eq!(select_filter(&preset, false), None);
+        assert_eq!(trim_filter(&preset, true), None);
+    }
+
+    #[test]
+    fn convert_trim_time_value_uses_ffmpeg_time_semantics() {
+        assert_eq!(convert_trim_time_value("1:30"), "90");
+        assert_eq!(convert_trim_time_value("1:60"), "");
+        assert_eq!(convert_trim_time_value("abc"), "abc");
+        assert_eq!(convert_trim_time_value("-5"), "-5");
+        assert_eq!(convert_trim_time_value("00:00:10"), "10");
+        assert_eq!(convert_trim_time_value("1.5"), "1.5");
+        assert_eq!(convert_trim_time_value("1e2"), "100");
+        assert_eq!(convert_trim_time_value("90:00"), "5400");
+
+        let mut preset = base();
+        preset.clip_method = EditMethod::TrimFilter;
+        preset.clip_start = "1:30".to_owned();
+        preset.clip_end = "2:00".to_owned();
+        assert_eq!(
+            trim_filter(&preset, false).as_deref(),
+            Some("trim=start=90:end=120,setpts=PTS-STARTPTS")
+        );
     }
 
     #[test]

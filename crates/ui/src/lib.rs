@@ -12,8 +12,11 @@ pub const PRODUCT_SUBTITLE: &str = "FFmpeg 图形界面（Rust + egui）";
 pub mod app;
 pub mod background;
 pub mod benchmark;
+pub mod components;
 pub mod events;
 pub mod file_picker;
+pub mod highlight;
+pub mod image_scale;
 #[cfg(test)]
 mod layout_probe;
 pub mod native_picker;
@@ -23,13 +26,12 @@ pub mod state;
 pub mod table_layout;
 pub mod theme;
 pub mod ui_layout;
+pub mod wheel;
 pub mod widgets;
+pub mod window_scale;
 
-pub use app::{
-    run_app, run_app_with_options, run_app_with_page, run_app_with_prepared_session_options,
-    run_app_with_session_options,
-};
+pub use app::{run_app, run_app_with_options, run_app_with_page};
 pub use state::{
-    FfmpegPathOverrides, clear_runtime_ffmpeg_paths, install_runtime_ffmpeg_paths,
-    runtime_ffmpeg_executable, runtime_ffmpeg_paths,
+    clear_runtime_ffmpeg_paths, install_runtime_ffmpeg_paths, runtime_ffmpeg_executable,
+    runtime_ffmpeg_paths,
 };

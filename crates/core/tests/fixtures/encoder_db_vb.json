@@ -1,5 +1,5 @@
 {
- "source": "FFmpegFreeUI 6.6.6 视频/音频编码器数据库_v6.vb（MIT），机械解析 + 跨平台数据同步（不收录 Windows 硬件 GPU 代际说明）",
+ "source": "FFmpegFreeUI 6.6.6 视频/音频编码器数据库_v6.vb（MIT），6.6.6 基线机械解析 + 跨平台数据同步（不收录 Windows 硬件 GPU 代际说明）；AV2 条目按 6.6.13 同步为 avmenc/libsvtav2",
  "video": [
   {
    "name": "copy",
@@ -30,11 +30,11 @@
    "extra_default": []
   },
   {
-   "name": "av2",
+   "name": "avmenc",
    "description": "",
    "category": "AV2",
    "kind": "video",
-   "command_name": "av2",
+   "command_name": "avmenc",
    "preset": null,
    "profile": null,
    "tune": null,
@@ -44,11 +44,11 @@
    "extra_default": []
   },
   {
-   "name": "avmenc",
+   "name": "libsvtav2",
    "description": "",
    "category": "AV2",
    "kind": "video",
-   "command_name": "avmenc",
+   "command_name": "libsvtav2",
    "preset": null,
    "profile": null,
    "tune": null,

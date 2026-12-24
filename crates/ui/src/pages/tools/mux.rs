@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::tools::mux::{
     MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind, build_mux_command,
@@ -465,7 +466,12 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                 )
                 .map_err(|error| error.to_string())?;
                 let input = inputs.first().map(|input| input.path.clone());
-                if submit_queue(&tool_task_name("混流任务"), input, vec![command]) {
+                if submit_queue(
+                    FfmpegFeature::Mux,
+                    &tool_task_name("混流任务"),
+                    input,
+                    vec![command],
+                ) {
                     page.status = "已添加到编码队列".to_owned();
                 } else {
                     page.status = "工具运行器不可用：命令未提交".to_owned();
@@ -544,7 +550,7 @@ fn probe_file(page: &mut MuxPageState, index: usize) {
         page.status = "工具运行器不可用，无法用 ffprobe 探测媒体信息".to_owned();
         return;
     };
-    match host.probe_media(Path::new(&path)) {
+    match host.probe_media(FfmpegFeature::Mux, Path::new(&path)) {
         Ok(media) => {
             let video = media_stream_tokens(&media, MuxStreamKind::Video, index);
             let audio = media_stream_tokens(&media, MuxStreamKind::Audio, index);

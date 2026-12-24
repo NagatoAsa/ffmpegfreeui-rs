@@ -1,4 +1,4 @@
-//! 3FUI 兼容的预设数据模型（189 个根属性 + 26 枚举 + 6 嵌套类）、规范化与存储。
+//! 3FUI 兼容的预设数据模型（191 个根属性 + 26 枚举 + 6 嵌套类）、规范化与存储。
 //!
 //! 字段与 serde 规则：
 //! - 根结构 [`PresetV6`] 逐字段 `#[serde(rename = "中文")]`，Rust 字段为英文 snake_case；
@@ -10,8 +10,8 @@
 //! - 26 个枚举见 [`enums`]，旧格式迁移与内置滤镜同步见 [`normalize`]，存储见 [`io`]，
 //!   11 个内置预设见 [`builtin`]。
 //!
-//! 字段数量核对：`PRESET_FIELD_KEYS` 按 VB 声明顺序列出全部 189 个根属性，
-//! `default_serializes_187_persisted_keys` 测试保证序列化结果恰好包含其中 187 个
+//! 字段数量核对：`PRESET_FIELD_KEYS` 按 VB 声明顺序列出全部 191 个根属性，
+//! `default_serializes_189_persisted_keys` 测试保证序列化结果恰好包含其中 189 个
 //! （2 个运行时字段除外），防止新增/遗漏字段。
 
 pub mod builtin;
@@ -28,10 +28,10 @@ pub use enums::{
     SubtitleOperation, SubtitleSource, VideoEncoderType,
 };
 
-/// 3FUI `预设数据_v6` 的全部 189 个根属性（JSON 键，按 VB 声明顺序）。
+/// 3FUI `预设数据_v6` 的全部 191 个根属性（JSON 键，按 VB 声明顺序）。
 ///
 /// 其中 `额外保存输出位置`、`运行时使用输出位置` 是 `JsonIgnore` 运行时字段，不写 JSON。
-pub const PRESET_FIELD_KEYS: [&str; 189] = [
+pub const PRESET_FIELD_KEYS: [&str; 191] = [
     "预设备注",
     "预设文件版本",
     "额外保存输出位置",
@@ -51,6 +51,8 @@ pub const PRESET_FIELD_KEYS: [&str; 189] = [
     "解码参数_解码数据格式",
     "解码参数_指定硬件的参数名",
     "解码参数_指定硬件的参数",
+    "视频参数_分段分钟",
+    "视频参数_分段最低分钟",
     "视频参数_编码器_类型",
     "视频参数_编码器_分类名称",
     "视频参数_编码器_具体编码",
@@ -231,6 +233,19 @@ where
     T: serde::Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 3FUI `预设文件版本` 初始化器默认值（VB `= 6`）。
+fn default_preset_file_version() -> i32 {
+    6
+}
+
+/// 缺失或 `null` 的 `预设文件版本` 归一为 6（显式数值保持原样）。
+fn deserialize_preset_file_version<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_preset_file_version))
 }
 
 /// 生成 32 位小写十六进制实例 ID（等价 3FUI 的 `Guid.NewGuid().ToString("N")`）。
@@ -516,9 +531,9 @@ pub struct GeneratedStage {
     pub description: String,
 }
 
-// ---- 根结构：189 个根属性 ----
+// ---- 根结构：191 个根属性 ----
 
-/// 3FUI `预设数据_v6` 的 Rust 映射（189 个根属性，字段名英文 snake_case）。
+/// 3FUI `预设数据_v6` 的 Rust 映射（191 个根属性，字段名英文 snake_case）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresetV6 {
@@ -531,8 +546,8 @@ pub struct PresetV6 {
 
     #[serde(
         rename = "预设文件版本",
-        default,
-        deserialize_with = "deserialize_null_default"
+        default = "default_preset_file_version",
+        deserialize_with = "deserialize_preset_file_version"
     )]
     pub preset_file_version: i32,
 
@@ -651,6 +666,22 @@ pub struct PresetV6 {
         deserialize_with = "deserialize_null_default"
     )]
     pub decode_hw_param_value: String,
+
+    /// 分段编码时长（分钟；0 = 关闭；合法选项见 `segment::MINUTE_OPTIONS`）。
+    #[serde(
+        rename = "视频参数_分段分钟",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub video_segment_minutes: i32,
+
+    /// 分段输入最低时长要求（分钟；0 = 任何长度；合法选项见 `segment::MIN_INPUT_OPTIONS`）。
+    #[serde(
+        rename = "视频参数_分段最低分钟",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub video_segment_min_minutes: i32,
 
     #[serde(
         rename = "视频参数_编码器_类型",
@@ -1866,6 +1897,8 @@ impl Default for PresetV6 {
             decode_data_format: String::new(),
             decode_hw_param_name: String::new(),
             decode_hw_param_value: String::new(),
+            video_segment_minutes: 0,
+            video_segment_min_minutes: 0,
             video_encoder_type: VideoEncoderType::NotSelected,
             video_encoder_category: String::new(),
             video_encoder_codec: String::new(),
@@ -2080,6 +2113,9 @@ mod tests {
         assert!(preset.extra.is_empty());
         assert!(!preset.extra_save_output_location);
         assert!(!preset.runtime_use_output_location);
+        // 分段编码默认关闭（两字段默认 0）。
+        assert_eq!(preset.video_segment_minutes, 0);
+        assert_eq!(preset.video_segment_min_minutes, 0);
         // 枚举默认值
         assert_eq!(preset.output_file_param_usage, OutputFileParamUsage::Normal);
         assert_eq!(preset.video_encoder_type, VideoEncoderType::NotSelected);
@@ -2092,13 +2128,13 @@ mod tests {
     }
 
     #[test]
-    fn default_serializes_187_persisted_keys() {
+    fn default_serializes_189_persisted_keys() {
         let value = serde_json::to_value(PresetV6::default()).expect("序列化默认预设");
         let object = value.as_object().expect("预设根应为 JSON 对象");
         assert_eq!(
             object.len(),
-            187,
-            "3FUI 有 187 个持久化根字段（189 个根属性 - 2 个 JsonIgnore）"
+            189,
+            "3FUI 有 189 个持久化根字段（191 个根属性 - 2 个 JsonIgnore）"
         );
         for key in PRESET_FIELD_KEYS {
             let persisted = key != "额外保存输出位置" && key != "运行时使用输出位置";
@@ -2133,7 +2169,128 @@ mod tests {
         // 回写保留未知字段
         let value = serde_json::to_value(&preset).expect("序列化");
         assert_eq!(value.get("另一个未知"), Some(&serde_json::json!("未知值")));
-        assert_eq!(value.as_object().expect("对象").len(), 187 + 2);
+        assert_eq!(value.as_object().expect("对象").len(), 189 + 2);
+    }
+
+    #[test]
+    fn segment_fields_default_zero_and_serialize_before_encoder_type() {
+        let preset = PresetV6::default();
+        assert_eq!(preset.video_segment_minutes, 0);
+        assert_eq!(preset.video_segment_min_minutes, 0);
+        assert_eq!(preset.preset_file_version, 6);
+
+        let text = serde_json::to_string(&preset).expect("序列化默认预设");
+        let minutes = text
+            .find("\"视频参数_分段分钟\"")
+            .expect("序列化应始终写出分段分钟（含默认 0）");
+        let min_minutes = text
+            .find("\"视频参数_分段最低分钟\"")
+            .expect("序列化应始终写出分段最低分钟（含默认 0）");
+        let encoder_type = text
+            .find("\"视频参数_编码器_类型\"")
+            .expect("序列化应写出编码器类型");
+        assert!(
+            minutes < min_minutes && min_minutes < encoder_type,
+            "两分段字段应位于视频编码器类型之前：{minutes} {min_minutes} {encoder_type}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(value["视频参数_分段分钟"], 0);
+        assert_eq!(value["视频参数_分段最低分钟"], 0);
+    }
+
+    #[test]
+    fn legacy_json_without_segment_fields_defaults_to_zero() {
+        let preset: PresetV6 =
+            serde_json::from_str(r#"{"预设备注":"旧预设","视频参数_编码器_具体编码":"libx264"}"#)
+                .expect("缺少分段字段的旧预设应可读取");
+        assert_eq!(preset.video_segment_minutes, 0);
+        assert_eq!(preset.video_segment_min_minutes, 0);
+        let mut normalized = preset.clone();
+        crate::preset::normalize::normalize(&mut normalized);
+        assert_eq!(normalized.video_segment_minutes, 0);
+        assert_eq!(normalized.video_segment_min_minutes, 0);
+        let value = serde_json::to_value(&preset).expect("序列化");
+        assert_eq!(value["视频参数_分段分钟"], 0);
+        assert_eq!(value["视频参数_分段最低分钟"], 0);
+        assert_eq!(
+            preset.preset_file_version, 6,
+            "缺失版本号的旧预设保持 3FUI 默认版本 6"
+        );
+    }
+
+    #[test]
+    fn preset_file_version_defaults_to_six_when_missing_or_null() {
+        let missing: PresetV6 = serde_json::from_str("{}").expect("空对象");
+        assert_eq!(missing.preset_file_version, 6);
+        let null: PresetV6 = serde_json::from_str(r#"{"预设文件版本":null}"#).expect("null 版本");
+        assert_eq!(null.preset_file_version, 6);
+        let explicit: PresetV6 =
+            serde_json::from_str(r#"{"预设文件版本":5}"#).expect("显式版本保留");
+        assert_eq!(explicit.preset_file_version, 5);
+    }
+
+    #[test]
+    fn segment_fields_null_defaults_to_zero_and_invalid_values_are_preserved() {
+        let nulls: PresetV6 =
+            serde_json::from_str(r#"{"视频参数_分段分钟":null,"视频参数_分段最低分钟":null}"#)
+                .expect("null 归一为 0");
+        assert_eq!(nulls.video_segment_minutes, 0);
+        assert_eq!(nulls.video_segment_min_minutes, 0);
+
+        let invalid: PresetV6 =
+            serde_json::from_str(r#"{"视频参数_分段分钟":4,"视频参数_分段最低分钟":15}"#)
+                .expect("非法选项值保留");
+        assert_eq!(invalid.video_segment_minutes, 4);
+        assert_eq!(invalid.video_segment_min_minutes, 15);
+
+        let negative: PresetV6 =
+            serde_json::from_str(r#"{"视频参数_分段分钟":-1,"视频参数_分段最低分钟":7}"#)
+                .expect("非法负值保留");
+        assert_eq!(negative.video_segment_minutes, -1);
+        assert_eq!(negative.video_segment_min_minutes, 7);
+
+        // normalize 不修改这两个值。
+        for mut preset in [invalid.clone(), negative.clone()] {
+            let before = (
+                preset.video_segment_minutes,
+                preset.video_segment_min_minutes,
+            );
+            crate::preset::normalize::normalize(&mut preset);
+            assert_eq!(
+                (
+                    preset.video_segment_minutes,
+                    preset.video_segment_min_minutes
+                ),
+                before,
+                "normalize 不得修正非法分段字段"
+            );
+        }
+
+        // round-trip 保留非法值。
+        let exported = serde_json::to_string(&invalid).expect("序列化");
+        let back: PresetV6 = serde_json::from_str(&exported).expect("再读取");
+        assert_eq!(back.video_segment_minutes, 4);
+        assert_eq!(back.video_segment_min_minutes, 15);
+    }
+
+    #[test]
+    fn segment_fields_roundtrip_with_extra_unknown_fields() {
+        let json = r#"{
+            "视频参数_分段分钟": 10,
+            "视频参数_分段最低分钟": 20,
+            "未知分段相关字段": {"保留": true}
+        }"#;
+        let preset: PresetV6 = serde_json::from_str(json).expect("读取");
+        assert_eq!(preset.extra.len(), 1);
+        let exported = serde_json::to_string(&preset).expect("序列化");
+        let value: serde_json::Value = serde_json::from_str(&exported).expect("JSON");
+        assert_eq!(value["视频参数_分段分钟"], 10);
+        assert_eq!(value["视频参数_分段最低分钟"], 20);
+        assert_eq!(value["未知分段相关字段"], serde_json::json!({"保留": true}));
+        let back: PresetV6 = serde_json::from_str(&exported).expect("再读取");
+        assert_eq!(back.video_segment_minutes, 10);
+        assert_eq!(back.video_segment_min_minutes, 20);
+        assert_eq!(back.extra, preset.extra);
     }
 
     #[test]

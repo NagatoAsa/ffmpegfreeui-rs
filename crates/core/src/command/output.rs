@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use regex::Regex;
 
 use crate::preset::{AutoNamingOption, OutputFileParamUsage, PresetV6};
+use crate::queue::output_safety::output_compare_key;
 
 /// 13 种自动命名策略（0..12，与 3FUI `自动命名选项` 枚举一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -464,11 +465,15 @@ pub fn compute_output_path_with_options(
 
     match mode {
         AutoNamingMode::AppendIncrementTimestamp | AutoNamingMode::AppendIncrementNumber => {
-            unique_with_tilde(path, reserved, now)
+            unique_with_tilde(path, &reserved_compare_keys(reserved), now)
         }
-        AutoNamingMode::Append2DigitSequence => unique_with_sequence(path, 2, reserved, now),
-        AutoNamingMode::Append3DigitSequence => unique_with_sequence(path, 3, reserved, now),
-        _ if force_unique => unique_with_tilde(path, reserved, now),
+        AutoNamingMode::Append2DigitSequence => {
+            unique_with_sequence(path, 2, &reserved_compare_keys(reserved), now)
+        }
+        AutoNamingMode::Append3DigitSequence => {
+            unique_with_sequence(path, 3, &reserved_compare_keys(reserved), now)
+        }
+        _ if force_unique => unique_with_tilde(path, &reserved_compare_keys(reserved), now),
         _ => path,
     }
 }
@@ -658,9 +663,20 @@ fn sanitize_file_name(value: &str) -> String {
     }
 }
 
-/// 路径是否可写（文件不存在且未被其他任务保留）。
-fn output_path_available(path: &Path, reserved: &HashSet<PathBuf>) -> bool {
-    !path.exists() && !reserved.contains(path)
+/// 把保留集合转换为比较键集合（与 [`output_compare_key`] 同一规则）。
+///
+/// 仅在需要冲突检测时计算，避免不检测冲突的命名策略重复访问文件系统。
+fn reserved_compare_keys(reserved: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    reserved
+        .iter()
+        .map(|path| output_compare_key(path))
+        .collect()
+}
+
+/// 路径是否可写（文件不存在且未被其他任务保留；保留判断按比较键，识别大小写/
+/// 分隔符/尾分隔/相对路径变体与符号链接）。
+fn output_path_available(path: &Path, reserved_keys: &HashSet<PathBuf>) -> bool {
+    !path.exists() && !reserved_keys.contains(&output_compare_key(path))
 }
 
 /// 按扩展名/词干拆分路径（保留末尾扩展名文本，无扩展名返回空串）。
@@ -682,15 +698,15 @@ fn split_file_name(path: &Path) -> (PathBuf, String, String) {
 }
 
 /// 冲突时用 `~N` 递增（3FUI `获取递增输出路径`；时间戳/递增数字/安全模式共用）。
-fn unique_with_tilde(path: PathBuf, reserved: &HashSet<PathBuf>, now: SystemTime) -> PathBuf {
-    if output_path_available(&path, reserved) {
+fn unique_with_tilde(path: PathBuf, reserved_keys: &HashSet<PathBuf>, now: SystemTime) -> PathBuf {
+    if output_path_available(&path, reserved_keys) {
         return path;
     }
     let (directory, stem, extension) = split_file_name(&path);
     let base = TILDE_SUFFIX_RE.replace(&stem, "").into_owned();
     for index in 1..=99_999u32 {
         let candidate = directory.join(format!("{base}~{index}{extension}"));
-        if output_path_available(&candidate, reserved) {
+        if output_path_available(&candidate, reserved_keys) {
             return candidate;
         }
     }
@@ -707,7 +723,7 @@ fn unique_with_tilde(path: PathBuf, reserved: &HashSet<PathBuf>, now: SystemTime
 fn unique_with_sequence(
     path: PathBuf,
     digits: usize,
-    reserved: &HashSet<PathBuf>,
+    reserved_keys: &HashSet<PathBuf>,
     now: SystemTime,
 ) -> PathBuf {
     let (directory, stem, extension) = split_file_name(&path);
@@ -727,7 +743,7 @@ fn unique_with_sequence(
             "{base_name}{serial:0width$}{extension}",
             width = width
         ));
-        if output_path_available(&candidate, reserved) {
+        if output_path_available(&candidate, reserved_keys) {
             return candidate;
         }
     }
@@ -1017,7 +1033,7 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-task09-{}-{tag}-{id}",
+            "ffmpegfreeui-rs-output-{}-{tag}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1295,6 +1311,24 @@ mod tests {
             compute_output_path_with_options(&preset, &input, &reserved, fixed_now(), true);
         assert_eq!(forced, dir.join("in~1.mkv"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_naming_reserved_uses_compare_key() {
+        let dir = temp_dir("reserved-compare");
+        let input = dir.join("in.mp4");
+        let mut preset = base_preset();
+        preset.output_container = "mp4".to_owned();
+        preset.auto_naming_option = AutoNamingOption::AppendIncrementNumber;
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut reserved = empty_reserved();
+        // 保留集合里的等价路径（经子目录 `..` 回到同一位置）也必须被识别为已占用，
+        // 否则同一输出会被分配两次（自动命名保留按比较键匹配）。
+        reserved.insert(sub.join("..").join("in~1.mp4"));
+        let path = compute_output_path(&preset, &input, &reserved, fixed_now());
+        assert_eq!(path, dir.join("in~2.mp4"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
+flate2 = { workspace = true }
 # 队列引擎命令/事件通道（纯 Rust，无 C 依赖）
 crossbeam-channel = { workspace = true }
 

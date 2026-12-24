@@ -7,7 +7,7 @@
 //!   "复制命令行粘贴到终端"），验证可执行、输出文件存在且可被 ffprobe 读取。
 //!   运行：`scripts/cargo.sh test -p ffmpegfreeui-rs-platform --test acceptance_roundtrip -- --ignored --nocapture`
 //!
-//! 这是独立验收测试（不改任何 owner 的源码），仅使用 core/platform 公开 API。
+//! 这是独立验收测试（仅使用 core/platform 公开 API，不改任何实现模块）。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,14 +17,14 @@ use ffmpegfreeui_rs_core::encoder::{
     audio_encoders, find_audio_encoder, find_video_encoder, normalize_extension,
     resolve_audio_private_id, video_encoders,
 };
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::preset::io::PresetIo;
 use ffmpegfreeui_rs_core::preset::normalize::normalize;
 use ffmpegfreeui_rs_core::preset::{
     AutoNamingOption, PresetV6, QualityControlMode, VideoEncoderType, builtin::builtin_presets,
 };
-use ffmpegfreeui_rs_platform::ffmpeg::{
-    FfmpegCapabilities, FfmpegPaths, PathSettings, resolve as resolve_ffmpeg,
-};
+use ffmpegfreeui_rs_core::settings::FfmpegVersionSettings;
+use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, resolve_feature};
 
 // ---------------------------------------------------------------------------
 // fixtures
@@ -287,12 +287,20 @@ impl Drop for TempWorkDir {
 
 fn resolve_programs() -> Option<FfmpegPaths> {
     let exe_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    match resolve_ffmpeg(&PathSettings::default(), &exe_dir) {
-        Ok(paths) => Some(paths),
-        Err(error) => {
-            eprintln!("[跳过] 未找到可用 ffmpeg：{error}");
-            None
-        }
+    let paths = resolve_feature(
+        &FfmpegVersionSettings::default(),
+        &exe_dir,
+        FfmpegFeature::PrimaryEncode,
+    );
+    if paths.ffmpeg.is_file() && paths.ffprobe.is_file() {
+        Some(paths)
+    } else {
+        eprintln!(
+            "[跳过] 未找到可用 ffmpeg/ffprobe：ffmpeg={} ffprobe={}",
+            paths.ffmpeg.display(),
+            paths.ffprobe.display()
+        );
+        None
     }
 }
 

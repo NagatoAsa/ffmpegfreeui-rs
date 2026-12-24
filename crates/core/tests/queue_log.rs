@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use ffmpegfreeui_rs_core::queue::diagnostics::{self, DiagnosticSession};
 use ffmpegfreeui_rs_core::queue::log::{
     ColorSpan, LineKind, LogBuffer, LogCategory, LogMode, TokenKind, classify_line,
     highlight_spans, is_error_output, is_warning_output,
@@ -371,6 +372,186 @@ fn classification_and_highlight_spans() {
     assert_non_overlapping(&spans);
 }
 
+/// 高亮长度守卫按 UTF-16 代码单元计数（对应上游 `String.Length`），
+/// 位置在错误整行判定之后、warning 整行判定之前。
+#[test]
+fn highlight_16k_boundary_utf16() {
+    const LIMIT: usize = 16 * 1024;
+
+    assert!(highlight_spans("").is_empty(), "空文本不应产生片段");
+
+    // 恰好 16K 个 ASCII 单元仍高亮；多一个单元则整行不再生成片段。
+    let prefix = "Input #0 ";
+    let exact_ascii = format!("{prefix}{}", "a".repeat(LIMIT - prefix.len()));
+    assert_eq!(exact_ascii.encode_utf16().count(), LIMIT);
+    assert!(has_span(
+        &highlight_spans(&exact_ascii),
+        &exact_ascii,
+        TokenKind::Input,
+        "Input"
+    ));
+    let over_ascii = format!("{exact_ascii}a");
+    assert_eq!(over_ascii.encode_utf16().count(), LIMIT + 1);
+    assert!(
+        highlight_spans(&over_ascii).is_empty(),
+        "超过 16 KiB 的 ASCII 行不应再生成高亮片段"
+    );
+
+    // 超长 warning 行在守卫之后判定，故无片段；超长错误行仍整行错误色（错误判定在前）。
+    let over_warning = format!("warning {}", "a".repeat(LIMIT));
+    assert!(highlight_spans(&over_warning).is_empty());
+    let over_error = format!("Error while decoding {}", "a".repeat(LIMIT));
+    assert_eq!(
+        highlight_spans(&over_error),
+        vec![ColorSpan {
+            start: 0,
+            len: over_error.len(),
+            kind: TokenKind::Error,
+        }]
+    );
+
+    // BMP 字符按 1 个 UTF-16 单元计：16K 个 CJK 单元仍高亮，多一个则不高亮。
+    let cjk_exact = format!("{prefix}{}", "中".repeat(LIMIT - prefix.len()));
+    assert_eq!(cjk_exact.encode_utf16().count(), LIMIT);
+    assert!(has_span(
+        &highlight_spans(&cjk_exact),
+        &cjk_exact,
+        TokenKind::Input,
+        "Input"
+    ));
+    let cjk_over = format!("{cjk_exact}中");
+    assert_eq!(cjk_over.encode_utf16().count(), LIMIT + 1);
+    assert!(highlight_spans(&cjk_over).is_empty());
+
+    // 非 BMP（emoji）按 2 个 UTF-16 单元计：8192 个 emoji 为 16384 单元仍高亮。
+    let emoji_prefix = "Input #0";
+    assert_eq!(emoji_prefix.encode_utf16().count(), 8);
+    let emoji_exact = format!("{emoji_prefix}{}", "😀".repeat((LIMIT - 8) / 2));
+    assert_eq!(emoji_exact.encode_utf16().count(), LIMIT);
+    assert!(has_span(
+        &highlight_spans(&emoji_exact),
+        &emoji_exact,
+        TokenKind::Input,
+        "Input"
+    ));
+    let emoji_over = format!("{emoji_exact}😀");
+    assert_eq!(emoji_over.encode_utf16().count(), LIMIT + 2);
+    assert!(highlight_spans(&emoji_over).is_empty());
+}
+
+/// 键名正则更新为 `^\s{2,}([A-Za-z0-9_.-][A-Za-z0-9_. -]*):`（无尾部 `\s*`）。
+#[test]
+fn highlight_key_name_regex_cases() {
+    let line = "  key: value";
+    assert!(has_span(
+        &highlight_spans(line),
+        line,
+        TokenKind::Key,
+        "key"
+    ));
+
+    // 冒号前空格属于键名捕获，不再被尾部 \s* 吃掉。
+    let line = "  key : value";
+    let spans = highlight_spans(line);
+    assert!(
+        has_span(&spans, line, TokenKind::Key, "key "),
+        "冒号前空格应包含在键名捕获中：{spans:?}"
+    );
+
+    // 首字符允许 . 和 -，后续允许空格、点、下划线、连字符与字母数字。
+    let line = "  .hidden: v";
+    assert!(has_span(
+        &highlight_spans(line),
+        line,
+        TokenKind::Key,
+        ".hidden"
+    ));
+    let line = "  a b: v";
+    assert!(has_span(
+        &highlight_spans(line),
+        line,
+        TokenKind::Key,
+        "a b"
+    ));
+    let line = "  a-b_c.d: v";
+    assert!(has_span(
+        &highlight_spans(line),
+        line,
+        TokenKind::Key,
+        "a-b_c.d"
+    ));
+
+    // 不足两个前导空白、或首字符不在允许集合内 → 不产生键名片段。
+    let line = " key: v";
+    assert!(!has_span(
+        &highlight_spans(line),
+        line,
+        TokenKind::Key,
+        "key"
+    ));
+    let line = "-bad: v";
+    assert!(
+        highlight_spans(line)
+            .iter()
+            .all(|span| span.kind != TokenKind::Key)
+    );
+    let line = "  /bad: v";
+    assert!(
+        highlight_spans(line)
+            .iter()
+            .all(|span| span.kind != TokenKind::Key)
+    );
+}
+
+/// 高亮片段始终按起始位置排序、互不重叠、位于字符边界且不越界；任意文本不 panic。
+#[test]
+fn highlight_spans_are_non_overlapping() {
+    let lines = [
+        "  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 30 fps",
+        "ffmpeg -hide_banner -i '输入 文件 😀.mkv' -c:v libx264 -crf 23 out.mp4",
+        "  Duration: 00:02:00.00, start: 0.000000, bitrate: 1000 kb/s",
+        "frame= 10 fps=25 time=00:00:01.00 speed=1x",
+        "Input #0, mov,mp4, from '😀 中文.mkv':",
+        "  key : value",
+        "[ffmpegfreeui-rs] 执行：ffmpeg -y",
+        "",
+        "😀😀😀",
+        "\u{0}😀\r\n\t -a --b=中文: 1x",
+    ];
+    for line in lines {
+        let spans = highlight_spans(line);
+        for pair in spans.windows(2) {
+            assert!(
+                pair[0].start <= pair[1].start,
+                "片段未按起始位置排序：{pair:?}"
+            );
+            assert!(pair[0].end() <= pair[1].start, "片段重叠：{pair:?}");
+        }
+        for span in &spans {
+            assert!(span.len > 0, "片段长度必须大于 0：{span:?}");
+            let end = span.start + span.len;
+            assert!(end <= line.len(), "片段越界：{span:?} / {line:?}");
+            assert!(
+                line.is_char_boundary(span.start),
+                "片段起点不在字符边界：{span:?}"
+            );
+            assert!(line.is_char_boundary(end), "片段终点不在字符边界：{span:?}");
+        }
+    }
+
+    // 密集片段（大量选项/数字）仍保持有序、不重叠，且覆盖长度不超过原文。
+    let dense = (0..500)
+        .map(|index| format!(" -opt{index} {index}"))
+        .collect::<String>();
+    let spans = highlight_spans(&dense);
+    assert!(spans.len() >= 500, "密集行应生成大量片段：{}", spans.len());
+    for pair in spans.windows(2) {
+        assert!(pair[0].end() <= pair[1].start);
+    }
+    let covered: usize = spans.iter().map(|span| span.len).sum();
+    assert!(covered <= dense.len());
+}
+
 /// 片段必须有序且互不重叠（UI 着色依赖该不变式）。
 fn assert_non_overlapping(spans: &[ColorSpan]) {
     for pair in spans.windows(2) {
@@ -379,4 +560,259 @@ fn assert_non_overlapping(spans: &[ColorSpan]) {
     for span in spans {
         assert!(span.len > 0, "片段长度必须大于 0：{span:?}");
     }
+}
+
+/// 日志层 `is_error_output` 委托诊断分类器；系统前缀四类错误行整行判错。
+#[test]
+fn error_classifier_delegates_to_diagnostics_and_system_error_lines() {
+    let lines = [
+        "Invalid argument",
+        "No space left on device",
+        "Error while decoding",
+        "Could not open file",
+        "Error while frobnicating",
+        "Input #0, mov,mp4, from 'Invalid argument.mp4':",
+        "  title : Cannot find color",
+        "[error] Invalid argument",
+        "[error] novel text",
+        "[warning] No space left on device",
+        "warning: deprecated pixel format",
+        "[info] Invalid argument",
+        "[ffmpegfreeui-rs] 任务开始",
+        "[ffmpegfreeui-rs] 阶段 编码 退出码 1",
+        "[ffmpegfreeui-rs] 处理建议：x",
+        "[ffmpegfreeui-rs] 关键日志：x",
+        "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长",
+        "everything is fine",
+        "",
+    ];
+    for line in lines {
+        assert_eq!(
+            is_error_output(line),
+            diagnostics::is_error_output(line),
+            "日志层必须委托诊断分类器：{line:?}"
+        );
+    }
+
+    for line in [
+        "Invalid argument",
+        "Error while decoding",
+        "Could not open file",
+        "Error while frobnicating",
+        "[error] Invalid argument",
+        "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长",
+        "[ffmpegfreeui-rs] 处理建议：x",
+        "[ffmpegfreeui-rs] 关键日志：x",
+        "[ffmpegfreeui-rs] 阶段 编码 退出码 1",
+    ] {
+        assert!(is_error_output(line), "应判错：{line:?}");
+    }
+    for line in [
+        "everything is fine",
+        "Input #0, mov,mp4, from 'Invalid argument.mp4':",
+        "Stream #0:0: Video: h264, yuv420p, Invalid argument",
+        "  title : Cannot find color",
+        "[error] novel text",
+        "[warning] No space left on device",
+        "warning: deprecated pixel format",
+        "[info] Invalid argument",
+        "[ffmpegfreeui-rs] 任务开始",
+        "[ffmpegfreeui-rs] 阶段 编码 完成",
+        "",
+        "   ",
+    ] {
+        assert!(!is_error_output(line), "不应判错：{line:?}");
+    }
+
+    // 系统错误行整行 Error 着色，不单独改按系统前缀着色。
+    for line in [
+        "[ffmpegfreeui-rs] 阶段 编码 退出码 1",
+        "[ffmpegfreeui-rs] 关键日志：Invalid argument",
+        "[ffmpegfreeui-rs] 处理建议：建议",
+        "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长",
+    ] {
+        assert_eq!(classify_line(line), LineKind::Error);
+        assert_eq!(
+            highlight_spans(line),
+            vec![ColorSpan {
+                start: 0,
+                len: line.len(),
+                kind: TokenKind::Error,
+            }]
+        );
+    }
+    assert_eq!(
+        classify_line("[ffmpegfreeui-rs] 任务开始"),
+        LineKind::System
+    );
+    assert!(has_span(
+        &highlight_spans("[ffmpegfreeui-rs] 任务开始"),
+        "[ffmpegfreeui-rs] 任务开始",
+        TokenKind::System,
+        "[ffmpegfreeui-rs]"
+    ));
+    assert_eq!(
+        classify_line("  title : Cannot find color"),
+        LineKind::Output
+    );
+}
+
+/// 引擎进程输出走权威分类入口：保留诊断结论，不再被无状态分类器二次改写。
+#[test]
+fn append_process_uses_authoritative_diagnostic_decision() {
+    let mut buffer = LogBuffer::with_throttle(100, Duration::ZERO);
+
+    // 诊断给出“非错误”时即使文本本身命中句式也保持 Output。
+    buffer.append_process("编码", "Invalid argument", false);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Output);
+    assert!(!entry.is_error);
+    assert!(is_error_output("Invalid argument"), "无状态分类仍会判错");
+
+    // 权威结论为错误时归为 Error。
+    buffer.append_process("编码", "Invalid argument", true);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+
+    // 系统前缀行：权威结论为 false 时保持 System，为 true 时为 Error。
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 处理建议：x", false);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::System);
+    assert!(!entry.is_error);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 处理建议：x", true);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 任务开始", false);
+    assert_eq!(buffer.latest().expect("日志").category, LogCategory::System);
+
+    // 普通输出、进度行与空文本。
+    buffer.append_process("编码", "普通输出", false);
+    assert_eq!(buffer.latest().expect("日志").category, LogCategory::Output);
+    buffer.append_process("编码", "frame= 1 fps=25 time=00:00:01.00 speed=1x", false);
+    let progress = buffer.latest().expect("日志").clone();
+    assert_eq!(progress.category, LogCategory::Progress);
+    assert!(!progress.is_error);
+    let len_before = buffer.len();
+    buffer.append_process("编码", "", true);
+    assert_eq!(buffer.len(), len_before, "空文本应被忽略");
+
+    // 进度行被显式判为错误时归为 Error（进度判定不覆盖错误结论）。
+    buffer.append_process("编码", "frame= 2 fps=25 time=00:00:02.00 speed=1x", true);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+
+    // 有状态延迟确认：Link 行单独看不是错误，但会话确认后必须按错误写入。
+    let mut session = DiagnosticSession::new();
+    assert!(session.accept(
+        "Impossible to convert between the formats supported by the filter 'a' and the filter 'b'"
+    ));
+    let link = "Link 'Parsed_scale_cuda_0' 1920x1080";
+    assert!(!diagnostics::is_error_output(link));
+    let link_is_error = session.accept(link);
+    assert!(link_is_error, "延迟合并后的 Link 行应为错误");
+    buffer.append_process("编码", link, link_is_error);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+}
+
+/// 旧入口：`append` 仍自动分类；`append_system` 的显式类别不得被误升级。
+#[test]
+fn legacy_append_auto_classifies_but_append_system_stays_explicit() {
+    let mut buffer = LogBuffer::with_throttle(100, Duration::ZERO);
+    buffer.append_system("编码", "[ffmpegfreeui-rs] 处理建议：x");
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::System);
+    assert!(!entry.is_error);
+
+    buffer.append("编码", "[ffmpegfreeui-rs] 处理建议：x", false);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+
+    buffer.append("编码", "Invalid argument", false);
+    let entry = buffer.latest().expect("日志").clone();
+    assert_eq!(entry.category, LogCategory::Error);
+    assert!(entry.is_error);
+}
+
+/// 仅错误模式随新分类：包含原始错误行与系统三条错误行，不含元数据/警告/进度/系统普通行。
+#[test]
+fn errors_only_and_system_error_lines_follow_new_classifier() {
+    let mut buffer = LogBuffer::with_throttle(100, Duration::ZERO);
+    buffer.append_process(
+        "编码",
+        "Input #0, mov,mp4, from 'Invalid argument.mp4':",
+        false,
+    );
+    buffer.append_process("编码", "Error while decoding", true);
+    buffer.append_process("编码", "[warning] Invalid argument", false);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 任务开始", false);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 阶段 编码 退出码 1", true);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 关键日志：Invalid argument", true);
+    buffer.append_process("编码", "[ffmpegfreeui-rs] 处理建议：建议", true);
+    buffer.append_process("编码", "frame= 1 fps=25 time=00:00:01.00 speed=1x", false);
+    buffer.append_process("编码", "普通输出", false);
+
+    let errors = buffer.snapshot(LogMode::ErrorsOnly);
+    let texts: Vec<&str> = errors
+        .entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Error while decoding",
+            "[ffmpegfreeui-rs] 阶段 编码 退出码 1",
+            "[ffmpegfreeui-rs] 关键日志：Invalid argument",
+            "[ffmpegfreeui-rs] 处理建议：建议",
+        ]
+    );
+    assert!(
+        errors
+            .entries
+            .iter()
+            .all(|entry| entry.is_error && entry.category == LogCategory::Error)
+    );
+    assert!(
+        !buffer
+            .text_for(LogMode::ErrorsOnly)
+            .contains("Invalid argument.mp4")
+    );
+    assert!(
+        !buffer
+            .text_for(LogMode::ErrorsOnly)
+            .contains("[warning] Invalid argument")
+    );
+}
+
+/// 权威入口保留进度节流、错误不节流与单行截断上限。
+#[test]
+fn append_process_preserves_throttle_and_truncation() {
+    let mut buffer = LogBuffer::with_throttle(100, Duration::from_millis(50));
+    buffer.append_process("编码", "frame= 1 fps=25 time=00:00:01.00 speed=1x", false);
+    buffer.append_process("编码", "frame= 2 fps=25 time=00:00:02.00 speed=1x", false);
+    assert_eq!(
+        buffer.snapshot(LogMode::Progress).entries.len(),
+        1,
+        "进度行仍受节流"
+    );
+    buffer.append_process("编码", "Error while decoding", true);
+    assert_eq!(
+        buffer.snapshot(LogMode::ErrorsOnly).entries.len(),
+        1,
+        "错误行不受进度节流"
+    );
+
+    let long = format!("Error while decoding {}", "中".repeat(16 * 1024 + 10));
+    buffer.append_process("编码", &long, true);
+    let latest = buffer.latest().expect("日志").clone();
+    assert_eq!(latest.text.chars().count(), 16 * 1024);
+    assert!(latest.text.ends_with('…'));
+    assert_eq!(latest.category, LogCategory::Error);
+    assert!(latest.is_error);
 }

@@ -877,6 +877,12 @@ impl FilePicker {
                             }
                         });
                     });
+                    crate::wheel::record_scroll_target(
+                        ui,
+                        &body_output,
+                        crate::wheel::TargetKind::Rows,
+                        theme.row_height,
+                    );
                     clear_selection = clicked.is_none()
                         && double_clicked.is_none()
                         && widgets::body_blank_primary_clicked(

@@ -16,6 +16,7 @@ use ffmpegfreeui_rs_core::preset::QualityControlMode;
 
 use crate::events::UiCommand;
 use crate::state::AppState;
+use crate::wheel;
 use crate::widgets;
 
 use super::inline_text::{self, NamedAccent, Piece};
@@ -75,21 +76,8 @@ const BITRATE_COLUMNS: [(&str, &str, f32); 4] = [
 ];
 /// 比特率输入框宽度（3FUI `MTB_*` 宽 120）。
 const BITRATE_INPUT_WIDTH: f32 = 120.0;
-/// 质量值滚轮一格的滚动点数（egui 平滑滚动总量守恒，一格约 50 点）。
-const QUALITY_WHEEL_STEP_POINTS: f32 = 50.0;
-/// 平滑滚动在逐帧拆分时的截断误差容差（单位：步长；约 0.1 点）。
-const QUALITY_WHEEL_STEP_EPSILON: f32 = 0.002;
 /// 质量值微调上限（质量参数为非负整数刻度）。
 const QUALITY_WHEEL_MAX: i64 = 10_000_000;
-/// 质量页滚动内容到滚动条槽之间的安全留白（逻辑像素）。
-const QUALITY_RIGHT_INSET: f32 = 16.0;
-/// 极窄视口下保证仍有可读内容宽度的最小阈值；不足时自动收缩右留白。
-const QUALITY_MIN_READABLE_WIDTH: f32 = 160.0;
-
-fn quality_right_inset(available_width: f32) -> f32 {
-    QUALITY_RIGHT_INSET.min((available_width - QUALITY_MIN_READABLE_WIDTH).max(0.0))
-}
-
 /// 控制方式 ⓘ 说明（新语义）：编码器 rc 支持与二次编码限制。
 const TOOLTIP_QUALITY_MODE: &str = "只有编码器支持对应的码率控制方式时，命令里才会出现相应质量参数。二次编码（TPE）仅支持 x264 / x265 / aom-av1，其他编码器请使用恒定质量类方式。";
 
@@ -291,48 +279,36 @@ fn stepped_quality_value(text: &str, steps: i64) -> Option<String> {
     Some(next.to_string())
 }
 
-/// 把累计滚动量换算为微调步数（正负对称，带平滑滚动的截断误差容差）。
-fn quality_wheel_steps(pending: f32) -> f32 {
-    let raw = pending / QUALITY_WHEEL_STEP_POINTS;
-    if raw >= 0.0 {
-        (raw + QUALITY_WHEEL_STEP_EPSILON).trunc()
-    } else {
-        (raw - QUALITY_WHEEL_STEP_EPSILON).trunc()
-    }
-}
-
-/// 质量值输入框滚轮微调（3FUI 6.6.8 质量值 tooltip 声明的交互）：
-/// 指针悬停在输入框上时，每 50 点滚动微调 ±1；只对整数文本生效，其余情况保留页面滚动。
+/// 质量值输入框滚轮微调（消费共享 `wheel` 原始快照）：
+/// - 指针悬停在整数值输入框上时调用 [`wheel::take_hover_notches`]：`Line` 一格 = 一步，
+///   `Point` 按悬停目标行高折算（质量值框所在页面目标取主题行高 42）；
+///   系统 `Disabled(0)`/按页/`Lines(n)` 策略下仍可微调，并抑制本帧与后续平滑尾帧的页面滚动；
+/// - 非整数/空值不消费滚轮，保留页面滚动，也不置脏；
+/// - 仅当值实际变化时返回 `true`（到达 0/上限仍消费本次滚轮，但不写回、不置脏）。
 fn quality_value_wheel(
     ui: &mut egui::Ui,
     response: &egui::Response,
     value: &mut String,
     id_salt: &str,
 ) -> bool {
-    if !response.hovered() {
+    let wheel_id = egui::Id::unique(("quality-wheel", id_salt));
+    if !response.hovered() || stepped_quality_value(value, 0).is_none() {
+        // 非整数/空值/未悬停：不登记消费者、不消费滚轮；清空陈旧余量避免下次悬停突跳。
+        wheel::clear_hover_notches(ui, wheel_id);
         return false;
     }
-    let delta = ui.input(|input| input.smooth_scroll_delta.y);
-    // 平滑滚动会把一格拆成多帧（尾部可能远小于 1 点），必须逐点累计，不能丢尾。
-    if delta == 0.0 || stepped_quality_value(value, 0).is_none() {
+    let notches = wheel::take_hover_notches(ui, wheel_id);
+    if notches.steps == 0 {
         return false;
     }
-    let key = egui::Id::unique(("quality-wheel", id_salt));
-    // 数字文本：吞掉本帧滚动，避免页面同时滚动；再累计到下一个整格。
-    ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-    let mut pending = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(0.0);
-    pending += delta;
-    let steps = quality_wheel_steps(pending);
-    if steps.abs() < 1.0 {
-        ui.data_mut(|data| data.insert_temp(key, pending));
-        return false;
-    }
-    let Some(next) = stepped_quality_value(value, steps as i64) else {
+    let Some(next) = stepped_quality_value(value, i64::from(notches.steps)) else {
         return false;
     };
+    if next == *value {
+        // 已到 0/上限：本次滚轮已由共享层消费（页面不滚），但值未变时不写回、不置脏。
+        return false;
+    }
     *value = next;
-    pending -= steps * QUALITY_WHEEL_STEP_POINTS;
-    ui.data_mut(|data| data.insert_temp(key, pending));
     true
 }
 
@@ -354,8 +330,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     widgets::page_scroll(ui, "param-quality", |ui| {
         let viewport = ui.available_size();
-        let inset = quality_right_inset(viewport.x);
-        let content_width = (viewport.x - inset).max(1.0);
+        // 内容占满滚动区可用宽；与滚动条的间距由全局 `bar_inner_margin` 统一提供。
+        let content_width = viewport.x.max(1.0);
         ui.allocate_ui_with_layout(
             egui::vec2(content_width, viewport.y.max(1.0)),
             egui::Layout::top_down(egui::Align::Min),
@@ -758,6 +734,7 @@ fn apply_pending_advanced_cursor(ctx: &egui::Context, editor_id: egui::Id) {
 mod tests {
     use super::*;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+    use ffmpegfreeui_rs_platform::input::WheelScrollLines;
 
     #[test]
     fn mode_index_matches_3fui_order() {
@@ -868,26 +845,21 @@ mod tests {
     }
 
     #[test]
-    fn quality_wheel_steps_tolerates_smoothing_rounding() {
-        assert_eq!(quality_wheel_steps(50.0), 1.0);
-        assert_eq!(quality_wheel_steps(49.999), 1.0);
-        assert_eq!(quality_wheel_steps(30.0), 0.0);
-        assert_eq!(quality_wheel_steps(-49.999), -1.0);
-        assert_eq!(quality_wheel_steps(120.0), 2.0);
-        assert_eq!(quality_wheel_steps(-120.0), -2.0);
-    }
-
-    #[test]
     fn stepped_quality_value_only_handles_integers() {
         assert_eq!(stepped_quality_value("23", 1).as_deref(), Some("24"));
         assert_eq!(stepped_quality_value("23", -1).as_deref(), Some("22"));
         assert_eq!(stepped_quality_value(" 28 ", 1).as_deref(), Some("29"));
         assert_eq!(stepped_quality_value("0", -1).as_deref(), Some("0"));
+        assert_eq!(stepped_quality_value("-3", -1).as_deref(), Some("0"));
         assert_eq!(stepped_quality_value("", 1), None);
         assert_eq!(stepped_quality_value("abc", 1), None);
         assert_eq!(stepped_quality_value("23.5", 1), None);
         assert_eq!(
             stepped_quality_value("9999999", 10).as_deref(),
+            Some("10000000")
+        );
+        assert_eq!(
+            stepped_quality_value("5", i64::MAX).as_deref(),
             Some("10000000")
         );
     }
@@ -969,88 +941,343 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quality_value_wheel_fine_tunes_with_hover() {
-        let mut state = AppState::new(
-            DataPaths::from_root(std::env::temp_dir().join("ffmpegfreeui-rs-quality-wheel-test")),
-            Settings::default(),
-        );
-        state.preset.video_quality_value = "23".to_owned();
-        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
-        let ctx = egui::Context::default();
-        // 第一帧：记录质量值输入框矩形。
-        let _probe = crate::layout_probe::enable();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1400.0, 1200.0),
-                )),
-                ..egui::RawInput::default()
-            },
-            |ui| render(&mut state, ui, &cmd_tx),
-        );
-        output.textures_delta.clear();
-        let rect = crate::layout_probe::take()
-            .into_iter()
-            .find(|record| {
-                record.kind == crate::layout_probe::KIND_TEXT_FIELD
-                    && record.label.contains("video-quality-value")
-            })
-            .map(|record| record.rect)
-            .expect("应记录质量值输入框");
-        // 指针移到输入框上并滚轮向上（+50 点 ≈ 一格）：值应 +1。
-        // 注意：无头输入每帧都要送 PointerMoved，否则指针位置丢失、hover 不成立。
-        let pointer = || vec![egui::Event::PointerMoved(rect.center())];
-        let wheel = |delta: f32| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 1200.0),
-            )),
-            events: {
-                let mut events = pointer();
-                events.push(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, delta),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                    modifiers: egui::Modifiers::default(),
-                });
-                events
-            },
+    fn quality_wheel_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 480.0))
+    }
+
+    fn quality_wheel_event(unit: egui::MouseWheelUnit, dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn quality_wheel_raw(screen: egui::Rect, ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            predicted_dt: 0.1,
             ..egui::RawInput::default()
         };
-        let idle = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 1200.0),
-            )),
-            events: pointer(),
-            ..egui::RawInput::default()
-        };
-        let mut raw = wheel(50.0);
-        for _ in 0..20 {
-            let mut output = ctx.run_ui(raw.clone(), |ui| render(&mut state, ui, &cmd_tx));
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport")
+            .native_pixels_per_point = Some(ppp);
+        raw
+    }
+
+    /// 无头质量页滚轮 harness：走真实 app 同源接线（`apply_wheel_raw_input`）驱动原始
+    /// `MouseWheelUnit::{Line,Point,Page}`；页面自身经 `page_scroll` 登记 `Page` 目标，
+    /// 因此 Point→notch 折算使用主题行高 42。
+    struct QualityWheelHarness {
+        ctx: egui::Context,
+        state: AppState,
+        cmd_tx: Sender<UiCommand>,
+        _cmd_rx: std::sync::mpsc::Receiver<UiCommand>,
+        screen: egui::Rect,
+        ppp: f32,
+        field_center: egui::Pos2,
+        scroll_id: egui::Id,
+    }
+
+    impl QualityWheelHarness {
+        fn new(value: &str, policy: WheelScrollLines, ppp: f32) -> Self {
+            let mut state = AppState::new(
+                DataPaths::from_root(
+                    std::env::temp_dir().join("ffmpegfreeui-rs-quality-wheel-test"),
+                ),
+                Settings::default(),
+            );
+            state.preset.video_quality_value = value.to_owned();
+            state.preset_modified = false;
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            let screen = quality_wheel_screen();
+            let mut raw = quality_wheel_raw(screen, ppp, Vec::new());
+            crate::app::apply_wheel_raw_input(&ctx, &mut raw, policy);
+            let probe = crate::layout_probe::enable();
+            let mut scroll_id = egui::Id::NULL;
+            let mut output = ctx.run_ui(raw, |ui| {
+                scroll_id = ui.make_persistent_id(egui::IdSalt::new("param-quality"));
+                render(&mut state, ui, &cmd_tx);
+            });
             output.textures_delta.clear();
-            raw = idle();
-            if state.preset.video_quality_value != "23" {
-                break;
+            let rect = crate::layout_probe::take()
+                .into_iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains("video-quality-value")
+                })
+                .map(|record| record.rect)
+                .expect("应记录质量值输入框");
+            drop(probe);
+            let mut harness = Self {
+                ctx,
+                state,
+                cmd_tx,
+                _cmd_rx: cmd_rx,
+                screen,
+                ppp,
+                field_center: rect.center(),
+                scroll_id,
+            };
+            // 预热一帧：首帧 page_scroll 已登记 Page 目标，本帧建立指针悬停并让目标生效。
+            let events = harness.pointer_events();
+            let _ = harness.tick(policy, events);
+            harness.state.preset_modified = false;
+            harness
+        }
+
+        fn pointer_events(&self) -> Vec<egui::Event> {
+            vec![egui::Event::PointerMoved(self.field_center)]
+        }
+
+        fn tick(&mut self, policy: WheelScrollLines, events: Vec<egui::Event>) -> f32 {
+            let mut raw = quality_wheel_raw(self.screen, self.ppp, events);
+            crate::app::apply_wheel_raw_input(&self.ctx, &mut raw, policy);
+            let ctx = self.ctx.clone();
+            let state = &mut self.state;
+            let cmd_tx = &self.cmd_tx;
+            let mut output = ctx.run_ui(raw, |ui| render(state, ui, cmd_tx));
+            output.textures_delta.clear();
+            egui::scroll_area::State::load(&self.ctx, self.scroll_id)
+                .map_or(0.0, |state| state.clamped_offset().y)
+        }
+
+        fn idle(&mut self, policy: WheelScrollLines) -> f32 {
+            let events = self.pointer_events();
+            self.tick(policy, events)
+        }
+
+        fn settle(&mut self, policy: WheelScrollLines, frames: usize) -> f32 {
+            let mut max_offset = 0.0_f32;
+            for _ in 0..frames {
+                max_offset = max_offset.max(self.idle(policy));
             }
+            max_offset
         }
+
+        fn wheel(&mut self, policy: WheelScrollLines, unit: egui::MouseWheelUnit, dy: f32) -> f32 {
+            let mut events = self.pointer_events();
+            events.push(quality_wheel_event(unit, dy));
+            self.tick(policy, events)
+        }
+
+        fn reset(&mut self, value: &str) {
+            self.state.preset.video_quality_value = value.to_owned();
+            self.state.preset_modified = false;
+        }
+
+        fn value(&self) -> &str {
+            &self.state.preset.video_quality_value
+        }
+
+        fn dirty(&self) -> bool {
+            self.state.preset_modified
+        }
+
+        fn smooth_delta(&self) -> f32 {
+            self.ctx.input(|input| input.smooth_scroll_delta.y)
+        }
+    }
+
+    #[test]
+    fn quality_wheel_line_one_notch_is_one_step() {
+        let mut h = QualityWheelHarness::new("23", WheelScrollLines::Unknown, 1.0);
+        assert!(!h.dirty(), "初始不应置脏");
+        // 真实鼠标一格（Line -1，鼠标向下）：第一帧即 23→22，不被吞掉也不多走。
+        // 页面在顶部，向下滚本会推动页面；此处同时验证微调消费了该手势。
+        let offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        assert_eq!(h.value(), "22", "Line 一格应在首帧即 -1");
+        assert!(h.dirty(), "值变化应置脏");
+        assert_eq!(offset, 0.0, "悬停整数微调时页面不应同时滚动");
+        assert_eq!(h.smooth_delta(), 0.0, "微调应消费本帧滚动增量");
+        // 平滑尾帧（无新滚轮事件）不二次步进、不滚页面。
+        let tail_offset = h.settle(WheelScrollLines::Unknown, 20);
+        assert_eq!(h.value(), "22", "平滑尾帧不应再次步进");
+        assert_eq!(tail_offset, 0.0, "平滑尾帧不应滚动页面");
+        // 连续三格向上恰好 +3，再一格向下 -1。
+        h.reset("23");
+        for _ in 0..3 {
+            let offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, 1.0);
+            assert_eq!(offset, 0.0, "连续微调时页面不应滚动");
+        }
+        assert_eq!(h.value(), "26", "连续 +3 格应恰好 +3");
+        assert_eq!(h.smooth_delta(), 0.0, "向上微调应消费本帧滚动增量");
+        let offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        assert_eq!(offset, 0.0, "反向（向下）微调时页面不应滚动");
+        assert_eq!(h.value(), "25", "反向 -1 格应恰好 -1");
+        // 高精度分数 Line：-0.4 + -0.6 只产生一次 -1，余量不丢。
+        // 向下手势本会推动页面，验证分数等待/补足期间都不滚页面。
+        h.reset("23");
+        h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -0.4);
+        assert_eq!(h.value(), "23", "不足一格不应步进");
+        assert!(!h.dirty(), "无值变化不应置脏");
+        let idle_offset = h.settle(WheelScrollLines::Unknown, 5);
+        assert_eq!(idle_offset, 0.0, "分数余量等待期间页面不应滚动");
+        h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -0.6);
+        assert_eq!(h.value(), "22", "-0.4-0.6 应恰好 -1（余量不丢）");
+        assert!(h.dirty(), "补足整格后应置脏");
+    }
+
+    #[test]
+    fn quality_wheel_point_uses_hover_line_height() {
+        // ppp=1.5：Page 滚动固定 40 设备像素（26.67 逻辑点），但质量值 Point 折算仍用主题行高 42。
+        let mut h = QualityWheelHarness::new("23", WheelScrollLines::Unknown, 1.5);
+        let line_height = crate::wheel::hover_line_height(&h.ctx, Some(h.field_center));
         assert_eq!(
-            state.preset.video_quality_value, "24",
-            "悬停质量值输入框滚轮向上应 +1 微调"
+            line_height, 42.0,
+            "质量值框悬停的 Page 目标行高应为主题行高 42（不随 40/ppp 变化）"
         );
-        assert!(state.preset_modified);
-        // 非整数内容不参与微调（保留页面滚动，输入值不变）。
-        state.preset.video_quality_value = "auto".to_owned();
-        let mut raw = wheel(-50.0);
-        for _ in 0..12 {
-            let mut output = ctx.run_ui(raw.clone(), |ui| render(&mut state, ui, &cmd_tx));
-            output.textures_delta.clear();
-            raw = idle();
+        // 一行高 42 点 = 一步（旧固定步长阈值不会在此步进）；向下手势同时验证抑制页面滚动。
+        let offset = h.wheel(
+            WheelScrollLines::Unknown,
+            egui::MouseWheelUnit::Point,
+            -42.0,
+        );
+        assert_eq!(h.value(), "22", "Point 一行高 42 点应 -1");
+        assert!(h.dirty(), "值变化应置脏");
+        assert_eq!(offset, 0.0, "悬停整数微调时页面不应滚动");
+        assert_eq!(h.smooth_delta(), 0.0, "微调应消费本帧滚动增量");
+        // 两行高 84 点 = 两步（向下）。
+        h.reset("23");
+        let offset = h.wheel(
+            WheelScrollLines::Unknown,
+            egui::MouseWheelUnit::Point,
+            -84.0,
+        );
+        assert_eq!(h.value(), "21", "Point 两行高应 -2");
+        assert_eq!(offset, 0.0, "两行高微调时页面不应滚动");
+        // 小于一行高不变且保留余量；跨帧补足 30+12=42 后恰好 -1。
+        h.reset("23");
+        let offset = h.wheel(
+            WheelScrollLines::Unknown,
+            egui::MouseWheelUnit::Point,
+            -30.0,
+        );
+        assert_eq!(h.value(), "23", "不足一行高不应步进");
+        assert!(!h.dirty(), "无值变化不应置脏");
+        assert_eq!(offset, 0.0, "不足一行高仍应抑制页面滚动（手势被消费）");
+        h.wheel(
+            WheelScrollLines::Unknown,
+            egui::MouseWheelUnit::Point,
+            -12.0,
+        );
+        assert_eq!(h.value(), "22", "-30-12 点应恰好 -1（余量不丢）");
+        let tail_offset = h.settle(WheelScrollLines::Unknown, 10);
+        assert_eq!(h.value(), "22", "Point 平滑尾帧不应再次步进");
+        assert_eq!(tail_offset, 0.0, "Point 平滑尾帧不应滚动页面");
+    }
+
+    #[test]
+    fn quality_wheel_still_adjusts_when_disabled_or_page() {
+        for policy in [
+            WheelScrollLines::Disabled,
+            WheelScrollLines::Page,
+            WheelScrollLines::Lines(3),
+        ] {
+            let mut h = QualityWheelHarness::new("23", policy, 1.0);
+            // 向下手势在页面顶部本会滚动页面；Page 目标在严格原版下系统 0/按页均仍保留滚动，
+            // 因此这里同时锁定“质量值优先微调并消费手势”。
+            let offset = h.wheel(policy, egui::MouseWheelUnit::Line, -1.0);
+            assert_eq!(h.value(), "22", "policy={policy:?}: 一格应 -1");
+            assert!(h.dirty(), "policy={policy:?}: 应置脏");
+            assert_eq!(offset, 0.0, "policy={policy:?}: 悬停整数微调应抑制页面滚动");
+            assert_eq!(
+                h.smooth_delta(),
+                0.0,
+                "policy={policy:?}: 微调应消费本帧滚动增量"
+            );
+            let tail_offset = h.settle(policy, 20);
+            assert_eq!(h.value(), "22", "policy={policy:?}: 平滑尾帧不重复步进");
+            assert_eq!(tail_offset, 0.0, "policy={policy:?}: 平滑尾帧不应滚动页面");
+            let offset = h.wheel(policy, egui::MouseWheelUnit::Line, 1.0);
+            assert_eq!(h.value(), "23", "policy={policy:?}: 反向一格应 +1");
+            assert_eq!(offset, 0.0, "policy={policy:?}: 反向微调不应滚回页面");
         }
-        assert_eq!(state.preset.video_quality_value, "auto");
+    }
+
+    #[test]
+    fn quality_wheel_consumes_smooth_tail() {
+        // 整数悬停：Line 向下（-1）一格转 40/ppp Point 并由 egui 平滑拆成多帧尾；
+        // 页面在顶部，向下的手势本会滚页面；事件帧应微调 -1 并消费全部平滑尾帧。
+        let mut h = QualityWheelHarness::new("23", WheelScrollLines::Unknown, 1.0);
+        let event_offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        assert_eq!(h.value(), "22");
+        assert_eq!(event_offset, 0.0, "事件帧不应滚动页面");
+        assert_eq!(h.smooth_delta(), 0.0, "事件帧应清零滚动增量");
+        for frame in 1..=30 {
+            let offset = h.idle(WheelScrollLines::Unknown);
+            assert_eq!(offset, 0.0, "第 {frame} 个平滑尾帧不应滚动页面");
+            assert_eq!(h.value(), "22", "第 {frame} 个平滑尾帧不应再次步进");
+            assert_eq!(h.smooth_delta(), 0.0, "第 {frame} 个平滑尾帧应被消费");
+        }
+        // 对照：同样的手势在非整数文本上不消费，页面确实会滚动（证明尾帧抑制有效）。
+        let mut control = QualityWheelHarness::new("auto", WheelScrollLines::Unknown, 1.0);
+        let event_offset =
+            control.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        let tail_offset = control.settle(WheelScrollLines::Unknown, 30);
+        assert!(
+            event_offset > 0.0 || tail_offset > 0.0,
+            "非整数悬停时同一手势应推动页面滚动"
+        );
+        assert_eq!(control.value(), "auto");
+        assert!(!control.dirty());
+    }
+
+    #[test]
+    fn quality_wheel_non_integer_does_not_consume_or_dirty() {
+        for value in ["auto", "1.5", "", "abc"] {
+            let mut h = QualityWheelHarness::new(value, WheelScrollLines::Unknown, 1.0);
+            // 向下手势（-1）：若不消费会推动页面滚动（页面在顶部）。
+            let event_offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+            assert_eq!(h.value(), value, "value={value:?}: 值不应变化");
+            assert!(!h.dirty(), "value={value:?}: 不应置脏");
+            let tail_offset = h.settle(WheelScrollLines::Unknown, 20);
+            assert!(
+                event_offset > 0.0 || tail_offset > 0.0,
+                "value={value:?}: 不消费滚轮时页面应正常滚动"
+            );
+            assert_eq!(h.value(), value, "value={value:?}: 尾帧后值仍不变");
+            assert!(!h.dirty(), "value={value:?}: 尾帧后仍不置脏");
+        }
+    }
+
+    #[test]
+    fn quality_wheel_boundaries_consume_without_dirtying() {
+        // 上限处向上：值不变、不置脏，但仍消费本次滚轮（页面不滚）。
+        let mut h = QualityWheelHarness::new("10000000", WheelScrollLines::Unknown, 1.0);
+        let offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, 1.0);
+        assert_eq!(h.value(), "10000000", "上限处值应保持不变");
+        assert!(!h.dirty(), "上限处值不变不应置脏");
+        assert_eq!(offset, 0.0, "上限处页面不应滚动");
+        assert_eq!(h.smooth_delta(), 0.0, "上限处仍应消费本次滚轮");
+        let tail_offset = h.settle(WheelScrollLines::Unknown, 20);
+        assert_eq!(tail_offset, 0.0, "上限处平滑尾帧不应滚动页面");
+        assert_eq!(h.value(), "10000000", "上限处平滑尾帧不应改变值");
+        // 0 处向下：值不变、不置脏，仍消费。
+        let mut h = QualityWheelHarness::new("0", WheelScrollLines::Unknown, 1.0);
+        let offset = h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        assert_eq!(h.value(), "0", "0 处向下应保持 0");
+        assert!(!h.dirty(), "0 处值不变不应置脏");
+        assert_eq!(offset, 0.0, "0 处仍应消费本次滚轮，页面不滚动");
+        assert_eq!(h.smooth_delta(), 0.0, "0 处应消费本帧滚动增量");
+        // 负整数：按 clamp 到 0，值变化才置脏。
+        let mut h = QualityWheelHarness::new("-3", WheelScrollLines::Unknown, 1.0);
+        h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Line, -1.0);
+        assert_eq!(h.value(), "0", "负整数步进应按 clamp 到 0");
+        assert!(h.dirty(), "值变化应置脏");
+    }
+
+    #[test]
+    fn quality_wheel_page_unit_does_not_step() {
+        let mut h = QualityWheelHarness::new("23", WheelScrollLines::Unknown, 1.0);
+        h.wheel(WheelScrollLines::Unknown, egui::MouseWheelUnit::Page, 1.0);
+        assert_eq!(h.value(), "23", "Page 单位事件不应产生微调步数");
+        assert!(!h.dirty(), "Page 单位事件不应置脏");
     }
 
     /// 收集一帧中所有文本形状的文本（结构断言用）。
@@ -1490,6 +1717,9 @@ mod tests {
         height: f32,
     ) -> egui::FullOutput {
         use crate::state::{Page, ParamPage};
+        // 关闭滚动条入场动画，确保测量到完整的全局内容间距（动画中途会按比例临时收缩间距）。
+        let mut theme = theme;
+        theme.animations = false;
         let mut state = AppState::new(
             DataPaths::from_root(std::env::temp_dir().join(format!(
                 "ffmpegfreeui-rs-quality-shell-{}-{width}-{height}-{}",
@@ -1592,11 +1822,13 @@ mod tests {
         out
     }
 
-    /// 回归（用户追加）：质量页滚动内容与右侧滚动条槽之间保留稳定的 16px 安全区；
+    /// 回归（用户追加）：质量页滚动内容与右侧滚动条槽之间使用全局统一的内容间距
+    /// （`theme::SCROLLBAR_CONTENT_MARGIN`），不再由页面额外加右留白；
     /// 最小窗口及更窄窗口不得横向越界/裁切，长参数编辑器随可用宽度收缩。
     #[test]
-    fn quality_content_keeps_right_gutter_before_scrollbar_slot() {
+    fn quality_content_keeps_uniform_scrollbar_gap() {
         for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let reserve = theme.scrollbar_width + crate::theme::SCROLLBAR_CONTENT_MARGIN;
             for (width, height) in [(1200.0_f32, 700.0_f32), (1184.0, 661.0), (850.0, 600.0)] {
                 let output = render_quality_shell(theme, width, height);
                 let geometry = quality_right_geometry(&output, &theme, width);
@@ -1613,26 +1845,22 @@ mod tests {
                 );
                 let gap = scrollbar_left - geometry.content_right;
                 assert!(
-                    gap >= QUALITY_RIGHT_INSET - 1.0,
-                    "质量页内容右缘 {} 应与滚动条槽左缘 {} 保持约 {QUALITY_RIGHT_INSET}px 间距（{width}×{height} light={}，实际 {gap:.2}）",
+                    gap >= crate::theme::SCROLLBAR_CONTENT_MARGIN - 1.0,
+                    "质量页内容右缘 {} 与滚动条槽左缘 {} 的间距不得小于全局内容间距 {:?}（{width}×{height} light={}，实际 {gap:.2}）",
                     geometry.content_right,
                     scrollbar_left,
+                    crate::theme::SCROLLBAR_CONTENT_MARGIN,
                     theme.is_light()
                 );
-                // 内容还必须留在实际面板右界减安全区内（20px 外框；滚动条槽由
-                // egui 的可用视口宽另行扣除）。
+                // 内容还必须留在面板右界减滚动槽总占宽内（20px 外框；滚动条槽由
+                // egui 按 `bar_width + bar_inner_margin` 另行扣除）。
                 assert!(
-                    geometry.content_right <= width - 20.0 - QUALITY_RIGHT_INSET + 1.0,
-                    "质量页内容越出右安全区（{width}×{height} light={}）：{}",
+                    geometry.content_right <= width - 20.0 - reserve + 1.0,
+                    "质量页内容越出右安全区（{width}×{height} light={}）：{}（上限 {:.2}）",
                     theme.is_light(),
-                    geometry.content_right
+                    geometry.content_right,
+                    width - 20.0 - reserve
                 );
-                assert_eq!(
-                    quality_right_inset(160.0),
-                    0.0,
-                    "极窄视口应回退 0 右留白，避免挤坏控件"
-                );
-                assert_eq!(quality_right_inset(400.0), QUALITY_RIGHT_INSET);
             }
         }
     }

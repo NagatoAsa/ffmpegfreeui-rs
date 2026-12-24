@@ -875,14 +875,24 @@ mod tests {
         assert_eq!(preset.preset_note, "全量干净预设");
         assert_eq!(preset.video_encoder_codec, "libx265");
         assert_eq!(preset.audio_encoder_id, "aac");
-        // 全量 fixture 写出全部 187 个持久化字段（3FUI 行为：所有字段都写）
+        // 全量 fixture 写出全部 189 个持久化字段（3FUI 行为：所有字段都写）
         let value: Value = serde_json::from_str(full.strip_prefix('\u{feff}').unwrap_or(full))
             .expect("全量 fixture 是合法 JSON");
         let object = value.as_object().expect("JSON 对象");
-        assert_eq!(object.len(), 187, "全量 fixture 应包含 187 个持久化字段");
+        assert_eq!(object.len(), 189, "全量 fixture 应包含 189 个持久化字段");
+        assert_eq!(
+            object.get("视频参数_分段分钟"),
+            Some(&serde_json::json!(0)),
+            "全量 fixture 应包含分段分钟默认值 0"
+        );
+        assert_eq!(
+            object.get("视频参数_分段最低分钟"),
+            Some(&serde_json::json!(0)),
+            "全量 fixture 应包含分段最低分钟默认值 0"
+        );
         let exported = PresetIo::to_json_pretty(&preset);
         let value: Value = serde_json::from_str(&exported).expect("导出 JSON");
-        assert_eq!(value.as_object().expect("对象").len(), 187);
+        assert_eq!(value.as_object().expect("对象").len(), 189);
     }
 
     /// 旧预设的 `附加_3FUI` 成员名可导入为兼容后缀策略；导出统一使用新成员名。

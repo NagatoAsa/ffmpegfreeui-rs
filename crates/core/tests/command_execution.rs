@@ -299,6 +299,33 @@ fn duration_of(probe: &serde_json::Value) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn video_frame_count(ffprobe: &Path, file: &Path) -> u64 {
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+        ])
+        .arg(file)
+        .output()
+        .expect("执行 ffprobe 数帧");
+    assert!(
+        output.status.success(),
+        "ffprobe 数帧失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .expect("解析帧数")
+}
+
 fn first_stream(probe: &serde_json::Value, kind: &str) -> serde_json::Value {
     probe
         .get("streams")
@@ -385,6 +412,116 @@ fn exec_cut_both_ends_uses_input_seek() {
     assert!(
         (duration - 1.0).abs() < 0.25,
         "掐头去尾后时长应约 1 秒，实际 {duration}"
+    );
+}
+
+#[test]
+fn exec_clip_bare_seconds_and_mm_ss() {
+    let Some((ffmpeg, ffprobe)) = require_video_tools() else {
+        return;
+    };
+    let dir = TempDir::new("clip-time-semantics");
+    let input = prepare_input(&ffmpeg, dir.path(), "input.mkv", 1);
+    for (method, tag, start, end) in [
+        (EditMethod::CutBothEnds, "cut-bare", "0.5", "1.5"),
+        (EditMethod::CutBothEnds, "cut-clock", "0:01", "0:02"),
+        (EditMethod::TrimFilter, "trim-bare", "0.5", "1.5"),
+        (EditMethod::TrimFilter, "trim-clock", "0:01", "0:02"),
+    ] {
+        let output = dir.path().join(format!("{tag}.mkv"));
+        let mut preset = base_preset();
+        preset.clip_method = method;
+        preset.clip_start = start.to_owned();
+        preset.clip_end = end.to_owned();
+        let plan = generate_plan(&preset, &input, &output, Some(2.0), "");
+        run_plan(&plan);
+        let probe = probe_json(&ffprobe, &output);
+        let duration = duration_of(&probe);
+        assert!(
+            (duration - 1.0).abs() < 0.25,
+            "{tag}: 新时间语义裁剪后时长应约 1 秒，实际 {duration}"
+        );
+    }
+}
+
+#[test]
+fn exec_clip_end_clamped_to_duration() {
+    let Some((ffmpeg, ffprobe)) = require_video_tools() else {
+        return;
+    };
+    let dir = TempDir::new("clip-clamp");
+    let input = prepare_input(&ffmpeg, dir.path(), "input.mkv", 1);
+    let output = dir.path().join("clamped.mkv");
+    let mut preset = base_preset();
+    preset.clip_method = EditMethod::CutBothEnds;
+    preset.clip_start = "0.5".to_owned();
+    preset.clip_end = "5".to_owned();
+    let plan = generate_plan(&preset, &input, &output, Some(2.0), "");
+    assert_eq!(plan.len(), 1);
+    assert!(
+        plan.stages[0].display.contains("-t 1.5"),
+        "出点应按媒体总时长封顶：{}",
+        plan.stages[0].display
+    );
+    run_plan(&plan);
+    let probe = probe_json(&ffprobe, &output);
+    let duration = duration_of(&probe);
+    assert!(
+        (duration - 1.5).abs() < 0.25,
+        "封顶后时长应约 1.5 秒，实际 {duration}"
+    );
+}
+
+#[test]
+fn exec_remove_middle_keeps_frame_at_end() {
+    let Some((ffmpeg, ffprobe)) = require_video_tools() else {
+        return;
+    };
+    let dir = TempDir::new("remove-middle");
+    let input = prepare_input(&ffmpeg, dir.path(), "input.mkv", 1);
+    let input_frames = video_frame_count(&ffprobe, &input);
+    assert_eq!(input_frames, 50, "testsrc2 2 秒 25fps 输入应有 50 帧");
+    let output = dir.path().join("removed.mkv");
+    let mut preset = base_preset();
+    preset.clip_method = EditMethod::RemoveMiddle;
+    preset.clip_start = "0.48".to_owned();
+    preset.clip_end = "0.52".to_owned();
+    let plan = generate_plan(&preset, &input, &output, Some(2.0), "");
+    run_plan(&plan);
+    let output_frames = video_frame_count(&ffprobe, &output);
+    assert_eq!(
+        output_frames,
+        input_frames - 1,
+        "剔除中间左闭右开应仅剔除 1 帧（旧 not(between) 会剔除 2 帧）"
+    );
+}
+
+#[test]
+fn exec_precise_seek_uses_seconds_for_decode_back() {
+    let Some((ffmpeg, ffprobe)) = require_video_tools() else {
+        return;
+    };
+    let dir = TempDir::new("precise-seek");
+    let input = prepare_input(&ffmpeg, dir.path(), "input.mkv", 1);
+    let output = dir.path().join("precise.mkv");
+    let mut preset = base_preset();
+    preset.clip_method = EditMethod::PreciseSeek;
+    preset.clip_start = "0:01".to_owned();
+    preset.clip_decode_seconds = "0.5".to_owned();
+    preset.clip_end = "0:02".to_owned();
+    let plan = generate_plan(&preset, &input, &output, Some(2.0), "");
+    assert_eq!(plan.len(), 1);
+    assert!(
+        plan.stages[0].display.contains("-ss 0.5 -to 1.5"),
+        "空降精剪输出前参数错误：{}",
+        plan.stages[0].display
+    );
+    run_plan(&plan);
+    let probe = probe_json(&ffprobe, &output);
+    let duration = duration_of(&probe);
+    assert!(
+        (duration - 1.0).abs() < 0.25,
+        "空降精剪后时长应约 1 秒，实际 {duration}"
     );
 }
 

@@ -18,9 +18,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::command::output::local_utc_offset_seconds;
+use crate::ffmpeg::FfmpegFeature;
 
 /// 设置文件 schema 版本（自有 schema，与 3FUI 设置不同）。
-pub const SETTINGS_VERSION: u32 = 1;
+///
+/// v2（v0.11.0）：新增 `ffmpeg_versions`（FFmpeg 自定义目录与按功能分配）与
+/// `queue.self_recovery_enabled`；旧 `paths` 字段被忽略、不迁移（v0.11.0 已移除）。
+pub const SETTINGS_VERSION: u32 = 2;
 /// 设置文件名（位于数据目录根）。
 pub const SETTINGS_FILE_NAME: &str = "Settings.json";
 /// 预设子目录名（与 3FUI 的 `Preset_v6` 目录兼容）。
@@ -163,41 +167,214 @@ impl Default for UiSettings {
     }
 }
 
-/// 路径设置（空字符串表示自动探测）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PathSettings {
-    /// ffmpeg 可执行文件（留空则按「程序目录 → PATH → 常见路径」探测）。
-    pub ffmpeg: String,
-    /// ffprobe 可执行文件（留空则取 ffmpeg 同目录/自动探测）。
-    pub ffprobe: String,
-    /// ffplay 可执行文件（留空则自动探测）。
-    pub ffplay: String,
-    /// 工作目录（空 = 不指定；提交任务的子进程继承程序当前目录）。
-    ///
-    /// 3FUI `功能/设置_v6.vb:71-74 获取有效工作目录()` 把该值作为 ffmpeg/ffprobe/ffplay
-    /// 子进程的 `WorkingDirectory`；目录不存在或留空时返回空串（不指定，由系统继承），
-    /// **不是“输入文件所在目录”**。
-    pub work_dir: String,
+/// 容错读取 `ffmpeg_versions.custom_dirs`：缺失/null/非数组 → 空；数组中的非字符串项
+/// 与空/仅空白项跳过；保持原顺序与原值（不检查存在性、不绝对化、不去重）。
+fn deserialize_custom_dirs<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(tolerant_custom_dirs(&value))
 }
 
-impl PathSettings {
-    /// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay，保留工作目录。
+/// 从 JSON 值容错提取自定义目录列表（见 [`deserialize_custom_dirs`]）。
+fn tolerant_custom_dirs(value: &serde_json::Value) -> Vec<String> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|dir| !dir.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 容错读取 `ffmpeg_versions.feature_assignments`：缺失/null/非对象 → 空；非字符串值
+/// 跳过；键原样保留（未知键不参与解析但保留；已知键空白值视为未分配）。
+fn deserialize_feature_assignments<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(tolerant_feature_assignments(&value))
+}
+
+/// 从 JSON 值容错提取功能分配表（见 [`deserialize_feature_assignments`]）。
+fn tolerant_feature_assignments(value: &serde_json::Value) -> BTreeMap<String, String> {
+    let Some(object) = value.as_object() else {
+        return BTreeMap::new();
+    };
+    object
+        .iter()
+        .filter_map(|(key, value)| value.as_str().map(|dir| (key.clone(), dir.to_owned())))
+        .collect()
+}
+
+/// 容错读取整个 `ffmpeg_versions`：缺失走默认；null/非对象 → 默认空设置；
+/// 对象内字段由各自的容错反序列化处理，不因一个坏字段让整份 `Settings.json` 回退默认。
+fn deserialize_ffmpeg_version_settings<'de, D>(
+    deserializer: D,
+) -> Result<FfmpegVersionSettings, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Object(_) => {
+            Ok(serde_json::from_value::<FfmpegVersionSettings>(value).unwrap_or_default())
+        }
+        _ => Ok(FfmpegVersionSettings::default()),
+    }
+}
+
+/// FFmpeg 版本管理设置：自定义目录与 8 个功能分配。
+///
+/// 纯数据模型：目录路径的扫描/存在性/规范化由平台层完成；这里只保存用户配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FfmpegVersionSettings {
+    /// 用户登记的自定义目录（顺序即 UI 自定义组顺序；每项为规范化后的绝对路径字符串）。
+    #[serde(default, deserialize_with = "deserialize_custom_dirs")]
+    pub custom_dirs: Vec<String>,
+    /// 功能 → 目录。键为功能稳定 id；值为规范化目录字符串。
     ///
-    /// 3FUI 没有合并的“恢复自动探测”按钮，但它把进程路径与工作目录作为两个独立设置；
-    /// 清路径不应连带清空工作目录。
-    pub fn reset_program_paths(&mut self) {
-        self.ffmpeg.clear();
-        self.ffprobe.clear();
-        self.ffplay.clear();
+    /// 使用 String 键而不是枚举键：未知键保留并忽略（与上游 Dictionary(Of String,String) 一致，
+    /// 且不会因手工编辑/未来新增功能导致整份 Settings.json 解析失败）。
+    #[serde(default, deserialize_with = "deserialize_feature_assignments")]
+    pub feature_assignments: BTreeMap<String, String>,
+}
+
+/// 去掉末尾分隔符并保留根目录；Windows 额外统一分隔符并忽略 ASCII 大小写。
+///
+/// 用于自定义目录与功能分配目录的“同一目录”判定；`windows` 显式传入便于测试两套规则。
+fn dir_compare_key(dir: &str, windows: bool) -> String {
+    let trimmed = dir.trim();
+    let mut key = if windows {
+        trimmed.replace('/', "\\")
+    } else {
+        trimmed.to_owned()
+    };
+    let separator = if windows { '\\' } else { '/' };
+    let stripped = key.trim_end_matches(separator).to_owned();
+    key = if stripped.is_empty() && !key.is_empty() {
+        // 仅由分隔符组成（如 `/`）：归一为根目录，避免根目录与空串混淆。
+        separator.to_string()
+    } else {
+        stripped
+    };
+    if windows {
+        key.make_ascii_lowercase();
+    }
+    key
+}
+
+/// 按当前平台的路径相等规则比较两个目录字符串。
+fn paths_equal_for_platform(a: &str, b: &str) -> bool {
+    dir_compare_key(a, cfg!(windows)) == dir_compare_key(b, cfg!(windows))
+}
+
+impl FfmpegVersionSettings {
+    /// 仅查该功能显式绑定的目录（无回退）；空/仅空白视为未分配。
+    pub fn assigned_dir(&self, feature: FfmpegFeature) -> Option<&str> {
+        self.feature_assignments
+            .get(feature.id())
+            .map(|dir| dir.trim())
+            .filter(|dir| !dir.is_empty())
     }
 
-    /// 三个可执行文件路径是否都已留空（自动探测）。
-    #[must_use]
-    pub fn program_paths_are_empty(&self) -> bool {
-        self.ffmpeg.trim().is_empty()
-            && self.ffprobe.trim().is_empty()
-            && self.ffplay.trim().is_empty()
+    /// 显式绑定；否则非主要编码功能回退主要编码任务绑定；否则 `None`。
+    pub fn assigned_dir_with_fallback(&self, feature: FfmpegFeature) -> Option<&str> {
+        self.assigned_dir(feature).or_else(|| {
+            if feature == FfmpegFeature::PrimaryEncode {
+                None
+            } else {
+                self.assigned_dir(FfmpegFeature::PrimaryEncode)
+            }
+        })
+    }
+
+    /// 设置/解除某功能的目录绑定；`None` 或空白删除该功能键；不校验目录/组件存在性。
+    pub fn set_feature_dir(&mut self, feature: FfmpegFeature, dir: Option<&str>) {
+        let key = feature.id();
+        match dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+            Some(dir) => {
+                self.feature_assignments
+                    .insert(key.to_owned(), dir.to_owned());
+            }
+            None => {
+                self.feature_assignments.remove(key);
+            }
+        }
+    }
+
+    /// 登记自定义目录：空白忽略；按平台路径相等规则去重后追加；不改功能分配。
+    pub fn add_custom_dir(&mut self, dir: &str) {
+        let dir = dir.trim();
+        if dir.is_empty()
+            || self
+                .custom_dirs
+                .iter()
+                .any(|existing| paths_equal_for_platform(existing, dir))
+        {
+            return;
+        }
+        self.custom_dirs.push(dir.to_owned());
+    }
+
+    /// 移除自定义目录：同时删除所有指向该目录的功能分配；不操作磁盘文件。
+    pub fn remove_custom_dir(&mut self, dir: &str) {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return;
+        }
+        self.custom_dirs
+            .retain(|existing| !paths_equal_for_platform(existing, dir));
+        self.feature_assignments
+            .retain(|_, value| !paths_equal_for_platform(value, dir));
+    }
+
+    /// 以传入顺序为前缀重排自定义目录，追加既有列表中未出现项；
+    /// 规范化/去重后与原顺序不同返回 `true` 并替换，否则返回 `false`。
+    pub fn set_custom_order(&mut self, order: &[String]) -> bool {
+        let mut next: Vec<String> = Vec::with_capacity(self.custom_dirs.len().max(order.len()));
+        let push_unique = |list: &mut Vec<String>, candidate: &str| {
+            let candidate = candidate.trim();
+            if candidate.is_empty()
+                || list
+                    .iter()
+                    .any(|existing| paths_equal_for_platform(existing, candidate))
+            {
+                return;
+            }
+            list.push(candidate.to_owned());
+        };
+        for dir in order {
+            push_unique(&mut next, dir);
+        }
+        for dir in &self.custom_dirs {
+            push_unique(&mut next, dir);
+        }
+        if next == self.custom_dirs {
+            false
+        } else {
+            self.custom_dirs = next;
+            true
+        }
+    }
+
+    /// 删除所有显式绑定到该目录的功能；返回是否有变化（不删除自定义目录本身）。
+    pub fn reset_dir_features(&mut self, dir: &str) -> bool {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return false;
+        }
+        let before = self.feature_assignments.len();
+        self.feature_assignments
+            .retain(|_, value| !paths_equal_for_platform(value, dir));
+        self.feature_assignments.len() != before
     }
 }
 
@@ -237,6 +414,10 @@ pub struct QueueSettings {
     /// `Form_v6_设置_性能调度.Designer.vb:243`）：逗号分隔的 CPU 序号（如 `0,2,4`），
     /// 空串 = 不限制。3FUI 通过 `Process.ProcessorAffinity` 应用，并注明「仅对新任务生效」。
     pub processor_affinity: String,
+    /// 是否启用编码队列自恢复（3FUI `启用编码队列自恢复`，默认开启）。
+    ///
+    /// 关闭时由引擎停止写入并删除队列缓存文件；旧配置缺字段时按 `true` 加载。
+    pub self_recovery_enabled: bool,
 }
 
 impl Default for QueueSettings {
@@ -253,6 +434,7 @@ impl Default for QueueSettings {
             show_latest_log: true,
             log_performance: true,
             processor_affinity: String::new(),
+            self_recovery_enabled: true,
         }
     }
 }
@@ -698,8 +880,11 @@ pub struct Settings {
     pub version: u32,
     /// 界面设置。
     pub ui: UiSettings,
-    /// 路径设置。
-    pub paths: PathSettings,
+    /// FFmpeg 版本管理（自定义目录与按功能分配）。
+    ///
+    /// 字段级容错：缺失/null/非对象/内部坏字段均只影响本字段，不回退整份设置。
+    #[serde(default, deserialize_with = "deserialize_ffmpeg_version_settings")]
+    pub ffmpeg_versions: FfmpegVersionSettings,
     /// 队列设置。
     pub queue: QueueSettings,
     /// 行为设置。
@@ -731,7 +916,7 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             ui: UiSettings::default(),
-            paths: PathSettings::default(),
+            ffmpeg_versions: FfmpegVersionSettings::default(),
             queue: QueueSettings::default(),
             behavior: BehaviorSettings::default(),
             suppressed_notices: Vec::new(),
@@ -872,6 +1057,9 @@ const F3UI_SETTINGS_IMPORTED_KEYS: &[&str] = &[
     "字体",
     "替代进程文件名",
     "工作目录",
+    "FFmpeg自定义目录",
+    "FFmpeg功能分配",
+    "启用编码队列自恢复",
     "界面主题",
     "指定处理器核心",
     "有任务时系统保持状态选项",
@@ -886,8 +1074,11 @@ impl Settings {
     ///
     /// 3FUI 与本程序的设置模型差异很大：这里只迁移有对应语义的字段——
     /// - `字体` → [`UiSettings::font`]；
-    /// - `替代进程文件名` → [`PathSettings::ffmpeg`]（3FUI 的自定义 ffmpeg 进程名/路径）；
-    /// - `工作目录` → [`PathSettings::work_dir`]；
+    /// - `FFmpeg自定义目录` → [`FfmpegVersionSettings::custom_dirs`]（仅字符串项，trim 后非空；
+    ///   保持数组顺序，不检查存在性）；
+    /// - `FFmpeg功能分配` → [`FfmpegVersionSettings::feature_assignments`]（键为中文功能名或
+    ///   本项目稳定 id；未知功能名/非字符串值忽略并警告；空白值视为未分配）；
+    /// - `启用编码队列自恢复` → [`QueueSettings::self_recovery_enabled`]；
     /// - `界面主题` → [`UiSettings::theme`]（3FUI 0=跟随 Windows、1=浅色、2=深色，默认 2）；
     /// - `指定处理器核心` → [`QueueSettings::processor_affinity`]；
     /// - `有任务时系统保持状态选项` → [`BehaviorSettings::system_state_while_running`]；
@@ -897,6 +1088,8 @@ impl Settings {
     ///   [`BehaviorSettings::open_standalone_panel_in_preset_manager`]；
     /// - `自动同时运行任务数量选项`（0..=9）→ [`QueueSettings::concurrency`]（索引 + 1）。
     ///
+    /// 旧字段 `替代进程文件名` 与 `工作目录` 不再导入为旧路径/工作目录：v0.11.0 已移除手动
+    /// 组件路径设置与工作目录，出现时仅写入移除警告（指向「FFmpeg 版本管理」）。
     /// 其余字段（图形/LakeUI/更新/Agent 等）无法迁移，逐个写入 [`SettingsImport::warnings`]。
     /// 导入后会执行 [`Settings::validate_and_fix`] 并把修正说明追加到警告列表。
     pub fn from_3fui_settings_json(text: &str) -> Result<SettingsImport, SettingsError> {
@@ -922,26 +1115,81 @@ impl Settings {
             }
         }
 
-        match object.get("替代进程文件名") {
-            Some(serde_json::Value::String(path)) => {
-                let path = path.trim();
-                if !path.is_empty() {
-                    settings.paths.ffmpeg = path.to_owned();
-                }
-            }
-            Some(serde_json::Value::Null) | None => {}
-            Some(_) => warnings.push("旧版设置「替代进程文件名」不是字符串，已忽略".to_owned()),
+        // 旧版手动组件路径与工作目录已被移除：不再导入为旧路径，只提示用户到新页面配置。
+        if object.contains_key("替代进程文件名") {
+            warnings.push(
+                "旧版设置「替代进程文件名」已移除：v0.11.0 不再支持手动组件路径设置，\
+                 请在「FFmpeg 版本管理」中配置 FFmpeg 目录"
+                    .to_owned(),
+            );
+        }
+        if object.contains_key("工作目录") {
+            warnings.push(
+                "旧版设置「工作目录」已移除：子进程改为继承应用当前目录，不再使用工作目录设置"
+                    .to_owned(),
+            );
         }
 
-        match object.get("工作目录") {
-            Some(serde_json::Value::String(dir)) => {
-                let dir = dir.trim();
-                if !dir.is_empty() {
-                    settings.paths.work_dir = dir.to_owned();
+        // 6.6.11+ 的 FFmpeg 版本管理字段。
+        match object.get("FFmpeg自定义目录") {
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    match item {
+                        serde_json::Value::String(dir) => {
+                            let dir = dir.trim();
+                            if !dir.is_empty() {
+                                settings.ffmpeg_versions.custom_dirs.push(dir.to_owned());
+                            }
+                        }
+                        _ => warnings
+                            .push("旧版设置「FFmpeg自定义目录」包含非字符串项，已忽略".to_owned()),
+                    }
                 }
             }
             Some(serde_json::Value::Null) | None => {}
-            Some(_) => warnings.push("旧版设置「工作目录」不是字符串，已忽略".to_owned()),
+            Some(_) => {
+                warnings.push("旧版设置「FFmpeg自定义目录」不是字符串数组，已忽略".to_owned())
+            }
+        }
+
+        match object.get("FFmpeg功能分配") {
+            Some(serde_json::Value::Object(map)) => {
+                for (name, value) in map {
+                    let Some(feature) = FfmpegFeature::from_3fui_name(name)
+                        .or_else(|| FfmpegFeature::from_id(name))
+                    else {
+                        warnings.push(format!(
+                            "旧版设置「FFmpeg功能分配」包含未知功能「{name}」，已忽略"
+                        ));
+                        continue;
+                    };
+                    match value {
+                        serde_json::Value::String(dir) => {
+                            let dir = dir.trim();
+                            if dir.is_empty() {
+                                settings.ffmpeg_versions.set_feature_dir(feature, None);
+                            } else {
+                                settings.ffmpeg_versions.set_feature_dir(feature, Some(dir));
+                            }
+                        }
+                        _ => warnings.push(format!(
+                            "旧版设置「FFmpeg功能分配」的「{name}」不是字符串，已忽略"
+                        )),
+                    }
+                }
+            }
+            Some(serde_json::Value::Null) | None => {}
+            Some(_) => warnings.push("旧版设置「FFmpeg功能分配」不是对象，已忽略".to_owned()),
+        }
+
+        match object.get("启用编码队列自恢复") {
+            Some(serde_json::Value::Bool(enabled)) => {
+                settings.queue.self_recovery_enabled = *enabled;
+            }
+            Some(serde_json::Value::Null) | None => {}
+            Some(_) => {
+                warnings.push("旧版设置「启用编码队列自恢复」不是布尔值，已保持默认开启".to_owned())
+            }
         }
 
         // 3FUI `功能/设置_v6.vb:28-29`：0=跟随 Windows、1=始终浅色、2=始终深色（默认 2）。
@@ -1059,10 +1307,10 @@ impl Settings {
     ///
     /// 规则：
     /// - 队列并发 clamp 到 `1..=10`；刷新间隔/日志保留归一化到 3FUI 候选档；
-    /// - ffmpeg/ffprobe/ffplay：绝对路径不存在时**保留用户值**，只返回提示（任务启动时会报错）。
-    ///   移动盘暂时未挂载等临时不可用不应永久清空用户配置（3FUI 也只在任务启动时报错）
-    /// - 工作目录：绝对路径不存在时清空以回退“不指定”（对应 3FUI `设置_v6.加载…` 在目录不存在时
-    ///   把文本框置空、`获取有效工作目录` 回退空）。
+    /// - 新版本字段：写 `version = SETTINGS_VERSION`；版本管理字段仅清理空白自定义目录项与
+    ///   已知功能的空白分配键（保持顺序/未知键/目录值原样），不做存在性校验（由版本管理页
+    ///   显示不可用并在任务/工具启动时报错）。
+    /// - 旧 `paths` 字段已移除：读取时由 serde 忽略，不迁移、不回退默认。
     pub fn validate_and_fix(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
 
@@ -1104,35 +1352,21 @@ impl Settings {
             self.queue.progress_log_keep = QUEUE_PROGRESS_LOG_KEEP_OPTIONS[0];
         }
 
-        // 不静默清空用户配置的进程路径，只在保存时提示（任务启动时由引擎报错）。
-        let check_file = |label: &str, value: &String, warnings: &mut Vec<String>| {
-            if value.trim().is_empty() {
-                return;
-            }
-            let path = Path::new(value.as_str());
-            if path.is_absolute() && !path.is_file() {
-                warnings.push(format!(
-                    "{label}路径不存在：{value}（已保留，任务启动时将报错）"
-                ));
-            }
-        };
-        check_file("ffmpeg", &self.paths.ffmpeg, &mut warnings);
-        check_file("ffprobe", &self.paths.ffprobe, &mut warnings);
-        check_file("ffplay", &self.paths.ffplay, &mut warnings);
-
-        // 工作目录：3FUI 语义为“目录不存在 → 视为未指定”，保存时清空（见方法文档）。
-        if !self.paths.work_dir.trim().is_empty() {
-            let work_dir = Path::new(self.paths.work_dir.as_str());
-            if work_dir.is_absolute() && !work_dir.is_dir() {
-                warnings.push(format!("工作目录不存在：{}，已清空", self.paths.work_dir));
-                self.paths.work_dir.clear();
-            }
-        }
-
         // 「不再提示」列表：手改/旧版本可能未排序或含空白项，静默规范化（不产生可见警告）。
         self.normalize_suppressed_notices();
         // 定时免打扰：清理空白/过期项（静默；不影响其它设置的校验结果）。
         self.normalize_snoozed_notices(SystemTime::now());
+
+        // 版本记账：加载旧版本文件后由保存路径写为当前 schema 版本（不做旧字段迁移）。
+        self.version = SETTINGS_VERSION;
+        // 版本管理：空白自定义目录项移除（保持其它项顺序/原值）；已知功能的空白分配键移除；
+        // 未知功能键保持原样（与「未知键保留并忽略」语义一致）。
+        self.ffmpeg_versions
+            .custom_dirs
+            .retain(|dir| !dir.trim().is_empty());
+        self.ffmpeg_versions
+            .feature_assignments
+            .retain(|key, dir| FfmpegFeature::from_id(key).is_none() || !dir.trim().is_empty());
 
         warnings
     }
@@ -1918,45 +2152,55 @@ mod tests {
     }
 
     #[test]
-    fn settings_validation_keeps_missing_program_paths_and_clears_work_dir() {
-        let dir = unique_temp_dir("settings-validate");
-        let ffmpeg_file = dir.join("ffmpeg");
-        std::fs::write(&ffmpeg_file, b"#!/bin/sh\n").expect("写临时 ffmpeg");
-        let ffmpeg_file_text = ffmpeg_file.to_string_lossy().into_owned();
-        let missing_ffmpeg = if cfg!(windows) {
-            r"C:\不存在的路径\ffmpeg".to_owned()
-        } else {
-            "/不存在的路径/ffmpeg".to_owned()
-        };
-
+    fn settings_validation_clamps_queue_and_cleans_version_fields() {
         let mut settings = Settings::default();
+        settings.version = 1;
         settings.queue.concurrency = 0;
-        settings.paths.ffmpeg = missing_ffmpeg.clone();
-        settings.paths.ffprobe = ffmpeg_file_text.clone();
-        settings.paths.ffplay = "ffplay".to_owned(); // 相对名称/ PATH 名称保留
-        settings.paths.work_dir = if cfg!(windows) {
-            r"C:\不存在的路径\工作目录".to_owned()
-        } else {
-            "/不存在的路径/工作目录".to_owned()
-        };
+        settings.queue.refresh_interval_ms = 123;
+        settings.queue.log_keep = 1;
+        settings.queue.progress_log_keep = 99;
+        settings.ffmpeg_versions.custom_dirs = vec![
+            "  /opt/ffmpeg  ".to_owned(),
+            "   ".to_owned(),
+            "/opt/other".to_owned(),
+        ];
+        settings
+            .ffmpeg_versions
+            .set_feature_dir(FfmpegFeature::Mux, Some("/opt/ffmpeg"));
+        settings
+            .ffmpeg_versions
+            .feature_assignments
+            .insert(FfmpegFeature::Quality.id().to_owned(), "   ".to_owned());
+
         let warnings = settings.validate_and_fix();
         assert_eq!(settings.queue.concurrency, 1);
-        // 缺失的进程路径只提示、不清空（移动盘暂时未挂载不应丢配置）。
-        assert_eq!(
-            settings.paths.ffmpeg, missing_ffmpeg,
-            "不存在的绝对路径应保留并提示，而不是静默清空"
-        );
         assert!(
             warnings
                 .iter()
-                .any(|warning| warning.contains("ffmpeg路径不存在") && warning.contains("已保留")),
-            "缺失的 ffmpeg 路径应给出保留提示：{warnings:?}"
+                .any(|warning| warning.contains("并发任务数"))
         );
-        assert_eq!(settings.paths.ffprobe, ffmpeg_file_text, "存在的文件保留");
-        assert_eq!(settings.paths.ffplay, "ffplay");
-        // 工作目录沿用 3FUI 语义：目录不存在 → 视为未指定（清空）。
-        assert!(settings.paths.work_dir.is_empty());
-        assert!(warnings.len() >= 3, "每个问题都应给出说明：{warnings:?}");
+        assert_eq!(
+            settings.queue.refresh_interval_ms,
+            QUEUE_REFRESH_INTERVAL_OPTIONS_MS[2]
+        );
+        assert_eq!(settings.queue.log_keep, QUEUE_LOG_KEEP_OPTIONS[1]);
+        assert_eq!(settings.queue.progress_log_keep, 0);
+        assert_eq!(settings.version, SETTINGS_VERSION);
+        // 空白自定义目录项移除、其余原样保留顺序；已知功能的空白分配键移除。
+        assert_eq!(
+            settings.ffmpeg_versions.custom_dirs,
+            vec!["  /opt/ffmpeg  ".to_owned(), "/opt/other".to_owned()]
+        );
+        assert_eq!(
+            settings.ffmpeg_versions.assigned_dir(FfmpegFeature::Mux),
+            Some("/opt/ffmpeg")
+        );
+        assert!(
+            !settings
+                .ffmpeg_versions
+                .feature_assignments
+                .contains_key(FfmpegFeature::Quality.id())
+        );
 
         settings.queue.concurrency = 42;
         settings.validate_and_fix();
@@ -1964,34 +2208,8 @@ mod tests {
 
         // 合法值保持不动
         settings.queue.concurrency = 4;
-        settings.paths.ffmpeg.clear();
-        settings.paths.ffprobe.clear();
         assert!(settings.validate_and_fix().is_empty());
         assert_eq!(settings.queue.concurrency, 4);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn reset_program_paths_keeps_work_dir() {
-        // 「恢复自动探测」只清 ffmpeg/ffprobe/ffplay，不得连带清空工作目录。
-        let mut paths = PathSettings {
-            ffmpeg: "/opt/ffmpeg/bin/ffmpeg".to_owned(),
-            ffprobe: "/opt/ffmpeg/bin/ffprobe".to_owned(),
-            ffplay: "/opt/ffmpeg/bin/ffplay".to_owned(),
-            work_dir: "/data/work".to_owned(),
-        };
-        paths.reset_program_paths();
-        assert!(paths.ffmpeg.is_empty());
-        assert!(paths.ffprobe.is_empty());
-        assert!(paths.ffplay.is_empty());
-        assert_eq!(paths.work_dir, "/data/work", "工作目录不应被恢复按钮清空");
-        assert!(paths.program_paths_are_empty());
-
-        // 空路径下再次点击「恢复自动探测」不产生变化（UI 侧据此避免无意义重探测）。
-        assert!(paths.program_paths_are_empty());
-        paths.reset_program_paths();
-        assert_eq!(paths.work_dir, "/data/work");
     }
 
     #[test]
@@ -2048,26 +2266,35 @@ mod tests {
     }
 
     #[test]
-    fn settings_from_3fui_settings_json_imports_font_and_process_path() {
+    fn settings_from_3fui_settings_json_imports_font_and_warns_process_path_removed() {
         let text = "\u{feff}{\"字体\":\"Microsoft YaHei UI\",\"替代进程文件名\":\"D:/Tools/ffmpeg/bin/ffmpeg.exe\",\"工作目录\":\"\",\"图形DX抗锯齿\":1,\"窗口样式\":2,\"自定义视频编码器列表\":[\"libx264\"]}";
         let imported = Settings::from_3fui_settings_json(text).expect("导入 3FUI 设置");
         assert_eq!(imported.settings.ui.font, "Microsoft YaHei UI");
-        // 导入时不再按存在性清空进程路径（3FUI 只在任务启动时报错）。
-        // `D:/...` 在 Unix 是相对路径、在 Windows 是缺失的绝对路径；两种平台都应保留。
-        assert_eq!(
-            imported.settings.paths.ffmpeg, "D:/Tools/ffmpeg/bin/ffmpeg.exe",
-            "不存在的绝对路径应保留（仅保存时提示）"
-        );
-        #[cfg(windows)]
+        // 「替代进程文件名」「工作目录」不再导入；旧路径/工作目录符号已删除。
         assert!(
             imported
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("ffmpeg路径不存在")),
-            "Windows 上应提示 ffmpeg 路径当前不可用：{:?}",
+                .any(|warning| warning.contains("替代进程文件名") && warning.contains("已移除")),
+            "应提示替代进程文件名已移除：{:?}",
             imported.warnings
         );
-        assert!(imported.settings.paths.work_dir.is_empty());
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("工作目录") && warning.contains("已移除")),
+            "应提示工作目录已移除：{:?}",
+            imported.warnings
+        );
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("FFmpeg 版本管理")),
+            "应提示到 FFmpeg 版本管理配置：{:?}",
+            imported.warnings
+        );
         // 其余设置保持 ffmpegfreeui-rs 默认
         assert_eq!(imported.settings.queue, QueueSettings::default());
         assert!(

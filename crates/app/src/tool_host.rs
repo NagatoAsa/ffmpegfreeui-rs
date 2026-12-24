@@ -8,15 +8,18 @@
 //! - 抽流 `start_extract`、比特率 `start_bitrate_run`、质量评测 `submit_quality_run`
 //!   在后台线程用 `std::process::Command` 执行并更新共享状态，支持进度/取消。
 //!
-//! 说明：ffmpeg/ffprobe 路径来自设置解析结果；队列命令走 `QueueWiring` 的公开方法。
+//! 说明：ffmpeg/ffprobe 路径按「FFmpeg 版本管理」的功能分配解析；宿主持有 8 功能路径表，
+//! 每个工具调用按对应功能取路径并在后台线程开始时快照（运行中设置变化不影响本次调用）。
+//! 队列命令走 `QueueWiring` 的公开方法。
 
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::probe::streams::{StreamParseError, parse_ffprobe_stream_output};
 use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
 use ffmpegfreeui_rs_core::tools::bitrate::{self, BitratePrecision, BitrateView};
@@ -35,17 +38,25 @@ use ffmpegfreeui_rs_ui::pages::tools::{ExtraFile, ToolNotifyLevel, ToolRunReques
 use crate::bus::{AppBus, NoticeLevel};
 use crate::queue_wiring::QueueWiring;
 
+/// VMAF 模型名缓存（扫描所用 ffmpeg 路径 + 模型名列表；共享给后台扫描线程）。
+type VmafModelCache = Arc<Mutex<Option<(PathBuf, Vec<String>)>>>;
+
 /// 工具页宿主（app 实现）。
 pub struct AppToolsHost {
-    paths: FfmpegPaths,
+    /// 8 功能当前解析路径表（版本设置变化时由 UI `apply_feature_paths` 热更新）。
+    programs: RwLock<FeatureProgramsTable>,
     app_bus: AppBus,
     queue: Option<QueueWiring>,
-    capabilities: OnceLock<Option<FfmpegCapabilities>>,
-    vmaf_help: OnceLock<Option<String>>,
+    /// Primary 能力缓存（ffmpeg 路径 + 探测结果）。
+    capabilities: RwLock<Option<(PathBuf, Option<FfmpegCapabilities>)>>,
+    /// 质量评测能力缓存（Quality 的 ffmpeg 路径 + 探测结果）。
+    quality_capabilities: RwLock<Option<(PathBuf, Option<FfmpegCapabilities>)>>,
+    /// libvmaf 滤镜帮助缓存（Quality 的 ffmpeg 路径 + 输出）。
+    vmaf_help: RwLock<Option<(PathBuf, Option<String>)>>,
     /// 从 ffmpeg 二进制/运行库扫描到的 VMAF 模型名（后台线程扫描，可刷新）。
-    vmaf_models: Arc<Mutex<Option<Vec<String>>>>,
-    /// 是否已有 VMAF 模型扫描线程在跑。
-    vmaf_scanning: Arc<AtomicBool>,
+    vmaf_models: VmafModelCache,
+    /// VMAF 扫描代次：Quality 路径切换后旧扫描结果不得覆盖新结果。
+    vmaf_scan_generation: Arc<AtomicU64>,
     /// 质量评测共享状态（后台线程写，UI 轮询）。
     quality_run: Arc<QualityRunState>,
     /// 抽流共享状态（后台线程写，UI 轮询）。
@@ -53,7 +64,7 @@ pub struct AppToolsHost {
     /// 比特率分析共享状态（后台线程写，UI 轮询）。
     bitrate_run: Arc<BitrateRunState>,
     /// libvmaf 是否支持 HDR 模型（延迟扫描）。
-    vmaf_hdr_supported: Arc<OnceLock<bool>>,
+    vmaf_hdr_supported: Mutex<Option<(PathBuf, bool)>>,
     /// 后台任务日志（保留最近若干行，便于自检/排查）。
     background_log: Arc<Mutex<VecDeque<String>>>,
     /// 「检查其他 VMAF 模型」共享状态（后台线程写、UI 轮询）。
@@ -65,20 +76,27 @@ pub struct AppToolsHost {
 }
 
 impl AppToolsHost {
-    /// 构造宿主；`queue` 用于「加入编码队列」模式（引擎未启动时为 `None`，此时以通知降级）。
-    pub fn new(paths: FfmpegPaths, app_bus: AppBus, queue: Option<QueueWiring>) -> Self {
+    /// 构造宿主；`programs` 为按功能解析出的 8 功能路径表；
+    /// `queue` 用于「加入编码队列」模式（引擎未启动时为 `None`，此时以通知降级）。
+    pub fn new(
+        programs: FeatureProgramsTable,
+        app_bus: AppBus,
+        queue: Option<QueueWiring>,
+    ) -> Self {
+        let quality_ffmpeg = programs.get(FfmpegFeature::Quality).ffmpeg.clone();
         let host = Self {
-            paths,
+            programs: RwLock::new(programs),
             app_bus,
             queue,
-            capabilities: OnceLock::new(),
-            vmaf_help: OnceLock::new(),
+            capabilities: RwLock::new(None),
+            quality_capabilities: RwLock::new(None),
+            vmaf_help: RwLock::new(None),
             vmaf_models: Arc::new(Mutex::new(None)),
-            vmaf_scanning: Arc::new(AtomicBool::new(false)),
+            vmaf_scan_generation: Arc::new(AtomicU64::new(0)),
             quality_run: QualityRunState::new(),
             extract_run: ExtractRunState::new(),
             bitrate_run: BitrateRunState::new(),
-            vmaf_hdr_supported: Arc::new(OnceLock::new()),
+            vmaf_hdr_supported: Mutex::new(None),
             background_log: Arc::new(Mutex::new(VecDeque::new())),
             vmaf_check: Arc::new(Mutex::new(None)),
             vmaf_scan_error: Arc::new(Mutex::new(None)),
@@ -87,12 +105,69 @@ impl AppToolsHost {
         // VMAF 模型名需要扫描 ffmpeg 二进制/运行库（可能数百 MB），放到后台线程；
         // 扫描完成前 `vmaf_model_names()` 返回空，UI 会在后续帧自动刷新模型列表。
         start_vmaf_scan(
-            host.paths.ffmpeg.clone(),
+            quality_ffmpeg,
             Arc::clone(&host.vmaf_models),
-            Arc::clone(&host.vmaf_scanning),
+            Arc::clone(&host.vmaf_scan_generation),
             Arc::clone(&host.vmaf_scan_error),
         );
         host
+    }
+
+    fn feature_paths(&self, feature: FfmpegFeature) -> FfmpegPaths {
+        let programs = self
+            .programs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let programs = programs.get(feature);
+        FfmpegPaths {
+            ffmpeg: programs.ffmpeg.clone(),
+            ffprobe: programs.ffprobe.clone(),
+            ffplay: None,
+        }
+    }
+
+    fn quality_ffmpeg(&self) -> PathBuf {
+        self.feature_paths(FfmpegFeature::Quality).ffmpeg
+    }
+
+    fn primary_capabilities(&self) -> Option<FfmpegCapabilities> {
+        let paths = self.feature_paths(FfmpegFeature::PrimaryEncode);
+        let key = paths.ffmpeg.clone();
+        if let Some((cached_path, capabilities)) = self
+            .capabilities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            && *cached_path == key
+        {
+            return capabilities.clone();
+        }
+        let capabilities = probe(&paths).ok();
+        *self
+            .capabilities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, capabilities.clone()));
+        capabilities
+    }
+
+    fn quality_capabilities(&self) -> Option<FfmpegCapabilities> {
+        let paths = self.feature_paths(FfmpegFeature::Quality);
+        let key = paths.ffmpeg.clone();
+        if let Some((cached_path, capabilities)) = self
+            .quality_capabilities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            && *cached_path == key
+        {
+            return capabilities.clone();
+        }
+        let capabilities = probe(&paths).ok();
+        *self
+            .quality_capabilities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, capabilities.clone()));
+        capabilities
     }
 
     fn notify(&self, level: ToolNotifyLevel, text: impl Into<String>) {
@@ -132,39 +207,109 @@ impl AppToolsHost {
 }
 
 impl ToolsHost for AppToolsHost {
-    fn ffmpeg_display(&self) -> String {
-        self.paths.ffmpeg_display()
+    fn apply_feature_paths(&self, table: FeatureProgramsTable) {
+        let old = {
+            let mut programs = self
+                .programs
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *programs, table)
+        };
+        let new_primary = self.feature_paths(FfmpegFeature::PrimaryEncode);
+        let old_primary = old.get(FfmpegFeature::PrimaryEncode);
+        if old_primary.ffmpeg != new_primary.ffmpeg || old_primary.ffprobe != new_primary.ffprobe {
+            *self
+                .capabilities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+        let old_quality = old.get(FfmpegFeature::Quality).ffmpeg.clone();
+        let new_quality = self.quality_ffmpeg();
+        if old_quality != new_quality {
+            *self
+                .quality_capabilities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self
+                .vmaf_help
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self
+                .vmaf_hdr_supported
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            if let Ok(mut cache) = self.vmaf_models.lock() {
+                *cache = None;
+            }
+            if let Ok(mut error) = self.vmaf_scan_error.lock() {
+                *error = None;
+            }
+            if let Some(state) = self.vmaf_model_check_state() {
+                state.request_cancel();
+            }
+            start_vmaf_scan(
+                new_quality,
+                Arc::clone(&self.vmaf_models),
+                Arc::clone(&self.vmaf_scan_generation),
+                Arc::clone(&self.vmaf_scan_error),
+            );
+        }
     }
 
-    fn ffprobe_display(&self) -> String {
-        self.paths.ffprobe_display()
+    fn ffmpeg_display(&self, feature: FfmpegFeature) -> String {
+        self.feature_paths(feature).ffmpeg_display()
+    }
+
+    fn ffprobe_display(&self, feature: FfmpegFeature) -> String {
+        self.feature_paths(feature).ffprobe_display()
     }
 
     fn capabilities(&self) -> Option<FfmpegCapabilities> {
-        self.capabilities
-            .get_or_init(|| probe(&self.paths).ok())
-            .clone()
+        self.primary_capabilities()
+    }
+
+    fn vmaf_cuda_available(&self) -> bool {
+        self.quality_capabilities()
+            .is_some_and(|capabilities| capabilities.filters.contains("libvmaf_cuda"))
     }
 
     fn vmaf_model_names(&self) -> Vec<String> {
+        let current = self.quality_ffmpeg();
         self.vmaf_models
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|(path, _)| *path == current)
+            .map(|(_, names)| names)
             .unwrap_or_default()
     }
 
     fn vmaf_hdr_available(&self) -> bool {
-        *self.vmaf_hdr_supported.get_or_init(|| {
-            ffmpegfreeui_rs_platform::ffmpeg::vmaf_hdr_models_supported(&self.paths.ffmpeg)
-        })
+        let ffmpeg = self.quality_ffmpeg();
+        {
+            let guard = self
+                .vmaf_hdr_supported
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((path, supported)) = guard.as_ref()
+                && *path == ffmpeg
+            {
+                return *supported;
+            }
+        }
+        let supported = ffmpegfreeui_rs_platform::ffmpeg::vmaf_hdr_models_supported(&ffmpeg);
+        *self
+            .vmaf_hdr_supported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((ffmpeg, supported));
+        supported
     }
 
     fn refresh_vmaf_models(&self) {
         start_vmaf_scan(
-            self.paths.ffmpeg.clone(),
+            self.quality_ffmpeg(),
             Arc::clone(&self.vmaf_models),
-            Arc::clone(&self.vmaf_scanning),
+            Arc::clone(&self.vmaf_scan_generation),
             Arc::clone(&self.vmaf_scan_error),
         );
     }
@@ -174,8 +319,10 @@ impl ToolsHost for AppToolsHost {
         if let Ok(mut slot) = self.vmaf_check.lock() {
             *slot = Some(Arc::clone(&state));
         }
-        let ffmpeg = self.paths.ffmpeg.clone();
+        let ffmpeg = self.quality_ffmpeg();
         let cache = Arc::clone(&self.vmaf_models);
+        let scan_generation = Arc::clone(&self.vmaf_scan_generation);
+        let generation_at_start = scan_generation.load(Ordering::SeqCst);
         let cuda = self.vmaf_cuda_available();
         let log = Arc::clone(&self.background_log);
         let thread_state = Arc::clone(&state);
@@ -190,7 +337,10 @@ impl ToolsHost for AppToolsHost {
                 // 3FUI `刷新Vmaf模型列表Async(True)`：先重新扫描运行库，再逐个验证候选。
                 let names = ffmpegfreeui_rs_platform::ffmpeg::vmaf_model_names(&ffmpeg);
                 if let Ok(mut cache) = cache.lock() {
-                    *cache = Some(names.clone());
+                    // Quality 路径切换后旧检查线程不再写入模型缓存。
+                    if scan_generation.load(Ordering::SeqCst) == generation_at_start {
+                        *cache = Some((ffmpeg.clone(), names.clone()));
+                    }
                 }
                 if thread_state.cancel_requested() {
                     thread_state.finish(None);
@@ -252,31 +402,46 @@ impl ToolsHost for AppToolsHost {
     }
 
     fn vmaf_filter_help(&self) -> Option<String> {
-        self.vmaf_help
-            .get_or_init(|| {
-                let output = ffmpegfreeui_rs_platform::command::new(&self.paths.ffmpeg)
-                    .args(["-hide_banner", "-h", "filter=libvmaf"])
-                    .output()
-                    .ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                Some(String::from_utf8_lossy(&output.stdout).into_owned())
-            })
-            .clone()
+        let ffmpeg = self.quality_ffmpeg();
+        {
+            let guard = self
+                .vmaf_help
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((path, help)) = guard.as_ref()
+                && *path == ffmpeg
+            {
+                return help.clone();
+            }
+        }
+        let help = ffmpegfreeui_rs_platform::command::new(&ffmpeg)
+            .args(["-hide_banner", "-h", "filter=libvmaf"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        *self
+            .vmaf_help
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((ffmpeg, help.clone()));
+        help
     }
 
-    fn probe_media(&self, path: &Path) -> Result<MediaInfo, String> {
-        probe_media_with(&self.paths, path)
+    fn probe_media(&self, feature: FfmpegFeature, path: &Path) -> Result<MediaInfo, String> {
+        probe_media_with(&self.feature_paths(feature), path)
     }
 
-    fn start_stream_probe(&self, path: PathBuf) -> Option<Arc<StreamProbeState>> {
+    fn start_stream_probe(
+        &self,
+        feature: FfmpegFeature,
+        path: PathBuf,
+    ) -> Option<Arc<StreamProbeState>> {
         let state = StreamProbeState::new();
         state.begin();
         if let Ok(mut slot) = self.stream_probe.lock() {
             *slot = Some(Arc::clone(&state));
         }
-        let ffprobe = self.paths.ffprobe.clone();
+        let ffprobe = self.feature_paths(feature).ffprobe;
         let thread_state = Arc::clone(&state);
         if let Err(error) =
             spawn_stream_probe_task(ffprobe, path, thread_state, STREAM_PROBE_TIMEOUT)
@@ -322,7 +487,8 @@ impl ToolsHost for AppToolsHost {
             let output = command.output.clone().unwrap_or_default();
             // 3FUI：混流/合并 `参与自动调度:=False`；Whisper 使用默认 True，
             // 引擎再与全局自动开始设置取与。
-            queue.add_command_line_task_with_paths(
+            queue.add_command_line_task_with_paths_for_feature(
+                request.feature,
                 name,
                 input,
                 output,
@@ -356,7 +522,8 @@ impl ToolsHost for AppToolsHost {
             return Err("已有抽流任务正在运行".to_owned());
         }
         self.extract_run.begin(commands.len());
-        let paths = self.paths.clone();
+        // 抽流固定使用「抽流」功能；线程启动时快照，运行中设置变化不影响本次执行。
+        let paths = self.feature_paths(FfmpegFeature::Extract);
         let state = Arc::clone(&self.extract_run);
         let app_bus = self.app_bus.clone();
         std::thread::Builder::new()
@@ -396,7 +563,8 @@ impl ToolsHost for AppToolsHost {
             return Err("已有比特率分析正在运行".to_owned());
         }
         self.bitrate_run.begin(&requests, precision, view);
-        let paths = self.paths.clone();
+        // 比特率分析固定使用「比特率可视化」功能；线程启动时快照。
+        let paths = self.feature_paths(FfmpegFeature::Bitrate);
         let state = Arc::clone(&self.bitrate_run);
         let failure_state = Arc::clone(&self.bitrate_run);
         let app_bus = self.app_bus.clone();
@@ -441,7 +609,8 @@ impl ToolsHost for AppToolsHost {
         if commands.is_empty() {
             return Err("没有可执行的质量评测命令".to_owned());
         }
-        let paths = self.paths.clone();
+        // 质量评测固定使用「质量评测」功能；线程启动时快照。
+        let paths = self.feature_paths(FfmpegFeature::Quality);
         let state = Arc::clone(&self.quality_run);
         let app_bus = self.app_bus.clone();
         let host_log = self.background_log_handle();
@@ -1070,31 +1239,35 @@ impl Drop for AppToolsHost {
 /// 启动 VMAF 模型扫描线程（已在扫描时跳过；完成后覆盖缓存）。
 fn start_vmaf_scan(
     ffmpeg: std::path::PathBuf,
-    cache: Arc<Mutex<Option<Vec<String>>>>,
-    scanning: Arc<AtomicBool>,
+    cache: VmafModelCache,
+    generation: Arc<AtomicU64>,
     scan_error: Arc<Mutex<Option<String>>>,
 ) {
-    if scanning.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let scanning_on_error = Arc::clone(&scanning);
-    std::thread::Builder::new()
+    let token = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let thread_generation = Arc::clone(&generation);
+    let thread_error = Arc::clone(&scan_error);
+    let spawned = std::thread::Builder::new()
         .name("ffmpegfreeui-rs-vmaf-model-scan".to_owned())
         .spawn(move || {
             let error = vmaf_filters_query_error(&ffmpeg);
-            if let Ok(mut slot) = scan_error.lock() {
+            let models = ffmpegfreeui_rs_platform::ffmpeg::vmaf_model_names(&ffmpeg);
+            // Quality 路径切换后的旧扫描结果不得覆盖新结果。
+            if thread_generation.load(Ordering::SeqCst) != token {
+                return;
+            }
+            if let Ok(mut slot) = thread_error.lock() {
                 *slot = error;
             }
-            let models = ffmpegfreeui_rs_platform::ffmpeg::vmaf_model_names(&ffmpeg);
             if let Ok(mut cache) = cache.lock() {
-                *cache = Some(models);
+                *cache = Some((ffmpeg, models));
             }
-            scanning.store(false, Ordering::SeqCst);
-        })
-        .map(|_| ())
-        .unwrap_or_else(|_| {
-            scanning_on_error.store(false, Ordering::SeqCst);
         });
+    if let Err(error) = spawned
+        && generation.load(Ordering::SeqCst) == token
+        && let Ok(mut slot) = scan_error.lock()
+    {
+        *slot = Some(format!("无法启动 VMAF 模型扫描线程：{error}"));
+    }
 }
 
 /// 后台执行一轮质量评测：逐命令更新共享状态，支持取消与实时帧数。
@@ -1514,6 +1687,185 @@ mod tests {
     use ffmpegfreeui_rs_ui::pages::tools::quality::QualityCellState;
     use std::path::PathBuf;
 
+    /// 测试用：所有功能使用同一对 ffmpeg/ffprobe（按功能解析的专项用例另行建表）。
+    fn host_with_paths(paths: FfmpegPaths) -> AppToolsHost {
+        AppToolsHost::new(
+            FeatureProgramsTable::all_same(paths.ffmpeg, paths.ffprobe),
+            AppBus::new(),
+            None,
+        )
+    }
+
+    fn write_executable(path: &Path, contents: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("创建测试目录");
+        }
+        std::fs::write(path, contents).expect("写测试可执行文件");
+        let mut permissions = std::fs::metadata(path).expect("元数据").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("设置执行权限");
+    }
+
+    /// 写一个能通过能力探测的假 ffmpeg（`-version` 输出指定版本）。
+    fn write_probe_ffmpeg(dir: &Path, version: &str) -> PathBuf {
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *-version*) echo "ffmpeg version {version} Copyright (c) 2000-2026 the FFmpeg developers" ;;
+  *-encoders*) printf 'Encoders:\n V..... libx264 H.264\n' ;;
+  *-filters*) printf 'Filters:\n ... libvmaf VV->V VMAF\n ... libvmaf_cuda VV->V CUDA VMAF\n' ;;
+  *-hwaccels*) printf 'Hardware acceleration methods:\nvaapi\n' ;;
+  *-formats*) printf 'Formats:\n DE matroska\n' ;;
+  *) echo "ffmpeg version {version}" ;;
+esac
+"#
+        );
+        let path = dir.join("ffmpeg");
+        write_executable(&path, script.as_bytes());
+        path
+    }
+
+    #[test]
+    fn tool_host_resolves_feature_programs() {
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-toolhost-features-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary = dir.join("primary");
+        let mux = dir.join("mux");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/tools_bitrate_media.json");
+        let used_primary = dir.join("used-primary");
+        let used_mux = dir.join("used-mux");
+        let probe_script = |marker: &Path| {
+            format!(
+                "#!/bin/sh\necho used > '{}'\ncat '{}'\n",
+                marker.display(),
+                fixture.display()
+            )
+        };
+        write_executable(&primary.join("ffmpeg"), b"#!/bin/sh\nexit 0\n");
+        write_executable(
+            &primary.join("ffprobe"),
+            probe_script(&used_primary).as_bytes(),
+        );
+        write_executable(&mux.join("ffmpeg"), b"#!/bin/sh\nexit 0\n");
+        write_executable(&mux.join("ffprobe"), probe_script(&used_mux).as_bytes());
+
+        let primary_paths = FfmpegPaths {
+            ffmpeg: primary.join("ffmpeg"),
+            ffprobe: primary.join("ffprobe"),
+            ffplay: None,
+        };
+        let mut table =
+            FeatureProgramsTable::all_same(primary_paths.ffmpeg.clone(), primary_paths.ffprobe);
+        table.set(
+            FfmpegFeature::Mux,
+            ffmpegfreeui_rs_core::ffmpeg::FeaturePrograms {
+                ffmpeg: mux.join("ffmpeg"),
+                ffprobe: mux.join("ffprobe"),
+            },
+        );
+        let host = AppToolsHost::new(table, AppBus::new(), None);
+        assert_eq!(
+            host.ffmpeg_display(FfmpegFeature::Mux),
+            mux.join("ffmpeg").to_string_lossy()
+        );
+        assert_eq!(
+            host.ffprobe_display(FfmpegFeature::Mux),
+            mux.join("ffprobe").to_string_lossy()
+        );
+        assert_eq!(
+            host.ffprobe_display(FfmpegFeature::PrimaryEncode),
+            primary.join("ffprobe").to_string_lossy()
+        );
+
+        host.probe_media(FfmpegFeature::Mux, Path::new("/videos/sample.mkv"))
+            .expect("混流功能应使用混流的 ffprobe 探测成功");
+        assert!(used_mux.is_file(), "混流探测应调用混流功能的 ffprobe");
+        assert!(
+            !used_primary.is_file(),
+            "混流探测不得调用主要编码任务的 ffprobe"
+        );
+        host.probe_media(
+            FfmpegFeature::PrimaryEncode,
+            Path::new("/videos/sample.mkv"),
+        )
+        .expect("主要编码任务探测成功");
+        assert!(used_primary.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_change_invalidates_tool_capabilities() {
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-toolhost-invalidate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_dir = dir.join("old");
+        let new_dir = dir.join("new");
+        let quality_dir = dir.join("quality");
+        let old_ffmpeg = write_probe_ffmpeg(&old_dir, "8.1.0");
+        let new_ffmpeg = write_probe_ffmpeg(&new_dir, "9.0.0");
+        for dir in [&old_dir, &new_dir] {
+            write_executable(&dir.join("ffprobe"), b"#!/bin/sh\nexit 0\n");
+        }
+        let quality_ffmpeg = quality_dir.join("ffmpeg");
+        write_executable(&quality_ffmpeg, b"\x00vmaf_v0.6.1\x00vmaf_v1.0.16_3d0h\x00");
+
+        let mut table = FeatureProgramsTable::all_same(old_ffmpeg.clone(), old_dir.join("ffprobe"));
+        let host = AppToolsHost::new(table.clone(), AppBus::new(), None);
+        let caps = host.capabilities().expect("旧路径应探测成功");
+        assert_eq!(
+            caps.version,
+            ffmpegfreeui_rs_platform::ffmpeg::FfmpegVersion::new(8, 1, 0)
+        );
+        assert_eq!(
+            host.ffmpeg_display(FfmpegFeature::PrimaryEncode),
+            old_ffmpeg.to_string_lossy()
+        );
+
+        // Primary 路径变化：能力缓存失效并重新探测，显示路径同步变化。
+        table = FeatureProgramsTable::all_same(new_ffmpeg.clone(), new_dir.join("ffprobe"));
+        host.apply_feature_paths(table.clone());
+        let caps = host.capabilities().expect("新路径应重新探测成功");
+        assert_eq!(
+            caps.version,
+            ffmpegfreeui_rs_platform::ffmpeg::FfmpegVersion::new(9, 0, 0)
+        );
+        assert_eq!(
+            host.ffmpeg_display(FfmpegFeature::PrimaryEncode),
+            new_ffmpeg.to_string_lossy()
+        );
+
+        // Quality 路径变化：重启 VMAF 扫描并只接受新路径的模型。
+        let mut next = table;
+        next.set(
+            FfmpegFeature::Quality,
+            ffmpegfreeui_rs_core::ffmpeg::FeaturePrograms {
+                ffmpeg: quality_ffmpeg.clone(),
+                ffprobe: quality_dir.join("ffprobe"),
+            },
+        );
+        host.apply_feature_paths(next);
+        let mut models = Vec::new();
+        for _ in 0..100 {
+            models = host.vmaf_model_names();
+            if !models.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            models.iter().any(|model| model == "vmaf_v1.0.16_3d0h"),
+            "Quality 路径变化后应扫描新 ffmpeg 的 VMAF 模型：{models:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn real_quality_e2e_when_env_configured() {
         let Ok(ffmpeg) = std::env::var("FFMPEGFREEUI_RS_TEST_REAL_FFMPEG") else {
@@ -1535,12 +1887,12 @@ mod tests {
             ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         let reference_media = host
-            .probe_media(Path::new(&reference))
+            .probe_media(FfmpegFeature::Quality, Path::new(&reference))
             .expect("探测参考视频");
         let candidate_media = host
-            .probe_media(Path::new(&candidate))
+            .probe_media(FfmpegFeature::Quality, Path::new(&candidate))
             .expect("探测对比视频");
         let mut names = host.vmaf_model_names();
         for _ in 0..200 {
@@ -1685,7 +2037,11 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = AppToolsHost::new(
+            FeatureProgramsTable::all_same(paths.ffmpeg, paths.ffprobe),
+            AppBus::new(),
+            None,
+        );
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -1770,7 +2126,11 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = AppToolsHost::new(
+            FeatureProgramsTable::all_same(paths.ffmpeg, paths.ffprobe),
+            AppBus::new(),
+            None,
+        );
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -1874,7 +2234,7 @@ exec sleep 10
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -1991,7 +2351,7 @@ exit 1
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -2090,7 +2450,7 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -2212,7 +2572,7 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -2514,7 +2874,7 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -2609,7 +2969,7 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");
@@ -2690,7 +3050,7 @@ fi
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         host.start_bitrate_run(
             vec![BitrateRequestFile {
                 path: PathBuf::from("/videos/sample.mkv"),
@@ -2755,7 +3115,7 @@ exit 0
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         let output = dir.join("out.aac");
         let command = ToolCommand::new(
             ffmpegfreeui_rs_core::tools::ToolProgram::Ffmpeg,
@@ -2802,7 +3162,7 @@ exit 0
             ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         // 后台线程扫描；轮询等待完成（最多约 2s）。
         let mut models = Vec::new();
         for _ in 0..100 {
@@ -3061,10 +3421,12 @@ sleep 60
             ffprobe: ffprobe.clone(),
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = host_with_paths(paths);
         let _ = std::fs::remove_file(&pid_path);
         let _ = std::fs::remove_file(&child_pid_path);
-        let drop_state = host.start_stream_probe(media.clone()).expect("启动探测");
+        let drop_state = host
+            .start_stream_probe(FfmpegFeature::PrimaryEncode, media.clone())
+            .expect("启动探测");
         let drop_pid = wait_pid_file(&pid_path);
         let drop_child_pid = wait_pid_file(&child_pid_path);
         drop(host);
@@ -3340,7 +3702,11 @@ mod live_quality_tests {
             ffprobe: fake_ffprobe,
             ffplay: None,
         };
-        let host = AppToolsHost::new(paths, AppBus::new(), None);
+        let host = AppToolsHost::new(
+            FeatureProgramsTable::all_same(paths.ffmpeg, paths.ffprobe),
+            AppBus::new(),
+            None,
+        );
         host.submit_quality_run(job, commands, "test".to_owned(), false)
             .expect("提交质量评测");
         let state = host.quality_run_state().expect("共享状态");

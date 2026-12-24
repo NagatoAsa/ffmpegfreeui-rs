@@ -17,13 +17,16 @@
 //!   按「内容与当前模板渲染结果一致」清理残留（只删本项目生成的文件，不碰用户文件）。
 //!   **二压 passlog 不登记清理**：3FUI 不清理 `3fui-v6-passlog-*`（有意差异，见
 //!   `platform::cleanup` 模块文档），避免与上游行为不一致或误删复用输入词干的文件；
-//!   失败输出只在「本任务本次创建」时按配置删除；
+//!   失败输出只在本阶段开始不存在、本阶段新建且无其它任务使用时按配置删除；
 //! - 公平调度：自动调度带起始索引，先 `[start,N)` 后回绕 `[0,start)`，遇「允许自动启动+
 //!   已停止+停止清理中」任务停住并记录，完成回调按 `IndexOf(task)` 续调度（3FUI 编码队列_v6.vb:591-695）；
-//! - 队列持久化：启动静默恢复 `QueueTasks.json`（无新文件时迁移旧
-//!   `QueuePendingTasks_v6.json`）；结构/状态/进度变化 500ms 去抖写盘([`QUEUE_SAVE_DEBOUNCE`])、
-//!   进程启动写 PID 后立即保存、退出/Detach 前立即保存；坏文件保留原文件并发
-//!   [`QueueEvent::QueueLoadFailed`]，不阻塞启动（3FUI 编码队列持久化_v6.vb）；
+//! - 队列持久化（v3 journal，见 `persistence::journal_v3`）：启动用 `load_journal` 恢复
+//!   `QueueTasks.json`（v3 有效/空检查点/无文件/旧格式/损坏/修复/主备选择）；旧 v1/v2 journal、
+//!   旧全量 JSON 与旧 pending 缓存一律不读取、不归档、不迁移（仅成功恢复 v3 后删除旧 pending
+//!   两处历史路径）；结构/状态/进度变化只登记相关任务，首次请求起 500ms 合并写盘
+//!   ([`QUEUE_SAVE_DEBOUNCE`])、失败 5s 重试；进程启动写 PID 后立即保存、退出/立即保存/Detach
+//!   同步保存运行中任务快照；空队列写空检查点；坏文件归档失败时保留原文件并暂停本会话保存
+//!   并发出 [`QueueEvent::QueueLoadFailed`]，不阻塞启动；
 //! - 断开任务(-6)：恢复时按 `/proc/<pid>/stat` starttime + boot_id 校验身份
 //!   存活 → 保留状态 + `disconnected=true`（进程仍在跑但无法重连输入输出），内部每 2s 轮询
 //!   ([`DISCONNECT_POLL_INTERVAL`])；暂停/恢复/停止发 SIGSTOP/SIGCONT/SIGTERM→SIGKILL 到进程组；
@@ -54,14 +57,38 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde::{Deserialize, Serialize};
 
-use crate::preset::{CommandStage, PresetV6};
-use crate::queue::cache;
-use crate::queue::log::{LatestProgress, LogBuffer, LogEntry};
+use crate::command::probe_duration_command;
+use crate::command::segment::{
+    generate_merge_plan, scan_probe_stage, segment_encode_stage, validate_segment_stage,
+};
+use crate::ffmpeg::{FeaturePrograms, FeatureProgramsTable, FfmpegFeature};
+use crate::preset::{CommandStage, OutputFileParamUsage, PresetV6};
+use crate::queue::diagnostics::truncate_key_log;
+use crate::queue::log::{LatestProgress, LogBuffer, LogCategory, LogEntry};
+use crate::queue::output_safety::{
+    cleanup_candidate_for_stage, other_task_uses_output, output_compare_key,
+};
+use crate::queue::persistence::{
+    BeginWrite, JOURNAL_COMPACT_RETRY, JournalLoad, JournalWriter, JournalWriterEvent,
+    SnapshotRequest, SnapshotResponse, TaskSnapshot, WriteFailure, WriteFinished, WriteKind,
+    WriteSummary, WriterSeed, load_journal, queue_backup_path, queue_file_path,
+};
 use crate::queue::progress::{
     ClipInfo, MediaDurationHint, Progress, ProgressParser, calculate_effective_total,
-    extract_duration_seconds, format_size,
+    extract_duration_seconds, format_size, is_progress_line,
 };
-use crate::queue::{ExecToken, Step, StepState, Task, TaskId, TaskState, stage_display_name};
+use crate::queue::segment::{
+    SaveIndexNext, SegmentAction, SegmentHashPurpose, SegmentIoWait, SegmentPhase, SegmentRun,
+    ThreadSegmentIo, atomic_replace,
+};
+use crate::queue::{
+    DiagnosticSession, ExecToken, Step, StepState, Task, TaskFailureSummary, TaskId, TaskState,
+    stage_display_name,
+};
+use crate::segment::{
+    CheckpointKeyInputs, SegmentIndex, checkpoint_dir, checkpoint_key, conflict, enabled,
+    index_reusable, is_short_input, layout, manifest_text, path_abs_lexical,
+};
 use crate::settings::{DataPaths, FailedOutputDelete, TaskNameObfuscation};
 
 /// 进度事件节流间隔（每任务 ≤10Hz）。
@@ -75,6 +102,12 @@ pub const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 断开任务内部轮询首检延迟（3FUI 恢复监视器首次 `1000`ms，持久化_v6.vb:199）。
 pub const DISCONNECT_POLL_INITIAL_DELAY: Duration = Duration::from_secs(1);
+
+/// 等待写入线程响应（`SnapshotRequest`/`WriteFinished`）的上限（防线程异常时永久阻塞）。
+const WRITER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 超时后等待旧写入线程完成并重建 Writer 的上限（旧线程可能仍在慢写盘，期间不能并发写）。
+const WRITER_REBUILD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // 端口：进程控制（生产实现：platform 适配器 / 测试：真实 sh 子进程）
@@ -282,6 +315,14 @@ impl ProcessSignal {
 pub trait ProcessControl: Send + Sync {
     /// 查询进程当前身份；进程不存在/平台不支持返回 `None`。
     fn identity(&self, pid: u32) -> Option<ProcessIdentity>;
+    /// 进程的绝对启动时刻（Unix 毫秒 UTC）；进程不存在、身份不符或平台无法提供时返回 `None`。
+    ///
+    /// 用于 v3 持久化的 `进程启动时间Utc`。默认不提供（`None`），由平台实现覆盖：
+    /// Linux 由 `/proc/<pid>/stat` 的 starttime 与系统 boot time 换算，Windows 由进程
+    /// 创建时间（FILETIME）换算。实现必须校验传入身份仍对应当前进程（防 PID 复用/跨启动误认）。
+    fn identity_start_utc(&self, _identity: &ProcessIdentity) -> Option<i64> {
+        None
+    }
     /// 向进程组（组 id 等于 pid）发送信号。
     fn signal_group(&self, pgid: u32, signal: ProcessSignal) -> Result<(), ProcessError>;
     /// 是否支持断开任务控制（非 Linux 平台返回 `false`）。
@@ -381,6 +422,8 @@ pub struct RestoredProcess {
     pub start_ticks: u64,
     /// 启动时的机器 boot id（空 = 未知）。
     pub boot_id: String,
+    /// 进程绝对启动时刻（Unix 毫秒 UTC；平台无法提供或旧数据为 `None`）。
+    pub start_time_utc_ms: Option<i64>,
     /// 保存时输出大小（KB；3FUI `恢复输出大小KB`）。
     pub saved_output_kb: u64,
 }
@@ -514,12 +557,42 @@ pub trait PlanProvider: Send + Sync {
     /// 生成 `ffprobe 获取时长` 阶段（计划里该阶段 argv 为空时引擎会调用）。
     fn probe_duration(&self, input: &Path) -> GeneratedStage;
 
+    /// 按功能生成带帧服务器脚本后缀的执行计划（3FUI 任务开始时按 `FFmpeg功能` 解析）。
+    ///
+    /// 默认忽略功能并调用 [`PlanProvider::plan_with_scripts`]，既有 fake/测试计划器无需改动；
+    /// 生产计划端口（platform 的 `CorePlanProvider`）按功能解析 ffmpeg/ffprobe。任务开始后
+    /// 引擎持有本次执行的功能程序快照，ffprobe 成功后重建步骤与后续阶段都沿用同一快照。
+    fn plan_with_scripts_for(
+        &self,
+        _feature: FfmpegFeature,
+        preset: &PresetV6,
+        input: &Path,
+        output: &Path,
+        media_duration_seconds: Option<f64>,
+        script_suffix: &str,
+    ) -> CommandPlan {
+        self.plan_with_scripts(preset, input, output, media_duration_seconds, script_suffix)
+    }
+
+    /// 按功能生成 `ffprobe 获取时长` 阶段。
+    ///
+    /// 默认忽略功能并调用 [`PlanProvider::probe_duration`]，既有 fake/测试计划器无需改动。
+    fn probe_duration_for(&self, _feature: FfmpegFeature, input: &Path) -> GeneratedStage {
+        self.probe_duration(input)
+    }
+
     /// 运行时更新 ffmpeg/ffprobe 路径（设置热重载）。
     ///
     /// 默认实现忽略：固定/测试计划端口通常把可执行文件路径写死在阶段里；
     /// 生产计划端口（platform 的 `CorePlanProvider`）必须实现，否则设置页修改
     /// 路径后新任务仍会启动旧 ffmpeg（而界面/日志显示新路径）。
     fn update_programs(&self, _ffmpeg: &Path, _ffprobe: &Path) {}
+
+    /// 运行时更新 8 个功能的 ffmpeg/ffprobe 路径表（设置热重载）。
+    ///
+    /// 默认实现忽略：只有生产计划端口需要按功能热更新；旧实现仍可通过
+    /// [`PlanProvider::update_programs`] 兼容“所有功能使用同一对路径”。
+    fn update_feature_programs(&self, _programs: &FeatureProgramsTable) {}
 }
 
 /// 生产用计划提供者：直接调用 `core::command::generate_plan`。
@@ -734,14 +807,8 @@ pub struct RuntimeSettings {
     pub progress_log_keep: usize,
     /// 失败/停止输出清理方式。
     pub failed_output_delete: FailedOutputDelete,
-    /// ffmpeg 可执行文件。
-    pub ffmpeg: PathBuf,
-    /// ffprobe 可执行文件。
-    pub ffprobe: PathBuf,
-    /// ffmpeg 进程显示名（3FUI `获取FFmpeg进程文件名`）。
-    pub ffmpeg_display: String,
-    /// ffprobe 进程显示名。
-    pub ffprobe_display: String,
+    /// 8 个功能各自解析出的 ffmpeg/ffprobe 路径表（设置热重载时由 app 重新解析）。
+    pub feature_programs: FeatureProgramsTable,
     /// 指定处理器核心（3FUI `指定处理器核心`；空 = 不限制）。引擎在每次子进程启动后通过
     /// [`ChildHandle::set_affinity`] 端口绑定整棵进程树（等价 3FUI `Process.ProcessorAffinity`，
     /// `编码任务_v6.vb:580-587`）；平台实现为 Windows `SetProcessAffinityMask`/Job 亲和、
@@ -769,6 +836,20 @@ pub enum QueueCommand {
         /// 是否允许自动启动。
         allow_auto_start: bool,
     },
+    /// 一次添加一批共享同一预设快照的任务（3FUI 6.6.9 `发布任务批量`）。
+    ///
+    /// 引擎在单所有者循环内一次性按 `specs` 顺序创建全部任务、共享同一
+    /// `Arc<PresetV6>`、只发布一次快照，并按 3FUI 6.6.9 条件只做一次自动调度判定。
+    AddPresetBatch {
+        /// 批量输入项（顺序即入队顺序；空输入跳过）。
+        specs: Vec<BatchPresetSpec>,
+        /// 同批任务共享的只读预设快照。
+        preset: Arc<PresetV6>,
+        /// 是否允许自动启动（仍受全局自动开始开关约束）。
+        allow_auto_start: bool,
+        /// 发起批次的结果关联编号（由桥/worker 透传，引擎不解释）。
+        request_id: u64,
+    },
     /// 用现成命令行添加任务（集成工具：混流/合并/抽流/质量评测等）。
     AddCommandLine {
         /// 任务名称。
@@ -779,6 +860,8 @@ pub enum QueueCommand {
         output: PathBuf,
         /// 已切分参数。
         argv: Vec<String>,
+        /// FFmpeg 功能（默认主要编码任务；工具入队可指定合并/混流/抽流/质量评测等）。
+        feature: FfmpegFeature,
         /// 是否允许自动启动。
         allow_auto_start: bool,
     },
@@ -796,6 +879,8 @@ pub enum QueueCommand {
         output: PathBuf,
         /// 已切分参数。
         argv: Vec<String>,
+        /// FFmpeg 功能（默认主要编码任务）。
+        feature: FfmpegFeature,
         /// 是否允许自动启动。
         allow_auto_start: bool,
         /// 完成后是否触发自动调度（3FUI `完成后自动调度队列`）。
@@ -814,6 +899,12 @@ pub enum QueueCommand {
     RequestTasksSnapshot,
     /// 立即保存队列（app 退出前用 才接线持久化实现）。
     SaveQueueNow,
+    /// 应用编码队列自恢复开关（3FUI `应用自恢复设置`）。
+    ///
+    /// 关闭：完成在途写入后停写、清空待写/排序/修复、清零字节计数与已保存预设 ID 集合、
+    /// 删除主/备/旧 pending 缓存；保留内存队列与断开任务监视。
+    /// 开启：从当前内存队列 0ms 重建完整检查点（空队列写空检查点），序号只增不减。
+    SetSelfRecovery(bool),
     /// 手动开始（绕过并发上限；仅未处理任务生效）。
     Start(Vec<TaskId>),
     /// 暂停。
@@ -873,6 +964,16 @@ pub enum QueueCommand {
     RequestSnapshot,
 }
 
+/// 批量添加预设任务的一项：只携带输入路径。
+///
+/// 任务名称由引擎按 3FUI 规则从输入文件名回退并套用名称混淆配置；输出为空，
+/// 启动前再由输出安全逻辑自动命名/预留。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPresetSpec {
+    /// 输入文件（或目录项；目录已由批量 worker 展开）。
+    pub input: PathBuf,
+}
+
 /// 任务摘要（UI 列表/事件快照用）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskSummary {
@@ -886,6 +987,8 @@ pub struct TaskSummary {
     pub output: PathBuf,
     /// 输出文件是否自动命名生成。
     pub output_auto_named: bool,
+    /// 任务使用的 FFmpeg 功能（按功能解析 ffmpeg/ffprobe；默认主要编码任务）。
+    pub feature: FfmpegFeature,
     /// 任务状态。
     pub state: TaskState,
     /// 进度。
@@ -920,7 +1023,9 @@ pub struct TaskSummary {
     /// 已生成步骤的实际执行命令行（空表示尚无步骤/尚未生成）。
     pub step_commands: Vec<String>,
     /// 预设（命令行任务为 `None`；查看参数/应用预设/实时生成命令行用）。
-    pub preset: Option<PresetV6>,
+    pub preset: Option<Arc<PresetV6>>,
+    /// 失败阶段瞬态摘要（不持久化；用于失败弹窗/缺失引导）。
+    pub failure: Option<TaskFailureSummary>,
     /// 现成命令行 argv（命令行任务；预设任务为 `None`）。
     pub command_line_args: Option<Vec<String>>,
 }
@@ -938,6 +1043,7 @@ impl TaskSummary {
             input: task.input.clone(),
             output: task.output.clone(),
             output_auto_named: task.output_auto_named,
+            feature: task.ffmpeg_feature,
             state: task.state,
             progress: task.progress.clone(),
             current_step: task.current_step,
@@ -955,9 +1061,10 @@ impl TaskSummary {
             step_commands: task
                 .steps
                 .iter()
-                .map(|step| step_command_text(step, config))
+                .map(|step| step_command_text(step, config, task.ffmpeg_feature))
                 .collect(),
             preset: task.preset.clone(),
+            failure: task.failure.clone(),
             command_line_args: task.command_line.clone(),
         }
     }
@@ -967,7 +1074,7 @@ impl TaskSummary {
 ///
 /// 步骤已实际启动（`实际执行文件名` 非空）时用实际进程名 + 实际参数；
 /// 尚未启动按当前设置的进程名生成。
-fn step_command_text(step: &Step, config: &EngineConfig) -> String {
+fn step_command_text(step: &Step, config: &EngineConfig, feature: FfmpegFeature) -> String {
     if !step.actual_program.trim().is_empty() {
         let program = crate::queue::format_process_name(&step.actual_program);
         let args = step.actual_args.trim();
@@ -977,7 +1084,7 @@ fn step_command_text(step: &Step, config: &EngineConfig) -> String {
             format!("{program} {args}")
         };
     }
-    let (program, args) = actual_command_parts(config, step.stage, &step.command_line);
+    let (program, args) = actual_command_parts(config, feature, step.stage, &step.command_line);
     let args = args.trim();
     if args.is_empty() {
         program
@@ -992,20 +1099,25 @@ fn step_command_text(step: &Step, config: &EngineConfig) -> String {
 /// - `argv` 已切开时优先用 `display`（3FUI 命令行的引号文本）。
 fn actual_command_parts(
     config: &EngineConfig,
+    feature: FfmpegFeature,
     stage: CommandStage,
     display: &str,
 ) -> (String, String) {
-    (program_display(config, stage), display.to_owned())
+    (program_display(config, feature, stage), display.to_owned())
 }
 
 /// 阶段对应的进程显示名（3FUI `获取FFmpeg进程文件名` / `获取FFprobe进程文件名`）。
-fn program_display(config: &EngineConfig, stage: CommandStage) -> String {
+///
+/// 取该功能解析出的 ffmpeg/ffprobe 路径字符串（经 `format_process_name` 处理空白引号）；
+/// 步骤已有 `actual_program` 时由 [`step_command_text`] 优先使用实际执行名。
+fn program_display(config: &EngineConfig, feature: FfmpegFeature, stage: CommandStage) -> String {
+    let programs = config.feature_programs.get(feature);
     let program = if stage == CommandStage::ProbeDuration {
-        config.ffprobe_display.as_str()
+        &programs.ffprobe
     } else {
-        config.ffmpeg_display.as_str()
+        &programs.ffmpeg
     };
-    crate::queue::format_process_name(program)
+    crate::queue::format_process_name(&program.to_string_lossy())
 }
 
 /// 把子进程（含其后代/包装器派生的真实编码进程）绑定到指定处理器核心
@@ -1101,15 +1213,23 @@ pub enum QueueEvent {
         /// 保存失败时的错误信息；`None` 表示成功。
         error: Option<String>,
     },
+    /// 自恢复开关应用结果（[`QueueCommand::SetSelfRecovery`] 的应答）。
+    SelfRecoveryApplied {
+        /// 应用后的开关状态。
+        enabled: bool,
+        /// 关闭时删除缓存/同步 Writer 失败的错误；`None` 表示成功。
+        error: Option<String>,
+    },
     /// 断开任务的进程已消失（状态改「已停止」+ 清 PID）：UI 立即刷新该行。
     TaskDisconnected {
         /// 任务 ID。
         id: TaskId,
     },
-    /// 队列持久化文件加载失败（坏 JSON/版本不符）。
+    /// 队列持久化文件加载失败（坏 JSON/版本不符），或启动时关闭自恢复但删除缓存失败。
     ///
     /// 3FUI `恢复持久化队列` 抛 `InvalidDataException` 由 UI 弹窗；
     /// 引擎**保留原文件、不阻塞启动**，由 app 决定如何提示（不静默清洗）。
+    /// app 按当前自恢复开关选择正文前缀（恢复编码队列失败：/删除编码队列缓存失败：）。
     QueueLoadFailed {
         /// 持久化文件路径。
         path: PathBuf,
@@ -1145,12 +1265,8 @@ pub struct EngineConfig {
     pub planner: Arc<dyn PlanProvider>,
     /// 数据目录（`QueueTasks.json` 队列持久化文件、旧未处理任务缓存等）。
     pub data: DataPaths,
-    /// ffmpeg 可执行文件。
-    pub ffmpeg: PathBuf,
-    /// ffprobe 可执行文件。
-    pub ffprobe: PathBuf,
-    /// 子进程工作目录（`None` 继承当前目录）。
-    pub work_dir: Option<PathBuf>,
+    /// 8 个功能各自解析出的 ffmpeg/ffprobe 路径表（任务开始时按任务功能取一次快照）。
+    pub feature_programs: FeatureProgramsTable,
     /// 事件循环 tick。
     pub tick: Duration,
     /// 并发设置原始值（3FUI 索引式：上限 = clamp(setting+1,1,10)）。
@@ -1166,10 +1282,16 @@ pub struct EngineConfig {
     /// 失败/停止后对本任务本次创建的报废输出的处理方式
     /// （3FUI `任务失败自动删除输出文件` 三态；只处理 `.mp4`）。
     pub failed_output_delete: FailedOutputDelete,
-    /// ffmpeg 进程显示名（3FUI 设置里的进程文件名，空则回退 `ffmpeg`）。
-    pub ffmpeg_display: String,
-    /// ffprobe 进程显示名。
-    pub ffprobe_display: String,
+    /// 是否启用编码队列自恢复（3FUI `启用编码队列自恢复`，默认开启）。
+    ///
+    /// 启动时关闭：不读取 v3 文件、不恢复任务，删除主/备/旧 pending 缓存；开启：按 v3 恢复。
+    /// 运行期切换由 [`QueueCommand::SetSelfRecovery`] 处理。
+    pub self_recovery_enabled: bool,
+    /// 等待队列写入线程响应（`SnapshotRequest`/`WriteFinished`/禁用启用应答）的上限。
+    ///
+    /// 默认 30s；超时后引擎按令牌丢弃迟到事件并安全重建 Writer（等待旧写入线程退出后
+    /// 以完整检查点重试），测试可缩短以覆盖慢写盘/超时路径。
+    pub writer_response_timeout: Duration,
     /// 指定处理器核心（3FUI `指定处理器核心`；空 = 不限制）。
     pub affinity_cores: Vec<u32>,
     /// 任务名称混淆（3FUI `任务名称混淆`；默认不混淆）。
@@ -1185,6 +1307,11 @@ pub struct EngineConfig {
     pub disconnect_poll_initial_delay: Duration,
     /// 断开任务内部轮询周期（3FUI 恢复监视器 2000ms；测试可缩短）。
     pub disconnect_poll_interval: Duration,
+    /// 分段后台 IO 端口（哈希/索引/清单/扫描校验解析；可注入假实现阻塞/取消测试）。
+    pub segment_io: Arc<dyn crate::queue::segment::SegmentIo>,
+    /// 测试专用：写入线程每次写盘前的延迟（纳秒，共享原子值；生产默认 0 且不启用）。
+    #[cfg(test)]
+    pub(crate) writer_test_delay_ns: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EngineConfig {
@@ -1198,9 +1325,7 @@ impl EngineConfig {
             runner,
             planner,
             data,
-            ffmpeg: PathBuf::from("ffmpeg"),
-            ffprobe: PathBuf::from("ffprobe"),
-            work_dir: None,
+            feature_programs: FeatureProgramsTable::all_same("ffmpeg", "ffprobe"),
             tick: Duration::from_millis(50),
             concurrency_setting: 0,
             auto_start: true,
@@ -1208,21 +1333,36 @@ impl EngineConfig {
             progress_log_keep: 0,
             stop_grace: Duration::from_secs(2),
             failed_output_delete: FailedOutputDelete::RecycleBin,
-            ffmpeg_display: "ffmpeg".to_owned(),
-            ffprobe_display: "ffprobe".to_owned(),
+            self_recovery_enabled: true,
+            writer_response_timeout: WRITER_RESPONSE_TIMEOUT,
             affinity_cores: Vec::new(),
             task_name_obfuscation: TaskNameObfuscation::None,
             process_control: Arc::new(SystemProcessControl::new()),
             recycle: None,
             disconnect_poll_initial_delay: DISCONNECT_POLL_INITIAL_DELAY,
             disconnect_poll_interval: DISCONNECT_POLL_INTERVAL,
+            segment_io: Arc::new(ThreadSegmentIo::new()),
+            #[cfg(test)]
+            writer_test_delay_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// 设置分段后台 IO 端口（测试注入可阻塞/可取消假实现；生产默认线程 + channel）。
+    pub fn with_segment_io(mut self, io: Arc<dyn crate::queue::segment::SegmentIo>) -> Self {
+        self.segment_io = io;
+        self
     }
 
     /// 缩短/调整断开任务内部轮询（测试用；生产保持 3FUI 的 1000/2000ms）。
     pub fn with_disconnect_poll(mut self, initial_delay: Duration, interval: Duration) -> Self {
         self.disconnect_poll_initial_delay = initial_delay;
         self.disconnect_poll_interval = interval;
+        self
+    }
+
+    /// 调整等待队列写入线程响应的上限（默认 30s；测试用更小值覆盖超时重建）。
+    pub fn with_writer_response_timeout(mut self, timeout: Duration) -> Self {
+        self.writer_response_timeout = timeout;
         self
     }
 
@@ -1238,26 +1378,42 @@ impl EngineConfig {
         self
     }
 
-    /// 设置 ffmpeg/ffprobe 路径。
+    /// 设置 ffmpeg/ffprobe 路径：所有功能使用同一对路径（测试/自检/兼容）。
     pub fn with_programs(
         mut self,
         ffmpeg: impl Into<PathBuf>,
         ffprobe: impl Into<PathBuf>,
     ) -> Self {
-        self.ffmpeg = ffmpeg.into();
-        self.ffprobe = ffprobe.into();
+        self.feature_programs = FeatureProgramsTable::all_same(ffmpeg, ffprobe);
+        self
+    }
+
+    /// 设置按功能解析出的 ffmpeg/ffprobe 路径表。
+    pub fn with_feature_programs(mut self, programs: FeatureProgramsTable) -> Self {
+        self.feature_programs = programs;
+        self
+    }
+
+    /// 设置单个功能的 ffmpeg/ffprobe 路径（其它功能保持原表）。
+    pub fn with_feature_programs_for(
+        mut self,
+        feature: FfmpegFeature,
+        ffmpeg: impl Into<PathBuf>,
+        ffprobe: impl Into<PathBuf>,
+    ) -> Self {
+        self.feature_programs.set(
+            feature,
+            FeaturePrograms {
+                ffmpeg: ffmpeg.into(),
+                ffprobe: ffprobe.into(),
+            },
+        );
         self
     }
 
     /// 设置并发设置原始值。
     pub fn with_concurrency_setting(mut self, setting: u32) -> Self {
         self.concurrency_setting = setting;
-        self
-    }
-
-    /// 设置工作目录。
-    pub fn with_work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.work_dir = Some(dir.into());
         self
     }
 
@@ -1314,6 +1470,96 @@ enum TaskOutcome {
     Stopped,
 }
 
+/// 分段段循环的下一步（纯数据，便于释放对运行态的借用后再推进）。
+enum SegmentLoopStep {
+    /// 提交复用哈希（`part` 存在且索引有校验和）。
+    HashReuse { index: usize, part: PathBuf },
+    /// 编码该段（`truncate` = 先截断索引校验列表）。
+    Encode { index: usize, truncate: bool },
+    /// 提交清单写入。
+    Manifest { path: PathBuf, text: String },
+}
+
+/// 后台 IO 已完成的结果（连同上下文）；未完成返回 `None`。
+enum SegmentIoReady {
+    LoadIndex(Result<Option<Vec<u8>>, String>),
+    SaveIndex {
+        next: SaveIndexNext,
+        result: Result<(), String>,
+    },
+    WriteManifest(Result<(), String>),
+    Hash {
+        purpose: SegmentHashPurpose,
+        index: usize,
+        result: Result<String, String>,
+    },
+    FinishScan(Result<SegmentIndex, crate::segment::SegmentError>),
+    FinishValidate {
+        index: usize,
+        frames: u64,
+        result: Result<String, crate::segment::SegmentError>,
+    },
+}
+
+/// 轮询当前等待中的后台 IO 结果（令牌不匹配/未完成 → `None`）。
+fn segment_io_ready(runtime: &RunningTask) -> Option<SegmentIoReady> {
+    let segment = runtime.segment.as_ref()?;
+    let wait = segment.wait.as_ref()?;
+    match wait {
+        SegmentIoWait::LoadIndex { token, handle } if *token == segment.wait_token => {
+            handle.try_take().map(SegmentIoReady::LoadIndex)
+        }
+        SegmentIoWait::SaveIndex {
+            token,
+            next,
+            handle,
+        } if *token == segment.wait_token => {
+            handle.try_take().map(|result| SegmentIoReady::SaveIndex {
+                next: *next,
+                result,
+            })
+        }
+        SegmentIoWait::WriteManifest { token, handle } if *token == segment.wait_token => {
+            handle.try_take().map(SegmentIoReady::WriteManifest)
+        }
+        SegmentIoWait::Hash {
+            token,
+            purpose,
+            index,
+            handle,
+        } if *token == segment.wait_token => handle.try_take().map(|result| SegmentIoReady::Hash {
+            purpose: *purpose,
+            index: *index,
+            result,
+        }),
+        SegmentIoWait::FinishScan { token, handle } if *token == segment.wait_token => {
+            handle.try_take().map(SegmentIoReady::FinishScan)
+        }
+        SegmentIoWait::FinishValidate {
+            token,
+            index,
+            frames,
+            handle,
+        } if *token == segment.wait_token => {
+            handle
+                .try_take()
+                .map(|result| SegmentIoReady::FinishValidate {
+                    index: *index,
+                    frames: *frames,
+                    result,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// 当前时间（Unix 纪元起纳秒；系统时间异常回退 0）。
+fn unix_time_ns(time: std::time::SystemTime) -> i128 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct RunStats {
     completed: usize,
@@ -1323,10 +1569,15 @@ struct RunStats {
 /// 运行中任务的引擎私有上下文。
 struct RunningTask {
     token: ExecToken,
+    /// 本次执行开始时按任务功能解析出的 ffmpeg/ffprobe 快照（探针/重建步骤/二压/合并沿用）。
+    programs: FeaturePrograms,
     child: Option<Box<dyn ChildHandle>>,
     parser: ProgressParser,
+    /// 当前阶段的诊断会话（每阶段新建/重置；进程输出非进度行喂入）。
+    diagnostic: DiagnosticSession,
     cleanup: TempCleanup,
-    output_preexisted: bool,
+    /// 当前阶段失败/手动停止时允许清理的输出候选（每阶段开始生成）。
+    cleanup_candidate: Option<PathBuf>,
     plan_stages: Vec<GeneratedStage>,
     last_progress_emit: Instant,
     progress_dirty: bool,
@@ -1335,6 +1586,82 @@ struct RunningTask {
     last_structure_version: u64,
     /// 上次发送的最近进度行序号（`None` = 尚未发送/当前无进度行）。
     last_progress_seq: Option<u64>,
+    /// 分段运行态（普通任务为 `None`；不进入任务/步骤快照）。
+    segment: Option<SegmentRun>,
+}
+
+/// 引擎侧待写任务集合：按首次登记顺序保存唯一任务 ID（等价 3FUI `待写任务` 集合）。
+#[derive(Debug, Default)]
+struct DirtyTasks {
+    order: VecDeque<TaskId>,
+    set: HashSet<TaskId>,
+}
+
+impl DirtyTasks {
+    fn insert(&mut self, id: TaskId) {
+        if self.set.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+    }
+
+    fn remove(&mut self, id: &TaskId) {
+        if self.set.remove(id) {
+            self.order.retain(|existing| existing != id);
+        }
+    }
+
+    /// 按登记顺序取出全部 ID 并清空集合。
+    fn take_all(&mut self) -> Vec<TaskId> {
+        self.set.clear();
+        self.order.drain(..).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
+/// 等待写入线程事件的失败类型（超时需重建 Writer；线程退出/不可用同样需恢复）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterWaitError {
+    /// 等待超过 `EngineConfig::writer_response_timeout`。
+    Timeout,
+    /// 写入线程已退出（通道断开）。
+    Disconnected,
+    /// 当前没有可用写入线程。
+    Unavailable,
+}
+
+impl WriterWaitError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Timeout => "等待队列写入线程响应超时",
+            Self::Disconnected => "队列写入线程已退出",
+            Self::Unavailable => "队列写入线程不可用",
+        }
+    }
+}
+
+/// 启动队列写入线程（测试可按 `EngineConfig` 的共享原子延迟注入慢写盘）。
+fn spawn_engine_writer(
+    config: &EngineConfig,
+    path: &Path,
+    seed: WriterSeed,
+) -> Result<JournalWriter, String> {
+    #[cfg(test)]
+    {
+        JournalWriter::spawn_with_test_delay(path, seed, Arc::clone(&config.writer_test_delay_ns))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config;
+        JournalWriter::spawn(path, seed)
+    }
 }
 
 struct EngineState {
@@ -1355,38 +1682,33 @@ struct EngineState {
     /// 3FUI 6.6.0 `等待停止清理后调度起始索引`：并发位满/无任务可启动且存在
     /// 「已停止但仍在执行（停止清理中）」任务时记录扫描起点，其收尾后从这里继续。
     waiting_cleanup_start: Option<usize>,
-    /// 队列是否有未写盘的变化（结构/状态/进度；500ms 去抖保存用）。
-    queue_dirty: bool,
-    /// 上次成功/尝试写盘时间（3FUI 500ms 去抖）。
-    last_queue_save: Instant,
+    /// 队列写入线程（v3 两阶段协议；`None` 仅在线程启动失败/关闭后）。
+    writer: Option<JournalWriter>,
+    /// 当前有写入请求在写入线程中处理（从发送 `BeginWrite` 到收到 `WriteFinished`）。
+    write_in_flight: bool,
+    /// 当前在途写入令牌（`SnapshotRequest`/`WriteFinished` 必须与之一致，防迟到事件错配）。
+    in_flight_token: Option<u64>,
+    /// 超时/异常后正在回收的旧 Writer 线程（完成前不启动新 Writer，避免并发写盘）。
+    writer_retire: Option<thread::JoinHandle<()>>,
+    /// 下一次自动保存的到期时间（首次请求起 500ms、失败后 5s；已预约期间不重置）。
+    save_deadline: Option<Instant>,
+    /// 待写任务 ID（含已删除任务 ID；按登记顺序去重）。
+    dirty_tasks: DirtyTasks,
+    /// 待写新增任务 ID（按入队顺序；保存收集时转换为新增列表）。
+    dirty_additions: Vec<TaskId>,
+    /// 队列排序是否变化（保存时写完整 `顺序`）。
+    dirty_order: bool,
+    /// 待修复副本：下一次保存必须写完整检查点（加载修复/写入失败后）。
+    repair: bool,
+    /// 自恢复开关（运行期可变；关闭状态停写/不恢复，保留内存队列与断开监视）。
+    self_recovery_enabled: bool,
     /// 恢复期抑制写盘/自动调度（3FUI `正在恢复队列`）。
     restoring: bool,
     /// 断开任务内部轮询的下次到期时间（3FUI 恢复监视器 1000/2000ms）。
     disconnect_poll_deadline: Instant,
-    /// 持久化文件加载失败（坏 JSON/版本不符）：保留原文件，禁止自动覆盖/删除，
-    /// 自动保存跳过并等待人工处理（可用 [`QueueEvent::QueueLoadFailed`] 提示）。
+    /// 持久化文件加载失败且归档失败/原文件未移走：保留原文件、本会话暂停保存，
+    /// 自动保存跳过（可用 [`QueueEvent::QueueLoadFailed`] 提示）。
     queue_load_error: Option<String>,
-    /// 旧未处理任务缓存必须保留（迁移失败/坏旧缓存/合法空新文件）：
-    /// 退出时**不得**用空队列覆盖旧缓存，也不得无条件删除（重要）。
-    legacy_cache_keep: bool,
-}
-
-/// 报废输出清理的判定：空路径/非本次创建/等于输入/非 `.mp4`/文件不存在 → 不清理。
-///
-/// `output_is_file` 由调用方传入（生产为 `Path::is_file()`），便于纯函数单测。
-fn should_cleanup_failed_output(
-    output: &Path,
-    input: &Path,
-    output_preexisted: bool,
-    output_is_file: bool,
-) -> bool {
-    !output_preexisted
-        && !output.as_os_str().is_empty()
-        && output_is_file
-        && output != input
-        && output
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
 }
 
 /// 报废输出清理的执行结果（日志文本 + 是否调用过永久删除实现）。
@@ -1471,48 +1793,24 @@ fn cleanup_failed_output_file(
     }
 }
 
-/// 视频预设未写输出容器时的回退容器（与 3FUI 面板「输出容器」默认一致）。
-pub const DEFAULT_VIDEO_OUTPUT_CONTAINER: &str = ".mp4";
-
-/// 计算输出路径；视频预设未写容器时用面板默认容器 `.mp4` 再算一次。
-///
-/// 3FUI 内置「仅包含视频参数」类预设（`x264 最终压制 8bit 兼容` 等）**不写**输出容器，
-/// 由面板的「输出容器」下拉框提供（默认 `.mp4`）。命令行启动参数（`-i + --preset-file`）
-/// 没有面板，历史实现因此算出空输出路径 → ffmpeg 以空参数结束 → 任务立即失败。
-/// 这里通过「带默认容器的预设副本再算一次」复用全部自动命名/去重规则，
-/// 返回 `(路径, 使用的回退容器)`，由调用方写日志说明规则。
-fn compute_output_path_with_video_fallback(
-    preset: &crate::preset::PresetV6,
-    input: &Path,
-    reserved: &HashSet<PathBuf>,
-    now: SystemTime,
-) -> (PathBuf, Option<&'static str>) {
-    let path = crate::command::output::compute_output_path(preset, input, reserved, now);
-    if !path.as_os_str().is_empty() {
-        return (path, None);
-    }
-    let is_video = matches!(
-        preset.video_encoder_type,
-        crate::preset::VideoEncoderType::Video
-    );
-    if !is_video || !preset.output_container.trim().is_empty() {
-        return (path, None);
-    }
-    let mut fallback = preset.clone();
-    fallback.output_container = DEFAULT_VIDEO_OUTPUT_CONTAINER.to_owned();
-    let fallback_path =
-        crate::command::output::compute_output_path(&fallback, input, reserved, now);
-    if fallback_path.as_os_str().is_empty() {
-        (fallback_path, None)
-    } else {
-        (fallback_path, Some(DEFAULT_VIDEO_OUTPUT_CONTAINER))
-    }
-}
-
 impl EngineState {
     fn new(config: EngineConfig, event_tx: Sender<QueueEvent>) -> Self {
         let auto_start_enabled = config.auto_start;
+        let self_recovery_enabled = config.self_recovery_enabled;
         let disconnect_poll_initial_delay = config.disconnect_poll_initial_delay;
+        // 默认 writer（无 v3 文件/测试直接构造 EngineState 用）；`startup` 成功加载 v3 后
+        // 会以加载状态重新 seed 替换。
+        let writer = match spawn_engine_writer(
+            &config,
+            &queue_file_path(&config.data),
+            WriterSeed::default(),
+        ) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                eprintln!("[ffmpegfreeui-rs][警告] {error}");
+                None
+            }
+        };
         Self {
             config,
             event_tx,
@@ -1526,12 +1824,19 @@ impl EngineState {
             completion_had_error: false,
             schedule_requests: VecDeque::new(),
             waiting_cleanup_start: None,
-            queue_dirty: false,
-            last_queue_save: Instant::now(),
+            writer,
+            write_in_flight: false,
+            in_flight_token: None,
+            writer_retire: None,
+            save_deadline: None,
+            dirty_tasks: DirtyTasks::default(),
+            dirty_additions: Vec::new(),
+            dirty_order: false,
+            repair: false,
+            self_recovery_enabled,
             restoring: false,
             disconnect_poll_deadline: Instant::now() + disconnect_poll_initial_delay,
             queue_load_error: None,
-            legacy_cache_keep: false,
         }
     }
 
@@ -1560,7 +1865,9 @@ impl EngineState {
                 self.process_schedule_requests();
                 self.check_completion_sound();
             }
-            // 500ms 去抖保存（结构/状态/进度脏标记；恢复期抑制）。
+            // 接收写入线程事件（WriteFinished 等）并处理 500ms/5s 保存调度。
+            self.poll_writer_events();
+            self.poll_writer_rebuild();
             self.maybe_flush_queue_save();
             self.flush_events();
             if self.shutdown.is_some() && self.running.is_empty() {
@@ -1570,176 +1877,164 @@ impl EngineState {
         self.finish();
     }
 
-    /// 启动静默恢复（3FUI `FormMain_v6_Shown → 恢复持久化队列`）：
+    /// 启动静默恢复（3FUI `FormMain_v6_Shown → 恢复持久化队列`，v3 journal）：
     ///
-    /// - `QueueTasks.json` 存在 → 逐项恢复（保留 TaskId，不自动开始/调度；Running/Paused
-    ///   按 PID 身份判定断开/已停止），成功后删除旧未处理任务缓存(3FUI :204)；
-    /// - 无新文件 → 迁移旧 `QueuePendingTasks_v6.json`(3FUI :120,:209-213)后删旧文件；
-    /// - 坏 JSON/版本不符 → **保留原文件**、发 [`QueueEvent::QueueLoadFailed`]、不阻塞启动，
-    ///   且本会话禁止自动写盘（避免覆盖用户数据）。
+    /// - 有效 v3 快照（含空检查点）→ 恢复任务（保留 TaskId，不自动开始/调度；
+    ///   Running/Paused 按保存的进程身份判定断开/已停止），初始化 writer 状态；
+    ///   只有 `needs_repair` 或存在恢复后已结束进程时才登记待写并 500ms 后保存；
+    ///   成功后删除旧 pending 两处历史位置（空检查点也算成功恢复）；
+    /// - 无 v3 文件/旧 v1/v2 journal/旧全量 JSON/随机首行 → 空队列、无错误、不归档、
+    ///   不迁移、不删除旧 pending（旧文件保留原位直到首次 v3 保存覆盖）；
+    /// - 无可用快照且有读取/归档错误 → 发 [`QueueEvent::QueueLoadFailed`]；归档失败或
+    ///   原文件未移走时保留原文件并暂停本会话自动保存，不阻塞启动。
+    /// - 自恢复关闭（3FUI 6.6.11）→ **不读取任何队列文件**，删除主/备/旧 pending 缓存并
+    ///   以禁用状态初始化 Writer（空队列）；删除失败发 [`QueueEvent::QueueLoadFailed`]
+    ///   （app 以“删除编码队列缓存失败：”前缀提示）。
     fn startup(&mut self) {
         self.restoring = true;
+        let path = queue_file_path(&self.config.data);
+        if !self.self_recovery_enabled {
+            // 禁用状态：Writer 以禁用 seed 启动，不读文件；删除缓存走 Writer 禁用路径
+            // （等待在途写入为空），失败时回退直接删除并报告。
+            let seed = WriterSeed {
+                enabled: false,
+                ..WriterSeed::default()
+            };
+            match spawn_engine_writer(&self.config, &path, seed) {
+                Ok(writer) => self.writer = Some(writer),
+                Err(error) => {
+                    self.writer = None;
+                    eprintln!("[ffmpegfreeui-rs][警告] {error}");
+                }
+            }
+            if let Err(error) = self.disable_writer_and_delete_caches() {
+                eprintln!("[ffmpegfreeui-rs][警告] 删除编码队列缓存失败：{error}");
+                let _ = self.event_tx.send(QueueEvent::QueueLoadFailed {
+                    path: path.clone(),
+                    error,
+                });
+            }
+            self.restoring = false;
+            self.mark_snapshot();
+            self.flush_events();
+            return;
+        }
         let mut restored_event: Option<(usize, usize)> = None;
-        let mut migrated = false;
-        let legacy_cache_path = cache::cache_file_path(&self.config.data);
-        match crate::queue::persistence::load_queue(&self.config.data) {
-            Ok(Some(file)) => {
-                let tasks = file.to_tasks();
+        let mut changed_ids: Vec<TaskId> = Vec::new();
+        let mut save_needed = false;
+        match load_journal(&path) {
+            JournalLoad::Loaded(loaded) => {
+                let seed = WriterSeed::from_loaded(&loaded);
+                match spawn_engine_writer(&self.config, &path, seed) {
+                    Ok(writer) => self.writer = Some(writer),
+                    Err(error) => {
+                        self.writer = None;
+                        eprintln!("[ffmpegfreeui-rs][警告] {error}");
+                    }
+                }
+                if !loaded.read_errors.is_empty() {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 恢复编码队列时忽略了损坏副本（已继续使用可用快照）：\n{}",
+                        loaded.read_errors.join("\n")
+                    );
+                }
+                let tasks = loaded.file.to_tasks();
                 let count = tasks.len();
                 if count > 0 {
-                    let disconnected = self.apply_restored_tasks(tasks);
+                    let (disconnected, changed) = self.apply_restored_tasks(tasks);
                     restored_event = Some((count, disconnected));
-                    // 3FUI `恢复持久化队列` 末尾：删除旧未处理任务缓存（新文件已确认有效）。
-                    if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
-                    }
+                    changed_ids = changed;
                 } else {
-                    // 合法空队列文件：3FUI 恢复结果 Count=0 提前返回 → 不迁移、不删旧缓存。
-                    // 这里仍发 Restored{0,0} 供 app 状态同步；旧缓存标记保留（退出时不动）。
-                    self.legacy_cache_keep = legacy_cache_path.is_file();
                     restored_event = Some((0, 0));
                 }
+                // 成功恢复一个 v3 快照（即使空检查点）→ 删除旧 pending 两处历史位置；
+                // 删除失败只记错误、不阻塞。
+                if let Err(error) =
+                    crate::queue::cache::delete_legacy_pending_caches(&self.config.data)
+                {
+                    eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
+                }
+                self.repair = loaded.needs_repair;
+                save_needed = loaded.needs_repair || !changed_ids.is_empty();
             }
-            Ok(None) => {
-                migrated = self.migrate_legacy_pending_cache();
+            JournalLoad::MissingOrUnsupported => {
+                // 无 v3 快照：空队列、无错误；不迁移/不删除旧 pending；旧文件保留原位，
+                // 直到第一次触发 v3 保存时被检查点原子替换。
             }
-            Err(error) => {
-                let path = crate::queue::persistence::queue_file_path(&self.config.data);
-                // 坏文件已归档为 `.corrupt-*`(`Archived`)时，原数据已保留、目录可重写，
-                // 因此**不**设置 `queue_load_error`（否则本会话永远不再保存）；下次去抖/退出保存
-                // 会重建主文件 + 备份。归档失败(`Corrupt`)或 IO 错误则保留原文件且暂停保存。
-                let recoverable =
-                    matches!(error, crate::queue::persistence::PersistError::Archived(_));
-                if recoverable {
+            JournalLoad::Failed {
+                dialog_message,
+                archive_failed,
+            } => {
+                // 归档失败（或原文件仍留在原位，如读取 IO 失败）：保留原文件并暂停本会话保存；
+                // 归档成功且主备都已移走时允许后续保存重建（损坏数据已归档保留）。
+                let unarchived =
+                    archive_failed || path.exists() || queue_backup_path(&path).exists();
+                if unarchived {
+                    self.queue_load_error = Some(dialog_message.clone());
                     eprintln!(
-                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（坏文件已归档，稍后将重建）：{error}"
+                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（已保留原文件、本会话暂停保存）：{dialog_message}"
                     );
                 } else {
                     eprintln!(
-                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（已保留原文件、本会话暂停保存）：{error}"
+                        "[ffmpegfreeui-rs][警告] 恢复编码队列失败（损坏文件已归档保留，后续保存可重建）：{dialog_message}"
                     );
-                    self.queue_load_error = Some(error.to_string());
                 }
-                // 新文件损坏/归档：旧未处理缓存同样不得在退出时被删除/覆盖（保留用户数据）。
-                self.legacy_cache_keep = legacy_cache_path.is_file();
                 let _ = self.event_tx.send(QueueEvent::QueueLoadFailed {
-                    path,
-                    error: error.to_string(),
+                    path: path.clone(),
+                    error: dialog_message,
                 });
             }
         }
         self.restoring = false;
-        self.queue_dirty = true;
+        // 恢复后已结束进程/状态归一 → 登记待写并 500ms 后保存；无修复/无变化不写盘。
+        for id in changed_ids {
+            self.mark_task_dirty(&id);
+        }
+        if save_needed {
+            self.request_save();
+        }
         if let Some((tasks, disconnected)) = restored_event {
             let _ = self.event_tx.send(QueueEvent::Restored {
                 tasks,
                 disconnected,
             });
         }
-        // 3FUI 迁移旧缓存是「立即保存」：**先写新 QueueTasks.json 成功，再删旧缓存**；
-        // 写失败则保留旧缓存并报错（防“先删后写失败丢数据”）。
-        if migrated {
-            match self.flush_queue_save() {
-                Ok(()) => {
-                    if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
-                    }
-                }
-                Err(error) => {
-                    self.legacy_cache_keep = true;
-                    let path = crate::queue::persistence::queue_file_path(&self.config.data);
-                    eprintln!(
-                        "[ffmpegfreeui-rs][警告] 迁移旧缓存后写入新队列失败（已保留旧缓存）：{error}"
-                    );
-                    let _ = self.event_tx.send(QueueEvent::QueueSaveFailed {
-                        path,
-                        error: format!(
-                            "迁移旧未处理任务缓存后写入队列失败（旧缓存已保留）：{error}"
-                        ),
-                    });
-                }
-            }
-        }
         // 3FUI 启动恢复不自动开始任何任务：这里不请求自动调度。
         self.mark_snapshot();
         self.flush_events();
     }
 
-    /// 迁移旧 `QueuePendingTasks_v6.json`（3FUI `迁移旧未处理任务缓存`）：
-    /// 转换成新格式任务列表并加入队列，返回是否发生迁移。
-    ///
-    /// **删除旧缓存不在本函数内**：调用方(`startup`)先写新 `QueueTasks.json` 成功后再删，
-    /// 写失败保留旧缓存并置 `legacy_cache_keep`。坏旧缓存/版本不符同样保留原文件。
-    fn migrate_legacy_pending_cache(&mut self) -> bool {
-        let cache_data =
-            match crate::queue::persistence::load_legacy_pending_cache(&self.config.data) {
-                Ok(Some(cache)) => cache,
-                Ok(None) => return false,
-                Err(error) => {
-                    // 旧缓存坏/版本不符：保留旧文件（退出也不得删/覆盖），不阻塞启动。
-                    self.legacy_cache_keep = true;
-                    let path = cache::cache_file_path(&self.config.data);
-                    eprintln!(
-                        "[ffmpegfreeui-rs][警告] 旧未处理任务缓存迁移失败（已保留）：{error}"
-                    );
-                    let _ = self.event_tx.send(QueueEvent::QueueLoadFailed {
-                        path,
-                        error: format!(
-                            "旧未处理任务缓存损坏或版本不受支持（已保留原文件）：{error}"
-                        ),
-                    });
-                    return false;
-                }
-            };
-        let file = crate::queue::persistence::migrate_from_pending_cache(&cache_data);
-        let tasks = file.to_tasks();
-        if tasks.is_empty() {
-            // 旧缓存合法但无任务：3FUI 迁移后保存空快照（删除新文件）并删旧缓存。
-            if let Err(error) = cache::delete_pending(&self.config.data) {
-                eprintln!("[ffmpegfreeui-rs][警告] 删除旧未处理任务缓存失败：{error}");
-            }
-            return false;
-        }
-        self.apply_restored_tasks(tasks);
-        true
-    }
-
     fn finish(&mut self) {
-        // 退出语义（3FUI「保留未执行/清除全部」的引擎侧映射）：
-        // - WaitRunning（等待运行中的任务完成）：保存未处理任务缓存；
-        // - StopRunning（立即停止并退出）/ Detach：删除旧缓存（起由持久化文件接管）。
-        if self.legacy_cache_keep {
-            // 迁移失败/坏旧缓存/新文件损坏：旧 `QueuePendingTasks_v6.json` 必须原样保留，
-            // 既不能用空队列覆盖（Wait 模式 save_pending），也不能无条件删除(Stop/Detach)。
-        } else {
-            match self.shutdown {
-                Some(ShutdownMode::WaitRunning) => {
-                    match cache::save_pending(&self.config.data, &self.tasks) {
-                        Ok(0) => {
-                            if let Err(error) = cache::delete_pending(&self.config.data) {
-                                eprintln!(
-                                    "[ffmpegfreeui-rs][警告] 删除未处理任务缓存失败：{error}"
-                                );
-                            }
-                        }
-                        Ok(_saved) => {}
-                        Err(error) => {
-                            eprintln!("[ffmpegfreeui-rs][警告] 保存未处理任务缓存失败：{error}");
+        // 退出前立即保存队列（3FUI `FormClosing → 立即保存队列`，刷新运行中/暂停/执行中任务；
+        // Detach 保留运行中状态与身份供下次恢复为断开）。写盘由 writer 线程同步完成，
+        // 无待写/排序/修复且无运行中任务时不写盘。旧 pending 缓存不再写入/删除。
+        if let Err(error) = self.perform_save_now(true) {
+            eprintln!("[ffmpegfreeui-rs][警告] 退出前保存编码队列失败：{error}");
+            // 写入线程超时/异常时等待旧线程退出并重建 Writer 后重试一次（修复检查点），
+            // 避免退出时因单次慢写盘/超时丢失待保存的队列状态。
+            if self.writer_retire.is_some() || self.writer.is_none() {
+                match self.wait_for_writer_ready() {
+                    Ok(()) => {
+                        if let Err(error) = self.perform_save_now(true) {
+                            eprintln!(
+                                "[ffmpegfreeui-rs][警告] 退出前重试保存编码队列失败：{error}"
+                            );
                         }
                     }
-                }
-                Some(ShutdownMode::StopRunning | ShutdownMode::Detach) | None => {
-                    if let Err(error) = cache::delete_pending(&self.config.data) {
-                        eprintln!("[ffmpegfreeui-rs][警告] 删除未处理任务缓存失败：{error}");
+                    Err(error) => {
+                        eprintln!(
+                            "[ffmpegfreeui-rs][警告] 退出前等待队列写入线程重建失败：{error}"
+                        );
                     }
                 }
             }
         }
-        // 退出前立即保存队列（3FUI `FormClosing → 立即保存队列`）
-        // Detach 已在 `begin_detach` 保存（此处幂等；坏文件时保留原文件不覆盖）。
-        self.queue_dirty = true;
-        if let Err(error) = self.flush_queue_save() {
-            eprintln!("[ffmpegfreeui-rs][警告] 退出前保存编码队列失败：{error}");
+        // 回收旧 Writer 线程（若仍在退出）后关闭当前 Writer 并 join，确保退出后无残留写入线程。
+        if let Some(handle) = self.writer_retire.take() {
+            let _ = handle.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            writer.shutdown();
         }
         let _ = self.event_tx.send(QueueEvent::Finished {
             errors: self.stats.errors,
@@ -1768,11 +2063,20 @@ impl EngineState {
                 *preset,
                 allow_auto_start,
             ),
+            QueueCommand::AddPresetBatch {
+                specs,
+                preset,
+                allow_auto_start,
+                request_id,
+            } => {
+                self.publish_preset_batch(specs, preset, allow_auto_start, request_id);
+            }
             QueueCommand::AddCommandLine {
                 name,
                 input,
                 output,
                 argv,
+                feature,
                 allow_auto_start,
             } => {
                 // 3FUI `添加命令行任务（..., 参与自动调度）`：`参与自动调度` 同时决定
@@ -1783,6 +2087,7 @@ impl EngineState {
                     input,
                     output,
                     argv,
+                    feature,
                     allow_auto_start,
                     schedule_after_completion,
                 );
@@ -1792,6 +2097,7 @@ impl EngineState {
                 input,
                 output,
                 argv,
+                feature,
                 allow_auto_start,
                 schedule_after_completion,
             } => self.add_command_line(
@@ -1799,6 +2105,7 @@ impl EngineState {
                 input,
                 output,
                 argv,
+                feature,
                 allow_auto_start,
                 schedule_after_completion,
             ),
@@ -1860,6 +2167,7 @@ impl EngineState {
                         let task = &mut self.tasks[index];
                         if task.state == TaskState::Pending && task.allow_auto_start {
                             task.allow_auto_start = false;
+                            self.mark_task_dirty(&id);
                         }
                     }
                 }
@@ -1869,6 +2177,7 @@ impl EngineState {
                 if let Some(index) = self.find_index(&id) {
                     // 3FUI 标签编辑：原样写回（空名允许，展示回退输入文件名）。
                     self.tasks[index].name = name;
+                    self.mark_task_dirty(&id);
                     self.notify_updated(&id);
                     self.mark_snapshot();
                 }
@@ -1876,16 +2185,20 @@ impl EngineState {
             QueueCommand::SetTaskAutoStart { id, enabled } => {
                 if let Some(index) = self.find_index(&id) {
                     self.tasks[index].allow_auto_start = enabled;
+                    self.mark_task_dirty(&id);
                     self.notify_updated(&id);
                     self.mark_snapshot();
                 }
             }
             QueueCommand::ApplyPreset { ids, preset } => {
+                // Arc 语义：同一命令选中的任务共享同一新预设快照，整体替换各任务旧 Arc。
+                let snapshot = Arc::new(*preset);
                 let mut changed = false;
                 for id in ids {
                     if let Some(index) = self.find_index(&id)
-                        && self.tasks[index].apply_preset((*preset).clone())
+                        && self.tasks[index].apply_preset(Arc::clone(&snapshot))
                     {
+                        self.mark_task_dirty(&id);
                         changed = true;
                     }
                 }
@@ -1894,6 +2207,7 @@ impl EngineState {
                 }
             }
             QueueCommand::ReloadSettings(settings) => self.reload_settings(*settings),
+            QueueCommand::SetSelfRecovery(enabled) => self.set_self_recovery(enabled),
             QueueCommand::Shutdown { stop_running } => self.begin_shutdown(stop_running),
             QueueCommand::Detach => self.begin_detach(),
             QueueCommand::RequestSnapshot => self.mark_snapshot(),
@@ -1908,12 +2222,17 @@ impl EngineState {
     fn apply_auto_start_setting(&mut self, enabled: bool) {
         let was_enabled = self.auto_start_enabled;
         self.auto_start_enabled = enabled;
+        let mut changed: Vec<TaskId> = Vec::new();
         for task in &mut self.tasks {
             // 3FUI 6.6.0 `应用自动开始任务设置`：只批量应用到**未处理**任务
             //（已停止任务不再自动启动，改字段无意义且会误导 UI）。
-            if task.state == TaskState::Pending {
+            if task.state == TaskState::Pending && task.allow_auto_start != enabled {
                 task.allow_auto_start = enabled;
+                changed.push(task.id.clone());
             }
+        }
+        for id in changed {
+            self.mark_task_dirty(&id);
         }
         if enabled && !was_enabled {
             self.request_schedule(0);
@@ -1927,20 +2246,22 @@ impl EngineState {
         self.config.log_keep = settings.log_keep;
         self.config.progress_log_keep = settings.progress_log_keep;
         self.config.failed_output_delete = settings.failed_output_delete;
-        // 空路径保留现有可执行文件（设置页清空时回退自动探测需重启引擎）。
-        if !settings.ffmpeg.as_os_str().is_empty() {
-            self.config.ffmpeg = settings.ffmpeg;
-        }
-        if !settings.ffprobe.as_os_str().is_empty() {
-            self.config.ffprobe = settings.ffprobe;
-        }
-        self.config.ffmpeg_display = settings.ffmpeg_display;
-        self.config.ffprobe_display = settings.ffprobe_display;
-        // 计划端口可能在启动时把路径写死进阶段；把当前路径同步给它，
-        // 保证之后启动的任务用新 ffmpeg（见 `PlanProvider::update_programs`）。
+        // 功能表总是完整解析结果（不再有空路径保留旧值逻辑）。
+        self.config.feature_programs = settings.feature_programs;
+        // 计划端口可能在启动时把路径写死进阶段；把主功能对同步给旧实现
+        // （`update_programs` 兼容“所有功能同一对”），再下发完整功能表
+        // （生产计划端口实现 `update_feature_programs`；旧实现默认忽略）。
+        let primary = self
+            .config
+            .feature_programs
+            .get(FfmpegFeature::PrimaryEncode)
+            .clone();
         self.config
             .planner
-            .update_programs(&self.config.ffmpeg, &self.config.ffprobe);
+            .update_programs(&primary.ffmpeg, &primary.ffprobe);
+        self.config
+            .planner
+            .update_feature_programs(&self.config.feature_programs);
         // 3FUI 性能调度「处理器核心」与「任务名称混淆」即时生效：
         // - 处理器核心在**下一次子进程启动**时应用（3FUI 原文「仅对新任务生效」）；
         // - 名称混淆只在入队时套用，已存在任务名称不回改（3FUI 同样在添加任务时套用）。
@@ -2066,55 +2387,111 @@ impl EngineState {
         preset: PresetV6,
         allow_auto_start: bool,
     ) {
-        // 3FUI：只有「空闲队列首次添加可自动启动任务」才触发自动调度（从新任务下标开始）。
-        let idle = self.active_slot_count() == 0;
+        // 单条添加与批量添加走同一发布路径（3FUI 6.6.9 `发布任务批量` 语义）。
+        let snapshot = Arc::new(preset);
         // 3FUI `编码队列_v6.vb:279`：先做「空名 → 输入文件名」回退，再按模式套混淆。
         let name = Self::task_name_for_add(&name, &input, "");
         let name = Self::apply_task_name_obfuscation(&name, self.config.task_name_obfuscation);
-        let mut task = Task::new_preset(input, preset);
+        let mut task = Task::new_preset(input, snapshot);
         task.name = name;
         task.output = output;
         task.output_auto_named = output_auto_named;
-        task.allow_auto_start = self.auto_start_enabled && allow_auto_start;
-        task.schedule_after_completion = true;
-        task.log = LogBuffer::new(self.config.log_keep);
-        task.log.set_progress_limit(self.config.progress_log_keep);
+        self.publish_tasks(vec![task], allow_auto_start, true);
+    }
+
+    /// 批量添加预设任务（3FUI 6.6.9 `发布任务批量`）：
+    /// 一次创建/追加全部任务、共享同一 `Arc<PresetV6>`、登记新增、发布一次快照，
+    /// 并按上游条件做**一次**自动调度判定。
+    fn publish_preset_batch(
+        &mut self,
+        specs: Vec<BatchPresetSpec>,
+        preset: Arc<PresetV6>,
+        allow_auto_start: bool,
+        _request_id: u64,
+    ) -> usize {
+        let new_tasks: Vec<Task> = specs
+            .into_iter()
+            .filter(|spec| !spec.input.as_os_str().is_empty())
+            .map(|spec| {
+                // 3FUI `发布任务批量`：名称 = 应用任务名称混淆(输入文件名)。
+                let raw = spec
+                    .input
+                    .file_name()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let name =
+                    Self::apply_task_name_obfuscation(&raw, self.config.task_name_obfuscation);
+                let mut task = Task::new_preset(spec.input, Arc::clone(&preset));
+                task.name = name;
+                task
+            })
+            .collect();
+        self.publish_tasks(new_tasks, allow_auto_start, true)
+    }
+
+    /// 任务入队的共享发布路径（3FUI 6.6.9 `发布任务批量`；预设单条/批量与命令行添加共用）：
+    ///
+    /// - 任务按传入顺序追加，`allow_auto_start = 全局自动开始 && allow_auto_start`；
+    /// - `schedule_after_completion` 为 `true` 的（预设/Whisper）完成后参与自动调度，
+    ///   混流/合并等工具任务传 `false`；
+    /// - 新增任务逐个登记待写（去抖保存只预约一次）；
+    /// - 自动调度判定按 3FUI 6.6.9：
+    ///   `新增中有可自动开始 且 队列不存在「完成后自动调度队列=true 且进行中」的任务`；
+    ///   满足时从新区块起始下标请求一次调度；
+    /// - 整批只 `mark_snapshot()` 一次（一次发布）。
+    fn publish_tasks(
+        &mut self,
+        new_tasks: Vec<Task>,
+        allow_auto_start: bool,
+        schedule_after_completion: bool,
+    ) -> usize {
+        if new_tasks.is_empty() {
+            return 0;
+        }
         let start_index = self.tasks.len();
-        self.tasks.push(task);
-        if idle && allow_auto_start {
+        for mut task in new_tasks {
+            task.allow_auto_start = self.auto_start_enabled && allow_auto_start;
+            task.schedule_after_completion = schedule_after_completion;
+            task.log = LogBuffer::new(self.config.log_keep);
+            task.log.set_progress_limit(self.config.progress_log_keep);
+            let id = task.id.clone();
+            self.tasks.push(task);
+            self.mark_new_task_dirty(&id);
+        }
+        let any_auto_start = self.tasks[start_index..]
+            .iter()
+            .any(|task| task.can_auto_start());
+        let has_scheduling_running = self.tasks.iter().any(|task| {
+            task.schedule_after_completion && (task.state.is_running_like() || task.is_executing())
+        });
+        if any_auto_start && !has_scheduling_running {
             self.request_schedule(start_index);
         }
         self.mark_snapshot();
+        self.tasks.len() - start_index
     }
 
+    #[allow(clippy::too_many_arguments)] // 与 3FUI 添加命令行任务的字段一一对应（功能/双调度标志）
     fn add_command_line(
         &mut self,
         name: String,
         input: PathBuf,
         output: PathBuf,
         argv: Vec<String>,
+        feature: FfmpegFeature,
         allow_auto_start: bool,
         schedule_after_completion: bool,
     ) {
-        // 3FUI：只有「空闲队列首次添加可自动启动任务」才触发自动调度（从新任务下标开始）。
-        let idle = self.active_slot_count() == 0;
         // 3FUI `编码队列_v6.vb:307`：先做「空名 → 输入文件名 → 命令行任务」回退，再套混淆；
         // 模式为「默认」时也必须执行回退（此前 mode=None 分支会跳过，导致空任务名）。
         let name = Self::task_name_for_add(&name, &input, "命令行任务");
         let name = Self::apply_task_name_obfuscation(&name, self.config.task_name_obfuscation);
         let mut task = Task::new_command_line(name, argv);
+        task.ffmpeg_feature = feature;
         task.input = input;
         task.output = output;
-        task.allow_auto_start = self.auto_start_enabled && allow_auto_start;
-        task.schedule_after_completion = schedule_after_completion;
-        task.log = LogBuffer::new(self.config.log_keep);
-        task.log.set_progress_limit(self.config.progress_log_keep);
-        let start_index = self.tasks.len();
-        self.tasks.push(task);
-        if idle && allow_auto_start {
-            self.request_schedule(start_index);
-        }
-        self.mark_snapshot();
+        // 3FUI 6.6.9：命令行添加同样走 `发布任务批量`（一次发布、一次 6.6.9 自动调度判定）。
+        self.publish_tasks(vec![task], allow_auto_start, schedule_after_completion);
     }
 
     fn remove_tasks(&mut self, ids: &[TaskId]) {
@@ -2122,17 +2499,22 @@ impl EngineState {
         // 这里同样只删内容与模板渲染一致的文件（用户文件不受影响）。
         for task in self.tasks.iter() {
             if ids.contains(&task.id) && task.can_remove() {
-                let _ = cleanup_task_frameserver_scripts(&self.config, task);
+                let _ = cleanup_task_frameserver_scripts(task);
             }
         }
         let mut changed = false;
+        let mut removed_ids: Vec<TaskId> = Vec::new();
         self.tasks.retain(|task| {
             let should_remove = ids.contains(&task.id) && task.can_remove();
             if should_remove {
                 changed = true;
+                removed_ids.push(task.id.clone());
             }
             !should_remove
         });
+        for id in removed_ids {
+            self.mark_removed_task(&id);
+        }
         if changed {
             self.mark_snapshot();
         }
@@ -2150,6 +2532,7 @@ impl EngineState {
                 if !self.auto_start_enabled {
                     self.tasks[index].allow_auto_start = false;
                 }
+                self.mark_task_dirty(id);
                 // 重置清空日志（结构版本 +1）：给日志窗口发送空的全量重建事件。
                 let task = &self.tasks[index];
                 let _ = self.event_tx.send(QueueEvent::TaskLog {
@@ -2201,6 +2584,7 @@ impl EngineState {
         debug_assert!(remaining.is_empty());
         ordered.extend(remaining);
         self.tasks = ordered;
+        self.mark_order_dirty();
         self.mark_snapshot();
     }
 
@@ -2225,6 +2609,7 @@ impl EngineState {
             return;
         }
         self.tasks.swap(index, target);
+        self.mark_order_dirty();
         self.mark_snapshot();
     }
 
@@ -2241,10 +2626,15 @@ impl EngineState {
             self.shutdown = Some(ShutdownMode::StopRunning);
         } else {
             // 等待模式：不再自动启动新任务，等运行中的任务自然结束。
+            let mut changed: Vec<TaskId> = Vec::new();
             for task in &mut self.tasks {
-                if task.state == TaskState::Pending {
+                if task.state == TaskState::Pending && task.allow_auto_start {
                     task.allow_auto_start = false;
+                    changed.push(task.id.clone());
                 }
+            }
+            for id in changed {
+                self.mark_task_dirty(&id);
             }
             self.shutdown = Some(ShutdownMode::WaitRunning);
         }
@@ -2268,6 +2658,11 @@ impl EngineState {
             let Some(mut runtime) = self.running.remove(&id) else {
                 continue;
             };
+            // 分段后台 IO 取消并丢弃结果（不阻塞退出；检查点不登记 TempCleanup）。
+            if let Some(segment) = runtime.segment.as_mut() {
+                segment.cancel();
+                segment.discard_wait();
+            }
             // 不清理临时产物：断开进程（如二压 passlog）可能仍在写。
             runtime.cleanup.forget();
             if let Some(mut child) = runtime.child.take()
@@ -2278,12 +2673,8 @@ impl EngineState {
             }
         }
         self.shutdown = Some(ShutdownMode::Detach);
-        // 3FUI `FormClosing → 立即保存队列`：Detach 前立即保存（保留运行中状态的 restored 身份，
-        // 下次启动按 PID starttime+boot_id 恢复为断开）；非法文件时不覆盖原文件。
-        self.queue_dirty = true;
-        if let Err(error) = self.flush_queue_save() {
-            eprintln!("[ffmpegfreeui-rs][警告] Detach 前保存编码队列失败：{error}");
-        }
+        // Detach 的立即保存由 `finish` 同步执行（刷新运行中任务、保留 restored 身份供下次
+        // 启动恢复为断开；非法文件时不覆盖原文件）；退出流程在 `Finished` 前完成写盘。
         self.mark_snapshot();
     }
 
@@ -2430,14 +2821,45 @@ impl EngineState {
         if !self.tasks[index].can_start() {
             return false;
         }
+        // 分段运行时：启动前校验必须早于任何目录/进程/帧服务器脚本。
+        // 冲突检查先于一切（`segment::conflict` 为唯一语义入口；不得落入命令生成的防御性
+        // `InvalidIndex`）；仅主要编码任务 + 存在的本地文件；输出安全由 `reserve_output` 负责。
+        let segment_requested = self.tasks[index].preset.as_deref().is_some_and(enabled);
+        if segment_requested {
+            let Some(preset) = self.tasks[index].preset.as_deref() else {
+                unreachable!("segment_requested 仅在有预设时为真");
+            };
+            if let Some(conflict) = conflict(preset) {
+                self.fail_to_start(index, conflict.message());
+                return false;
+            }
+            if self.tasks[index].ffmpeg_feature != FfmpegFeature::PrimaryEncode
+                || !self.tasks[index].input.is_file()
+            {
+                self.fail_to_start(index, "分段编码仅适用于本地文件的标准编码任务".to_owned());
+                return false;
+            }
+        }
         // 任务级临时产物登记器提前创建：帧服务器脚本在任务开始时写出，任何后续启动失败
         // （生成失败/计划生成失败/执行令牌失效）都必须回滚，不能留下脚本残留。
         let mut cleanup = TempCleanup::new();
         if let Ok(metadata) = fs::metadata(&self.tasks[index].input) {
             self.tasks[index].input_size = metadata.len();
         }
-        if self.tasks[index].output.as_os_str().is_empty() {
-            self.try_compute_output(index);
+        // 启动前统一预留输出（自动命名重算、同输出互斥、输出==输入、无输出/容器）。
+        if let Err(message) = self.reserve_output(index) {
+            self.fail_to_start(index, message);
+            return false;
+        }
+        let dirty_id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&dirty_id);
+        if segment_requested {
+            // 分段任务：不经普通 `build_plan`/帧服务器脚本/自动输出目录创建；建立运行态后
+            // 由异步 `LoadIndex` 动作推进（检查点目录在索引/短片回退判断后才创建）。
+            let Some(preset) = self.tasks[index].preset.clone() else {
+                unreachable!("segment_requested 仅在有预设时为真");
+            };
+            return self.begin_segment_task(index, preset, cleanup);
         }
         let preset = self.tasks[index].preset.clone();
         // 3FUI `编码队列_v6.vb:783,812-819`：任务开始前创建「输出位置 + 保留子文件夹结构」目录。
@@ -2459,7 +2881,7 @@ impl EngineState {
         // （文件名带任务 ID 后缀，命令里的 `.avs/.vpy` 路径因此存在）。
         if let Some(preset) = preset {
             let input = self.tasks[index].input.clone();
-            let base_dir = frame_server_template_base_dir(&self.config.work_dir);
+            let base_dir = frame_server_template_base_dir();
             match crate::command::frameserver::generate_frameserver_scripts(
                 &preset,
                 &input,
@@ -2475,9 +2897,14 @@ impl EngineState {
                 }
             }
         }
-        let output_preexisted =
-            !self.tasks[index].output.as_os_str().is_empty() && self.tasks[index].output.is_file();
-        let plan_stages = match self.build_plan(index) {
+        // 任务开始时按 `task.ffmpeg_feature` 解析一次；本次执行（探针/重建步骤/二压/合并）
+        // 全部沿用该快照，期间设置重载不影响运行中任务；新任务使用新表。
+        let programs = self
+            .config
+            .feature_programs
+            .get(self.tasks[index].ffmpeg_feature)
+            .clone();
+        let plan_stages = match self.build_plan(index, &programs) {
             Ok(stages) => stages,
             Err(message) => {
                 self.fail_to_start(index, message);
@@ -2511,16 +2938,19 @@ impl EngineState {
             .append_system("", format!("[ffmpegfreeui-rs] 任务开始：{display_name}"));
         let mut runtime = RunningTask {
             token,
+            programs,
             child: None,
             parser: ProgressParser::new(),
+            diagnostic: DiagnosticSession::new(),
             cleanup,
-            output_preexisted,
+            cleanup_candidate: None,
             plan_stages,
             last_progress_emit: Instant::now(),
             progress_dirty: false,
             last_log_seq: 0,
             last_structure_version: 0,
             last_progress_seq: None,
+            segment: None,
         };
         if !self.spawn_current_stage(index, &mut runtime) {
             self.finalize_task(index, runtime, TaskOutcome::Failed);
@@ -2533,53 +2963,127 @@ impl EngineState {
     }
 
     fn fail_to_start(&mut self, index: usize, message: String) {
+        self.tasks[index].set_startup_error(Some(message.clone()));
         self.tasks[index].log.append("", message, true);
+        // 启动准备失败（预留/目录/脚本/计划/校验）：不产生弹窗失败信息。
+        self.tasks[index].failure = None;
         self.tasks[index].state = TaskState::Error;
         self.stats.errors += 1;
         self.completion_had_error = true;
         let id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&id);
         self.notify_updated(&id);
         self.mark_snapshot();
+        // 启动准备失败没有 `running` 泵/收尾链路，必须显式把失败日志作为全量重建事件送达 UI。
+        self.emit_task_log_snapshot(index);
+        // 启动准备失败（输出预留/目录/脚本/计划）不得卡住队列：推进自动调度。
+        self.request_schedule(index);
     }
 
-    fn try_compute_output(&mut self, index: usize) {
-        let Some(preset) = self.tasks[index].preset.as_ref() else {
-            return;
-        };
-        let input = self.tasks[index].input.clone();
-        let reserved: HashSet<PathBuf> = self
-            .tasks
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .map(|(_, task)| task.output.clone())
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        // 3FUI `编码队列_v6.vb:772-783`：非「正常使用」返回空路径，不是错误。
-        let (path, fallback_container) =
-            compute_output_path_with_video_fallback(preset, &input, &reserved, SystemTime::now());
-        if !path.as_os_str().is_empty() {
-            self.tasks[index].output = path;
-            self.tasks[index].output_auto_named = true;
-            if let Some(container) = fallback_container {
-                // 输出自动命名规则必须可见（空输出会导致 ffmpeg 立即失败）。
-                let message = format!(
-                    "[ffmpegfreeui-rs] 预设未指定输出容器，已按默认容器 {container} 自动命名输出：{}",
-                    self.tasks[index].output.display()
-                );
-                self.tasks[index].log.append_system("", message.clone());
-                eprintln!("{message}");
+    /// 启动前预留输出（3FUI `为任务保留输出文件`）。
+    ///
+    /// - 无预设且无输出：无预留；
+    /// - 预设存在且（输出为空或由自动命名生成）→ 每次启动重算自动命名：避让其它
+    ///   运行中/执行中任务的输出、可自动开始的待启动任务输出（仅自动命名时），以及
+    ///   已被文件/目录占用的候选；结果写回任务输出并标记为自动命名；
+    /// - 候选为空时：仅「预设 + 常规输出用法 + 无完全自己写」失败（未指定输出/容器）；
+    /// - 同输出互斥：任何带候选输出的任务（含手动输出/命令行任务）与其它运行中/执行中
+    ///   任务输出比较键相等 → 拒绝；
+    /// - 输出==输入：仅「预设 + 常规输出用法 + 无完全自己写」拒绝。
+    fn reserve_output(&mut self, index: usize) -> Result<(), String> {
+        let preset = self.tasks[index].preset.clone();
+        let auto_name = preset.is_some()
+            && (self.tasks[index].output.as_os_str().is_empty()
+                || self.tasks[index].output_auto_named);
+        // 占用集合：其它「正在处理/已暂停」或「正在执行」任务的非空输出（比较键）。
+        let mut occupied_keys: HashSet<PathBuf> = HashSet::new();
+        for (other, task) in self.tasks.iter().enumerate() {
+            if other == index || task.output.as_os_str().is_empty() {
+                continue;
+            }
+            if task.state.is_running_like() || task.is_executing() {
+                occupied_keys.insert(output_compare_key(&task.output));
             }
         }
+        let candidate = if auto_name {
+            // 自动命名保留集合：占用集合 + 可自动开始的待启动任务（仅自动命名时）。
+            let mut reserved: HashSet<PathBuf> = HashSet::new();
+            for (other, task) in self.tasks.iter().enumerate() {
+                if other == index || task.output.as_os_str().is_empty() {
+                    continue;
+                }
+                let occupies = task.state.is_running_like() || task.is_executing();
+                let auto_startable = task.state == TaskState::Pending
+                    && task.schedule_after_completion
+                    && task.can_auto_start();
+                if occupies || auto_startable {
+                    reserved.insert(task.output.clone());
+                }
+            }
+            let Some(preset) = preset.as_ref() else {
+                unreachable!("auto_name 仅在有预设时为真");
+            };
+            let input = self.tasks[index].input.clone();
+            let path = crate::command::output::compute_output_path(
+                preset,
+                &input,
+                &reserved,
+                SystemTime::now(),
+            );
+            if path.as_os_str().is_empty() {
+                // 非正常输出用法 / 完全自己写不预留也不报错；仅常规输出缺少容器/路径才失败。
+                if preset.output_file_param_usage == OutputFileParamUsage::Normal
+                    && preset.custom_full_command.trim().is_empty()
+                {
+                    return Err("未指定输出文件或输出容器，无法开始任务".to_owned());
+                }
+                return Ok(());
+            }
+            path
+        } else {
+            let output = self.tasks[index].output.clone();
+            if output.as_os_str().is_empty() {
+                // 无预设且输出为空：无预留。
+                return Ok(());
+            }
+            output
+        };
+        let output_key = output_compare_key(&candidate);
+        if occupied_keys.contains(&output_key) {
+            return Err(format!(
+                "另一个任务正在写入同一输出文件：{}",
+                candidate.display()
+            ));
+        }
+        if let Some(preset) = preset.as_ref()
+            && preset.output_file_param_usage == OutputFileParamUsage::Normal
+            && preset.custom_full_command.trim().is_empty()
+            && output_key == output_compare_key(&self.tasks[index].input)
+        {
+            if enabled(preset) {
+                return Err("分段输出不能覆盖原片".to_owned());
+            }
+            return Err("输出文件不能与输入文件相同，请修改输出位置或自动命名方式".to_owned());
+        }
+        if auto_name {
+            self.tasks[index].output = candidate;
+            self.tasks[index].output_auto_named = true;
+        }
+        Ok(())
     }
 
-    fn build_plan(&self, index: usize) -> Result<Vec<GeneratedStage>, String> {
+    fn build_plan(
+        &self,
+        index: usize,
+        programs: &FeaturePrograms,
+    ) -> Result<Vec<GeneratedStage>, String> {
         let task = &self.tasks[index];
+        let feature = task.ffmpeg_feature;
         if let Some(argv) = &task.command_line {
             // 3FUI 命令行任务只有一个「命令行」步骤（`编码任务_v6.vb:515-521`）。
             let mut stage =
                 GeneratedStage::new(CommandStage::NormalSingle, crate::queue::display_argv(argv));
-            stage.program = self.config.ffmpeg.clone();
+            stage.program = programs.ffmpeg.clone();
             stage.argv = argv.clone();
             return Ok(vec![stage]);
         }
@@ -2589,14 +3093,13 @@ impl EngineState {
         // 输出为空：仅「正常使用输出文件」才必须拒绝（ffmpeg 会以空参数结尾立即失败）。
         // 3FUI 的「不附加输出 / 声明丢弃输出」允许空路径，plan 会按对应语义生成命令。
         if task.output.as_os_str().is_empty()
-            && preset.output_file_param_usage == crate::preset::OutputFileParamUsage::Normal
+            && preset.output_file_param_usage == OutputFileParamUsage::Normal
+            && preset.custom_full_command.trim().is_empty()
         {
-            return Err(
-                "输出路径为空：请检查预设的输出容器/命名规则，或在队列中手动指定输出文件"
-                    .to_owned(),
-            );
+            return Err("未指定输出文件或输出容器，无法开始任务".to_owned());
         }
-        let mut plan = self.config.planner.plan_with_scripts(
+        let mut plan = self.config.planner.plan_with_scripts_for(
+            feature,
             preset,
             &task.input,
             &task.output,
@@ -2609,8 +3112,9 @@ impl EngineState {
         }
         for stage in &mut plan.stages {
             if stage.stage == CommandStage::ProbeDuration && stage.argv.is_empty() {
-                let generated = self.config.planner.probe_duration(&task.input);
-                stage.program = generated.program;
+                let generated = self.config.planner.probe_duration_for(feature, &task.input);
+                // 探针阶段使用本次执行快照中该功能的 ffprobe（ffprobe 成功后重建步骤沿用）。
+                stage.program = programs.ffprobe.clone();
                 stage.argv = generated.argv;
                 stage.display = generated.display;
                 stage.needs_duration = generated.needs_duration;
@@ -2622,19 +3126,1030 @@ impl EngineState {
         Ok(plan.stages)
     }
 
+    // ---- 分段运行时（引擎车道 6）----
+
+    /// 分段任务开始：计算检查点键/目录、清空步骤/进度，建立运行态并异步读取索引。
+    ///
+    /// 前置（冲突/功能/本地输入/输出安全）已由 `begin_task`/`reserve_output` 校验；
+    /// 此处不生成帧服务器脚本、不创建输出目录/检查点目录（目录在索引或扫描短片判断后
+    /// 才创建）；任何键/元数据失败走启动失败（无弹窗摘要、无清理）。
+    fn begin_segment_task(
+        &mut self,
+        index: usize,
+        preset: Arc<PresetV6>,
+        cleanup: TempCleanup,
+    ) -> bool {
+        let input = self.tasks[index].input.clone();
+        let output = self.tasks[index].output.clone();
+        if output.as_os_str().is_empty() {
+            self.fail_to_start(index, "未指定输出文件或输出容器，无法开始任务".to_owned());
+            return false;
+        }
+        let programs = self
+            .config
+            .feature_programs
+            .get(self.tasks[index].ffmpeg_feature)
+            .clone();
+        let input_abs = match path_abs_lexical(&input) {
+            Ok(path) => path,
+            Err(error) => {
+                self.fail_to_start(index, format!("分段检查点键计算失败：{error}"));
+                return false;
+            }
+        };
+        let input_meta = match fs::metadata(&input_abs) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.fail_to_start(index, format!("无法读取输入文件信息：{error}"));
+                return false;
+            }
+        };
+        let input_mtime = match input_meta.modified() {
+            Ok(time) => unix_time_ns(time),
+            Err(error) => {
+                self.fail_to_start(index, format!("无法读取输入文件修改时间：{error}"));
+                return false;
+            }
+        };
+        let output_abs = match path_abs_lexical(&output) {
+            Ok(path) => path,
+            Err(error) => {
+                self.fail_to_start(index, format!("分段检查点键计算失败：{error}"));
+                return false;
+            }
+        };
+        // ffmpeg 实际路径与 mtime 参与键；ffprobe 缺失/ffmpeg 缺失不在启动前预检
+        // 文件元数据不可读时 mtime 记 0，路径仍参与键。
+        let ffmpeg_mtime = fs::metadata(&programs.ffmpeg)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .map(unix_time_ns)
+            .unwrap_or(0);
+        let input_text = input_abs.to_string_lossy().into_owned();
+        let ffmpeg_text = programs.ffmpeg.to_string_lossy().into_owned();
+        let key = checkpoint_key(&CheckpointKeyInputs {
+            version: 1,
+            task_id: self.tasks[index].id.as_str(),
+            input_path: &input_text,
+            input_size: input_meta.len(),
+            input_mtime_utc_ns: input_mtime,
+            preset: &preset,
+            ffmpeg_path: &ffmpeg_text,
+            ffmpeg_mtime_utc_ns: ffmpeg_mtime,
+        });
+        let folder = checkpoint_dir(&output_abs, &key);
+        let index_path = folder.join("index.json");
+        let manifest_path = folder.join("video.ffconcat");
+
+        let token = self.tasks[index].begin_execution();
+        if !token.is_valid() {
+            return false;
+        }
+        self.tasks[index].log.clear();
+        self.tasks[index].steps = Vec::new();
+        self.tasks[index].current_step = -1;
+        self.tasks[index].progress = Progress::default();
+        self.tasks[index].process_id = None;
+        self.tasks[index].failure = None;
+        if !self.completion_pending {
+            self.completion_had_error = false;
+        }
+        self.completion_pending = true;
+        let display_name = self.tasks[index].display_name();
+        self.tasks[index]
+            .log
+            .append_system("", format!("[ffmpegfreeui-rs] 任务开始：{display_name}"));
+        let mut runtime = RunningTask {
+            token,
+            programs: programs.clone(),
+            child: None,
+            parser: ProgressParser::new(),
+            diagnostic: DiagnosticSession::new(),
+            cleanup,
+            cleanup_candidate: None,
+            plan_stages: Vec::new(),
+            last_progress_emit: Instant::now(),
+            progress_dirty: false,
+            last_log_seq: 0,
+            last_structure_version: 0,
+            last_progress_seq: None,
+            segment: Some(SegmentRun::new(programs, folder, index_path, manifest_path)),
+        };
+        if let Some(segment) = runtime.segment.as_mut() {
+            let token = segment.next_wait_token();
+            let handle = self
+                .config
+                .segment_io
+                .load_index(&segment.index_path, Arc::clone(&segment.cancel));
+            segment.wait = Some(SegmentIoWait::LoadIndex { token, handle });
+            segment.action = Some(SegmentAction::LoadIndex);
+        }
+        let id = self.tasks[index].id.clone();
+        self.running.insert(id.clone(), runtime);
+        self.notify_updated(&id);
+        self.mark_snapshot();
+        true
+    }
+
+    /// 分段准备/运行失败：写错误日志、清空失败弹窗摘要、标记失败，返回收尾结果。
+    fn segment_fail(&mut self, index: usize, message: &str) -> Option<TaskOutcome> {
+        let stage_name = self.task_stage_name(index);
+        self.tasks[index].log.append_with_category(
+            &stage_name,
+            format!("[ffmpegfreeui-rs] {message}"),
+            LogCategory::Error,
+            true,
+        );
+        self.tasks[index].failure = None;
+        self.tasks[index].mark_failed();
+        Some(if self.tasks[index].manual_stop {
+            TaskOutcome::Stopped
+        } else {
+            TaskOutcome::Failed
+        })
+    }
+
+    /// 设置单步分段阶段（步骤列表仅当前子步骤；`current_step=0`）。
+    fn segment_spawn_stage(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+        stage: GeneratedStage,
+        display: &str,
+        action: SegmentAction,
+    ) -> bool {
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.action = Some(action);
+        }
+        runtime.plan_stages = vec![stage];
+        let mut step = stage_to_step(&runtime.plan_stages[0]);
+        step.display_name = display.to_owned();
+        self.tasks[index].steps = vec![step];
+        self.tasks[index].current_step = 0;
+        self.spawn_current_stage(index, runtime)
+    }
+
+    /// 启动最短时长探测（ffprobe 获取时长；stdout 只进累加行）。
+    fn start_segment_min_duration_probe(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+    ) -> bool {
+        let stage =
+            GeneratedStage::from_command_stage(&probe_duration_command(&self.tasks[index].input));
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.begin_duration_probe();
+            segment.phase = SegmentPhase::Preparing;
+        }
+        self.segment_spawn_stage(
+            index,
+            runtime,
+            stage,
+            "FFprobe 获取时长",
+            SegmentAction::MinDurationProbe,
+        )
+    }
+
+    /// 启动原片扫描（ffprobe；stdout 只进 `ScanAccumulator`）。
+    fn start_segment_scan(&mut self, index: usize, runtime: &mut RunningTask) -> bool {
+        let stage = GeneratedStage::from_command_stage(&scan_probe_stage(&self.tasks[index].input));
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.begin_scan();
+            segment.phase = SegmentPhase::Preparing;
+        }
+        self.segment_spawn_stage(
+            index,
+            runtime,
+            stage,
+            "检查原片帧时间戳",
+            SegmentAction::Scan,
+        )
+    }
+
+    /// 启动第 `segment_index` 段的视频编码（ffmpeg；写入 `writing.mp4`）。
+    fn start_segment_encode(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+        segment_index: usize,
+    ) -> bool {
+        let Some(preset) = self.tasks[index].preset.clone() else {
+            self.segment_fail(index, "任务缺少预设，无法分段编码");
+            return false;
+        };
+        let input = self.tasks[index].input.clone();
+        let (folder, span, data) = {
+            let Some(segment) = runtime.segment.as_ref() else {
+                return false;
+            };
+            let Some(span) = segment.spans.get(segment_index).cloned() else {
+                self.segment_fail(index, "分段布局缺少当前段");
+                return false;
+            };
+            let Some(data) = segment.index.clone() else {
+                self.segment_fail(index, "分段索引缺失");
+                return false;
+            };
+            (segment.folder.clone(), span, data)
+        };
+        let temp = folder.join("writing.mp4");
+        let stage = match segment_encode_stage(&preset, &input, &temp, &span, &data) {
+            Ok(stage) => GeneratedStage::from_command_stage(&stage),
+            Err(error) => {
+                self.segment_fail(index, &format!("分段编码命令生成失败：{error}"));
+                return false;
+            }
+        };
+        let display = format!(
+            "视频分段 {}（帧 {}–{}）",
+            segment_index + 1,
+            span.first_frame + 1,
+            span.last_frame
+        );
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.active_index = Some(segment_index);
+            segment.active_span = Some(span);
+            segment.phase = SegmentPhase::Encoding;
+        }
+        self.segment_spawn_stage(
+            index,
+            runtime,
+            stage,
+            &display,
+            SegmentAction::EncodeSegment,
+        )
+    }
+
+    /// 启动临时分段 `writing.mp4` 的结构校验（ffprobe；stdout 只进 `ValidateAccumulator`）。
+    fn start_segment_validate(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+        segment_index: usize,
+    ) -> bool {
+        let Some(folder) = runtime
+            .segment
+            .as_ref()
+            .map(|segment| segment.folder.clone())
+        else {
+            return false;
+        };
+        let temp = folder.join("writing.mp4");
+        let stage = GeneratedStage::from_command_stage(&validate_segment_stage(&temp));
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.begin_validate();
+            segment.phase = SegmentPhase::Encoding;
+            segment.active_index = Some(segment_index);
+        }
+        self.segment_spawn_stage(
+            index,
+            runtime,
+            stage,
+            "核对分段帧数和时间戳",
+            SegmentAction::ValidateSegment,
+        )
+    }
+
+    /// 启动合并阶段（普通单次步骤：`合并视频并处理音频`）。
+    fn start_segment_merge(&mut self, index: usize, runtime: &mut RunningTask) -> bool {
+        let Some(preset) = self.tasks[index].preset.clone() else {
+            self.segment_fail(index, "任务缺少预设，无法合并分段");
+            return false;
+        };
+        let input = self.tasks[index].input.clone();
+        let output = self.tasks[index].output.clone();
+        let Some(manifest_path) = runtime
+            .segment
+            .as_ref()
+            .map(|segment| segment.manifest_path.clone())
+        else {
+            return false;
+        };
+        let plan = generate_merge_plan(
+            &preset,
+            &input,
+            &output,
+            &manifest_path,
+            self.tasks[index].id.as_str(),
+        );
+        let Some(stage) = plan.stages.first() else {
+            self.segment_fail(index, "合并阶段生成失败");
+            return false;
+        };
+        let stage = GeneratedStage::from_command_stage(stage);
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.action = Some(SegmentAction::Merge);
+            segment.phase = SegmentPhase::Merging;
+        }
+        self.segment_spawn_stage(
+            index,
+            runtime,
+            stage,
+            "合并视频并处理音频",
+            SegmentAction::Merge,
+        )
+    }
+
+    /// 接受索引（加载/扫描成功）：计算布局、设置媒体总时长、短片回退或准备检查点目录。
+    fn segment_accept_index(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+        loaded: SegmentIndex,
+    ) -> Option<TaskOutcome> {
+        let minutes = self.tasks[index]
+            .preset
+            .as_deref()
+            .map(|preset| preset.video_segment_minutes)
+            .unwrap_or(0);
+        let min_minutes = self.tasks[index]
+            .preset
+            .as_deref()
+            .map(|preset| preset.video_segment_min_minutes)
+            .unwrap_or(0);
+        let spans = match layout(&loaded, minutes) {
+            Ok(spans) => spans,
+            Err(error) => {
+                return self.segment_fail(index, &format!("分段布局计算失败：{error}"));
+            }
+        };
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.index = Some(loaded.clone());
+            segment.spans = spans;
+            segment.next_index = 0;
+            segment.merged_count = 0;
+            segment.phase = SegmentPhase::Preparing;
+        }
+        self.tasks[index].media_duration = Some(loaded.duration_seconds);
+        let id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&id);
+        if is_short_input(loaded.duration_seconds, min_minutes) {
+            // 短片（加载索引/扫描）：直接回退普通编码；不创建检查点目录、不清理既有目录。
+            return self.segment_fallback(index, runtime);
+        }
+        self.segment_prepare_checkpoint(index, runtime)
+    }
+
+    /// 准备检查点：创建目录（含父目录）并记录日志，然后原子保存当前索引（异步）。
+    fn segment_prepare_checkpoint(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+    ) -> Option<TaskOutcome> {
+        let folder = runtime
+            .segment
+            .as_ref()
+            .map(|segment| segment.folder.clone())?;
+        let folder_ready = runtime
+            .segment
+            .as_ref()
+            .is_some_and(|segment| segment.folder_ready);
+        if !folder_ready {
+            if let Err(error) = fs::create_dir_all(&folder) {
+                let message = format!("创建检查点目录失败：{}（{error}）", folder.display());
+                return self.segment_fail(index, &message);
+            }
+            if let Some(segment) = runtime.segment.as_mut() {
+                segment.folder_ready = true;
+            }
+            let stage_name = self.task_stage_name(index);
+            self.tasks[index].log.append_system(
+                &stage_name,
+                format!("[ffmpegfreeui-rs] 检查点目录：{}", folder.display()),
+            );
+        }
+        let Some(index_value) = runtime
+            .segment
+            .as_ref()
+            .and_then(|segment| segment.index.clone())
+        else {
+            return self.segment_fail(index, "分段索引无效");
+        };
+        let bytes = match serde_json::to_vec(&index_value) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return self.segment_fail(index, &format!("序列化检查点索引失败：{error}"));
+            }
+        };
+        let segment = runtime.segment.as_mut()?;
+        let token = segment.next_wait_token();
+        let handle = self.config.segment_io.save_index(
+            &segment.index_path,
+            bytes,
+            Arc::clone(&segment.cancel),
+        );
+        segment.wait = Some(SegmentIoWait::SaveIndex {
+            token,
+            next: SaveIndexNext::RunLoop,
+            handle,
+        });
+        segment.action = Some(SegmentAction::SaveIndex);
+        None
+    }
+
+    /// 段循环：按索引复用/哈希/编码推进；全部完成写清单；进入合并或异步等待。
+    fn segment_enter_loop(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+    ) -> Option<TaskOutcome> {
+        let step = {
+            let segment = runtime.segment.as_ref()?;
+            if segment.next_index >= segment.spans.len() {
+                let data = match segment.index.as_ref() {
+                    Some(data) => data,
+                    None => return self.segment_fail(index, "分段索引无效"),
+                };
+                SegmentLoopStep::Manifest {
+                    path: segment.manifest_path.clone(),
+                    text: manifest_text(data, &segment.spans),
+                }
+            } else {
+                let segment_index = segment.next_index;
+                let part = segment.folder.join(format!("{segment_index:06}.mp4"));
+                let expected = segment
+                    .index
+                    .as_ref()
+                    .and_then(|data| data.checksums.get(segment_index).cloned());
+                match expected {
+                    Some(_) if part.is_file() => SegmentLoopStep::HashReuse {
+                        index: segment_index,
+                        part,
+                    },
+                    Some(_) => SegmentLoopStep::Encode {
+                        index: segment_index,
+                        truncate: true,
+                    },
+                    None => SegmentLoopStep::Encode {
+                        index: segment_index,
+                        truncate: false,
+                    },
+                }
+            }
+        };
+        match step {
+            SegmentLoopStep::Manifest { path, text } => {
+                if let Some(segment) = runtime.segment.as_mut() {
+                    segment.merged_count = segment.spans.len();
+                    let token = segment.next_wait_token();
+                    let handle = self.config.segment_io.write_manifest(
+                        &path,
+                        text.into_bytes(),
+                        Arc::clone(&segment.cancel),
+                    );
+                    segment.wait = Some(SegmentIoWait::WriteManifest { token, handle });
+                    segment.action = Some(SegmentAction::WriteManifest);
+                }
+                None
+            }
+            SegmentLoopStep::HashReuse {
+                index: segment_index,
+                part,
+            } => {
+                let segment = runtime.segment.as_mut()?;
+                let token = segment.next_wait_token();
+                let handle = self
+                    .config
+                    .segment_io
+                    .hash_file(&part, Arc::clone(&segment.cancel));
+                segment.wait = Some(SegmentIoWait::Hash {
+                    token,
+                    purpose: SegmentHashPurpose::ReuseCheck,
+                    index: segment_index,
+                    handle,
+                });
+                segment.action = Some(SegmentAction::HashSegment);
+                None
+            }
+            SegmentLoopStep::Encode {
+                index: segment_index,
+                truncate,
+            } => {
+                if truncate
+                    && let Some(segment) = runtime.segment.as_mut()
+                    && let Some(data) = segment.index.as_mut()
+                {
+                    data.checksums.truncate(segment_index);
+                }
+                let started = self.start_segment_encode(index, runtime, segment_index);
+                if started {
+                    None
+                } else {
+                    Some(TaskOutcome::Failed)
+                }
+            }
+        }
+    }
+
+    /// 轮询后台分段 IO 并推进状态机（引擎在无子进程的 tick 中调用；非阻塞）。
+    fn segment_poll_io(&mut self, index: usize, runtime: &mut RunningTask) -> Option<TaskOutcome> {
+        if self.tasks[index].is_stop_requested() || self.tasks[index].manual_stop {
+            if let Some(segment) = runtime.segment.as_mut() {
+                segment.cancel();
+                segment.discard_wait();
+            }
+            self.tasks[index].failure = None;
+            return Some(TaskOutcome::Stopped);
+        }
+        if runtime
+            .segment
+            .as_ref()
+            .is_some_and(SegmentRun::is_cancelled)
+        {
+            if let Some(segment) = runtime.segment.as_mut() {
+                segment.cancel();
+                segment.discard_wait();
+            }
+            self.tasks[index].failure = None;
+            return Some(TaskOutcome::Stopped);
+        }
+        let ready = segment_io_ready(runtime)?;
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.wait = None;
+        }
+        match ready {
+            SegmentIoReady::LoadIndex(result) => match result {
+                Err(message) => self.segment_fail(index, &format!("读取检查点索引失败：{message}")),
+                Ok(None) => {
+                    if self.segment_min_positive(index) {
+                        let started = self.start_segment_min_duration_probe(index, runtime);
+                        if started {
+                            None
+                        } else {
+                            Some(TaskOutcome::Failed)
+                        }
+                    } else {
+                        let started = self.start_segment_scan(index, runtime);
+                        if started {
+                            None
+                        } else {
+                            Some(TaskOutcome::Failed)
+                        }
+                    }
+                }
+                Ok(Some(bytes)) => match serde_json::from_slice::<SegmentIndex>(&bytes) {
+                    Ok(loaded) if index_reusable(&loaded) => {
+                        self.segment_accept_index(index, runtime, loaded)
+                    }
+                    Ok(_) => {
+                        self.segment_log_system(
+                            index,
+                            "[ffmpegfreeui-rs] 缺少有效帧率、时长或校验信息，将重新扫描",
+                        );
+                        let started = self.start_after_missing_index(index, runtime);
+                        if started {
+                            None
+                        } else {
+                            Some(TaskOutcome::Failed)
+                        }
+                    }
+                    Err(_) => {
+                        self.segment_log_system(
+                            index,
+                            "[ffmpegfreeui-rs] 检查点索引损坏，将重新扫描原片",
+                        );
+                        let started = self.start_after_missing_index(index, runtime);
+                        if started {
+                            None
+                        } else {
+                            Some(TaskOutcome::Failed)
+                        }
+                    }
+                },
+            },
+            SegmentIoReady::SaveIndex { next, result } => {
+                if let Err(error) = result {
+                    return self.segment_fail(index, &format!("保存检查点索引失败：{error}"));
+                }
+                match next {
+                    SaveIndexNext::RunLoop => self.segment_enter_loop(index, runtime),
+                    SaveIndexNext::AfterSegment => {
+                        let next_index = runtime
+                            .segment
+                            .as_ref()
+                            .and_then(|segment| segment.active_index)
+                            .map(|active| active + 1)
+                            .unwrap_or(0);
+                        if let Some(segment) = runtime.segment.as_mut() {
+                            segment.next_index = next_index;
+                            segment.active_index = None;
+                            segment.active_span = None;
+                        }
+                        self.segment_enter_loop(index, runtime)
+                    }
+                }
+            }
+            SegmentIoReady::WriteManifest(result) => {
+                if let Err(error) = result {
+                    return self.segment_fail(index, &format!("写入分段清单失败：{error}"));
+                }
+                let started = self.start_segment_merge(index, runtime);
+                if started {
+                    None
+                } else {
+                    Some(TaskOutcome::Failed)
+                }
+            }
+            SegmentIoReady::Hash {
+                purpose,
+                index: segment_index,
+                result,
+            } => match purpose {
+                SegmentHashPurpose::ReuseCheck => {
+                    let expected = runtime
+                        .segment
+                        .as_ref()
+                        .and_then(|segment| {
+                            segment
+                                .index
+                                .as_ref()
+                                .and_then(|data| data.checksums.get(segment_index))
+                        })
+                        .cloned();
+                    let reusable = matches!(
+                        (&result, &expected),
+                        (Ok(hash), Some(expected))
+                            if hash.eq_ignore_ascii_case(expected)
+                    );
+                    if reusable {
+                        let last = runtime
+                            .segment
+                            .as_ref()
+                            .and_then(|segment| segment.spans.get(segment_index))
+                            .map(|span| span.last_frame)
+                            .unwrap_or(0);
+                        self.segment_log_system(
+                            index,
+                            &format!(
+                                "[ffmpegfreeui-rs] 复用检查点 {}，已完成 {} 帧",
+                                segment_index + 1,
+                                last
+                            ),
+                        );
+                        if let Some(segment) = runtime.segment.as_mut() {
+                            segment.next_index = segment_index + 1;
+                        }
+                        self.segment_enter_loop(index, runtime)
+                    } else {
+                        if let Some(segment) = runtime.segment.as_mut()
+                            && let Some(data) = segment.index.as_mut()
+                        {
+                            data.checksums.truncate(segment_index);
+                        }
+                        let started = self.start_segment_encode(index, runtime, segment_index);
+                        if started {
+                            None
+                        } else {
+                            Some(TaskOutcome::Failed)
+                        }
+                    }
+                }
+                SegmentHashPurpose::PostValidate => match result {
+                    Err(error) => self.segment_fail(index, &format!("计算分段哈希失败：{error}")),
+                    Ok(hash) => {
+                        if let Some(segment) = runtime.segment.as_mut()
+                            && let Some(data) = segment.index.as_mut()
+                        {
+                            data.checksums.truncate(segment_index);
+                            data.checksums.push(hash);
+                        }
+                        let segment = runtime.segment.as_mut()?;
+                        let Some(bytes) = segment
+                            .index
+                            .as_ref()
+                            .and_then(|data| serde_json::to_vec(data).ok())
+                        else {
+                            return self.segment_fail(index, "序列化检查点索引失败");
+                        };
+                        let token = segment.next_wait_token();
+                        let handle = self.config.segment_io.save_index(
+                            &segment.index_path,
+                            bytes,
+                            Arc::clone(&segment.cancel),
+                        );
+                        segment.wait = Some(SegmentIoWait::SaveIndex {
+                            token,
+                            next: SaveIndexNext::AfterSegment,
+                            handle,
+                        });
+                        segment.action = Some(SegmentAction::SaveIndex);
+                        None
+                    }
+                },
+            },
+            SegmentIoReady::FinishScan(result) => match result {
+                Err(error) => {
+                    if let Some(step) = self.tasks[index].current_step_mut() {
+                        step.state = StepState::Error;
+                    }
+                    self.segment_fail(index, &format!("分段扫描失败：{error}"))
+                }
+                Ok(loaded) => self.segment_accept_index(index, runtime, loaded),
+            },
+            SegmentIoReady::FinishValidate {
+                index: segment_index,
+                frames,
+                result,
+            } => match result {
+                Err(error) => {
+                    if let Some(step) = self.tasks[index].current_step_mut() {
+                        step.state = StepState::Error;
+                    }
+                    self.segment_fail(index, &format!("分段校验失败：{error}"))
+                }
+                Ok(header) => {
+                    if let Some(segment) = runtime.segment.as_mut()
+                        && let Some(data) = segment.index.as_mut()
+                        && data.codec_header.is_none()
+                    {
+                        data.codec_header = Some(header);
+                    }
+                    let folder = runtime
+                        .segment
+                        .as_ref()
+                        .map(|segment| segment.folder.clone())?;
+                    let temp = folder.join("writing.mp4");
+                    let part = folder.join(format!("{segment_index:06}.mp4"));
+                    if let Err(error) = atomic_replace(&temp, &part) {
+                        return self.segment_fail(
+                            index,
+                            &format!("保存校验后的分段失败：{}（{error}）", part.display()),
+                        );
+                    }
+                    let _ = frames;
+                    let segment = runtime.segment.as_mut()?;
+                    let token = segment.next_wait_token();
+                    let handle = self
+                        .config
+                        .segment_io
+                        .hash_file(&part, Arc::clone(&segment.cancel));
+                    segment.wait = Some(SegmentIoWait::Hash {
+                        token,
+                        purpose: SegmentHashPurpose::PostValidate,
+                        index: segment_index,
+                        handle,
+                    });
+                    segment.action = Some(SegmentAction::HashSegment);
+                    None
+                }
+            },
+        }
+    }
+
+    /// 启动进程前的分段阶段选择：最短时长探测（min>0）或直接扫描。
+    fn start_after_missing_index(&mut self, index: usize, runtime: &mut RunningTask) -> bool {
+        if self.segment_min_positive(index) {
+            self.start_segment_min_duration_probe(index, runtime)
+        } else {
+            self.start_segment_scan(index, runtime)
+        }
+    }
+
+    fn segment_min_positive(&self, index: usize) -> bool {
+        self.tasks[index]
+            .preset
+            .as_deref()
+            .is_some_and(|preset| preset.video_segment_min_minutes > 0)
+    }
+
+    /// 追加系统日志（分段运行态；阶段名取当前步骤）。
+    fn segment_log_system(&mut self, index: usize, message: &str) {
+        let stage_name = self.task_stage_name(index);
+        self.tasks[index].log.append_system(&stage_name, message);
+    }
+
+    /// 短片回退普通编码：清空分段运行态、用现有计划端口重建普通计划并从第 0 步执行。
+    ///
+    /// 不清理任何既有检查点文件；回退后失败/停止走普通路径（不按分段清理）。
+    fn segment_fallback(&mut self, index: usize, runtime: &mut RunningTask) -> Option<TaskOutcome> {
+        self.segment_log_system(index, "[ffmpegfreeui-rs] 未达到分段时长要求，改用普通编码");
+        if let Some(mut segment) = runtime.segment.take() {
+            segment.cancel();
+            segment.discard_wait();
+        }
+        let stage_name = self.task_stage_name(index);
+        let stages = match self.build_plan(index, &runtime.programs) {
+            Ok(stages) => stages,
+            Err(message) => {
+                self.tasks[index].log.append(
+                    &stage_name,
+                    format!("[ffmpegfreeui-rs] {message}"),
+                    true,
+                );
+                self.tasks[index].failure = None;
+                self.tasks[index].mark_failed();
+                return Some(if self.tasks[index].manual_stop {
+                    TaskOutcome::Stopped
+                } else {
+                    TaskOutcome::Failed
+                });
+            }
+        };
+        self.tasks[index].steps = stages.iter().map(stage_to_step).collect();
+        self.tasks[index].current_step = 0;
+        self.tasks[index].progress = Progress::default();
+        self.tasks[index].failure = None;
+        register_plan_temp(&mut runtime.cleanup, &stages);
+        runtime.plan_stages = stages;
+        runtime.cleanup_candidate = None;
+        runtime.parser = ProgressParser::new();
+        runtime.diagnostic = DiagnosticSession::new();
+        if !self.spawn_current_stage(index, runtime) {
+            return Some(TaskOutcome::Failed);
+        }
+        None
+    }
+
+    /// 分段成功后清理：只删除本次清单引用的段、清单、索引与空目录；失败记日志不改变完成。
+    fn segment_cleanup_success(&mut self, index: usize, runtime: &mut RunningTask) {
+        let (folder, count) = {
+            let Some(segment) = runtime.segment.as_mut() else {
+                return;
+            };
+            if segment.cleanup_done {
+                return;
+            }
+            segment.cleanup_done = true;
+            segment.phase = SegmentPhase::Done;
+            (segment.folder.clone(), segment.merged_count)
+        };
+        let stage_name = self.task_stage_name(index);
+        let mut messages: Vec<String> = Vec::new();
+        for referenced in 0..count {
+            let path = folder.join(format!("{referenced:06}.mp4"));
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                messages.push(format!(
+                    "无法清理分段缓存：删除 {} 失败：{error}",
+                    path.display()
+                ));
+            }
+        }
+        for name in ["video.ffconcat", "index.json"] {
+            let path = folder.join(name);
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                messages.push(format!(
+                    "无法清理分段缓存：删除 {} 失败：{error}",
+                    path.display()
+                ));
+            }
+        }
+        if let Err(error) = fs::remove_dir(&folder)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            messages.push(format!(
+                "无法清理分段缓存：删除目录 {} 失败：{error}",
+                folder.display()
+            ));
+        }
+        for message in messages {
+            self.tasks[index]
+                .log
+                .append_system(&stage_name, format!("[ffmpegfreeui-rs] {message}"));
+        }
+    }
+
+    /// 分段子进程（探测/扫描/编码/校验）成功退出后的推进；返回 `Some` 表示需收尾。
+    fn segment_after_child_success(
+        &mut self,
+        index: usize,
+        runtime: &mut RunningTask,
+        action: SegmentAction,
+    ) -> Option<TaskOutcome> {
+        match action {
+            SegmentAction::MinDurationProbe => {
+                let lines = runtime
+                    .segment
+                    .as_ref()
+                    .map(|segment| segment.duration_lines.clone())
+                    .unwrap_or_default();
+                let seconds = parse_probe_duration(&lines);
+                if let Some(seconds) = seconds {
+                    self.tasks[index].media_duration = Some(seconds);
+                    let id = self.tasks[index].id.clone();
+                    self.mark_task_dirty(&id);
+                    self.segment_log_system(
+                        index,
+                        &format!("[ffmpegfreeui-rs] 已获取媒体总时长：{seconds:.3}s"),
+                    );
+                }
+                let min_minutes = self.tasks[index]
+                    .preset
+                    .as_deref()
+                    .map(|preset| preset.video_segment_min_minutes)
+                    .unwrap_or(0);
+                if let Some(seconds) = seconds
+                    && is_short_input(seconds, min_minutes)
+                {
+                    return self.segment_fallback(index, runtime);
+                }
+                let started = self.start_segment_scan(index, runtime);
+                if started {
+                    None
+                } else {
+                    Some(TaskOutcome::Failed)
+                }
+            }
+            SegmentAction::Scan => {
+                let Some(accumulator) = runtime
+                    .segment
+                    .as_mut()
+                    .and_then(|segment| segment.scan.take())
+                else {
+                    return self.segment_fail(index, "扫描输出累加器缺失");
+                };
+                let segment = runtime.segment.as_mut()?;
+                let token = segment.next_wait_token();
+                let handle = self
+                    .config
+                    .segment_io
+                    .finish_scan(accumulator, Arc::clone(&segment.cancel));
+                segment.wait = Some(SegmentIoWait::FinishScan { token, handle });
+                None
+            }
+            SegmentAction::ValidateSegment => {
+                let Some((accumulator, segment_index, frames, data)) =
+                    runtime.segment.as_mut().and_then(|segment| {
+                        let accumulator = segment.validate.take()?;
+                        let segment_index = segment.active_index?;
+                        let span = segment.active_span.as_ref()?;
+                        let frames = span.last_frame.checked_sub(span.first_frame)?;
+                        let data = segment.index.clone()?;
+                        Some((accumulator, segment_index, frames, data))
+                    })
+                else {
+                    return self.segment_fail(index, "校验输出累加器缺失");
+                };
+                let segment = runtime.segment.as_mut()?;
+                let token = segment.next_wait_token();
+                let handle = self.config.segment_io.finish_validate(
+                    accumulator,
+                    frames,
+                    data,
+                    Arc::clone(&segment.cancel),
+                );
+                segment.wait = Some(SegmentIoWait::FinishValidate {
+                    token,
+                    index: segment_index,
+                    frames,
+                    handle,
+                });
+                None
+            }
+            SegmentAction::EncodeSegment => {
+                let Some(segment_index) = runtime
+                    .segment
+                    .as_ref()
+                    .and_then(|segment| segment.active_index)
+                else {
+                    return self.segment_fail(index, "当前分段序号缺失");
+                };
+                let started = self.start_segment_validate(index, runtime, segment_index);
+                if started {
+                    None
+                } else {
+                    Some(TaskOutcome::Failed)
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn spawn_current_stage(&mut self, index: usize, runtime: &mut RunningTask) -> bool {
         let step_index = self.tasks[index].current_step;
         if step_index < 0 {
+            runtime.cleanup_candidate = None;
             return false;
         }
         let Some(stage) = runtime.plan_stages.get(step_index as usize).cloned() else {
+            runtime.cleanup_candidate = None;
             return false;
         };
+        // 每阶段开始时生成该阶段失败/停止的清理候选（普通单次/二压第二遍且阶段开始
+        // 输出不存在时才有候选；探测/二压第一遍等一律无候选）。
+        // 分段准备阶段（扫描/编码/校验/哈希/索引/清单）失败或停止不得删除任何输出，
+        // 只有合并阶段（普通单次）评估清理候选。
+        let segment_action = runtime.segment.as_ref().and_then(|segment| segment.action);
+        runtime.cleanup_candidate =
+            if runtime.segment.is_some() && segment_action != Some(SegmentAction::Merge) {
+                None
+            } else {
+                cleanup_candidate_for_stage(
+                    self.tasks[index].preset.as_deref(),
+                    self.config.failed_output_delete,
+                    stage.stage,
+                    &self.tasks[index].output,
+                    &self.tasks[index].input,
+                )
+            };
         let program = if stage.program.as_os_str().is_empty() {
             if stage.stage == CommandStage::ProbeDuration {
-                self.config.ffprobe.clone()
+                runtime.programs.ffprobe.clone()
             } else {
-                self.config.ffmpeg.clone()
+                runtime.programs.ffmpeg.clone()
             }
         } else {
             stage.program.clone()
@@ -2644,12 +4159,15 @@ impl EngineState {
         let spec = SpawnSpec {
             program: program.clone(),
             argv: argv.clone(),
-            cwd: self.config.work_dir.clone(),
+            cwd: None,
         };
         match self.config.runner.spawn(spec) {
             Ok(child) => {
                 let process_id = child.pid();
                 runtime.child = Some(child);
+                // 每阶段独立诊断会话：新阶段开始时重置，上一阶段的最佳规则/关键日志/延迟状态
+                // 不得串入本阶段。
+                runtime.diagnostic = DiagnosticSession::new();
                 // 3FUI `process.ProcessorAffinity = GetAffinityMask(...)`（`编码任务_v6.vb:580-587`）：
                 // 进程刚启动后立刻绑定处理器核心。绑定必须覆盖整棵进程树（Windows 上 ffmpeg
                 // 常经包装器 shim 启动，只绑根进程时真正的编码器仍是全核）。
@@ -2691,23 +4209,57 @@ impl EngineState {
                     .get(step_index as usize)
                     .map(|step| step.display_name.clone())
                     .unwrap_or_else(|| stage_display_name(stage.stage).to_owned());
-                let mut parser = ProgressParser::new();
-                parser.set_media_duration_hint(MediaDurationHint::from_seconds(
-                    self.tasks[index].media_duration,
-                ));
-                let clip = self.tasks[index].preset.as_ref().map(ClipInfo::from_preset);
-                let total = calculate_effective_total(
-                    clip.as_ref(),
-                    self.tasks[index].media_duration,
-                    self.tasks[index].progress.total_seconds,
+                // 分段探测/扫描/校验不重置进度，只更新当前阶段名（stdout 不进进度）；
+                // 分段编码：总时长=原片时长、当前=段起点（解析值加 offset，首条前百分比 0）；
+                // 合并阶段走普通步骤重置逻辑（总时长=原片、当前=0）。
+                let segment_probe_action = matches!(
+                    segment_action,
+                    Some(
+                        SegmentAction::MinDurationProbe
+                            | SegmentAction::Scan
+                            | SegmentAction::ValidateSegment
+                    )
                 );
-                parser.set_effective_total(total);
-                parser.progress_mut().stage = display.clone();
-                self.tasks[index].progress = parser.progress().clone();
-                runtime.parser = parser;
-                runtime.progress_dirty = false;
-                runtime.last_progress_emit = Instant::now();
-                let program_display = program_display(&self.config, stage.stage);
+                if segment_probe_action {
+                    self.tasks[index].progress.stage = display.clone();
+                    runtime.parser.progress_mut().stage = display.clone();
+                    runtime.progress_dirty = true;
+                } else {
+                    let mut parser = ProgressParser::new();
+                    parser.set_media_duration_hint(MediaDurationHint::from_seconds(
+                        self.tasks[index].media_duration,
+                    ));
+                    if segment_action == Some(SegmentAction::EncodeSegment) {
+                        let offset = runtime
+                            .segment
+                            .as_ref()
+                            .and_then(|segment| segment.active_span.as_ref())
+                            .map(|span| span.begin_seconds)
+                            .unwrap_or(0.0);
+                        parser.set_offset(offset);
+                        parser.set_effective_total(self.tasks[index].media_duration.unwrap_or(0.0));
+                        parser.progress_mut().stage = display.clone();
+                        parser.progress_mut().current_seconds = offset;
+                    } else {
+                        let clip = self.tasks[index]
+                            .preset
+                            .as_deref()
+                            .map(ClipInfo::from_preset);
+                        let total = calculate_effective_total(
+                            clip.as_ref(),
+                            self.tasks[index].media_duration,
+                            self.tasks[index].progress.total_seconds,
+                        );
+                        parser.set_effective_total(total);
+                        parser.progress_mut().stage = display.clone();
+                    }
+                    self.tasks[index].progress = parser.progress().clone();
+                    runtime.parser = parser;
+                    runtime.progress_dirty = false;
+                    runtime.last_progress_emit = Instant::now();
+                }
+                let program_display =
+                    program_display(&self.config, self.tasks[index].ffmpeg_feature, stage.stage);
                 // 显示名可能只是 `ffmpeg`（自动探测）或设置里的路径；实际 spawn 的路径
                 // 与显示不同时补一行，避免排查「命令看起来一样却失败」时缺少线索。
                 let actual_display =
@@ -2757,6 +4309,8 @@ impl EngineState {
                     step.state = StepState::Error;
                 }
                 self.tasks[index].mark_failed();
+                // 启动失败由 app 显示缺失 ffmpeg/ffprobe 引导（不是编码失败退出码弹窗）。
+                self.tasks[index].failure = Some(TaskFailureSummary::SpawnFailed);
                 false
             }
         }
@@ -2786,13 +4340,25 @@ impl EngineState {
         };
         match exit_result {
             Ok(None) => {
-                self.running.insert(id.clone(), runtime);
+                if runtime.child.is_none() && runtime.segment.is_some() {
+                    match self.segment_poll_io(index, &mut runtime) {
+                        Some(outcome) => self.finalize_task(index, runtime, outcome),
+                        None => {
+                            self.running.insert(id.clone(), runtime);
+                        }
+                    }
+                } else {
+                    self.running.insert(id.clone(), runtime);
+                }
             }
             Ok(Some(exit)) => {
                 // 进程已退出：再排空一次输出，然后处理阶段结束。
                 self.drain_output(index, &mut runtime);
                 self.emit_task_events(index, &mut runtime);
                 self.tasks[index].process_id = None;
+                // 进程已退出：释放句柄，避免分段等待后台 IO（无子进程）时下一 tick 再次
+                // 观测到同一退出码而重复路由阶段完成。
+                runtime.child = None;
                 self.complete_stage(index, runtime, exit);
             }
             Err(error) => {
@@ -2802,6 +4368,8 @@ impl EngineState {
                     format!("[ffmpegfreeui-rs] 等待进程失败：{error}"),
                     true,
                 );
+                // 等待进程失败属于“其它失败路径”：不产生编码失败/缺失引导弹窗信息。
+                self.tasks[index].failure = None;
                 self.tasks[index].mark_failed();
                 self.finalize_task(index, runtime, TaskOutcome::Failed);
             }
@@ -2839,12 +4407,55 @@ impl EngineState {
             Some(step) => (step.stage, step.display_name.clone()),
             None => (CommandStage::NormalSingle, String::new()),
         };
+        // 分段探测/扫描/校验：stdout 只喂对应累加器（不写步骤 output_cache、不进日志、
+        // 不参与进度解析）；stderr 仍走诊断与日志。普通编码/合并沿用既有路径。
+        if let Some(action) = runtime.segment.as_ref().and_then(|segment| segment.action)
+            && matches!(
+                action,
+                SegmentAction::MinDurationProbe
+                    | SegmentAction::Scan
+                    | SegmentAction::ValidateSegment
+            )
+        {
+            if is_stdout {
+                if let Some(segment) = runtime.segment.as_mut() {
+                    match action {
+                        SegmentAction::MinDurationProbe => segment.duration_lines.push(text),
+                        SegmentAction::Scan => {
+                            if let Some(accumulator) = segment.scan.as_mut() {
+                                accumulator.feed(&text);
+                            }
+                        }
+                        SegmentAction::ValidateSegment => {
+                            if let Some(accumulator) = segment.validate.as_mut() {
+                                accumulator.feed(&text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            let diagnostic_error = runtime.diagnostic.accept(&text);
+            self.tasks[index]
+                .log
+                .append_process(&display, text, diagnostic_error);
+            return;
+        }
         // 3FUI：stdout 全部进输出缓存；stderr 仅非 ffprobe 阶段进缓存。
         if (is_stdout || stage != CommandStage::ProbeDuration)
             && let Some(step) = self.tasks[index].steps.get_mut(step_index)
         {
             step.push_output_line(text.clone());
         }
+        // 先判进度行；进度行归进度且不送入诊断；非进度行送入本阶段会话，
+        // 以会话的权威结论写入日志（不再由日志层无状态分类器二次猜测）。
+        let is_progress = is_progress_line(&text);
+        let diagnostic_error = if is_progress {
+            false
+        } else {
+            runtime.diagnostic.accept(&text)
+        };
         let recognized = runtime.parser.parse_line(&text);
         // 普通编码/命令行任务也可能从 stderr 的 Duration 行拿到媒体总时长（3FUI 兜底）：
         // 同步给进度解析器，否则百分比会一直为 0（Duration 行之前总时长未知）。
@@ -2852,11 +4463,15 @@ impl EngineState {
             && let Some(seconds) = extract_duration_seconds(&text)
         {
             self.tasks[index].media_duration = Some(seconds);
-            self.queue_dirty = true;
+            let id = self.tasks[index].id.clone();
+            self.mark_task_dirty(&id);
             runtime
                 .parser
                 .set_media_duration_hint(MediaDurationHint::from_seconds(Some(seconds)));
-            let clip = self.tasks[index].preset.as_ref().map(ClipInfo::from_preset);
+            let clip = self.tasks[index]
+                .preset
+                .as_deref()
+                .map(ClipInfo::from_preset);
             let total = calculate_effective_total(
                 clip.as_ref(),
                 Some(seconds),
@@ -2867,11 +4482,14 @@ impl EngineState {
         if recognized {
             self.tasks[index].progress = runtime.parser.progress().clone();
             runtime.progress_dirty = true;
-            // 进度变化标脏（3FUI 任务更新会请求保存；500ms 去抖合并）。
-            self.queue_dirty = true;
+            // 进度变化只标脏当前任务（3FUI 任务更新请求保存；500ms 合并）。
+            let id = self.tasks[index].id.clone();
+            self.mark_task_dirty(&id);
         }
-        // 日志分类（错误关键字/`[ffmpegfreeui-rs]`/进度行）由 LogBuffer 内部完成。
-        self.tasks[index].log.append(&display, text, false);
+        // 原始行原样保留，仅按会话结论决定类别（权威入口不会被无状态分类器改写）。
+        self.tasks[index]
+            .log
+            .append_process(&display, text, diagnostic_error);
     }
 
     fn emit_task_events(&mut self, index: usize, runtime: &mut RunningTask) {
@@ -2921,6 +4539,8 @@ impl EngineState {
     // ---- 阶段完成 / 任务收尾 ----
 
     fn complete_stage(&mut self, index: usize, mut runtime: RunningTask, exit: ExitInfo) {
+        let dirty_id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&dirty_id);
         let step_index = self.tasks[index].current_step.max(0) as usize;
         let (stage, display) = match self.tasks[index].steps.get(step_index) {
             Some(step) => (step.stage, step.display_name.clone()),
@@ -2929,6 +4549,84 @@ impl EngineState {
         if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
             step.exit_code = exit.code;
         }
+        // 分段子步骤路由：探测/扫描/校验/编码/合并成功与失败不得落入普通
+        // `ProbeDuration` 重建分支；失败不触发普通诊断弹窗/输出清理；手动停止优先。
+        if let Some(action) = runtime.segment.as_ref().and_then(|segment| segment.action)
+            && matches!(
+                action,
+                SegmentAction::MinDurationProbe
+                    | SegmentAction::Scan
+                    | SegmentAction::EncodeSegment
+                    | SegmentAction::ValidateSegment
+                    | SegmentAction::Merge
+            )
+        {
+            if self.tasks[index].is_stop_requested() || self.tasks[index].manual_stop {
+                if let Some(segment) = runtime.segment.as_mut() {
+                    segment.cancel();
+                    segment.discard_wait();
+                }
+                if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                    step.state = StepState::Stopped;
+                }
+                self.tasks[index].failure = None;
+                self.finalize_task(index, runtime, TaskOutcome::Stopped);
+                return;
+            }
+            if action == SegmentAction::Merge {
+                if exit.success {
+                    if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                        step.state = StepState::Completed;
+                    }
+                    self.tasks[index]
+                        .log
+                        .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
+                    self.segment_cleanup_success(index, &mut runtime);
+                    self.finalize_task(index, runtime, TaskOutcome::Completed);
+                    return;
+                }
+                // 合并失败：走下方普通失败路径（诊断提示/输出清理/保留检查点）。
+            } else {
+                if !exit.success {
+                    if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                        step.state = StepState::Error;
+                    }
+                    let code_text = exit
+                        .code
+                        .map_or_else(|| "未知".to_owned(), |code| code.to_string());
+                    let advice = runtime.diagnostic.advice();
+                    self.tasks[index].log.append_with_category(
+                        &display,
+                        format!("[ffmpegfreeui-rs] {display}失败，退出码 {code_text}。{advice}"),
+                        LogCategory::Error,
+                        true,
+                    );
+                    self.tasks[index].failure = None;
+                    self.tasks[index].mark_failed();
+                    let outcome = if self.tasks[index].manual_stop {
+                        TaskOutcome::Stopped
+                    } else {
+                        TaskOutcome::Failed
+                    };
+                    self.finalize_task(index, runtime, outcome);
+                    return;
+                }
+                if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                    step.state = StepState::Completed;
+                }
+                self.tasks[index]
+                    .log
+                    .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
+                let outcome = self.segment_after_child_success(index, &mut runtime, action);
+                if let Some(outcome) = outcome {
+                    self.finalize_task(index, runtime, outcome);
+                } else {
+                    let id = self.tasks[index].id.clone();
+                    self.running.insert(id, runtime);
+                }
+                return;
+            }
+        }
         if !exit.success {
             let code_text = exit
                 .code
@@ -2936,37 +4634,71 @@ impl EngineState {
             if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
                 step.state = StepState::Error;
             }
-            self.tasks[index].log.append(
+            // 上游失败阶段顺序：退出码 → 步骤/任务错误 → 输出清理 →
+            // 关键日志（512 截断）→ 处理建议。失败弹窗由 app 按失败摘要触发，引擎不弹 UI。
+            self.tasks[index].log.append_with_category(
                 &display,
                 format!("[ffmpegfreeui-rs] 阶段 {display} 退出码 {code_text}"),
+                LogCategory::Error,
                 true,
             );
             self.tasks[index].mark_failed();
+            // 失败输出清理必须先于关键日志/处理建议写入；清空候选避免 finalize 重复执行。
+            self.cleanup_failed_output(index, &runtime, TaskOutcome::Failed);
+            runtime.cleanup_candidate = None;
+            let key_log = runtime.diagnostic.key_log().map(str::to_owned);
+            let advice = runtime.diagnostic.advice();
+            if let Some(key_log) = key_log.as_deref() {
+                self.tasks[index].log.append_with_category(
+                    &display,
+                    format!("[ffmpegfreeui-rs] 关键日志：{}", truncate_key_log(key_log)),
+                    LogCategory::Error,
+                    true,
+                );
+            }
+            self.tasks[index].log.append_with_category(
+                &display,
+                format!("[ffmpegfreeui-rs] 处理建议：{advice}"),
+                LogCategory::Error,
+                true,
+            );
+            self.tasks[index].failure = Some(TaskFailureSummary::StageExit {
+                exit_code: exit.code,
+                advice,
+                key_log,
+                stage_display: display.clone(),
+                is_probe: stage == CommandStage::ProbeDuration,
+            });
             self.finalize_task(index, runtime, TaskOutcome::Failed);
             return;
         }
 
-        if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
-            step.state = StepState::Completed;
-        }
-        self.tasks[index]
-            .log
-            .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
-
         if stage == CommandStage::ProbeDuration {
             let duration = parse_probe_duration(&self.tasks[index].steps[step_index].output_cache);
             let Some(seconds) = duration else {
-                self.tasks[index].log.append(
+                if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                    step.state = StepState::Error;
+                }
+                self.tasks[index].log.append_with_category(
                     &display,
-                    "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长",
+                    "[ffmpegfreeui-rs] ffprobe 未能获取媒体总时长。请确认文件完好；如果素材是直播流或本身没有时长信息，请换用不依赖总时长的预设。",
+                    LogCategory::Error,
                     true,
                 );
+                // ffprobe 空时长：不写关键日志/处理建议、不产生弹窗失败信息。
+                self.tasks[index].failure = None;
                 self.tasks[index].mark_failed();
                 self.finalize_task(index, runtime, TaskOutcome::Failed);
                 return;
             };
+            if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+                step.state = StepState::Completed;
+            }
+            self.tasks[index]
+                .log
+                .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
             self.tasks[index].media_duration = Some(seconds);
-            self.queue_dirty = true;
+            self.mark_task_dirty(&dirty_id);
             self.tasks[index].log.append_system(
                 &display,
                 format!("[ffmpegfreeui-rs] 已获取媒体总时长：{seconds:.3}s"),
@@ -2974,6 +4706,8 @@ impl EngineState {
             // 重建步骤并从第 0 步重跑（跳过 ffprobe 阶段）。
             if let Err(message) = self.rebuild_after_probe(index, &mut runtime) {
                 self.tasks[index].log.append(&display, message, true);
+                // 其它失败路径（步骤重建/规划异常）：不产生弹窗失败信息。
+                self.tasks[index].failure = None;
                 self.tasks[index].mark_failed();
                 self.finalize_task(index, runtime, TaskOutcome::Failed);
                 return;
@@ -2986,6 +4720,13 @@ impl EngineState {
             self.running.insert(id, runtime);
             return;
         }
+
+        if let Some(step) = self.tasks[index].steps.get_mut(step_index) {
+            step.state = StepState::Completed;
+        }
+        self.tasks[index]
+            .log
+            .append_system(&display, format!("[ffmpegfreeui-rs] 完成阶段：{display}"));
 
         let next = step_index + 1;
         if next < self.tasks[index].steps.len() {
@@ -3006,7 +4747,7 @@ impl EngineState {
         index: usize,
         runtime: &mut RunningTask,
     ) -> Result<(), String> {
-        let stages = self.build_plan(index)?;
+        let stages = self.build_plan(index, &runtime.programs)?;
         self.tasks[index].steps = stages.iter().map(stage_to_step).collect();
         self.tasks[index].current_step = 0;
         self.tasks[index].progress = Progress::default();
@@ -3017,6 +4758,12 @@ impl EngineState {
 
     fn finalize_task(&mut self, index: usize, mut runtime: RunningTask, outcome: TaskOutcome) {
         let id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&id);
+        // 分段运行态收尾：取消后台 IO 并丢弃等待结果（失败/停止保留检查点；成功已先清理）。
+        if let Some(segment) = runtime.segment.as_mut() {
+            segment.cancel();
+            segment.discard_wait();
+        }
         let stage_name = self.task_stage_name(index);
         let was_manual_stop = self.tasks[index].is_stop_requested();
         let schedule_after_completion = self.tasks[index].schedule_after_completion;
@@ -3048,6 +4795,7 @@ impl EngineState {
         }
         match outcome {
             TaskOutcome::Completed => {
+                self.tasks[index].failure = None;
                 self.tasks[index].mark_completed();
                 self.stats.completed += 1;
                 self.tasks[index]
@@ -3075,7 +4823,13 @@ impl EngineState {
                 self.completion_had_error = true;
             }
             TaskOutcome::Stopped => {
+                self.tasks[index].failure = None;
                 self.tasks[index].state = TaskState::Stopped;
+                if runtime.segment.is_some() {
+                    self.tasks[index]
+                        .log
+                        .append_system(&stage_name, "[ffmpegfreeui-rs] 已停止，保留已校验的分段");
+                }
             }
         }
         if matches!(outcome, TaskOutcome::Failed | TaskOutcome::Stopped) {
@@ -3129,26 +4883,29 @@ impl EngineState {
 
     /// 失败/停止输出清理（3FUI `清理已报废MP4输出`，`编码任务_v6.vb:860-884`）：
     ///
-    /// - 只处理 `.mp4`（忽略大小写）；
-    /// - 输出等于输入时不动；
-    /// - 三态：0=回收站（平台注入实现，不可用时回退永久删除并记录）、1=永久删除、2=什么都不做；
-    /// - 附加保护：只删除本任务本次创建的输出。
+    /// - 清理候选由当前阶段开始时生成（[`Self::spawn_current_stage`]；三态/阶段/预设/输出用法/
+    ///   阶段开始不存在/`.mp4`/绝对路径/非输入等条件见 [`cleanup_candidate_for_stage`]）；
+    /// - 候选为空或文件已不存在 → 不动作；
+    /// - 清理前检查其它任务（执行中/断开进程仍在运行/已完成且使用同一输出）→ 跳过（不删、不记日志）；
+    /// - 三态：0=回收站（平台注入实现，不可用时回退永久删除并记录）、1=永久删除、2=什么都不做。
     ///
     /// 决策与副作用在 [`cleanup_failed_output_file`] 里（回收站/永久删除都以闭包注入），
     /// 因此可以在任意平台单测「进回收站 / 回退永久删除 / 不清理」三条路径。
     fn cleanup_failed_output(&mut self, index: usize, runtime: &RunningTask, outcome: TaskOutcome) {
         let action = self.config.failed_output_delete;
-        if action == FailedOutputDelete::DoNothing || runtime.output_preexisted {
+        if action == FailedOutputDelete::DoNothing {
             return;
         }
-        let output = self.tasks[index].output.clone();
-        let input = self.tasks[index].input.clone();
-        if !should_cleanup_failed_output(
-            &output,
-            &input,
-            runtime.output_preexisted,
-            output.is_file(),
-        ) {
+        let Some(candidate) = runtime.cleanup_candidate.clone() else {
+            return;
+        };
+        // 候选为空或文件已不存在 → 不动作。
+        if !candidate.is_file() {
+            return;
+        }
+        let current_id = self.tasks[index].id.clone();
+        // 其它任务仍在使用同一输出 → 跳过清理（不删、不记清理日志）。
+        if other_task_uses_output(&self.tasks, &current_id, &candidate) {
             return;
         }
         let reason = if outcome == TaskOutcome::Stopped {
@@ -3160,9 +4917,10 @@ impl EngineState {
         let recycle_ref: Option<&dyn Fn(&Path) -> bool> = recycle
             .as_ref()
             .map(|recycle| recycle.as_ref() as &dyn Fn(&Path) -> bool);
-        let cleanup = cleanup_failed_output_file(action, reason, &output, recycle_ref, &|path| {
-            fs::remove_file(path)
-        });
+        let cleanup =
+            cleanup_failed_output_file(action, reason, &candidate, recycle_ref, &|path| {
+                fs::remove_file(path)
+            });
         if let Some(message) = cleanup.message {
             self.tasks[index].log.append_system("", message);
         }
@@ -3170,23 +4928,26 @@ impl EngineState {
 
     // ---- 恢复 / 断开（3FUI `检查恢复进程` 的 Linux 硬化版）----
 
-    /// 记录当前进程身份(starttime + boot_id)到 `task.saved_process`（持久化 `恢复进程ID`）。
+    /// 记录当前进程身份(starttime + boot_id + 绝对启动时间)到 `task.saved_process`
+    /// （持久化 `恢复进程ID`；绝对启动时间供 v3 `进程启动时间Utc` 使用，平台不支持时为 `None`）。
     fn record_process_identity(&mut self, index: usize, pid: u32) {
         let output_kb = self.tasks[index].progress.size_kb;
-        self.tasks[index].saved_process =
-            self.config
-                .process_control
-                .identity(pid)
-                .map(|identity| RestoredProcess {
-                    pid,
-                    start_ticks: identity.start_ticks,
-                    boot_id: identity.boot_id,
-                    saved_output_kb: output_kb,
-                });
-        self.queue_dirty = true;
+        let control = Arc::clone(&self.config.process_control);
+        let identity = control.identity(pid);
+        let start_time_utc_ms = identity
+            .as_ref()
+            .and_then(|identity| control.identity_start_utc(identity));
+        self.tasks[index].saved_process = identity.map(|identity| RestoredProcess {
+            pid,
+            start_ticks: identity.start_ticks,
+            boot_id: identity.boot_id,
+            start_time_utc_ms,
+            saved_output_kb: output_kb,
+        });
+        let id = self.tasks[index].id.clone();
+        self.mark_task_dirty(&id);
         // 3FUI `编码任务_v6.vb:579`：进程启动写 PID 后立即保存队列（退出后可按身份恢复断开）。
-        self.last_queue_save = Instant::now();
-        if let Err(error) = self.flush_queue_save() {
+        if let Err(error) = self.perform_save_now(false) {
             eprintln!("[ffmpegfreeui-rs][警告] 进程启动后保存编码队列失败：{error}");
         }
     }
@@ -3194,27 +4955,46 @@ impl EngineState {
     /// 校验保存的进程身份是否仍是同一个进程（3FUI `检查恢复进程` 的硬化）：
     /// 平台不支持/进程不存在/身份不完整 → `false`；否则 starttime 与 boot_id 都必须一致。
     ///
-    /// 身份不完整（`start_ticks==0` 或 boot_id 空，来自旧数据/非 Linux 的 PID-only 回退）
-    /// 一律按「无法确认」处理，绝不用于发信号或判定断开（防 PID 复用误杀）。
+    /// 身份校验：
+    /// - 内存身份完整（`start_ticks+boot_id`）→ 按 starttime/boot_id 比对（同 boot 硬化）；
+    /// - v3 恢复身份（`恢复进程ID` + `进程启动时间Utc`）→ 用平台 `identity_start_utc`
+    ///   比对当前进程绝对启动时刻（Unix ms UTC）；
+    /// - 两者都缺失/平台无法提供时间 → 判为无法确认（按已停止处理，绝不发信号）。
     fn process_identity_matches(&self, saved: &RestoredProcess) -> bool {
-        if !self.config.process_control.supported() || !saved_identity_complete(saved) {
+        let control = &self.config.process_control;
+        if !control.supported() || saved.pid == 0 {
             return false;
         }
-        let Some(current) = self.config.process_control.identity(saved.pid) else {
-            return false;
-        };
-        current.start_ticks == saved.start_ticks && current.boot_id == saved.boot_id
+        if saved_identity_complete(saved) {
+            let Some(current) = control.identity(saved.pid) else {
+                return false;
+            };
+            return current.start_ticks == saved.start_ticks && current.boot_id == saved.boot_id;
+        }
+        if let Some(saved_start_utc_ms) = saved.start_time_utc_ms {
+            let Some(current) = control.identity(saved.pid) else {
+                return false;
+            };
+            return control.identity_start_utc(&current) == Some(saved_start_utc_ms);
+        }
+        false
     }
 
     /// 恢复任务到队列（startup 静默恢复与 [`QueueCommand::RestoreTasks`] 共用）：
-    /// 保留原 TaskId/顺序，不触发自动调度；返回判定为「断开」的任务数。
+    /// 保留原 TaskId/顺序，不触发自动调度；返回判定为「断开」的任务数与
+    /// 恢复后状态归一（进程已结束/非运行中清身份）发生变化的任务 ID（需登记待写）。
     ///
     /// 「正在处理/已暂停」任务校验 `saved_process`：存活 → 保留状态 + `disconnected=true`
     /// （断开：进程仍在跑但无法重连输入输出）；不存在/不匹配 → 改「已停止」+ 清 PID。
     /// 3FUI 断开显示用 `恢复输出大小KB`：progress 无数据时用 `saved_output_kb` 回填。
-    fn apply_restored_tasks(&mut self, tasks: Vec<Task>) -> usize {
+    fn apply_restored_tasks(&mut self, tasks: Vec<Task>) -> (usize, Vec<TaskId>) {
         let mut disconnected = 0usize;
+        let mut changed_ids: Vec<TaskId> = Vec::new();
         for mut task in tasks {
+            let id = task.id.clone();
+            let mut changed = false;
+            // 恢复后的任务不携带运行期失败瞬态（历史错误任务不得在启动时弹窗）。
+            task.failure = None;
             let _ = task.log.set_limit(self.config.log_keep);
             let _ = task.log.set_progress_limit(self.config.progress_log_keep);
             if task.state.is_running_like() {
@@ -3237,16 +5017,20 @@ impl EngineState {
                 } else {
                     // 3FUI `检查恢复进程` 失败：状态改「已停止」、恢复进程ID 清零。
                     task.clear_disconnected();
+                    changed = true;
                 }
             } else {
                 // 3FUI：非运行中任务恢复时清 `恢复进程ID`。
+                if task.saved_process.is_some() || task.disconnected {
+                    changed = true;
+                }
                 task.saved_process = None;
                 task.disconnected = false;
             }
             // Detach 退出时保留的帧服务器脚本：进程已结束/不存在的任务可直接清理；
             // 仍存活（断开）任务的脚本留给运行中进程，待其结束/停止/移除时清理。
             if !task.disconnected {
-                let removed = cleanup_task_frameserver_scripts(&self.config, &task);
+                let removed = cleanup_task_frameserver_scripts(&task);
                 if removed > 0 {
                     task.log.append_system(
                         "",
@@ -3255,18 +5039,30 @@ impl EngineState {
                 }
             }
             self.tasks.push(task);
+            if changed {
+                changed_ids.push(id);
+            }
         }
-        self.queue_dirty = true;
-        disconnected
+        (disconnected, changed_ids)
     }
 
     /// 恢复持久化队列（[`QueueCommand::RestoreTasks`] 命令入口）：恢复期抑制写盘，
     /// 完成后广播 [`QueueEvent::Restored`]（startup 静默恢复走 `startup`）。
     fn restore_tasks(&mut self, tasks: Vec<Task>) {
+        // 3FUI `恢复持久化队列`：当前队列已包含要恢复的任务 ID 时报错、不合并。
+        if tasks.iter().any(|task| self.find_index(&task.id).is_some()) {
+            eprintln!("[ffmpegfreeui-rs][警告] 当前队列中已存在要恢复的任务 ID，已忽略本次恢复");
+            return;
+        }
+        let restored_ids: Vec<TaskId> = tasks.iter().map(|task| task.id.clone()).collect();
         self.restoring = true;
         let restored_count = tasks.len();
-        let disconnected = self.apply_restored_tasks(tasks);
+        let (disconnected, _changed) = self.apply_restored_tasks(tasks);
         self.restoring = false;
+        // 运行时恢复的新任务按入队顺序登记为新增（写入增量时追加到文件末尾）。
+        for id in restored_ids {
+            self.mark_new_task_dirty(&id);
+        }
         let _ = self.event_tx.send(QueueEvent::Restored {
             tasks: restored_count,
             disconnected,
@@ -3296,6 +5092,7 @@ impl EngineState {
             }
             self.tasks[index].clear_disconnected();
             self.cleanup_disconnected_frameserver_scripts(index);
+            self.mark_task_dirty(&id);
             self.notify_updated(&id);
             let _ = self
                 .event_tx
@@ -3303,6 +5100,10 @@ impl EngineState {
             changed = true;
         }
         if changed {
+            // 3FUI 恢复监视器：进程消失/身份不符时**先立即保存队列**，再请求自动调度。
+            if let Err(error) = self.perform_save_now(true) {
+                eprintln!("[ffmpegfreeui-rs][警告] 恢复监视变化后保存编码队列失败：{error}");
+            }
             // 3FUI 恢复监视线程：进程消失后请求一次自动调度（默认起始索引 0）。
             self.request_schedule(0);
             self.mark_snapshot();
@@ -3321,17 +5122,53 @@ impl EngineState {
         self.poll_disconnected();
     }
 
-    /// 500ms 去抖保存（3FUI `请求保存队列`）：结构/状态/进度脏标记 + 恢复期抑制。
+    /// 自动保存调度（3FUI `请求保存队列` 500ms 合并 / 失败 5s 重试）：
+    /// 首次请求预约 500ms，已预约期间后续请求**不重置**到期时间；到点后无待写/排序/修复
+    /// 不写盘；正在写入时顺延 500ms 再检查。
     fn maybe_flush_queue_save(&mut self) {
-        if self.restoring || !self.queue_dirty || self.queue_load_error.is_some() {
+        if !self.self_recovery_enabled || self.restoring || self.queue_load_error.is_some() {
             return;
         }
-        if self.last_queue_save.elapsed() < QUEUE_SAVE_DEBOUNCE {
+        let Some(deadline) = self.save_deadline else {
+            return;
+        };
+        if Instant::now() < deadline {
             return;
         }
-        self.last_queue_save = Instant::now();
-        if let Err(error) = self.flush_queue_save() {
-            eprintln!("[ffmpegfreeui-rs][警告] 保存编码队列失败：{error}");
+        self.save_deadline = None;
+        if self.write_in_flight {
+            // 上一笔写入尚未完成：等待 WriteFinished 后继续（不并发发送 BeginWrite）。
+            self.save_deadline = Some(Instant::now() + QUEUE_SAVE_DEBOUNCE);
+            return;
+        }
+        if !self.has_pending_save() {
+            return;
+        }
+        self.poll_writer_rebuild();
+        if self.writer.is_none() {
+            if self.writer_retire.is_some() {
+                // 旧 Writer 仍在回收（慢写盘）：待回收完成后由 `poll_writer_rebuild` 重建再保存。
+                self.save_deadline = Some(Instant::now() + QUEUE_SAVE_DEBOUNCE);
+                return;
+            }
+            if let Err(error) = self.spawn_replacement_writer() {
+                self.save_deadline = Some(Instant::now() + JOURNAL_COMPACT_RETRY);
+                eprintln!("[ffmpegfreeui-rs][警告] 重建队列写入线程失败：{error}");
+                return;
+            }
+        }
+        let begin = self.take_begin_write(false);
+        match self.send_begin_write_and_await_snapshot(begin) {
+            Ok(None) => {}
+            Ok(Some(finished)) => {
+                let _ = self.handle_write_finished(finished, true);
+            }
+            Err(error) => {
+                self.write_in_flight = false;
+                self.repair = true;
+                self.save_deadline = Some(Instant::now() + JOURNAL_COMPACT_RETRY);
+                eprintln!("[ffmpegfreeui-rs][警告] 自动保存编码队列失败：{error}");
+            }
         }
     }
 
@@ -3349,7 +5186,7 @@ impl EngineState {
             return;
         };
         // 身份未知（零身份 PID-only 回退等）：按硬化策略**禁止发信号**，保持断开态等自然结束/用户移除。
-        if !saved_identity_complete(&process) {
+        if !saved_identity_usable(&process) {
             self.tasks[index].log.append(
                 &stage_name,
                 format!("[ffmpegfreeui-rs] {action}失败：{IDENTITY_INCOMPLETE_ERROR}"),
@@ -3376,20 +5213,25 @@ impl EngineState {
             .signal_group(process.pid, signal)
         {
             Ok(()) => {
-                match signal {
+                let state_changed = match signal {
                     ProcessSignal::Stop => {
-                        self.tasks[index].pause();
+                        let changed = self.tasks[index].pause();
                         self.tasks[index]
                             .log
                             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已暂停");
+                        changed
                     }
                     ProcessSignal::Continue => {
-                        self.tasks[index].resume();
+                        let changed = self.tasks[index].resume();
                         self.tasks[index]
                             .log
                             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已恢复");
+                        changed
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if state_changed {
+                    self.mark_task_dirty(&id);
                 }
                 self.notify_updated(&id);
                 self.emit_task_log_snapshot(index);
@@ -3417,7 +5259,7 @@ impl EngineState {
             return;
         };
         // 身份未知：禁止发信号（防 PID 复用误杀），保持断开态并记录失败日志。
-        if !saved_identity_complete(&process) {
+        if !saved_identity_usable(&process) {
             self.tasks[index].log.append(
                 &stage_name,
                 format!("[ffmpegfreeui-rs] 停止失败：{IDENTITY_INCOMPLETE_ERROR}"),
@@ -3468,6 +5310,7 @@ impl EngineState {
         }
         self.tasks[index].clear_disconnected();
         self.cleanup_disconnected_frameserver_scripts(index);
+        self.mark_task_dirty(&id);
         self.tasks[index]
             .log
             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
@@ -3491,6 +5334,7 @@ impl EngineState {
         let id = self.tasks[index].id.clone();
         self.tasks[index].clear_disconnected();
         self.cleanup_disconnected_frameserver_scripts(index);
+        self.mark_task_dirty(&id);
         self.notify_updated(&id);
         let _ = self.event_tx.send(QueueEvent::TaskDisconnected { id });
         self.mark_snapshot();
@@ -3498,7 +5342,7 @@ impl EngineState {
 
     /// 断开任务结束时清理残留帧服务器脚本（进程消失/停止/移除后不再需要脚本）。
     fn cleanup_disconnected_frameserver_scripts(&mut self, index: usize) {
-        let removed = cleanup_task_frameserver_scripts(&self.config, &self.tasks[index]);
+        let removed = cleanup_task_frameserver_scripts(&self.tasks[index]);
         if removed > 0 {
             self.tasks[index].log.append_system(
                 "",
@@ -3507,33 +5351,629 @@ impl EngineState {
         }
     }
 
-    /// 立即保存队列（退出前「立即保存」；写 `QueueTasks.json` 后应答 [`QueueEvent::QueueSaved`]）。
-    fn save_queue_now(&mut self) {
-        let path = crate::queue::persistence::queue_file_path(&self.config.data);
-        self.queue_dirty = true;
-        let error = self.flush_queue_save().err();
-        let _ = self.event_tx.send(QueueEvent::QueueSaved { path, error });
+    // ---- v3 持久化：脏集登记 / 写入线程两阶段协议 / 立即保存 ----
+
+    /// 任务变化登记（结构/状态/进度）：仅在任务仍存在时登记；恢复期由调用方显式登记。
+    fn mark_task_dirty(&mut self, id: &TaskId) {
+        if !self.self_recovery_enabled || self.restoring || self.find_index(id).is_none() {
+            return;
+        }
+        self.dirty_tasks.insert(id.clone());
+        self.request_save();
     }
 
-    /// 立即写盘（500ms 去抖保存/恢复后保存/退出前保存的统一落点）。
-    fn flush_queue_save(&mut self) -> Result<(), String> {
-        // 坏文件/版本不符：保留原文件，禁止自动覆盖/删除（本会话暂停保存，需重启/手工修复）。
-        if let Some(error) = &self.queue_load_error {
-            return Err(format!(
-                "队列持久化文件损坏或版本不受支持，已暂停保存（原文件已保留；本会话需重启或手工修复后才能恢复自动保存）：{error}"
-            ));
+    /// 新任务入队登记：保留新增顺序（增量回放后队列顺序正确）。
+    fn mark_new_task_dirty(&mut self, id: &TaskId) {
+        if !self.self_recovery_enabled || self.restoring {
+            return;
         }
-        // 恢复期抑制写盘；无变化不重复写（500ms 去抖用 `queue_dirty` 判定）。
-        if self.restoring || !self.queue_dirty {
-            return Ok(());
+        if !self.dirty_additions.contains(id) {
+            self.dirty_additions.push(id.clone());
         }
-        match crate::queue::persistence::save_queue(&self.config.data, &self.tasks) {
-            Ok(()) => {
-                self.queue_dirty = false;
+        self.dirty_tasks.insert(id.clone());
+        self.request_save();
+    }
+
+    /// 任务删除登记：保存时队列中已不存在 → 写 `删除`（不存在时读取侧忽略）。
+    fn mark_removed_task(&mut self, id: &TaskId) {
+        if !self.self_recovery_enabled || self.restoring {
+            return;
+        }
+        self.dirty_tasks.insert(id.clone());
+        self.request_save();
+    }
+
+    /// 排序变化登记：保存时写完整 `顺序`（不逐个标记任务）。
+    fn mark_order_dirty(&mut self) {
+        if !self.self_recovery_enabled || self.restoring {
+            return;
+        }
+        self.dirty_order = true;
+        self.request_save();
+    }
+
+    /// 预约首次保存（500ms）；已预约期间不重置到期时间；暂停保存/恢复期不预约。
+    fn request_save(&mut self) {
+        if !self.self_recovery_enabled || self.restoring || self.queue_load_error.is_some() {
+            return;
+        }
+        if self.save_deadline.is_none() {
+            self.save_deadline = Some(Instant::now() + QUEUE_SAVE_DEBOUNCE);
+        }
+    }
+
+    fn has_pending_save(&self) -> bool {
+        !self.dirty_tasks.is_empty()
+            || !self.dirty_additions.is_empty()
+            || self.dirty_order
+            || self.repair
+    }
+
+    /// 把「正在处理/已暂停」或「正在执行」任务加入待写（立即保存/退出刷新运行任务用）。
+    fn mark_running_tasks_dirty(&mut self) {
+        let ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|task| task.state.is_running_like() || task.is_executing())
+            .map(|task| task.id.clone())
+            .collect();
+        for id in ids {
+            self.dirty_tasks.insert(id);
+        }
+    }
+
+    /// 收集阶段：把当前待写集合打包为 [`BeginWrite`] 并清空本地集合（新变化继续登记）。
+    fn take_begin_write(&mut self, refresh_running: bool) -> BeginWrite {
+        let queue_len = self.tasks.len();
+        let mut additions = Vec::new();
+        for id in std::mem::take(&mut self.dirty_additions) {
+            if self.tasks.iter().any(|task| task.id == id) {
+                additions.push(id.clone());
+            }
+            // 已作为新增处理；若它在请求前被删除/从未落盘，不需要删除（删除登记另行覆盖）。
+            self.dirty_tasks.remove(&id);
+        }
+        let pending_ids = self.dirty_tasks.take_all();
+        let order_changed = std::mem::take(&mut self.dirty_order);
+        let repair = std::mem::take(&mut self.repair);
+        BeginWrite {
+            additions,
+            pending_ids,
+            order_changed,
+            repair,
+            queue_len,
+            refresh_running,
+        }
+    }
+
+    /// 回发快照：检查点按当前队列顺序；增量按新增顺序 + 其余待写 ID（缺失即删除），
+    /// 排序变化时附当前完整队列顺序。
+    fn respond_to_snapshot(&mut self, request: SnapshotRequest) {
+        let response = match request.kind {
+            WriteKind::Checkpoint => {
+                let snapshots = self.tasks.iter().map(TaskSnapshot::from_task).collect();
+                SnapshotResponse::new(request.token, snapshots)
+            }
+            WriteKind::Delta => {
+                let mut snapshots = Vec::new();
+                let mut deletes = Vec::new();
+                let mut seen: HashSet<TaskId> = HashSet::new();
+                for id in request.additions {
+                    if let Some(index) = self.find_index(&id) {
+                        snapshots.push(TaskSnapshot::from_task(&self.tasks[index]));
+                        seen.insert(id);
+                    } else {
+                        // 新增任务在快照请求前又被删除：按删除处理（读取侧忽略不存在的 ID）。
+                        deletes.push(id);
+                    }
+                }
+                for id in request.pending_ids {
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    if let Some(index) = self.find_index(&id) {
+                        snapshots.push(TaskSnapshot::from_task(&self.tasks[index]));
+                    } else {
+                        deletes.push(id);
+                    }
+                }
+                let order = request
+                    .order_changed
+                    .then(|| self.tasks.iter().map(|task| task.id.clone()).collect());
+                SnapshotResponse::with_changes(request.token, snapshots, deletes, order)
+            }
+        };
+        if let Some(writer) = &self.writer {
+            writer.respond(response);
+        }
+    }
+
+    fn recv_writer_event(&self) -> Result<JournalWriterEvent, WriterWaitError> {
+        let Some(writer) = self.writer.as_ref() else {
+            return Err(WriterWaitError::Unavailable);
+        };
+        match writer.recv_event_timeout(self.config.writer_response_timeout) {
+            Ok(event) => Ok(event),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(WriterWaitError::Timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(WriterWaitError::Disconnected)
+            }
+        }
+    }
+
+    /// 超时/线程异常后的安全恢复：丢弃当前写入状态，置修复标记，把可能仍在慢写盘的旧 Writer
+    /// 交给回收线程 shutdown/join（完成前不启动新 Writer，避免并发写盘），并预约 5s 重试。
+    fn retire_writer_and_mark_repair(&mut self) {
+        self.write_in_flight = false;
+        self.in_flight_token = None;
+        self.repair = true;
+        if self.self_recovery_enabled && self.save_deadline.is_none() {
+            self.save_deadline = Some(Instant::now() + JOURNAL_COMPACT_RETRY);
+        }
+        let Some(old) = self.writer.take() else {
+            if let Err(error) = self.spawn_replacement_writer() {
+                eprintln!("[ffmpegfreeui-rs][警告] 重建队列写入线程失败：{error}");
+            }
+            return;
+        };
+        match thread::Builder::new()
+            .name("ffmpegfreeui-rs-queue-journal-retire".to_owned())
+            .spawn(move || {
+                old.shutdown();
+            }) {
+            Ok(handle) => {
+                self.writer_retire = Some(handle);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[ffmpegfreeui-rs][警告] 启动队列写入线程回收失败（同步等待旧线程退出）：{error}"
+                );
+                // spawn 失败时闭包被丢弃，旧 JournalWriter 在 Drop 中已 shutdown+join。
+                if let Err(error) = self.spawn_replacement_writer() {
+                    eprintln!("[ffmpegfreeui-rs][警告] 重建队列写入线程失败：{error}");
+                }
+            }
+        }
+    }
+
+    /// 以修复语义启动新的 Writer（下一次写入强制完整检查点，覆盖旧 Writer 留下的任意状态）。
+    fn spawn_replacement_writer(&mut self) -> Result<(), String> {
+        let path = queue_file_path(&self.config.data);
+        let seed = WriterSeed {
+            needs_repair: true,
+            enabled: self.self_recovery_enabled,
+            ..WriterSeed::default()
+        };
+        match spawn_engine_writer(&self.config, &path, seed) {
+            Ok(writer) => {
+                self.writer = Some(writer);
+                self.repair = true;
                 Ok(())
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => {
+                self.writer = None;
+                Err(error)
+            }
         }
+    }
+
+    /// 主循环每轮检查回收线程：旧 Writer 退出后启动新 Writer 并以修复语义预约保存。
+    fn poll_writer_rebuild(&mut self) {
+        let ready = self
+            .writer_retire
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished);
+        if !ready {
+            return;
+        }
+        if let Some(handle) = self.writer_retire.take() {
+            let _ = handle.join();
+        }
+        if let Err(error) = self.spawn_replacement_writer() {
+            eprintln!("[ffmpegfreeui-rs][警告] 重建队列写入线程失败：{error}");
+            return;
+        }
+        if self.self_recovery_enabled && self.save_deadline.is_none() && self.has_pending_save() {
+            self.save_deadline = Some(Instant::now() + QUEUE_SAVE_DEBOUNCE);
+        }
+    }
+
+    /// 确保 Writer 可用：若旧 Writer 仍在回收则等待其退出（期间不能并发写盘）后重建。
+    fn wait_for_writer_ready(&mut self) -> Result<(), String> {
+        self.poll_writer_rebuild();
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        if self.writer_retire.is_some() {
+            let wait = self
+                .config
+                .writer_response_timeout
+                .max(WRITER_REBUILD_WAIT_TIMEOUT);
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+                self.poll_writer_rebuild();
+                if self.writer.is_some() {
+                    return Ok(());
+                }
+            }
+            return Err("等待队列写入线程重建超时（旧写入仍在进行）".to_owned());
+        }
+        self.spawn_replacement_writer()
+    }
+
+    /// 发送 `BeginWrite` 并同步等待本笔写入的 `SnapshotRequest` 后立即回发快照。
+    ///
+    /// 这样从收集待写集合到生成快照之间不处理任何队列命令，保证增量新增/删除/顺序与
+    /// 当前队列一致。返回 `Some(WriteFinished)` 仅当 writer 未请求快照即完成
+    /// （如已禁用时返回 `SkippedDisabled`）。
+    fn send_begin_write_and_await_snapshot(
+        &mut self,
+        begin: BeginWrite,
+    ) -> Result<Option<WriteFinished>, String> {
+        let token = match self.writer.as_ref() {
+            Some(writer) => writer.begin_write(begin),
+            None => return Err(WriterWaitError::Unavailable.message().to_owned()),
+        };
+        self.write_in_flight = true;
+        self.in_flight_token = Some(token);
+        loop {
+            let event = match self.recv_writer_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    self.retire_writer_and_mark_repair();
+                    return Err(error.message().to_owned());
+                }
+            };
+            match event {
+                JournalWriterEvent::SnapshotRequest(request) if request.token == token => {
+                    self.respond_to_snapshot(request);
+                    return Ok(None);
+                }
+                JournalWriterEvent::WriteFinished(finished) if finished.token == token => {
+                    return Ok(Some(finished));
+                }
+                JournalWriterEvent::SnapshotRequest(request) => {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 忽略不匹配的队列快照请求令牌（期望 {token}，实际 {}）",
+                        request.token
+                    );
+                }
+                JournalWriterEvent::WriteFinished(finished) => {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 忽略不匹配的队列写入完成令牌（期望 {token}，实际 {}）",
+                        finished.token
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 处理一次写入完成：成功清修复；失败置修复标记并 5s 后重试；后台失败记录日志。
+    fn handle_write_finished(
+        &mut self,
+        finished: WriteFinished,
+        background: bool,
+    ) -> Result<WriteSummary, WriteFailure> {
+        if self.in_flight_token != Some(finished.token) {
+            let message = format!(
+                "队列写入完成令牌不匹配（期望 {:?}，实际 {}）",
+                self.in_flight_token, finished.token
+            );
+            if background {
+                eprintln!("[ffmpegfreeui-rs][警告] 忽略过期/不匹配的队列写入完成事件：{message}");
+            }
+            return Err(WriteFailure {
+                message,
+                retry_after: JOURNAL_COMPACT_RETRY,
+            });
+        }
+        self.in_flight_token = None;
+        self.write_in_flight = false;
+        match finished.result {
+            Ok(summary) => {
+                self.repair = false;
+                if self.has_pending_save() {
+                    if self.save_deadline.is_none() {
+                        self.save_deadline = Some(Instant::now() + QUEUE_SAVE_DEBOUNCE);
+                    }
+                } else {
+                    self.save_deadline = None;
+                }
+                Ok(summary)
+            }
+            Err(failure) => {
+                self.repair = true;
+                self.save_deadline = Some(Instant::now() + JOURNAL_COMPACT_RETRY);
+                if background {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 自动保存编码队列失败：{}",
+                        failure.message
+                    );
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    fn process_writer_event(&mut self, event: JournalWriterEvent, background: bool) {
+        match event {
+            JournalWriterEvent::SnapshotRequest(request) => {
+                if self.in_flight_token == Some(request.token) {
+                    self.respond_to_snapshot(request);
+                } else {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 忽略过期/不匹配的队列快照请求令牌：{}（当前 {:?}）",
+                        request.token, self.in_flight_token
+                    );
+                }
+            }
+            JournalWriterEvent::WriteFinished(finished) => {
+                if self.write_in_flight && self.in_flight_token == Some(finished.token) {
+                    let _ = self.handle_write_finished(finished, background);
+                } else {
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 忽略过期/不匹配的队列写入完成事件：令牌 {}（当前 {:?}）",
+                        finished.token, self.in_flight_token
+                    );
+                }
+            }
+            JournalWriterEvent::Disabled { .. }
+            | JournalWriterEvent::Enabled { .. }
+            | JournalWriterEvent::ShutdownComplete => {}
+        }
+    }
+
+    /// 主循环每轮非阻塞处理 writer 事件（`WriteFinished` 等）。
+    fn poll_writer_events(&mut self) {
+        while let Some(event) = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.try_recv_event().ok())
+        {
+            self.process_writer_event(event, true);
+        }
+    }
+
+    /// 若上一笔写入仍在进行则阻塞等待完成（期间处理快照请求/完成事件）。
+    fn wait_for_in_flight_write(&mut self) -> Result<(), String> {
+        while self.write_in_flight {
+            let event = match self.recv_writer_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    self.retire_writer_and_mark_repair();
+                    return Err(error.message().to_owned());
+                }
+            };
+            self.process_writer_event(event, true);
+        }
+        Ok(())
+    }
+
+    /// 应用自恢复开关（[`QueueCommand::SetSelfRecovery`]）：串行等待在途写入 → 切换 Writer →
+    /// 应答 [`QueueEvent::SelfRecoveryApplied`]。关闭失败仍保持关闭（设置已生效）并报告错误。
+    fn set_self_recovery(&mut self, enabled: bool) {
+        if self.self_recovery_enabled == enabled {
+            let _ = self.event_tx.send(QueueEvent::SelfRecoveryApplied {
+                enabled,
+                error: None,
+            });
+            self.mark_snapshot();
+            return;
+        }
+        let error = if enabled {
+            self.enable_self_recovery().err()
+        } else {
+            self.disable_self_recovery().err()
+        };
+        let _ = self
+            .event_tx
+            .send(QueueEvent::SelfRecoveryApplied { enabled, error });
+        self.mark_snapshot();
+    }
+
+    /// 关闭自恢复（3FUI `应用自恢复设置(False)`）：
+    /// 1) 等待在途写入完成；2) 置开关 false；3) 停保存定时器、清待写/排序/修复；
+    /// 4) 清零 Writer 字节计数/预设集合并删除主/备/旧 pending；内存队列与断开监视保留。
+    fn disable_self_recovery(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.wait_for_in_flight_write() {
+            errors.push(error);
+        }
+        self.self_recovery_enabled = false;
+        self.config.self_recovery_enabled = false;
+        self.save_deadline = None;
+        self.dirty_tasks.clear();
+        self.dirty_additions.clear();
+        self.dirty_order = false;
+        self.repair = false;
+        // 关闭是显式操作：缓存（含之前因归档失败保留的原文件）由 Writer 删除；
+        // 清除本会话暂停保存保护，避免重新启用后仍无法重建。
+        self.queue_load_error = None;
+        if let Err(error) = self.disable_writer_and_delete_caches() {
+            errors.push(error);
+        }
+        // 重建 Writer 走修复语义时可能重新置 repair；禁用状态不保留待修复标记
+        // （重新启用时 `enable_self_recovery` 会重新置 true 并写完整检查点）。
+        self.repair = false;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    /// 重新启用自恢复（3FUI `应用自恢复设置(True)`）：
+    /// 置修复标志、通知 Writer 重建状态、0ms 预约保存（空队列写空检查点）；序号只增不减。
+    fn enable_self_recovery(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.wait_for_in_flight_write() {
+            errors.push(error);
+        }
+        self.self_recovery_enabled = true;
+        self.config.self_recovery_enabled = true;
+        self.queue_load_error = None;
+        self.save_deadline = None;
+        self.dirty_tasks.clear();
+        self.dirty_additions.clear();
+        self.dirty_order = false;
+        self.repair = true;
+        let ack = match self.wait_for_writer_ready() {
+            Ok(()) => match self.writer.as_ref() {
+                Some(writer) => {
+                    let token = writer.enable();
+                    self.await_writer_ack(token, true)
+                }
+                None => Err(WriterWaitError::Unavailable.message().to_owned()),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ack {
+            errors.push(error);
+        }
+        // 0ms 预约：主循环下一轮立即收集完整检查点（`repair=true`，空队列也写）。
+        self.save_deadline = Some(Instant::now());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    /// 通知 Writer 禁用并删除自恢复缓存；Writer 不可用时直接删除。
+    fn disable_writer_and_delete_caches(&mut self) -> Result<(), String> {
+        self.wait_for_writer_ready()?;
+        match self.writer.as_ref() {
+            Some(writer) => {
+                let token = writer.disable();
+                self.await_writer_ack(token, false)
+            }
+            None => self.delete_caches_without_writer(),
+        }
+    }
+
+    /// 同步等待 Writer 对 Disable/Enable 的应答；期间继续处理快照请求与写入完成事件。
+    fn await_writer_ack(&mut self, token: u64, expect_enabled: bool) -> Result<(), String> {
+        loop {
+            let event = match self.recv_writer_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    self.retire_writer_and_mark_repair();
+                    return Err(error.message().to_owned());
+                }
+            };
+            match event {
+                JournalWriterEvent::Disabled { token: got, result }
+                    if !expect_enabled && got == token =>
+                {
+                    return result;
+                }
+                JournalWriterEvent::Enabled { token: got } if expect_enabled && got == token => {
+                    return Ok(());
+                }
+                other => self.process_writer_event(other, true),
+            }
+        }
+    }
+
+    /// Writer 不可用时的兜底删除：主文件、备份、两个历史旧 pending 缓存。
+    fn delete_caches_without_writer(&self) -> Result<(), String> {
+        let path = queue_file_path(&self.config.data);
+        let backup = queue_backup_path(&path);
+        let mut failures = Vec::new();
+        for target in [&path, &backup] {
+            match fs::remove_file(target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!("无法删除 {}：{error}", target.display())),
+            }
+        }
+        if let Err(error) = crate::queue::cache::delete_legacy_pending_caches(&self.config.data) {
+            failures.push(error);
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
+        }
+    }
+
+    /// 立即保存（退出/立即保存/Detach/恢复监视变化）：刷新运行中任务后同步等待写盘结果。
+    ///
+    /// 若此时没有待写/排序/修复且无运行中任务，直接返回成功且不写盘（3FUI 语义）。
+    fn perform_save_now(&mut self, refresh_running: bool) -> Result<(), String> {
+        if !self.self_recovery_enabled {
+            return Ok(());
+        }
+        if let Some(error) = &self.queue_load_error {
+            return Err(format!(
+                "队列持久化文件损坏且无法归档/读取，已暂停保存（原文件已保留；本会话需重启或手工修复后才能恢复自动保存）：{error}"
+            ));
+        }
+        if self.restoring {
+            return Ok(());
+        }
+        self.poll_writer_rebuild();
+        self.wait_for_in_flight_write()?;
+        if refresh_running {
+            self.mark_running_tasks_dirty();
+        }
+        if !self.has_pending_save() {
+            self.save_deadline = None;
+            return Ok(());
+        }
+        self.save_deadline = None;
+        self.wait_for_writer_ready()?;
+        let begin = self.take_begin_write(refresh_running);
+        if let Some(finished) = self.send_begin_write_and_await_snapshot(begin)? {
+            return match self.handle_write_finished(finished, false) {
+                Ok(_) => Ok(()),
+                Err(failure) => Err(failure.message),
+            };
+        }
+        let expected = self.in_flight_token;
+        loop {
+            let event = match self.recv_writer_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    self.retire_writer_and_mark_repair();
+                    return Err(error.message().to_owned());
+                }
+            };
+            match event {
+                JournalWriterEvent::SnapshotRequest(request) => {
+                    if expected == Some(request.token) {
+                        self.respond_to_snapshot(request);
+                    } else {
+                        eprintln!(
+                            "[ffmpegfreeui-rs][警告] 忽略不匹配的队列快照请求令牌（期望 {:?}，实际 {}）",
+                            expected, request.token
+                        );
+                    }
+                }
+                JournalWriterEvent::WriteFinished(finished) => {
+                    if expected.is_some() && self.in_flight_token == Some(finished.token) {
+                        return match self.handle_write_finished(finished, false) {
+                            Ok(_) => Ok(()),
+                            Err(failure) => Err(failure.message),
+                        };
+                    }
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 忽略过期/不匹配的队列写入完成事件：令牌 {}（期望 {:?}）",
+                        finished.token, expected
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 立即保存队列（退出前「立即保存」/Detach；写 `QueueTasks.json` 后应答 [`QueueEvent::QueueSaved`]）。
+    fn save_queue_now(&mut self) {
+        let path = queue_file_path(&self.config.data);
+        let error = self.perform_save_now(true).err();
+        let _ = self.event_tx.send(QueueEvent::QueueSaved { path, error });
     }
 
     // ---- 暂停 / 恢复 / 停止 ----
@@ -3572,6 +6012,7 @@ impl EngineState {
                 self.tasks[index]
                     .log
                     .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已暂停");
+                self.mark_task_dirty(id);
                 self.notify_updated(id);
             }
             Err(message) => {
@@ -3617,6 +6058,7 @@ impl EngineState {
                 self.tasks[index]
                     .log
                     .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已恢复");
+                self.mark_task_dirty(id);
                 self.notify_updated(id);
             }
             Err(message) => {
@@ -3657,6 +6099,7 @@ impl EngineState {
         self.tasks[index]
             .log
             .append_system(&stage_name, "[ffmpegfreeui-rs] 任务已手动停止");
+        self.mark_task_dirty(id);
         if was_executing && let Some(runtime) = self.running.remove(id) {
             self.finalize_task(index, runtime, TaskOutcome::Stopped);
             return;
@@ -3676,8 +6119,6 @@ impl EngineState {
 
     fn mark_snapshot(&mut self) {
         self.snapshot_dirty = true;
-        // 队列结构/状态变化标脏（500ms 去抖保存的骨架；进度/日志不标脏）。
-        self.queue_dirty = true;
     }
 
     fn flush_events(&mut self) {
@@ -3735,11 +6176,21 @@ fn stage_to_step(stage: &GeneratedStage) -> Step {
 }
 
 /// 帧服务器模板相对路径的基准目录：3FUI 用 `Application.StartupPath`（可执行文件目录）。
-fn frame_server_template_base_dir(work_dir: &Option<PathBuf>) -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .or_else(|| work_dir.clone())
+///
+/// 不再读取任何“工作目录”设置：可执行文件目录 → 当前目录 → `.`（前两者不可用时回退）。
+fn frame_server_template_base_dir() -> PathBuf {
+    frame_server_template_base_dir_from(
+        std::env::current_exe().ok().as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+/// 可注入的基准目录计算（测试用）：exe 路径 → 其父目录（非空）；否则 cwd；否则 `.`。
+fn frame_server_template_base_dir_from(exe: Option<&Path>, cwd: Option<&Path>) -> PathBuf {
+    exe.and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| cwd.map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -3758,11 +6209,11 @@ fn register_frameserver_scripts(
 ///
 /// 只删除内容与当前模板渲染结果完全一致的文件（证明是本项目为该任务生成的脚本）；
 /// 模板缺失/被修改、文件内容不同（用户文件）一律保留，返回删除数量。
-fn cleanup_task_frameserver_scripts(config: &EngineConfig, task: &Task) -> usize {
+fn cleanup_task_frameserver_scripts(task: &Task) -> usize {
     let Some(preset) = task.preset.as_ref() else {
         return 0;
     };
-    let base_dir = frame_server_template_base_dir(&config.work_dir);
+    let base_dir = frame_server_template_base_dir();
     crate::command::frameserver::cleanup_generated_scripts(
         preset,
         &task.input,
@@ -3797,9 +6248,15 @@ fn saved_identity_complete(saved: &RestoredProcess) -> bool {
     saved.pid > 0 && saved.start_ticks > 0 && !saved.boot_id.is_empty()
 }
 
+/// 保存的进程身份是否足以做存活/信号校验：
+/// 同 boot 的 `start_ticks+boot_id`，或 v3 持久化的 `进程启动时间Utc`。
+fn saved_identity_usable(saved: &RestoredProcess) -> bool {
+    saved_identity_complete(saved) || (saved.pid > 0 && saved.start_time_utc_ms.is_some())
+}
+
 /// 身份不完整时返回的中文错误（日志/事件用，明确“已阻止发送信号”）。
 const IDENTITY_INCOMPLETE_ERROR: &str =
-    "恢复进程身份未知（starttime/boot_id 缺失），已阻止发送信号";
+    "恢复进程身份未知（starttime/boot_id 或进程启动时间缺失），已阻止发送信号";
 
 /// 断开任务进程组的「先 SIGTERM → 宽限 → SIGKILL」；`gone` 用于每 20ms 判定进程是否已消失。
 fn signal_tree_with_grace(
@@ -3808,7 +6265,7 @@ fn signal_tree_with_grace(
     grace: Duration,
     gone: impl Fn(&RestoredProcess) -> bool,
 ) -> Result<(), ProcessError> {
-    if !saved_identity_complete(process) {
+    if !saved_identity_usable(process) {
         return Err(ProcessError::Operation(
             IDENTITY_INCOMPLETE_ERROR.to_owned(),
         ));
@@ -3856,6 +6313,9 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use crate::ffmpeg::{
+        ALL_FFMPEG_FEATURES, FeaturePrograms, FeatureProgramsTable, FfmpegFeature,
+    };
     use crate::preset::CommandStage;
     use crate::queue::ExecToken;
     use crate::queue::TaskState;
@@ -3997,6 +6457,7 @@ mod tests {
     struct FakeRunner {
         spawned: Mutex<Vec<Vec<String>>>,
         programs: Mutex<Vec<PathBuf>>,
+        cwds: Mutex<Vec<Option<PathBuf>>>,
     }
 
     impl FakeRunner {
@@ -4007,6 +6468,11 @@ mod tests {
         /// 按启动顺序记录的可执行文件路径。
         fn spawned_programs(&self) -> Vec<PathBuf> {
             self.programs.lock().expect("program 锁").clone()
+        }
+
+        /// 按启动顺序记录的工作目录（`None` = 继承当前目录）。
+        fn spawned_cwds(&self) -> Vec<Option<PathBuf>> {
+            self.cwds.lock().expect("cwd 锁").clone()
         }
 
         fn spawn_count(&self) -> usize {
@@ -4034,6 +6500,7 @@ mod tests {
                 .lock()
                 .expect("program 锁")
                 .push(spec.program.clone());
+            self.cwds.lock().expect("cwd 锁").push(spec.cwd.clone());
             self.spawned.lock().expect("spawn 锁").push(spec.argv);
             Ok(Box::new(FakeChild {
                 stdout_rx: empty_lines(),
@@ -4288,6 +6755,7 @@ mod tests {
             PathBuf::new(),
             PathBuf::new(),
             vec![],
+            FfmpegFeature::PrimaryEncode,
             false,
             false,
         );
@@ -4297,6 +6765,7 @@ mod tests {
             PathBuf::new(),
             PathBuf::new(),
             vec![],
+            FfmpegFeature::PrimaryEncode,
             true,
             false,
         );
@@ -4695,11 +7164,62 @@ mod tests {
         crate::queue::persistence::queue_file_path(&data(dir))
     }
 
+    /// 用 v3 `JournalWriter` 写一份检查点（测试预置 v3 快照）。
+    fn write_v3_snapshots_at(path: &Path, snapshots: &[TaskSnapshot]) {
+        let writer = JournalWriter::spawn(path, WriterSeed::default()).expect("启动写入线程");
+        writer.begin_write(BeginWrite {
+            additions: Vec::new(),
+            pending_ids: Vec::new(),
+            order_changed: false,
+            repair: true,
+            queue_len: snapshots.len(),
+            refresh_running: false,
+        });
+        let mut responded = false;
+        loop {
+            match writer
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("等待 writer 事件")
+            {
+                JournalWriterEvent::SnapshotRequest(request) => {
+                    assert_eq!(request.kind, WriteKind::Checkpoint);
+                    writer.respond(SnapshotResponse::new(request.token, snapshots.to_vec()));
+                    responded = true;
+                }
+                JournalWriterEvent::WriteFinished(finished) => {
+                    finished.result.expect("写入 v3 检查点");
+                    break;
+                }
+                other => panic!("意外的 writer 事件：{other:?}"),
+            }
+        }
+        assert!(responded, "writer 必须请求快照");
+        writer.shutdown();
+    }
+
+    fn write_v3_checkpoint_at(path: &Path, tasks: &[Task]) {
+        let snapshots: Vec<TaskSnapshot> = tasks.iter().map(TaskSnapshot::from_task).collect();
+        write_v3_snapshots_at(path, &snapshots);
+    }
+
+    fn write_v3_checkpoint(dir: &TempDir, tasks: &[Task]) {
+        write_v3_checkpoint_at(&queue_file_path(dir), tasks);
+    }
+
     fn load_saved_tasks(dir: &TempDir) -> Vec<Task> {
-        crate::queue::persistence::load_queue(&data(dir))
-            .expect("读取队列持久化文件")
-            .map(|file| file.to_tasks())
-            .unwrap_or_default()
+        match load_journal(&queue_file_path(dir)) {
+            JournalLoad::Loaded(loaded) => loaded.file.to_tasks(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 驱动写入线程直至在途写入完成（测试确定性等待 500ms/5s 调度到点后的异步写入）。
+    fn drive_writer(state: &mut EngineState) {
+        while state.write_in_flight {
+            let event = state.recv_writer_event().expect("等待 writer 事件");
+            state.process_writer_event(event, true);
+        }
+        state.poll_writer_events();
     }
 
     /// 目录内坏文件归档(`<file>.corrupt-*`)路径。
@@ -4735,6 +7255,7 @@ mod tests {
             input: PathBuf::from(format!("/videos/{name}.mp4")),
             output: PathBuf::new(),
             argv: vec!["-c".to_owned(), format!("{script} # task-{name}")],
+            feature: FfmpegFeature::PrimaryEncode,
             allow_auto_start,
             schedule_after_completion,
         })
@@ -4897,6 +7418,7 @@ mod tests {
             input: PathBuf::from("/videos/in.mkv"),
             output: PathBuf::new(),
             argv: vec!["-c".to_owned(), "true".to_owned()],
+            feature: FfmpegFeature::PrimaryEncode,
             allow_auto_start: false,
             schedule_after_completion: false,
         })
@@ -5135,9 +7657,9 @@ mod tests {
 
     /// 构造「运行中/已暂停 + 进程仍在跑」的恢复任务（保留真实进程身份）。
     fn restored_task_from_pid(pid: u32, name: &str, state: TaskState) -> Task {
-        let identity = SystemProcessControl::new()
-            .identity(pid)
-            .expect("读取真实进程身份");
+        let control = SystemProcessControl::new();
+        let identity = control.identity(pid).expect("读取真实进程身份");
+        let start_time_utc_ms = Some(synthetic_start_utc(&identity));
         let mut task = Task::new_command_line(name, vec!["-c".to_owned(), "sleep 30".to_owned()]);
         task.name = name.to_owned();
         task.state = state;
@@ -5145,6 +7667,7 @@ mod tests {
             pid,
             start_ticks: identity.start_ticks,
             boot_id: identity.boot_id,
+            start_time_utc_ms,
             saved_output_kb: 128,
         });
         task.saved_elapsed = Duration::from_secs(65);
@@ -5226,6 +7749,7 @@ mod tests {
             pid: 4_000_000,
             start_ticks: 1,
             boot_id: "unknown-boot".to_owned(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         dead.allow_auto_start = false;
@@ -5478,6 +8002,7 @@ mod tests {
     #[derive(Default)]
     struct FakeControl {
         identities: Mutex<HashMap<u32, ProcessIdentity>>,
+        start_utc_ms: Mutex<HashMap<u32, i64>>,
         signals: Mutex<Vec<(u32, &'static str)>>,
         /// 注入 `signal_group` 失败（用于验证「终止失败时保留脚本」的安全语义）。
         fail_signals: AtomicBool,
@@ -5493,6 +8018,13 @@ mod tests {
                 .lock()
                 .expect("identity 锁")
                 .insert(identity.pid, identity);
+        }
+
+        fn set_start_utc_ms(&self, pid: u32, start_time_utc_ms: i64) {
+            self.start_utc_ms
+                .lock()
+                .expect("start_utc 锁")
+                .insert(pid, start_time_utc_ms);
         }
 
         fn signals(&self) -> Vec<(u32, &'static str)> {
@@ -5513,6 +8045,14 @@ mod tests {
                 .cloned()
         }
 
+        fn identity_start_utc(&self, identity: &ProcessIdentity) -> Option<i64> {
+            self.start_utc_ms
+                .lock()
+                .expect("start_utc 锁")
+                .get(&identity.pid)
+                .copied()
+        }
+
         fn signal_group(&self, pgid: u32, signal: ProcessSignal) -> Result<(), ProcessError> {
             self.signals
                 .lock()
@@ -5529,6 +8069,49 @@ mod tests {
         }
     }
 
+    /// 测试用合成启动时间（Unix ms UTC）：由真实身份(start_ticks/pid)稳定推导，贯穿重启测试。
+    fn synthetic_start_utc(identity: &ProcessIdentity) -> i64 {
+        1_700_000_000_000
+            + (identity.start_ticks % 1_000_000) as i64 * 1_000
+            + i64::from(identity.pid % 1_000)
+    }
+
+    /// 真实进程身份 + 合成绝对启动时间的测试端口（core 的 `SystemProcessControl` 不提供
+    /// `identity_start_utc`；平台实现在 app 接线注入，核心测试用本适配器验证 v3 恢复路径）。
+    struct TimeIdentityControl {
+        inner: SystemProcessControl,
+    }
+
+    impl TimeIdentityControl {
+        fn new() -> Self {
+            Self {
+                inner: SystemProcessControl::new(),
+            }
+        }
+    }
+
+    impl ProcessControl for TimeIdentityControl {
+        fn identity(&self, pid: u32) -> Option<ProcessIdentity> {
+            self.inner.identity(pid)
+        }
+
+        fn identity_start_utc(&self, identity: &ProcessIdentity) -> Option<i64> {
+            Some(synthetic_start_utc(identity))
+        }
+
+        fn signal_group(&self, pgid: u32, signal: ProcessSignal) -> Result<(), ProcessError> {
+            self.inner.signal_group(pgid, signal)
+        }
+
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+
+        fn supports_affinity(&self) -> bool {
+            self.inner.supports_affinity()
+        }
+    }
+
     fn restored_task_with_identity(pid: u32, name: &str, state: TaskState) -> Task {
         let mut task = Task::new_command_line(name, vec!["-c".to_owned(), "sleep 30".to_owned()]);
         task.name = name.to_owned();
@@ -5537,6 +8120,7 @@ mod tests {
             pid,
             start_ticks: 77,
             boot_id: "test-boot".to_owned(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         task.saved_elapsed = Duration::from_secs(9);
@@ -5683,7 +8267,7 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].name, "待保存");
 
-        // 立即保存 → QueueTasks.json 可被 `load_queue` 读回。
+        // 立即保存 → QueueTasks.json 可被 v3 `load_journal` 读回。
         tx.send(QueueCommand::SaveQueueNow)
             .expect("发送 SaveQueueNow");
         let event = wait_event(&rx, Duration::from_secs(3), |event| {
@@ -5697,10 +8281,7 @@ mod tests {
             path,
             crate::queue::persistence::queue_file_path(&data(&dir))
         );
-        let file = crate::queue::persistence::load_queue(&data(&dir))
-            .expect("读取队列持久化文件")
-            .expect("队列持久化文件应存在");
-        let restored = file.to_tasks();
+        let restored = load_saved_tasks(&dir);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].name, "待保存");
         shutdown(&tx, &rx);
@@ -5735,12 +8316,15 @@ mod tests {
             pid: 4_000_001,
             start_ticks: 1,
             boot_id: "unknown".to_owned(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         dead.allow_auto_start = false;
         let mut mismatch = restored_task_from_pid(pid, "启动时间不匹配", TaskState::Paused);
         if let Some(saved) = mismatch.saved_process.as_mut() {
             saved.start_ticks = saved.start_ticks.wrapping_add(1);
+            // v3 只持久化进程启动时间；失配必须体现在启动时间上。
+            saved.start_time_utc_ms = saved.start_time_utc_ms.map(|ms| ms + 1);
         }
         let expected_ids: Vec<TaskId> = [
             &pending, &completed, &failed, &stopped, &alive, &dead, &mismatch,
@@ -5749,14 +8333,14 @@ mod tests {
         .map(|task| task.id.clone())
         .collect();
         let tasks = vec![pending, completed, failed, stopped, alive, dead, mismatch];
-        crate::queue::persistence::save_queue(&data(&dir), &tasks).expect("写队列持久化文件");
+        write_v3_checkpoint(&dir, &tasks);
 
         let runner = Arc::new(ShRunner::default());
         let (tx, rx) = start_engine(
             &dir,
             runner.clone(),
             0,
-            Arc::new(SystemProcessControl::new()),
+            Arc::new(TimeIdentityControl::new()),
         );
         assert_eq!(
             wait_event(&rx, Duration::from_secs(3), |event| {
@@ -5807,7 +8391,7 @@ mod tests {
     fn startup_bad_queue_file_archived_and_can_save_again() {
         let dir = TempDir::new("startup-bad-file");
         let path = queue_file_path(&dir);
-        let bad = b"{ \"version\": 2, \"tasks\": [] } trailing-garbage";
+        let bad = b"3FUI Queue Journal v3\n{ \"broken\": true } trailing-garbage\n";
         fs::write(&path, bad).expect("写坏队列文件");
         let runner = Arc::new(ShRunner::default());
         let (tx, rx) = start_engine(
@@ -5841,6 +8425,7 @@ mod tests {
             input: PathBuf::new(),
             output: PathBuf::new(),
             argv: vec!["-version".to_owned()],
+            feature: FfmpegFeature::PrimaryEncode,
             allow_auto_start: false,
         })
         .expect("发送 AddCommandLine");
@@ -5852,16 +8437,17 @@ mod tests {
         );
         // 保存顺序是「主文件 → 备份」；CI 慢盘上主文件刚出现时备份可能尚未 rename 完成，需等待。
         assert!(
-            wait_until_path(
-                &crate::queue::persistence::queue_backup_path(&path),
-                Duration::from_secs(3)
-            ),
+            wait_until_path(&queue_backup_path(&path), Duration::from_secs(3)),
             "双写：备份文件也应重建"
         );
-        let loaded = crate::queue::persistence::load_queue(&data(&dir))
-            .expect("读取重建后的队列文件")
-            .expect("主文件存在");
-        assert_eq!(loaded.tasks.len(), 1);
+        match load_journal(&path) {
+            JournalLoad::Loaded(loaded) => {
+                let restored = loaded.file.to_tasks();
+                assert_eq!(restored.len(), 1);
+                assert_eq!(restored[0].name, "归档后任务");
+            }
+            other => panic!("重建后的主文件应为有效 v3 快照：{other:?}"),
+        }
         shutdown(&tx, &rx);
     }
 
@@ -5872,13 +8458,14 @@ mod tests {
         paths.ensure_dirs().expect("创建数据目录");
         let mut task = Task::new_preset(dir.path().join("in.mp4"), PresetV6::default());
         task.name = "备份恢复任务".to_owned();
+        task.allow_auto_start = false;
         let path = queue_file_path(&dir);
-        crate::queue::persistence::save_queue(&paths, std::slice::from_ref(&task))
-            .expect("写主文件+备份");
+        write_v3_checkpoint(&dir, std::slice::from_ref(&task));
         assert!(path.is_file());
-        let backup = crate::queue::persistence::queue_backup_path(&path);
+        let backup = queue_backup_path(&path);
         assert!(backup.is_file());
-        fs::write(&path, "{ 主文件损坏".as_bytes()).expect("损坏主文件");
+        let corrupt = "3FUI Queue Journal v3\n{ 主文件损坏\n".as_bytes().to_vec();
+        fs::write(&path, &corrupt).expect("损坏主文件");
 
         let runner = Arc::new(ShRunner::default());
         let (tx, rx) = start_engine(
@@ -5890,13 +8477,17 @@ mod tests {
         let summaries = wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.len() == 1);
         assert_eq!(summaries[0].name, "备份恢复任务");
         // 主文件坏 → 归档；备份保留并可继续提供数据。
-        assert!(!path.is_file());
-        assert!(find_corrupt_archive(&dir).is_some());
+        let archive = find_corrupt_archive(&dir).expect("应存在 .corrupt-* 归档");
+        assert_eq!(fs::read(&archive).expect("读取归档"), corrupt);
         assert!(backup.is_file());
+        assert!(
+            wait_until_path(&path, Duration::from_secs(3)),
+            "从备份恢复后应重建主文件"
+        );
         shutdown(&tx, &rx);
     }
 
-    /// 保存 IO 异常（只读数据目录）→ `SaveQueueNow` 返回错误应答，不 panic、
+    /// 保存 IO 异常（队列文件只读，增量追加失败）→ `SaveQueueNow` 返回错误应答，不 panic、
     /// 内存队列不变、既有持久化文件不被破坏。
     #[test]
     #[cfg(unix)]
@@ -5911,6 +8502,7 @@ mod tests {
             input: PathBuf::new(),
             output: PathBuf::new(),
             argv: vec!["-version".to_owned()],
+            feature: FfmpegFeature::PrimaryEncode,
             allow_auto_start: false,
         })
         .expect("发送 AddCommandLine");
@@ -5922,7 +8514,29 @@ mod tests {
         });
         assert!(queue_file_path(&dir).is_file(), "初始保存应写主文件");
 
-        let guard = PermGuard::readonly(dir.path());
+        let queue_path = queue_file_path(&dir);
+        let backup_path = queue_backup_path(&queue_path);
+        let main_permissions = fs::metadata(&queue_path)
+            .expect("主文件元数据")
+            .permissions();
+        let backup_permissions = fs::metadata(&backup_path)
+            .expect("备份元数据")
+            .permissions();
+        let mut readonly_main = main_permissions.clone();
+        readonly_main.set_readonly(true);
+        let mut readonly_backup = backup_permissions.clone();
+        readonly_backup.set_readonly(true);
+        fs::set_permissions(&queue_path, readonly_main).expect("主文件只读");
+        fs::set_permissions(&backup_path, readonly_backup).expect("备份只读");
+        // 先制造一个待写变化（不涉及名称/ID），使立即保存确实尝试写盘。
+        tx.send(QueueCommand::SetTaskAutoStart {
+            id: id.clone(),
+            enabled: true,
+        })
+        .expect("发送 SetTaskAutoStart");
+        wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
+            tasks.len() == 1 && tasks[0].allow_auto_start
+        });
         tx.send(QueueCommand::SaveQueueNow).expect("发送保存");
         let failed = wait_event(&rx, Duration::from_secs(3), |event| {
             matches!(event, QueueEvent::QueueSaved { error: Some(_), .. })
@@ -5934,7 +8548,8 @@ mod tests {
             unreachable!("谓词已限定保存失败")
         };
         assert!(!error.is_empty(), "保存失败需返回可展示错误");
-        drop(guard);
+        fs::set_permissions(&queue_path, main_permissions).expect("恢复主文件权限");
+        fs::set_permissions(&backup_path, backup_permissions).expect("恢复备份权限");
 
         // 内存队列不变：仍为同一任务、同一名称，且既有文件可读回。
         tx.send(QueueCommand::RequestSnapshot).expect("请求快照");
@@ -5942,22 +8557,23 @@ mod tests {
         assert_eq!(summaries[0].id, id);
         assert_eq!(summaries[0].name, "内存任务");
         assert!(
-            crate::queue::persistence::load_queue(&paths)
-                .expect("读取持久化文件")
-                .is_some(),
+            matches!(
+                load_journal(&queue_file_path(&dir)),
+                JournalLoad::Loaded(ref loaded) if loaded.file.tasks.len() == 1
+            ),
             "保存失败不得破坏既有持久化文件"
         );
         shutdown(&tx, &rx);
     }
 
-    /// 坏文件**归档失败**（只读目录）→ `PersistError::Corrupt` → 本会话暂停保存，
+    /// 坏 v3 文件**归档失败**（只读目录）→ 本会话暂停保存，
     /// 原文件保留原位；`QueueLoadFailed` 错误文本可展示。
     #[test]
     #[cfg(unix)]
     fn queue_file_archive_failure_pauses_saving() {
         let dir = TempDir::new("archive-failure");
         let path = queue_file_path(&dir);
-        let bad = "{ 坏队列文件";
+        let bad = "3FUI Queue Journal v3\n{ 坏队列文件\n";
         fs::write(&path, bad).expect("写坏文件");
         let guard = PermGuard::readonly(dir.path());
         let runner = Arc::new(ShRunner::default());
@@ -5969,8 +8585,8 @@ mod tests {
             unreachable!("谓词已限定 QueueLoadFailed")
         };
         assert!(
-            error.contains("暂停保存"),
-            "归档失败需提示本会话暂停保存：{error}"
+            error.contains("无法归档"),
+            "加载失败错误需说明归档失败：{error}"
         );
         tx.send(QueueCommand::SaveQueueNow).expect("发送保存");
         let saved = wait_event(&rx, Duration::from_secs(3), |event| {
@@ -5980,7 +8596,10 @@ mod tests {
             unreachable!("谓词已限定 QueueSaved")
         };
         assert!(
-            matches!(error, Some(ref text) if text.contains("暂停保存")),
+            matches!(
+                error,
+                Some(ref text) if text.contains("暂停保存") && text.contains("原文件已保留")
+            ),
             "暂停保存期间应返回明确错误：{error:?}"
         );
         drop(guard);
@@ -5992,40 +8611,118 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
+    /// v3 只持久化 `恢复进程ID`/`进程启动时间Utc`；恢复后的断开任务按
+    /// 平台绝对启动时间校验身份，且可正常暂停/停止（不被当成身份缺失禁发信号）。
     #[test]
-    fn startup_migrates_legacy_pending_cache() {
-        let dir = TempDir::new("startup-migrate");
-        let paths = data(&dir);
-        paths.ensure_dirs().expect("创建数据目录");
-        let mut legacy = Task::new_preset(dir.path().join("legacy.mp4"), PresetV6::default());
-        legacy.name = "旧缓存任务".to_owned();
-        let original_id = legacy.id.clone();
-        cache::save_pending(&paths, std::slice::from_ref(&legacy)).expect("写旧缓存");
-        let old_cache_path = cache::cache_file_path(&paths);
-        assert!(old_cache_path.is_file());
+    fn v3_restored_disconnected_identity_uses_start_time_and_can_stop() {
+        let dir = TempDir::new("v3-start-time-stop");
+        let control = Arc::new(FakeControl::default());
+        let pid = 9300;
+        control.set_identity(ProcessIdentity {
+            pid,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_start_utc_ms(pid, 1_700_000_000_123);
+        let mut task = restored_task_with_identity(pid, "v3启动时间断开", TaskState::Running);
+        if let Some(saved) = task.saved_process.as_mut() {
+            saved.start_time_utc_ms = Some(1_700_000_000_123);
+        }
+        let id = task.id.clone();
+        write_v3_checkpoint(&dir, &[task]);
+        // v3 文件不包含 start_ticks/boot_id，只保留 pid + 启动时间。
+        let JournalLoad::Loaded(loaded) = load_journal(&queue_file_path(&dir)) else {
+            panic!("v3 检查点应可读取");
+        };
+        let stored = &loaded.file.tasks[0].restored.as_ref().expect("恢复字段");
+        assert_eq!(stored.pid, pid);
+        assert_eq!(stored.start_ticks, 0, "v3 不持久化 start_ticks");
+        assert!(stored.boot_id.is_empty(), "v3 不持久化 boot_id");
+        assert_eq!(stored.start_time_utc_ms, Some(1_700_000_000_123));
 
-        let runner = Arc::new(ShRunner::default());
-        let (tx, rx) = start_engine(
+        let (tx, rx) = start_engine_with_poll(
             &dir,
-            runner.clone(),
+            Arc::new(ShRunner::default()),
             0,
-            Arc::new(SystemProcessControl::new()),
+            control.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
         );
-        let summaries = wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.len() == 1);
-        assert_eq!(summaries[0].name, "旧缓存任务");
-        assert_eq!(summaries[0].state, TaskState::Pending);
-        assert!(!summaries[0].allow_auto_start);
-        // 迁移：新格式立即写盘、旧缓存删除、旧缓存任务获得新 TaskId（3FUI 加载语义）。
+        assert_eq!(
+            wait_event(&rx, Duration::from_secs(3), |event| {
+                matches!(event, QueueEvent::Restored { .. })
+            }),
+            QueueEvent::Restored {
+                tasks: 1,
+                disconnected: 1
+            }
+        );
+        wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
+            tasks.len() == 1 && tasks[0].disconnected && tasks[0].state == TaskState::Running
+        });
+        tx.send(QueueCommand::Stop(vec![id])).expect("发送 Stop");
+        wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Stopped && !tasks[0].disconnected
+        });
         assert!(
-            queue_file_path(&dir).is_file(),
-            "迁移后应写 QueueTasks.json"
+            control
+                .signals()
+                .iter()
+                .any(|(pgid, signal)| { *pgid == pid && matches!(*signal, "TERM" | "KILL") }),
+            "按启动时间确认的身份应允许向断开任务发送停止信号：{:?}",
+            control.signals()
         );
-        assert!(!old_cache_path.is_file(), "迁移后应删除旧缓存文件");
+        shutdown(&tx, &rx);
+    }
+
+    /// v3 恢复的启动时间与当前进程不符（PID 复用/进程已退出）→ 归一为已停止。
+    #[test]
+    fn v3_restored_process_with_mismatched_start_time_is_stopped() {
+        let dir = TempDir::new("v3-start-time-mismatch");
+        let control = Arc::new(FakeControl::default());
+        let pid = 9301;
+        control.set_identity(ProcessIdentity {
+            pid,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_start_utc_ms(pid, 1_700_000_000_999);
+        let mut task = restored_task_with_identity(pid, "v3启动时间失配", TaskState::Paused);
+        if let Some(saved) = task.saved_process.as_mut() {
+            saved.start_time_utc_ms = Some(1_700_000_000_123);
+        }
+        write_v3_checkpoint(&dir, &[task]);
+        let (tx, rx) = start_engine_with_poll(
+            &dir,
+            Arc::new(ShRunner::default()),
+            0,
+            control.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            wait_event(&rx, Duration::from_secs(3), |event| {
+                matches!(event, QueueEvent::Restored { .. })
+            }),
+            QueueEvent::Restored {
+                tasks: 1,
+                disconnected: 0
+            }
+        );
+        let summaries = wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
+            tasks.len() == 1 && tasks[0].state == TaskState::Stopped && !tasks[0].disconnected
+        });
+        assert_eq!(summaries[0].pid, None, "身份失配必须清 PID");
+        // 恢复后已结束进程 → 登记待写（测试可直接触发保存并读回已停止状态）。
+        tx.send(QueueCommand::SaveQueueNow)
+            .expect("发送 SaveQueueNow");
+        wait_event(&rx, Duration::from_secs(3), |event| {
+            matches!(event, QueueEvent::QueueSaved { error: None, .. })
+        });
         let saved = load_saved_tasks(&dir);
         assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].name, "旧缓存任务");
-        assert!(!saved[0].allow_auto_start);
-        assert_ne!(saved[0].id, original_id, "旧缓存迁移按 3FUI 重新生成 ID");
+        assert_eq!(saved[0].state, TaskState::Stopped);
+        assert!(saved[0].saved_process.is_none());
         shutdown(&tx, &rx);
     }
 
@@ -6034,10 +8731,10 @@ mod tests {
         let dir = TempDir::new("restore-output-kb");
         let mut child = spawn_sleep();
         let pid = child.id();
-        let identity = SystemProcessControl::new()
-            .identity(pid)
-            .expect("读取真实进程身份");
-        // 手工构造持久化文件：restored.saved_output_kb 有值、progress 为空（旧文件/手改场景）。
+        let control = SystemProcessControl::new();
+        let identity = control.identity(pid).expect("读取真实进程身份");
+        let start_time_utc_ms = Some(synthetic_start_utc(&identity));
+        // 手工构造 v3 快照：restored.saved_output_kb 有值、progress 为空（进度无数据场景）。
         let snapshot = crate::queue::persistence::TaskSnapshot {
             id: TaskId::new(),
             name: "断开大小".to_owned(),
@@ -6049,19 +8746,19 @@ mod tests {
                 pid,
                 start_ticks: identity.start_ticks,
                 boot_id: identity.boot_id,
+                start_time_utc_ms,
                 saved_output_kb: 2_048,
             }),
             ..crate::queue::persistence::TaskSnapshot::default()
         };
-        let file = crate::queue::persistence::QueueFile::new(vec![snapshot]);
-        crate::queue::persistence::save(&queue_file_path(&dir), &file).expect("写队列文件");
+        write_v3_snapshots_at(&queue_file_path(&dir), &[snapshot]);
 
         let runner = Arc::new(ShRunner::default());
         let (tx, rx) = start_engine(
             &dir,
             runner.clone(),
             0,
-            Arc::new(SystemProcessControl::new()),
+            Arc::new(TimeIdentityControl::new()),
         );
         wait_event(&rx, Duration::from_secs(3), |event| {
             matches!(
@@ -6084,39 +8781,250 @@ mod tests {
         child.wait().ok();
     }
 
+    /// 500ms 首次预约、后续请求不重置、恢复期抑制；到点才写盘。
     #[test]
-    fn queue_save_debounces_and_suppresses_during_restore() {
+    fn queue_save_debounces_500ms_without_reset_and_suppresses_during_restore() {
         let dir = TempDir::new("debounce");
         let (mut state, _rx, _runner) = fake_engine(&dir, 0);
-        let stale = Instant::now() - QUEUE_SAVE_DEBOUNCE - Duration::from_millis(5);
-        state.tasks = vec![auto_task(&dir, "A")];
-        state.queue_dirty = true;
-        state.last_queue_save = Instant::now();
+        let task = auto_task(&dir, "A");
+        let id = task.id.clone();
+        state.tasks.push(task);
+        state.mark_new_task_dirty(&id);
+        let first_deadline = state.save_deadline.expect("首次登记应预约 500ms");
+        assert!(
+            first_deadline >= Instant::now() + Duration::from_millis(400),
+            "首次预约应为约 500ms 后"
+        );
+        assert!(
+            !queue_file_path(&dir).exists(),
+            "未到 500ms 不应写盘（不立即写）"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        state.tasks[0].name = "A2".to_owned();
+        state.mark_task_dirty(&id);
+        assert_eq!(
+            state.save_deadline,
+            Some(first_deadline),
+            "已预约期间后续请求不得重置到期时间"
+        );
         state.maybe_flush_queue_save();
-        assert!(!queue_file_path(&dir).exists(), "未到 500ms 去抖不应写盘");
-        state.last_queue_save = stale;
+        assert!(!state.write_in_flight, "未到期的保存不得开始写盘");
+
+        // 到点 → 写一次，并包含合并后的最新名称。
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
         state.maybe_flush_queue_save();
-        assert_eq!(load_saved_tasks(&dir).len(), 1, "到点应写第一次");
-        // 紧接着再脏：去抖窗口内不写，合并到下一次。
-        state.tasks.push(auto_task(&dir, "B"));
-        state.queue_dirty = true;
-        state.last_queue_save = Instant::now();
-        state.maybe_flush_queue_save();
-        assert_eq!(load_saved_tasks(&dir).len(), 1, "去抖窗口内应合并");
-        state.last_queue_save = stale;
-        state.maybe_flush_queue_save();
-        assert_eq!(load_saved_tasks(&dir).len(), 2, "到点应合并写 2 条");
-        // 恢复期抑制写盘（3FUI `正在恢复队列`）。
-        state.tasks.push(auto_task(&dir, "C"));
-        state.queue_dirty = true;
+        assert!(state.write_in_flight, "到点应开始写入");
+        drive_writer(&mut state);
+        let saved = load_saved_tasks(&dir);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "A2");
+
+        // 恢复期抑制写盘（3FUI `正在恢复队列`）：到期也不写，恢复结束后再写。
+        let task_b = auto_task(&dir, "B");
+        let id_b = task_b.id.clone();
+        state.tasks.push(task_b);
+        state.mark_new_task_dirty(&id_b);
+        let deadline = state.save_deadline.expect("B 应预约保存");
         state.restoring = true;
-        state.last_queue_save = stale;
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
         state.maybe_flush_queue_save();
-        assert_eq!(load_saved_tasks(&dir).len(), 2, "恢复期不得写盘");
+        assert!(
+            !state.write_in_flight,
+            "恢复期不得开始写盘：deadline={deadline:?}"
+        );
+        assert_eq!(load_saved_tasks(&dir).len(), 1, "恢复期文件不得变化");
         state.restoring = false;
-        state.last_queue_save = stale;
         state.maybe_flush_queue_save();
-        assert_eq!(load_saved_tasks(&dir).len(), 3);
+        assert!(state.write_in_flight, "恢复结束后到期保存应继续");
+        drive_writer(&mut state);
+        let saved = load_saved_tasks(&dir);
+        assert_eq!(saved.len(), 2, "恢复结束后应写入 A、B");
+    }
+
+    /// 写入失败：置修复标记、5s 后重试（期间不提前重试）；权限恢复后整表检查点重建两份。
+    #[test]
+    fn queue_save_failure_retries_after_5s_and_rebuilds_checkpoint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("save-retry");
+        let paths = data(&dir);
+        paths.ensure_dirs().expect("创建数据目录");
+        let (mut state, _rx, _runner) = fake_engine(&dir, 0);
+        let task = auto_task(&dir, "重试任务");
+        let id = task.id.clone();
+        state.tasks.push(task);
+        state.mark_new_task_dirty(&id);
+
+        let guard = PermGuard::readonly(dir.path());
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
+        state.maybe_flush_queue_save();
+        assert!(state.write_in_flight);
+        drive_writer(&mut state);
+        assert!(state.repair, "写失败必须置待修复副本");
+        let retry_deadline = state.save_deadline.expect("失败后应预约 5s 重试");
+        assert!(
+            retry_deadline >= Instant::now() + Duration::from_secs(4),
+            "失败后应以 5000ms 重新预约重试"
+        );
+        assert!(!queue_file_path(&dir).exists(), "只读目录写入应失败");
+        // 5s 未到：即使调用调度检查也不提前重试。
+        state.maybe_flush_queue_save();
+        assert!(!state.write_in_flight, "5s 重试窗口内不得提前重试");
+        std::fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))
+            .expect("恢复目录权限");
+        drop(guard);
+        assert!(!queue_file_path(&dir).exists());
+        // 到点重试：修复标记使下一次写入走完整检查点（主备双写）。
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
+        state.maybe_flush_queue_save();
+        assert!(state.write_in_flight);
+        drive_writer(&mut state);
+        assert!(!state.repair, "重试成功后修复标记应清除");
+        let path = queue_file_path(&dir);
+        assert!(path.is_file(), "重试成功后主文件应存在");
+        assert!(queue_backup_path(&path).is_file(), "检查点必须双写备份");
+        match load_journal(&path) {
+            JournalLoad::Loaded(loaded) => {
+                assert!(!loaded.needs_repair);
+                assert_eq!(loaded.file.tasks.len(), 1);
+                assert_eq!(loaded.file.tasks[0].name, "重试任务");
+            }
+            other => panic!("重试后应为有效 v3 检查点：{other:?}"),
+        }
+    }
+
+    /// 写入事件按令牌匹配：过期/不匹配的 WriteFinished 不得清除在途状态或改写修复标记。
+    #[test]
+    fn writer_finished_events_are_matched_by_token() {
+        let dir = TempDir::new("writer-token-match");
+        let (mut state, _rx, _runner) = fake_engine(&dir, 0);
+        state.write_in_flight = true;
+        state.in_flight_token = Some(7);
+        state.repair = false;
+        state.save_deadline = None;
+
+        // 直接调用完成处理：令牌不匹配必须被拒绝且不改变在途状态。
+        let failure = state
+            .handle_write_finished(
+                WriteFinished {
+                    token: 99,
+                    result: Ok(WriteSummary::SkippedDisabled),
+                },
+                false,
+            )
+            .expect_err("不匹配令牌必须返回错误");
+        assert!(failure.message.contains("令牌不匹配"), "{failure:?}");
+        assert!(state.write_in_flight, "不匹配事件不得清除在途标记");
+        assert_eq!(state.in_flight_token, Some(7));
+        assert!(!state.repair);
+        assert!(state.save_deadline.is_none());
+
+        // 主循环事件分发同样忽略不匹配令牌。
+        state.process_writer_event(
+            JournalWriterEvent::WriteFinished(WriteFinished {
+                token: 99,
+                result: Ok(WriteSummary::SkippedDisabled),
+            }),
+            true,
+        );
+        assert!(state.write_in_flight, "过期事件不得结束当前写入");
+        assert_eq!(state.in_flight_token, Some(7));
+        assert!(!state.repair);
+
+        // 匹配令牌才完成写入并清除在途状态。
+        state.process_writer_event(
+            JournalWriterEvent::WriteFinished(WriteFinished {
+                token: 7,
+                result: Ok(WriteSummary::SkippedDisabled),
+            }),
+            true,
+        );
+        assert!(!state.write_in_flight);
+        assert!(state.in_flight_token.is_none());
+        assert!(!state.repair);
+    }
+
+    /// 单次写盘超过超时：及时返回超时错误、按令牌隔离旧事件、回收旧 Writer 后安全重建并
+    /// 以完整检查点保存最新队列（不会把旧 WriteFinished 错配给下一次写入）。
+    #[test]
+    fn writer_timeout_rebuilds_safely_and_next_save_succeeds() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = TempDir::new("writer-timeout-rebuild");
+        let data = data(&dir);
+        data.ensure_dirs().expect("创建数据目录");
+        let delay_ns = Arc::new(AtomicU64::new(150_000_000)); // 首笔写盘 150ms
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let mut config = EngineConfig::new(runner, planner, data)
+            .with_tick(Duration::from_millis(5))
+            .with_writer_response_timeout(Duration::from_millis(50));
+        config.writer_test_delay_ns = Arc::clone(&delay_ns);
+        let (tx, _rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+
+        let task_a = auto_task(&dir, "超时任务A");
+        let id_a = task_a.id.clone();
+        state.tasks.push(task_a);
+        state.mark_new_task_dirty(&id_a);
+        // 启动首笔（慢）写入：快照请求已同步响应，Writer 正在慢写盘。
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
+        state.maybe_flush_queue_save();
+        assert!(state.write_in_flight, "首笔写入应在途");
+        let first_token = state.in_flight_token.expect("首笔写入应有令牌");
+        assert_eq!(first_token, 1);
+
+        // 在途慢写期间再登记任务 B 并立即保存：等待超过 50ms 超时。
+        let task_b = auto_task(&dir, "超时任务B");
+        let id_b = task_b.id.clone();
+        state.tasks.push(task_b);
+        state.mark_new_task_dirty(&id_b);
+        let started = Instant::now();
+        let error = state
+            .perform_save_now(true)
+            .expect_err("慢写盘超过超时应返回错误");
+        let elapsed = started.elapsed();
+        assert!(error.contains("超时"), "错误应说明超时：{error}");
+        assert!(
+            elapsed < Duration::from_millis(140),
+            "超时必须在 50ms 左右及时返回而不阻塞等待旧慢写盘（实际 {elapsed:?}）"
+        );
+        assert!(!state.write_in_flight, "超时后旧写入不再视为在途");
+        assert!(state.in_flight_token.is_none(), "超时后必须清除旧令牌");
+        assert!(state.repair, "超时后必须置修复标记（下一次写完整检查点）");
+        assert!(
+            state.writer.is_none(),
+            "旧 Writer 已移出，回收完成前不得启动新 Writer 并发写盘"
+        );
+        assert!(state.writer_retire.is_some(), "旧 Writer 应交给回收线程");
+        // 后续新 Writer 的写盘不再延迟（旧 Writer 已捕获了 150ms 延迟）。
+        delay_ns.store(0, Ordering::Relaxed);
+
+        // 立即再次保存（旧 Writer 仍在回收）：必须等待旧线程退出后重建 Writer 并成功写入
+        // 最新队列（A + B）；旧 WriteFinished 发生在旧通道，绝不能错配为本次写入完成。
+        state
+            .perform_save_now(true)
+            .expect("旧写盘回收后应安全重建 Writer 并保存成功");
+        assert!(!state.repair, "成功后应清除修复标记");
+        assert!(state.writer.is_some(), "重建后的 Writer 应可用");
+        assert!(state.writer_retire.is_none(), "回收线程应已结束");
+        let saved = load_saved_tasks(&dir);
+        let names: Vec<&str> = saved.iter().map(|task| task.name.as_str()).collect();
+        assert_eq!(names, vec!["超时任务A", "超时任务B"]);
+        match load_journal(&queue_file_path(&dir)) {
+            JournalLoad::Loaded(loaded) => assert!(!loaded.needs_repair),
+            other => panic!("重建后的队列文件应为有效 v3 检查点：{other:?}"),
+        }
+
+        // 新 Writer 继续工作：第三次增量保存仍正常（无遗留 SnapshotRequest/令牌错位）。
+        state.tasks[0].name = "超时任务A2".to_owned();
+        state.mark_task_dirty(&id_a);
+        state
+            .perform_save_now(true)
+            .expect("重建后的 Writer 后续保存应成功");
+        let saved = load_saved_tasks(&dir);
+        assert_eq!(saved[0].name, "超时任务A2");
+        assert_eq!(saved.len(), 2);
     }
 
     #[test]
@@ -6217,10 +9125,7 @@ mod tests {
             log_keep: 0,
             progress_log_keep: 0,
             failed_output_delete: FailedOutputDelete::DoNothing,
-            ffmpeg: PathBuf::from("/opt/new/ffmpeg"),
-            ffprobe: PathBuf::from("/opt/new/ffprobe"),
-            ffmpeg_display: "/opt/new/ffmpeg".to_owned(),
-            ffprobe_display: "/opt/new/ffprobe".to_owned(),
+            feature_programs: FeatureProgramsTable::all_same("/opt/new/ffmpeg", "/opt/new/ffprobe"),
             affinity_cores: Vec::new(),
             task_name_obfuscation: TaskNameObfuscation::None,
         })));
@@ -6305,7 +9210,7 @@ mod tests {
             &dir,
             runner.clone(),
             0,
-            Arc::new(SystemProcessControl::new()),
+            Arc::new(TimeIdentityControl::new()),
         );
         add_command_task(&tx, "Detach保存", "sleep 30", true, true);
         wait_snapshot(&rx, Duration::from_secs(5), |tasks| {
@@ -6336,15 +9241,19 @@ mod tests {
             .as_ref()
             .expect("必须保留恢复进程身份");
         assert_eq!(identity.pid, pid);
-        assert!(identity.start_ticks > 0, "必须保存 starttime 防 PID 复用");
-        assert!(!identity.boot_id.is_empty(), "必须保存 boot_id");
+        assert!(
+            identity.start_time_utc_ms.is_some(),
+            "v3 必须保存进程启动时间（防 PID 复用）"
+        );
+        assert_eq!(identity.start_ticks, 0, "v3 不持久化 start_ticks");
+        assert!(identity.boot_id.is_empty(), "v3 不持久化 boot_id");
 
         // 重启恢复矩阵(E2E)：同一数据目录第二次启动 → 按 PID 身份恢复为「断开」。
         let (tx2, rx2) = start_engine(
             &dir,
             Arc::new(ShRunner::default()),
             0,
-            Arc::new(SystemProcessControl::new()),
+            Arc::new(TimeIdentityControl::new()),
         );
         assert_eq!(
             wait_event(&rx2, Duration::from_secs(3), |event| {
@@ -6370,28 +9279,40 @@ mod tests {
     }
 
     #[test]
-    fn empty_queue_file_deleted_on_save() {
+    fn empty_queue_save_writes_empty_checkpoint_instead_of_delete() {
         let dir = TempDir::new("empty-queue-file");
+        let (mut state, _rx, _runner) = fake_engine(&dir, 0);
+        let task = auto_task(&dir, "A");
+        let id = task.id.clone();
+        state.tasks.push(task);
+        state.mark_new_task_dirty(&id);
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
+        state.maybe_flush_queue_save();
+        drive_writer(&mut state);
+        assert_eq!(load_saved_tasks(&dir).len(), 1);
+
+        state.tasks.clear();
+        state.mark_removed_task(&id);
+        state.save_deadline = Some(Instant::now() - Duration::from_millis(1));
+        state.maybe_flush_queue_save();
+        drive_writer(&mut state);
         let path = queue_file_path(&dir);
-        fs::write(&path, br#"{"version":1,"saved_at_utc":"","tasks":[]}"#).expect("写空队列文件");
-        let runner = Arc::new(ShRunner::default());
-        let (tx, rx) = start_engine(
-            &dir,
-            runner.clone(),
-            0,
-            Arc::new(SystemProcessControl::new()),
+        let backup = queue_backup_path(&path);
+        assert!(path.is_file(), "空队列不再删除队列文件");
+        assert!(backup.is_file(), "空检查点必须双写备份");
+        assert!(!fs::read(&path).expect("读主文件").is_empty());
+        assert_eq!(
+            fs::read(&path).expect("读主文件"),
+            fs::read(&backup).expect("读备份"),
+            "空检查点主备内容一致"
         );
-        wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.is_empty());
-        // 保存时刻即删除：内部 500ms 去抖保存空队列时删除文件（不必等退出）。
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while path.exists() {
-            if Instant::now() >= deadline {
-                panic!("空队列文件未在保存时刻被删除（不能只靠退出清理）");
+        match load_journal(&path) {
+            JournalLoad::Loaded(loaded) => {
+                assert!(loaded.file.tasks.is_empty(), "空队列任务列表为空");
+                assert!(!loaded.needs_repair);
             }
-            thread::sleep(Duration::from_millis(20));
+            other => panic!("空检查点应为有效 v3 快照：{other:?}"),
         }
-        shutdown(&tx, &rx);
-        assert!(!path.exists(), "空队列保存应删除 QueueTasks.json");
     }
 
     #[test]
@@ -6437,6 +9358,7 @@ mod tests {
             pid: 9001,
             start_ticks: 0,
             boot_id: String::new(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         task.state = TaskState::Running;
@@ -6722,170 +9644,6 @@ mod tests {
         shutdown(&tx, &rx);
     }
 
-    // ---------------- 旧缓存保留 / 空队列文件 / 迁移写失败 ----------------
-
-    /// 坏旧未处理缓存：迁移失败必须保留原文件，Wait/Stop 退出都不得删除或覆写。
-    #[test]
-    fn startup_bad_legacy_cache_preserved_on_wait_and_stop_shutdown() {
-        let dir = TempDir::new("bad-legacy-cache");
-        let paths = data(&dir);
-        paths.ensure_dirs().expect("创建数据目录");
-        let legacy_path = cache::cache_file_path(&paths);
-        let bad = b"{ not a legacy pending cache";
-        fs::write(&legacy_path, bad).expect("写坏旧缓存");
-
-        // Wait 退出：旧缓存必须原样保留（不得用空队列覆盖/删除）。
-        let runner = Arc::new(ShRunner::default());
-        let (tx, rx) = start_engine(
-            &dir,
-            runner.clone(),
-            0,
-            Arc::new(SystemProcessControl::new()),
-        );
-        let event = wait_event(&rx, Duration::from_secs(3), |event| {
-            matches!(event, QueueEvent::QueueLoadFailed { .. })
-        });
-        let QueueEvent::QueueLoadFailed {
-            path: event_path,
-            error,
-        } = event
-        else {
-            unreachable!("谓词已限定 QueueLoadFailed")
-        };
-        assert_eq!(event_path, legacy_path, "错误事件应指向旧缓存文件");
-        assert!(error.contains("旧未处理任务缓存"), "错误信息：{error}");
-        tx.send(QueueCommand::Shutdown {
-            stop_running: false,
-        })
-        .expect("发送 Shutdown(wait)");
-        wait_finished(&rx);
-        assert_eq!(
-            fs::read(&legacy_path).expect("Wait 退出后旧缓存应保留"),
-            bad
-        );
-
-        // StopRunning 退出：同样不得无条件删除旧缓存（重启后再走一次坏旧缓存路径）。
-        let (tx2, rx2) = start_engine(
-            &dir,
-            Arc::new(ShRunner::default()),
-            0,
-            Arc::new(SystemProcessControl::new()),
-        );
-        wait_event(&rx2, Duration::from_secs(3), |event| {
-            matches!(event, QueueEvent::QueueLoadFailed { .. })
-        });
-        tx2.send(QueueCommand::Shutdown { stop_running: true })
-            .expect("发送 Shutdown(stop)");
-        wait_finished(&rx2);
-        assert_eq!(
-            fs::read(&legacy_path).expect("Stop 退出后旧缓存应保留"),
-            bad
-        );
-        assert!(
-            !queue_file_path(&dir).exists(),
-            "坏旧缓存不应产生空的新队列文件"
-        );
-    }
-
-    /// 合法空 `tasks:[]` 的新队列文件：3FUI 恢复 Count=0 提前返回 → 不迁移、不删旧缓存，发 Restored{0,0}。
-    #[test]
-    fn startup_empty_queue_file_keeps_legacy_cache() {
-        let dir = TempDir::new("empty-new-file-legacy");
-        let paths = data(&dir);
-        paths.ensure_dirs().expect("创建数据目录");
-        let mut legacy_task =
-            Task::new_preset(dir.path().join("legacy-keep.mp4"), PresetV6::default());
-        legacy_task.name = "旧缓存保留".to_owned();
-        cache::save_pending(&paths, std::slice::from_ref(&legacy_task)).expect("写旧缓存");
-        let legacy_path = cache::cache_file_path(&paths);
-        let legacy_bytes = fs::read(&legacy_path).expect("读旧缓存");
-        // 合法空新文件。
-        fs::write(
-            queue_file_path(&dir),
-            br#"{"version":1,"saved_at_utc":"","tasks":[]}"#,
-        )
-        .expect("写合法空队列文件");
-
-        let runner = Arc::new(ShRunner::default());
-        let (tx, rx) = start_engine(
-            &dir,
-            runner.clone(),
-            0,
-            Arc::new(SystemProcessControl::new()),
-        );
-        assert_eq!(
-            wait_event(&rx, Duration::from_secs(3), |event| {
-                matches!(event, QueueEvent::Restored { .. })
-            }),
-            QueueEvent::Restored {
-                tasks: 0,
-                disconnected: 0
-            }
-        );
-        let summaries = wait_snapshot(&rx, Duration::from_secs(3), |tasks| tasks.is_empty());
-        assert!(summaries.is_empty(), "不得迁移旧缓存任务");
-        tx.send(QueueCommand::Shutdown {
-            stop_running: false,
-        })
-        .expect("发送 Shutdown(wait)");
-        wait_finished(&rx);
-        assert_eq!(
-            fs::read(&legacy_path).expect("Wait 退出后旧缓存应保留"),
-            legacy_bytes,
-            "合法空新文件不得触发迁移/删除旧缓存"
-        );
-    }
-
-    /// 迁移后写新队列失败（只读目录注入）：旧缓存保留 + QueueSaveFailed 事件，不产生新文件。
-    #[test]
-    fn startup_migration_write_failure_preserves_legacy_cache() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new("migration-write-fail");
-        let paths = data(&dir);
-        paths.ensure_dirs().expect("创建数据目录");
-        let mut legacy_task = Task::new_preset(
-            dir.path().join("legacy-write-fail.mp4"),
-            PresetV6::default(),
-        );
-        legacy_task.name = "迁移写失败".to_owned();
-        cache::save_pending(&paths, std::slice::from_ref(&legacy_task)).expect("写旧缓存");
-        let legacy_path = cache::cache_file_path(&paths);
-        let legacy_bytes = fs::read(&legacy_path).expect("读旧缓存");
-        // 根目录只读 → 迁移写 QueueTasks.json 必然失败（不依赖序列化注入）。
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).expect("设置只读目录");
-
-        let runner = Arc::new(ShRunner::default());
-        let (tx, rx) = start_engine(
-            &dir,
-            runner.clone(),
-            0,
-            Arc::new(SystemProcessControl::new()),
-        );
-        let event = wait_event(&rx, Duration::from_secs(5), |event| {
-            matches!(event, QueueEvent::QueueSaveFailed { .. })
-        });
-        let QueueEvent::QueueSaveFailed { path, error } = event else {
-            unreachable!("谓词已限定 QueueSaveFailed")
-        };
-        assert_eq!(path, queue_file_path(&dir));
-        assert!(error.contains("旧缓存已保留"), "错误信息：{error}");
-        tx.send(QueueCommand::Shutdown {
-            stop_running: false,
-        })
-        .expect("发送 Shutdown(wait)");
-        wait_finished(&rx);
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("恢复目录权限");
-        assert_eq!(
-            fs::read(&legacy_path).expect("写失败后旧缓存应保留"),
-            legacy_bytes
-        );
-        assert!(
-            !queue_file_path(&dir).exists(),
-            "迁移写失败不得产生新队列文件"
-        );
-    }
-
     #[test]
     fn task_name_obfuscation_matches_3fui_semantics() {
         // 默认：原样返回。
@@ -7093,6 +9851,7 @@ mod tests {
             pid: 999_999,
             start_ticks: 1,
             boot_id: "boot".to_owned(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         let (tx, rx) = start_engine(
@@ -7256,6 +10015,7 @@ mod tests {
             pid,
             start_ticks,
             boot_id: "test-boot".to_owned(),
+            start_time_utc_ms: None,
             saved_output_kb: 0,
         });
         assert!(task.restore_disconnected());
@@ -7335,6 +10095,718 @@ mod tests {
                 .any(|(_, signal)| *signal == "KILL"),
             "必须尝试 SIGKILL 后才能判失败"
         );
+    }
+
+    #[test]
+    fn task_failure_is_transient_and_maps_to_summary() {
+        let dir = TempDir::new("task-failure");
+        let config = EngineConfig::new(
+            Arc::new(ShRunner::default()),
+            Arc::new(FixedPlanner),
+            data(&dir),
+        );
+        let snapshot = Arc::new(PresetV6::default());
+        let mut task = Task::new_preset("/videos/失败.mp4", Arc::clone(&snapshot));
+        let failure = crate::queue::TaskFailureSummary::StageExit {
+            exit_code: Some(1),
+            advice: "检查参数".to_owned(),
+            key_log: Some("Error while decoding".to_owned()),
+            stage_display: "编码".to_owned(),
+            is_probe: false,
+        };
+        task.failure = Some(failure.clone());
+
+        let summary = TaskSummary::from_task(&task, &config);
+        assert_eq!(summary.failure, Some(failure.clone()));
+        assert!(
+            Arc::ptr_eq(summary.preset.as_ref().expect("摘要应保留预设"), &snapshot),
+            "TaskSummary 必须共享任务预设 Arc"
+        );
+
+        let task_snapshot = crate::queue::persistence::TaskSnapshot::from_task(&task);
+        assert!(
+            Arc::ptr_eq(
+                task_snapshot.preset.as_ref().expect("快照应保留预设"),
+                &snapshot
+            ),
+            "TaskSnapshot 必须共享任务预设 Arc"
+        );
+        let json = serde_json::to_string(&task_snapshot).expect("序列化快照");
+        assert!(!json.contains("failure"), "failure 不得进入持久化快照");
+        assert!(!json.contains("检查参数"), "建议文案不得进入持久化快照");
+        assert!(!json.contains("Error while decoding"), "关键日志不得持久化");
+        assert_eq!(
+            task_snapshot.to_task().failure,
+            None,
+            "恢复后的任务没有瞬态失败信息"
+        );
+
+        // 开始执行与重置都会清空瞬态 failure。
+        task.failure = Some(failure.clone());
+        let token = task.begin_execution();
+        assert!(token.is_valid());
+        assert_eq!(task.failure, None, "开始执行应清空 failure");
+        assert!(task.mark_failed());
+        assert!(task.finish_execution(token));
+        task.failure = Some(failure.clone());
+        task.reset(false);
+        assert_eq!(task.failure, None, "重置应清空 failure");
+    }
+
+    #[test]
+    fn record_process_identity_stores_start_time_utc_ms() {
+        let dir = TempDir::new("record-start-utc");
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9201,
+            start_ticks: 51,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_start_utc_ms(9201, 1_700_000_000_123);
+        let (mut state, _rx, _runner) = fake_engine_with_control(&dir, 0, control);
+        state.tasks = vec![auto_task(&dir, "启动时间")];
+
+        state.record_process_identity(0, 9201);
+        let saved = state.tasks[0]
+            .saved_process
+            .as_ref()
+            .expect("应保存进程身份");
+        assert_eq!(saved.pid, 9201);
+        assert_eq!(saved.start_time_utc_ms, Some(1_700_000_000_123));
+    }
+
+    // ---------------- 引擎按功能解析：程序路径 ----------------
+
+    /// 没有工作目录配置：`SpawnSpec.cwd` 必须是 `None`（继承应用当前目录）。
+    #[test]
+    fn spawn_cwd_is_none() {
+        let dir = TempDir::new("spawn-cwd-none");
+        let (mut state, _rx, runner) = fake_engine(&dir, 0);
+        state.tasks.push(auto_task(&dir, "A"));
+        let id = state.tasks[0].id.clone();
+        state.handle_command(QueueCommand::Start(vec![id]));
+        assert_eq!(runner.spawn_count(), 1, "任务应启动一个阶段");
+        assert_eq!(
+            runner.spawned_cwds(),
+            vec![None],
+            "引擎不得再设置子进程工作目录（cwd 必须为 None）"
+        );
+    }
+
+    /// 帧服务器模板基准：可执行文件所在目录 → 当前目录 → `.`。
+    #[test]
+    fn frame_server_base_falls_back_from_exe_dir() {
+        assert_eq!(
+            frame_server_template_base_dir_from(
+                Some(Path::new("/opt/ffmpegfreeui/bin/ffmpegfreeui-rs")),
+                Some(Path::new("/work")),
+            ),
+            PathBuf::from("/opt/ffmpegfreeui/bin"),
+            "可执行文件目录存在时优先使用"
+        );
+        assert_eq!(
+            frame_server_template_base_dir_from(None, Some(Path::new("/work"))),
+            PathBuf::from("/work"),
+            "exe 目录不可用时回退当前目录"
+        );
+        assert_eq!(
+            frame_server_template_base_dir_from(
+                Some(Path::new("ffmpegfreeui-rs")),
+                Some(Path::new("/work")),
+            ),
+            PathBuf::from("/work"),
+            "相对 exe 名没有父目录时回退当前目录"
+        );
+        assert_eq!(
+            frame_server_template_base_dir_from(None, None),
+            PathBuf::from("."),
+            "exe 目录与当前目录都不可用时回退 `.`"
+        );
+        // 生产入口不再接受/读取任何工作目录设置。
+        let actual = frame_server_template_base_dir();
+        let expected = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        assert_eq!(actual, expected);
+    }
+
+    /// `EngineConfig` 用 `FeatureProgramsTable` 取代单一路径/显示名/工作目录字段。
+    #[test]
+    fn engine_config_uses_feature_programs_table() {
+        let dir = TempDir::new("config-feature-table");
+        let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let config = EngineConfig::new(runner.clone(), planner.clone(), data(&dir));
+        assert_eq!(
+            config.feature_programs,
+            FeatureProgramsTable::all_same("ffmpeg", "ffprobe"),
+            "默认表为所有功能同一对裸组件名"
+        );
+
+        let config = EngineConfig::new(runner.clone(), planner.clone(), data(&dir))
+            .with_programs("/opt/all/ffmpeg", "/opt/all/ffprobe");
+        for feature in ALL_FFMPEG_FEATURES {
+            let programs = config.feature_programs.get(feature);
+            assert_eq!(programs.ffmpeg, PathBuf::from("/opt/all/ffmpeg"));
+            assert_eq!(programs.ffprobe, PathBuf::from("/opt/all/ffprobe"));
+        }
+
+        let mut table = FeatureProgramsTable::all_same("/opt/base/ffmpeg", "/opt/base/ffprobe");
+        table.set(
+            FfmpegFeature::Quality,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/quality/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/quality/ffprobe"),
+            },
+        );
+        let config = EngineConfig::new(runner.clone(), planner.clone(), data(&dir))
+            .with_feature_programs(table.clone());
+        assert_eq!(config.feature_programs, table);
+
+        let config = EngineConfig::new(runner, planner, data(&dir))
+            .with_programs("/opt/all/ffmpeg", "/opt/all/ffprobe")
+            .with_feature_programs_for(FfmpegFeature::Mux, "/opt/mux/ffmpeg", "/opt/mux/ffprobe");
+        assert_eq!(
+            config.feature_programs.get(FfmpegFeature::Mux).ffmpeg,
+            PathBuf::from("/opt/mux/ffmpeg")
+        );
+        assert_eq!(
+            config.feature_programs.get(FfmpegFeature::Mux).ffprobe,
+            PathBuf::from("/opt/mux/ffprobe")
+        );
+        assert_eq!(
+            config
+                .feature_programs
+                .get(FfmpegFeature::PrimaryEncode)
+                .ffmpeg,
+            PathBuf::from("/opt/all/ffmpeg"),
+            "仅更新指定功能，其它功能保持原值"
+        );
+    }
+
+    /// 命令行任务默认主要编码任务；显式功能则使用该功能的路径。
+    #[test]
+    fn command_line_task_defaults_to_primary() {
+        let mut task = Task::new_command_line("命令行", vec!["-version".to_owned()]);
+        assert_eq!(
+            task.ffmpeg_feature,
+            FfmpegFeature::PrimaryEncode,
+            "新建命令行任务默认主要编码任务"
+        );
+        // 旧式 QueueWiring 入口（不带功能）由 app 层测试；引擎侧验证主功能路径映射。
+        task.ffmpeg_feature = FfmpegFeature::PrimaryEncode;
+        let dir = TempDir::new("command-line-primary");
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let table = FeatureProgramsTable::all_same("/opt/primary/ffmpeg", "/opt/primary/ffprobe");
+        let config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_feature_programs(table);
+        let (tx, _rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+        state.tasks.push(task);
+        let id = state.tasks[0].id.clone();
+        state.handle_command(QueueCommand::Start(vec![id]));
+        assert_eq!(
+            runner.spawned_programs(),
+            vec![PathBuf::from("/opt/primary/ffmpeg")],
+            "命令行任务按主要编码任务的 ffmpeg 启动"
+        );
+
+        // 显式功能（工具入队）：用该功能自己的 ffmpeg。
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let mut table =
+            FeatureProgramsTable::all_same("/opt/primary/ffmpeg", "/opt/primary/ffprobe");
+        table.set(
+            FfmpegFeature::Mux,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/mux/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/mux/ffprobe"),
+            },
+        );
+        let config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_feature_programs(table);
+        let (tx, _rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+        let mut task = Task::new_command_line("混流", vec!["-version".to_owned()]);
+        task.ffmpeg_feature = FfmpegFeature::Mux;
+        state.tasks.push(task);
+        let id = state.tasks[0].id.clone();
+        state.handle_command(QueueCommand::Start(vec![id]));
+        assert_eq!(
+            runner.spawned_programs(),
+            vec![PathBuf::from("/opt/mux/ffmpeg")],
+            "显式功能的任务使用该功能的 ffmpeg"
+        );
+    }
+
+    /// 任务开始时按 `task.ffmpeg_feature` 解析一次；ffprobe 成功后重建步骤 & 第二遍仍沿用快照，
+    /// 期间设置重载不影响运行中任务；新任务使用新表。
+    #[test]
+    fn task_start_resolves_feature_paths_once_for_probe_and_second_pass() {
+        struct SnapshotPlanner;
+
+        impl PlanProvider for SnapshotPlanner {
+            fn plan(
+                &self,
+                _preset: &PresetV6,
+                _input: &Path,
+                _output: &Path,
+                _media_duration_seconds: Option<f64>,
+            ) -> CommandPlan {
+                unreachable!("引擎必须调用带功能的计划方法")
+            }
+
+            fn plan_with_scripts_for(
+                &self,
+                _feature: FfmpegFeature,
+                _preset: &PresetV6,
+                _input: &Path,
+                _output: &Path,
+                _media_duration_seconds: Option<f64>,
+                _script_suffix: &str,
+            ) -> CommandPlan {
+                // 探针阶段 argv 留空 → 引擎调用 probe_duration_for 并按任务快照填 ffprobe；
+                // 编码阶段 program 留空 → 引擎按任务快照填 ffmpeg。
+                let probe = GeneratedStage::new(CommandStage::ProbeDuration, "probe");
+                let mut encode = GeneratedStage::new(CommandStage::NormalSingle, "encode");
+                encode.argv = vec!["encode".to_owned()];
+                CommandPlan::new(vec![probe, encode])
+            }
+
+            fn probe_duration(&self, _input: &Path) -> GeneratedStage {
+                unreachable!("引擎必须调用带功能的计划方法")
+            }
+
+            fn probe_duration_for(&self, _feature: FfmpegFeature, _input: &Path) -> GeneratedStage {
+                let mut stage = GeneratedStage::new(CommandStage::ProbeDuration, "probe");
+                stage.argv = vec!["probe-output".to_owned()];
+                stage
+            }
+        }
+
+        /// 探针子进程立即输出 `5.0` 并退出；编码子进程保持运行（不产生真实进程）。
+        struct SnapshotChild {
+            stdout_rx: Receiver<LineEvent>,
+            stderr_rx: Receiver<LineEvent>,
+            exited: bool,
+        }
+
+        impl ChildHandle for SnapshotChild {
+            fn pid(&self) -> u32 {
+                5150
+            }
+            fn stdout_lines(&self) -> &Receiver<LineEvent> {
+                &self.stdout_rx
+            }
+            fn stderr_lines(&self) -> &Receiver<LineEvent> {
+                &self.stderr_rx
+            }
+            fn try_wait(&mut self) -> Result<Option<ExitInfo>, ProcessError> {
+                Ok(self.exited.then(|| ExitInfo::from_code(Some(0))))
+            }
+            fn wait(&mut self) -> Result<ExitInfo, ProcessError> {
+                Ok(ExitInfo::from_code(Some(0)))
+            }
+            fn suspend(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+            fn terminate_tree(&mut self, _grace: Duration) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct SnapshotRunner {
+            programs: Mutex<Vec<PathBuf>>,
+        }
+
+        impl ProcessRunner for SnapshotRunner {
+            fn spawn(&self, spec: SpawnSpec) -> Result<Box<dyn ChildHandle>, ProcessError> {
+                self.programs
+                    .lock()
+                    .expect("program 锁")
+                    .push(spec.program.clone());
+                let is_probe = spec.argv.iter().any(|arg| arg == "probe-output");
+                let (stdout_tx, stdout_rx) = unbounded();
+                if is_probe {
+                    stdout_tx
+                        .send(LineEvent::Line("5.0".to_owned()))
+                        .expect("发送探针输出");
+                }
+                drop(stdout_tx);
+                Ok(Box::new(SnapshotChild {
+                    stdout_rx,
+                    stderr_rx: empty_lines(),
+                    exited: is_probe,
+                }))
+            }
+        }
+
+        let dir = TempDir::new("feature-snapshot");
+        let input = dir.path().join("in.mp4");
+        fs::write(&input, b"x").expect("写输入");
+        let runner = Arc::new(SnapshotRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(SnapshotPlanner);
+        let old_ffmpeg = PathBuf::from("/opt/old/ffmpeg");
+        let old_ffprobe = PathBuf::from("/opt/old/ffprobe");
+        let mut table = FeatureProgramsTable::all_same("/opt/other/ffmpeg", "/opt/other/ffprobe");
+        table.set(
+            FfmpegFeature::Concat,
+            FeaturePrograms {
+                ffmpeg: old_ffmpeg.clone(),
+                ffprobe: old_ffprobe.clone(),
+            },
+        );
+        let mut config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_feature_programs(table)
+            .with_concurrency_setting(0);
+        config.auto_start = false;
+        let (tx, _rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+        let mut task = Task::new_preset(&input, PresetV6::default());
+        task.name = "快照任务".to_owned();
+        task.output = dir.path().join("out.mkv");
+        task.ffmpeg_feature = FfmpegFeature::Concat;
+        task.media_duration = None;
+        task.allow_auto_start = false;
+        let id = task.id.clone();
+        state.tasks.push(task);
+
+        state.handle_command(QueueCommand::Start(vec![id]));
+        assert_eq!(
+            runner.programs.lock().expect("program 锁").clone(),
+            vec![old_ffprobe.clone()],
+            "探针使用任务开始时该功能的 ffprobe"
+        );
+        // 探针运行期间设置重载为新表（Concat 改为 /opt/new/*）。
+        let mut new_table =
+            FeatureProgramsTable::all_same("/opt/new-other/ffmpeg", "/opt/new-other/ffprobe");
+        new_table.set(
+            FfmpegFeature::Concat,
+            FeaturePrograms {
+                ffmpeg: PathBuf::from("/opt/new/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/new/ffprobe"),
+            },
+        );
+        state.handle_command(QueueCommand::ReloadSettings(Box::new(RuntimeSettings {
+            concurrency_setting: 0,
+            auto_start: false,
+            log_keep: 0,
+            progress_log_keep: 0,
+            failed_output_delete: FailedOutputDelete::DoNothing,
+            feature_programs: new_table,
+            affinity_cores: Vec::new(),
+            task_name_obfuscation: TaskNameObfuscation::None,
+        })));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.programs.lock().expect("program 锁").len() < 2 {
+            state.pump_tasks();
+            if Instant::now() >= deadline {
+                let log: Vec<&str> = state.tasks[0]
+                    .log
+                    .entries
+                    .iter()
+                    .map(|entry| entry.text.as_str())
+                    .collect();
+                panic!("探针后未重建/启动编码阶段；日志：{log:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runner.programs.lock().expect("program 锁").clone(),
+            vec![old_ffprobe, old_ffmpeg],
+            "探针成功后重建步骤与后续阶段必须沿用任务开始时的路径快照（不受重载影响）"
+        );
+        assert_eq!(state.tasks[0].media_duration, Some(5.0), "探针时长应已解析");
+        // 新任务使用重载后的新表。
+        let mut new_task = Task::new_preset(&input, PresetV6::default());
+        new_task.name = "新任务".to_owned();
+        new_task.output = dir.path().join("out2.mkv");
+        new_task.ffmpeg_feature = FfmpegFeature::Concat;
+        new_task.allow_auto_start = false;
+        let new_id = new_task.id.clone();
+        state.tasks.push(new_task);
+        state.handle_command(QueueCommand::Start(vec![new_id]));
+        let programs = runner.programs.lock().expect("program 锁").clone();
+        assert_eq!(
+            programs.last(),
+            Some(&PathBuf::from("/opt/new/ffprobe")),
+            "新任务使用重载后的功能表"
+        );
+    }
+
+    /// 旧 `EngineConfig`/`RuntimeSettings` 单一路径与 `work_dir` 字段/构造器不得残留。
+    #[test]
+    fn work_dir_removed_from_engine_config() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/queue/engine.rs"));
+        for needle in [
+            ["pub ", "work_dir", ":"].concat(),
+            ["fn with_", "work_dir"].concat(),
+            ["self.config.", "work_dir"].concat(),
+            ["pub ffmpeg", ":"].concat(),
+            ["pub ffprobe", ":"].concat(),
+            ["pub ffmpeg_", "display", ":"].concat(),
+            ["pub ffprobe_", "display", ":"].concat(),
+            ["config.", "ffmpeg", ".clone()"].concat(),
+            ["config.", "ffprobe", ".clone()"].concat(),
+        ] {
+            assert!(
+                !source.contains(&needle),
+                "EngineConfig/RuntimeSettings 旧字段或构造器仍存在：{needle}"
+            );
+        }
+        // 帧服务器基准入口不再接收工作目录参数。
+        assert!(!source.contains(&["fn frame_server_template_base_dir(", "work_dir"].concat()));
+    }
+
+    // ---------------- 共享预设批量、一次发布、一次自动调度 ----------------
+
+    fn batch_specs(paths: &[&str]) -> Vec<BatchPresetSpec> {
+        paths
+            .iter()
+            .map(|input| BatchPresetSpec {
+                input: PathBuf::from(input),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_add_one_command_one_snapshot_one_schedule() {
+        let dir = TempDir::new("batch-one-publish");
+        let (mut state, rx, _runner) = fake_engine(&dir, 0);
+        let preset = Arc::new(PresetV6::default());
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/a.mp4", "/videos/b.mkv", "/videos/c.mp4"]),
+            preset: Arc::clone(&preset),
+            allow_auto_start: true,
+            request_id: 11,
+        });
+        assert_eq!(state.tasks.len(), 3, "一次命令创建全部批量任务");
+        for task in &state.tasks {
+            assert!(
+                task.preset
+                    .as_ref()
+                    .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &preset)),
+                "同批任务必须共享同一预设 Arc"
+            );
+            assert!(task.output.as_os_str().is_empty());
+            assert!(!task.output_auto_named);
+            assert!(task.schedule_after_completion);
+            assert!(task.allow_auto_start);
+        }
+        assert_eq!(
+            state.schedule_requests.len(),
+            1,
+            "一次批量只请求一次自动调度"
+        );
+        assert_eq!(state.schedule_requests.front().copied(), Some(0));
+        state.flush_events();
+        let events: Vec<QueueEvent> = rx.try_iter().collect();
+        let snapshots: Vec<&Vec<TaskSummary>> = events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::Snapshot(tasks) => Some(tasks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "一次批量命令只发布一次 Snapshot：{events:?}"
+        );
+        assert_eq!(snapshots[0].len(), 3);
+        assert_eq!(
+            snapshots[0]
+                .iter()
+                .filter(|summary| summary
+                    .preset
+                    .as_ref()
+                    .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &preset)))
+                .count(),
+            3
+        );
+        // 空批：不建任务、不发布快照、不追加自动调度。
+        let before = state.tasks.len();
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: Vec::new(),
+            preset,
+            allow_auto_start: true,
+            request_id: 12,
+        });
+        assert_eq!(state.tasks.len(), before, "空批不创建任务");
+        assert_eq!(state.schedule_requests.len(), 1, "空批不追加调度请求");
+        state.flush_events();
+        assert!(
+            rx.try_iter()
+                .all(|event| !matches!(event, QueueEvent::Snapshot(_))),
+            "空批不得发布快照"
+        );
+    }
+
+    #[test]
+    fn batch_order_names_and_auto_start() {
+        let dir = TempDir::new("batch-order-names");
+        let (mut state, _rx, _runner) = fake_engine(&dir, 0);
+        let preset = Arc::new(PresetV6::default());
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/first.mp4", "/videos/second.mkv"]),
+            preset: Arc::clone(&preset),
+            allow_auto_start: true,
+            request_id: 1,
+        });
+        let names: Vec<&str> = state.tasks.iter().map(|task| task.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["first.mp4", "second.mkv"],
+            "名称取输入文件名且保持顺序"
+        );
+        // 名称混淆按引擎配置套用（与单条添加一致）。
+        state.config.task_name_obfuscation = TaskNameObfuscation::Neko;
+        state.schedule_requests.clear();
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/abc.mp4"]),
+            preset: Arc::clone(&preset),
+            allow_auto_start: true,
+            request_id: 2,
+        });
+        assert_eq!(
+            state.tasks[2].name,
+            "喵".repeat("abc.mp4".encode_utf16().count()),
+            "批量入队套用名称混淆"
+        );
+        // 全局自动开始关闭时，批量任务不允许自动开始且不请求调度。
+        state.auto_start_enabled = false;
+        state.schedule_requests.clear();
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/noauto.mp4"]),
+            preset,
+            allow_auto_start: true,
+            request_id: 3,
+        });
+        assert!(!state.tasks[3].allow_auto_start);
+        assert!(state.schedule_requests.is_empty(), "全局关闭时不请求调度");
+        // 命令传入 allow_auto_start=false：任务允许字段为 false 且不请求调度。
+        state.auto_start_enabled = true;
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/manual.mp4"]),
+            preset: Arc::new(PresetV6::default()),
+            allow_auto_start: false,
+            request_id: 4,
+        });
+        assert!(!state.tasks[4].allow_auto_start);
+        assert!(state.schedule_requests.is_empty());
+    }
+
+    #[test]
+    fn auto_schedule_upstream_condition() {
+        let dir = TempDir::new("batch-auto-schedule");
+        let (mut state, _rx, _runner) = fake_engine(&dir, 0);
+        let preset = Arc::new(PresetV6::default());
+        // 1) 队列中存在"完成后自动调度队列=true 且进行中"的任务：不请求调度。
+        let mut running = auto_task(&dir, "运行中");
+        assert!(running.begin_execution().is_valid());
+        running.schedule_after_completion = true;
+        state.tasks.push(running);
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/new1.mp4"]),
+            preset: Arc::clone(&preset),
+            allow_auto_start: true,
+            request_id: 1,
+        });
+        assert!(
+            state.schedule_requests.is_empty(),
+            "存在自动调度型运行任务时不得为新批量请求调度"
+        );
+        // 2) 运行中的工具任务（完成后不参与自动调度）：新条件仍请求一次调度。
+        state.tasks.clear();
+        state.schedule_requests.clear();
+        let mut tool = auto_task(&dir, "工具任务");
+        assert!(tool.begin_execution().is_valid());
+        tool.schedule_after_completion = false;
+        state.tasks.push(tool);
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/new2.mp4", "/videos/new3.mp4"]),
+            preset: Arc::clone(&preset),
+            allow_auto_start: true,
+            request_id: 2,
+        });
+        assert_eq!(
+            state.schedule_requests.len(),
+            1,
+            "不存在自动调度型运行任务时请求一次调度（6.6.9 条件）"
+        );
+        assert_eq!(state.schedule_requests.front().copied(), Some(1));
+        // 3) 未运行（未处理）的自动调度型任务不阻止调度。
+        state.tasks.clear();
+        state.schedule_requests.clear();
+        let mut pending = auto_task(&dir, "待处理");
+        pending.schedule_after_completion = true;
+        state.tasks.push(pending);
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/new4.mp4"]),
+            preset,
+            allow_auto_start: true,
+            request_id: 3,
+        });
+        assert_eq!(state.schedule_requests.len(), 1);
+        // 4) 新增任务全部允许自动开始=false：不请求调度。
+        state.tasks.clear();
+        state.schedule_requests.clear();
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: batch_specs(&["/videos/new5.mp4"]),
+            preset: Arc::new(PresetV6::default()),
+            allow_auto_start: false,
+            request_id: 4,
+        });
+        assert!(state.schedule_requests.is_empty());
+        // 5) 命令行添加同样走 6.6.9 判定：运行中的非自动调度工具任务不阻止请求调度。
+        state.tasks.clear();
+        state.schedule_requests.clear();
+        let mut tool = auto_task(&dir, "命令行工具");
+        assert!(tool.begin_execution().is_valid());
+        tool.schedule_after_completion = false;
+        state.tasks.push(tool);
+        state.handle_command(QueueCommand::AddCommandLineTask {
+            name: "命令行任务".to_owned(),
+            input: PathBuf::from("/videos/cli.mp4"),
+            output: PathBuf::new(),
+            argv: vec!["-c".to_owned(), "true".to_owned()],
+            feature: FfmpegFeature::PrimaryEncode,
+            allow_auto_start: true,
+            schedule_after_completion: true,
+        });
+        assert_eq!(
+            state.schedule_requests.len(),
+            1,
+            "命令行添加也按 6.6.9 条件请求一次调度（旧空闲判定会漏掉）"
+        );
+        // 6) 运行中的自动调度型任务仍阻止命令行添加触发调度。
+        state.tasks.clear();
+        state.schedule_requests.clear();
+        let mut running = auto_task(&dir, "自动调度运行中");
+        assert!(running.begin_execution().is_valid());
+        running.schedule_after_completion = true;
+        state.tasks.push(running);
+        state.handle_command(QueueCommand::AddCommandLineTask {
+            name: "命令行任务2".to_owned(),
+            input: PathBuf::from("/videos/cli2.mp4"),
+            output: PathBuf::new(),
+            argv: vec!["-c".to_owned(), "true".to_owned()],
+            feature: FfmpegFeature::PrimaryEncode,
+            allow_auto_start: true,
+            schedule_after_completion: true,
+        });
+        assert!(state.schedule_requests.is_empty());
     }
 }
 
@@ -7459,67 +10931,499 @@ mod child_affinity_port_tests {
 }
 
 // ---------------------------------------------------------------------------
-// 跨平台单测：启动预设任务的输出回退
+// 跨平台单测：输出预留
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod output_fallback_tests {
-    use super::{DEFAULT_VIDEO_OUTPUT_CONTAINER, compute_output_path_with_video_fallback};
-    use crate::preset::{AutoNamingOption, PresetV6, VideoEncoderType};
-    use std::collections::HashSet;
-    use std::path::PathBuf;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod output_reservation_tests {
+    use super::*;
+    use crate::preset::{AutoNamingOption, OutputFileParamUsage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn preset() -> PresetV6 {
+    /// 预留/启动失败路径不得启动子进程；被调用即测试失败。
+    struct NoSpawnRunner;
+
+    impl ProcessRunner for NoSpawnRunner {
+        fn spawn(&self, _spec: SpawnSpec) -> Result<Box<dyn ChildHandle>, ProcessError> {
+            panic!("输出预留/启动失败路径不得启动子进程");
+        }
+    }
+
+    struct MinimalPlanner;
+
+    impl PlanProvider for MinimalPlanner {
+        fn plan(
+            &self,
+            _preset: &PresetV6,
+            _input: &Path,
+            _output: &Path,
+            _media_duration_seconds: Option<f64>,
+        ) -> CommandPlan {
+            CommandPlan::new(vec![GeneratedStage::new(
+                CommandStage::NormalSingle,
+                "noop",
+            )])
+        }
+
+        fn probe_duration(&self, _input: &Path) -> GeneratedStage {
+            GeneratedStage::new(CommandStage::ProbeDuration, "probe")
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-reserve-{}-{tag}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建测试临时目录");
+        dir
+    }
+
+    fn engine_for(dir: &Path) -> EngineState {
+        let config = EngineConfig::new(
+            Arc::new(NoSpawnRunner),
+            Arc::new(MinimalPlanner),
+            DataPaths::from_root(dir),
+        );
+        let (tx, _rx) = unbounded();
+        EngineState::new(config, tx)
+    }
+
+    fn auto_preset() -> PresetV6 {
         PresetV6 {
-            video_encoder_type: VideoEncoderType::Video,
-            auto_naming_option: AutoNamingOption::Disabled,
+            output_container: ".mp4".to_owned(),
+            auto_naming_option: AutoNamingOption::AppendIncrementNumber,
             ..PresetV6::default()
         }
     }
 
-    fn fixed_now() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1_589_702_400)
+    fn task_with_output(input: &Path, preset: PresetV6, output: PathBuf) -> Task {
+        let mut task = Task::new_preset(input, preset);
+        task.output = output;
+        task
+    }
+
+    fn push_task(state: &mut EngineState, task: Task) -> TaskId {
+        let id = task.id.clone();
+        state.tasks.push(task);
+        id
     }
 
     #[test]
-    fn video_preset_without_container_falls_back_to_default_mp4() {
-        // 3FUI「仅包含视频参数」预设不写容器：命令行启动任务必须回退到面板默认容器，
-        // 否则空输出会让 ffmpeg 立即失败（journal `"output":""`）。
-        let input = PathBuf::from("/videos/素材 一.mkv");
-        let reserved = HashSet::new();
-        let (path, container) =
-            compute_output_path_with_video_fallback(&preset(), &input, &reserved, fixed_now());
-        assert_eq!(container, Some(DEFAULT_VIDEO_OUTPUT_CONTAINER));
-        assert!(!path.as_os_str().is_empty(), "视频预设不得算出空输出路径");
-        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
-        assert_eq!(path.parent(), input.parent(), "默认落在输入目录");
-    }
-
-    #[test]
-    fn explicit_container_or_non_video_keeps_original_semantics() {
-        let input = PathBuf::from("/videos/in.mkv");
-        let reserved = HashSet::new();
-
-        // 已显式指定容器：不回退、不改写。
-        let mut with_container = preset();
-        with_container.output_container = ".mkv".to_owned();
-        let (path, container) = compute_output_path_with_video_fallback(
-            &with_container,
-            &input,
-            &reserved,
-            fixed_now(),
+    fn reserve_output_rejects_output_equal_to_input_without_touching_input() {
+        let dir = temp_dir("equals-input");
+        let input = dir.join("in.mp4");
+        fs::write(&input, b"source").expect("写输入");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).expect("创建子目录");
+        let variant = sub.join("..").join("in.mp4");
+        let mut state = engine_for(&dir);
+        let id = push_task(
+            &mut state,
+            task_with_output(&input, PresetV6::default(), variant.clone()),
         );
-        assert_eq!(container, None);
-        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mkv"));
+        assert_eq!(
+            state.reserve_output(0),
+            Err("输出文件不能与输入文件相同，请修改输出位置或自动命名方式".to_owned())
+        );
+        assert_eq!(state.tasks[0].output, variant, "拒绝时不得改写任务输出");
+        assert_eq!(fs::read(&input).expect("输入仍可读"), b"source");
+        assert_eq!(state.tasks[0].state, TaskState::Pending);
+        // begin_task 走统一失败收尾：Error + 日志 + 启动准备异常，不启动子进程。
+        assert!(!state.begin_task(&id));
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_eq!(
+            state.tasks[0].startup_error(),
+            Some("输出文件不能与输入文件相同，请修改输出位置或自动命名方式")
+        );
+        assert!(state.tasks[0].log.entries.iter().any(|entry| {
+            entry
+                .text
+                .contains("输出文件不能与输入文件相同，请修改输出位置或自动命名方式")
+        }));
+        assert_eq!(fs::read(&input).expect("输入未被触碰"), b"source");
+        assert_eq!(state.tasks[0].output, variant);
 
-        // 非视频预设（图片/未选择）：保持 3FUI 语义，返回空路径由调用方报可执行错误。
-        let mut image = preset();
-        image.video_encoder_type = VideoEncoderType::Image;
-        let (path, container) =
-            compute_output_path_with_video_fallback(&image, &input, &reserved, fixed_now());
-        assert_eq!(container, None);
-        assert!(path.as_os_str().is_empty());
+        // 尾分隔符变体：比较键忽略尾部 `/`。
+        let trailing = PathBuf::from(format!("{}/", input.display()));
+        let mut state = engine_for(&dir);
+        push_task(
+            &mut state,
+            task_with_output(&input, PresetV6::default(), trailing),
+        );
+        assert!(
+            state.reserve_output(0).is_err(),
+            "尾分隔符变体仍指向输入文件，必须拒绝"
+        );
+        assert_eq!(fs::read(&input).expect("输入未被触碰"), b"source");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link");
+            symlink(&dir, &link).expect("创建符号链接");
+            let symlink_output = link.join("in.mp4");
+            let mut state = engine_for(&dir);
+            push_task(
+                &mut state,
+                task_with_output(&input, PresetV6::default(), symlink_output),
+            );
+            assert!(
+                state.reserve_output(0).is_err(),
+                "通过符号链接目录指向输入也必须拒绝"
+            );
+            assert_eq!(fs::read(&input).expect("输入未被触碰"), b"source");
+        }
+    }
+
+    #[test]
+    fn reserve_output_allows_output_equal_to_input_for_custom_or_non_normal() {
+        let dir = temp_dir("equals-exceptions");
+        let input = dir.join("in.mp4");
+        fs::write(&input, b"source").expect("写输入");
+        let presets = [
+            PresetV6 {
+                custom_full_command: "-c copy".to_owned(),
+                ..PresetV6::default()
+            },
+            PresetV6 {
+                output_file_param_usage: OutputFileParamUsage::NoAttach,
+                ..PresetV6::default()
+            },
+            PresetV6 {
+                output_file_param_usage: OutputFileParamUsage::DeclareDiscardOutput,
+                ..PresetV6::default()
+            },
+        ];
+        for preset in presets {
+            let mut state = engine_for(&dir);
+            push_task(&mut state, task_with_output(&input, preset, input.clone()));
+            assert_eq!(state.reserve_output(0), Ok(()));
+            assert_eq!(fs::read(&input).expect("输入仍可读"), b"source");
+        }
+    }
+
+    #[test]
+    fn reserve_output_manual_conflict_checks_running_or_executing_tasks_only() {
+        let dir = temp_dir("manual-conflict");
+        let input = dir.join("in.mp4");
+        let other_input = dir.join("other.mp4");
+        let output = dir.join("out.mp4");
+        let variant = dir.join("sub").join("..").join("out.mp4");
+        fs::create_dir_all(dir.join("sub")).expect("创建子目录");
+        // 运行中（正在执行）→ 阻止；比较键覆盖 `sub/..` 变体。
+        let mut state = engine_for(&dir);
+        let mut other = task_with_output(&other_input, PresetV6::default(), variant.clone());
+        assert!(other.begin_execution().is_valid());
+        push_task(&mut state, other);
+        push_task(
+            &mut state,
+            task_with_output(&input, PresetV6::default(), output.clone()),
+        );
+        assert_eq!(
+            state.reserve_output(1),
+            Err(format!(
+                "另一个任务正在写入同一输出文件：{}",
+                output.display()
+            ))
+        );
+        // 已完成 / 已停止 / 错误 / 待自动开始 → 不阻止手动输出。
+        for state_after in ["completed", "stopped", "error", "pending"] {
+            let mut state = engine_for(&dir);
+            let mut other = task_with_output(&other_input, PresetV6::default(), variant.clone());
+            match state_after {
+                "completed" => other.state = TaskState::Completed,
+                "stopped" => {
+                    let token = other.begin_execution();
+                    assert!(token.is_valid());
+                    assert!(other.request_stop());
+                    assert!(other.finish_execution(token));
+                }
+                "error" => {
+                    let token = other.begin_execution();
+                    assert!(token.is_valid());
+                    assert!(other.mark_failed());
+                    assert!(other.finish_execution(token));
+                }
+                "pending" => {
+                    other.allow_auto_start = true;
+                }
+                _ => unreachable!(),
+            }
+            push_task(&mut state, other);
+            push_task(
+                &mut state,
+                task_with_output(&input, PresetV6::default(), output.clone()),
+            );
+            assert_eq!(
+                state.reserve_output(1),
+                Ok(()),
+                "{state_after} 任务不占据运行中的输出"
+            );
+        }
+        // 断开（恢复进程仍在运行）或「已停止但仍执行（停止清理中）」→ 阻止。
+        for disconnected in [false, true] {
+            let mut state = engine_for(&dir);
+            let mut other = task_with_output(&other_input, PresetV6::default(), variant.clone());
+            assert!(other.begin_execution().is_valid());
+            if disconnected {
+                other.executing = false;
+                other.disconnected = true;
+                other.state = TaskState::Running;
+            } else {
+                assert!(other.request_stop());
+                assert_eq!(other.state, TaskState::Stopped);
+                assert!(other.is_executing());
+            }
+            push_task(&mut state, other);
+            push_task(
+                &mut state,
+                task_with_output(&input, PresetV6::default(), output.clone()),
+            );
+            assert_eq!(
+                state.reserve_output(1),
+                Err(format!(
+                    "另一个任务正在写入同一输出文件：{}",
+                    output.display()
+                )),
+                "disconnected={disconnected} 必须视为占用输出"
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_output_auto_naming_avoids_running_reserved_and_existing_directory() {
+        let preset = auto_preset();
+        // in~1 运行中、in~2 待自动开始（参与自动调度）、in~3 被目录占用、
+        // in~4 待启动但完成后不参与自动调度（不预留）→ 选中 in~4。
+        let dir = temp_dir("auto-avoid");
+        fs::create_dir_all(dir.join("in~3.mp4")).expect("占用目录");
+        let mut state = engine_for(&dir);
+        let mut running =
+            task_with_output(&dir.join("run.mp4"), preset.clone(), dir.join("in~1.mp4"));
+        assert!(running.begin_execution().is_valid());
+        push_task(&mut state, running);
+        let mut pending_auto =
+            task_with_output(&dir.join("p.mp4"), preset.clone(), dir.join("in~2.mp4"));
+        pending_auto.allow_auto_start = true;
+        pending_auto.schedule_after_completion = true;
+        push_task(&mut state, pending_auto);
+        let mut pending_non_participating =
+            task_with_output(&dir.join("n.mp4"), preset.clone(), dir.join("in~4.mp4"));
+        pending_non_participating.allow_auto_start = true;
+        pending_non_participating.schedule_after_completion = false;
+        push_task(&mut state, pending_non_participating);
+        let mut pending_non_auto =
+            task_with_output(&dir.join("na.mp4"), preset.clone(), dir.join("in~5.mp4"));
+        pending_non_auto.allow_auto_start = false;
+        push_task(&mut state, pending_non_auto);
+        let index = state.tasks.len();
+        push_task(
+            &mut state,
+            task_with_output(&dir.join("in.mp4"), preset.clone(), PathBuf::new()),
+        );
+        assert_eq!(state.reserve_output(index), Ok(()));
+        assert_eq!(state.tasks[index].output, dir.join("in~4.mp4"));
+        assert!(state.tasks[index].output_auto_named);
+
+        // 不可自动开始的待启动任务（in~4）不预留 → 直接选中 in~4。
+        let dir2 = temp_dir("auto-avoid-nonauto");
+        fs::create_dir_all(dir2.join("in~3.mp4")).expect("占用目录");
+        let mut state = engine_for(&dir2);
+        let mut running =
+            task_with_output(&dir2.join("run.mp4"), preset.clone(), dir2.join("in~1.mp4"));
+        assert!(running.begin_execution().is_valid());
+        push_task(&mut state, running);
+        push_task(
+            &mut state,
+            task_with_output(&dir2.join("p.mp4"), preset.clone(), dir2.join("in~2.mp4")),
+        );
+        let mut pending_non_auto =
+            task_with_output(&dir2.join("na.mp4"), preset.clone(), dir2.join("in~4.mp4"));
+        pending_non_auto.allow_auto_start = false;
+        push_task(&mut state, pending_non_auto);
+        let index = state.tasks.len();
+        push_task(
+            &mut state,
+            task_with_output(&dir2.join("in.mp4"), preset, PathBuf::new()),
+        );
+        assert_eq!(state.reserve_output(index), Ok(()));
+        assert_eq!(
+            state.tasks[index].output,
+            dir2.join("in~4.mp4"),
+            "不参与自动调度的待启动任务不预留输出"
+        );
+    }
+
+    #[test]
+    fn reserve_output_uses_native_case_rules() {
+        let dir = temp_dir("native-case");
+        let input = dir.join("in.mp4");
+        let other_input = dir.join("other.mp4");
+        let out_lower = dir.join("out.mp4");
+        let mut state = engine_for(&dir);
+        let mut other = task_with_output(&other_input, PresetV6::default(), out_lower);
+        assert!(other.begin_execution().is_valid());
+        push_task(&mut state, other);
+        #[cfg(not(windows))]
+        {
+            // Unix 大小写敏感：仅大小写不同的输出不是同一文件。
+            push_task(
+                &mut state,
+                task_with_output(&input, PresetV6::default(), dir.join("OUT.MP4")),
+            );
+            assert_eq!(state.reserve_output(1), Ok(()));
+        }
+        #[cfg(windows)]
+        {
+            // Windows 大小写/分隔符不敏感：必须拒绝同一输出的变体。
+            for variant in [
+                dir.join("OUT.MP4"),
+                PathBuf::from(format!("{}/out.mp4", dir.display())),
+            ] {
+                let mut state = engine_for(&dir);
+                let mut other =
+                    task_with_output(&other_input, PresetV6::default(), dir.join("out.mp4"));
+                assert!(other.begin_execution().is_valid());
+                push_task(&mut state, other);
+                push_task(
+                    &mut state,
+                    task_with_output(&input, PresetV6::default(), variant.clone()),
+                );
+                assert_eq!(
+                    state.reserve_output(1),
+                    Err(format!(
+                        "另一个任务正在写入同一输出文件：{}",
+                        variant.display()
+                    )),
+                    "Windows 变体必须视为同输出：{}",
+                    variant.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_output_recomputes_auto_named_output_and_keeps_manual_output() {
+        let dir = temp_dir("recompute");
+        let input = dir.join("in.mp4");
+        fs::write(dir.join("in~1.mp4"), b"existing").expect("占用旧自动命名输出");
+        let mut state = engine_for(&dir);
+        let mut task = task_with_output(&input, auto_preset(), dir.join("in~1.mp4"));
+        task.output_auto_named = true;
+        push_task(&mut state, task);
+        assert_eq!(state.reserve_output(0), Ok(()));
+        assert_eq!(
+            state.tasks[0].output,
+            dir.join("in~2.mp4"),
+            "每次启动按当前占用重算自动命名"
+        );
+        assert!(state.tasks[0].output_auto_named);
+        assert!(dir.join("in~1.mp4").is_file());
+        // 手动指定输出（非自动命名）即使已存在也保持不变。
+        let manual = dir.join("manual.mp4");
+        fs::write(&manual, b"manual").expect("写手动输出");
+        let mut state = engine_for(&dir);
+        push_task(
+            &mut state,
+            task_with_output(&input, auto_preset(), manual.clone()),
+        );
+        assert_eq!(state.reserve_output(0), Ok(()));
+        assert_eq!(state.tasks[0].output, manual);
+        assert!(!state.tasks[0].output_auto_named);
+        assert_eq!(fs::read(&manual).expect("手动输出未被触碰"), b"manual");
+    }
+
+    #[test]
+    fn reserve_output_rejects_missing_container_or_output_only_for_normal_preset_output() {
+        let dir = temp_dir("no-container");
+        let input = dir.join("in.mp4");
+        // 常规输出 + 无完全自己写：空输出/无容器 → 拒绝。
+        let mut state = engine_for(&dir);
+        push_task(
+            &mut state,
+            task_with_output(&input, PresetV6::default(), PathBuf::new()),
+        );
+        assert_eq!(
+            state.reserve_output(0),
+            Err("未指定输出文件或输出容器，无法开始任务".to_owned())
+        );
+        assert!(state.tasks[0].output.as_os_str().is_empty());
+        assert!(!state.tasks[0].output_auto_named);
+        // 非正常输出用法 / 完全自己写 / 无预设（命令行任务）→ 不失败、不预留。
+        let mut command_task = Task::new_command_line("命令行任务", vec!["-version".to_owned()]);
+        command_task.input = input.clone();
+        let allowed = [
+            task_with_output(
+                &input,
+                PresetV6 {
+                    output_file_param_usage: OutputFileParamUsage::NoAttach,
+                    ..PresetV6::default()
+                },
+                PathBuf::new(),
+            ),
+            task_with_output(
+                &input,
+                PresetV6 {
+                    output_file_param_usage: OutputFileParamUsage::DeclareDiscardOutput,
+                    ..PresetV6::default()
+                },
+                PathBuf::new(),
+            ),
+            task_with_output(
+                &input,
+                PresetV6 {
+                    custom_full_command: "-c copy".to_owned(),
+                    ..PresetV6::default()
+                },
+                PathBuf::new(),
+            ),
+            command_task,
+        ];
+        for task in allowed {
+            let mut state = engine_for(&dir);
+            push_task(&mut state, task);
+            assert_eq!(state.reserve_output(0), Ok(()));
+            assert!(state.tasks[0].output.as_os_str().is_empty());
+            assert!(!state.tasks[0].output_auto_named);
+        }
+    }
+
+    #[test]
+    fn other_task_uses_output_checks_disconnected_and_executing_flags() {
+        let dir = temp_dir("other-task-flags");
+        let current = TaskId::from_string("current");
+        let candidate = dir.join("out.mp4");
+        let mut other = task_with_output(&dir.join("in.mp4"), auto_preset(), candidate.clone());
+        other.state = TaskState::Stopped;
+        other.executing = false;
+        other.disconnected = true;
+        assert!(
+            crate::queue::output_safety::other_task_uses_output(
+                std::slice::from_ref(&other),
+                &current,
+                &candidate
+            ),
+            "恢复进程仍在运行必须阻止清理"
+        );
+        other.disconnected = false;
+        assert!(!crate::queue::output_safety::other_task_uses_output(
+            std::slice::from_ref(&other),
+            &current,
+            &candidate
+        ));
+        other.executing = true;
+        assert!(
+            crate::queue::output_safety::other_task_uses_output(
+                std::slice::from_ref(&other),
+                &current,
+                &candidate
+            ),
+            "仍在执行的其他任务必须阻止清理"
+        );
     }
 }
 
@@ -7532,7 +11436,9 @@ mod output_fallback_tests {
 
 #[cfg(test)]
 mod failed_output_cleanup_tests {
-    use super::{FailedOutputDelete, cleanup_failed_output_file, should_cleanup_failed_output};
+    use super::{FailedOutputDelete, cleanup_failed_output_file};
+    use crate::preset::{CommandStage, OutputFileParamUsage, PresetV6};
+    use crate::queue::output_safety::cleanup_candidate_for_stage;
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
@@ -7723,24 +11629,66 @@ mod failed_output_cleanup_tests {
 
     #[test]
     fn non_mp4_output_is_never_cleaned() {
-        // 3FUI 只清理 `.mp4`：`.mkv`/`.mov` 等一律不删（对照用例）。
-        let input = PathBuf::from("/outputs/in.mp4");
-        assert!(!should_cleanup_failed_output(
-            &PathBuf::from("/outputs/out.mkv"),
-            &input,
-            false,
-            true
+        // 3FUI 只清理 `.mp4`：`.mkv`/`.mov` 等一律不删（对照用例；条件由
+        // `cleanup_candidate_for_stage` 统一判定，旧 `should_cleanup_failed_output` 已由阶段候选取代）。
+        let dir = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-cleanup-non-mp4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
         ));
-        assert!(should_cleanup_failed_output(
-            &PathBuf::from("/outputs/out.MP4"),
-            &input,
-            false,
-            true
-        ));
-        // 本次之前就存在 / 等于输入 / 文件不存在 → 不清理。
-        let mp4 = PathBuf::from("/outputs/out.mp4");
-        assert!(!should_cleanup_failed_output(&mp4, &input, true, true));
-        assert!(!should_cleanup_failed_output(&mp4, &mp4, false, true));
-        assert!(!should_cleanup_failed_output(&mp4, &input, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let input = dir.join("in.mp4");
+        let preset = PresetV6 {
+            output_file_param_usage: OutputFileParamUsage::Normal,
+            custom_full_command: String::new(),
+            ..PresetV6::default()
+        };
+        let candidate = |stage, output: &Path| {
+            cleanup_candidate_for_stage(
+                Some(&preset),
+                FailedOutputDelete::Permanently,
+                stage,
+                output,
+                &input,
+            )
+        };
+        // 非 `.mp4` 在普通单次与二压第二遍都不清理。
+        for stage in [CommandStage::NormalSingle, CommandStage::TwoPassSecond] {
+            assert_eq!(candidate(stage, &dir.join("out.mkv")), None);
+            assert_eq!(candidate(stage, &dir.join("out.mov")), None);
+        }
+        // 大写 `.MP4` 且阶段开始不存在 → 候选。
+        let mp4 = dir.join("out.MP4");
+        assert_eq!(
+            candidate(CommandStage::NormalSingle, &mp4),
+            Some(mp4.clone())
+        );
+        // 阶段开始已存在 / 等于输入 / 非绝对 → 无候选。
+        std::fs::write(&mp4, b"exists").expect("写已存在输出");
+        assert_eq!(candidate(CommandStage::NormalSingle, &mp4), None);
+        assert_eq!(
+            candidate(CommandStage::NormalSingle, &dir.join("same.mp4")),
+            Some(dir.join("same.mp4"))
+        );
+        assert_eq!(
+            cleanup_candidate_for_stage(
+                Some(&preset),
+                FailedOutputDelete::Permanently,
+                CommandStage::NormalSingle,
+                &dir.join("in.mp4"),
+                &input,
+            ),
+            None,
+            "输出==输入不得产生候选"
+        );
+        assert_eq!(
+            candidate(CommandStage::NormalSingle, Path::new("relative.mp4")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

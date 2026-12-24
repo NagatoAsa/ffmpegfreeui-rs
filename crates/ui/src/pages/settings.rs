@@ -6,12 +6,13 @@
 //! - **自动保存与运行时重载**：任一控件变化后 1.2 秒静默期结束自动发送
 //!   [`UiCommand::SaveSettings`]（应用层原子写入 Settings.json），页脚也提供「立即保存」；
 //!   保存前执行 [`ffmpegfreeui_rs_core::settings::Settings::validate_and_fix`] 归一化并发/
-//!   刷新间隔/日志保留档位，并对当前不可用的 ffmpeg 路径给出提示（**不静默清空**）；
+//!   刷新间隔/日志保留档位与版本管理字段；
 //!   保存成功后 `ui::app` 调用
 //!   [`reload_queue_settings`]，经全局队列桥把设置下发给 `QueueWiring::reload_settings`
 //!   （队列引擎/日志无需重启即时生效）。
-//! - **ffmpeg 能力**：展示 `AppState` 中由后台线程探测出的 `FfmpegCapabilities`，
-//!   重新探测通过 [`UiCommand::RecheckFfmpeg`] 交给应用层后台执行（不阻塞 UI）。
+//! - **ffmpeg 能力**：展示 `AppState` 中由后台线程探测出的 `FfmpegCapabilities`（Primary 结果），
+//!   重新探测通过 [`UiCommand::RecheckFfmpeg`] 交给应用层后台执行（不阻塞 UI）；
+//!   多版本与按功能分配在「FFmpeg 版本管理」子页设置（v0.11.0 已移除工作目录/手动路径）。
 //! - 自定义视频编码器列表编辑（显示名/命令行名/附加参数），写入
 //!   `settings.custom_video_encoders`，保存前清理空条目。
 //! - **字体**：`全局字体` 修改后立即重新安装字体（[`crate::theme::install_fonts`]，
@@ -45,7 +46,7 @@ const DIRTY_KEY: &str = "ffmpegfreeui-rs-settings-dirty-since";
 /// 3FUI 设置页行高（`ModernPanel` 行 42；每行含 10px 上下 padding）。
 const SETTINGS_ROW_HEIGHT: f32 = 42.0;
 /// 3FUI 设置下拉宽：`MCB_*` 普遍 200（性能调度/功能设定）。
-const SETTINGS_COMBO_WIDTH: f32 = 200.0;
+pub(crate) const SETTINGS_COMBO_WIDTH: f32 = 200.0;
 /// 3FUI 界面显示页下拉宽：`MCB_全局字体`/`MCB_界面主题` 300。
 const SETTINGS_WIDE_COMBO_WIDTH: f32 = 300.0;
 /// 本软件附加下拉宽（窗口边框/后端；3FUI 无对应项）。
@@ -197,7 +198,10 @@ fn normalize_queue_candidates(settings: &mut Settings) -> bool {
 }
 
 /// 42 高单控件行（3FUI 设置页的控件在行首，行说明在同一行右侧）。
-fn settings_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+pub(crate) fn settings_row(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), SETTINGS_ROW_HEIGHT),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -212,7 +216,7 @@ fn settings_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> 
 
 /// 设置下拉（固定枚举值）：`combo_enum_field` 不接入 layout_probe，这里补一个测试记录点，
 /// 用于断言 3FUI Designer 的 200/300 宽与行序。
-fn settings_combo<T: Copy + PartialEq>(
+pub(crate) fn settings_combo<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &'static str,
     value: &mut T,
@@ -273,63 +277,6 @@ fn row_text(
     changed
 }
 
-/// 单行路径设置（带系统文件/文件夹选择器）。
-fn row_path(
-    ui: &mut egui::Ui,
-    label: &str,
-    param: &str,
-    tooltip: &str,
-    value: &mut String,
-    placeholder: &str,
-    mode: widgets::PathPickMode,
-) -> bool {
-    let mut changed = false;
-    widgets::labeled_row(
-        ui,
-        RowLabel::new(label).param(param).tooltip(tooltip),
-        |ui| {
-            changed = widgets::path_field(
-                ui,
-                ("settings-path", label),
-                value,
-                placeholder,
-                460.0,
-                mode,
-                label,
-            )
-            .changed();
-        },
-    );
-    changed
-}
-
-/// 3FUI `MTB_工作目录` 行（`Form_v6_设置_功能设定.Designer.vb:80-120`）：
-/// 工作目录输入框 Fill + 右侧「浏览」按钮，**没有左侧标签列**（标题由 HCL 在行上方给出）。
-fn row_path_fill(
-    ui: &mut egui::Ui,
-    title: &str,
-    value: &mut String,
-    placeholder: &str,
-    mode: widgets::PathPickMode,
-) -> bool {
-    let mut changed = false;
-    let response = settings_row(ui, |ui| {
-        let width = ui.available_width().max(200.0);
-        changed = widgets::path_field(
-            ui,
-            ("settings-path-fill", title),
-            value,
-            placeholder,
-            width,
-            mode,
-            title,
-        )
-        .changed();
-    });
-    response.on_hover_text(placeholder);
-    changed
-}
-
 /// 单行开关设置（本软件附加项）。
 fn row_switch(
     ui: &mut egui::Ui,
@@ -349,35 +296,64 @@ fn row_switch(
     changed
 }
 
-/// 百分比滑块（75% ~ 200% UI 缩放）。
-fn row_scale_slider(ui: &mut egui::Ui, value: &mut f32) -> bool {
+/// UI 缩放滑块提示文案（松开生效语义）。
+const UI_SCALE_TOOLTIP: &str = "0.75 ~ 2.0；松开滑块后立即生效并自动保存";
+
+/// 一帧内 UI 缩放滑块的结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ScaleSliderResult {
+    /// 设置值发生变化（拖动中也为 true；用于标脏/自动保存）。
+    changed: bool,
+    /// 应提交 UI 缩放（松开滑块，或键盘/数值编辑等非拖动变更）。
+    commit: bool,
+}
+
+/// 是否提交 UI 缩放：拖动/按住期间只更新设置值（百分比显示、脏标记/自动保存计时），
+/// 不调用 UI 缩放/窗口调整；松开滑块或键盘/数值编辑等非拖动变更才提交。
+fn scale_slider_commit(changed: bool, dragging: bool, drag_stopped: bool) -> bool {
+    (changed && !dragging) || drag_stopped
+}
+
+/// UI 缩放滑块本体（75% ~ 200%）；返回结果与响应（测试据此模拟拖动/松开）。
+fn scale_slider_widget(ui: &mut egui::Ui, value: &mut f32) -> (ScaleSliderResult, egui::Response) {
     let mut percent = f64::from(*value) * 100.0;
-    let mut changed = false;
+    let response = widgets::slider_field(ui, "settings-scale", &mut percent, 75.0..=200.0, "%");
+    let dragging = response.dragged() || response.is_pointer_button_down_on();
+    let result = ScaleSliderResult {
+        changed: response.changed(),
+        commit: scale_slider_commit(response.changed(), dragging, response.drag_stopped()),
+    };
+    if result.changed {
+        *value = (percent / 100.0) as f32;
+    }
+    (result, response.response)
+}
+
+/// UI 缩放行：标签 + 百分比滑块 + 松开生效提示。
+fn row_scale_slider(ui: &mut egui::Ui, value: &mut f32) -> ScaleSliderResult {
+    let mut result = ScaleSliderResult::default();
     widgets::labeled_row(
         ui,
         RowLabel::new("UI 缩放")
             .param("ui.scale")
-            .tooltip("0.75 ~ 2.0；修改立即生效并自动保存"),
+            .tooltip(UI_SCALE_TOOLTIP),
         |ui| {
-            changed = widgets::slider_field(ui, "settings-scale", &mut percent, 75.0..=200.0, "%")
-                .changed();
+            let (outcome, _) = scale_slider_widget(ui, value);
+            result = outcome;
         },
     );
-    if changed {
-        *value = (percent / 100.0) as f32;
-    }
-    changed
+    result
 }
 
 /// 3FUI 平铺分组：无卡片边框，内容直接铺在 20px 内边距的内容区（42 高行/200 标签列由
 /// `widgets::labeled_row` 保证）。分组标题由调用方用 `widgets::section_title` 绘制。
-fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     add_contents(ui);
     ui.add_space(8.0);
 }
 
 /// 3FUI 原文说明行（用于补充说明，不替代行标签）。
-fn setting_note(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn setting_note(ui: &mut egui::Ui, text: &str) {
     let theme = crate::theme::current(ui.ctx());
     widgets::wrapped_label(ui, text.to_owned(), theme.text_secondary, theme.font_small);
 }
@@ -404,11 +380,25 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>)
 
     let page = state.settings_page;
     let mut saved = false;
+    let mut save_now = false;
     egui::Frame::NONE
         .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
             widgets::page_scroll(ui, ("settings-content", page), |ui| {
                 let page_changed = match page {
+                    SettingsPage::FfmpegVersions => {
+                        let outcome =
+                            crate::pages::settings_ffmpeg_versions::render(state, ui, cmd_tx);
+                        changed |= outcome.changed;
+                        save_now |= outcome.save_requested;
+                        false
+                    }
+                    SettingsPage::QueueRecovery => {
+                        let outcome = crate::pages::settings_queue_recovery::render(state, ui);
+                        changed |= outcome.changed;
+                        save_now |= outcome.save_requested;
+                        false
+                    }
                     SettingsPage::Interface => render_interface(state, ui),
                     SettingsPage::Behavior => render_behavior(state, ui, cmd_tx),
                     SettingsPage::Schedule => render_schedule(state, ui),
@@ -424,6 +414,17 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>)
     // 脏标记与自动保存（在子页借用结束后处理）。
     let ctx = ui.ctx().clone();
     let dirty_id = egui::Id::unique(DIRTY_KEY);
+    if save_now && !saved {
+        // 版本管理操作（添加/移除/分配/重置/排序）：立即保存设置并下发队列热重载。
+        if page == SettingsPage::QueueRecovery {
+            // 自恢复开关即时生效：先下发运行时开关（即使随后写 Settings.json 失败，
+            // 内存/运行时开关也已生效），再立即保存设置。
+            let _ = cmd_tx.send(UiCommand::ApplyQueueSelfRecovery);
+        }
+        let anchor = state.settings_save_anchor;
+        request_save(state, &ctx, cmd_tx, anchor);
+        saved = true;
+    }
     if saved {
         ctx.data_mut(|data| data.remove_temp::<f64>(dirty_id));
         return;
@@ -513,17 +514,6 @@ fn sanitize_custom_encoders(state: &mut AppState) {
         }
         true
     });
-}
-
-/// 「恢复自动探测」：只清空 ffmpeg/ffprobe/ffplay 并返回是否有变化；工作目录保持不变。
-///
-/// 3FUI 把进程路径与工作目录作为两个独立设置，合并按钮不应连带清空工作目录。
-fn restore_auto_detect_paths(paths: &mut ffmpegfreeui_rs_core::settings::PathSettings) -> bool {
-    if paths.program_paths_are_empty() {
-        return false;
-    }
-    paths.reset_program_paths();
-    true
 }
 
 /// 校验 + 清理 + 应用主题 + 请求应用层保存。
@@ -659,9 +649,10 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
     // 其中「窗口圆角」因核心设置模型没有字段而无法在本任务实现，见 D-）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "窗口与缩放");
-        let scale_changed = row_scale_slider(ui, &mut state.settings.ui.scale);
-        changed |= scale_changed;
-        live_changed |= scale_changed;
+        let scale_result = row_scale_slider(ui, &mut state.settings.ui.scale);
+        // 拖动中只标脏（自动保存计时），不触发即时缩放/窗口调整；松开或非拖动变更才提交。
+        changed |= scale_result.changed;
+        live_changed |= scale_result.commit;
 
         let animations = row_switch(
             ui,
@@ -761,33 +752,16 @@ fn render_interface(state: &mut AppState, ui: &mut egui::Ui) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 功能设定（ffmpeg 路径 + 能力探测状态）
+// 功能设定（行为选项 + Primary 能力探测状态）
 // ---------------------------------------------------------------------------
 
-fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) -> bool {
+fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) -> bool {
     let mut changed = false;
 
-    // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：
-    // 设置工作目录（HCL y20 + Panel2 y41：输入 Fill + 浏览）→ 11 个行为下拉
+    // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：11 个行为下拉
     // （y93/135/177/219/261/303/345/387/429/471/513，combo x=0 + HCL 说明 x=200）。
-    // 本软件的 ffmpeg 路径/能力探测/关闭行为为附加分组，放在 3FUI 行之后(D-)。
-    flat_group(ui, |ui| {
-        widgets::section_title(ui, "设置工作目录");
-        changed |= row_path_fill(
-            ui,
-            "工作目录",
-            &mut state.settings.paths.work_dir,
-            "工作目录，将文件或文件夹拖至此来直接获取位置",
-            widgets::PathPickMode::Folder,
-        );
-        // 留空表示子进程不指定 WorkingDirectory（继承程序当前目录），
-        // 不是输入文件所在目录；3FUI 的水印只提示可拖放，这里补一行常驻语义说明。
-        setting_note(
-            ui,
-            "留空 = 不指定工作目录（子进程继承程序当前目录），不是输入文件所在目录。",
-        );
-    });
-
+    // v0.11.0 已移除“设置工作目录”（子进程继承应用当前目录）与旧手动路径设置；
+    // 本软件的 ffmpeg 能力探测/关闭行为为附加分组，放在 3FUI 行之后。
     flat_group(ui, |ui| {
         // 3FUI 的 11 行是相邻的 42 高 ModernPanel（y 间隔 42），不额外留行间距。
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -893,64 +867,13 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCo
         );
     });
 
-    // 本软件附加：ffmpeg 可执行文件路径（3FUI 设置在安装/环境层面，功能设定页无此分组）。
-    flat_group(ui, |ui| {
-        widgets::section_title(ui, "ffmpeg 可执行文件");
-        changed |= row_path(
-            ui,
-            "ffmpeg 路径",
-            "paths.ffmpeg",
-            "留空：程序目录 → PATH → 常见系统路径自动探测",
-            &mut state.settings.paths.ffmpeg,
-            "留空 = 自动探测（如 /usr/bin/ffmpeg）",
-            widgets::PathPickMode::File,
-        );
-        changed |= row_path(
-            ui,
-            "ffprobe 路径",
-            "paths.ffprobe",
-            "留空：取 ffmpeg 同目录/自动探测",
-            &mut state.settings.paths.ffprobe,
-            "留空 = 自动探测",
-            widgets::PathPickMode::File,
-        );
-        changed |= row_path(
-            ui,
-            "ffplay 路径",
-            "paths.ffplay",
-            "留空：自动探测；缺失仅影响调试播放器",
-            &mut state.settings.paths.ffplay,
-            "留空 = 自动探测",
-            widgets::PathPickMode::File,
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let reprobe = widgets::secondary_button(ui, "重新探测 ffmpeg");
-            if reprobe.clicked() {
-                state.info_at(reprobe.rect, "正在重新探测 ffmpeg 能力…");
-                let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
-            }
-            if widgets::secondary_button(ui, "恢复自动探测").clicked() {
-                // 只清 ffmpeg/ffprobe/ffplay，保留工作目录（3FUI 是独立设置项）。
-                if restore_auto_detect_paths(&mut state.settings.paths) {
-                    let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
-                    changed = true;
-                }
-            }
-            if state.capabilities_probing {
-                ui.add(egui::Spinner::new().size(14.0));
-                ui.label(
-                    egui::RichText::new("正在后台探测…")
-                        .size(state.theme.font_small)
-                        .color(state.theme.text_secondary),
-                );
-            }
-        });
-    });
-
     // 诊断信息放最后（本软件附加；3FUI 功能设定页没有能力探测区）。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "ffmpeg 能力探测");
+        setting_note(
+            ui,
+            "当前使用「主要编码任务」功能解析的 FFmpeg；路径与多版本分配请在「FFmpeg 版本管理」中设置。",
+        );
         render_capabilities(state, ui);
     });
 
@@ -1287,7 +1210,8 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
         ui.add_space(4.0);
         let mut remove_index: Option<usize> = None;
         let count = state.settings.custom_video_encoders.len();
-        egui::ScrollArea::vertical()
+        let list_row_height = state.theme.row_height;
+        let encoder_scroll = egui::ScrollArea::vertical()
             .id_salt("custom-encoders-scroll")
             .max_height(CUSTOM_ENCODER_LIST_MAX_HEIGHT)
             .auto_shrink([false, true])
@@ -1379,6 +1303,12 @@ fn render_custom_encoders(state: &mut AppState, ui: &mut egui::Ui) -> bool {
                     ui.add_space(6.0);
                 }
             });
+        crate::wheel::record_scroll_target(
+            ui,
+            &encoder_scroll,
+            crate::wheel::TargetKind::Rows,
+            list_row_height,
+        );
         if let Some(index) = remove_index {
             state.settings.custom_video_encoders.remove(index);
             changed = true;
@@ -1537,6 +1467,201 @@ mod tests {
     }
 
     #[test]
+    fn settings_page_queue_recovery_id_and_warning() {
+        // 页面 id/标题/导航顺序与页面内容（标题/说明/下拉两项/SSD 代价/恢复限制/强警示）。
+        assert_eq!(SettingsPage::QueueRecovery.id(), "queue-recovery");
+        assert_eq!(SettingsPage::QueueRecovery.title(), "编码队列自恢复");
+        let nav_pages: Vec<SettingsPage> = crate::state::SETTINGS_NAV
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::state::NavEntry::Page(page) => Some(*page),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            nav_pages,
+            vec![
+                SettingsPage::FfmpegVersions,
+                SettingsPage::QueueRecovery,
+                SettingsPage::Interface,
+                SettingsPage::Schedule,
+                SettingsPage::Behavior,
+                SettingsPage::Advanced,
+            ],
+            "导航位于 FFmpeg 版本管理之后、界面显示之前"
+        );
+
+        let (state, texts) = render_settings_texts(SettingsPage::QueueRecovery, |_| {});
+        assert!(state.settings.queue.self_recovery_enabled, "默认选中启用");
+        for needle in [
+            "编码队列自恢复机制",
+            "启用（强烈推荐）",
+            "固态硬盘",
+            "每秒写入量",
+            "旧任务",
+            "已停止",
+            "任务日志",
+            "断点续跑",
+            "强烈不推荐关闭",
+            "删除已有的队列恢复缓存",
+            "当前内存队列仍会保留",
+            "重新开启时会从当前内存队列重建缓存",
+        ] {
+            assert_has_text(&texts, needle);
+        }
+
+        // 下拉两项文本与顺序（直接检查页面选项常量，避免弹出层依赖）。
+        let labels: Vec<&str> = crate::pages::settings_queue_recovery::QUEUE_RECOVERY_OPTIONS
+            .iter()
+            .map(|(_, label)| *label)
+            .collect();
+        assert_eq!(labels, ["启用（强烈推荐）", "禁用（强烈警告）"]);
+
+        // 关闭状态选中项为“禁用（强烈警告）”。
+        let (_, disabled_texts) = render_settings_texts(SettingsPage::QueueRecovery, |state| {
+            state.settings.queue.self_recovery_enabled = false;
+        });
+        assert_has_text(&disabled_texts, "禁用（强烈警告）");
+        assert!(
+            !disabled_texts.iter().any(|text| text == "启用（强烈推荐）"),
+            "关闭状态不应显示启用选项：{disabled_texts:#?}"
+        );
+
+        // 版式顺序：标题 → 下拉 → 代价说明 → 恢复限制 → 强警示。
+        let positions = render_settings_positions(SettingsPage::QueueRecovery, |_| {});
+        let y = |needle: &str| {
+            positions
+                .iter()
+                .find(|(text, _)| text.contains(needle))
+                .map(|(_, y)| *y)
+                .unwrap_or_else(|| panic!("设置页缺少文案「{needle}」：{positions:#?}"))
+        };
+        let heading = y("编码队列自恢复机制");
+        let combo = y("启用（强烈推荐）");
+        let cost = y("固态硬盘");
+        let limits = y("旧任务");
+        let warning = y("强烈不推荐关闭");
+        assert!(
+            heading < combo && combo < cost && cost < limits && limits < warning,
+            "编码队列自恢复页顺序应为 标题→下拉→代价→限制→强警示：\
+             heading={heading} combo={combo} cost={cost} limits={limits} warning={warning}"
+        );
+    }
+
+    #[test]
+    fn settings_queue_recovery_change_requests_immediate_save() {
+        use crate::state::Page;
+
+        fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let mut state = test_state("queue-recovery-save");
+        state.page = Page::Settings;
+        state.settings_page = SettingsPage::QueueRecovery;
+        let ctx = egui::Context::default();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let run = |events: Vec<egui::Event>, state: &mut AppState| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                show(state, ui, &cmd_tx);
+            });
+            let rects = collect_text_rects(&output);
+            output.textures_delta.clear();
+            rects
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let rects = run(Vec::new(), &mut state);
+        let combo = rects
+            .iter()
+            .find(|(text, _)| text == "启用（强烈推荐）")
+            .map(|(_, rect)| *rect)
+            .expect("应渲染当前选中项「启用（强烈推荐）」");
+        let point = combo.center();
+        let _ = run(
+            vec![
+                egui::Event::PointerMoved(point),
+                press(point, true),
+                press(point, false),
+            ],
+            &mut state,
+        );
+        let rects = run(Vec::new(), &mut state);
+        let disabled = rects
+            .iter()
+            .find(|(text, _)| text == "禁用（强烈警告）")
+            .map(|(_, rect)| *rect)
+            .expect("打开下拉应显示「禁用（强烈警告）」选项");
+        let item_point = disabled.center();
+        let _ = run(
+            vec![
+                egui::Event::PointerMoved(item_point),
+                press(item_point, true),
+            ],
+            &mut state,
+        );
+        let _ = run(
+            vec![
+                egui::Event::PointerMoved(item_point),
+                press(item_point, false),
+            ],
+            &mut state,
+        );
+
+        assert!(
+            !state.settings.queue.self_recovery_enabled,
+            "选择“禁用（强烈警告）”后应立即写入内存设置"
+        );
+        let mut saw_save = false;
+        let mut saw_apply = false;
+        while let Ok(command) = cmd_rx.try_recv() {
+            if matches!(command, UiCommand::SaveSettings) {
+                saw_save = true;
+            }
+            if matches!(command, UiCommand::ApplyQueueSelfRecovery) {
+                saw_apply = true;
+            }
+        }
+        assert!(
+            saw_save,
+            "自恢复选项改变必须立即请求保存设置（不等待 1.2s 静默期）"
+        );
+        assert!(
+            saw_apply,
+            "自恢复选项改变必须先下发运行时开关（写盘失败时运行时开关也已生效）"
+        );
+    }
+
+    #[test]
     fn settings_subnav_is_flush_left_and_content_keeps_20px_gap() {
         fn text_x(output: &egui::FullOutput, label: &str) -> Option<f32> {
             fn walk(shape: &egui::Shape, label: &str, out: &mut Option<f32>) {
@@ -1647,11 +1772,10 @@ mod tests {
     }
 
     #[test]
-    fn behavior_settings_follow_3fui_designer_y_order_and_close_note_is_factual() {
-        // 3FUI `Form_v6_设置_功能设定.Designer.vb` 的 Panel y 坐标：
-        // 工作目录 41 → 系统状态 93 → 提示音 135 → 自动开始 177 → 自动重置 219
-        // → 名称混淆 261 → 独立参数面板 303 → 失败删除 345 → 最新日志 387 → 日志保留 429
-        // → 性能计数器 471。本软件的进度日志（对应 3FUI 6.6.2 追加项）插在日志保留之后。
+    fn settings_behavior_layout_matches_new_row_order() {
+        // v0.11.0 移除“设置工作目录”行后，3FUI 行为区从「有任务时系统要保持什么状态」开始：
+        // 系统状态 → 提示音 → 自动开始 → 自动重置 → 名称混淆 → 独立参数面板 → 失败删除
+        // → 最新日志 → 日志保留 → 进度日志（6.6.2 追加）→ 性能计数器 → 能力探测 → 关闭行为。
         let positions = render_settings_positions(SettingsPage::Behavior, |_| {});
         let y = |needle: &str| {
             positions
@@ -1660,7 +1784,6 @@ mod tests {
                 .map(|(_, y)| *y)
                 .unwrap_or_else(|| panic!("设置页缺少文案「{needle}」：{positions:#?}"))
         };
-        let work_dir = y("设置工作目录");
         let system_state = y("有任务时系统要保持什么状态");
         let sound = y("是否启用提示音");
         let auto_start = y("是否自动开始任务");
@@ -1672,10 +1795,10 @@ mod tests {
         let log_keep = y("编码队列任务日志保留行数");
         let progress_keep = y("每个编码任务的进度日志保留条数");
         let log_perf = y("编码队列任务日志窗口底部显示当前任务性能计数器");
+        let capabilities = y("ffmpeg 能力探测");
         let close_note = y("关闭行为");
         assert!(
-            work_dir < system_state
-                && system_state < sound
+            system_state < sound
                 && sound < auto_start
                 && auto_start < reset_panel
                 && reset_panel < task_name
@@ -1685,12 +1808,14 @@ mod tests {
                 && latest_log < log_keep
                 && log_keep < progress_keep
                 && progress_keep < log_perf
-                && log_perf < close_note,
-            "行为设置必须按 3FUI Designer y 序（工作目录→系统状态→提示音→自动开始→重置→\
-             名称→独立面板→失败删除→日志→关闭说明）：work_dir={work_dir}, system={system_state}, \
+                && log_perf < capabilities
+                && capabilities < close_note,
+            "行为设置行序应为 系统状态→提示音→自动开始→重置→名称→独立面板→失败删除→\
+             日志→进度日志→性能计数器→能力探测→关闭说明：system={system_state}, \
              sound={sound}, auto={auto_start}, reset={reset_panel}, name={task_name}, \
              standalone={standalone}, failed={failed_delete}, latest={latest_log}, \
-             keep={log_keep}, progress={progress_keep}, perf={log_perf}, close={close_note}"
+             keep={log_keep}, progress={progress_keep}, perf={log_perf}, \
+             capabilities={capabilities}, close={close_note}"
         );
 
         // 3FUI 只有 Yes/No 确认退出（`功能/其他初始化.vb:166-179`），
@@ -2026,22 +2151,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_auto_detect_paths_keeps_work_dir() {
-        // 「恢复自动探测」只清三个进程路径，不得连带清空工作目录。
-        let mut paths = ffmpegfreeui_rs_core::settings::PathSettings {
-            ffmpeg: "/opt/ffmpeg/ffmpeg".to_owned(),
-            ffprobe: "/opt/ffmpeg/ffprobe".to_owned(),
-            ffplay: "/opt/ffmpeg/ffplay".to_owned(),
-            work_dir: "/data/work".to_owned(),
-        };
-        assert!(restore_auto_detect_paths(&mut paths));
-        assert!(paths.ffmpeg.is_empty() && paths.ffprobe.is_empty() && paths.ffplay.is_empty());
-        assert_eq!(paths.work_dir, "/data/work", "工作目录应保留");
-        // 已是自动探测状态时不产生“变更”，避免无意义的重探测/自动保存。
-        assert!(!restore_auto_detect_paths(&mut paths));
-    }
-
-    #[test]
     fn settings_footer_has_no_selfmade_autosave_status_chip() {
         // 自动保存保留，但不再显示自造的“有未保存改动/已保存”状态 chip。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
@@ -2056,20 +2165,6 @@ mod tests {
             "设置页不应出现自造「已保存」chip：{texts:#?}"
         );
         assert_has_text(&texts, "立即保存");
-    }
-
-    #[test]
-    fn work_dir_copy_matches_3fui_inherit_cwd_semantics() {
-        // 3FUI 工作目录是子进程 WorkingDirectory；留空 = 不指定（继承程序当前目录），
-        // 不是“输入文件所在目录”。
-        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
-        assert_has_text(&texts, "留空 = 不指定工作目录");
-        for wrong in ["留空使用输入文件目录", "留空 = 输入文件所在目录"] {
-            assert!(
-                !texts.iter().any(|text| text.contains(wrong)),
-                "工作目录文案不应再写「{wrong}」：{texts:#?}"
-            );
-        }
     }
 
     #[test]
@@ -2328,6 +2423,8 @@ mod tests {
         use std::collections::HashSet;
 
         for page in [
+            SettingsPage::FfmpegVersions,
+            SettingsPage::QueueRecovery,
             SettingsPage::Interface,
             SettingsPage::Schedule,
             SettingsPage::Behavior,
@@ -2453,5 +2550,294 @@ mod tests {
             other => panic!("意外命令：{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 无头运行一帧 UI 缩放滑块，返回本帧结果与控件矩形。
+    fn run_scale_slider(
+        ctx: &egui::Context,
+        value: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> (ScaleSliderResult, egui::Rect) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 200.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut result = ScaleSliderResult::default();
+        let mut rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let (outcome, response) = scale_slider_widget(ui, value);
+                result = outcome;
+                rect = response.rect;
+            });
+        });
+        output.textures_delta.clear();
+        (result, rect)
+    }
+
+    #[test]
+    fn slider_commits_on_release_not_drag() {
+        let ctx = egui::Context::default();
+        let mut value = 1.0_f32;
+        // 首帧确定滑块矩形。
+        let (idle, rect) = run_scale_slider(&ctx, &mut value, Vec::new());
+        assert!(!idle.changed && !idle.commit);
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+        let y = rect.center().y;
+        // 轨道在响应矩形左部（slider_width=200），取 60/160 两点。
+        let start = egui::pos2(rect.left() + 60.0, y);
+        let end = egui::pos2(rect.left() + 160.0, y);
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // 按下并开始拖动：只更新设置值（changed），不得提交缩放（commit=false）。
+        let (press, _) = run_scale_slider(
+            &ctx,
+            &mut value,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        assert!(
+            press.changed,
+            "按下/拖动应更新设置值（百分比显示/自动保存）"
+        );
+        assert!(!press.commit, "按住/拖动期间不得提交 UI 缩放");
+        let after_press = value;
+        assert!(
+            after_press > 1.0,
+            "在滑块中部偏右按下应增大设置值，实际 {after_press}"
+        );
+
+        // 继续拖动：仍只更新设置值，不提交缩放。
+        let (drag, _) = run_scale_slider(&ctx, &mut value, vec![egui::Event::PointerMoved(end)]);
+        assert!(drag.changed, "继续拖动应更新设置值");
+        assert!(!drag.commit, "拖动期间不得提交 UI 缩放");
+        let after_drag = value;
+        assert!(
+            after_drag > after_press,
+            "向右拖动应继续增大设置值：{after_press} -> {after_drag}"
+        );
+
+        // 松开：提交缩放（commit=true），值保持；此后 state.scale 才更新并由 app 协调窗口。
+        let (release, _) = run_scale_slider(&ctx, &mut value, vec![button(end, false)]);
+        assert!(release.commit, "松开滑块应提交 UI 缩放");
+        assert!(
+            (value - after_drag).abs() < f32::EPSILON,
+            "松开后设置值应保持"
+        );
+
+        // 非拖动变更（键盘/数值编辑）直接提交；拖动/按住期间即使值变化也不提交。
+        assert!(scale_slider_commit(true, false, false));
+        assert!(scale_slider_commit(false, false, true));
+        assert!(!scale_slider_commit(true, true, false));
+        assert!(!scale_slider_commit(false, true, false));
+        assert!(!scale_slider_commit(false, false, false));
+    }
+
+    #[test]
+    fn scale_slider_tooltip_states_release_to_apply() {
+        assert_eq!(UI_SCALE_TOOLTIP, "0.75 ~ 2.0；松开滑块后立即生效并自动保存");
+    }
+
+    #[test]
+    fn ffmpeg_versions_page_groups_columns_and_menu() {
+        use ffmpegfreeui_rs_core::ffmpeg::{FfmpegComponent, FfmpegFeature};
+        use ffmpegfreeui_rs_platform::ffmpeg_versions::{FfmpegVersionEntry, VersionGroup};
+
+        let entries = vec![
+            FfmpegVersionEntry {
+                folder: "/opt/current/ffmpeg".to_owned(),
+                group: VersionGroup::CurrentDir,
+                version: Some("9.0.0".to_owned()),
+                components: vec![
+                    FfmpegComponent::Ffmpeg,
+                    FfmpegComponent::Ffprobe,
+                    FfmpegComponent::Ffplay,
+                ],
+                shared: false,
+                available: true,
+            },
+            FfmpegVersionEntry {
+                folder: "/opt/custom/ffmpeg".to_owned(),
+                group: VersionGroup::Custom,
+                version: None,
+                components: vec![FfmpegComponent::Ffmpeg],
+                shared: true,
+                available: false,
+            },
+        ];
+        let (state, texts) = render_settings_texts(SettingsPage::FfmpegVersions, |state| {
+            state
+                .settings
+                .ffmpeg_versions
+                .add_custom_dir("/opt/custom/ffmpeg");
+            state
+                .settings
+                .ffmpeg_versions
+                .set_feature_dir(FfmpegFeature::PrimaryEncode, Some("/opt/current/ffmpeg"));
+            state
+                .settings
+                .ffmpeg_versions
+                .set_feature_dir(FfmpegFeature::Mux, Some("/opt/current/ffmpeg"));
+            state.ffmpeg_versions.entries = entries;
+        });
+        for expected in [
+            "FFmpeg 版本管理",
+            "可对不同的功能使用不同的 FFmpeg。选中一行后在右键菜单中选择功能。",
+            "添加新 FFmpeg",
+            "移除",
+            "重置功能",
+            "版本来源",
+            "包含组件",
+            "形式",
+            "所用功能",
+            "当前目录",
+            "自定义",
+            "9.0.0",
+            "/opt/current/ffmpeg",
+            "/opt/custom/ffmpeg",
+            "ffmpeg、ffprobe、ffplay",
+            "独立",
+            "共享 (Shared)",
+            "主要编码任务、混流",
+            "无法读取版本",
+        ] {
+            assert_has_text(&texts, expected);
+        }
+        // 环境变量组为空时不显示组标题；「未分配」是弱化占位而非回退功能。
+        assert!(!texts.iter().any(|text| text == "环境变量"));
+        assert!(texts.iter().any(|text| text == "未分配"));
+        // 右键菜单模型：8 个功能固定顺序；不可用条目禁用并带原因；已勾选但不可用仍可取消。
+        let invalid = state
+            .ffmpeg_versions
+            .entries
+            .iter()
+            .find(|entry| entry.folder == "/opt/custom/ffmpeg")
+            .expect("自定义条目");
+        let items = crate::pages::settings_ffmpeg_versions::feature_menu_items(
+            &state.settings.ffmpeg_versions,
+            invalid,
+        );
+        assert_eq!(items.len(), 8);
+        let titles: Vec<FfmpegFeature> = items.iter().map(|item| item.feature).collect();
+        assert_eq!(
+            titles,
+            vec![
+                FfmpegFeature::PrimaryEncode,
+                FfmpegFeature::MediaInfo,
+                FfmpegFeature::DebugPlayer,
+                FfmpegFeature::Concat,
+                FfmpegFeature::Mux,
+                FfmpegFeature::Extract,
+                FfmpegFeature::Quality,
+                FfmpegFeature::Bitrate,
+            ]
+        );
+        // 该目录只有 ffmpeg 且读不到版本：所有功能均未勾选且不可用 → 禁用并带原因。
+        for item in &items {
+            assert!(!item.enabled, "未勾选且不可用应禁用：{item:?}");
+            assert!(!item.checked);
+            let reason = item.disabled_reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("不可用") || reason.contains("缺少"),
+                "不可用菜单项应带原因：{item:?}"
+            );
+            assert!(item.label.contains(reason), "标签应追加原因：{item:?}");
+        }
+        // 已勾选但不可用仍可取消：临时把 Primary 绑到该不可用目录。
+        let mut settings = state.settings.ffmpeg_versions.clone();
+        settings.set_feature_dir(FfmpegFeature::PrimaryEncode, Some("/opt/custom/ffmpeg"));
+        let checked =
+            crate::pages::settings_ffmpeg_versions::feature_menu_items(&settings, invalid);
+        let primary = checked
+            .iter()
+            .find(|item| item.feature == FfmpegFeature::PrimaryEncode)
+            .expect("主要编码任务项");
+        assert!(
+            primary.checked && primary.enabled,
+            "已勾选不可用条目仍应允许取消分配"
+        );
+        assert!(primary.disabled_reason.is_none(), "已勾选项不追加原因");
+        assert!(
+            crate::pages::settings_ffmpeg_versions::toggle_feature_assignment(
+                &mut settings,
+                invalid,
+                FfmpegFeature::PrimaryEncode
+            )
+        );
+        assert!(
+            settings
+                .assigned_dir(FfmpegFeature::PrimaryEncode)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_work_dir_and_manual_path_ui_removed() {
+        // v0.11.0：工作目录与旧手动 ffmpeg/ffprobe/ffplay 路径设置必须从设置页移除，
+        // 改由「FFmpeg 版本管理」页按功能分配。
+        for page in [
+            SettingsPage::Interface,
+            SettingsPage::Schedule,
+            SettingsPage::Behavior,
+            SettingsPage::Advanced,
+        ] {
+            let (_, texts) = render_settings_texts(page, |_| {});
+            for removed in [
+                "设置工作目录",
+                "工作目录",
+                "ffmpeg 可执行文件",
+                "ffmpeg 路径",
+                "ffprobe 路径",
+                "ffplay 路径",
+                "恢复自动探测",
+                "留空 = 不指定工作目录",
+                "paths.ffmpeg",
+                "paths.ffprobe",
+                "paths.ffplay",
+                concat!("paths.", "work_dir"),
+            ] {
+                assert!(
+                    !texts.iter().any(|text| text.contains(removed)),
+                    "设置页「{}」不应再出现旧工作目录/手动路径 UI「{removed}」：{texts:#?}",
+                    page.title()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_capability_card_points_to_version_manager() {
+        use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths, FfmpegVersion};
+
+        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |state| {
+            state.capabilities_probing = false;
+            state.ffmpeg_paths = Some(FfmpegPaths {
+                ffmpeg: PathBuf::from("/opt/primary/ffmpeg"),
+                ffprobe: PathBuf::from("/opt/primary/ffprobe"),
+                ffplay: Some(PathBuf::from("/opt/primary/ffplay")),
+            });
+            state.capabilities = Some(FfmpegCapabilities {
+                version: FfmpegVersion::new(9, 0, 0),
+                raw_version: "ffmpeg version 9.0.0".to_owned(),
+                encoders: Default::default(),
+                filters: Default::default(),
+                hwaccels: Default::default(),
+                formats: Default::default(),
+                probed_at: 1,
+                executable: PathBuf::from("/opt/primary/ffmpeg"),
+            });
+        });
+        assert_has_text(&texts, "/opt/primary/ffmpeg");
+        assert_has_text(&texts, "/opt/primary/ffprobe");
+        assert_has_text(&texts, "当前使用「主要编码任务」功能解析的 FFmpeg");
+        assert_has_text(&texts, "FFmpeg 版本管理");
     }
 }

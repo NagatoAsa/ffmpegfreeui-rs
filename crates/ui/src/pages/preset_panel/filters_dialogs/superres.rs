@@ -305,7 +305,7 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
         let mut double_clicked: Option<usize> = None;
         let mut reorder: Option<(usize, usize)> = None;
         record_marker("list", "滤镜叠加策略列表");
-        egui::ScrollArea::vertical()
+        let strategy_scroll = egui::ScrollArea::vertical()
             .id_salt("dialog-superres-strategy-list")
             .max_height(109.0) // Designer `MLB_超分滤镜叠加策略列表` 644×109。
             .auto_shrink([false, true])
@@ -366,6 +366,12 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
                     }
                 }
             });
+        crate::wheel::record_scroll_target(
+            ui,
+            &strategy_scroll,
+            crate::wheel::TargetKind::Page,
+            0.0,
+        );
 
         if let Some(index) = clicked {
             selected = Some(index);

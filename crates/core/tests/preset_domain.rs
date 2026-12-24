@@ -52,12 +52,33 @@ fn fixtures_import_export_roundtrip_via_public_api() {
 
 #[test]
 fn preset_field_keys_cover_all_3fui_fields() {
-    assert_eq!(PRESET_FIELD_KEYS.len(), 189, "3FUI 预设根属性共 189 个");
+    assert_eq!(
+        PRESET_FIELD_KEYS.len(),
+        191,
+        "3FUI 预设根属性共 191 个（新增两分段字段）"
+    );
+    let minutes_index = PRESET_FIELD_KEYS
+        .iter()
+        .position(|key| *key == "视频参数_分段分钟")
+        .expect("缺少视频参数_分段分钟");
+    let min_minutes_index = PRESET_FIELD_KEYS
+        .iter()
+        .position(|key| *key == "视频参数_分段最低分钟")
+        .expect("缺少视频参数_分段最低分钟");
+    let encoder_type_index = PRESET_FIELD_KEYS
+        .iter()
+        .position(|key| *key == "视频参数_编码器_类型")
+        .expect("缺少视频参数_编码器_类型");
+    assert_eq!(
+        (minutes_index, min_minutes_index),
+        (encoder_type_index - 2, encoder_type_index - 1),
+        "两分段字段应紧邻编码器类型之前（按 VB 声明顺序）"
+    );
     let preset = PresetV6::default();
     let value = serde_json::to_value(&preset).expect("序列化默认预设");
     let object = value.as_object().expect("预设根是 JSON 对象");
-    // 187 = 189 - 2 个 JsonIgnore 运行时字段
-    assert_eq!(object.len(), 187);
+    // 189 = 191 - 2 个 JsonIgnore 运行时字段
+    assert_eq!(object.len(), 189);
     for key in PRESET_FIELD_KEYS {
         let persisted = key != "额外保存输出位置" && key != "运行时使用输出位置";
         assert_eq!(object.contains_key(key), persisted, "字段 {key}");
@@ -67,6 +88,46 @@ fn preset_field_keys_cover_all_3fui_fields() {
             .expect("紧凑 JSON")
             .contains("运行时使用输出位置")
     );
+    assert_eq!(object.get("视频参数_分段分钟"), Some(&serde_json::json!(0)));
+    assert_eq!(
+        object.get("视频参数_分段最低分钟"),
+        Some(&serde_json::json!(0))
+    );
+    assert_eq!(object.get("预设文件版本"), Some(&serde_json::json!(6)));
+}
+
+#[test]
+fn segment_fields_are_optional_and_illegal_values_survive_roundtrip() {
+    // 旧预设缺少两个分段字段 → 0 / 关闭，且不改变版本号。
+    let legacy =
+        PresetIo::from_str_3fui(r#"{"预设备注":"旧预设","视频参数_编码器_具体编码":"libx264"}"#)
+            .expect("旧预设应能导入");
+    assert_eq!(legacy.video_segment_minutes, 0);
+    assert_eq!(legacy.video_segment_min_minutes, 0);
+    assert_eq!(legacy.preset_file_version, 6);
+
+    // null 归一为 0。
+    let nulls =
+        PresetIo::from_str_3fui(r#"{"视频参数_分段分钟":null,"视频参数_分段最低分钟":null}"#)
+            .expect("null 归一");
+    assert_eq!(nulls.video_segment_minutes, 0);
+    assert_eq!(nulls.video_segment_min_minutes, 0);
+
+    // 非法数值（负/4/15）保留，导出后仍写出；normalize 不改值。
+    let invalid = PresetIo::from_str_3fui(
+        r#"{"视频参数_分段分钟":4,"视频参数_分段最低分钟":15,"未来字段":"保留"}"#,
+    )
+    .expect("非法数值保留");
+    assert_eq!(invalid.video_segment_minutes, 4);
+    assert_eq!(invalid.video_segment_min_minutes, 15);
+    let exported = PresetIo::to_json_pretty(&invalid);
+    assert!(exported.contains("\"视频参数_分段分钟\": 4"));
+    assert!(exported.contains("\"视频参数_分段最低分钟\": 15"));
+    assert!(exported.contains("\"未来字段\": \"保留\""));
+    let back = PresetIo::from_str_3fui(&exported).expect("导出后再导入");
+    assert_eq!(back.video_segment_minutes, 4);
+    assert_eq!(back.video_segment_min_minutes, 15);
+    assert_eq!(back.extra.get("未来字段"), Some(&serde_json::json!("保留")));
 }
 
 #[test]
@@ -94,6 +155,14 @@ fn builtin_presets_are_twelve_and_normalized() {
     for (name, preset) in &presets {
         assert!(!preset.preset_note.trim().is_empty(), "{name} 缺少备注");
         assert_eq!(preset.preset_file_version, 6, "{name} 预设版本应为 6");
+        assert_eq!(
+            (
+                preset.video_segment_minutes,
+                preset.video_segment_min_minutes
+            ),
+            (0, 0),
+            "{name} 内置预设不得启用分段编码"
+        );
     }
     // 内置预设可完整导出为 3FUI JSON 再导入
     for (_name, preset) in &presets {

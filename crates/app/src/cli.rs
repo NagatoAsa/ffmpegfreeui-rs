@@ -2,8 +2,8 @@
 //!
 //! 解析分两层：
 //! 1. [`Cli::parse`]：识别 ffmpegfreeui-rs 自有选项（`--data-dir`/`--screenshot`/`--page`/
-//!    `--self-test`/`--ffmpeg`/`--ffprobe`/`--ffplay`/`--help`/`--version`），其余参数原样收进
-//!    [`Cli::startup_args`]；
+//!    `--self-test`/`--help`/`--version`），其余参数原样收进 [`Cli::startup_args`]；
+//!    v0.11.0 已移除 `--ffmpeg`/`--ffprobe`/`--ffplay`（路径由「设置 → FFmpeg 版本管理」按功能分配）；
 //! 2. [`parse_startup_args`]：把 3FUI 兼容启动参数翻译成 [`StartupArgs`]
 //!    （`-i`、`--preset-file`、`-ffmpeg`、`-test`、`fullscreen`、剪辑入出点）。
 //!
@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 
 use ffmpegfreeui_rs_core::preset::EditMethod;
 use ffmpegfreeui_rs_core::{PRODUCT_NAME, VERSION};
-use ffmpegfreeui_rs_ui::FfmpegPathOverrides;
 
 /// 解析后的命令行参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,12 +34,6 @@ pub struct Cli {
     self_test_without_value: bool,
     /// `--page`：启动时打开的页面 id。
     pub page: Option<String>,
-    /// `--ffmpeg`：显式指定 ffmpeg 可执行文件。
-    pub ffmpeg: Option<PathBuf>,
-    /// `--ffprobe`：显式指定 ffprobe 可执行文件。
-    pub ffprobe: Option<PathBuf>,
-    /// `--ffplay`：显式指定 ffplay 可执行文件。
-    pub ffplay: Option<PathBuf>,
     /// 未识别的启动参数（保持原顺序，供 3FUI 兼容启动参数解析）。
     pub startup_args: Vec<String>,
     /// `--help` / `-h`：打印中文帮助后退出。
@@ -89,21 +82,6 @@ impl Cli {
                         cli.page = Some(value.to_string_lossy().into_owned());
                     }
                 }
-                "--ffmpeg" => {
-                    if let Some(value) = take_value(&mut args, inline_value) {
-                        cli.ffmpeg = Some(PathBuf::from(value));
-                    }
-                }
-                "--ffprobe" => {
-                    if let Some(value) = take_value(&mut args, inline_value) {
-                        cli.ffprobe = Some(PathBuf::from(value));
-                    }
-                }
-                "--ffplay" => {
-                    if let Some(value) = take_value(&mut args, inline_value) {
-                        cli.ffplay = Some(PathBuf::from(value));
-                    }
-                }
                 "--help" | "-h" => cli.help = true,
                 "--version" | "-V" => cli.version = true,
                 // 未知参数（含单个短横线的 3FUI 启动参数）原样保留。
@@ -144,56 +122,6 @@ impl Cli {
             );
         }
         Ok(Some(directory))
-    }
-
-    /// 解析会话级 ffmpeg 路径覆盖(`--ffmpeg` / `--ffprobe` / `--ffplay`)。
-    ///
-    /// 语义：
-    /// - 覆盖只作用于**本次运行**（不写回 `Settings.json`），覆盖优先于设置路径；
-    /// - 未提供的参数保持设置原值（返回 `None`）；
-    /// - 显式覆盖必须指向存在且可执行的文件：非法路径返回中文错误，调用方应启动即失败。
-    ///   这样显式 `--ffmpeg` 不会被静默忽略而实际运行另一份 ffmpeg。
-    pub fn ffmpeg_path_overrides(&self) -> Result<FfmpegPathOverrides, String> {
-        Ok(FfmpegPathOverrides::new(
-            validate_override_path("--ffmpeg", self.ffmpeg.as_deref())?,
-            validate_override_path("--ffprobe", self.ffprobe.as_deref())?,
-            validate_override_path("--ffplay", self.ffplay.as_deref())?,
-        ))
-    }
-}
-
-/// 校验一条 CLI 路径覆盖：未提供返回 `Ok(None)`；要求文件存在且可执行。
-///
-/// 判定语义与 `platform::ffmpeg` 的显式路径解析一致（Unix 要求可执行位；其它平台要求是文件）。
-fn validate_override_path(flag: &str, path: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    if is_executable_file(path) {
-        Ok(Some(path.to_path_buf()))
-    } else {
-        Err(format!(
-            "{flag} 指定的路径不存在或不可执行：{}（会话级覆盖需要可执行文件；\
-             不传该参数时按设置/PATH 自动探测）",
-            path.display()
-        ))
-    }
-}
-
-/// 是否为可执行文件（与 `platform::ffmpeg` 的显式路径判定保持一致；该函数未对外公开）。
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    // 非 Unix：Windows 的「可执行」由扩展名/PE 决定，此处只要求是普通文件。
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
     }
 }
 
@@ -616,13 +544,9 @@ fn help_text() -> String {
     out.push('\n');
     out.push_str("  --page <页面id>      启动时打开的页面，例如 start / queue / prepare");
     out.push('\n');
-    out.push_str("  --ffmpeg <路径>      显式指定 ffmpeg（仅本次运行，优先于设置路径）");
-    out.push('\n');
-    out.push_str("  --ffprobe <路径>     显式指定 ffprobe（仅本次运行，优先于设置路径）");
-    out.push('\n');
-    out.push_str("  --ffplay <路径>      显式指定 ffplay（仅本次运行，优先于设置路径）");
-    out.push('\n');
-    out.push_str("                       三个路径覆盖都只作用于本次运行，不写入设置文件");
+    out.push_str(
+        "  （FFmpeg 版本路径请在「设置 → FFmpeg 版本管理」中按功能分配，不再通过命令行覆盖）",
+    );
     out.push('\n');
     out.push_str("  -h, --help           显示本帮助并退出");
     out.push('\n');
@@ -701,11 +625,6 @@ mod tests {
             "--screenshot=/tmp/a.png",
             "--page",
             "queue",
-            "--ffmpeg",
-            "/usr/bin/ffmpeg",
-            "--ffprobe=/usr/bin/ffprobe",
-            "--ffplay",
-            "/usr/bin/ffplay",
         ]);
         assert_eq!(
             cli.data_dir,
@@ -713,10 +632,37 @@ mod tests {
         );
         assert_eq!(cli.screenshot, Some(PathBuf::from("/tmp/a.png")));
         assert_eq!(cli.page.as_deref(), Some("queue"));
-        assert_eq!(cli.ffmpeg, Some(PathBuf::from("/usr/bin/ffmpeg")));
-        assert_eq!(cli.ffprobe, Some(PathBuf::from("/usr/bin/ffprobe")));
-        assert_eq!(cli.ffplay, Some(PathBuf::from("/usr/bin/ffplay")));
         assert!(cli.startup_args.is_empty());
+    }
+
+    /// v0.11.0：CLI `--ffmpeg/--ffprobe/--ffplay` 路径覆盖已移除；
+    /// 双短横线形式不再被解析为选项，也不会产生任何会话路径覆盖。
+    #[test]
+    fn path_override_flags_are_no_longer_cli_options() {
+        let cli = parse(&[
+            "--ffmpeg",
+            "/usr/bin/ffmpeg",
+            "--ffprobe=/usr/bin/ffprobe",
+            "--ffplay",
+            "/usr/bin/ffplay",
+        ]);
+        assert_eq!(
+            cli.startup_args,
+            vec![
+                "--ffmpeg".to_string(),
+                "/usr/bin/ffmpeg".to_string(),
+                "--ffprobe=/usr/bin/ffprobe".to_string(),
+                "--ffplay".to_string(),
+                "/usr/bin/ffplay".to_string(),
+            ],
+            "旧路径覆盖选项按未知启动参数原样保留，不再被 CLI 选项解析消费"
+        );
+        assert!(cli.page.is_none());
+        assert!(!cli.help);
+        assert!(!cli.version);
+        // 启动参数解析也不会把它们变成任务/面板补丁。
+        let startup = parse_startup_args(&cli.startup_args);
+        assert!(startup.is_empty(), "未知参数不应产生启动请求：{startup:?}");
     }
 
     #[test]
@@ -829,16 +775,14 @@ mod tests {
             );
         }
         // 通用/独立参数保持不变。
-        for flag in [
-            "-i",
-            "-ffmpeg",
-            "-test",
-            "fullscreen",
-            "--ffmpeg",
-            "--ffprobe",
-            "--ffplay",
-        ] {
+        for flag in ["-i", "-ffmpeg", "-test", "fullscreen"] {
             assert!(help.contains(flag), "帮助应保留通用参数 {flag}");
+        }
+        for removed in ["--ffmpeg", "--ffprobe", "--ffplay"] {
+            assert!(
+                !help.contains(removed),
+                "帮助不应再列出已移除的路径覆盖选项 {removed}：\n{help}"
+            );
         }
     }
 
@@ -1130,9 +1074,32 @@ mod tests {
         assert!(summary.contains("出点=10"));
     }
 
-    /// 帮助不再包含已移除的 UDP 开关，并说明路径覆盖是会话级。
+    /// v0.11.0：CLI `--ffmpeg/--ffprobe/--ffplay` 移除在帮助与 verify-cli 中的验收。
     #[test]
-    fn help_text_drops_udp_and_describes_session_path_overrides() {
+    fn cli_path_overrides_removed_help_and_verify() {
+        let help = help_text();
+        for flag in ["--ffmpeg", "--ffprobe", "--ffplay"] {
+            assert!(
+                !help.contains(flag),
+                "帮助不应列出已移除选项 {flag}：\n{help}"
+            );
+        }
+        assert!(help.contains("-ffmpeg <参数...>"));
+        assert!(help.contains("FFmpeg 版本管理"));
+        let verify = include_str!("../../../scripts/verify-cli.sh");
+        assert!(
+            verify.contains("已移除的 --ffmpeg/--ffprobe/--ffplay 参数被忽略且启动成功"),
+            "verify-cli 应验证已移除的路径覆盖参数被忽略"
+        );
+        assert!(
+            !verify.contains("非法 --ffmpeg 路径应启动失败"),
+            "verify-cli 不应再包含旧 CLI 路径覆盖失败用例"
+        );
+    }
+
+    /// 帮助不再包含已移除的 UDP 开关与 CLI 路径覆盖；`-ffmpeg` 启动参数保留。
+    #[test]
+    fn help_text_drops_udp_and_path_override_options() {
         let help = help_text();
         assert!(help.contains("启动参数:"), "帮助应保留启动参数段：\n{help}");
         assert!(help.contains("-i <文件>"), "帮助应列出 -i：\n{help}");
@@ -1140,94 +1107,23 @@ mod tests {
             help.contains("fullscreen"),
             "帮助应列出 fullscreen：\n{help}"
         );
-        for flag in ["--ffmpeg", "--ffprobe", "--ffplay"] {
-            assert!(help.contains(flag), "帮助应列出 {flag}：\n{help}");
-        }
         assert!(
-            help.contains("仅本次运行"),
-            "帮助应说明路径覆盖是会话级：\n{help}"
+            help.contains("-ffmpeg <参数...>"),
+            "帮助应保留 `-ffmpeg <参数...>` 独立命令行任务：\n{help}"
         );
-        for removed in ["NO_UDP", "UDP", "3FUI 兼容启动参数"] {
+        for removed in [
+            "--ffmpeg",
+            "--ffprobe",
+            "--ffplay",
+            "仅本次运行",
+            "NO_UDP",
+            "UDP",
+            "3FUI 兼容启动参数",
+        ] {
             assert!(
                 !help.contains(removed),
                 "帮助不应再包含已移除的「{removed}」：\n{help}"
             );
         }
-    }
-
-    /// CLI 路径覆盖要求存在且可执行；未提供保持 None；非法路径给出中文错误。
-    #[test]
-    fn ffmpeg_path_overrides_validate_executable_paths() {
-        // 未提供任何覆盖 → 全部 None（保持设置原值）。
-        assert!(
-            parse(&[])
-                .ffmpeg_path_overrides()
-                .expect("无覆盖")
-                .is_empty()
-        );
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-cli-override-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("建临时目录");
-        let executable = root.join("ffmpeg");
-        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("写可执行文件");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&executable)
-                .expect("元数据")
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&executable, permissions).expect("设置可执行权限");
-        }
-
-        let cli = parse(&[
-            "--ffmpeg",
-            executable.to_str().expect("路径"),
-            "--ffprobe",
-            executable.to_str().expect("路径"),
-        ]);
-        let overrides = cli.ffmpeg_path_overrides().expect("合法覆盖");
-        assert_eq!(overrides.ffmpeg.as_deref(), Some(executable.as_path()));
-        assert_eq!(overrides.ffprobe.as_deref(), Some(executable.as_path()));
-        assert_eq!(overrides.ffplay, None, "未覆盖项保持 None");
-        assert!(!overrides.is_empty());
-
-        // 缺失路径：启动即失败并给出中文错误（不静默回退）。
-        let missing = root.join("missing-ffmpeg");
-        let error = parse(&["--ffmpeg", missing.to_str().expect("路径")])
-            .ffmpeg_path_overrides()
-            .expect_err("缺失路径应报错");
-        assert!(error.contains("--ffmpeg"), "错误应指明参数：{error}");
-        assert!(error.contains("不可执行"), "错误应说明原因：{error}");
-        assert!(
-            error.contains(missing.to_str().expect("路径")),
-            "错误应包含路径：{error}"
-        );
-
-        // 目录不是可执行文件。
-        let error = parse(&["--ffplay", root.to_str().expect("路径")])
-            .ffmpeg_path_overrides()
-            .expect_err("目录应报错");
-        assert!(error.contains("--ffplay"), "错误应指明参数：{error}");
-
-        // 不可执行位(Unix)：普通文件被拒绝。
-        #[cfg(unix)]
-        {
-            let plain = root.join("plain-file");
-            std::fs::write(&plain, b"x").expect("写普通文件");
-            let error = parse(&["--ffprobe", plain.to_str().expect("路径")])
-                .ffmpeg_path_overrides()
-                .expect_err("不可执行文件应报错");
-            assert!(error.contains("不可执行"), "错误应说明原因：{error}");
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

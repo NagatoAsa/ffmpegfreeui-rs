@@ -1,12 +1,8 @@
-//! ffmpeg / ffprobe / ffplay 定位、版本与能力探测。
+//! ffmpeg 版本与能力探测。
 //!
-//! 定位优先级：
-//! 1. 设置里的显式路径；
-//! 2. 程序目录手动放置：`exe_dir/ffmpeg/ffmpeg[.exe]`、`exe_dir/ffmpeg[.exe]`；
-//! 3. `PATH`；
-//! 4. 常见系统路径 `/usr/bin`、`/usr/local/bin`、`/snap/bin`。
-//!
-//! `ffprobe` / `ffplay` 先取 ffmpeg 同目录，再走与 ffmpeg 相同的优先级。
+//! 路径定位与按功能解析位于 [`crate::ffmpeg_versions`]（`resolve_feature` /
+//! `resolve_queue_programs`）；本模块保留 `FfmpegPaths`、系统查找辅助、能力探测、
+//! 版本解析与能力缓存。
 //! 能力探测运行 `-version` / `-encoders` / `-filters` / `-hwaccels` / `-formats`，
 //! 版本 < 8 标记为 legacy 并给出中文升级提示；结果可经 [`CapabilitiesCache`]
 //! 按「路径 + mtime + 大小」缓存到 `data_dir/cache`。
@@ -15,9 +11,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegComponent;
 use serde::{Deserialize, Serialize};
 
-pub use ffmpegfreeui_rs_core::settings::PathSettings;
+pub use crate::ffmpeg_versions::{
+    resolve_feature, resolve_feature_with_search, resolve_queue_programs,
+    resolve_queue_programs_with_search,
+};
 
 /// 常见系统安装路径（优先级最低；避免误用发行版自带低版本 ffmpeg 时也在这一档）。
 pub const COMMON_FFMPEG_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/snap/bin"];
@@ -58,27 +58,6 @@ impl FfmpegPaths {
 /// 定位与探测过程中的错误（消息为简体中文、包含可操作提示）。
 #[derive(Debug, thiserror::Error)]
 pub enum FfmpegError {
-    /// 四个优先级全部落空。
-    #[error(
-        "未找到 ffmpeg 可执行文件。请安装 ffmpeg，或在「设置 → 路径」中指定 ffmpeg 路径，\
-         或把 ffmpeg 放到程序目录（可用 ffmpeg/ 子目录）。已检查：设置路径、程序目录、PATH、/usr/bin 等常见路径"
-    )]
-    NotFound,
-    /// 显式配置或候选文件不可执行。
-    #[error("ffmpeg/ffprobe 路径不可执行：{path}。请确认文件存在且具有执行权限")]
-    NotExecutable {
-        /// 出问题的路径。
-        path: PathBuf,
-    },
-    /// ffmpeg 找到了但 ffprobe 没找到。
-    #[error(
-        "未找到 ffprobe（ffmpeg 位于 {ffmpeg}）。请把 ffprobe 与 ffmpeg 放在同一目录，\
-         或加入 PATH / 系统路径"
-    )]
-    FfprobeNotFound {
-        /// 已找到的 ffmpeg 路径。
-        ffmpeg: PathBuf,
-    },
     /// 启动 ffmpeg 失败（例如动态库缺失、权限异常）。
     #[error("无法启动 ffmpeg（{path}）：{source}")]
     Spawn {
@@ -114,28 +93,20 @@ pub enum FfmpegError {
     },
 }
 
-// ---------------------------------------------------------------------------
-// 定位
-// ---------------------------------------------------------------------------
-
-/// 按优先级解析 ffmpeg / ffprobe / ffplay。
+/// 新按功能解析使用的可注入系统搜索目录（进程 `PATH` + 常见路径）。
 ///
-/// `settings` 来自设置页（可为默认空值）；`exe_dir` 是程序自身所在目录
-/// （用于"用户手动放置 ffmpeg"的便携用法）。
-pub fn resolve(settings: &PathSettings, exe_dir: &Path) -> Result<FfmpegPaths, FfmpegError> {
-    let search = SearchDirs::from_env();
-    resolve_with_search(settings, exe_dir, &search)
-}
-
-/// 可测试的搜索目录集合（PATH 与常见路径可注入）。
+/// 生产由 [`SystemSearchDirs::from_env`] 构造；测试注入临时可执行目录，不依赖本机安装位置。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct SearchDirs {
-    path_dirs: Vec<PathBuf>,
-    common_dirs: Vec<PathBuf>,
+pub struct SystemSearchDirs {
+    /// `PATH` 拆分出的目录（按顺序）。
+    pub path_dirs: Vec<PathBuf>,
+    /// 常见系统安装路径（最后兜底）。
+    pub common_dirs: Vec<PathBuf>,
 }
 
-impl SearchDirs {
-    fn from_env() -> Self {
+impl SystemSearchDirs {
+    /// 从当前进程环境构造：进程 `PATH`（Windows 仅进程层）与常见路径。
+    pub fn from_env() -> Self {
         let path_dirs = std::env::var_os("PATH")
             .map(|value| std::env::split_paths(&value).collect())
             .unwrap_or_default();
@@ -147,110 +118,47 @@ impl SearchDirs {
     }
 }
 
-fn resolve_with_search(
-    settings: &PathSettings,
-    exe_dir: &Path,
-    search: &SearchDirs,
-) -> Result<FfmpegPaths, FfmpegError> {
-    // 1) ffmpeg：显式设置 > 程序目录 > PATH > 常见路径。
-    let ffmpeg = resolve_main_executable(settings, exe_dir, search)?;
-
-    // 2) ffprobe：显式设置 > ffmpeg 同目录 > 程序目录 > PATH > 常见路径（必需）。
-    let ffprobe =
-        resolve_companion_executable(settings.ffprobe.trim(), &ffmpeg, "ffprobe", exe_dir, search)?
-            .ok_or_else(|| FfmpegError::FfprobeNotFound {
-                ffmpeg: ffmpeg.clone(),
-            })?;
-
-    // 3) ffplay：可选，找不到是正常情况（仅影响调试播放器）。
-    let ffplay =
-        resolve_companion_executable(settings.ffplay.trim(), &ffmpeg, "ffplay", exe_dir, search)?;
-
-    Ok(FfmpegPaths {
-        ffmpeg,
-        ffprobe,
-        ffplay,
-    })
-}
-
-/// 解析 ffmpeg：显式设置优先（无效即报错），否则按「程序目录 → PATH → 常见路径」搜索。
-fn resolve_main_executable(
-    settings: &PathSettings,
-    exe_dir: &Path,
-    search: &SearchDirs,
-) -> Result<PathBuf, FfmpegError> {
-    if let Some(path) = explicit_executable(settings.ffmpeg.trim())? {
-        return Ok(path);
-    }
-    search_candidates(exe_dir, "ffmpeg", search).ok_or(FfmpegError::NotFound)
-}
-
-/// 解析 ffprobe/ffplay：显式设置 > ffmpeg 同目录 > 同优先级搜索链。
-fn resolve_companion_executable(
-    explicit: &str,
-    ffmpeg: &Path,
-    name: &str,
-    exe_dir: &Path,
-    search: &SearchDirs,
-) -> Result<Option<PathBuf>, FfmpegError> {
-    if let Some(path) = explicit_executable(explicit)? {
-        return Ok(Some(path));
-    }
-    if let Some(path) = companion_candidates(ffmpeg, name)
-        .into_iter()
-        .find(|path| is_executable_file(path))
-    {
-        return Ok(Some(path));
-    }
-    Ok(search_candidates(exe_dir, name, search))
-}
-
-/// 显式设置路径：非空时必须是可执行文件，否则报错（不回退，避免用户误以为设置生效）。
-fn explicit_executable(explicit: &str) -> Result<Option<PathBuf>, FfmpegError> {
-    if explicit.is_empty() {
-        return Ok(None);
-    }
-    let path = PathBuf::from(explicit);
-    if is_executable_file(&path) {
-        Ok(Some(path))
+/// 每个目录下按平台优先顺序尝试的组件文件名。
+fn platform_component_candidates(component: FfmpegComponent) -> [String; 2] {
+    let base = component.base_name();
+    if cfg!(windows) {
+        [format!("{base}.exe"), base.to_owned()]
     } else {
-        Err(FfmpegError::NotExecutable { path })
+        [base.to_owned(), format!("{base}.exe")]
     }
 }
 
-/// 程序目录 → PATH → 常见路径。
-fn search_candidates(exe_dir: &Path, name: &str, search: &SearchDirs) -> Option<PathBuf> {
-    let mut candidates = program_dir_candidates(exe_dir, name);
-    for dir in search.path_dirs.iter().chain(search.common_dirs.iter()) {
-        candidates.push(dir.join(name));
-        candidates.push(dir.join(format!("{name}.exe")));
-    }
-    candidates.into_iter().find(|path| is_executable_file(path))
-}
-
-/// 程序目录候选：`exe_dir/ffmpeg/<name>[.exe]` 优先，其次 `exe_dir/<name>[.exe]`。
-fn program_dir_candidates(exe_dir: &Path, name: &str) -> Vec<PathBuf> {
+/// 新按功能解析的系统查找：程序目录（`exe_dir/ffmpeg`、`exe_dir`）→ `PATH` → 常见路径。
+///
+/// 返回第一个可执行文件；全部找不到时返回平台组件裸文件名（交由操作系统查找）。
+/// 不校验调用方的显式分配目录。
+pub fn system_lookup_executable(
+    component: FfmpegComponent,
+    exe_dir: &Path,
+    search: &SystemSearchDirs,
+) -> PathBuf {
+    let names = platform_component_candidates(component);
     let subdir = exe_dir.join("ffmpeg");
-    let mut candidates = Vec::with_capacity(4);
-    candidates.push(subdir.join(name));
-    candidates.push(subdir.join(format!("{name}.exe")));
-    candidates.push(exe_dir.join(name));
-    candidates.push(exe_dir.join(format!("{name}.exe")));
-    candidates
-}
-
-/// ffmpeg 同目录下的同名候选（优先无后缀，兼容 Windows 的 .exe）。
-fn companion_candidates(ffmpeg: &Path, name: &str) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(2);
-    if let Some(dir) = ffmpeg.parent() {
-        candidates.push(dir.join(name));
-        candidates.push(dir.join(format!("{name}.exe")));
+    let mut dirs: Vec<&Path> = Vec::new();
+    if !exe_dir.as_os_str().is_empty() {
+        dirs.push(&subdir);
+        dirs.push(exe_dir);
     }
-    candidates
+    dirs.extend(search.path_dirs.iter().map(PathBuf::as_path));
+    dirs.extend(search.common_dirs.iter().map(PathBuf::as_path));
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(component.file_name())
 }
 
 #[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     match std::fs::metadata(path) {
@@ -260,7 +168,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
@@ -1277,169 +1185,15 @@ pub(crate) mod test_support {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
-
-    /// 写一个可执行的伪造 ffmpeg/ffprobe（只有 shebang，不实际探测）。
-    #[cfg(unix)]
-    pub(crate) fn write_fake_exe(dir: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("写伪造可执行文件失败");
-        let mut permissions = std::fs::metadata(&path)
-            .expect("读元数据失败")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("设置执行权限失败");
-        path
-    }
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试（内部搜索逻辑 / 解析边界）
+// 单元测试（版本/能力解析边界）
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, unix))]
 mod unix_tests {
-    use super::test_support::{TempDir, write_fake_exe};
     use super::*;
-
-    #[test]
-    fn resolve_not_found_when_all_priorities_empty() {
-        let exe_dir = TempDir::new("empty");
-        let search = SearchDirs::default();
-        let err = resolve_with_search(&PathSettings::default(), exe_dir.path(), &search)
-            .expect_err("没有 ffmpeg 时应报 NotFound");
-        assert!(matches!(err, FfmpegError::NotFound));
-        assert!(err.to_string().contains("ffmpeg"));
-    }
-
-    #[test]
-    fn resolve_prefers_program_dir_candidates() {
-        let exe_dir = TempDir::new("program");
-        let fake_ffmpeg = write_fake_exe(exe_dir.path(), "ffmpeg");
-        let fake_ffprobe = write_fake_exe(exe_dir.path(), "ffprobe");
-        let search = SearchDirs::default();
-        let paths = resolve_with_search(&PathSettings::default(), exe_dir.path(), &search)
-            .expect("应找到程序目录里的伪造可执行文件");
-        assert_eq!(paths.ffmpeg, fake_ffmpeg);
-        assert_eq!(paths.ffprobe, fake_ffprobe);
-        assert_eq!(paths.ffplay, None);
-    }
-
-    #[test]
-    fn ffmpeg_subdirectory_is_supported() {
-        // 用户把三个可执行文件放进 `exe_dir/ffmpeg/` 子目录（便携用法）。
-        let exe_dir = TempDir::new("subdir");
-        let sub = exe_dir.path().join("ffmpeg");
-        std::fs::create_dir_all(&sub).unwrap();
-        let sub_ffmpeg = write_fake_exe(&sub, "ffmpeg");
-        let sub_ffprobe = write_fake_exe(&sub, "ffprobe");
-        let paths = resolve_with_search(
-            &PathSettings::default(),
-            exe_dir.path(),
-            &SearchDirs::default(),
-        )
-        .expect("ffmpeg/ 子目录应被识别");
-        assert_eq!(paths.ffmpeg, sub_ffmpeg);
-        assert_eq!(paths.ffprobe, sub_ffprobe);
-    }
-
-    #[test]
-    fn ffprobe_comes_from_ffmpeg_directory_first() {
-        // ffmpeg 显式放在 A 目录，程序目录 B 里也有 ffprobe → 应取 A/ffprobe。
-        let a = TempDir::new("ffmpeg-dir");
-        let b = TempDir::new("program-dir");
-        let explicit_ffmpeg = write_fake_exe(a.path(), "ffmpeg");
-        let companion_ffprobe = write_fake_exe(a.path(), "ffprobe");
-        let _other_ffprobe = write_fake_exe(b.path(), "ffprobe");
-        let settings = PathSettings {
-            ffmpeg: explicit_ffmpeg.to_string_lossy().into_owned(),
-            ..PathSettings::default()
-        };
-        let paths = resolve_with_search(&settings, b.path(), &SearchDirs::default()).unwrap();
-        assert_eq!(paths.ffmpeg, explicit_ffmpeg);
-        assert_eq!(paths.ffprobe, companion_ffprobe);
-    }
-
-    #[test]
-    fn ffplay_is_optional_but_found_when_present() {
-        let exe_dir = TempDir::new("ffplay");
-        let _ = write_fake_exe(exe_dir.path(), "ffmpeg");
-        let _ = write_fake_exe(exe_dir.path(), "ffprobe");
-        let paths = resolve_with_search(
-            &PathSettings::default(),
-            exe_dir.path(),
-            &SearchDirs::default(),
-        )
-        .expect("应解析成功");
-        assert_eq!(paths.ffplay, None, "没有 ffplay 是正常情况");
-
-        let ffplay = write_fake_exe(exe_dir.path(), "ffplay");
-        let paths = resolve_with_search(
-            &PathSettings::default(),
-            exe_dir.path(),
-            &SearchDirs::default(),
-        )
-        .expect("应解析成功");
-        assert_eq!(paths.ffplay, Some(ffplay));
-    }
-
-    #[test]
-    fn path_and_common_dirs_used_as_fallback() {
-        let path_dir = TempDir::new("path-dir");
-        let _ = write_fake_exe(path_dir.path(), "ffmpeg");
-        let _ = write_fake_exe(path_dir.path(), "ffprobe");
-        let search = SearchDirs {
-            path_dirs: vec![path_dir.path().to_path_buf()],
-            common_dirs: Vec::new(),
-        };
-        let empty = TempDir::new("empty-exe");
-        let paths = resolve_with_search(&PathSettings::default(), empty.path(), &search)
-            .expect("PATH 兜底应成功");
-        assert_eq!(paths.ffmpeg, path_dir.path().join("ffmpeg"));
-
-        // 常见路径（/usr/bin 等）作为最后兜底。
-        let common_dir = TempDir::new("common-dir");
-        let _ = write_fake_exe(common_dir.path(), "ffmpeg");
-        let _ = write_fake_exe(common_dir.path(), "ffprobe");
-        let search = SearchDirs {
-            path_dirs: Vec::new(),
-            common_dirs: vec![common_dir.path().to_path_buf()],
-        };
-        let paths = resolve_with_search(&PathSettings::default(), empty.path(), &search)
-            .expect("常见路径兜底应成功");
-        assert_eq!(paths.ffmpeg, common_dir.path().join("ffmpeg"));
-    }
-
-    #[test]
-    fn explicit_ffprobe_beats_companion() {
-        let a = TempDir::new("ffmpeg-dir");
-        let b = TempDir::new("explicit");
-        let _ = write_fake_exe(a.path(), "ffmpeg");
-        let _ = write_fake_exe(a.path(), "ffprobe");
-        let explicit_ffprobe = write_fake_exe(b.path(), "my-ffprobe");
-        let settings = PathSettings {
-            ffmpeg: a.path().join("ffmpeg").to_string_lossy().into_owned(),
-            ffprobe: explicit_ffprobe.to_string_lossy().into_owned(),
-            ..PathSettings::default()
-        };
-        let paths = resolve_with_search(&settings, a.path(), &SearchDirs::default()).unwrap();
-        assert_eq!(paths.ffprobe, explicit_ffprobe);
-    }
-
-    #[test]
-    fn missing_ffprobe_reports_readable_error() {
-        let exe_dir = TempDir::new("no-ffprobe");
-        let _ = write_fake_exe(exe_dir.path(), "ffmpeg");
-        let err = resolve_with_search(
-            &PathSettings::default(),
-            exe_dir.path(),
-            &SearchDirs::default(),
-        )
-        .expect_err("缺 ffprobe 应报错");
-        assert!(matches!(err, FfmpegError::FfprobeNotFound { .. }));
-        assert!(err.to_string().contains("ffprobe"));
-    }
 
     #[test]
     fn version_ordering_and_parse_edge_cases() {

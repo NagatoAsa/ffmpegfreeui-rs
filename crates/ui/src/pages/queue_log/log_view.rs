@@ -28,7 +28,8 @@ use std::collections::{HashMap, VecDeque};
 
 use eframe::egui;
 
-use super::{LogLineView, append_highlighted};
+use super::LogLineView;
+use crate::highlight::append_spans;
 use crate::theme::Theme;
 
 /// 可见行 `LayoutJob` 缓存容量（约 2–3 屏；滚动时少量重建）。
@@ -159,6 +160,7 @@ impl LogView {
         // 固定行高 = 等宽字体的行高；`show_rows` 会在行高上再加 `item_spacing.y`，
         // 与 Label 逐行堆叠时的间距一致，保证虚拟行位置对齐。
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&mono));
+        let row_spacing = ui.spacing().item_spacing.y;
         let mut rendered_rows = 0usize;
         let scroll = egui::ScrollArea::both()
             .id_salt(egui::IdSalt::new((id_salt, "virtualized")))
@@ -180,6 +182,12 @@ impl LogView {
                     );
                 }
             });
+        crate::wheel::record_scroll_target(
+            ui,
+            &scroll,
+            crate::wheel::TargetKind::Text,
+            row_height + row_spacing,
+        );
         LogViewOutput {
             rendered_rows,
             scroll_offset: scroll.state.clamped_offset(),
@@ -223,6 +231,7 @@ impl LogView {
             // 冻结时日志为空：保持空内容（不渲染空 Label），日志追加也不改变冻结快照。
             return LogViewOutput::default();
         }
+        let mono_row_height = ui.fonts_mut(|fonts| fonts.row_height(&mono));
         let scroll = egui::ScrollArea::vertical()
             .id_salt(egui::IdSalt::new((id_salt, "selectable")))
             .auto_shrink([false, false])
@@ -236,6 +245,12 @@ impl LogView {
                         .selectable(true),
                 );
             });
+        crate::wheel::record_scroll_target(
+            ui,
+            &scroll,
+            crate::wheel::TargetKind::Text,
+            mono_row_height,
+        );
         LogViewOutput {
             rendered_rows: frozen_rows,
             scroll_offset: scroll.state.clamped_offset(),
@@ -313,7 +328,7 @@ fn append_line(
     if line.spans.is_empty() {
         job.append(&line.text, 0.0, text_format(mono, line.color));
     } else {
-        append_highlighted(job, &line.text, &line.spans, mono, theme);
+        append_spans(job, &line.text, &line.spans, mono, &theme, theme.text);
     }
 }
 
@@ -349,7 +364,7 @@ mod tests {
     use ffmpegfreeui_rs_core::queue::log::{TokenKind, highlight_spans};
 
     use super::*;
-    use crate::pages::queue_log::span_color;
+    use crate::highlight::span_color;
 
     /// 合成日志行（虚拟化测试用；不跑语法高亮以单测渲染路径本身）。
     fn synthetic_lines(count: usize) -> Vec<LogLineView> {
@@ -523,7 +538,7 @@ mod tests {
             .expect("错误行应有独立着色的 section");
         assert_eq!(
             error_section.format.color,
-            span_color(theme, TokenKind::Error)
+            span_color(&theme, TokenKind::Error)
         );
         assert_eq!(
             error_section.byte_range.end.0 - error_section.byte_range.start.0,
@@ -737,7 +752,7 @@ mod tests {
             2,
         );
         assert_eq!(output.rendered_rows, 2);
-        let error_red = span_color(Theme::dark(), TokenKind::Error);
+        let error_red = span_color(&Theme::dark(), TokenKind::Error);
         let painted = text_of(&texts);
         assert!(painted.contains("Error while decoding stream #0:0"));
         assert!(
@@ -832,6 +847,31 @@ mod tests {
             2,
         );
         assert_eq!(output.rendered_rows, 1);
+    }
+
+    #[test]
+    fn overlong_line_renders_full_text_without_highlight_sections() {
+        let long = "x".repeat(16 * 1024 + 8);
+        let lines = vec![line_with_highlight(&long, false)];
+        assert!(lines[0].spans.is_empty(), "超长非错误行 core 应返回空片段");
+        let ctx = egui::Context::default();
+        let mut view = LogView::default();
+        let (output, texts) = render_view(
+            &ctx,
+            &mut view,
+            &lines,
+            false,
+            egui::IdSalt::new("overlong"),
+            2,
+        );
+        assert_eq!(output.rendered_rows, 1);
+        assert_eq!(texts.len(), 1, "超长行应保持单行纯文本形状");
+        assert_eq!(texts[0].0, long, "超长行原文必须完整保留");
+        assert_eq!(
+            texts[0].1,
+            vec![Theme::dark().text],
+            "超长行不应出现高亮颜色片段"
+        );
     }
 
     #[test]

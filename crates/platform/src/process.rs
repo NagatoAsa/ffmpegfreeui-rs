@@ -1600,6 +1600,16 @@ pub fn filetime_to_unix_seconds(ticks: u64) -> i64 {
     (ticks / 10_000_000) as i64 - WINDOWS_EPOCH_TO_UNIX_SECONDS
 }
 
+/// `FILETIME` ticks（1601 起 100ns）→ Unix 毫秒（1970 起；1601–1969 为负数）。
+///
+/// 用于 Windows 进程绝对启动时刻；不足 1ms 的 ticks 向下取整。
+pub fn filetime_to_unix_millis(ticks: u64) -> i64 {
+    /// 1601-01-01 → 1970-01-01 的毫秒数（Windows 纪元偏移）。
+    const WINDOWS_EPOCH_TO_UNIX_MILLIS: i128 = 11_644_473_600_000;
+    let millis = i128::from(ticks) / 10_000 - WINDOWS_EPOCH_TO_UNIX_MILLIS;
+    millis as i64
+}
+
 /// Windows 断开任务的进程操作（Windows 无 POSIX 信号；映射关系单独定义便于单测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsProcessAction {
@@ -2024,6 +2034,61 @@ impl ProcessControl for LinuxProcessControl {
     fn supports_affinity(&self) -> bool {
         true
     }
+
+    fn identity_start_utc(
+        &self,
+        identity: &ffmpegfreeui_rs_core::queue::ProcessIdentity,
+    ) -> Option<i64> {
+        // 校验身份仍对应当前进程：PID 复用/进程已退出/跨启动都返回 None。
+        let current = self.identity(identity.pid)?;
+        if current.start_ticks != identity.start_ticks || current.boot_id != identity.boot_id {
+            return None;
+        }
+        let boot_time_seconds = linux_boot_time_seconds()?;
+        let ticks_per_second = linux_clock_ticks_per_second()?;
+        unix_ms_from_boot_time_and_ticks(boot_time_seconds, identity.start_ticks, ticks_per_second)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux：进程绝对启动时刻（`/proc` starttime + boot time + `_SC_CLK_TCK`）
+// ---------------------------------------------------------------------------
+
+/// 读取 `/proc/stat` 的 `btime`（系统启动时刻，Unix 秒）。
+#[cfg(target_os = "linux")]
+fn linux_boot_time_seconds() -> Option<i64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let btime = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    (btime > 0).then_some(btime)
+}
+
+/// 系统时钟滴答频率（`sysconf(_SC_CLK_TCK)`，Linux 通常为 100）。
+#[cfg(target_os = "linux")]
+fn linux_clock_ticks_per_second() -> Option<u64> {
+    // SAFETY: sysconf 为只读查询，失败返回 -1。
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).ok().filter(|ticks| *ticks > 0)
+}
+
+/// 由系统启动时刻（Unix 秒）、进程 `starttime`（clock tick）与滴答频率换算进程绝对
+/// 启动时刻（Unix 毫秒 UTC）；任一分量无效或溢出返回 `None`。
+#[cfg(target_os = "linux")]
+fn unix_ms_from_boot_time_and_ticks(
+    boot_time_seconds: i64,
+    start_ticks: u64,
+    ticks_per_second: u64,
+) -> Option<i64> {
+    if boot_time_seconds <= 0 || start_ticks == 0 || ticks_per_second == 0 {
+        return None;
+    }
+    let millis = i128::from(boot_time_seconds) * 1_000
+        + (i128::from(start_ticks) * 1_000) / i128::from(ticks_per_second);
+    i64::try_from(millis).ok()
 }
 
 /// Windows 断开任务进程控制：PID + 进程创建时间（FILETIME）+ 系统启动标识。
@@ -2082,6 +2147,18 @@ impl ProcessControl for WindowsProcessControl {
 
     fn supports_affinity(&self) -> bool {
         true
+    }
+
+    fn identity_start_utc(
+        &self,
+        identity: &ffmpegfreeui_rs_core::queue::ProcessIdentity,
+    ) -> Option<i64> {
+        // 校验身份仍对应当前进程：PID 复用/进程已退出/跨启动都返回 None。
+        let current = self.identity(identity.pid)?;
+        if current.start_ticks != identity.start_ticks || current.boot_id != identity.boot_id {
+            return None;
+        }
+        Some(filetime_to_unix_millis(identity.start_ticks))
     }
 }
 
@@ -2287,6 +2364,45 @@ mod tests {
     }
 
     #[test]
+    fn filetime_to_unix_millis_handles_epoch_and_subsecond() {
+        // 1970-01-01T00:00:00Z 的 FILETIME = 116444736000000000 ticks。
+        assert_eq!(filetime_to_unix_millis(116_444_736_000_000_000), 0);
+        // 1601-01-01T00:00:00Z（FILETIME 原点）。
+        assert_eq!(filetime_to_unix_millis(0), -11_644_473_600_000);
+        // 1 毫秒的 ticks = 10_000；不足 1ms 的 ticks 向下取整。
+        assert_eq!(filetime_to_unix_millis(116_444_736_000_000_000 + 10_000), 1);
+        assert_eq!(filetime_to_unix_millis(116_444_736_000_000_000 + 19_999), 1);
+    }
+
+    #[test]
+    fn identity_start_utc_unsupported_default_none() {
+        use ffmpegfreeui_rs_core::queue::{ProcessError, ProcessIdentity};
+
+        /// 未覆盖绝对启动时间的平台实现：只实现必需方法，继承 trait 默认 `None`。
+        struct NoAbsoluteStart;
+        impl ProcessControl for NoAbsoluteStart {
+            fn identity(&self, _pid: u32) -> Option<ProcessIdentity> {
+                None
+            }
+            fn signal_group(&self, _pgid: u32, _signal: ProcessSignal) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        let control = NoAbsoluteStart;
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: 1,
+            boot_id: "boot".to_owned(),
+        };
+        assert_eq!(
+            control.identity_start_utc(&identity),
+            None,
+            "未实现绝对启动时间的平台必须继承默认 None"
+        );
+    }
+
+    #[test]
     fn windows_process_action_maps_engine_signals() {
         assert_eq!(
             windows_process_action(ProcessSignal::Stop),
@@ -2335,6 +2451,122 @@ mod tests {
     }
 }
 
+/// Linux 进程绝对启动时刻（UTC）单测：`/proc` starttime + boot time + `_SC_CLK_TCK`。
+#[cfg(all(test, target_os = "linux"))]
+mod identity_start_utc_tests {
+    use super::*;
+    use ffmpegfreeui_rs_core::queue::ProcessIdentity;
+
+    #[test]
+    fn linux_identity_start_conversion_handles_seconds_and_ticks() {
+        // btime 整数秒 + starttime/CLK_TCK 的小数秒 → Unix 毫秒。
+        assert_eq!(
+            unix_ms_from_boot_time_and_ticks(1_700_000_000, 100, 100),
+            Some(1_700_000_001_000)
+        );
+        // 非整秒的 tick 向下取整到毫秒。
+        assert_eq!(
+            unix_ms_from_boot_time_and_ticks(1_700_000_000, 1, 3),
+            Some(1_700_000_000_333)
+        );
+        // 非法输入返回 None。
+        assert_eq!(unix_ms_from_boot_time_and_ticks(0, 100, 100), None);
+        assert_eq!(
+            unix_ms_from_boot_time_and_ticks(1_700_000_000, 0, 100),
+            None
+        );
+        assert_eq!(
+            unix_ms_from_boot_time_and_ticks(1_700_000_000, 100, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn process_identity_start_utc_self_matches_proc() {
+        let control = platform_process_control();
+        let pid = std::process::id();
+        let identity = control.identity(pid).expect("自身进程身份必须可读");
+        let start_utc = control
+            .identity_start_utc(&identity)
+            .expect("自身进程绝对启动时间必须可读");
+
+        // 独立读 /proc 复算（不复用被测换算函数）。
+        let stat =
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("读取 /proc/self/stat");
+        let after_comm = stat.rsplit_once(')').expect("stat 含 comm 结束括号").1;
+        let start_ticks = after_comm
+            .split_whitespace()
+            .nth(19)
+            .expect("stat 含 starttime 字段")
+            .parse::<u64>()
+            .expect("starttime 为整数");
+        let btime = std::fs::read_to_string("/proc/stat")
+            .expect("读取 /proc/stat")
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))
+            .expect("/proc/stat 含 btime")
+            .trim()
+            .parse::<i64>()
+            .expect("btime 为整数");
+        // SAFETY: sysconf(_SC_CLK_TCK) 为只读查询，失败返回 -1。
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        assert!(ticks_per_second > 0, "CLK_TCK 必须为正");
+        let expected = btime * 1_000 + (start_ticks as i64) * 1_000 / ticks_per_second;
+        let tolerance_ms = 1_000;
+        assert!(
+            (start_utc - expected).abs() <= tolerance_ms,
+            "绝对启动时间 {start_utc} 应接近 /proc 复算值 {expected}（容差 {tolerance_ms}ms）"
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时间晚于 Unix 纪元")
+            .as_millis() as i64;
+        assert!(
+            start_utc <= now_ms + tolerance_ms,
+            "进程启动时间 {start_utc} 不应晚于当前时间 {now_ms}"
+        );
+    }
+
+    #[test]
+    fn identity_start_utc_invalid_pid_none() {
+        let control = platform_process_control();
+        // 不存在的 PID：即使伪造了看起来有效的 start_ticks 也必须是 None（防 PID 复用误认）。
+        let nonexistent = ProcessIdentity {
+            pid: u32::MAX - 1,
+            start_ticks: 1,
+            boot_id: "bogus".to_owned(),
+        };
+        assert_eq!(control.identity_start_utc(&nonexistent), None);
+        // 身份中的 pid 置为无效值（其余字段取自真实自身进程）同样返回 None。
+        let mut wrong_pid = control
+            .identity(std::process::id())
+            .expect("自身进程身份必须可读");
+        wrong_pid.pid = u32::MAX - 1;
+        assert_eq!(control.identity_start_utc(&wrong_pid), None);
+        // PID 0 与空身份永不合法。
+        assert_eq!(
+            control.identity_start_utc(&ProcessIdentity::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn identity_start_utc_mismatched_identity_none() {
+        let control = platform_process_control();
+        let self_identity = control
+            .identity(std::process::id())
+            .expect("自身进程身份必须可读");
+        // start_ticks 与当前进程不符（PID 复用/伪造身份）→ None。
+        let mut stale_ticks = self_identity.clone();
+        stale_ticks.start_ticks += 1;
+        assert_eq!(control.identity_start_utc(&stale_ticks), None);
+        // boot_id 不符（上次启动的身份）→ None。
+        let mut other_boot = self_identity;
+        other_boot.boot_id = "different-boot".to_owned();
+        assert_eq!(control.identity_start_utc(&other_boot), None);
+    }
+}
+
 /// Windows 专用单测：只能在 Windows 目标上运行（Linux 上仅交叉编译检查，未实机验证）。
 #[cfg(all(test, windows))]
 mod windows_tests {
@@ -2373,6 +2605,32 @@ mod windows_tests {
         let own = windows_process_start_ticks(std::process::id()).expect("自身创建时间必须可读");
         assert!(own > 0);
         assert_eq!(windows_process_start_ticks(u32::MAX - 1), None);
+    }
+
+    #[test]
+    fn identity_start_utc_self_is_plausible_and_rejects_invalid() {
+        let control = WindowsProcessControl::new();
+        let identity = control
+            .identity(std::process::id())
+            .expect("自身身份必须可读");
+        let start_utc = control
+            .identity_start_utc(&identity)
+            .expect("自身绝对启动时间必须可读");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时间晚于 Unix 纪元")
+            .as_millis() as i64;
+        assert!(start_utc > 0, "绝对启动时间必须为正");
+        assert!(
+            start_utc <= now_ms + 1_000,
+            "进程启动时间 {start_utc} 不应晚于当前时间 {now_ms}"
+        );
+        let mut invalid_pid = identity.clone();
+        invalid_pid.pid = u32::MAX - 1;
+        assert_eq!(control.identity_start_utc(&invalid_pid), None);
+        let mut stale_ticks = identity;
+        stale_ticks.start_ticks += 1;
+        assert_eq!(control.identity_start_utc(&stale_ticks), None);
     }
 }
 

@@ -248,6 +248,71 @@ fn clip_total_duration_modes() {
 }
 
 #[test]
+fn progress_total_remove_middle_formula() {
+    // 剔除中间双端：removed = max(0, min(出点, 总时长) - 入点)，total = 总时长 - removed。
+    assert_eq!(
+        clip_total(ClipMethod::RemoveMiddle, "10", "200", Some(100.0), 0.0),
+        10.0
+    );
+    assert_eq!(
+        clip_total(ClipMethod::RemoveMiddle, "150", "200", Some(100.0), 0.0),
+        100.0
+    );
+    // 仅入点：min(总时长, max(0, 入点))。
+    assert_eq!(
+        clip_total(ClipMethod::RemoveMiddle, "150", "", Some(100.0), 0.0),
+        100.0
+    );
+    // 仅出点：max(0, 总时长 - max(0, 出点))。
+    assert_eq!(
+        clip_total(ClipMethod::RemoveMiddle, "", "200", Some(100.0), 0.0),
+        0.0
+    );
+
+    // 其它方法：出点先封顶到总时长，再 max(0, 出点 - 入点)。
+    assert_eq!(
+        clip_total(ClipMethod::Other, "10", "200", Some(100.0), 0.0),
+        90.0
+    );
+    assert_eq!(
+        clip_total(ClipMethod::Other, "", "200", Some(100.0), 0.0),
+        100.0
+    );
+    assert_eq!(
+        clip_total(ClipMethod::Other, "150", "200", Some(100.0), 0.0),
+        0.0
+    );
+
+    // 新时间语义纳入总时长计算：1:30=90 秒、2:00=120 秒。
+    assert_eq!(
+        clip_total(ClipMethod::CutBothEnds, "1:30", "2:00", Some(100.0), 0.0),
+        10.0
+    );
+    assert_eq!(
+        clip_total(ClipMethod::RemoveMiddle, "1:30", "2:00", Some(100.0), 0.0),
+        90.0
+    );
+    assert_eq!(
+        clip_total(ClipMethod::Other, "1:30", "2:00", Some(100.0), 0.0),
+        10.0
+    );
+}
+
+#[test]
+fn progress_time_parsing_follows_shared_ffmpeg_semantics() {
+    assert_eq!(parse_time_seconds("10"), Some(10.0));
+    assert_eq!(parse_time_seconds("1:30"), Some(90.0));
+    assert_eq!(parse_time_seconds("90:00"), Some(5400.0));
+    assert_eq!(parse_time_seconds("90:00:00"), Some(324_000.0));
+    assert_eq!(parse_time_seconds("1:60:00"), None);
+    assert_eq!(parse_time_seconds("1:60"), None);
+    assert_eq!(parse_time_seconds("-1"), None);
+    assert_eq!(parse_time_seconds("NaN"), None);
+    assert_eq!(parse_time_seconds(""), None);
+    assert_eq!(parse_time_seconds("   "), None);
+}
+
+#[test]
 fn size_estimate_only_between_0_and_1() {
     let mut parser = ProgressParser::new();
     parser.set_effective_total(100.0);

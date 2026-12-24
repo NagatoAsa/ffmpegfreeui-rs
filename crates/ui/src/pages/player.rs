@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_platform::player::{
     FRAME_BYTES, PlayerHandle, PlayerOptions, PlayerStatus, VIDEO_HEIGHT, VIDEO_WIDTH,
 };
@@ -389,18 +390,15 @@ fn media_name(media: &Path) -> String {
 }
 
 fn resolve_ffmpeg(state: &AppState) -> PathBuf {
-    state
-        .ffmpeg_paths
-        .as_ref()
-        .map(|paths| paths.ffmpeg.clone())
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    // 视频解码使用「主要编码任务」功能解析的 ffmpeg。
+    state.feature_paths(FfmpegFeature::PrimaryEncode).ffmpeg
 }
 
 fn resolve_ffplay(state: &AppState) -> PathBuf {
+    // 音频使用「调试播放器」功能的 ffplay；缺失时回退组件裸名交给 PATH。
     state
-        .ffmpeg_paths
-        .as_ref()
-        .and_then(|paths| paths.ffplay.clone())
+        .feature_paths(FfmpegFeature::DebugPlayer)
+        .ffplay
         .unwrap_or_else(|| PathBuf::from("ffplay"))
 }
 
@@ -743,6 +741,7 @@ fn exit_code_text(code: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
 
     /// 会渲染页面/依赖页面渲染时间戳的测试串行执行（避免看门狗误判）。
     static PAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -763,6 +762,66 @@ mod tests {
             ffmpegfreeui_rs_core::settings::DataPaths::from_root(root),
             ffmpegfreeui_rs_core::settings::Settings::default(),
         )
+    }
+
+    /// 测试用：把给定的 ffmpeg/ffprobe/ffplay 安装到全部功能（播放器用例只关心
+    /// Primary 视频与 DebugPlayer 音频）。
+    fn install_feature_paths(state: &mut AppState, paths: FfmpegPaths) {
+        state.ffmpeg_paths = Some(paths.clone());
+        state.ffmpeg_feature_paths =
+            Some(crate::state::FeaturePathsTable::from_resolver(|_feature| {
+                paths.clone()
+            }));
+    }
+
+    #[test]
+    fn debug_player_uses_debug_player_audio_and_primary_video() {
+        let mut state = test_state("debug-player-feature");
+        let primary = FfmpegPaths {
+            ffmpeg: PathBuf::from("/primary/ffmpeg"),
+            ffprobe: PathBuf::from("/primary/ffprobe"),
+            ffplay: Some(PathBuf::from("/primary/ffplay")),
+        };
+        let debug = FfmpegPaths {
+            ffmpeg: PathBuf::from("/debug/ffmpeg"),
+            ffprobe: PathBuf::from("/debug/ffprobe"),
+            ffplay: Some(PathBuf::from("/debug/ffplay")),
+        };
+        let other = FfmpegPaths {
+            ffmpeg: PathBuf::from("/other/ffmpeg"),
+            ffprobe: PathBuf::from("/other/ffprobe"),
+            ffplay: None,
+        };
+        let table = crate::state::FeaturePathsTable::from_resolver(|feature| match feature {
+            FfmpegFeature::PrimaryEncode => primary.clone(),
+            FfmpegFeature::DebugPlayer => debug.clone(),
+            _ => other.clone(),
+        });
+        state.ffmpeg_feature_paths = Some(table);
+        assert_eq!(
+            resolve_ffmpeg(&state),
+            PathBuf::from("/primary/ffmpeg"),
+            "内嵌视频解码必须使用主要编码任务的 ffmpeg"
+        );
+        assert_eq!(
+            resolve_ffplay(&state),
+            PathBuf::from("/debug/ffplay"),
+            "后台音频必须使用调试播放器的 ffplay"
+        );
+
+        // 调试播放器功能缺 ffplay 时回退裸名，不借用主要编码任务的 ffplay。
+        let table = crate::state::FeaturePathsTable::from_resolver(|feature| match feature {
+            FfmpegFeature::PrimaryEncode => primary.clone(),
+            FfmpegFeature::DebugPlayer => FfmpegPaths {
+                ffmpeg: PathBuf::from("/debug/ffmpeg"),
+                ffprobe: PathBuf::from("/debug/ffprobe"),
+                ffplay: None,
+            },
+            _ => other.clone(),
+        });
+        state.ffmpeg_feature_paths = Some(table);
+        assert_eq!(resolve_ffplay(&state), PathBuf::from("ffplay"));
+        assert_eq!(resolve_ffmpeg(&state), PathBuf::from("/primary/ffmpeg"));
     }
 
     fn collect_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -967,8 +1026,6 @@ mod tests {
     #[test]
     #[ignore = "需要 FFMPEGFREEUI_RS_REAL_MEDIA/FFMPEG/REAL_FFPLAY 指向真实媒体与可执行文件"]
     fn real_playback_updates_texture_and_shutdown_cleans_processes() {
-        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
-
         let _guard = lock_page_tests();
 
         let Some(media) = std::env::var_os("FFMPEGFREEUI_RS_REAL_MEDIA") else {
@@ -983,11 +1040,14 @@ mod tests {
             .unwrap_or_else(|| PathBuf::from("ffplay"));
 
         let mut state = test_state("real");
-        state.ffmpeg_paths = Some(FfmpegPaths {
-            ffprobe: ffmpeg.with_file_name("ffprobe"),
-            ffmpeg,
-            ffplay: Some(ffplay),
-        });
+        install_feature_paths(
+            &mut state,
+            FfmpegPaths {
+                ffprobe: ffmpeg.with_file_name("ffprobe"),
+                ffmpeg,
+                ffplay: Some(ffplay),
+            },
+        );
         let _ = shutdown_player_process();
         {
             let mut page = page_state();
@@ -1034,7 +1094,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn leaving_page_stops_session_processes_via_watchdog() {
-        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
         use std::os::unix::fs::PermissionsExt;
 
         let _guard = lock_page_tests();
@@ -1058,11 +1117,14 @@ mod tests {
         std::fs::write(&media, b"fake-media").expect("写入 fake 媒体失败");
 
         let mut state = test_state("watchdog");
-        state.ffmpeg_paths = Some(FfmpegPaths {
-            ffmpeg: script.clone(),
-            ffprobe: script,
-            ffplay: Some(dir.join("missing-ffplay")),
-        });
+        install_feature_paths(
+            &mut state,
+            FfmpegPaths {
+                ffmpeg: script.clone(),
+                ffprobe: script,
+                ffplay: Some(dir.join("missing-ffplay")),
+            },
+        );
         {
             let mut page = page_state();
             *page = PlayerPageState::default();
@@ -1093,7 +1155,6 @@ mod tests {
     fn dropping_media_file_starts_playback_immediately() {
         // 页面渲染会写进程级播放会话/页面状态；与其它 player 用例串行，避免并发覆盖。
         let _guard = lock_page_tests();
-        use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
         use std::os::unix::fs::PermissionsExt;
 
         #[derive(Debug)]
@@ -1126,11 +1187,14 @@ mod tests {
         std::fs::write(&media, b"fake-media").expect("写入 fake 媒体失败");
 
         let mut state = test_state("drop");
-        state.ffmpeg_paths = Some(FfmpegPaths {
-            ffmpeg: script.clone(),
-            ffprobe: script,
-            ffplay: Some(dir.join("missing-ffplay")),
-        });
+        install_feature_paths(
+            &mut state,
+            FfmpegPaths {
+                ffmpeg: script.clone(),
+                ffprobe: script,
+                ffplay: Some(dir.join("missing-ffplay")),
+            },
+        );
         let mut input = default_input();
         input
             .dropped_files

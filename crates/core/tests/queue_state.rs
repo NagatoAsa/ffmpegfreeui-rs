@@ -3,12 +3,15 @@
 //! 语义逐条对照 3FUI `编码任务_v6`（`功能/编码任务_v6.vb`）。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::preset::{CommandStage, PresetV6};
 use ffmpegfreeui_rs_core::queue::progress::Progress;
 use ffmpegfreeui_rs_core::queue::{
-    ExecToken, Step, StepState, Task, TaskId, TaskState, TaskTimer, stage_display_name,
+    ExecToken, RestoredProcess, Step, StepState, Task, TaskFailureSummary, TaskId, TaskSnapshot,
+    TaskState, TaskTimer, stage_display_name,
 };
 
 fn new_task() -> Task {
@@ -456,4 +459,150 @@ fn task_timer_freezes_on_pause() {
     timer.reset();
     assert!(!timer.is_running());
     assert_eq!(timer.elapsed(), Duration::ZERO);
+}
+
+#[test]
+fn task_preset_shared_arc_ptr_eq() {
+    let snapshot = Arc::new(PresetV6::default());
+    let first = Task::new_preset("/videos/一.mp4", Arc::clone(&snapshot));
+    let second = Task::new_preset("/videos/二.mp4", Arc::clone(&snapshot));
+
+    assert!(
+        Arc::ptr_eq(
+            first.preset.as_ref().expect("预设任务应有预设"),
+            second.preset.as_ref().expect("预设任务应有预设"),
+        ),
+        "同批任务必须共享同一预设快照（Arc 指针相等）"
+    );
+    assert_eq!(
+        Arc::strong_count(&snapshot),
+        3,
+        "两个任务 + 测试持有者共享同一 Arc"
+    );
+    assert_eq!(first.ffmpeg_feature, FfmpegFeature::PrimaryEncode);
+    assert_eq!(second.ffmpeg_feature, FfmpegFeature::PrimaryEncode);
+
+    // 替换单个任务的快照只影响该任务，其他任务继续持有旧快照。
+    let replacement = Arc::new(PresetV6 {
+        output_container: ".mkv".to_owned(),
+        ..PresetV6::default()
+    });
+    let mut first = first;
+    assert!(first.replace_preset_snapshot(Arc::clone(&replacement)));
+    assert!(Arc::ptr_eq(
+        first.preset.as_ref().expect("替换后应有预设"),
+        &replacement
+    ));
+    assert!(Arc::ptr_eq(
+        second.preset.as_ref().expect("另一任务仍持有旧快照"),
+        &snapshot
+    ));
+    assert_eq!(Arc::strong_count(&snapshot), 2);
+}
+
+#[test]
+fn apply_preset_replaces_snapshot_and_clears_state() {
+    let original = Arc::new(PresetV6::default());
+    let mut task = Task::new_preset("/videos/输入.mp4", Arc::clone(&original));
+    task.output = PathBuf::from("/videos/自动输出.mkv");
+    task.output_auto_named = true;
+    task.steps
+        .push(Step::new(CommandStage::NormalSingle, "ffmpeg -y ..."));
+    task.current_step = 0;
+    task.media_duration = Some(60.0);
+    task.progress.percent = 0.5;
+    task.progress.percent_text = "50%".to_owned();
+    task.failure = Some(TaskFailureSummary::SpawnFailed);
+    task.revision = 7;
+
+    let replacement = Arc::new(PresetV6 {
+        video_encoder_codec: "libx264".to_owned(),
+        ..PresetV6::default()
+    });
+    assert!(task.apply_preset(Arc::clone(&replacement)));
+    assert!(Arc::ptr_eq(
+        task.preset.as_ref().expect("应用后应有预设"),
+        &replacement
+    ));
+    assert!(
+        task.output.as_os_str().is_empty(),
+        "自动命名输出应被清空以按新预设重算"
+    );
+    assert!(!task.output_auto_named);
+    assert!(task.steps.is_empty());
+    assert_eq!(task.current_step, -1);
+    assert_eq!(task.media_duration, None);
+    assert_eq!(task.progress, Progress::default());
+    assert_eq!(task.failure, None, "替换预设应清掉旧瞬态失败");
+    assert_eq!(task.revision, 8, "替换预设只递增一次展示修订号");
+    assert_eq!(task.state, TaskState::Pending);
+
+    // 显式输出（非自动命名）永远保留。
+    task.output = PathBuf::from("/videos/手动输出.mkv");
+    task.output_auto_named = false;
+    let explicit = Arc::new(PresetV6::default());
+    assert!(task.replace_preset_snapshot(Arc::clone(&explicit)));
+    assert_eq!(task.output, PathBuf::from("/videos/手动输出.mkv"));
+    assert!(!task.output_auto_named);
+
+    // 仅未处理且未执行的任务可替换。
+    let mut running = Task::new_preset("/videos/运行中.mp4", Arc::clone(&original));
+    let token = running.begin_execution();
+    assert!(token.is_valid());
+    let before = running.preset.clone();
+    assert!(!running.apply_preset(Arc::clone(&replacement)));
+    assert!(Arc::ptr_eq(
+        before.as_ref().expect("原预设"),
+        running.preset.as_ref().expect("拒绝后应保留原预设")
+    ));
+    let mut completed = new_task();
+    let token = completed.begin_execution();
+    assert!(completed.mark_completed());
+    assert!(completed.finish_execution(token));
+    let before = completed.preset.clone();
+    assert!(!completed.apply_preset(Arc::clone(&replacement)));
+    assert!(Arc::ptr_eq(
+        before.as_ref().expect("原预设"),
+        completed.preset.as_ref().expect("非未处理任务不得替换")
+    ));
+}
+
+#[test]
+fn restored_process_exposes_start_time_utc_ms() {
+    let process = RestoredProcess {
+        pid: 4242,
+        start_ticks: 77,
+        boot_id: "test-boot".to_owned(),
+        start_time_utc_ms: Some(1_700_000_000_123),
+        saved_output_kb: 512,
+    };
+    let mut task = Task::new_command_line("恢复任务", vec!["ffmpeg".to_owned()]);
+    task.state = TaskState::Running;
+    task.saved_process = Some(process.clone());
+    // 保存快照按 3FUI 约定用进度输出大小覆盖 `saved_output_kb`。
+    task.progress.size_kb = 512;
+
+    let snapshot = TaskSnapshot::from_task(&task);
+    assert_eq!(snapshot.restored, Some(process.clone()));
+    assert_eq!(
+        snapshot
+            .restored
+            .as_ref()
+            .and_then(|restored| restored.start_time_utc_ms),
+        Some(1_700_000_000_123),
+        "TaskSnapshot 应保留进程绝对启动时间"
+    );
+
+    // v2 快照 JSON 往返保留新字段；旧 v2 文件缺少该字段时回退 None。
+    let json = serde_json::to_string(&snapshot).expect("序列化 TaskSnapshot");
+    assert!(json.contains("\"start_time_utc_ms\":1700000000123"));
+    let decoded: TaskSnapshot = serde_json::from_str(&json).expect("反序列化 TaskSnapshot");
+    assert_eq!(decoded.restored, Some(process.clone()));
+    assert_eq!(decoded.to_task().saved_process, Some(process));
+    let legacy: RestoredProcess = serde_json::from_str(
+        r#"{"pid":1,"start_ticks":2,"boot_id":"old-boot","saved_output_kb":3}"#,
+    )
+    .expect("旧 JSON 应可读取");
+    assert_eq!(legacy.start_time_utc_ms, None);
+    assert_eq!(legacy.saved_output_kb, 3);
 }
