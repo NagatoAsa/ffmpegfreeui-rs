@@ -9252,6 +9252,11 @@ mod tests {
         // 后续新 Writer 的写盘不再延迟（旧 Writer 已捕获了 150ms 延迟）。
         delay_ns.store(0, Ordering::Relaxed);
 
+        // 首笔 50ms 超时窗口的验证到此结束。重建 Writer、回收旧线程与后续保存改回宽松上限：
+        // 新线程调度/写盘在 CI 负载下可能超过 50ms，继续沿用该窗口会把正常保存误判为超时
+        // （生产默认为 30s；这里取 5s，既远高于调度抖动，也能在真正卡死时较快暴露回归）。
+        state.config.writer_response_timeout = Duration::from_secs(5);
+
         // 立即再次保存（旧 Writer 仍在回收）：必须等待旧线程退出后重建 Writer 并成功写入
         // 最新队列（A + B）；旧 WriteFinished 发生在旧通道，绝不能错配为本次写入完成。
         state
