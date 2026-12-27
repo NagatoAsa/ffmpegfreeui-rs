@@ -30,6 +30,12 @@ function errorCode(response) {
     : null;
 }
 
+function isExplicitLibvmafUnavailable(text) {
+  return typeof text === 'string'
+    && /libvmaf/i.test(text)
+    && /不支持|未启用|未编译|不可用|unavailable|unsupported/i.test(text);
+}
+
 module.exports = {
   name: 'vmaf-model-check',
   phase: 'e2e',
@@ -226,6 +232,7 @@ exit 0
       const hostModels = Array.isArray(state.tools.capabilities.vmaf_models)
         ? state.tools.capabilities.vmaf_models
         : [];
+      const hostScanErrorBefore = state.tools.vmaf_check.scan_error || null;
       check(
         'quality page renders model controls and has no removed "Web unsupported" anchor',
         (await ui.controls()).every((control) => control.name !== 'tools.quality.model_refresh_disabled')
@@ -249,6 +256,7 @@ exit 0
         { timeout: hostModels.length === 0 ? 30000 : 120000, message: 'real host VMAF model check did not finish' },
       );
       const hostCheck = state.tools.vmaf_check.check;
+      const hostError = typeof hostCheck.error === 'string' ? hostCheck.error : null;
       const hostUiPost = await waitFor(
         async () => {
           const responses = pageResponses(VMAF_PATH, 'POST').slice(hostPostBefore);
@@ -256,26 +264,89 @@ exit 0
         },
         { timeout: 10000, message: 'quality-page refresh did not start a real 202 VMAF check' },
       );
+      const hostLibvmafUnavailable = isExplicitLibvmafUnavailable(hostError)
+        || isExplicitLibvmafUnavailable(hostScanErrorBefore);
+      // Ubuntu apt ffmpeg in CI is built without libvmaf. Keep the strict
+      // real-check assertions for libvmaf-capable hosts, but accept an explicit
+      // unsupported-libvmaf error on hosts that lack the filter. The fake
+      // fixture, no-FFmpeg and restart scenarios below stay unconditional.
       check(
-        'real host FFmpeg check starts via POST 202 and finishes without an error',
+        hostLibvmafUnavailable
+          ? 'host FFmpeg capability recorded: libvmaf unavailable; validating the explicit error branch'
+          : 'host FFmpeg capability recorded: libvmaf available; performing the real candidate check',
         Boolean(hostUiPost)
+          && hostUiPost.status === 202
           && hostCheck.finished === true
-          && !hostCheck.error
-          && hostCheck.checked === hostCheck.total,
-        JSON.stringify({ hostModels, check: hostCheck, postStatus: hostUiPost && hostUiPost.status }),
+          && (hostLibvmafUnavailable || !hostCheck.error),
+        JSON.stringify({
+          libvmafAvailable: !hostLibvmafUnavailable,
+          hostModels,
+          scanErrorBefore: hostScanErrorBefore,
+          checkError: hostError,
+          check: hostCheck,
+          postStatus: hostUiPost && hostUiPost.status,
+        }),
       );
-      if (hostModels.length === 0) {
+      if (hostLibvmafUnavailable) {
         check(
-          'host FFmpeg with libvmaf but no discoverable other models reports zero candidates',
-          hostCheck.total === 0 && hostCheck.other_models.length === 0,
-          JSON.stringify(hostCheck),
+          'host FFmpeg without libvmaf: POST 202 finishes with an explicit libvmaf error, zero candidates and no other models',
+          Boolean(hostUiPost)
+            && hostUiPost.status === 202
+            && hostCheck.finished === true
+            && hostCheck.running === false
+            && hostCheck.cancelled === false
+            && isExplicitLibvmafUnavailable(hostError)
+            && hostCheck.total === 0
+            && hostCheck.checked === 0
+            && Array.isArray(hostCheck.other_models)
+            && hostCheck.other_models.length === 0,
+          JSON.stringify({
+            hostModels,
+            scanErrorBefore: hostScanErrorBefore,
+            check: hostCheck,
+            postStatus: hostUiPost && hostUiPost.status,
+          }),
+        );
+        const hostAfterState = await stateNow();
+        check(
+          'quality page remains responsive after the unsupported host VMAF check (no crash)',
+          Boolean(
+            hostAfterState
+              && hostAfterState.view === 'app'
+              && hostAfterState.route === 'tools/quality'
+              && hostAfterState.tools
+              && hostAfterState.tools.vmaf_check
+              && hostAfterState.tools.vmaf_check.supported === true,
+          ),
+          JSON.stringify({
+            view: hostAfterState && hostAfterState.view,
+            route: hostAfterState && hostAfterState.route,
+            vmaf_check: hostAfterState && hostAfterState.tools && hostAfterState.tools.vmaf_check,
+          }),
         );
       } else {
         check(
-          'host FFmpeg discovered candidates and validated every one',
-          hostCheck.total >= 1 && hostCheck.checked === hostCheck.total,
-          JSON.stringify(hostCheck),
+          'real host FFmpeg check starts via POST 202 and finishes without an error',
+          Boolean(hostUiPost)
+            && hostUiPost.status === 202
+            && hostCheck.finished === true
+            && !hostCheck.error
+            && hostCheck.checked === hostCheck.total,
+          JSON.stringify({ hostModels, check: hostCheck, postStatus: hostUiPost && hostUiPost.status }),
         );
+        if (hostModels.length === 0) {
+          check(
+            'host FFmpeg with libvmaf but no discoverable other models reports zero candidates',
+            hostCheck.total === 0 && hostCheck.other_models.length === 0,
+            JSON.stringify(hostCheck),
+          );
+        } else {
+          check(
+            'host FFmpeg discovered candidates and validated every one',
+            hostCheck.total >= 1 && hostCheck.checked === hostCheck.total,
+            JSON.stringify(hostCheck),
+          );
+        }
       }
       await ui.waitForControl('tools.quality.status', { timeout: 5000 });
       await ui.waitForControlGone('tools.quality.model_cancel', { timeout: 5000 }).catch(() => {});
