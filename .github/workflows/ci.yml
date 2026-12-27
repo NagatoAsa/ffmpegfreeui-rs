@@ -206,13 +206,14 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           test "$(wasm-bindgen --version | awk '{print $2}')" = "$WASM_BINDGEN_VERSION"
 
-      - name: Install host FFmpeg fixture and bwrap (test-only; not in image)
+      - name: Install host FFmpeg fixture, bwrap, and PIL (test-only; not in image)
         shell: bash
         run: |
           set -euo pipefail
-          # 宿主 ffmpeg/ffprobe 仅作测试 fixture；bwrap 供 web-e2e.sh 隔离 /opt/ffmpeg 与无 FFmpeg 场景。
+          # 宿主 ffmpeg/ffprobe 仅作测试 fixture；bwrap 供 web-e2e.sh 隔离 /opt/ffmpeg 与无 FFmpeg 场景；
+          # python3-pil 供 ui-reuse 的原生/Web 截图对比脚本（PIL/ImageDraw/ImageStat）使用；均不进入镜像。
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg bubblewrap
+          sudo apt-get install -y --no-install-recommends ffmpeg bubblewrap python3-pil
 
       - name: Allow bwrap user namespaces for FFmpeg isolation (test-only)
         shell: bash
