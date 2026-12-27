@@ -316,22 +316,34 @@ jobs:
             - **安全边界**：单用户、无内置 TLS、无 MFA、读接口不限速；默认仅监听回环地址。对局域网/公网暴露前请放在反向代理 TLS 之后，按 `SECURITY.md` 配置并限制访问。`--web-no-auth` 仅用于本机回环直连调试。
             - **容器验证范围**：v0.11.0 基线镜像已在 Linux amd64 上用 rootless Podman 验证（含 SELinux 自动兼容）；v0.11.1 当前容器由发布工作流 container-smoke 构建与验证，发布后以仓库 Actions 与本 Release 页面实际结果为准。真实 Docker 引擎、Compose CLI、容器内浏览器级端到端、镜像健康检查调度器、arm64 运行、GPU 透传、反向代理 TLS 与非 1000 宿主 UID/GID 尚未实机验证。
 
-  # GHCR 多架构镜像发布 job（随 v* tag 运行；与 Release 同一版本，推送 :<version> 与 :latest 标签）。
+  # GHCR 多架构镜像发布（随 v* tag 运行；与 Release 同一版本，推送 :<version> 与 :latest 标签）。
   # 本 workflow 仅由 v* tag 触发；tag 必须与 Cargo.toml 版本一致（version job），镜像 tag
   # 使用同一版本（:<version> 与 :latest）。仅仓库 owner 为 NagatoAsa 时运行/推送 GHCR；
-  # fork 或其他 owner 的 tag 推送会跳过本 job，不会登录或推送任何镜像仓库。
+  # fork 或其他 owner 的 tag 推送会跳过这些 job，不会登录或推送任何镜像仓库。
   # 认证只用 GitHub 自动提供的 GITHUB_TOKEN（标准 GHCR 登录），不注入用户本地镜像源、
   # registry 认证或额外 secret；基础镜像由 Dockerfile 默认公共官方标签决定。
-  # 原生 arm64 runner 可用时可替换 QEMU；当前在 ubuntu-latest 上以 QEMU 构建 linux/arm64，
-  # arm64 仅验证进入镜像索引，未在 arm64 实机运行验证。
-  docker:
-    name: GHCR container image (linux/amd64 + linux/arm64)
+  # 构建拆为两个原生 runner 并行执行：linux/amd64 → ubuntu-latest，linux/arm64 →
+  # ubuntu-24.04-arm（GitHub 公开仓原生 ARM64 runner；不再用单 job 软件模拟 arm64 构建）。
+  # 每个平台先推送 by-digest 并上传 digest-amd64/digest-arm64 artifact，再由最终 docker job
+  # 合并多架构 manifest 并打标签；arm64 在原生 arm64 runner 上构建，但未在 arm64 实机运行验证。
+  docker-build:
+    name: GHCR image build (${{ matrix.arch }})
     needs: version
     if: github.repository_owner == 'NagatoAsa'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
 
@@ -353,10 +365,90 @@ jobs:
           printf 'name=%s\ntags=%s:%s,%s:latest\n' "$image" "$image" "$VERSION" "$image" >> "$GITHUB_OUTPUT"
           echo "image=${image}:${VERSION}"
 
-      - name: Set up QEMU (arm64 JIT; native arm runners preferred when available)
-        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
         with:
-          platforms: arm64
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.platform }} by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::build-push-action 未返回有效 digest：$DIGEST"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/digest-${{ matrix.arch }}.txt"
+
+      - name: Upload digest (${{ matrix.arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    name: GHCR multi-arch manifest (linux/amd64 + linux/arm64)
+    needs: [version, docker-build]
+    if: github.repository_owner == 'NagatoAsa'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve lowercase image name and tags
+        id: image
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in
+            ''|*[!0-9A-Za-z.+-]*)
+              echo "::error::version 输出为空或含非法字符"
+              exit 1
+              ;;
+          esac
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/ffmpegfreeui-rs"
+          printf 'name=%s\ntags=%s:%s,%s:latest\n' "$image" "$image" "$VERSION" "$image" >> "$GITHUB_OUTPUT"
+          echo "image=${image}:${VERSION}"
+
+      - name: Download amd64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digest-amd64
+          path: ${{ runner.temp }}/digests/amd64
+          merge-multiple: true
+
+      - name: Download arm64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digest-arm64
+          path: ${{ runner.temp }}/digests/arm64
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -368,18 +460,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push linux/amd64 + linux/arm64
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.image.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Create multi-arch manifest and tag
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          amd64_file="$(find "$RUNNER_TEMP/digests/amd64" -type f -name 'digest-amd64.txt' -print -quit)"
+          arm64_file="$(find "$RUNNER_TEMP/digests/arm64" -type f -name 'digest-arm64.txt' -print -quit)"
+          if [ -z "$amd64_file" ] || [ -z "$arm64_file" ]; then
+            echo "::error::缺少 amd64/arm64 digest 文件"
+            exit 1
+          fi
+          amd64="$(tr -d '[:space:]' < "$amd64_file")"
+          arm64="$(tr -d '[:space:]' < "$arm64_file")"
+          for digest in "$amd64" "$arm64"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::无效 digest：$digest"
+              exit 1
+            fi
+          done
+          if [ "$amd64" = "$arm64" ]; then
+            echo "::error::amd64 与 arm64 digest 相同，拒绝合并"
+            exit 1
+          fi
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${VERSION}" \
+            --tag "${IMAGE}:latest" \
+            "${IMAGE}@${amd64}" \
+            "${IMAGE}@${arm64}"
 
       - name: Pull smoke (amd64; arm64 index verified, not run on hardware)
         shell: bash

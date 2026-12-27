@@ -24,6 +24,7 @@ const {
   unexpectedRequestFailures,
   NAVIGATION_ABORT_PATTERNS,
   PAGE_SWEEP_ABORT_PATTERNS,
+  createRestartConsoleGate,
 } = require('./helpers/network');
 
 function pass(name, detail) {
@@ -87,6 +88,89 @@ function checkUnitFilter() {
   pass('allowlist scope: GET/SSE navigation aborts only; scan POST needs its own entry', 'unexpected=1 vs 0');
 }
 
+function checkRestartGate() {
+  const gate = createRestartConsoleGate();
+  const base = 'http://127.0.0.1:43210';
+  const pageUrl = `${base}/?page=queue`;
+  const otherPage = `${base}/?page=prepare`;
+  const request = (overrides = {}) => ({
+    method: 'GET',
+    url: `${base}/healthz`,
+    failure: 'net::ERR_CONNECTION_REFUSED',
+    at: 1000,
+    pageUrl,
+    ...overrides,
+  });
+  assert.equal(gate.allowRequest(request()), false, 'no restart window yet');
+  gate.begin({ baseUrl: base, pageUrl, at: 1000 });
+  assert.equal(gate.allowRequest(request({ at: 1010 })), false, 'window end not recorded yet');
+  assert.equal(gate.allowRequest(request({ at: 999 })), false, 'before restart window');
+  assert.equal(gate.observeRequest(request({ at: 1010 })).allowed, true, 'GET /healthz in open window');
+  assert.equal(
+    gate.observeRequest(request({ at: 1020, url: `${base}/api/v1/queue` })).allowed,
+    true,
+    'GET /api/v1/queue in open window',
+  );
+  const rejected = [
+    ['other path', request({ at: 1030, url: `${base}/api/v1/settings` })],
+    ['POST', request({ at: 1030, method: 'POST' })],
+    ['abort text', request({ at: 1030, failure: 'net::ERR_ABORTED' })],
+    ['other origin', request({ at: 1030, url: 'http://127.0.0.1:43211/healthz' })],
+    ['other page', request({ at: 1030, pageUrl: otherPage })],
+    ['missing page URL', request({ at: 1030, pageUrl: '' })],
+    ['missing time', request({ at: undefined })],
+    ['nested queue path', request({ at: 1030, url: `${base}/api/v1/queue/order` })],
+  ];
+  for (const [name, entry] of rejected) {
+    assert.equal(gate.allowRequest(entry), false, `allowRequest must reject ${name}`);
+    const record = gate.observeRequest(entry);
+    if (entry.failure === 'net::ERR_CONNECTION_REFUSED') {
+      assert.equal(record.allowed, false, `observeRequest must reject ${name}`);
+    } else {
+      assert.equal(record, null, `observeRequest must ignore non-refused ${name}`);
+    }
+  }
+  gate.end({ at: 1100, graceMs: 50 });
+  assert.equal(gate.allowRequest(request({ at: 1010 })), true, 'healthz inside closed window');
+  assert.equal(gate.allowRequest(request({ at: 1010, url: `${base}/api/v1/queue` })), true, 'queue inside closed window');
+  assert.equal(gate.allowRequest(request({ at: 1120 })), true, 'inside grace end');
+  assert.equal(gate.allowRequest(request({ at: 1160 })), false, 'after restart window');
+  assert.equal(gate.observeRequest(request({ at: 1160 })).allowed, false, 'observe after restart window');
+  const snapshot = gate.snapshot();
+  assert.equal(snapshot.window.endedAt, 1150);
+  assert.equal(snapshot.requestAllowedCount, 2);
+  assert.equal(
+    snapshot.requestNotAllowedCount,
+    rejected.filter(([, entry]) => entry.failure === 'net::ERR_CONNECTION_REFUSED').length + 1,
+  );
+  assert.equal(
+    gate.allow({ text: 'Failed to load resource: net::ERR_CONNECTION_REFUSED', url: pageUrl, at: 1050 }),
+    true,
+    'console path keeps its existing window/page rule',
+  );
+  assert.equal(
+    gate.allow({ text: 'Failed to load resource: net::ERR_CONNECTION_REFUSED', url: otherPage, at: 1050 }),
+    false,
+    'console path still rejects another page',
+  );
+  const filterEntries = [
+    request({ at: 1010, url: `${base}/healthz` }),
+    request({ at: 1010, url: `${base}/api/v1/queue` }),
+    request({ at: 1160, url: `${base}/healthz` }),
+    request({ at: 1030, url: `${base}/api/v1/settings` }),
+    request({ at: 1030, pageUrl: otherPage }),
+    request({ at: 1030, method: 'POST' }),
+    request({ at: 1030, failure: 'net::ERR_ABORTED' }),
+  ];
+  const unexpected = unexpectedRequestFailures(filterEntries, [(entry) => gate.allowRequest(entry)]);
+  assert.equal(unexpected.length, 5, 'allowRequest predicate must leave out-of-window/other failures unexpected');
+  pass('restart gate: bounded GET retry failures allowed only inside window/page; others rejected', JSON.stringify({
+    requestAllowedCount: snapshot.requestAllowedCount,
+    requestNotAllowedCount: snapshot.requestNotAllowedCount,
+    unexpectedWithGatePredicate: unexpected.length,
+  }));
+}
+
 async function checkDeliberateBrowserFailure() {
   const server = http.createServer((_request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -123,6 +207,8 @@ async function checkDeliberateBrowserFailure() {
     assert.match(failure.url, /\/deliberate-failure$/);
     assert.ok(failure.failure, 'failure error text must be present');
     assert.equal(failure.resourceType, 'fetch');
+    assert.ok(Number.isFinite(failure.at), 'failure time must be recorded');
+    assert.equal(failure.pageUrl, page.url(), 'failure page URL must be recorded');
     pass('requestfailed: deliberate abort is observed', JSON.stringify(failure));
     assert.equal(unexpectedRequestFailures(failures, []).length, 1);
     assert.equal(unexpectedRequestFailures(failures, [/deliberate-failure/]).length, 0);
@@ -151,8 +237,9 @@ async function checkDeliberateBrowserFailure() {
 
 (async () => {
   checkUnitFilter();
+  checkRestartGate();
   await checkDeliberateBrowserFailure();
-  pass('network self-test complete', '3 unit cases + deliberate Chromium abort');
+  pass('network self-test complete', '4 unit cases + deliberate Chromium abort');
 })().catch((error) => {
   console.error(`FAIL network self-test :: ${error && error.stack ? error.stack : error}`);
   process.exitCode = 1;

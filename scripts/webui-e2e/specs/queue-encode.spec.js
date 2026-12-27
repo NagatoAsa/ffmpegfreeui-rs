@@ -35,9 +35,10 @@ module.exports = {
   order: 400,
   // The suite intentionally exercises 401/session loss, CSRF 403 refresh,
   // no-FFmpeg tool/probe failures, an in-place service restart and a browser
-  // EventSource reconnect. Connection-refused console errors are tolerated
+  // EventSource reconnect. Connection-refused console errors and failed
+  // read-only polling requests (GET /healthz, GET /api/v1/queue) are tolerated
   // only for the exact tested queue page during that intentional restart
-  // window; every other console error still fails.
+  // window; every other console error/request failure still fails.
   allowedConsoleErrors: [
     /status of 401\b/,
     /status of 403\b/,
@@ -48,6 +49,7 @@ module.exports = {
   allowedRequestFailures: [
     EVENTSOURCE_ABORT_PATTERN,
     ...NAVIGATION_ABORT_PATTERNS,
+    (entry) => restartConsoleGate.allowRequest(entry),
   ],
   async run(ctx) {
     const { ui, api, page, context, check, step, baseUrl, config, mediaDir } = ctx;
@@ -55,6 +57,22 @@ module.exports = {
     page.on('console', (message) => {
       if (message.type() !== 'error') return;
       restartConsoleGate.observe({ text: message.text(), url: page.url(), at: Date.now() });
+    });
+    page.on('requestfailed', (request) => {
+      let failure = 'unknown';
+      try {
+        const details = request.failure();
+        if (details && details.errorText) failure = details.errorText;
+      } catch (error) {
+        failure = 'unknown';
+      }
+      restartConsoleGate.observeRequest({
+        method: request.method(),
+        url: request.url(),
+        failure,
+        at: Date.now(),
+        pageUrl: page.url(),
+      });
     });
     const logsRoot = path.dirname(ctx.logsDir);
     const downloadsDir = path.join(logsRoot, 'downloads');
@@ -2020,6 +2038,19 @@ module.exports = {
           observed: restartConsole.observed,
           allowedCount: restartConsole.allowedCount,
           notAllowedCount: restartConsole.notAllowedCount,
+        }),
+      );
+      check(
+        'connection-refused request failures stay inside the intentional restart window for the tested queue page and bounded read-only endpoints',
+        restartConsole.window !== null
+          && restartConsole.window.endedAt !== null
+          && restartConsole.requestNotAllowedCount === 0
+          && restartConsole.requests.every((entry) => entry.allowed),
+        JSON.stringify({
+          window: restartConsole.window,
+          requests: restartConsole.requests,
+          requestAllowedCount: restartConsole.requestAllowedCount,
+          requestNotAllowedCount: restartConsole.requestNotAllowedCount,
         }),
       );
       check(
