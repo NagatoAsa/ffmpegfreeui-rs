@@ -381,14 +381,18 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                                     let editing = edit.instance_id.as_deref()
                                         == Some(item.instance_id.as_str());
                                     if editing {
-                                        let response = ui.add_sized(
-                                            egui::vec2(ui.available_width(), 28.0),
-                                            egui::TextEdit::singleline(
-                                                &mut item.custom_filter_content,
-                                            )
-                                            .id(edit_text_id(&item.instance_id))
-                                            .margin(egui::Margin::symmetric(6, 2)),
-                                        );
+                                        let response =
+                                            ui.add_sized(
+                                                egui::vec2(ui.available_width(), 28.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut item.custom_filter_content,
+                                                )
+                                                .id(edit_text_id(&item.instance_id))
+                                                .frame(widgets::plain_text_edit_frame(
+                                                    &theme,
+                                                    egui::Margin::symmetric(6, 2),
+                                                )),
+                                            );
                                         if response.changed() {
                                             changed = true;
                                         }

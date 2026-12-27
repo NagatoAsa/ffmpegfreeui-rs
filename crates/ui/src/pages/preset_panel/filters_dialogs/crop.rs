@@ -16,18 +16,28 @@
 //!
 //! 有意差异：预览按窗口等比适配，未实现 `PixelPictureBox` 的缩放/滚动浏览。
 
+use crate::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
+#[cfg(target_arch = "wasm32")]
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
 use crate::image_scale::{display_pixels, downscale_cubic, fit_within};
+use crate::remote::probe::ProbeBackend;
 use crate::theme;
 use crate::widgets;
 
@@ -47,9 +57,11 @@ const PREVIEW_MAX_WIDTH: f32 = 732.0;
 const PREVIEW_MAX_HEIGHT: f32 = 462.0;
 /// 操作栏控件间距（Designer `JustEmptyControl` 间隔 11）。
 const OPERATION_GAP: f32 = 11.0;
-/// ffmpeg 截帧超时。
+/// ffmpeg 截帧超时（仅桌面本地截帧）。
+#[cfg(not(target_arch = "wasm32"))]
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
-/// 预览临时文件前缀（用后删除；测试按前缀统计残留）。
+/// 预览临时文件前缀（用后删除；测试按前缀统计残留；仅桌面本地截帧）。
+#[cfg(not(target_arch = "wasm32"))]
 const TEMP_PREFIX: &str = "ffmpegfreeui-rs-crop-preview-";
 /// 预览时间戳选项（3FUI `MCB_预览时间戳.Items`，首项为空 = 默认第 10 秒）。
 const TIMESTAMP_OPTIONS: [&str; 7] = [
@@ -63,7 +75,7 @@ const TIMESTAMP_OPTIONS: [&str; 7] = [
 ];
 /// 裁剪比例选项（3FUI `MCB_裁剪比例.Items`，可编辑）。
 const RATIO_OPTIONS: [&str; 7] = ["自由", "21:9", "16:9", "3:2", "2:1", "4:3", "1:1"];
-/// 可交给 ffmpeg 解码的图片扩展名（这些文件不带时间戳参数）。
+/// 可交给 ffmpeg 解码的图片扩展名（这些文件不带时间戳参数；桌面本地截帧/服务端裁剪共用）。
 const IMAGE_EXTENSIONS: &[&str] = &[
     "apng", "avif", "bmp", "dib", "exr", "gif", "hdr", "heic", "heif", "ico", "jfif", "jpe",
     "jpeg", "jpg", "jxl", "pam", "pbm", "pcx", "pfm", "pgm", "png", "pnm", "ppm", "psd", "qoi",
@@ -71,6 +83,7 @@ const IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 fn state_id() -> egui::Id {
@@ -429,11 +442,13 @@ struct PreviewResult {
     outcome: Result<PreviewImage, String>,
 }
 
-/// 临时预览文件守卫：离开作用域即删除。
+/// 临时预览文件守卫：离开作用域即删除（仅桌面本地截帧）。
+#[cfg(not(target_arch = "wasm32"))]
 struct PreviewTempFile {
     path: PathBuf,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PreviewTempFile {
     /// 在 `dir`（便携版为 `<data>/tmp/crop-preview`）中建临时 PNG 路径；目录不存在时先创建。
     fn new(dir: &Path) -> std::io::Result<Self> {
@@ -449,13 +464,15 @@ impl PreviewTempFile {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for PreviewTempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// 图片文件走直接解码，视频/其他媒体走 ffmpeg 单帧截取。
+/// 图片文件走直接解码，视频/其他媒体走 ffmpeg 单帧截取（仅桌面；Web 端由服务端截帧）。
+#[cfg(not(target_arch = "wasm32"))]
 fn load_preview(
     source: &Path,
     timestamp: Option<&str>,
@@ -500,6 +517,7 @@ fn build_preview(dynamic: image::DynamicImage, via_ffmpeg: bool) -> PreviewImage
 }
 
 /// 3FUI `提取媒体画面` 的参数顺序：`[-ss 时间戳] -i 文件 -frames:v 1 -q:v 1 输出 -y`。
+#[cfg(not(target_arch = "wasm32"))]
 fn frame_extract_command(
     ffmpeg: &Path,
     source: &Path,
@@ -527,7 +545,8 @@ fn frame_extract_command(
     command
 }
 
-/// 运行 ffmpeg 截帧：独立线程内阻塞等待；超时强制终止；临时文件由守卫删除。
+/// 运行 ffmpeg 截帧：独立线程内阻塞等待；超时强制终止；临时文件由守卫删除（仅桌面）。
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_frame(
     ffmpeg: &Path,
     source: &Path,
@@ -590,6 +609,7 @@ fn extract_frame(
 
 /// 预览用 ffmpeg：调用方传入的 Primary 解析结果优先（来源为「FFmpeg 版本管理」），
 /// 仅在无会话结果时兼容 `FFMPEGFREEUI_RS_FFMPEG`（测试钩子），最后回退 PATH 命令名 `ffmpeg`。
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_preview_ffmpeg(session: Option<&Path>, env_override: Option<&OsStr>) -> PathBuf {
     if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
         return path.to_path_buf();
@@ -600,9 +620,10 @@ fn resolve_preview_ffmpeg(session: Option<&Path>, env_override: Option<&OsStr>) 
     PathBuf::from("ffmpeg")
 }
 
-/// 解析预览 ffmpeg（UI 线程调用；结果移入后台线程）：
+/// 解析预览 ffmpeg（UI 线程调用；结果移入后台线程；仅桌面本地截帧）：
 /// 调用方传入的 Primary 解析结果 → 本次运行已发布的 Primary 解析结果
 /// (`state::runtime_ffmpeg_executable`) → 测试钩子环境变量 → PATH 命令名。
+#[cfg(not(target_arch = "wasm32"))]
 fn preview_ffmpeg(session: Option<&Path>) -> PathBuf {
     if let Some(path) = session.filter(|path| !path.as_os_str().is_empty()) {
         return path.to_path_buf();
@@ -683,6 +704,46 @@ struct CropState {
     ///
     /// 便携版：运行时临时文件只写数据目录，不写系统 `%TEMP%`；预览线程据此建临时 PNG。
     preview_tmp_dir: PathBuf,
+    /// 浏览器/远端裁剪预览的在途请求（`ProbeBackend::clip_preview`）。
+    remote_request: Option<RemoteClipRequest>,
+    /// 最近一次远端预览缓存（按输入路径 + 归一化时间戳作为键；关闭弹窗时释放）。
+    remote_cache: Option<RemoteClipCache>,
+}
+
+/// 一次远端裁剪预览请求（含后端句柄，回调只消费当前请求号，旧结果自然丢弃）。
+#[derive(Clone)]
+struct RemoteClipRequest {
+    call_id: u64,
+    key: String,
+    input: String,
+    backend: Arc<dyn ProbeBackend>,
+}
+
+/// 远端预览缓存项（避免同一输入+时间戳重复请求；弹窗关闭时释放）。
+#[derive(Clone)]
+struct RemoteClipCache {
+    key: String,
+    image: Arc<PreviewImage>,
+    source: String,
+}
+
+/// 裁剪弹窗预览状态快照（e2e/诊断；不暴露内部状态）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CropPreviewSnapshot {
+    /// 是否正在加载（本地线程或远端请求）。
+    pub loading: bool,
+    /// 是否已有可显示预览图。
+    pub has_image: bool,
+    /// 预览原图宽度。
+    pub width: u32,
+    /// 预览原图高度。
+    pub height: u32,
+    /// 最近一次错误（中文）。
+    pub error: Option<String>,
+    /// 预览源说明文本。
+    pub source: Option<String>,
+    /// 当前预览时间戳文本。
+    pub timestamp: String,
 }
 
 /// 预览显示纹理缓存项。
@@ -713,6 +774,8 @@ impl Default for CropState {
             preview_id: None,
             apply_text_pending: false,
             preview_tmp_dir: PathBuf::new(),
+            remote_request: None,
+            remote_cache: None,
         }
     }
 }
@@ -720,7 +783,8 @@ impl Default for CropState {
 /// 后台任务（系统选择器 / 预览加载线程）；`Arc<Mutex<_>>` 便于存入 egui 临时数据。
 #[derive(Clone, Default)]
 struct CropJobs {
-    picker: Option<Arc<Mutex<crate::native_picker::NativePicker>>>,
+    /// 本帧请求打开文件选择器（由统一选择器入口按策略处理）。
+    pick_requested: bool,
     job: Option<Arc<Mutex<Receiver<PreviewResult>>>>,
 }
 
@@ -796,72 +860,93 @@ fn poll_preview_job(ctx: &egui::Context) {
     save_state(ctx, state);
 }
 
-/// 轮询系统原生选择器（非阻塞）。
-fn poll_picker(ctx: &egui::Context) -> Option<crate::native_picker::NativePickOutcome> {
+/// 请求打开文件选择器（本帧标记；由 [`poll_picker`] 的统一入口按策略处理）。
+fn open_picker(ctx: &egui::Context) {
     ctx.data_mut(|data| {
-        let jobs = data.get_temp_mut_or_default::<CropJobs>(jobs_id());
-        let outcome = jobs
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.lock().ok().and_then(|picker| picker.poll()));
-        if outcome.is_some() {
-            jobs.picker = None;
-        }
-        outcome
-    })
+        data.get_temp_mut_or_default::<CropJobs>(jobs_id())
+            .pick_requested = true;
+    });
 }
 
-/// 打开系统文件选择器（后台线程，UI 不阻塞）。
-fn open_picker(ctx: &egui::Context) {
-    let picker_open = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<CropJobs>(jobs_id())
-            .picker
-            .is_some()
+/// 浏览器端截图源选择器的跨帧状态（egui 临时数据；远程 FilePicker 经 FileSource 读取媒体根）。
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+struct PendingCropPicker(Option<FilePicker>);
+
+#[cfg(target_arch = "wasm32")]
+fn pending_crop_picker_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-crop-source-picker-remote")
+}
+
+/// 浏览器端选择截图源：`FilePicker` 在远程模式下列举媒体根；确认后交给预览入口
+/// （服务端裁剪预览经 `ProbeBackend::clip_preview`）。
+#[cfg(target_arch = "wasm32")]
+fn poll_remote_crop_picker(ctx: &egui::Context, start_dir: Option<PathBuf>, triggered: bool) {
+    let pending = ctx.data_mut(|data| {
+        data.remove_temp::<PendingCropPicker>(pending_crop_picker_id())
+            .and_then(|mut wrapper| wrapper.0.take())
     });
-    if picker_open {
+    if let Some(mut picker) = pending {
+        let active_theme = theme::current(ctx);
+        match picker.show(ctx, &active_theme) {
+            FilePickerAction::Open => {
+                ctx.data_mut(|data| {
+                    data.insert_temp(pending_crop_picker_id(), PendingCropPicker(Some(picker)));
+                });
+            }
+            FilePickerAction::Cancelled => {}
+            FilePickerAction::Confirmed(outcome) => {
+                if let Some(path) = outcome.paths.into_iter().next() {
+                    let timestamp = load_state(ctx).timestamp;
+                    start_preview(ctx, path, &timestamp, None);
+                }
+            }
+        }
         return;
     }
+    if !triggered {
+        return;
+    }
+    let start = start_dir.unwrap_or_else(FilePicker::default_start_dir);
+    let picker = FilePicker::new(FilePickerMode::OpenFiles, start);
+    ctx.data_mut(|data| {
+        data.insert_temp(pending_crop_picker_id(), PendingCropPicker(Some(picker)));
+    });
+}
+
+/// 统一选择器入口：桌面默认系统对话框；无头/容器或系统对话框不可用时回退内置 picker。
+fn poll_picker(ctx: &egui::Context, session_ffmpeg: Option<&Path>) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = session_ffmpeg;
+    let triggered = ctx.data_mut(|data| {
+        let jobs = data.get_temp_mut_or_default::<CropJobs>(jobs_id());
+        std::mem::take(&mut jobs.pick_requested)
+    });
     let start_dir = load_state(ctx)
         .source_path
         .as_ref()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok());
-    match crate::native_picker::NativePicker::open(
-        crate::native_picker::NativePickMode::Files,
-        start_dir,
-    ) {
-        Ok(picker) => {
-            ctx.data_mut(|data| {
-                data.get_temp_mut_or_default::<CropJobs>(jobs_id()).picker =
-                    Some(Arc::new(Mutex::new(picker)));
-            });
-        }
-        Err(error) => set_error(
-            ctx,
-            format!(
-                "无法打开文件选择器：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
-            ),
-        ),
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    #[cfg(not(target_arch = "wasm32"))]
+    let start_dir = start_dir.or_else(|| std::env::current_dir().ok());
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器没有系统文件对话框：经已安装的 FileSource 选择媒体根内文件。
+        poll_remote_crop_picker(ctx, start_dir, triggered);
     }
-}
-
-/// 处理系统选择器结果。
-fn handle_picker_outcome(
-    ctx: &egui::Context,
-    outcome: crate::native_picker::NativePickOutcome,
-    session_ffmpeg: Option<&Path>,
-) {
-    match outcome {
-        crate::native_picker::NativePickOutcome::Picked(paths) => {
-            if let Some(path) = paths.into_iter().next() {
-                let timestamp = load_state(ctx).timestamp;
-                start_preview(ctx, path, &timestamp, session_ffmpeg);
-            }
-        }
-        crate::native_picker::NativePickOutcome::Cancelled => {}
-        crate::native_picker::NativePickOutcome::Failed(error) => {
-            set_error(ctx, format!("系统文件选择器失败：{error}"));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ctx,
+        egui::Id::unique("crop-source-picker"),
+        crate::native_picker::FallbackPickKind::File,
+        "选择截图源",
+        &[],
+        start_dir,
+        None,
+        triggered,
+    ) && let Some(path) = paths.into_iter().next()
+    {
+        let timestamp = load_state(ctx).timestamp;
+        start_preview(ctx, path, &timestamp, session_ffmpeg);
     }
 }
 
@@ -875,63 +960,228 @@ fn handle_dropped_files(ctx: &egui::Context, session_ffmpeg: Option<&Path>) {
     }
 }
 
-/// 启动后台预览加载：图片解码或 ffmpeg 截帧（ffmpeg 用会话级路径）。
+/// 裁剪弹窗预览状态快照（e2e/诊断用；不修改状态）。
+#[must_use]
+pub fn preview_snapshot(ctx: &egui::Context) -> CropPreviewSnapshot {
+    let state = load_state(ctx);
+    let image = state.image.as_ref();
+    CropPreviewSnapshot {
+        loading: state.remote_request.is_some() || state.status.is_some(),
+        has_image: image.is_some(),
+        width: image.map_or(0, |image| image.width),
+        height: image.map_or(0, |image| image.height),
+        error: state.error.clone(),
+        source: state.source.clone(),
+        timestamp: state.timestamp.clone(),
+    }
+}
+
+/// 释放远端预览的临时资源（关闭弹窗/取消）：丢弃在途请求（结果到达也不会应用）
+/// 与预览缓存（PNG 解码后的内存副本），并清除加载/错误状态；最后一张预览图保留。
+pub fn release_remote_preview(ctx: &egui::Context) {
+    let mut state = load_state(ctx);
+    if let Some(request) = state.remote_request.take() {
+        // 显式取消后端在途请求：迟到 PNG 不缓存、不再交付（释放资源）。
+        request.backend.cancel_clip_preview(request.call_id);
+    }
+    state.remote_cache = None;
+    state.status = None;
+    state.error = None;
+    save_state(ctx, state);
+}
+
+/// 由远端 PNG 字节解码预览图（选区仍使用原图坐标；视频截帧标记与桌面一致）。
+fn build_remote_preview(bytes: &[u8], input: &str) -> Result<PreviewImage, String> {
+    let dynamic = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|error| format!("无法解码裁剪预览图：{error}"))?;
+    Ok(build_preview(dynamic, !is_image_path(Path::new(input))))
+}
+
+/// 启动远端裁剪预览（`ProbeBackend::clip_preview`）：缓存命中直接显示；否则发起请求
+/// 并进入加载态。时间戳按桌面语义归一化（空/默认 → 10 秒、固定选项、自定义 trim）。
+fn start_remote_preview(
+    ctx: &egui::Context,
+    source: PathBuf,
+    timestamp_text: &str,
+    backend: Arc<dyn ProbeBackend>,
+) {
+    let input = source.to_string_lossy().into_owned();
+    let timestamp = timestamp_seconds(timestamp_text);
+    let key = format!("{input}\n{timestamp}");
+    let display = source
+        .file_name()
+        .map_or_else(|| input.clone(), |name| name.to_string_lossy().into_owned());
+    let mut state = load_state(ctx);
+    if let Some(old) = state.remote_request.take() {
+        // 切换预览源/时间戳：取消旧请求，避免旧结果继续占用资源或进入缓存。
+        old.backend.cancel_clip_preview(old.call_id);
+    }
+    if let Some(cache) = state
+        .remote_cache
+        .as_ref()
+        .filter(|cache| cache.key == key)
+        .cloned()
+    {
+        state.image = Some(Arc::clone(&cache.image));
+        state.texture = None;
+        state.selection = None;
+        state.apply_text_pending = true;
+        state.error = None;
+        state.status = None;
+        state.source = Some(cache.source);
+        state.source_path = Some(source);
+        state.remote_request = None;
+        save_state(ctx, state);
+        return;
+    }
+    state.status = Some(format!("正在加载预览：{display}"));
+    state.error = None;
+    let call_id = backend.clip_preview(input.clone(), timestamp.clone());
+    state.remote_request = Some(RemoteClipRequest {
+        call_id,
+        key,
+        input,
+        backend,
+    });
+    save_state(ctx, state);
+    ctx.request_repaint();
+}
+
+/// 每帧轮询远端裁剪预览：Pending 保持加载态；结果只消费当前请求号（过期/取消的
+/// 旧结果不会应用）；错误/解码失败显示中文错误并结束加载。
+fn poll_remote_preview(ctx: &egui::Context) {
+    let Some(request) = load_state(ctx).remote_request else {
+        return;
+    };
+    let result = request.backend.poll_clip_preview(request.call_id);
+    let mut state = load_state(ctx);
+    let is_current = state
+        .remote_request
+        .as_ref()
+        .is_some_and(|current| current.call_id == request.call_id);
+    if !is_current {
+        // 已被新请求/关闭取代：丢弃旧结果。
+        return;
+    }
+    match result {
+        None => {
+            let display = Path::new(&request.input).file_name().map_or_else(
+                || request.input.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            state.status = Some(format!("正在加载预览：{display}"));
+            save_state(ctx, state);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        Some(Ok(bytes)) => {
+            state.remote_request = None;
+            state.status = None;
+            match build_remote_preview(&bytes, &request.input) {
+                Ok(image) => {
+                    let kind = if image.via_ffmpeg {
+                        "视频截帧"
+                    } else {
+                        "图片"
+                    };
+                    let source_label = format!("{}（{kind}）", request.input);
+                    let image = Arc::new(image);
+                    state.image = Some(Arc::clone(&image));
+                    state.texture = None;
+                    state.selection = None;
+                    state.apply_text_pending = true;
+                    state.error = None;
+                    state.source = Some(source_label.clone());
+                    state.source_path = Some(PathBuf::from(&request.input));
+                    state.remote_cache = Some(RemoteClipCache {
+                        key: request.key,
+                        image,
+                        source: source_label,
+                    });
+                }
+                Err(error) => state.error = Some(error),
+            }
+            save_state(ctx, state);
+        }
+        Some(Err(message)) => {
+            state.remote_request = None;
+            state.status = None;
+            state.error = Some(format!("无法读取媒体画面：{message}"));
+            save_state(ctx, state);
+        }
+    }
+}
+
+/// 启动后台预览加载：已安装远端 `ProbeBackend`（wasm 必装；原生仅测试安装）时
+/// 经服务端截帧；否则桌面走本机图片解码/ffmpeg 截帧（原生行为不变）。
 fn start_preview(
     ctx: &egui::Context,
     source: PathBuf,
     timestamp_text: &str,
     session_ffmpeg: Option<&Path>,
 ) {
-    if !source.is_file() {
-        set_error(ctx, format!("文件不存在：{}", source.display()));
+    if let Some(backend) = crate::remote::probe::probe_backend() {
+        start_remote_preview(ctx, source, timestamp_text, backend);
         return;
     }
-    let timestamp = (!is_image_path(&source)).then(|| timestamp_seconds(timestamp_text));
-    let display = source.file_name().map_or_else(
-        || source.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let preview_tmp_dir = {
-        let mut state = load_state(ctx);
-        state.status = Some(format!("正在提取预览：{display}"));
-        state.error = None;
-        let dir = state.preview_tmp_dir.clone();
-        save_state(ctx, state);
-        dir
-    };
-    // 便携版：预览截帧写 `<data>/tmp/crop-preview`；目录未初始化说明弹窗未经 `show` 正常入口。
-    if preview_tmp_dir.as_os_str().is_empty() {
-        set_error(ctx, "预览临时目录不可用（数据目录未初始化）".to_owned());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (source, timestamp_text, session_ffmpeg);
+        set_error(ctx, "无法加载裁剪预览：探针后端未安装".to_owned());
         return;
     }
-    let thread_source = source.clone();
-    let thread_ctx = ctx.clone();
-    let ffmpeg = preview_ffmpeg(session_ffmpeg);
-    let (sender, receiver) = mpsc::channel();
-    let spawn = std::thread::Builder::new()
-        .name("ffmpegfreeui-rs-crop-preview".to_owned())
-        .spawn(move || {
-            let outcome = load_preview(
-                &thread_source,
-                timestamp.as_deref(),
-                &ffmpeg,
-                &preview_tmp_dir,
-            );
-            let _ = sender.send(PreviewResult {
-                source: thread_source,
-                outcome,
-            });
-            thread_ctx.request_repaint();
-        });
-    match spawn {
-        Ok(_) => {
-            ctx.data_mut(|data| {
-                data.get_temp_mut_or_default::<CropJobs>(jobs_id()).job =
-                    Some(Arc::new(Mutex::new(receiver)));
-            });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !source.is_file() {
+            set_error(ctx, format!("文件不存在：{}", source.display()));
+            return;
         }
-        Err(error) => {
-            set_error(ctx, format!("无法启动预览线程：{error}"));
+        let timestamp = (!is_image_path(&source)).then(|| timestamp_seconds(timestamp_text));
+        let display = source.file_name().map_or_else(
+            || source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let preview_tmp_dir = {
+            let mut state = load_state(ctx);
+            state.status = Some(format!("正在提取预览：{display}"));
+            state.error = None;
+            let dir = state.preview_tmp_dir.clone();
+            save_state(ctx, state);
+            dir
+        };
+        // 便携版：预览截帧写 `<data>/tmp/crop-preview`；目录未初始化说明弹窗未经 `show` 正常入口。
+        if preview_tmp_dir.as_os_str().is_empty() {
+            set_error(ctx, "预览临时目录不可用（数据目录未初始化）".to_owned());
+            return;
+        }
+        let thread_source = source.clone();
+        let thread_ctx = ctx.clone();
+        let ffmpeg = preview_ffmpeg(session_ffmpeg);
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("ffmpegfreeui-rs-crop-preview".to_owned())
+            .spawn(move || {
+                let outcome = load_preview(
+                    &thread_source,
+                    timestamp.as_deref(),
+                    &ffmpeg,
+                    &preview_tmp_dir,
+                );
+                let _ = sender.send(PreviewResult {
+                    source: thread_source,
+                    outcome,
+                });
+                thread_ctx.request_repaint();
+            });
+        match spawn {
+            Ok(_) => {
+                ctx.data_mut(|data| {
+                    data.get_temp_mut_or_default::<CropJobs>(jobs_id()).job =
+                        Some(Arc::new(Mutex::new(receiver)));
+                });
+            }
+            Err(error) => {
+                set_error(ctx, format!("无法启动预览线程：{error}"));
+            }
         }
     }
 }
@@ -1035,9 +1285,8 @@ pub fn show(
         }
     }
     poll_preview_job(&ctx);
-    if let Some(outcome) = poll_picker(&ctx) {
-        handle_picker_outcome(&ctx, outcome, session_ffmpeg);
-    }
+    poll_remote_preview(&ctx);
+    poll_picker(&ctx, session_ffmpeg);
     handle_dropped_files(&ctx, session_ffmpeg);
 
     let theme = theme::current(&ctx);
@@ -1059,6 +1308,10 @@ pub fn show(
     status_line(ui, &state, &theme);
     preview_area(ui, &mut state, preset, &theme);
     save_state(&ctx, state);
+    if *close {
+        // 关闭弹窗：取消在途远端请求并释放缓存/加载态（最后一张预览图保留）。
+        release_remote_preview(&ctx);
+    }
 }
 
 /// 3FUI `面板_操作栏`：打开 → 完成 → 裁剪参数 → 预览时间戳 → 裁剪比例 → 居中。
@@ -1078,11 +1331,15 @@ fn operation_bar(
     // horizontal_wrapped 会把末尾控件整体折到下一行，不裁切、不压缩控件宽度。
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        if dialog_button(ui, "打开", 70.0).clicked() {
+        let open_button = dialog_button(ui, "打开", 70.0);
+        record_crop_anchor("param.crop.open", open_button.rect);
+        if open_button.clicked() {
             open_picker(ctx);
         }
         ui.add_space(gap);
-        if dialog_button(ui, "完成", 70.0).clicked() {
+        let done_button = dialog_button(ui, "完成", 70.0);
+        record_crop_anchor("param.crop.done", done_button.rect);
+        if done_button.clicked() {
             *close = true;
         }
         ui.add_space(gap);
@@ -1095,6 +1352,7 @@ fn operation_bar(
             168.0, // Designer `MTB_裁剪参数` 168×32。
         );
         record_layout("text", "裁剪参数", Some(168.0), &response);
+        record_crop_anchor("param.crop.params", response.rect);
         let submitted = response.lost_focus()
             || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
         if submitted {
@@ -1115,6 +1373,7 @@ fn operation_bar(
             "指定时间戳",
         );
         record_layout("combo", "预览时间戳", Some(150.0), &timestamp.response);
+        record_crop_anchor("param.crop.timestamp", timestamp.response.rect);
         ui.add_space(gap);
 
         let ratio_options: Vec<String> = RATIO_OPTIONS
@@ -1163,6 +1422,13 @@ fn status_line(ui: &mut egui::Ui, state: &CropState, theme: &theme::Theme) {
     }
 }
 
+fn record_crop_anchor(name: &str, rect: egui::Rect) {
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control(name, rect);
+    #[cfg(not(feature = "e2e"))]
+    let _ = (name, rect);
+}
+
 /// 预览区：等比适配显示真实画面 + 选区绘制/鼠标/键盘交互。
 fn preview_area(
     ui: &mut egui::Ui,
@@ -1176,6 +1442,7 @@ fn preview_area(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
+        record_crop_anchor("param.crop.preview", rect);
         let painter = ui.painter();
         painter.rect_filled(rect, theme.corner_md(), theme.input_bg);
         painter.rect_stroke(
@@ -1211,6 +1478,7 @@ fn preview_area(
         egui::vec2(available.x.max(width), height),
         egui::Sense::click_and_drag(),
     );
+    record_crop_anchor("param.crop.preview", outer);
     let image_rect = egui::Rect::from_center_size(outer.center(), egui::vec2(width, height));
     state.preview_rect = image_rect;
     state.preview_id = Some(response.id);
@@ -1469,7 +1737,7 @@ fn drag_mode(
     DragMode::Create
 }
 
-/// 绘制预览图与选区（选区外压暗、边框 + 右下角把手、键盘焦点环）。
+/// 绘制预览图与选区（选区外压暗、边框 + 右下角把手）；不绘制键盘焦点环。
 fn paint_preview(
     ui: &mut egui::Ui,
     state: &CropState,
@@ -1477,7 +1745,7 @@ fn paint_preview(
     texture: &egui::TextureHandle,
     image_rect: egui::Rect,
     image: &PreviewImage,
-    response: &egui::Response,
+    _response: &egui::Response,
 ) {
     let painter = ui.painter();
     painter.rect_filled(image_rect.expand(1.0), 2.0, theme.input_bg);
@@ -1528,15 +1796,6 @@ fn paint_preview(
         );
     } else {
         painter.rect_filled(image_rect, 0.0, egui::Color32::from_black_alpha(60));
-    }
-
-    if response.has_focus() && widgets::keyboard_focus_visible(ui.ctx()) {
-        painter.rect_stroke(
-            image_rect,
-            2.0,
-            egui::Stroke::new(2.0, theme.accent),
-            egui::StrokeKind::Inside,
-        );
     }
 }
 
@@ -2081,6 +2340,258 @@ mod tests {
         assert_eq!((image.width, image.height), (64, 48));
         assert!(!image.via_ffmpeg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 浏览器端裁剪预览经 `ProbeBackend::clip_preview` 异步加载；时间戳与桌面
+    /// 一致（空→10 秒、固定选项、自定义），加载中/失败/过期结果丢弃，缓存复用与释放。
+    #[test]
+    fn crop_dialog_uses_remote_clip_on_wasm() {
+        use ffmpegfreeui_rs_core::probe::MediaInfo;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc as StdArc, Mutex};
+
+        use crate::remote::probe::ProbeBackend;
+
+        type ReadyQueue = VecDeque<(u64, Result<Vec<u8>, String>)>;
+
+        #[derive(Default)]
+        struct FakeProbe {
+            next: AtomicU64,
+            requests: Mutex<Vec<(u64, String, String)>>,
+            ready: Mutex<ReadyQueue>,
+            cancelled: Mutex<Vec<u64>>,
+        }
+
+        impl FakeProbe {
+            fn requests(&self) -> Vec<(u64, String, String)> {
+                self.requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }
+
+            fn complete(&self, request_id: u64, result: Result<Vec<u8>, String>) {
+                self.ready
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push_back((request_id, result));
+            }
+
+            fn cancelled(&self) -> Vec<u64> {
+                self.cancelled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }
+        }
+
+        impl ProbeBackend for FakeProbe {
+            fn probe(&self, _path: String) -> u64 {
+                0
+            }
+
+            fn poll(&self, _request_id: u64) -> Option<Result<MediaInfo, String>> {
+                None
+            }
+
+            fn clip_preview(&self, input: String, timestamp: String) -> u64 {
+                let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+                self.requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((id, input, timestamp));
+                id
+            }
+
+            fn poll_clip_preview(&self, request_id: u64) -> Option<Result<Vec<u8>, String>> {
+                let mut ready = self
+                    .ready
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let index = ready.iter().position(|(id, _)| *id == request_id)?;
+                ready.remove(index).map(|(_, result)| result)
+            }
+
+            fn cancel_clip_preview(&self, request_id: u64) {
+                self.cancelled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request_id);
+            }
+        }
+
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let image = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .expect("PNG 编码");
+            bytes
+        }
+
+        let ctx = test_context();
+        let fake = StdArc::new(FakeProbe::default());
+        let backend: StdArc<dyn ProbeBackend> = fake.clone();
+
+        // 空时间戳 → 桌面语义 10 秒；媒体根路径原样交给远端。
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "",
+            StdArc::clone(&backend),
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1, "首次打开只发起一次 clip-preview 请求");
+        assert_eq!(requests[0].1, "/media/in/片段 01.mp4");
+        assert_eq!(requests[0].2, "10", "空/默认时间戳映射为 10 秒");
+        let request_id = requests[0].0;
+        let loading = preview_snapshot(&ctx);
+        assert!(loading.loading, "等待服务端 PNG 时应显示加载态");
+        assert!(!loading.has_image);
+
+        // Pending → Ready：解码 PNG 并显示原图尺寸。
+        fake.complete(request_id, Ok(png(4, 3)));
+        poll_remote_preview(&ctx);
+        let ready = preview_snapshot(&ctx);
+        assert!(!ready.loading);
+        assert!(ready.has_image, "应显示服务端返回的 PNG");
+        assert_eq!((ready.width, ready.height), (4, 3));
+        assert!(ready.error.is_none(), "{:?}", ready.error);
+        assert!(
+            ready
+                .source
+                .as_deref()
+                .is_some_and(|source| source.contains("/media/in/片段 01.mp4")),
+            "{:?}",
+            ready.source
+        );
+
+        // 相同 (输入, 时间戳) 命中缓存：不再发请求，直接复用预览。
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "",
+            StdArc::clone(&backend),
+        );
+        assert_eq!(fake.requests().len(), 1, "相同缓存键不得重复请求");
+        assert!(preview_snapshot(&ctx).has_image);
+
+        // 固定选项（第一帧 → 0）是新缓存键 → 新请求；失败显示中文错误。
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "第一帧",
+            StdArc::clone(&backend),
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].2, "0");
+        fake.complete(
+            requests[1].0,
+            Err("HTTP 503 service_unavailable: 无法启动 ffmpeg".to_owned()),
+        );
+        poll_remote_preview(&ctx);
+        let failed = preview_snapshot(&ctx);
+        assert!(!failed.loading);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("无法启动 ffmpeg")),
+            "{:?}",
+            failed.error
+        );
+
+        // 过期结果丢弃：旧请求尚未完成时切换到新时间戳，旧结果到达也不会覆盖当前请求。
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "1 分钟",
+            StdArc::clone(&backend),
+        );
+        let old_id = fake.requests()[2].0;
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "2 分钟",
+            StdArc::clone(&backend),
+        );
+        let current_id = fake.requests()[3].0;
+        assert_eq!(fake.requests()[3].2, "120", "2 分钟 → 120 秒");
+        assert!(
+            fake.cancelled().contains(&old_id),
+            "切换预览源/时间戳必须取消旧的在途请求：{:?}",
+            fake.cancelled()
+        );
+        fake.complete(old_id, Ok(png(9, 9)));
+        poll_remote_preview(&ctx);
+        assert!(
+            preview_snapshot(&ctx).loading,
+            "旧请求的结果不得结束当前加载态"
+        );
+        fake.complete(current_id, Ok(png(5, 4)));
+        poll_remote_preview(&ctx);
+        let current = preview_snapshot(&ctx);
+        assert_eq!((current.width, current.height), (5, 4));
+        assert!(current.error.is_none());
+
+        // 自定义时间戳原样 trim 传递。
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            " 00:00:07.5 ",
+            StdArc::clone(&backend),
+        );
+        assert_eq!(fake.requests()[4].2, "00:00:07.5");
+        let custom_id = fake.requests()[4].0;
+
+        // 弹窗关闭释放临时资源：取消在途请求并清空缓存；再次打开相同键会重新请求。
+        release_remote_preview(&ctx);
+        assert!(
+            fake.cancelled().contains(&custom_id),
+            "释放/关闭时必须取消在途请求：{:?}",
+            fake.cancelled()
+        );
+        let released = preview_snapshot(&ctx);
+        assert!(!released.loading, "关闭后不得保留在途加载态");
+        assert!(released.error.is_none());
+        // 取消后的迟到结果不得应用（缓存/加载态已清除，图像保持上一张 5x4）。
+        fake.complete(custom_id, Ok(png(7, 7)));
+        poll_remote_preview(&ctx);
+        let after_cancel = preview_snapshot(&ctx);
+        assert_eq!((after_cancel.width, after_cancel.height), (5, 4));
+        assert!(!after_cancel.loading);
+        let before = fake.requests().len();
+        start_remote_preview(
+            &ctx,
+            PathBuf::from("/media/in/片段 01.mp4"),
+            "2 分钟",
+            backend,
+        );
+        assert_eq!(
+            fake.requests().len(),
+            before + 1,
+            "释放后相同缓存键应重新请求"
+        );
+
+        // 完成按钮关闭弹窗（`show` 收到 close）同样取消在途请求。
+        let closed_id = fake.requests().last().expect("新请求").0;
+        let mut preset = PresetV6::default();
+        let mut close = true;
+        let preview_tmp = test_crop_tmp_dir();
+        let mut output = ctx.run_ui(raw_input(772.0), |ui| {
+            show(ui, &mut preset, &mut close, None, &preview_tmp);
+        });
+        output.textures_delta.clear();
+        assert!(
+            fake.cancelled().contains(&closed_id),
+            "关闭裁剪弹窗必须取消在途预览请求：{:?}",
+            fake.cancelled()
+        );
     }
 
     #[test]

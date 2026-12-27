@@ -15,22 +15,52 @@
 //!   「复制当前视图」同源(`log_text`)；空日志不创建文件，失败经窗口提示展示；
 //! - 活动 Tab 无日志数据时返回加载请求(`LogWindowOutcome::load_requests`)，不阻塞 UI。
 
+use crate::time::Duration;
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::time::Instant;
 
 mod log_view;
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::queue::log::{ColorSpan, highlight_spans};
 
+use crate::file_picker::{FilePicker, FilePickerAction};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::native_picker;
 use crate::pages::queue::{
     PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueLogEntryUi, QueueLogLevel, QueueLogUi,
     QueuePerformanceUi,
 };
+use crate::remote::browser::{CopyFeedback, CopyProgress};
 use crate::theme::Theme;
 use crate::widgets;
 use log_view::{LogView, LogViewMode};
+
+/// 浏览器会话代次：登出/401 后由 `QueueBridgeHttp` 递增；队列页据此重置日志窗
+/// 每 Tab 的加载标记/缓存，使重登后重新 POST 订阅。
+static LOG_SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 标记浏览器会话结束（登出/401）：日志窗的加载标记与缓存需要在下次渲染时重置。
+pub fn invalidate_session_log_state() {
+    LOG_SESSION_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// 当前日志会话代次（队列页与测试用）。
+#[must_use]
+pub fn session_generation() -> u64 {
+    LOG_SESSION_GENERATION.load(Ordering::Acquire)
+}
+
+/// 是否渲染日志窗口底部的性能计数器行。
+///
+/// Web 端恒隐藏（服务端 DTO 无性能字段），原生仍按 `queue.log_performance` 显示。
+#[must_use]
+pub fn performance_counters_visible(requested: bool, on_web: bool) -> bool {
+    requested && !on_web
+}
 
 /// 日志显示模式（对应 3FUI 任务日志窗口「显示模式」下拉）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,6 +235,19 @@ impl LogTab {
         self.view.reset_lines();
     }
 
+    /// 会话结束（登出/401）：清掉加载标记与缓存行，保留 Tab 本身，使重登后
+    /// `show_inner` 重新发出 `load_requests` 并重新 POST 订阅。
+    fn reset_for_session(&mut self) {
+        self.load_requested = false;
+        self.cached_version = u64::MAX;
+        self.cached_structure_version = u64::MAX;
+        self.cached_mode = None;
+        self.cached_stage = None;
+        self.cached_theme = None;
+        self.cached_lines.clear();
+        self.view.reset_lines();
+    }
+
     /// 切换「选择文本」模式。
     ///
     /// - 进入：视图在下一次渲染时按**当时**的 `cached_lines` 冻结整块文本；
@@ -285,6 +328,14 @@ pub struct LogWindowState {
     /// 状态提示文本（无 Tab 时作为空状态显示；有 Tab 时显示在工具行下方，用于
     /// 「导出日志」成功/失败/空日志反馈）。
     pub notice: Option<String>,
+    /// 内置保存选择器（仅强制自研策略/无头/容器模式使用；桌面默认仍用系统原生保存对话框）。
+    file_picker: Option<FilePicker>,
+    /// 保存选择器对应的任务 id（确认后按任务写当前日志缓存）。
+    export_task: Option<String>,
+    /// 浏览器异步剪贴板待确认状态：成功后才把原 Tab 标记「已复制」，失败只报失败。
+    copy_feedback: CopyFeedback,
+    /// 发起复制的任务 id（多 Tab 时结果回填到原 Tab）。
+    copy_feedback_task: Option<String>,
 }
 
 impl LogWindowState {
@@ -336,6 +387,29 @@ impl LogWindowState {
         self.tabs.clear();
         self.active = 0;
         self.notice = None;
+        self.file_picker = None;
+        self.export_task = None;
+        self.copy_feedback = CopyFeedback::default();
+        self.copy_feedback_task = None;
+    }
+
+    /// 会话结束（登出/401）：清掉每个 Tab 的加载标记/缓存行与导出/选择器临时态，
+    /// 保留已打开 Tab/窗口（401 保留 page、登出后重新进入队列页可继续查看并重新订阅）。
+    pub fn reset_for_session(&mut self) {
+        for tab in &mut self.tabs {
+            tab.reset_for_session();
+        }
+        self.notice = None;
+        self.file_picker = None;
+        self.export_task = None;
+        self.copy_feedback = CopyFeedback::default();
+        self.copy_feedback_task = None;
+    }
+
+    /// 当前激活 Tab 是否已发送加载请求（测试/诊断用）。
+    #[must_use]
+    pub fn active_load_requested(&self) -> bool {
+        self.active_tab().is_some_and(|tab| tab.load_requested)
     }
 
     /// 关闭当前激活 Tab；返回被关闭的任务 id（无 Tab 时 `None`）。
@@ -534,6 +608,24 @@ pub fn show_with_logs(
     )
 }
 
+/// Web 日志窗口入口：静默隐藏性能计数器行（无额外说明）。
+pub fn show_with_logs_web(
+    ctx: &egui::Context,
+    theme: Theme,
+    state: &mut LogWindowState,
+    logs: &HashMap<String, QueueLogUi>,
+    stages: &HashMap<String, String>,
+) -> LogWindowOutcome {
+    show_inner(
+        ctx,
+        theme,
+        state,
+        |id| logs.get(id),
+        |id| stages.get(id).map(String::as_str),
+        false,
+    )
+}
+
 fn show_inner<'a, F, S>(
     ctx: &egui::Context,
     theme: Theme,
@@ -549,6 +641,21 @@ where
     let mut outcome = LogWindowOutcome::default();
     if !state.open {
         return outcome;
+    }
+    // 浏览器异步剪贴板确认：仅完成后标记原 Tab「已复制」或显示失败通知。
+    match state.copy_feedback.poll() {
+        CopyProgress::Done(Ok(())) => {
+            if let Some(task_id) = state.copy_feedback_task.take()
+                && let Some(index) = state.tabs.iter().position(|tab| tab.task_id() == task_id)
+            {
+                state.tabs[index].mark_copied();
+            }
+        }
+        CopyProgress::Done(Err(notice)) => {
+            state.copy_feedback_task = None;
+            state.notice = Some(notice);
+        }
+        CopyProgress::Pending => {}
     }
     // 3FUI 日志刷新计时器 500ms。
     ctx.request_repaint_after(Duration::from_millis(500));
@@ -607,6 +714,7 @@ where
                                     theme,
                                     state.tabs[index].display_title(),
                                     active,
+                                    state.tabs[index].task_id(),
                                 );
                                 if clicked {
                                     activate = Some(index);
@@ -636,15 +744,17 @@ where
                 ui.horizontal(|ui| {
                     let mut mode = state.tabs[index].mode;
                     let mut mode_label = mode.label().to_owned();
-                    let mode_changed = widgets::combo_field(
+                    let mode_response = widgets::combo_field(
                         ui,
                         "log-mode",
                         &mut mode_label,
                         &LogDisplayMode::ALL.map(LogDisplayMode::label),
                         190.0,
                         Some("显示模式：全部 / 不含进度 / 仅错误信息 / 当前阶段 / 进度"),
-                    )
-                    .changed();
+                    );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("log.mode", mode_response.rect);
+                    let mode_changed = mode_response.changed();
                     if mode_changed {
                         mode = LogDisplayMode::from_label(&mode_label);
                     }
@@ -660,6 +770,8 @@ where
                         &mut auto_scroll,
                         "自动滚动到底部",
                     );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("log.auto_scroll", auto_scroll_resp.rect);
                     let _ = auto_scroll_resp
                         .on_hover_text("新日志到达时自动滚动到底部；选择文本时暂停滚动（切回虚拟化后恢复）");
                     if auto_scroll != state.tabs[index].auto_scroll {
@@ -672,6 +784,8 @@ where
                         ui,
                         if selectable { "退出选择" } else { "选择文本" },
                     );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("log.select", select_resp.rect);
                     let select_clicked = select_resp.clicked();
                     let _ = select_resp.on_hover_text(
                         "选择文本：整块日志可选择（可跨行选择，Ctrl+C 复制）；选择模式下自动滚动暂停",
@@ -683,36 +797,65 @@ where
                     let copied_recently = state.tabs[index]
                         .copied_at
                         .is_some_and(|at| at.elapsed() < Duration::from_millis(1200));
-                    if widgets::secondary_button(
+                    let copy_resp = widgets::secondary_button(
                         ui,
                         if copied_recently {
                             "已复制"
                         } else {
                             "复制当前视图"
                         },
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(log_text(&state.tabs[index].cached_lines));
-                        state.tabs[index].mark_copied();
+                    );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("log.copy", copy_resp.rect);
+                    if copy_resp.clicked() {
+                        let text = log_text(&state.tabs[index].cached_lines);
+                        let task_id = state.tabs[index].task_id().to_owned();
+                        match state.copy_feedback.begin(ctx, &text) {
+                            CopyProgress::Done(Ok(())) => state.tabs[index].mark_copied(),
+                            CopyProgress::Done(Err(notice)) => state.notice = Some(notice),
+                            CopyProgress::Pending => {
+                                state.copy_feedback_task = Some(task_id);
+                            }
+                        }
                     }
                     ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "导出日志")
+                    let export_resp = widgets::secondary_button(ui, "导出日志")
                         .on_hover_text(
                             "把当前显示模式过滤后的日志保存为 UTF-8 文本文件（内容与复制一致）",
-                        )
-                        .clicked()
-                    {
+                        );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("log.export", export_resp.rect);
+                    if export_resp.clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
                         let title = state.tabs[index].display_title().to_owned();
                         let text = log_text(&state.tabs[index].cached_lines);
                         if text.is_empty() {
                             // 空日志不弹保存对话框、不创建空文件。
                             state.notice = Some(LogExportError::Empty.notice());
-                        } else if let Some(path) = rfd::FileDialog::new()
-                            .set_title("导出任务日志")
-                            .add_filter("文本文档", &["txt"])
-                            .set_file_name(export_file_name(&title))
-                            .save_file()
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        if !text.is_empty() {
+                            // 浏览器导出：经 BrowserOps 下载服务端日志文本（`task-<id>-log.txt`，
+                            // 与服务器 Content-Disposition 一致；不打开保存选择器）。
+                            let task_id = state.tabs[index].task_id().to_owned();
+                            state.notice = Some(
+                                match crate::remote::browser::download_task_log(&task_id) {
+                                    Ok(()) => "已开始下载日志".to_owned(),
+                                    Err(error) => format!("导出日志失败：{error}"),
+                                },
+                            );
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if !text.is_empty() && !native_picker::system_picker_available() {
+                            // 无头/容器/强制自研模式：打开内置保存选择器，不调用 rfd/Portal。
+                            open_internal_export_picker(state, index);
+                            state.notice = Some("请选择保存位置与文件名".to_owned());
+                        } else if !text.is_empty()
+                            && let Some(path) = native_picker::save_file(
+                                "导出任务日志",
+                                &[("文本文档", &["txt"])],
+                                &export_file_name(&title),
+                            )
                         {
                             let result =
                                 export_log_file(&path, &state.tabs[index].cached_lines);
@@ -800,6 +943,28 @@ where
             );
         });
 
+    // 内置保存选择器（仅强制自研策略/无头/容器模式打开）。
+    if let Some(mut picker) = state.file_picker.take() {
+        match picker.show(ctx, &theme) {
+            FilePickerAction::Open => state.file_picker = Some(picker),
+            FilePickerAction::Cancelled => {
+                state.export_task = None;
+            }
+            FilePickerAction::Confirmed(outcome) => {
+                let task_id = state.export_task.take();
+                if let (Some(task_id), Some(path)) = (task_id, outcome.paths.into_iter().next())
+                    && let Some(index) = state.tabs.iter().position(|tab| tab.task_id() == task_id)
+                {
+                    let notice = match export_log_file(&path, &state.tabs[index].cached_lines) {
+                        Ok(()) => format!("已导出日志：{}", path.display()),
+                        Err(error) => error.notice(),
+                    };
+                    state.notice = Some(notice);
+                }
+            }
+        }
+    }
+
     // Esc 关闭日志窗口（标准对话框行为；3FUI 任务日志窗体同样可按 Esc 关闭）。
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         window_open = false;
@@ -821,8 +986,33 @@ where
     outcome
 }
 
+/// 无头/容器/强制自研模式：打开内置保存选择器并记录目标任务（不调用 rfd）。
+#[cfg(not(target_arch = "wasm32"))]
+fn open_internal_export_picker(state: &mut LogWindowState, index: usize) {
+    let Some((task_id, title)) = state
+        .tabs
+        .get(index)
+        .map(|tab| (tab.task_id().to_owned(), tab.display_title().to_owned()))
+    else {
+        return;
+    };
+    state.export_task = Some(task_id);
+    state.file_picker = Some(FilePicker::new_save(
+        FilePicker::default_start_dir(),
+        export_file_name(&title),
+    ));
+}
+
 /// 单个 Tab：标题（点击激活）+ `×` 关闭按钮；返回 `（是否点击标题, 是否点击关闭）`。
-fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bool, bool) {
+fn tab_header(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    title: &str,
+    active: bool,
+    task_id: &str,
+) -> (bool, bool) {
+    #[cfg(not(feature = "e2e"))]
+    let _ = task_id;
     let title = widgets::ellipsize(
         ui,
         title,
@@ -859,6 +1049,12 @@ fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bo
                 if label.clicked() {
                     clicked = true;
                 }
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(&format!("log.tab.{task_id}"), label.rect);
+                #[cfg(feature = "e2e")]
+                if active {
+                    crate::e2e::record_control(&format!("log.active.{task_id}"), label.rect);
+                }
                 if label.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -875,6 +1071,8 @@ fn tab_header(ui: &mut egui::Ui, theme: Theme, title: &str, active: bool) -> (bo
                 if close.clicked() {
                     closed = true;
                 }
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(&format!("log.tab_close.{task_id}"), close.rect);
                 if close.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -914,10 +1112,12 @@ pub fn log_text(lines: &[LogLineView]) -> String {
 }
 
 /// 导出文件默认名后缀（3FUI 无此功能，按任务名 + 中文后缀命名）。
+#[cfg(not(target_arch = "wasm32"))]
 const EXPORT_FILE_SUFFIX: &str = "-日志.txt";
 
 /// 默认文件名中任务名的最大字符数（避免超过常见文件系统 255 字节的文件名上限：
 /// 80 个 CJK 字符 ≈ 240 字节，加 `-日志.txt` 仍在限内）。
+#[cfg(not(target_arch = "wasm32"))]
 const EXPORT_FILE_STEM_MAX_CHARS: usize = 80;
 
 /// 导出文件默认名：任务名（安全字符）+ `-日志.txt`。
@@ -925,6 +1125,7 @@ const EXPORT_FILE_STEM_MAX_CHARS: usize = 80;
 /// 安全字符规则与仓库其它导出/预设一致：Windows 非法文件名字符
 /// (`<>:"/\|?*`)与控制字符替换为 `_`，首尾空白/句点清理；任务名为空或全部
 /// 被清理时回退 `任务日志.txt`，过长时截断（保留文件系统可用性）。
+#[cfg(not(target_arch = "wasm32"))]
 fn export_file_name(task_title: &str) -> String {
     let mut stem: String = task_title
         .trim()
@@ -982,7 +1183,16 @@ fn export_log_file(path: &Path, lines: &[LogLineView]) -> Result<(), LogExportEr
     if text.is_empty() {
         return Err(LogExportError::Empty);
     }
-    std::fs::write(path, text.as_bytes()).map_err(|error| LogExportError::Write(error.to_string()))
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, text);
+        Err(LogExportError::Write("无法写入本机文件".to_owned()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(path, text.as_bytes())
+            .map_err(|error| LogExportError::Write(error.to_string()))
+    }
 }
 
 /// 性能计数器行文本：3FUI 原文「当前任务没有活动进程」/「任务性能计数器不可用」/
@@ -1517,6 +1727,32 @@ mod tests {
         (texts, outcome)
     }
 
+    /// 无头渲染 Web 日志窗（`show_with_logs_web`：隐藏性能计数器并显示说明）。
+    fn render_log_window_web(
+        state: &mut LogWindowState,
+        logs: &HashMap<String, QueueLogUi>,
+        stages: &HashMap<String, String>,
+        passes: usize,
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..passes {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                let _ = show_with_logs_web(ctx, Theme::dark(), state, logs, stages);
+            });
+            texts = collect_texts(&output);
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
     /// 无头渲染日志窗两帧（单日志入口）。
     fn render_window_texts(show_performance: bool, with_log: bool) -> Vec<String> {
         let log = log_ui(
@@ -1561,6 +1797,82 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("当前任务没有活动进程"))
         );
+    }
+
+    #[test]
+    fn web_performance_counters_are_hidden_silently() {
+        // Web 端没有服务端性能计时 DTO：即使日志数据带性能字段、设置打开，
+        // 也静默隐藏计数器行，不显示任何 Web 专属说明。
+        assert!(!performance_counters_visible(true, true));
+        assert!(!performance_counters_visible(false, true));
+        assert!(performance_counters_visible(true, false));
+
+        let mut state = LogWindowState::default();
+        state.open_task("task-1");
+        let log = log_ui(
+            "task-1",
+            "任务",
+            1,
+            vec![entry(QueueLogLevel::Output, "frame= 1", "")],
+        );
+        let mut logs = HashMap::new();
+        logs.insert("task-1".to_owned(), log);
+        let texts = render_log_window_web(&mut state, &logs, &HashMap::new(), 2);
+        assert!(
+            !texts.iter().any(|text| text.contains("Web")),
+            "Web 日志窗不得显示 Web 专属说明：{texts:#?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("性能计数器")),
+            "Web 日志窗不应显示性能计数器或说明：{texts:#?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("CPU ")),
+            "Web 日志窗不得渲染性能计数器行：{texts:#?}"
+        );
+    }
+
+    #[test]
+    fn reset_for_session_clears_load_request_and_reissues_load() {
+        let mut state = LogWindowState::default();
+        state.open_task("task-1");
+        let log = log_ui(
+            "task-1",
+            "任务",
+            2,
+            vec![entry(QueueLogLevel::Output, "frame= 1", "")],
+        );
+        let mut logs = HashMap::new();
+        logs.insert("task-1".to_owned(), log);
+        let (_texts, _outcome) = render_log_window(&mut state, &logs, &HashMap::new(), false, 2);
+        assert!(
+            state.active_tab().is_some_and(|tab| tab.line_count() > 0),
+            "日志行应已缓存"
+        );
+        state.mark_load_requested("task-1");
+        assert!(state.active_load_requested());
+
+        // 登出/401 清理：清加载标记与缓存行，但保留已打开 Tab。
+        state.reset_for_session();
+        assert!(
+            state.open && state.tab_count() == 1,
+            "会话清理保留日志窗/Tab"
+        );
+        assert!(!state.active_load_requested(), "加载标记必须清除");
+        assert_eq!(state.active_tab().map(|tab| tab.line_count()), Some(0));
+
+        // 重登后没有日志缓存（服务端订阅已随会话结束）：下一帧应重新请求加载。
+        let (_texts, outcome) =
+            render_log_window(&mut state, &HashMap::new(), &HashMap::new(), false, 2);
+        assert_eq!(
+            outcome.load_requests,
+            vec!["task-1".to_owned()],
+            "重登后必须重新发出 load_request（桥随后 POST /tasks/{{id}}/log）"
+        );
+        // 已重新请求后，同一帧状态不重复刷请求。
+        let (_texts, again) =
+            render_log_window(&mut state, &HashMap::new(), &HashMap::new(), false, 2);
+        assert!(again.load_requests.is_empty(), "重复渲染不得每帧重复请求");
     }
 
     #[test]
@@ -2154,5 +2466,19 @@ mod tests {
                 .any(|text| text.contains("ffmpeg version 8.1.3"))
         );
         assert!(texts.iter().any(|text| text.contains("CPU 187.5%")));
+    }
+    #[test]
+    fn internal_export_picker_uses_builtin_save_mode() {
+        let mut state = LogWindowState::default();
+        state.open_task_with_title("task-1", "任务 A");
+        let index = state.active_index().expect("应有活动 Tab");
+        open_internal_export_picker(&mut state, index);
+        assert_eq!(state.export_task.as_deref(), Some("task-1"));
+        let picker = state.file_picker.as_ref().expect("应打开内置保存选择器");
+        assert!(picker.is_save_mode());
+        assert_eq!(picker.save_file_name(), Some("任务 A-日志.txt"));
+        state.close();
+        assert!(state.file_picker.is_none());
+        assert!(state.export_task.is_none());
     }
 }

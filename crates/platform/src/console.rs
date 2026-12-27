@@ -58,7 +58,7 @@ fn is_redirected(handle: HANDLE) -> bool {
 /// `GENERIC_READ`。实测只给 `FILE_GENERIC_WRITE` 时 `GetConsoleMode` 返回
 /// `ERROR_ACCESS_DENIED`，标准库据此把 stdout/stderr 当**非控制台**处理，
 /// 直接把 UTF-8 字节写进控制台；默认 CP936 的 cmd 因此把中文错误显示成乱码
-/// （F3-1：`--ffmpeg <非法路径>` 的中文提示在真实控制台不可读，`chcp 65001`
+/// （`--ffmpeg <非法路径>` 的中文提示在真实控制台不可读，`chcp 65001`
 /// 才正好“碰对”）。带上读权限后标准库走 `WriteConsoleW`，控制台按自己的
 /// 代码页正确显示。
 fn open_console_output() -> Option<HANDLE> {
@@ -140,7 +140,7 @@ mod tests {
         }
     }
 
-    /// F3-1 回归：`open_console_output()` 返回的 `CONOUT$` 句柄必须支持 `GetConsoleMode`。
+    /// 回归：`open_console_output()` 返回的 `CONOUT$` 句柄必须支持 `GetConsoleMode`。
     ///
     /// 只带 `FILE_GENERIC_WRITE` 时该调用失败（需要 `GENERIC_READ`），Rust 标准库随即把
     /// stdout/stderr 当非控制台按 UTF-8 字节直写 → 默认 CP936 的 cmd 控制台中文乱码。

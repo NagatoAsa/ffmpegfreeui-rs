@@ -8,8 +8,11 @@
 //! 评测在 app 宿主后台执行，本页每帧读取 [`QualityRunState`] 快照展示实时状态。
 
 use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +26,9 @@ use ffmpegfreeui_rs_core::tools::quality::{
     parse_time_seconds, parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model,
 };
 
-use crate::pages::tools::{take_dropped_paths, tmp_dir};
+use crate::pages::tools::{
+    PROBE_PENDING_MESSAGE, action_disabled_reason, record_anchor, take_dropped_paths, tmp_dir,
+};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -157,7 +162,7 @@ pub struct QualityFileSnapshot {
 }
 
 /// 「检查其他 VMAF 模型」快照（UI 展示/追加用）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmafModelCheckSnapshot {
     /// 是否正在后台检查。
     pub running: bool,
@@ -252,6 +257,24 @@ impl VmafModelCheckState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// 应用宿主轮询到的服务端快照（Web 端 `HttpToolsHost` 经远端 API 读取；原生仍由
+    /// app 宿主的 `VmafCheckSink` 调用 `begin/progress/finish` 写入）。
+    ///
+    /// 服务端快照是权威（`running/finished/cancelled/total/checked/current_model/
+    /// other_models/cuda_available/error` 全量覆盖）；本地已 `request_cancel()` 时保留
+    /// `cancelled=true`，避免取消点击到服务端确认之间界面回退。
+    pub fn apply_snapshot(&self, snapshot: VmafModelCheckSnapshot) {
+        let mut next = snapshot;
+        if self.cancel.load(Ordering::SeqCst) {
+            next.cancelled = true;
+        }
+        let mut current = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *current = next;
     }
 }
 
@@ -855,44 +878,67 @@ impl QualityRunState {
     }
 
     /// 状态迁移后自动保存（逐帧进度更新不会调用这里）。
+    ///
+    /// 浏览器端不写本机 `QualityPage.json`（不持久化；改为服务端结果）。
     fn persist_current(&self) {
-        let mut bridge = self
-            .persist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !bridge.initialized || bridge.blocked || bridge.root.is_none() || bridge.config.is_none()
+        #[cfg(target_arch = "wasm32")]
         {
-            return;
+            let _ = self;
         }
-        let snapshot = self.snapshot();
-        let _ = persist_locked(&mut bridge, &snapshot);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut bridge = self
+                .persist
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !bridge.initialized
+                || bridge.blocked
+                || bridge.root.is_none()
+                || bridge.config.is_none()
+            {
+                return;
+            }
+            let snapshot = self.snapshot();
+            let _ = persist_locked(&mut bridge, &snapshot);
+        }
     }
 
     /// UI 帧末保存：与后台自动保存共用同一协调器锁，持锁读取实时快照与最新配置。
     fn persist_page(&self, root: &Path, config: serde_json::Value) -> io::Result<PersistResult> {
-        let mut bridge = self
-            .persist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if bridge.root.as_deref() != Some(root) {
-            *bridge = QualityPersistBridge {
-                root: Some(root.to_owned()),
-                ..QualityPersistBridge::default()
-            };
-        }
-        let snapshot = self.snapshot();
-        if !bridge.initialized {
-            bridge.initialized = true;
-            bridge.config = Some(config);
-            bridge.last_written.clear();
-            bridge.dirty = true;
-        } else if !(snapshot.running && bridge.config.is_some())
-            && bridge.config.as_ref() != Some(&config)
+        #[cfg(target_arch = "wasm32")]
         {
-            bridge.config = Some(config);
-            bridge.dirty = true;
+            let _ = (self, root, config);
+            return Ok(PersistResult {
+                changed: false,
+                json: String::new(),
+            });
         }
-        persist_locked(&mut bridge, &snapshot)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut bridge = self
+                .persist
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if bridge.root.as_deref() != Some(root) {
+                *bridge = QualityPersistBridge {
+                    root: Some(root.to_owned()),
+                    ..QualityPersistBridge::default()
+                };
+            }
+            let snapshot = self.snapshot();
+            if !bridge.initialized {
+                bridge.initialized = true;
+                bridge.config = Some(config);
+                bridge.last_written.clear();
+                bridge.dirty = true;
+            } else if !(snapshot.running && bridge.config.is_some())
+                && bridge.config.as_ref() != Some(&config)
+            {
+                bridge.config = Some(config);
+                bridge.dirty = true;
+            }
+            persist_locked(&mut bridge, &snapshot)
+        }
     }
 
     fn attached_frame_step(&self) -> u32 {
@@ -1037,11 +1083,28 @@ pub struct QualityPageState {
     /// 是否正在检查其他 VMAF 模型（检查期间禁用刷新/评测）。
     pub model_checking: bool,
     /// 结果浮动提示（文案, 创建时间；3FUI 锚定 MCB_模型选择、3000ms）。
-    pub model_check_tip: Option<(String, std::time::Instant)>,
+    pub model_check_tip: Option<(String, crate::time::Instant)>,
     /// 模型选择控件矩形（浮动提示锚点）。
     pub model_anchor: Option<egui::Rect>,
     /// 截图演示：已注入「检查其他模型」结果（仅 `FFMPEGFREEUI_RS_QUALITY_CHECK_DEMO=1`）。
     pub demo_check_injected: bool,
+    /// Web 端远程文件选择器（`FilePicker`；原生不使用）。
+    pub web_picker: Option<crate::file_picker::FilePicker>,
+    /// Web 端选择器目标（原视频/对比视频/本地模型）。
+    pub web_picker_target: Option<QualityPickerTarget>,
+    /// Web 端开始评测正在等待异步探测缓存（下一帧自动重试）。
+    pub web_pending_start: bool,
+}
+
+/// Web 端质量评测页文件选择器目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityPickerTarget {
+    /// 选择原视频（媒体根单选）。
+    Reference,
+    /// 添加对比视频（媒体根多选）。
+    Candidates,
+    /// 浏览本地模型 JSON（只读素材路径）。
+    LocalModel,
 }
 
 impl Default for QualityPageState {
@@ -1080,6 +1143,9 @@ impl Default for QualityPageState {
             model_check_tip: None,
             model_anchor: None,
             demo_check_injected: false,
+            web_picker: None,
+            web_picker_target: None,
+            web_pending_start: false,
         }
     }
 }
@@ -1293,7 +1359,8 @@ fn rebuild_models(page: &mut QualityPageState) {
     page.pending_model = None;
 }
 
-/// 页面状态文件路径（数据目录根）。
+/// 页面状态文件路径（数据目录根；仅桌面持久化）。
+#[cfg(not(target_arch = "wasm32"))]
 fn persist_path(app: &AppState) -> PathBuf {
     app.data.root.join("QualityPage.json")
 }
@@ -1573,6 +1640,7 @@ fn persisted_document_json(config: &serde_json::Value, snapshot: &QualityRunSnap
 }
 
 /// 协调器持锁写入：只有成功落盘后才更新指纹；瞬时失败置脏供下一次 render/状态迁移重试。
+#[cfg(not(target_arch = "wasm32"))]
 fn persist_locked(
     bridge: &mut QualityPersistBridge,
     snapshot: &QualityRunSnapshot,
@@ -1619,6 +1687,7 @@ fn persist_locked(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn restore_cell(
     saved: &serde_json::Value,
     metric: QualityMetric,
@@ -1740,6 +1809,7 @@ fn restore_cell(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn restore_file(
     saved: &serde_json::Value,
     default_frame_step: u32,
@@ -1837,6 +1907,7 @@ fn restore_file(
 }
 
 /// 解析新版 `evaluation` 对象；旧版仅配置文档（无 `evaluation`）返回 `None`。
+#[cfg(not(target_arch = "wasm32"))]
 fn restored_snapshot_from_document(value: &serde_json::Value) -> Option<QualityRunSnapshot> {
     let evaluation = value.get("evaluation")?.as_object()?;
     let config_step = subsample_step_from_config(Some(value));
@@ -1956,6 +2027,7 @@ fn restored_snapshot_from_document(value: &serde_json::Value) -> Option<QualityR
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mark_persisted_page_blocked(page: &mut QualityPageState, message: String) {
     page.persist_blocked = true;
     page.persist_error = Some(message.clone());
@@ -1965,10 +2037,12 @@ fn mark_persisted_page_blocked(page: &mut QualityPageState, message: String) {
 }
 
 /// 原子写页面状态：同目录唯一临时文件 + 改名替换；已有文件损坏时拒绝覆盖。
+#[cfg(not(target_arch = "wasm32"))]
 fn write_quality_json_atomic(path: &Path, text: &str) -> io::Result<()> {
     write_quality_json_atomic_with_rename(path, text, |temp, target| fs::rename(temp, target))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_quality_json_atomic_with_rename(
     path: &Path,
     text: &str,
@@ -2032,206 +2106,221 @@ fn write_quality_json_atomic_with_rename(
 }
 
 /// 从磁盘恢复页面配置与整轮评测结果（新版返回恢复快照；旧版无结果返回 `None`）。
+///
+/// 浏览器端没有本机 `QualityPage.json`，恒返回 `None`。
 fn load_persisted_page(app: &AppState, page: &mut QualityPageState) -> Option<QualityRunSnapshot> {
-    let path = persist_path(app);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let config = persisted_config_value(page);
-            page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
-            return None;
-        }
-        Err(error) => {
-            mark_persisted_page_blocked(
-                page,
-                format!("读取质量评测页面状态失败，已保留原文件并暂停自动保存：{error}"),
-            );
-            return None;
-        }
-    };
-    let value = match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value @ serde_json::Value::Object(_)) => value,
-        Ok(_) => {
-            mark_persisted_page_blocked(
-                page,
-                "质量评测页面状态文件损坏（顶层不是对象），已保留原文件并暂停自动保存。".to_owned(),
-            );
-            return None;
-        }
-        Err(error) => {
-            mark_persisted_page_blocked(
-                page,
-                format!(
-                    "质量评测页面状态文件损坏（JSON 无法解析：{error}），已保留原文件并暂停自动保存。"
-                ),
-            );
-            return None;
-        }
-    };
-    if let Some(version) = value.get("version") {
-        match version.as_u64() {
-            Some(version) if version <= QUALITY_PERSIST_VERSION => {}
-            Some(version) => {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, page);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = persist_path(app);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let config = persisted_config_value(page);
+                page.last_persisted =
+                    persisted_document_json(&config, &QualityRunSnapshot::default());
+                return None;
+            }
+            Err(error) => {
                 mark_persisted_page_blocked(
                     page,
-                    format!("质量评测页面状态版本较新（{version}），已保留原文件并暂停自动保存。"),
+                    format!("读取质量评测页面状态失败，已保留原文件并暂停自动保存：{error}"),
                 );
                 return None;
             }
-            None => {
+        };
+        let value = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value @ serde_json::Value::Object(_)) => value,
+            Ok(_) => {
                 mark_persisted_page_blocked(
                     page,
-                    "质量评测页面状态文件损坏（版本字段无效），已保留原文件并暂停自动保存。"
+                    "质量评测页面状态文件损坏（顶层不是对象），已保留原文件并暂停自动保存。"
                         .to_owned(),
                 );
                 return None;
             }
-        }
-    }
-    if value
-        .get("evaluation")
-        .is_some_and(|evaluation| !evaluation.is_object())
-    {
-        mark_persisted_page_blocked(
-            page,
-            "质量评测页面状态文件损坏（结果字段不是对象），已保留原文件并暂停自动保存。".to_owned(),
-        );
-        return None;
-    }
-    if let Some(text) = value.get("reference").and_then(serde_json::Value::as_str) {
-        page.reference = text.to_owned();
-    }
-    let had_candidates_config = value
-        .get("candidates")
-        .and_then(serde_json::Value::as_array)
-        .is_some();
-    if let Some(items) = value
-        .get("candidates")
-        .and_then(serde_json::Value::as_array)
-    {
-        page.candidates = items
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(|path| QualityCandidateUi {
-                path: path.to_owned(),
-            })
-            .collect();
-    }
-    for (key, target) in [("duration", &mut page.duration), ("start", &mut page.start)] {
-        if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
-            *target = text.to_owned();
-        }
-    }
-    if let Some(flags) = value
-        .get("metric_flags")
-        .and_then(serde_json::Value::as_array)
-    {
-        for (index, flag) in flags.iter().take(4).enumerate() {
-            page.metric_flags[index] = flag.as_bool().unwrap_or(true);
-        }
-    }
-    if let Some(pool) = value.get("pool_index").and_then(serde_json::Value::as_u64) {
-        page.pool_index = (pool as usize).min(POOL_OPTIONS.len() - 1);
-    }
-    if let Some(subsample) = value
-        .get("subsample_index")
-        .and_then(serde_json::Value::as_u64)
-    {
-        page.subsample_index = (subsample as usize).min(SUBSAMPLE_OPTIONS.len() - 1);
-    }
-    if let Some(model) = value.get("model").and_then(serde_json::Value::as_object) {
-        let label = model
-            .get("label")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("AUTO")
-            .to_owned();
-        let cuda = model
-            .get("cuda")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let local = model
-            .get("local")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if label.eq_ignore_ascii_case("AUTO") {
-            page.pending_model = Some(("AUTO".to_owned(), false, false));
-        } else {
-            page.pending_model = Some((label, cuda, local));
-        }
-    }
-    if let Some(models) = value
-        .get("local_models")
-        .and_then(serde_json::Value::as_array)
-    {
-        for path in models.iter().filter_map(serde_json::Value::as_str) {
-            page.local_models.push(VmafModelItem::local(path));
-        }
-    }
-    if let Some(metric) = value
-        .get("chart_metric")
-        .and_then(serde_json::Value::as_u64)
-    {
-        page.chart_metric = (metric as usize).min(3);
-    }
-    let mut restored = restored_snapshot_from_document(&value);
-    if let Some(snapshot) = &mut restored {
-        let mut candidate_paths: Vec<String> = page
-            .candidates
-            .iter()
-            .filter(|candidate| Path::new(&candidate.path).is_file())
-            .map(|candidate| candidate.path.clone())
-            .collect();
-        // 有候选配置时用户列表是权威来源：磁盘里的旧结果不得把已移除候选加回来。
-        if !had_candidates_config {
-            for file in &snapshot.files {
-                if !candidate_paths.iter().any(|path| path == &file.path) {
-                    candidate_paths.push(file.path.clone());
+            Err(error) => {
+                mark_persisted_page_blocked(
+                    page,
+                    format!(
+                        "质量评测页面状态文件损坏（JSON 无法解析：{error}），已保留原文件并暂停自动保存。"
+                    ),
+                );
+                return None;
+            }
+        };
+        if let Some(version) = value.get("version") {
+            match version.as_u64() {
+                Some(version) if version <= QUALITY_PERSIST_VERSION => {}
+                Some(version) => {
+                    mark_persisted_page_blocked(
+                        page,
+                        format!(
+                            "质量评测页面状态版本较新（{version}），已保留原文件并暂停自动保存。"
+                        ),
+                    );
+                    return None;
+                }
+                None => {
+                    mark_persisted_page_blocked(
+                        page,
+                        "质量评测页面状态文件损坏（版本字段无效），已保留原文件并暂停自动保存。"
+                            .to_owned(),
+                    );
+                    return None;
                 }
             }
         }
-        page.candidates = candidate_paths
-            .iter()
-            .map(|path| QualityCandidateUi { path: path.clone() })
-            .collect();
-        // 恢复行顺序跟随候选列表（用户可能重排或新增尚未评测的候选）。
-        let mut ordered = Vec::with_capacity(snapshot.files.len());
-        for candidate in &page.candidates {
-            if let Some(position) = snapshot
-                .files
+        if value
+            .get("evaluation")
+            .is_some_and(|evaluation| !evaluation.is_object())
+        {
+            mark_persisted_page_blocked(
+                page,
+                "质量评测页面状态文件损坏（结果字段不是对象），已保留原文件并暂停自动保存。"
+                    .to_owned(),
+            );
+            return None;
+        }
+        if let Some(text) = value.get("reference").and_then(serde_json::Value::as_str) {
+            page.reference = text.to_owned();
+        }
+        let had_candidates_config = value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+        if let Some(items) = value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+        {
+            page.candidates = items
                 .iter()
-                .position(|file| file.path == candidate.path)
-                && !ordered
-                    .iter()
-                    .any(|file: &QualityFileSnapshot| file.path == candidate.path)
-            {
-                ordered.push(snapshot.files[position].clone());
+                .filter_map(serde_json::Value::as_str)
+                .map(|path| QualityCandidateUi {
+                    path: path.to_owned(),
+                })
+                .collect();
+        }
+        for (key, target) in [("duration", &mut page.duration), ("start", &mut page.start)] {
+            if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
+                *target = text.to_owned();
             }
         }
-        snapshot.files = ordered;
-        if snapshot.metrics.is_empty() {
-            snapshot.metrics = page.selected_metrics();
+        if let Some(flags) = value
+            .get("metric_flags")
+            .and_then(serde_json::Value::as_array)
+        {
+            for (index, flag) in flags.iter().take(4).enumerate() {
+                page.metric_flags[index] = flag.as_bool().unwrap_or(true);
+            }
         }
-        if snapshot.actual_model.is_empty() {
-            snapshot.actual_model = snapshot
-                .files
+        if let Some(pool) = value.get("pool_index").and_then(serde_json::Value::as_u64) {
+            page.pool_index = (pool as usize).min(POOL_OPTIONS.len() - 1);
+        }
+        if let Some(subsample) = value
+            .get("subsample_index")
+            .and_then(serde_json::Value::as_u64)
+        {
+            page.subsample_index = (subsample as usize).min(SUBSAMPLE_OPTIONS.len() - 1);
+        }
+        if let Some(model) = value.get("model").and_then(serde_json::Value::as_object) {
+            let label = model
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("AUTO")
+                .to_owned();
+            let cuda = model
+                .get("cuda")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let local = model
+                .get("local")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if label.eq_ignore_ascii_case("AUTO") {
+                page.pending_model = Some(("AUTO".to_owned(), false, false));
+            } else {
+                page.pending_model = Some((label, cuda, local));
+            }
+        }
+        if let Some(models) = value
+            .get("local_models")
+            .and_then(serde_json::Value::as_array)
+        {
+            for path in models.iter().filter_map(serde_json::Value::as_str) {
+                page.local_models.push(VmafModelItem::local(path));
+            }
+        }
+        if let Some(metric) = value
+            .get("chart_metric")
+            .and_then(serde_json::Value::as_u64)
+        {
+            page.chart_metric = (metric as usize).min(3);
+        }
+        let mut restored = restored_snapshot_from_document(&value);
+        if let Some(snapshot) = &mut restored {
+            let mut candidate_paths: Vec<String> = page
+                .candidates
                 .iter()
-                .find_map(|file| {
-                    file.cells
+                .filter(|candidate| Path::new(&candidate.path).is_file())
+                .map(|candidate| candidate.path.clone())
+                .collect();
+            // 有候选配置时用户列表是权威来源：磁盘里的旧结果不得把已移除候选加回来。
+            if !had_candidates_config {
+                for file in &snapshot.files {
+                    if !candidate_paths.iter().any(|path| path == &file.path) {
+                        candidate_paths.push(file.path.clone());
+                    }
+                }
+            }
+            page.candidates = candidate_paths
+                .iter()
+                .map(|path| QualityCandidateUi { path: path.clone() })
+                .collect();
+            // 恢复行顺序跟随候选列表（用户可能重排或新增尚未评测的候选）。
+            let mut ordered = Vec::with_capacity(snapshot.files.len());
+            for candidate in &page.candidates {
+                if let Some(position) = snapshot
+                    .files
+                    .iter()
+                    .position(|file| file.path == candidate.path)
+                    && !ordered
                         .iter()
-                        .map(|cell| cell.actual_model.clone())
-                        .find(|model| !model.is_empty())
-                })
-                .unwrap_or_default();
+                        .any(|file: &QualityFileSnapshot| file.path == candidate.path)
+                {
+                    ordered.push(snapshot.files[position].clone());
+                }
+            }
+            snapshot.files = ordered;
+            if snapshot.metrics.is_empty() {
+                snapshot.metrics = page.selected_metrics();
+            }
+            if snapshot.actual_model.is_empty() {
+                snapshot.actual_model = snapshot
+                    .files
+                    .iter()
+                    .find_map(|file| {
+                        file.cells
+                            .iter()
+                            .map(|cell| cell.actual_model.clone())
+                            .find(|model| !model.is_empty())
+                    })
+                    .unwrap_or_default();
+            }
+            if !snapshot.note.is_empty() {
+                page.model_note = snapshot.note.clone();
+            }
+            page.last_persisted = persisted_document_json(&persisted_config_value(page), snapshot);
+        } else {
+            let config = persisted_config_value(page);
+            page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
         }
-        if !snapshot.note.is_empty() {
-            page.model_note = snapshot.note.clone();
-        }
-        page.last_persisted = persisted_document_json(&persisted_config_value(page), snapshot);
-    } else {
-        let config = persisted_config_value(page);
-        page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
+        restored
     }
-    restored
 }
 
 /// UI 帧末保存入口：有宿主时统一交给实时协调器，持同一锁读取最新配置与快照。
@@ -2240,42 +2329,51 @@ fn save_persisted_page(
     page: &mut QualityPageState,
     run_state: Option<&QualityRunState>,
 ) -> bool {
-    if page.persist_blocked {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, page, run_state);
         return false;
     }
-    let config = persisted_config_value(page);
-    let result = if let Some(state) = run_state {
-        state.persist_page(&app.data.root, config)
-    } else {
-        let json = persisted_document_json(&config, &QualityRunSnapshot::default());
-        if json == page.last_persisted {
-            Ok(PersistResult {
-                changed: false,
-                json,
-            })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if page.persist_blocked {
+            return false;
+        }
+        let config = persisted_config_value(page);
+        let result = if let Some(state) = run_state {
+            state.persist_page(&app.data.root, config)
         } else {
-            write_quality_json_atomic(&persist_path(app), &json).map(|()| PersistResult {
-                changed: true,
-                json,
-            })
-        }
-    };
-    match result {
-        Ok(outcome) => {
-            page.last_persisted = outcome.json;
-            page.persist_error = None;
-            outcome.changed
-        }
-        Err(error) => {
-            if error.kind() == io::ErrorKind::InvalidData {
-                mark_persisted_page_blocked(
-                    page,
-                    "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。".to_owned(),
-                );
+            let json = persisted_document_json(&config, &QualityRunSnapshot::default());
+            if json == page.last_persisted {
+                Ok(PersistResult {
+                    changed: false,
+                    json,
+                })
             } else {
-                page.persist_error = Some(format!("保存质量评测页面状态失败：{error}"));
+                write_quality_json_atomic(&persist_path(app), &json).map(|()| PersistResult {
+                    changed: true,
+                    json,
+                })
             }
-            false
+        };
+        match result {
+            Ok(outcome) => {
+                page.last_persisted = outcome.json;
+                page.persist_error = None;
+                outcome.changed
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    mark_persisted_page_blocked(
+                        page,
+                        "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。"
+                            .to_owned(),
+                    );
+                } else {
+                    page.persist_error = Some(format!("保存质量评测页面状态失败：{error}"));
+                }
+                false
+            }
         }
     }
 }
@@ -2321,6 +2419,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
 /// 质量评测页正文（布局与原 3FUI 对齐，见模块文档）。
 fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
 
     let run_state = current_host().and_then(|host| host.quality_run_state());
     if !page.persist_loaded {
@@ -2335,27 +2436,31 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     // 截图/演示钩子：注入「检查其他 VMAF 模型」成功结果与锚定提示（不影响正常运行）。
     if !page.demo_check_injected {
         page.demo_check_injected = true;
-        let demo_mode = std::env::var("FFMPEGFREEUI_RS_QUALITY_CHECK_DEMO").ok();
-        if demo_mode.as_deref() == Some("checking") {
-            page.model_checking = true;
-            page.status = "正在检查其他 VMAF 模型 4/12：vmaf_v1.0.16_5d0h".to_owned();
-        } else if demo_mode.as_deref() == Some("cancelled") {
-            let text = "已取消检查其他 VMAF 模型";
-            page.status = text.to_owned();
-            page.model_check_tip = Some((text.to_owned(), std::time::Instant::now()));
-        } else if demo_mode.as_deref() == Some("1") || demo_mode.as_deref() == Some("success") {
-            append_other_models(
-                &mut page.model_items,
-                &["vmaf_v0.6.1".to_owned(), "vmaf_4k_v0.6.1".to_owned()],
-            );
-            // 选中追加的「其他模型」以证明按原名显示(IsOtherModel)。
-            if let Some(index) = page.model_items.iter().rposition(|item| item.is_other) {
-                page.model_index = index;
-                page.model_note = "其他模型（已通过 libvmaf 加载验证）".to_owned();
+        // 截图/演示环境变量仅桌面可读；浏览器端不注入演示状态。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let demo_mode = std::env::var("FFMPEGFREEUI_RS_QUALITY_CHECK_DEMO").ok();
+            if demo_mode.as_deref() == Some("checking") {
+                page.model_checking = true;
+                page.status = "正在检查其他 VMAF 模型 4/12：vmaf_v1.0.16_5d0h".to_owned();
+            } else if demo_mode.as_deref() == Some("cancelled") {
+                let text = "已取消检查其他 VMAF 模型";
+                page.status = text.to_owned();
+                page.model_check_tip = Some((text.to_owned(), crate::time::Instant::now()));
+            } else if demo_mode.as_deref() == Some("1") || demo_mode.as_deref() == Some("success") {
+                append_other_models(
+                    &mut page.model_items,
+                    &["vmaf_v0.6.1".to_owned(), "vmaf_4k_v0.6.1".to_owned()],
+                );
+                // 选中追加的「其他模型」以证明按原名显示(IsOtherModel)。
+                if let Some(index) = page.model_items.iter().rposition(|item| item.is_other) {
+                    page.model_index = index;
+                    page.model_note = "其他模型（已通过 libvmaf 加载验证）".to_owned();
+                }
+                let text = model_check_result_text(2);
+                page.status = text.clone();
+                page.model_check_tip = Some((text, crate::time::Instant::now()));
             }
-            let text = model_check_result_text(2);
-            page.status = text.clone();
-            page.model_check_tip = Some((text, std::time::Instant::now()));
         }
     }
 
@@ -2363,6 +2468,14 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         .as_ref()
         .map(|state| state.snapshot())
         .unwrap_or_default();
+    // Web: starting an evaluation probes reference/candidates through the sync
+    // probe cache; a cache miss returns the pending marker and retries here
+    // once the async `/tools/probe` results arrive.
+    if page.web_pending_start && !snapshot.running {
+        page.web_pending_start = false;
+        start_quality_run(app, page, &snapshot, &theme);
+        finish_web_start_attempt(page);
+    }
     if let Some(state) = &run_state
         && !page.persist_blocked
     {
@@ -2436,29 +2549,81 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         let path_width = (row_width - 120.0 - 120.0 - 20.0).max(120.0);
         let enabled = !running && !page.model_checking;
         ui.add_enabled_ui(enabled, |ui| {
-            if super::tone_button(ui, "选择原视频", widgets::ButtonTone::Neutral, 120.0).clicked()
-                && let Some(path) =
-                    open_video_file_dialog(false).and_then(|paths| paths.into_iter().next())
+            let reference_button =
+                super::tone_button(ui, "选择原视频", widgets::ButtonTone::Neutral, 120.0);
+            record_anchor(reference_button.rect, "tools.quality.reference_pick");
+            let clicked = reference_button.clicked();
+            #[cfg(target_arch = "wasm32")]
+            if clicked {
+                page.web_picker_target = Some(QualityPickerTarget::Reference);
+                crate::pages::tools::open_remote_picker(
+                    &mut page.web_picker,
+                    crate::file_picker::FilePickerMode::OpenFiles,
+                );
+            }
+            if let Some(paths) = crate::native_picker::pick_paths(
+                ui.ctx(),
+                egui::Id::unique("tools-quality-reference"),
+                crate::native_picker::FallbackPickKind::File,
+                "选择原视频",
+                &[
+                    (
+                        "视频文件",
+                        &["mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "flv"],
+                    ),
+                    ("所有文件", &["*"]),
+                ],
+                None,
+                None,
+                clicked,
+            ) && let Some(path) = paths.into_iter().next()
             {
-                page.reference = path;
+                page.reference = path.to_string_lossy().into_owned();
                 page.errors.clear();
             }
         });
         ui.add_enabled_ui(enabled, |ui| {
-            widgets::text_field(
+            let reference_field = widgets::text_field(
                 ui,
                 "quality-reference",
                 &mut page.reference,
                 "原视频文件路径",
                 path_width,
-            )
-            .on_hover_text("原视频（高质量参考）");
+            );
+            record_anchor(reference_field.rect, "tools.quality.reference");
+            reference_field.on_hover_text("原视频（高质量参考）");
         });
         ui.add_enabled_ui(!running, |ui| {
-            if super::tone_button(ui, "添加对比视频", widgets::ButtonTone::Neutral, 120.0).clicked()
-                && let Some(paths) = open_video_file_dialog(true)
-            {
+            let candidates_button =
+                super::tone_button(ui, "添加对比视频", widgets::ButtonTone::Neutral, 120.0);
+            record_anchor(candidates_button.rect, "tools.quality.candidates_pick");
+            let clicked = candidates_button.clicked();
+            #[cfg(target_arch = "wasm32")]
+            if clicked {
+                page.web_picker_target = Some(QualityPickerTarget::Candidates);
+                crate::pages::tools::open_remote_picker(
+                    &mut page.web_picker,
+                    crate::file_picker::FilePickerMode::OpenFiles,
+                );
+            }
+            if let Some(paths) = crate::native_picker::pick_paths(
+                ui.ctx(),
+                egui::Id::unique("tools-quality-candidates"),
+                crate::native_picker::FallbackPickKind::Files,
+                "添加对比视频",
+                &[
+                    (
+                        "视频文件",
+                        &["mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "flv"],
+                    ),
+                    ("所有文件", &["*"]),
+                ],
+                None,
+                None,
+                clicked,
+            ) {
                 for path in paths {
+                    let path = path.to_string_lossy().into_owned();
                     if !page.candidates.iter().any(|item| item.path == path) {
                         page.candidates.push(QualityCandidateUi { path });
                     }
@@ -2780,11 +2945,21 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             } else {
                 widgets::ButtonTone::Positive
             };
-            let start_enabled = current_host().is_some() && (running || !page.model_checking);
+            let start_enabled =
+                current_host().is_some() && (running || !page.model_checking) && !web_blocked;
             let start = ui.add_enabled_ui(start_enabled, |ui| {
                 widgets::semantic_button(ui, start_label, start_tone, button_width)
             });
-            if start.inner.clicked() {
+            record_anchor(
+                start.inner.rect,
+                if start_enabled {
+                    "tools.quality.start"
+                } else {
+                    "tools.quality.start_disabled"
+                },
+            );
+            let start = start.inner.on_disabled_hover_text(web_reason.as_str());
+            if start.clicked() {
                 if running {
                     if let Some(state) = &run_state {
                         state.request_cancel();
@@ -2794,6 +2969,7 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     page.errors.push(error);
                 } else {
                     start_quality_run(app, page, &snapshot, &theme);
+                    finish_web_start_attempt(page);
                 }
             }
             let enabled = !running;
@@ -2848,9 +3024,8 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             let export = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "导出记录", widgets::ButtonTone::Neutral, button_width)
             });
-            if export.inner.clicked() {
-                export_record(page, &snapshot, ui.ctx());
-            }
+            let export_clicked = export.inner.clicked();
+            export_record(page, &snapshot, ui.ctx(), export_clicked);
             let chart = widgets::semantic_button(
                 ui,
                 "图表窗口",
@@ -2863,12 +3038,13 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             }
         });
         if !page.status.is_empty() {
-            widgets::wrapped_label(
+            let status_response = widgets::wrapped_label(
                 ui,
                 page.status.clone(),
                 theme.text_secondary,
                 theme.font_small,
             );
+            record_anchor(status_response.rect, "tools.quality.status");
         }
         if !page.errors.is_empty() {
             for error in &page.errors {
@@ -2881,6 +3057,39 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         render_chart_window(ui.ctx(), page, &snapshot, theme);
     }
     render_overwrite_prompt(ui.ctx(), page, &snapshot);
+    // Web: drive the remote file picker (FilePicker) and apply the outcome.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(outcome) =
+        crate::pages::tools::show_remote_picker(&mut page.web_picker, ui.ctx(), &theme)
+    {
+        match page.web_picker_target.take() {
+            Some(QualityPickerTarget::Reference) => {
+                if let Some(path) = outcome.paths.first() {
+                    page.reference = path.to_string_lossy().into_owned();
+                    page.errors.clear();
+                }
+            }
+            Some(QualityPickerTarget::Candidates) => {
+                for path in outcome.paths {
+                    let path = path.to_string_lossy().into_owned();
+                    if !page.candidates.iter().any(|item| item.path == path) {
+                        page.candidates.push(QualityCandidateUi { path });
+                    }
+                }
+                page.errors.clear();
+            }
+            Some(QualityPickerTarget::LocalModel) => {
+                if let Some(path) = outcome.paths.first() {
+                    let item = VmafModelItem::local(path.to_string_lossy().into_owned());
+                    page.local_models.push(item.clone());
+                    page.model_items.push(item);
+                    page.model_index = page.model_items.len().saturating_sub(1);
+                    page.model_note.clear();
+                }
+            }
+            None => {}
+        }
+    }
     // 帧末保存不使用本帧开头的旧 snapshot；协调器持锁读取实时状态与最新配置。
     let _ = save_persisted_page(app, page, run_state.as_deref());
 }
@@ -3055,6 +3264,10 @@ fn model_popup_row(
 ) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width - 8.0, 26.0), egui::Sense::click());
+    record_anchor(
+        rect,
+        &format!("tools.quality.model_option.{}", model_row_label(item)),
+    );
     if ui.is_rect_visible(rect) {
         if selected {
             ui.painter().rect_filled(rect, 4.0, theme.selected);
@@ -3195,14 +3408,14 @@ fn apply_model_check_snapshot(page: &mut QualityPageState, snapshot: &VmafModelC
         page.status = "已取消检查其他 VMAF 模型".to_owned();
         page.model_check_tip = Some((
             "已取消检查其他 VMAF 模型".to_owned(),
-            std::time::Instant::now(),
+            crate::time::Instant::now(),
         ));
         return;
     }
     if let Some(error) = snapshot.error.clone() {
         let text = format!("检查其他 VMAF 模型失败：{error}");
         page.status = text.clone();
-        page.model_check_tip = Some((text, std::time::Instant::now()));
+        page.model_check_tip = Some((text, crate::time::Instant::now()));
         return;
     }
     let previous = page.model_items.get(page.model_index).cloned();
@@ -3219,15 +3432,19 @@ fn apply_model_check_snapshot(page: &mut QualityPageState, snapshot: &VmafModelC
     }
     let text = model_check_result_text(snapshot.other_models.len());
     page.status = text.clone();
-    page.model_check_tip = Some((text, std::time::Instant::now()));
+    page.model_check_tip = Some((text, crate::time::Instant::now()));
 }
 
 /// 结果浮动提示：锚定模型选择控件、3000ms、最大宽度 520（3FUI `Vmaf检查结果提示最大宽度`）。
+///
+/// 外观复用 3FUI `ExFloatingTip` 的中性浮动提示 token（`floating_tip_bg/border/text`），
+/// 边框为深灰/浅灰而不是强调色蓝框；`floating_tip_border` 与上游 `CardBorderColor`
+/// 的深 (70,70,70) / 浅 (200,200,200) 对齐。
 fn show_model_check_tip(ui: &egui::Ui, page: &mut QualityPageState) {
     let Some((text, created_at)) = page.model_check_tip.clone() else {
         return;
     };
-    if created_at.elapsed() >= std::time::Duration::from_millis(3000) {
+    if created_at.elapsed() >= crate::time::Duration::from_millis(3000) {
         page.model_check_tip = None;
         return;
     }
@@ -3241,20 +3458,23 @@ fn show_model_check_tip(ui: &egui::Ui, page: &mut QualityPageState) {
         .show(ui.ctx(), |ui| {
             ui.set_max_width(width);
             egui::Frame::NONE
-                .fill(theme.translucent_card())
-                .stroke(egui::Stroke::new(1.0, theme.accent))
+                .fill(theme.floating_tip_bg)
+                .stroke(egui::Stroke::new(
+                    theme.tooltip_border_width,
+                    theme.floating_tip_border,
+                ))
                 .corner_radius(theme.corner_md())
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(&text)
                             .size(theme.font_small)
-                            .color(theme.text),
+                            .color(theme.floating_tip_text),
                     );
                 });
         });
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(100));
+        .request_repaint_after(crate::time::Duration::from_millis(100));
 }
 
 #[cfg(test)]
@@ -3262,8 +3482,8 @@ pub(crate) static TEST_LIST_HEIGHT: std::sync::Mutex<Option<f32>> = std::sync::M
 
 /// VMAF 模型/子采样/Pooling 选择（3FUI `Panel5` 标签行 + `Panel4` 控件行）。
 ///
-/// 标签行：选择 VMAF 模型（覆盖刷新 + 模型）| SubSample 132 | Pooling 150；
-/// 控件行：刷新 60 | 模型 Fill | SubSample 132 | Pooling 150。
+/// 标签行：选择 VMAF 模型（覆盖刷新 + [取消] + 模型）| SubSample 132 | Pooling 150；
+/// 控件行：刷新 60 | [取消（检查中）] | 模型 Fill | SubSample 132 | Pooling 150。
 fn render_model_selector(
     ui: &mut egui::Ui,
     page: &mut QualityPageState,
@@ -3273,11 +3493,23 @@ fn render_model_selector(
 ) {
     const GAP: f32 = 10.0;
     const REFRESH_WIDTH: f32 = 60.0;
+    const CANCEL_WIDTH: f32 = REFRESH_WIDTH + 10.0;
     const SUBSAMPLE_WIDTH: f32 = 132.0;
     const POOLING_WIDTH: f32 = 150.0;
-    let model_width =
-        (ui.available_width() - REFRESH_WIDTH - SUBSAMPLE_WIDTH - POOLING_WIDTH - GAP * 3.0)
-            .max(120.0);
+    // 检查中在「刷新」右侧插入「取消」按钮（占位 + 一个间距），模型下拉相应收缩；
+    // 不占用行尾（窄窗口/Web 1440px 下会溢出可视区）。
+    let cancel_slot = if page.model_checking {
+        CANCEL_WIDTH + GAP
+    } else {
+        0.0
+    };
+    let model_width = (ui.available_width()
+        - REFRESH_WIDTH
+        - cancel_slot
+        - SUBSAMPLE_WIDTH
+        - POOLING_WIDTH
+        - GAP * 3.0)
+        .max(120.0);
     // 标签行（3FUI `HtmlColorLabel` 行，高 25/30）。
     let mut model_tooltip = VMAF_MODEL_TOOLTIP.to_owned();
     if let Some(item) = page.model_items.get(page.model_index) {
@@ -3290,16 +3522,21 @@ fn render_model_selector(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.set_min_height(27.0);
-        super::cell(ui, REFRESH_WIDTH + model_width + GAP, 27.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(
-                egui::RichText::new("选择 VMAF 模型")
-                    .size(theme.font_body)
-                    .color(theme.text),
-            )
-            .on_hover_text(&model_tooltip);
-            widgets::info_icon(ui, &model_tooltip);
-        });
+        super::cell(
+            ui,
+            REFRESH_WIDTH + cancel_slot + model_width + GAP,
+            27.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    egui::RichText::new("选择 VMAF 模型")
+                        .size(theme.font_body)
+                        .color(theme.text),
+                )
+                .on_hover_text(&model_tooltip);
+                widgets::info_icon(ui, &model_tooltip);
+            },
+        );
         super::cell(ui, SUBSAMPLE_WIDTH, 27.0, |ui| {
             ui.label(
                 egui::RichText::new("SubSample")
@@ -3320,19 +3557,38 @@ fn render_model_selector(
         ui.spacing_mut().item_spacing.x = GAP;
         ui.set_min_height(42.0);
         super::cell(ui, REFRESH_WIDTH, 32.0, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                if widgets::semantic_button(ui, "刷新", widgets::ButtonTone::Neutral, REFRESH_WIDTH)
-                    .on_hover_text("刷新 VMAF 模型列表，并逐个检查运行库中未列出的其他模型")
-                    .clicked()
+            let refresh = ui.add_enabled_ui(enabled, |ui| {
+                widgets::semantic_button(ui, "刷新", widgets::ButtonTone::Neutral, REFRESH_WIDTH)
+            });
+            record_anchor(refresh.inner.rect, "tools.quality.model_refresh");
+            let refresh = refresh
+                .inner
+                .on_hover_text("刷新 VMAF 模型列表，并逐个检查运行库中未列出的其他模型");
+            if refresh.clicked() {
+                start_model_check(page);
+            }
+        });
+        if page.model_checking {
+            super::cell(ui, CANCEL_WIDTH, 32.0, |ui| {
+                let cancel = widgets::plain_button_sized(
+                    ui,
+                    "取消",
+                    egui::vec2(REFRESH_WIDTH, theme.control_height),
+                )
+                .on_hover_text("取消检查其他 VMAF 模型");
+                record_anchor(cancel.rect, "tools.quality.model_cancel");
+                if cancel.clicked()
+                    && let Some(host) = current_host()
                 {
-                    start_model_check(page);
+                    host.cancel_vmaf_model_check();
                 }
             });
-        });
+        }
         let mut open_local = false;
         super::cell(ui, model_width, 32.0, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let response = model_selector_button(ui, page, model_width, theme);
+                record_anchor(response.rect, "tools.quality.model_selector");
                 page.model_anchor = Some(response.rect);
                 egui::Popup::menu(&response)
                     .id(ui.make_persistent_id("quality-model-popup"))
@@ -3360,7 +3616,9 @@ fn render_model_selector(
                                         open_local = true;
                                         ui.close();
                                     }
-                                    if ui.button("本地 FFmpeg 的其他 VMAF 模型").clicked() {
+                                    let other = ui.button("本地 FFmpeg 的其他 VMAF 模型");
+                                    record_anchor(other.rect, "tools.quality.model_check_other");
+                                    if other.clicked() {
                                         start_model_check(page);
                                         ui.close();
                                     }
@@ -3424,32 +3682,31 @@ fn render_model_selector(
             page.pool_index = pool;
         });
         // 项目扩展：检查其他 VMAF 模型时的取消按钮（3FUI 无此按钮）。
-        if page.model_checking {
-            super::cell(ui, REFRESH_WIDTH + 10.0, 32.0, |ui| {
-                if ui
-                    .add_sized(
-                        egui::vec2(REFRESH_WIDTH, theme.control_height),
-                        egui::Button::new("取消"),
-                    )
-                    .on_hover_text("取消检查其他 VMAF 模型")
-                    .clicked()
-                    && let Some(host) = current_host()
-                {
-                    host.cancel_vmaf_model_check();
-                }
-            });
-        }
-        if open_local
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("VMAF 模型 JSON 文件", &["json"])
-                .add_filter("所有文件", &["*"])
-                .pick_file()
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-quality-open-model"),
+            crate::native_picker::FallbackPickKind::File,
+            "选择 VMAF 模型 JSON 文件",
+            &[("VMAF 模型 JSON 文件", &["json"]), ("所有文件", &["*"])],
+            None,
+            None,
+            open_local,
+        ) && let Some(path) = paths.into_iter().next()
         {
             let item = VmafModelItem::local(path);
             page.local_models.push(item.clone());
             page.model_items.push(item);
             page.model_index = page.model_items.len() - 1;
             page.model_note.clear();
+        }
+        // Web: no native file dialog; browse the server media roots instead.
+        #[cfg(target_arch = "wasm32")]
+        if open_local {
+            page.web_picker_target = Some(QualityPickerTarget::LocalModel);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFiles,
+            );
         }
     });
 }
@@ -3594,7 +3851,12 @@ fn prepare_vmaf_model(
     };
     if selected.is_local {
         let path = Path::new(&selected.model.label);
-        if !path.is_file()
+        // 浏览器不能探测本机模型文件；路径有效性由服务端校验（禁用/映射本地模型）。
+        #[cfg(not(target_arch = "wasm32"))]
+        let exists = path.is_file();
+        #[cfg(target_arch = "wasm32")]
+        let exists = true;
+        if !exists
             || !path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
@@ -3650,6 +3912,22 @@ fn quality_stats_dir(data: &DataPaths, run_id: u128) -> PathBuf {
 }
 
 /// 开始一轮评测：验证、探测媒体、AUTO 模型、规划命令、提交宿主。
+///
+/// Web：`start_quality_run` 通过同步探测缓存读取参考/对比媒体信息；缓存未命中时
+/// 宿主返回固定 pending 文案，这里不把它当作失败展示，而是置「正在探测」并在下一帧
+/// 自动重试（异步 `/tools/probe` 完成后即可继续）。
+fn finish_web_start_attempt(page: &mut QualityPageState) {
+    let pending = page
+        .errors
+        .iter()
+        .any(|error| error.contains(PROBE_PENDING_MESSAGE));
+    if pending {
+        page.errors.clear();
+        page.status = "正在读取媒体信息…".to_owned();
+        page.web_pending_start = true;
+    }
+}
+
 fn start_quality_run(
     app: &AppState,
     page: &mut QualityPageState,
@@ -3665,6 +3943,7 @@ fn start_quality_run(
         if reference.is_empty() {
             return Err("请先选择原视频".to_owned());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if !Path::new(&reference).is_file() {
             return Err("原视频文件不存在".to_owned());
         }
@@ -3757,6 +4036,8 @@ fn start_quality_run(
         }
         page.model_note = note.clone();
         let stats_dir = quality_stats_dir(&app.data, now_millis());
+        // 浏览器没有本机临时目录；由服务端管理评测中间产物路径/目录。
+        #[cfg(not(target_arch = "wasm32"))]
         std::fs::create_dir_all(&stats_dir)
             .map_err(|error| format!("无法创建质量评测临时目录：{error}"))?;
         let job = QualityJob {
@@ -3808,61 +4089,65 @@ fn start_quality_run(
 
 /// 当前毫秒时间戳（用于每轮评测的独立临时目录）。
 fn now_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    crate::time::SystemTime::now()
+        .duration_since(crate::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
 }
 
-/// 文件选择器：`multiple=false` 单选原视频；true 多选对比视频。
-fn open_video_file_dialog(multiple: bool) -> Option<Vec<String>> {
-    let mut dialog = rfd::FileDialog::new()
-        .add_filter(
-            "视频文件",
-            &["mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "flv"],
-        )
-        .add_filter("所有文件", &["*"]);
-    if multiple {
-        dialog = dialog.set_title("添加对比视频");
-        let paths = dialog.pick_files()?;
-        Some(
-            paths
-                .into_iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-        )
-    } else {
-        dialog = dialog.set_title("选择原视频");
-        dialog
-            .pick_file()
-            .map(|path| vec![path.to_string_lossy().into_owned()])
-    }
-}
-
 /// 导出 3FUI 风格的评测记录（格式/字段对齐 `生成当前列表导出记录`）。
-fn export_record(page: &QualityPageState, snapshot: &QualityRunSnapshot, ctx: &egui::Context) {
-    let now = std::time::SystemTime::now();
-    let text = export_text(
-        page,
-        snapshot,
-        &ffmpegfreeui_rs_core::tools::local_datetime_text(now),
-    );
+///
+/// 统一选择器入口：桌面默认系统保存对话框；无头/容器或系统不可用时回退内置保存选择器。
+fn export_record(
+    page: &QualityPageState,
+    snapshot: &QualityRunSnapshot,
+    ctx: &egui::Context,
+    triggered: bool,
+) {
+    let key = egui::Id::unique("tools-quality-export");
+    let now = crate::time::SystemTime::now();
     let file_name = format!(
         "quality_report_{}.txt",
         ffmpegfreeui_rs_core::tools::local_compact_datetime_text(now)
     );
-    let path = rfd::FileDialog::new()
-        .set_file_name(file_name)
-        .add_filter("文本文档", &["txt"])
-        .save_file();
-    match path {
-        Some(path) => {
-            if let Err(error) = std::fs::write(&path, &text) {
-                ctx.copy_text(text.clone());
-                let _ = error;
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ctx,
+        key,
+        crate::native_picker::FallbackPickKind::Save,
+        "导出质量评测记录",
+        &[("文本文档", &["txt"])],
+        None,
+        Some(&file_name),
+        triggered,
+    ) {
+        let text = export_text(
+            page,
+            snapshot,
+            &ffmpegfreeui_rs_core::tools::local_datetime_text(now),
+        );
+        if let Some(path) = paths.into_iter().next() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if std::fs::write(&path, &text).is_err() {
+                    ctx.copy_text(text);
+                }
             }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+                ctx.copy_text(text);
+            }
+        } else {
+            ctx.copy_text(text);
         }
-        None => ctx.copy_text(text),
+    } else if triggered && !crate::native_picker::has_pending_picker(ctx, key) {
+        // 桌面系统对话框取消：保持原行为（复制导出文本）。
+        let text = export_text(
+            page,
+            snapshot,
+            &ffmpegfreeui_rs_core::tools::local_datetime_text(now),
+        );
+        ctx.copy_text(text);
     }
 }
 
@@ -4772,6 +5057,80 @@ mod tests {
     }
 
     #[test]
+    fn vmaf_model_check_apply_snapshot_mirrors_server_and_keeps_cancel() {
+        let state = VmafModelCheckState::new();
+        // 运行中快照（Web 宿主轮询 GET /tools/vmaf-model-check 的结果）。
+        state.apply_snapshot(VmafModelCheckSnapshot {
+            running: true,
+            total: 2,
+            checked: 1,
+            current_model: "vmaf_v0.6.1".to_owned(),
+            cuda_available: true,
+            ..VmafModelCheckSnapshot::default()
+        });
+        let snapshot = state.snapshot();
+        assert!(snapshot.running && !snapshot.finished && !snapshot.cancelled);
+        assert_eq!((snapshot.total, snapshot.checked), (2, 1));
+        assert_eq!(snapshot.current_model, "vmaf_v0.6.1");
+        assert!(snapshot.cuda_available);
+        // 完成快照（other_models 追加、error 清空）。
+        state.apply_snapshot(VmafModelCheckSnapshot {
+            finished: true,
+            total: 2,
+            checked: 2,
+            other_models: vec!["vmaf_v0.6.1".to_owned()],
+            error: None,
+            ..VmafModelCheckSnapshot::default()
+        });
+        let snapshot = state.snapshot();
+        assert!(snapshot.finished && !snapshot.running);
+        assert_eq!(snapshot.other_models, vec!["vmaf_v0.6.1".to_owned()]);
+        // 错误快照：服务端扫描/滤镜失败原因直接可见。
+        state.apply_snapshot(VmafModelCheckSnapshot {
+            finished: true,
+            error: Some("当前 FFmpeg 不支持 libvmaf 滤镜".to_owned()),
+            ..VmafModelCheckSnapshot::default()
+        });
+        assert_eq!(
+            state.snapshot().error.as_deref(),
+            Some("当前 FFmpeg 不支持 libvmaf 滤镜")
+        );
+        // 本地已请求取消：后续服务端快照不得把 cancelled 回退为 false。
+        let cancelling = VmafModelCheckState::new();
+        cancelling.request_cancel();
+        assert!(cancelling.snapshot().cancelled);
+        cancelling.apply_snapshot(VmafModelCheckSnapshot {
+            running: true,
+            total: 1,
+            cancelled: false,
+            ..VmafModelCheckSnapshot::default()
+        });
+        assert!(cancelling.snapshot().cancelled, "取消标志应保留");
+        cancelling.apply_snapshot(VmafModelCheckSnapshot {
+            finished: true,
+            cancelled: true,
+            total: 1,
+            checked: 1,
+            ..VmafModelCheckSnapshot::default()
+        });
+        let snapshot = cancelling.snapshot();
+        assert!(snapshot.finished && snapshot.cancelled);
+        assert!(snapshot.other_models.is_empty());
+        // 空候选：服务端 total=0 直接 finished（UI 显示「未检测到可用的其他 VMAF 模型」）。
+        let empty = VmafModelCheckState::new();
+        empty.apply_snapshot(VmafModelCheckSnapshot {
+            finished: true,
+            total: 0,
+            ..VmafModelCheckSnapshot::default()
+        });
+        assert!(empty.snapshot().finished && empty.snapshot().other_models.is_empty());
+        assert_eq!(
+            model_check_result_text(empty.snapshot().other_models.len()),
+            "未检测到可用的其他 VMAF 模型"
+        );
+    }
+
+    #[test]
     fn metrics_from_flags_keeps_fixed_order() {
         assert_eq!(
             metrics_from_flags([true, false, true, false]),
@@ -4940,6 +5299,107 @@ mod tests {
             render(&state, ui, &mut page);
         });
         output.textures_delta.clear();
+    }
+
+    /// VMAF 检查结果浮动提示使用 3FUI ExFloatingTip 的中性边框/背景/文字 token，
+    /// 不再使用强调色蓝框（深/浅主题均覆盖）。
+    #[test]
+    fn vmaf_result_tip_uses_neutral_floating_tip_tokens_not_accent() {
+        fn visit(
+            shape: &egui::Shape,
+            theme: &theme::Theme,
+            accent_frames: &mut usize,
+            neutral_frames: &mut usize,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect) => {
+                    if rect.stroke.width > 0.0 && rect.stroke.color == theme.accent {
+                        *accent_frames += 1;
+                    }
+                    if rect.stroke.width > 0.0 && rect.stroke.color == theme.floating_tip_border {
+                        *neutral_frames += 1;
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, theme, accent_frames, neutral_frames);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for theme_choice in [theme::Theme::dark(), theme::Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme_choice;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut page = QualityPageState::default();
+            page.model_check_tip = Some((
+                "未检测到可用的其他 VMAF 模型".to_owned(),
+                crate::time::Instant::now(),
+            ));
+            page.model_anchor = Some(egui::Rect::from_min_size(
+                egui::pos2(20.0, 20.0),
+                egui::vec2(200.0, 32.0),
+            ));
+            let mut first = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    show_model_check_tip(ui, &mut page);
+                },
+            );
+            first.textures_delta.clear();
+            // Area 首帧先做布局登记，稳定帧才产出完整绘制形状。
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    show_model_check_tip(ui, &mut page);
+                },
+            );
+            output.textures_delta.clear();
+            let mut accent_frames = 0;
+            let mut neutral_frames = 0;
+            for clipped in &output.shapes {
+                visit(
+                    &clipped.shape,
+                    &theme_choice,
+                    &mut accent_frames,
+                    &mut neutral_frames,
+                );
+            }
+            assert_eq!(
+                accent_frames,
+                0,
+                "VMAF 结果提示不得使用强调色边框（主题 {}）",
+                if theme_choice.is_light() {
+                    "light"
+                } else {
+                    "dark"
+                }
+            );
+            assert!(
+                neutral_frames >= 1,
+                "VMAF 结果提示应使用 floating_tip_border 中性边框（主题 {}）",
+                if theme_choice.is_light() {
+                    "light"
+                } else {
+                    "dark"
+                }
+            );
+        }
     }
 
     #[test]

@@ -16,17 +16,19 @@ pub mod cache;
 pub mod diagnostics;
 pub mod engine;
 pub mod log;
+pub mod output_roots;
 pub mod output_safety;
 pub mod persistence;
 pub mod progress;
 pub mod segment;
 
 pub use diagnostics::{DiagnosticSession, TaskFailureSummary};
+pub use output_roots::{OUTPUT_OUT_OF_ROOT_MESSAGE, OutputRootError, OutputRoots};
 
+use crate::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -164,7 +166,7 @@ impl TaskId {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos() as u64)
             .unwrap_or(0);
-        let pid = u64::from(std::process::id());
+        let pid = u64::from(crate::runtime::process_id());
         let high = nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let low = pid.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(17) ^ counter;
         Self(format!("{high:016x}{low:016x}"))

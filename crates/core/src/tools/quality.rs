@@ -407,7 +407,7 @@ pub const OFFICIAL_HDR_VMAF_MODELS: &[&str] = &[
 ];
 
 /// 「检查其他 VMAF 模型」验证命令的超时（3FUI `TimeSpan.FromSeconds(10)`）。
-pub const VMAF_MODEL_VALIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const VMAF_MODEL_VALIDATE_TIMEOUT: crate::time::Duration = crate::time::Duration::from_secs(10);
 
 /// 3FUI `获取其他Vmaf候选模型`：运行库扫描名中尚未列入下拉框的模型。
 ///

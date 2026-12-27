@@ -2,11 +2,13 @@
 //!
 //! 设计依据 「线程 + channel、单所有者事件循环」：
 //! - [`AppCommand`]：CLI 启动参数、单实例转发、UI 操作产生的**命令**，
-//!   由队列接线的命令消费线程(`queue_wiring`)统一消费；
+//!   由 app 启动适配的命令消费线程(`startup`)统一消费；
 //! - [`AppEvent`]：后端 → UI 的**事件**（启动参数已收到、通知/错误、退出），
 //!   由 `main` 的事件转发线程推送给 UI 事件 sink，UI 每帧消费后写入自身状态；
-//! - [`AppBus`] 同时持有收发两端：`main` 创建后把命令接收端交给队列接线、
-//!   事件接收端交给事件转发线程。
+//! - [`AppBus`] 同时持有收发两端：`main` 创建后把命令接收端交给启动适配线程、
+//!   事件接收端交给事件日志线程；队列视图/日志/批处理由 service `QueueService` 维护，
+//!   桌面适配线程把 `ServiceEvent::Queue` 同时喂给 `QueueService` 并转发为本总线的
+//!   [`AppEvent::Queue`]（通知/错误/批次结果走 `ServiceEvent` 映射）。
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -36,13 +38,14 @@ pub enum AppCommand {
     /// 设置已变化，需要重新加载（路径、队列参数等）。
     ///
     /// 设置页保存经 UI `QueueBridge::reload_settings` 直连引擎；本命令变体保留给
-    /// 后台/测试触发方（`queue_wiring` 已有消费分支，当前无生产发送者）。
+    /// 后台/测试触发方（`startup` 已有消费分支，当前无生产发送者）。
     #[allow(dead_code)]
     ReloadSettings,
     /// 请求退出应用。
     ///
     /// 生产退出路径统一走队列引擎 `Detach`（保留运行中任务）；本变体保留给后台/测试
-    /// 触发方（`queue_wiring` 将其映射为 `Detach`，不杀任务）。
+    /// 触发方（app `startup` 适配将其映射为 `Detach`，不杀任务）。
+    #[allow(dead_code)]
     Shutdown,
 }
 
@@ -70,10 +73,10 @@ pub enum AppEvent {
     /// 预留：后台/队列引擎主动请求退出时使用（当前无生产发送者，UI 侧已支持）。
     #[allow(dead_code)]
     ShutdownRequested,
-    /// 队列引擎事件（快照/任务更新/日志/进度/结束）。
+    /// 队列引擎事件（快照/任务更新/日志/进度/结束；由 `ServiceEvent::Queue` 原样转发）。
     ///
     /// UI 消费方式：`AppBus::event_receiver` 收到后按 `QueueEvent` 分支处理；
-    /// 队列全量快照也会缓存在 `QueueWiring::snapshot`，也可主动拉取。
+    /// 队列全量快照也会缓存在 `QueueWiring::snapshot`/`QueueService::snapshot`，也可主动拉取。
     Queue(QueueEvent),
     /// 启动参数中的剪辑区间需要写入参数面板（入/出点 + 粗剪语义）。
     PanelPatch(crate::cli::PanelPatch),
@@ -100,7 +103,7 @@ pub fn event_channel() -> (EventSender, EventReceiver) {
 
 /// 应用级总线：同时持有命令与事件的收发两端。
 ///
-/// `main` 创建总线后：队列接线的命令消费线程持有 [`AppBus::command_receiver`]，
+/// `main` 创建总线后：启动适配的命令消费线程持有 [`AppBus::command_receiver`]，
 /// `main` 的事件转发线程持有 [`AppBus::event_receiver`] 并把事件推送给 UI 事件 sink。
 #[derive(Debug, Clone)]
 pub struct AppBus {
@@ -140,7 +143,7 @@ impl AppBus {
         self.event_tx.clone()
     }
 
-    /// 命令接收端（交给队列接线的命令消费线程）。
+    /// 命令接收端（交给启动适配的命令消费线程）。
     pub fn command_receiver(&self) -> CommandReceiver {
         self.command_rx.clone()
     }

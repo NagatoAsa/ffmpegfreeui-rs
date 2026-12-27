@@ -12,11 +12,11 @@
 //!
 //! 本模块自包含路径工具；命令行引号/占位符由 `command::args` 统一提供。
 
+use crate::time::{SystemTime, UNIX_EPOCH};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -1022,11 +1022,11 @@ mod tests {
 
     use super::*;
     use crate::preset::{AutoNamingOption, PresetV6};
+    use crate::time::{Duration, SystemTime, UNIX_EPOCH};
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     /// 每测试独立临时目录（避免并行测试互相清理）。
     fn temp_dir(tag: &str) -> PathBuf {

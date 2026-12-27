@@ -252,10 +252,10 @@ where
 ///
 /// 不引入 uuid 依赖：用系统时间、进程号、原子计数与 `RandomState` 哈希拼出 128 位随机性。
 pub fn new_instance_id() -> String {
+    use crate::time::{SystemTime, UNIX_EPOCH};
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -264,7 +264,7 @@ pub fn new_instance_id() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos() as u64)
         .unwrap_or(0);
-    let pid = u64::from(std::process::id());
+    let pid = u64::from(crate::runtime::process_id());
 
     let seeds = [
         nanos ^ pid,

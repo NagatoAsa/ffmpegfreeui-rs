@@ -13,14 +13,22 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
+use ffmpegfreeui_rs_core::tools::concat::check_consistency;
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::tools::concat::{
-    build_concat_command, build_concat_list, check_consistency, new_concat_manifest_path,
-    new_manifest_id, validate_concat_request,
+    build_concat_command, build_concat_list, new_concat_manifest_path, new_manifest_id,
+    validate_concat_request,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::tools::{ExtraFile, submit_queue_with_files, tmp_dir};
+#[cfg(target_arch = "wasm32")]
+use crate::pages::tools::{ServerToolRequest, submit_server_tool};
 use crate::pages::tools::{
-    ExtraFile, ToolsHost, host, status_line, submit_queue_with_files, take_dropped_paths, tmp_dir,
+    ToolsHost, action_disabled_reason, host, is_probe_pending, record_action_anchor, record_anchor,
+    status_line, take_dropped_paths,
 };
 use crate::state::AppState;
 use crate::theme;
@@ -59,6 +67,21 @@ pub struct ConcatPageState {
     pub drag_from: Option<usize>,
     /// 次级“一致性校验”窗口的显隐。
     pub consistency_open: bool,
+    /// Web 端远程文件选择器（`FilePicker`；原生不使用）。
+    pub web_picker: Option<crate::file_picker::FilePicker>,
+    /// Web 端选择器目标（添加文件/选择输出目录）。
+    pub web_picker_target: Option<ConcatPickerTarget>,
+    /// Web 端一致性校验正在等待异步探测结果（下一帧重试）。
+    pub web_consistency_pending: bool,
+}
+
+/// Web 端合并页文件选择器目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcatPickerTarget {
+    /// 添加输入文件（媒体根多选）。
+    AddFiles,
+    /// 选择输出所在目录（保存在该目录下 `concat_output.mkv`）。
+    OutputDir,
 }
 
 /// 过滤空路径并转 `PathBuf`。
@@ -155,13 +178,21 @@ fn run_consistency_check_with(page: &mut ConcatPageState, host: Option<&dyn Tool
     for path in &paths {
         match host.probe_media(FfmpegFeature::Concat, path) {
             Ok(info) => infos.push(info),
+            Err(error) if is_probe_pending(&error) => {
+                // Web: sync probe cache miss -> async request in flight; retry next frame.
+                page.status = "正在读取媒体信息…".to_owned();
+                page.web_consistency_pending = true;
+                return;
+            }
             Err(error) => {
+                page.web_consistency_pending = false;
                 page.problems = vec![format!("{}：{error}", path.display())];
                 page.status = "一致性校验发现问题".to_owned();
                 return;
             }
         }
     }
+    page.web_consistency_pending = false;
     page.problems = check_consistency(&infos);
     page.status = if page.problems.is_empty() {
         "一致性校验通过".to_owned()
@@ -195,6 +226,14 @@ fn commit_path_edit(page: &mut ConcatPageState, text: &str) {
 /// 渲染合并页（3FUI 6.6.8 `Form_v6_集成工具_合并` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
+
+    // Web: consistency check waiting on the async probe cache -> retry each frame.
+    if page.web_consistency_pending {
+        run_consistency_check(page);
+    }
 
     let dropped = take_dropped_paths(ui);
     if !dropped.is_empty() {
@@ -232,21 +271,35 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
 
             // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100 + 说明 Fill。
             super::tool_row(ui, |ui| {
-                if flow_slot(ui, 100.0, |ui| {
+                let add_files_clicked = flow_slot(ui, 100.0, |ui| {
                     super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0)
-                })
-                .clicked()
-                    && let Some(paths) = rfd::FileDialog::new()
-                        .set_title("添加要合并的文件")
-                        .add_filter("所有文件", &["*"])
-                .pick_files()
-        {
-            page.editing = None;
-            page.edit_buffer.clear();
-            for path in paths {
-                let text = path.to_string_lossy().into_owned();
-                if !page.files.contains(&text) {
-                    page.files.push(text);
+                });
+                record_anchor(add_files_clicked.rect, "tools.concat.add_files");
+                let add_files_clicked = add_files_clicked.clicked();
+                #[cfg(target_arch = "wasm32")]
+                if add_files_clicked {
+                    page.web_picker_target = Some(ConcatPickerTarget::AddFiles);
+                    crate::pages::tools::open_remote_picker(
+                        &mut page.web_picker,
+                        crate::file_picker::FilePickerMode::OpenFiles,
+                    );
+                }
+                if let Some(paths) = crate::native_picker::pick_paths(
+                    ui.ctx(),
+                    egui::Id::unique("tools-concat-add-files"),
+                    crate::native_picker::FallbackPickKind::Files,
+                    "添加要合并的文件",
+                    &[("所有文件", &["*"])],
+                    None,
+                    None,
+                    add_files_clicked,
+                ) {
+                    page.editing = None;
+                    page.edit_buffer.clear();
+                    for path in paths {
+                        let text = path.to_string_lossy().into_owned();
+                        if !page.files.contains(&text) {
+                            page.files.push(text);
                         }
                     }
                 }
@@ -313,18 +366,24 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                     widgets::wrapped_label(ui, note, theme.text_weak, theme.font_small);
                 });
                 let consistency_clicked = flow_slot(ui, CONCAT_CONSISTENCY_BUTTON_WIDTH, |ui| {
-                    super::tone_button(
-                        ui,
-                        "一致性校验…",
-                        widgets::ButtonTone::Neutral,
-                        CONCAT_CONSISTENCY_BUTTON_WIDTH,
-                    )
-                })
+                    ui.add_enabled_ui(!web_blocked, |ui| {
+                        super::tone_button(
+                            ui,
+                            "一致性校验…",
+                            widgets::ButtonTone::Neutral,
+                            CONCAT_CONSISTENCY_BUTTON_WIDTH,
+                        )
+                    })
+                    .inner
+                });
+                record_anchor(consistency_clicked.rect, "tools.concat.consistency");
+                let consistency_clicked = consistency_clicked
                     .on_hover_text(
                         "可选：用 ffprobe 检查各文件的编码/分辨率等是否适合直接拼接；结果在独立窗口显示",
                     )
+                    .on_disabled_hover_text(&web_reason)
                     .clicked();
-                if consistency_clicked {
+                if consistency_clicked && !web_blocked {
                     page.consistency_open = true;
                     run_consistency_check(page);
                 }
@@ -495,18 +554,32 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                 CONCAT_FOOTER_BUTTON_WIDTH,
             )
         });
+        record_anchor(select_response.rect, "tools.concat.select_output");
+        #[cfg(target_arch = "wasm32")]
+        if select_response.clicked() {
+            page.web_picker_target = Some(ConcatPickerTarget::OutputDir);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFolder,
+            );
+        }
         #[cfg(test)]
         TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[0] = Some(select_response.rect));
-        if select_response.clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择输出位置")
-                .add_filter("所有文件", &["*"])
-                .save_file()
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-concat-output"),
+            crate::native_picker::FallbackPickKind::Save,
+            "选择输出位置",
+            &[("所有文件", &["*"])],
+            None,
+            None,
+            select_response.clicked(),
+        ) && let Some(path) = paths.into_iter().next()
         {
             page.output = path.to_string_lossy().into_owned();
         }
         let field_width = footer_field_width(footer_width);
-        let _field_response = flow_slot(ui, field_width, |ui| {
+        let field_response = flow_slot(ui, field_width, |ui| {
             widgets::text_field(
                 ui,
                 "concat-output",
@@ -515,22 +588,42 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                 field_width,
             )
         });
+        record_anchor(field_response.rect, "tools.concat.output");
         #[cfg(test)]
-        TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[1] = Some(_field_response.rect));
+        TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[1] = Some(field_response.rect));
         let start_response = flow_slot(ui, CONCAT_FOOTER_BUTTON_WIDTH, |ui| {
-            super::tone_button(
-                ui,
-                "启动合并",
-                widgets::ButtonTone::Positive,
-                CONCAT_FOOTER_BUTTON_WIDTH,
-            )
-        });
+            ui.add_enabled_ui(!web_blocked, |ui| {
+                super::tone_button(
+                    ui,
+                    "启动合并",
+                    widgets::ButtonTone::Positive,
+                    CONCAT_FOOTER_BUTTON_WIDTH,
+                )
+            })
+            .inner
+        })
+        .on_disabled_hover_text(web_reason.as_str());
+        record_action_anchor(start_response.rect, "tools.concat.start", !web_blocked);
         #[cfg(test)]
         TEST_FOOTER_RECTS.with(|slot| slot.borrow_mut()[2] = Some(start_response.rect));
-        if start_response.clicked() {
+        if start_response.clicked() && !web_blocked {
             page.problems.clear();
             let files = normalized_paths(&page.files);
             let output = PathBuf::from(page.output.trim());
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Web: server validates paths/root and builds the concat manifest
+                // itself; the browser cannot inspect local files.
+                if submit_server_tool(ServerToolRequest::Concat {
+                    files,
+                    output,
+                }) {
+                page.status = "正在提交…".to_owned();
+                } else {
+                    page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Err(error) = validate_concat_request(&files, &output) {
                 page.status = error
                     .to_string()
@@ -556,7 +649,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
                         ) {
                             page.status = "已添加到编码队列".to_owned();
                         } else {
-                            page.status = "工具运行器不可用：命令未提交".to_owned();
+                            page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
                         }
                     }
                     Err(error) => page.status = format!("无法生成合并命令：{error}"),
@@ -565,6 +658,31 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ConcatPageState) {
         }
     });
     status_line(ui, theme, &page.status);
+
+    // Web: drive the remote file picker (FilePicker) and apply the outcome.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(outcome) =
+        crate::pages::tools::show_remote_picker(&mut page.web_picker, ui.ctx(), &theme)
+    {
+        match page.web_picker_target.take() {
+            Some(ConcatPickerTarget::AddFiles) => {
+                page.editing = None;
+                page.edit_buffer.clear();
+                for path in outcome.paths {
+                    let text = path.to_string_lossy().into_owned();
+                    if !page.files.contains(&text) {
+                        page.files.push(text);
+                    }
+                }
+            }
+            Some(ConcatPickerTarget::OutputDir) => {
+                if let Some(dir) = outcome.paths.first() {
+                    page.output = dir.join("concat_output.mkv").to_string_lossy().into_owned();
+                }
+            }
+            None => {}
+        }
+    }
 
             // 可选校验功能的次级界面：仅用户点“一致性校验…”时出现，不占默认工具页布局。
             if page.consistency_open {

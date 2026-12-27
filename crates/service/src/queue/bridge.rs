@@ -1,15 +1,28 @@
-//! 队列页 UI 桥实现。
+//! 队列桥/状态/日志/批处理（自 app `queue_bridge` 迁入 service）。
 //!
-//! 实现 `ffmpegfreeui_rs_ui::pages::queue::QueueBridge`：
-//! - `snapshot()`：由 [`QueueWiring`] 的引擎快照 + 本适配层维护的日志/命令行缓存生成
-//!   `QueueUiSnapshot`（每帧调用，全部走内存缓存，无阻塞 IO）；
-//! - `send()`：`QueueUiCommand` → 引擎 `QueueCommand`（通过 [`QueueWiring`] 语义化方法）；
-//! - 引擎 `QueueEvent::TaskLog` 由事件转发线程推入本桥的按任务日志缓冲，供
-//!   `RequestLog(id)` 打开日志窗口时读取全量有界日志 起支持同时请求多个任务
-//!   （`requested_logs`），快照按 task_id 提供 `logs` 映射供单窗口多 Tab 展示；
-//! - 3FUI 6.5.2 对齐：视图参数总览（`preset::overview::render_overview_document`）、实际命令行
-//!   （步骤快照/设置进程名）、大小超输入标记、暂停冻结耗时、完成 `(xx%)`、
-//!   最新原始日志行（仅运行/暂停/错误）、按 `log_keep` 限制的日志缓冲与结构版本重建。
+//! [`QueueService`] 是桌面 UI 与 Web 共用的队列视图/缓存/批处理服务：
+//! - `apply_event()`/`apply_snapshot_shared()`：消费引擎 [`QueueEvent`]（由 app 适配线程或
+//!   Web 事件泵调用），维护任务日志/进度/摘要缓存与任务展示缓存（命令行/参数总览/预设
+//!   JSON，按 revision/预设 Arc 失效），并向共享 [`ServiceEventBus`] 发布派生事件：
+//!   `TaskUpdated(TaskView)`（Snapshot 变化任务）、`TaskProgress(TaskProgressView)`、
+//!   `TaskLog { task_id, entries, next_seq, reset }`、`TaskFailed(TaskFailedDto)`；
+//! - `publish_snapshot()`/`snapshot_shared()`/`snapshot()`：预构建并发布的 [`QueueView`]
+//!   （每帧调用走内存缓存，无阻塞 IO）；
+//! - 日志：每任务有界缓存（`log_keep`）与会话内单调 `seq`；`log_snapshot(task_id, after_seq)`
+//!   供 Web 重同步；`request_log`/`close_log_task` 保持旧语义（幂等请求集合，引用计数由
+//!   Web `EventHub` 负责）；
+//! - 批处理：单一 FIFO worker 展开目录/缺失检查/引擎批量入队，结果经
+//!   `ServiceEvent::Batch(BatchOutcome)` 发布；`allocate_request_id()` 与
+//!   `submit_batch()`/`submit_preset_batch()`/`add_preset_files()` 供桌面与 Web 共用；
+//! - 已完成文件大小：单一后台单读者 worker（首批 32、后续 256、失败吞掉）。
+//!
+//! 本模块不依赖 `ui` crate；视图类型见 [`crate::queue::view`]，事件见
+//! [`crate::events`]。桌面 app 适配层只做 `QueueView → QueueUiSnapshot` 映射、UI 命令 →
+//! [`QueueService`] 透传、`ServiceEvent → AppUiEvent` 通知/批次结果映射。
+//!
+//! 测试/调用约定：引擎事件由调用方喂入（app 适配线程或 Web 事件泵）；每个事件批处理结束
+//! 后调用 [`QueueService::publish_snapshot`] 只重建一次快照（或直接使用
+//! [`QueueService::apply_events_and_publish`]）。
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -24,25 +37,27 @@ use ffmpegfreeui_rs_core::preset::overview::{OverviewDocument, render_overview_d
 use ffmpegfreeui_rs_core::queue::log::{LatestProgress, LogCategory, LogEntry};
 use ffmpegfreeui_rs_core::queue::progress::{Progress, format_compact_time, format_size};
 use ffmpegfreeui_rs_core::queue::{
-    BatchPresetSpec, QueueEvent, TaskFailureSummary, TaskState, TaskSummary,
+    BatchPresetSpec, QueueCommand, QueueEvent, TaskFailureSummary, TaskState, TaskSummary,
 };
 use ffmpegfreeui_rs_core::settings::Settings;
 use ffmpegfreeui_rs_platform::monitor::Monitor;
-use ffmpegfreeui_rs_ui::events::{AppUiEvent, QueueBatchAddOutcome, QueueBatchOrigin};
-use ffmpegfreeui_rs_ui::pages::queue::{
-    PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueBatchAddRequest, QueueBridge,
-    QueueFailureUi, QueueLogEntryUi, QueueLogLevel, QueueLogUi, QueuePerformanceUi, QueueTaskState,
-    QueueTaskUi, QueueUiCommand, QueueUiSnapshot,
+
+use crate::api::queue::{task_dto, task_failed_dto};
+use crate::events::{
+    BatchFailure, BatchOrigin, BatchOutcome, BatchOutcomeKind, NoticeLevel, ServiceEvent,
+    ServiceEventBus,
 };
+use crate::queue::view::{
+    LogEntryView, PERFORMANCE_NO_PROCESS, PERFORMANCE_UNAVAILABLE, QueueStatsView, QueueView,
+    TaskLogView, TaskPerformanceView, TaskProgressView, TaskView,
+};
+use crate::queue::wiring::{QueueWiring, task_command_text};
 
-use crate::bus::{AppEvent, NoticeLevel};
-use crate::queue_wiring::{QueueWiring, task_command_text};
-
-/// 队列页桥生产实现。
-pub struct UiQueueBridge {
+/// 队列服务：桌面与 Web 共用的队列状态/日志/批处理核心。
+pub struct QueueService {
     queue: QueueWiring,
-    event_tx: Sender<AppEvent>,
-    state: Mutex<BridgeState>,
+    events: Arc<ServiceEventBus>,
+    state: Mutex<QueueState>,
     /// 每任务日志缓冲上限（0 = 不限制；跟随 3FUI 设置「任务日志保留行数」）。
     log_keep: Arc<AtomicUsize>,
     /// 任务日志窗口性能计数器可见性（设置「任务日志性能计数器」）。
@@ -51,23 +66,21 @@ pub struct UiQueueBridge {
     batch_worker: BatchWorker,
     /// 已完成文件大小单读者 worker。
     size_worker: SizeWorker,
-    /// 桥侧批量请求编号生成器（UI 未指定 request_id 时使用；从 1 起）。
+    /// 批量请求编号生成器（从 1 起；`allocate_request_id` 与 `add_preset_files` 使用）。
     next_request_id: AtomicU64,
     /// 预构建并发布的快照：`(事件代次, 大小版本, Arc 快照)`。
-    published: Mutex<Option<(u64, u64, Arc<QueueUiSnapshot>)>>,
+    published: Mutex<Option<(u64, u64, Arc<QueueView>)>>,
     /// 事件/日志/进度/摘要变更代次（`apply_event` 递增，批末 publish 捕获）。
     generation: AtomicU64,
     /// 快照构建发布次数（测试计数：N 条事件批处理只 publish 一次）。
     publish_count: AtomicU64,
-    /// 批量结果事件的可选隔离 sink（测试注入；生产为 `None`，走全局 UI sink）。
-    batch_event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
     /// 分段冲突校验次数（测试计数：批量只校验一次，失败零枚举）。
     #[cfg(test)]
     segment_conflict_checks: AtomicUsize,
 }
 
 #[derive(Default)]
-struct BridgeState {
+struct QueueState {
     /// 最近一次引擎 `QueueEvent::Snapshot` 的任务摘要（共享只读，不逐帧克隆）。
     summaries: Arc<[TaskSummary]>,
     logs: HashMap<String, TaskLogCache>,
@@ -84,10 +97,12 @@ struct BridgeState {
     /// 性能计数器采样器（仅日志窗口打开时惰性创建）。
     monitor: Option<Monitor>,
     /// 按任务 id 的性能计数器缓存（1s 节流；多 Tab 各自采样）。
-    last_performance: HashMap<String, (Instant, QueuePerformanceUi)>,
+    last_performance: HashMap<String, (Instant, TaskPerformanceView)>,
+    /// 已发布 `TaskFailed` 的（任务 → 失败摘要）；同一失败不重复发布，非失败态时清理。
+    failed_published: HashMap<String, TaskFailureSummary>,
 }
 
-impl BridgeState {
+impl QueueState {
     /// 请求任务日志（幂等；首次请求清掉该任务性能缓存以便立即采样）。
     fn request_log(&mut self, task_id: impl Into<String>) {
         let task_id = task_id.into();
@@ -96,30 +111,42 @@ impl BridgeState {
         }
     }
 
-    /// 关闭单个任务日志（其它已请求任务不受影响）。
+    /// 关闭单个任务日志（其它已请求任务不受影响；日志条目缓存保留供重同步）。
     fn close_log_task(&mut self, task_id: &str) {
         self.requested_logs.remove(task_id);
         self.last_performance.remove(task_id);
     }
 
-    /// 关闭全部任务日志（日志窗口关闭）。
+    /// 关闭全部任务日志（日志窗口关闭；逐项关闭等价）。
     fn close_logs(&mut self) {
-        self.requested_logs.clear();
+        for task_id in std::mem::take(&mut self.requested_logs) {
+            self.last_performance.remove(&task_id);
+        }
         self.last_performance.clear();
     }
 }
 
-#[derive(Default)]
 struct TaskLogCache {
-    entries: VecDeque<QueueLogEntryUi>,
-    /// 最近一条可展示的原始进度行（来自 `entries` 中的 `LogCategory::Progress` 条目，
-    /// 或引擎独立于进度日志保留设置维护的 `TaskLog.latest_progress`）。
-    ///
-    /// 与 `entries` 分开保存：ffmpeg 可能在进度行之后继续输出 metadata/普通信息，
-    /// 或桥的保留行数上限把旧进度行裁掉；队列卡片底行仍应显示最近一条原始进度。
-    last_progress: Option<QueueLogEntryUi>,
+    entries: VecDeque<LogEntryView>,
+    /// 最近一条可展示的原始进度行（来自 `entries` 中的进度条目，或引擎独立于进度日志
+    /// 保留设置维护的 `TaskLog.latest_progress`）。条目被保留行数裁掉后仍保留底行进度。
+    last_progress: Option<LogEntryView>,
     version: u64,
     structure_version: u64,
+    /// 会话内单调日志序号（下一条待分配；跨重置/裁剪不归零）。`seq=0` 表示尚无日志。
+    next_seq: u64,
+}
+
+impl Default for TaskLogCache {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            last_progress: None,
+            version: 0,
+            structure_version: 0,
+            next_seq: 1,
+        }
+    }
 }
 
 /// 任务耗时跟踪：运行中 `base + since.elapsed()`，暂停时冻结在 `base`。
@@ -219,7 +246,7 @@ fn read_file_len_for_size(path: &Path) -> Option<u64> {
 }
 
 /// 新快照到达时清理终态/未处理任务的实时进度与本地计时缓存（终态以快照最终值为准）。
-fn apply_snapshot_updates(state: &mut BridgeState, tasks: &[TaskSummary]) {
+fn apply_snapshot_updates(state: &mut QueueState, tasks: &[TaskSummary]) {
     for task in tasks {
         let task_id = task.id.as_str().to_owned();
         match task.state {
@@ -245,12 +272,72 @@ fn parameter_overview_document(summary: &TaskSummary) -> OverviewDocument {
     }
 }
 
+/// 批量添加请求（service 侧；桌面 `QueueBatchAddRequest` 与 Web 入队共用）。
+///
+/// `preset`（已解析共享快照，Web 预解析路径）与 `preset_json`（桌面 JSON 路径）二选一；
+/// `request_id = 0` 时由服务自动分配（返回值即最终编号）。
+#[derive(Debug, Clone)]
+pub struct BatchRequest {
+    /// 输入路径（文件或目录；目录由批量 worker 递归展开）。
+    pub paths: Vec<PathBuf>,
+    /// 预设 JSON（桌面路径）；与 `preset` 二选一。
+    pub preset_json: Option<String>,
+    /// 已解析预设快照（Web 路径）；`Some` 时优先于 `preset_json`。
+    pub preset: Option<Arc<PresetV6>>,
+    /// 来源（决定缺失检查语义与桌面呈现）。
+    pub origin: BatchOrigin,
+    /// 是否在展开前按输入顺序检查第一个缺失文件（准备来源为真）。
+    pub check_missing: bool,
+    /// 是否允许自动开始（仍受全局自动开始开关约束）。
+    pub allow_auto_start: bool,
+    /// 批次请求编号（`0` = 自动分配）。
+    pub request_id: u64,
+}
+
+impl BatchRequest {
+    /// 新建请求（自动分配编号、允许自动开始、队列来源、不做缺失检查）。
+    #[must_use]
+    pub fn new(paths: Vec<PathBuf>, preset_json: Option<String>, origin: BatchOrigin) -> Self {
+        Self {
+            paths,
+            preset_json,
+            preset: None,
+            origin,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 0,
+        }
+    }
+
+    /// 指定是否在展开前检查第一个缺失文件。
+    #[must_use]
+    pub fn with_check_missing(mut self, check_missing: bool) -> Self {
+        self.check_missing = check_missing;
+        self
+    }
+
+    /// 指定允许自动开始。
+    #[must_use]
+    pub fn with_allow_auto_start(mut self, allow_auto_start: bool) -> Self {
+        self.allow_auto_start = allow_auto_start;
+        self
+    }
+
+    /// 指定请求编号（`0` 表示由服务分配）。
+    #[must_use]
+    pub fn with_request_id(mut self, request_id: u64) -> Self {
+        self.request_id = request_id;
+        self
+    }
+}
+
 /// 批量添加 worker 的一项请求（预设已由调用线程解析并验证、同批共享同一 Arc）。
 struct BatchAddRequest {
     request_id: u64,
-    origin: QueueBatchOrigin,
-    paths: Vec<String>,
+    origin: BatchOrigin,
+    paths: Vec<PathBuf>,
     preset: Arc<PresetV6>,
+    allow_auto_start: bool,
     check_missing: bool,
 }
 
@@ -268,11 +355,7 @@ struct BatchWorker {
 }
 
 impl BatchWorker {
-    fn spawn(
-        queue: QueueWiring,
-        event_tx: Sender<AppEvent>,
-        event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
-    ) -> Self {
+    fn spawn(queue: QueueWiring, events: Arc<ServiceEventBus>) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -288,9 +371,8 @@ impl BatchWorker {
                     worker_stop,
                     worker_finished,
                     queue,
-                    event_tx,
+                    events,
                     worker_expanded_batches,
-                    event_sink,
                 );
             })
             .map_err(|error| {
@@ -362,9 +444,8 @@ fn batch_worker_loop(
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     queue: QueueWiring,
-    event_tx: Sender<AppEvent>,
+    events: Arc<ServiceEventBus>,
     expanded_batches: Arc<AtomicUsize>,
-    event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
 ) {
     while let Ok(request) = rx.recv() {
         if stop.load(Ordering::Acquire) {
@@ -372,18 +453,19 @@ fn batch_worker_loop(
         }
         if request.check_missing {
             // 准备来源：按输入顺序找第一个非文件（目录/不存在均视为缺失）。
-            if let Some(missing) = request
-                .paths
-                .iter()
-                .find(|path| !Path::new(path.as_str()).is_file())
-            {
-                emit_batch_result(
-                    &event_tx,
-                    event_sink.as_deref(),
-                    request.request_id,
-                    request.origin,
-                    QueueBatchAddOutcome::MissingFile {
-                        path: missing.clone(),
+            if let Some(missing) = request.paths.iter().find(|path| !path.is_file()) {
+                let path = missing.to_string_lossy().into_owned();
+                emit_batch_outcome(
+                    &events,
+                    BatchOutcome {
+                        request_id: request.request_id,
+                        added: 0,
+                        failures: vec![BatchFailure {
+                            input: path.clone(),
+                            message: "找不到文件".to_owned(),
+                        }],
+                        origin: request.origin,
+                        kind: BatchOutcomeKind::MissingFile { path },
                     },
                 );
                 continue;
@@ -397,23 +479,16 @@ fn batch_worker_loop(
                 cancelled = true;
                 break;
             }
-            if path.trim().is_empty() {
+            if path.to_string_lossy().trim().is_empty() {
                 continue;
             }
-            let input = PathBuf::from(path);
-            if input.is_dir() {
-                collect_files_recursive_cancellable(
-                    &input,
-                    &mut expanded,
-                    &stop,
-                    0,
-                    &mut cancelled,
-                );
+            if path.is_dir() {
+                collect_files_recursive_cancellable(path, &mut expanded, &stop, 0, &mut cancelled);
                 if cancelled {
                     break;
                 }
             } else {
-                expanded.push(input);
+                expanded.push(path.clone());
             }
         }
         if cancelled || stop.load(Ordering::Acquire) {
@@ -421,12 +496,15 @@ fn batch_worker_loop(
         }
         let count = expanded.len();
         if count == 0 {
-            emit_batch_result(
-                &event_tx,
-                event_sink.as_deref(),
-                request.request_id,
-                request.origin,
-                QueueBatchAddOutcome::Added { count: 0 },
+            emit_batch_outcome(
+                &events,
+                BatchOutcome {
+                    request_id: request.request_id,
+                    added: 0,
+                    failures: Vec::new(),
+                    origin: request.origin,
+                    kind: BatchOutcomeKind::Added { count: 0 },
+                },
             );
             continue;
         }
@@ -438,64 +516,47 @@ fn batch_worker_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let queued =
-            queue.add_preset_batch(specs, Arc::clone(&request.preset), true, request.request_id);
+        let queued = queue.add_preset_batch(
+            specs,
+            Arc::clone(&request.preset),
+            request.allow_auto_start,
+            request.request_id,
+        );
         if !queued {
             // 引擎命令通道已关闭：如实报告失败，不谎报 Added。
-            emit_batch_result(
-                &event_tx,
-                event_sink.as_deref(),
-                request.request_id,
-                request.origin,
-                QueueBatchAddOutcome::Failed {
-                    message: "编码队列已关闭".to_owned(),
+            let message = "编码队列已关闭".to_owned();
+            emit_batch_outcome(
+                &events,
+                BatchOutcome {
+                    request_id: request.request_id,
+                    added: 0,
+                    failures: vec![BatchFailure {
+                        input: String::new(),
+                        message: message.clone(),
+                    }],
+                    origin: request.origin,
+                    kind: BatchOutcomeKind::Failed { message },
                 },
             );
             continue;
         }
-        emit_batch_result(
-            &event_tx,
-            event_sink.as_deref(),
-            request.request_id,
-            request.origin,
-            QueueBatchAddOutcome::Added { count },
+        emit_batch_outcome(
+            &events,
+            BatchOutcome {
+                request_id: request.request_id,
+                added: count,
+                failures: Vec::new(),
+                origin: request.origin,
+                kind: BatchOutcomeKind::Added { count },
+            },
         );
     }
     finished.store(true, Ordering::Release);
 }
 
-/// 推送批量结果到 UI 事件 sink；sink 未安装（无 UI 环境）时降级为旧通知事件。
-fn emit_batch_result(
-    event_tx: &Sender<AppEvent>,
-    event_sink: Option<&crate::ui_event_sink::AppUiEventSink>,
-    request_id: u64,
-    origin: QueueBatchOrigin,
-    outcome: QueueBatchAddOutcome,
-) {
-    let sink = event_sink.or_else(|| crate::ui_event_sink::ui_event_sink().map(Arc::as_ref));
-    if let Some(sink) = sink {
-        sink.push(AppUiEvent::QueueBatchAddFinished {
-            request_id,
-            origin,
-            outcome,
-        });
-        return;
-    }
-    let (level, message) = match &outcome {
-        QueueBatchAddOutcome::Added { count } => {
-            (NoticeLevel::Info, format!("已添加 {count} 个任务"))
-        }
-        QueueBatchAddOutcome::MissingFile { path } => {
-            (NoticeLevel::Warning, format!("找不到文件：{path}"))
-        }
-        QueueBatchAddOutcome::Failed { message } => {
-            (NoticeLevel::Warning, format!("加入编码队列失败：{message}"))
-        }
-        QueueBatchAddOutcome::Rejected { title, message } => {
-            (NoticeLevel::Error, format!("{title}：{message}"))
-        }
-    };
-    let _ = event_tx.send(AppEvent::Notice { level, message });
+/// 发布一条批量结果事件（`ServiceEvent::Batch`）。
+fn emit_batch_outcome(events: &ServiceEventBus, outcome: BatchOutcome) {
+    events.publish(ServiceEvent::Batch(outcome));
 }
 
 /// 已完成文件大小查询键：`revision` 在重置/应用预设/开始执行时递增，
@@ -797,33 +858,21 @@ fn size_worker_loop(
     finished.store(true, Ordering::Release);
 }
 
-impl UiQueueBridge {
-    /// 创建桥（`event_tx` 用于把操作结果以通知事件发给 UI）。
+impl QueueService {
+    /// 创建队列服务（单 FIFO 批 worker + 单读者大小 worker；事件发布到 `events` 总线）。
+    #[must_use]
     pub fn new(
         queue: QueueWiring,
-        event_tx: Sender<AppEvent>,
+        events: Arc<ServiceEventBus>,
         log_keep: Arc<AtomicUsize>,
         log_performance: Arc<AtomicBool>,
-    ) -> Self {
-        Self::with_batch_event_sink(queue, event_tx, log_keep, log_performance, None)
-    }
-
-    /// 以可选的隔离批量事件 sink 创建桥（生产传 `None`，测试可注入独立 sink 防止
-    /// 其它测试/运行时的全局 UI 事件污染断言）。
-    fn with_batch_event_sink(
-        queue: QueueWiring,
-        event_tx: Sender<AppEvent>,
-        log_keep: Arc<AtomicUsize>,
-        log_performance: Arc<AtomicBool>,
-        batch_event_sink: Option<Arc<crate::ui_event_sink::AppUiEventSink>>,
-    ) -> Self {
-        let batch_worker =
-            BatchWorker::spawn(queue.clone(), event_tx.clone(), batch_event_sink.clone());
+    ) -> Arc<Self> {
+        let batch_worker = BatchWorker::spawn(queue.clone(), Arc::clone(&events));
         let size_worker = SizeWorker::spawn();
-        Self {
+        Arc::new(Self {
             queue,
-            event_tx,
-            state: Mutex::new(BridgeState::default()),
+            events,
+            state: Mutex::new(QueueState::default()),
             log_keep,
             log_performance,
             batch_worker,
@@ -832,28 +881,41 @@ impl UiQueueBridge {
             published: Mutex::new(None),
             generation: AtomicU64::new(1),
             publish_count: AtomicU64::new(0),
-            batch_event_sink,
             #[cfg(test)]
             segment_conflict_checks: AtomicUsize::new(0),
-        }
+        })
     }
 
-    #[cfg(test)]
-    fn new_with_batch_event_sink(
-        queue: QueueWiring,
-        event_tx: Sender<AppEvent>,
-        log_keep: Arc<AtomicUsize>,
-        log_performance: Arc<AtomicBool>,
-        sink: Arc<crate::ui_event_sink::AppUiEventSink>,
-    ) -> Self {
-        Self::with_batch_event_sink(queue, event_tx, log_keep, log_performance, Some(sink))
+    /// 队列接线句柄（命令/快照/设置重载/保存；Web/适配层读取共享任务摘要用）。
+    #[must_use]
+    pub fn queue(&self) -> &QueueWiring {
+        &self.queue
     }
 
-    /// 事件转发线程调用：维护任务日志/进度缓存。
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 事件转发线程调用：维护日志/进度/摘要缓存，并向事件总线发布派生事件。
+    ///
+    /// - `TaskLog` → `ServiceEvent::TaskLog { task_id, entries, next_seq, reset }`：
+    ///   `reset=true` 时 `entries` 为重建后的全量日志（已按 `log_keep` 裁剪；消费方应替换缓存），
+    ///   `reset=false` 时为本次新增的保留条目（消费方追加）；条目均带会话单调 seq；
+    /// - `TaskProgress` → `ServiceEvent::TaskProgress(TaskProgressView)`；
+    /// - `Snapshot` → 与上次摘要比较：变化/新增任务发布 `TaskUpdated(TaskView)`，新失败任务发布
+    ///   `TaskFailed(TaskFailedDto)`；
+    /// - `TaskUpdated(id)`：摘要由紧随的 `Snapshot` 更新，视图在 `Snapshot` 差异中发布
+    ///   （避免用滞后摘要构造错误的任务事件）；
+    /// - 其它事件只推进代次（批末仍会重建快照）。
     pub fn apply_event(&self, event: &QueueEvent) {
-        let Ok(mut state) = self.state.lock() else {
+        if let QueueEvent::Snapshot(tasks) = event {
+            self.apply_snapshot_shared(Arc::from(tasks.clone()));
             return;
-        };
+        }
+        let mut state = self.lock_state();
+        let mut derived: Vec<ServiceEvent> = Vec::new();
         match event {
             QueueEvent::TaskLog {
                 id,
@@ -865,7 +927,10 @@ impl UiQueueBridge {
             } => {
                 let cap = self.log_keep.load(Ordering::Relaxed);
                 let cache = state.logs.entry(id.as_str().to_owned()).or_default();
-                apply_log_event(
+                // 结构版本变化（清空/裁剪）由引擎以 reset=true 通知；缓存结构版本落后时同样
+                // 视为全量重建，保证事件消费方明确知道应替换而非追加。
+                let event_reset = *reset || cache.structure_version != *structure_version;
+                let appended = apply_log_event(
                     cache,
                     entries,
                     latest_progress.as_ref(),
@@ -874,99 +939,277 @@ impl UiQueueBridge {
                     *reset,
                     cap,
                 );
+                derived.push(ServiceEvent::TaskLog {
+                    task_id: id.as_str().to_owned(),
+                    entries: appended,
+                    next_seq: cache.next_seq,
+                    reset: event_reset,
+                });
             }
             QueueEvent::TaskProgress { id, progress } => {
                 // 引擎的共享快照只在结构/状态变化时更新；进度事件必须在此缓存，
-                // 否则 UI 会直到任务结束（快照刷新）才显示任何实时数据。
-                state
-                    .progress
-                    .insert(id.as_str().to_owned(), (**progress).clone());
+                // 否则 UI/SSE 会直到任务结束（快照刷新）才显示任何实时数据。
+                let task_id = id.as_str().to_owned();
+                state.progress.insert(task_id.clone(), (**progress).clone());
+                // 当前状态/耗时：优先取 `QueueWiring` 共享快照（运行时事件泵在发布本批事件前
+                // 已用最新 Snapshot 更新它，因此同批内先于 Snapshot 到达的进度事件也能拿到
+                // 当前状态/耗时）；合成事件/无共享快照时回退已应用的摘要缓存。
+                let shared = self.queue.snapshot_shared();
+                let summary = shared
+                    .iter()
+                    .find(|summary| summary.id.as_str() == task_id)
+                    .or_else(|| {
+                        state
+                            .summaries
+                            .iter()
+                            .find(|summary| summary.id.as_str() == task_id)
+                    });
+                let (task_state, elapsed_ms) = match summary {
+                    Some(summary) => (
+                        summary.state,
+                        u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    None => (TaskState::Pending, 0),
+                };
+                derived.push(ServiceEvent::TaskProgress(TaskProgressView {
+                    task_id,
+                    state: task_state,
+                    progress: (**progress).clone(),
+                    elapsed_ms,
+                }));
             }
-            QueueEvent::Snapshot(tasks) => {
-                apply_snapshot_updates(&mut state, tasks);
-                state.summaries = Arc::from(tasks.clone());
-            }
+            QueueEvent::TaskUpdated(_) | QueueEvent::Snapshot(_) => {}
             _ => {}
         }
         self.generation.fetch_add(1, Ordering::Release);
+        drop(state);
+        if !derived.is_empty() {
+            self.events.publish_batch(derived);
+        }
     }
 
     /// 事件转发线程收到 `QueueEvent::Snapshot` 时直接共享同一 `Arc<[TaskSummary]>`：
     /// 一次深克隆同时供 `QueueWiring` 与桥摘要缓存使用，避免逐帧克隆全队列。
+    ///
+    /// 与上次摘要比较后发布 `TaskUpdated`/`TaskFailed` 派生事件；`publish_snapshot` 仍需由
+    /// 调用方在批末执行（或改用 [`Self::apply_events_and_publish`]）。
     pub fn apply_snapshot_shared(&self, summaries: Arc<[TaskSummary]>) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.lock_state();
+        let changed = changed_task_ids(&state.summaries, &summaries);
         apply_snapshot_updates(&mut state, &summaries);
-        state.summaries = summaries;
+        state.summaries = Arc::clone(&summaries);
+        let mut derived: Vec<ServiceEvent> = Vec::new();
+        if !changed.is_empty() {
+            let changed: HashSet<&str> = changed.iter().map(String::as_str).collect();
+            // 整次快照只同步一次大小缓存，避免按变化任务数重复 O(N) 键同步。
+            let completed_values = self.completed_values_for(&summaries);
+            for summary in summaries
+                .iter()
+                .filter(|summary| changed.contains(summary.id.as_str()))
+            {
+                let mut estimate_size_over_input = HashSet::new();
+                let view = self.build_task_view(
+                    &mut state,
+                    summary,
+                    &completed_values,
+                    &mut estimate_size_over_input,
+                );
+                derived.push(ServiceEvent::TaskUpdated(Box::new(view)));
+            }
+        }
+        collect_task_failed_events(&mut state, &summaries, &mut derived);
         self.generation.fetch_add(1, Ordering::Release);
+        drop(state);
+        if !derived.is_empty() {
+            self.events.publish_batch(derived);
+        }
     }
 
-    /// 应用一批顺序事件并在批末只发布一次快照（事件批处理测试入口；等价转发线程的
-    /// 逐条 `apply_event` + 批末一次 `publish_snapshot`）。
-    #[cfg(test)]
-    pub fn apply_events_and_publish(&self, events: &[QueueEvent]) -> Arc<QueueUiSnapshot> {
+    /// 应用一批顺序事件并在批末只发布一次快照（等价适配层的逐条 `apply_event` + 批末一次
+    /// `publish_snapshot`）。
+    pub fn apply_events_and_publish(&self, events: &[QueueEvent]) -> Arc<QueueView> {
         for event in events {
             self.apply_event(event);
         }
         self.publish_snapshot()
     }
 
-    fn notify(&self, message: impl Into<String>) {
-        self.notify_level(NoticeLevel::Warning, message);
+    /// 消费一条 `ServiceEvent`：仅 `ServiceEvent::Queue` 会更新队列视图缓存并返回 `true`
+    /// （其余派生事件返回 `false`，由调用方转发给 SSE/UI）。
+    ///
+    /// 供桌面适配线程与 Web 事件泵共用：事件泵从 `ServiceEventBus` 收到批次后逐条调用本方法，
+    /// 若本批次有 `true`，批末调用一次 [`Self::publish_snapshot`]。`Snapshot` 直接应用事件
+    /// 携带的摘要（不依赖共享快照是否已更新，便于合成事件测试）。
+    pub fn apply_service_event(&self, event: &ServiceEvent) -> bool {
+        let ServiceEvent::Queue(queue_event) = event else {
+            return false;
+        };
+        self.apply_event(queue_event);
+        true
     }
 
-    fn notify_level(&self, level: NoticeLevel, message: impl Into<String>) {
-        let _ = self.event_tx.send(AppEvent::Notice {
+    /// 发布用户通知（桌面适配层映射为 `AppEvent::Notice`；Web 映射为 `notice` SSE）。
+    pub fn notice(&self, level: NoticeLevel, text: impl Into<String>) {
+        self.events.publish(ServiceEvent::Notice {
             level,
-            message: message.into(),
+            text: text.into(),
+            key: None,
         });
     }
 
-    /// 提交一个批量添加请求：调用线程只做预设解析/校验与共享 Arc 创建，
-    /// 目录展开/缺失检查/引擎发布全部交给单一 FIFO worker。
+    /// 当前预先构建并发布的 `Arc<QueueView>`（未变化时直接复用，不等待状态锁）。
+    pub fn snapshot_shared(&self) -> Arc<QueueView> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let size_version = self.size_worker.version();
+        if let Ok(published) = self.published.lock()
+            && let Some((published_generation, published_size_version, snapshot)) =
+                published.as_ref()
+            && *published_generation == generation
+            && *published_size_version == size_version
+        {
+            return Arc::clone(snapshot);
+        }
+        self.publish_snapshot()
+    }
+
+    /// 当前队列视图（深克隆；每帧读取请用 [`Self::snapshot_shared`]）。
+    #[must_use]
+    pub fn snapshot(&self) -> QueueView {
+        (*self.snapshot_shared()).clone()
+    }
+
+    /// 构建并发布一次预构建快照（批末/惰性重建调用）；`generation` 在持锁时捕获，
+    /// 若构建期间又有新事件，发布代次落后于当前代次，下一次读取会再重建。
+    pub fn publish_snapshot(&self) -> Arc<QueueView> {
+        let mut state = self.lock_state();
+        let generation = self.generation.load(Ordering::Acquire);
+        let size_version = self.size_worker.version();
+        let snapshot = Arc::new(self.build_snapshot(&mut state));
+        drop(state);
+        if let Ok(mut published) = self.published.lock() {
+            *published = Some((generation, size_version, Arc::clone(&snapshot)));
+        }
+        self.publish_count.fetch_add(1, Ordering::Relaxed);
+        snapshot
+    }
+
+    /// 快照构建发布次数（诊断/测试用：验证批次事件只发布一次快照）。
+    #[must_use]
+    pub fn publish_count(&self) -> u64 {
+        self.publish_count.load(Ordering::Acquire)
+    }
+
+    /// 按任务读取日志快照（`after_seq` 只返回 `seq > after_seq` 的条目）。
     ///
-    /// 3FUI `验证可添加任务`：先检查分段冲突（`segment::conflict`，失败零枚举/零任务/
-    /// 不通知成功，经现有错误模态通道），再检查常规输出模式必须有输出后缀；
-    /// `check_missing` 仅准备来源为真。
-    fn enqueue_preset_batch(
+    /// 返回 `None` 表示任务不在当前队列（Web 映射 404 `task_not_found`）；任务存在但尚无
+    /// 日志时返回 `Some((vec![], 1))`（下一条日志序号从 1 起）。`next_seq` 为下一条日志
+    /// 将使用的序号（`after_seq` 续传游标）。
+    #[must_use]
+    pub fn log_snapshot(
         &self,
-        paths: Vec<String>,
-        preset_json: &str,
-        origin: QueueBatchOrigin,
-        check_missing: bool,
-        request_id: u64,
-    ) {
-        let request_id = if request_id == 0 {
-            self.next_request_id.fetch_add(1, Ordering::Relaxed)
+        task_id: &str,
+        after_seq: Option<u64>,
+    ) -> Option<(Vec<LogEntryView>, u64)> {
+        let state = self.lock_state();
+        let exists = state
+            .summaries
+            .iter()
+            .any(|summary| summary.id.as_str() == task_id);
+        if !exists {
+            return None;
+        }
+        let after = after_seq.unwrap_or(0);
+        let cache = state.logs.get(task_id);
+        let next_seq = cache.map_or(1, |cache| cache.next_seq);
+        let entries = cache
+            .map(|cache| {
+                cache
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.seq > after)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((entries, next_seq))
+    }
+
+    /// 请求某任务日志（幂等：重复请求不改变集合；首次请求清除该任务性能缓存）。
+    pub fn request_log(&self, task_id: &str) {
+        let mut state = self.lock_state();
+        state.request_log(task_id);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// 关闭某任务日志（只移除请求标记与性能缓存，日志条目保留供 `log_snapshot` 重同步）。
+    pub fn close_log_task(&self, task_id: &str) {
+        let mut state = self.lock_state();
+        state.close_log_task(task_id);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// 关闭全部任务日志（逐项关闭请求标记与性能缓存）。
+    pub fn close_logs(&self) {
+        let mut state = self.lock_state();
+        state.close_logs();
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// 批量请求编号分配（从 1 起单调递增；`request_id` 与批次结果/SSE `batch` 关联）。
+    pub fn allocate_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 提交批量预设文件请求（桌面 `QueueBatchAddRequest` 与 Web 入队共用入口）。
+    ///
+    /// 调用线程只做预设解析/校验与共享 Arc 创建；目录展开/缺失检查/引擎发布交给单一 FIFO
+    /// worker；结果经 `ServiceEvent::Batch` 发布。返回最终 `request_id`（`request_id=0`
+    /// 时自动分配）。
+    pub fn submit_batch(&self, mut request: BatchRequest) -> u64 {
+        let request_id = if request.request_id == 0 {
+            self.allocate_request_id()
         } else {
-            request_id
+            request.request_id
         };
-        let preset = match serde_json::from_str::<PresetV6>(preset_json) {
-            Ok(preset) => preset,
-            Err(error) => {
-                self.emit_batch_failed(request_id, origin, format!("预设数据无效（{error}）"));
-                return;
+        request.request_id = request_id;
+        let origin = request.origin;
+        let preset = if let Some(preset) = request.preset.take() {
+            preset
+        } else if let Some(preset_json) = request.preset_json.as_deref() {
+            match serde_json::from_str::<PresetV6>(preset_json) {
+                Ok(preset) => Arc::new(preset),
+                Err(error) => {
+                    self.emit_batch_failed(request_id, origin, format!("预设数据无效（{error}）"));
+                    return request_id;
+                }
             }
+        } else {
+            self.emit_batch_failed(request_id, origin, "预设数据无效（缺少预设）".to_owned());
+            return request_id;
         };
         // 分段冲突必须先于输出后缀校验：失败不提交批量 worker（零目录枚举/零任务）。
         // 该纯函数只在私有副本上 normalize，不会修改共享只读预设快照。
         #[cfg(test)]
         self.segment_conflict_checks.fetch_add(1, Ordering::Relaxed);
         if let Some(conflict) = ffmpegfreeui_rs_core::segment::conflict(&preset) {
-            // 只产生一条批量结果事件：UI 消费该结果时展示一次错误模态并解除 pending，
+            // 只产生一条批量结果事件：桌面消费该结果时展示一次错误模态并解除 pending，
             // 不另推 ShowErrorDialog/通知（避免同时弹模态与错误提示）。
-            emit_batch_result(
-                &self.event_tx,
-                self.batch_event_sink.as_deref(),
-                request_id,
-                origin,
-                QueueBatchAddOutcome::Rejected {
-                    title: "无法分段编码".to_owned(),
-                    message: conflict.message(),
+            let title = "无法分段编码".to_owned();
+            let message = conflict.message();
+            emit_batch_outcome(
+                &self.events,
+                BatchOutcome {
+                    request_id,
+                    added: 0,
+                    failures: vec![BatchFailure {
+                        input: String::new(),
+                        message: format!("{title}：{message}"),
+                    }],
+                    origin,
+                    kind: BatchOutcomeKind::Rejected { title, message },
                 },
             );
-            return;
+            return request_id;
         }
         if preset.output_file_param_usage
             == ffmpegfreeui_rs_core::preset::OutputFileParamUsage::Normal
@@ -980,27 +1223,64 @@ impl UiQueueBridge {
                  请先在 参数面板 -> 输出文件设置 中填写后缀，再加入编码队列。"
                     .to_owned(),
             );
-            return;
+            return request_id;
         }
-        let request = BatchAddRequest {
+        let worker_request = BatchAddRequest {
             request_id,
             origin,
-            paths,
-            preset: Arc::new(preset),
-            check_missing,
+            paths: request.paths,
+            preset,
+            allow_auto_start: request.allow_auto_start,
+            check_missing: request.check_missing,
         };
-        if !self.batch_worker.submit(request) {
+        if !self.batch_worker.submit(worker_request) {
             self.emit_batch_failed(request_id, origin, "编码队列已关闭".to_owned());
         }
+        request_id
     }
 
-    fn emit_batch_failed(&self, request_id: u64, origin: QueueBatchOrigin, message: String) {
-        emit_batch_result(
-            &self.event_tx,
-            self.batch_event_sink.as_deref(),
+    /// 提交批量预设（已解析共享预设快照；Web `/queue/files` 入口）。
+    ///
+    /// `request_id = 0` 时自动分配；返回最终编号。批次结果经 `ServiceEvent::Batch` 发布
+    /// （`batch` SSE）。`allow_auto_start` 透传给引擎（仍受全局自动开始开关约束）。
+    pub fn submit_preset_batch(
+        &self,
+        paths: Vec<PathBuf>,
+        preset: Arc<PresetV6>,
+        allow_auto_start: bool,
+        request_id: u64,
+    ) -> u64 {
+        self.submit_batch(BatchRequest {
+            paths,
+            preset_json: None,
+            preset: Some(preset),
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start,
             request_id,
-            origin,
-            QueueBatchAddOutcome::Failed { message },
+        })
+    }
+
+    /// 批量添加预设文件（旧 UI/桌面 `AddPresetFiles` 入口；`preset_json=Some` 时解析并校验）。
+    ///
+    /// 自动分配 `request_id`；队列来源、不做缺失检查、允许自动开始；返回 `request_id`。
+    pub fn add_preset_files(&self, paths: Vec<PathBuf>, preset_json: Option<String>) -> u64 {
+        self.submit_batch(BatchRequest::new(paths, preset_json, BatchOrigin::Queue))
+    }
+
+    fn emit_batch_failed(&self, request_id: u64, origin: BatchOrigin, message: String) {
+        emit_batch_outcome(
+            &self.events,
+            BatchOutcome {
+                request_id,
+                added: 0,
+                failures: vec![BatchFailure {
+                    input: String::new(),
+                    message: message.clone(),
+                }],
+                origin,
+                kind: BatchOutcomeKind::Failed { message },
+            },
         );
     }
 
@@ -1010,25 +1290,111 @@ impl UiQueueBridge {
         self.size_worker.stop();
     }
 
+    /// 发送引擎命令（队列控制全部经 [`QueueCommand`]）。
+    pub fn send(&self, cmd: QueueCommand) {
+        self.queue.send(cmd);
+    }
+
+    /// 语义命令透传：开始任务。
+    pub fn start_tasks(&self, ids: &[String]) {
+        self.queue.start_tasks(ids);
+    }
+
+    /// 语义命令透传：暂停任务。
+    pub fn pause_tasks(&self, ids: &[String]) {
+        self.queue.pause_tasks(ids);
+    }
+
+    /// 语义命令透传：恢复任务。
+    pub fn resume_tasks(&self, ids: &[String]) {
+        self.queue.resume_tasks(ids);
+    }
+
+    /// 语义命令透传：停止任务。
+    pub fn stop_tasks(&self, ids: &[String]) {
+        self.queue.stop_tasks(ids);
+    }
+
+    /// 语义命令透传：移除任务。
+    pub fn remove_tasks(&self, ids: &[String]) {
+        self.queue.remove_tasks(ids);
+    }
+
+    /// 语义命令透传：重置任务。
+    pub fn reset_tasks(&self, ids: &[String]) {
+        self.queue.reset_tasks(ids);
+    }
+
+    /// 语义命令透传：按完整顺序重排。
+    pub fn reorder(&self, ordered_ids: &[String]) {
+        self.queue.reorder(ordered_ids);
+    }
+
+    /// 语义命令透传：拖动排序到最终下标。
+    pub fn reorder_to_index(&self, id: &str, to_index: usize) {
+        self.queue.reorder_to_index(id, to_index);
+    }
+
+    /// 语义命令透传：设置单任务自动开始。
+    pub fn set_task_auto_start(&self, id: &str, enabled: bool) {
+        self.queue.set_task_auto_start(id, enabled);
+    }
+
+    /// 语义命令透传：重命名任务。
+    pub fn rename_task(&self, id: &str, name: impl Into<String>) {
+        self.queue.rename_task(id, name);
+    }
+
+    /// 应用参数面板预设（JSON）：解析失败发布 Warning 通知（桌面呈现与旧桥一致）。
+    pub fn apply_preset_json(&self, ids: &[String], preset_json: &str) {
+        match serde_json::from_str::<PresetV6>(preset_json) {
+            Ok(preset) => self.queue.apply_preset_tasks(ids, preset),
+            Err(error) => self.notice(
+                NoticeLevel::Warning,
+                format!("应用参数面板失败：预设数据无效（{error}）"),
+            ),
+        }
+    }
+
+    /// 立即下发编码队列自恢复开关（`QueueBridge::set_self_recovery` 透传）。
+    pub fn set_self_recovery(&self, enabled: bool) {
+        self.queue.set_self_recovery(enabled);
+    }
+
+    /// 设置保存后重载队列运行时设置（`QueueBridge::reload_settings` 透传）。
+    pub fn reload_settings(&self, settings: &Settings) {
+        self.queue.reload_settings(settings);
+    }
+
+    /// 退出前立即保存队列（`QueueBridge::save_queue_before_quit` 透传）。
+    pub fn save_now(&self) -> Result<(), String> {
+        self.queue.save_now()
+    }
+
+    /// 请求引擎下发一次全量快照（`QueueCommand::RequestSnapshot`）。
+    pub fn request_snapshot(&self) {
+        self.queue.send(QueueCommand::RequestSnapshot);
+    }
+
     /// 任务性能计数器（3FUI `更新任务性能计数器`；1s 节流，仅日志窗口打开时采样）。
-    fn performance_ui(
+    fn performance_view(
         &self,
         summary: Option<&TaskSummary>,
-        state: &mut BridgeState,
-    ) -> QueuePerformanceUi {
+        state: &mut QueueState,
+    ) -> TaskPerformanceView {
         if !self.log_performance.load(Ordering::Relaxed) {
-            return QueuePerformanceUi::default();
+            return TaskPerformanceView::default();
         }
         let Some(summary) = summary else {
-            return QueuePerformanceUi {
+            return TaskPerformanceView {
                 process_text: PERFORMANCE_NO_PROCESS.to_owned(),
-                ..QueuePerformanceUi::default()
+                ..TaskPerformanceView::default()
             };
         };
         let Some(pid) = summary.pid else {
-            return QueuePerformanceUi {
+            return TaskPerformanceView {
                 process_text: PERFORMANCE_NO_PROCESS.to_owned(),
-                ..QueuePerformanceUi::default()
+                ..TaskPerformanceView::default()
             };
         };
         let task_id = summary.id.as_str().to_owned();
@@ -1045,7 +1411,7 @@ impl UiQueueBridge {
             .as_mut()
             .and_then(|monitor| monitor.sample_process(pid));
         let ui = match sample {
-            Some(sample) => QueuePerformanceUi {
+            Some(sample) => TaskPerformanceView {
                 cpu_percent: Some(sample.cpu_percent as f32),
                 // 3FUI：RAM 活动私有工作集 / 提交大小（MB，取整）。
                 memory_text: format!(
@@ -1057,9 +1423,9 @@ impl UiQueueBridge {
                 gpu_text: "--".to_owned(),
                 process_text: format!("pid {pid}"),
             },
-            None => QueuePerformanceUi {
+            None => TaskPerformanceView {
                 process_text: PERFORMANCE_UNAVAILABLE.to_owned(),
-                ..QueuePerformanceUi::default()
+                ..TaskPerformanceView::default()
             },
         };
         state
@@ -1088,7 +1454,7 @@ impl UiQueueBridge {
     }
 
     /// 取共享预设 Arc 对应的 JSON：同一 Arc 只序列化一次（指针缓存，强引用防地址复用）。
-    fn preset_json_for_summary(state: &mut BridgeState, summary: &TaskSummary) -> Arc<str> {
+    fn preset_json_for_summary(state: &mut QueueState, summary: &TaskSummary) -> Arc<str> {
         let Some(preset) = summary.preset.as_ref() else {
             return Arc::from("");
         };
@@ -1107,17 +1473,78 @@ impl UiQueueBridge {
         json
     }
 
-    /// 构建一次队列整表快照（纯内存：不读文件、不重复序列化预设、不深克隆全队列）。
-    fn build_snapshot(&self, state: &mut BridgeState) -> QueueUiSnapshot {
-        let summaries = Arc::clone(&state.summaries);
-        // 仅对 Completed 任务同步大小缓存；缺失项提交后台单读者查询（不持锁 IO）。
+    /// 取任务展示缓存（必要时重建）；返回 Arc 字段的克隆（不深克隆）。
+    fn task_cache_for(&self, state: &mut QueueState, summary: &TaskSummary) -> TaskUiCache {
+        let id = summary.id.as_str();
+        let preset_ptr = summary
+            .preset
+            .as_ref()
+            .map(|preset| Arc::as_ptr(preset) as usize)
+            .unwrap_or(0);
+        let cache_stale = state.task_cache.get(id).is_none_or(|cache| {
+            cache.revision != summary.revision
+                || cache.name != summary.name
+                || cache.preset_ptr != preset_ptr
+        });
+        if cache_stale {
+            let preset_json = Self::preset_json_for_summary(state, summary);
+            let cache = self.task_cache(summary, preset_json);
+            state.task_cache.insert(id.to_owned(), cache);
+        }
+        state.task_cache.get(id).cloned().unwrap_or_default()
+    }
+
+    fn completed_values_for(&self, summaries: &[TaskSummary]) -> HashMap<SizeKey, SizeValue> {
         let completed_keys: Vec<SizeKey> = summaries
             .iter()
             .filter(|summary| summary.state == TaskState::Completed)
             .map(size_key_for_summary)
             .collect();
-        let completed_values = self.size_worker.sync_keys(&completed_keys);
-        let mut tasks: Vec<QueueTaskUi> = Vec::with_capacity(summaries.len());
+        self.size_worker.sync_keys(&completed_keys)
+    }
+
+    fn build_task_view(
+        &self,
+        state: &mut QueueState,
+        summary: &TaskSummary,
+        completed_values: &HashMap<SizeKey, SizeValue>,
+        estimate_size_over_input: &mut HashSet<String>,
+    ) -> TaskView {
+        let id = summary.id.as_str().to_owned();
+        let cache = self.task_cache_for(state, summary);
+        let progress = state
+            .progress
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| summary.progress.clone());
+        let elapsed_text = elapsed_text_for(state, summary, &id);
+        let (latest_log, log_is_error) = latest_log_for(summary, state.logs.get(&id));
+        let completed_size = if summary.state == TaskState::Completed {
+            completed_values
+                .get(&size_key_for_summary(summary))
+                .copied()
+        } else {
+            None
+        };
+        task_view(
+            summary,
+            &cache.command_line,
+            &cache.parameter_overview,
+            latest_log,
+            log_is_error,
+            &progress,
+            elapsed_text,
+            completed_size,
+            estimate_size_over_input,
+        )
+    }
+
+    /// 构建一次队列整表快照（纯内存：不读文件、不重复序列化预设、不深克隆全队列）。
+    fn build_snapshot(&self, state: &mut QueueState) -> QueueView {
+        let summaries = Arc::clone(&state.summaries);
+        // 仅对 Completed 任务同步大小缓存；缺失项提交后台单读者查询（不持锁 IO）。
+        let completed_values = self.completed_values_for(&summaries);
+        let mut tasks: Vec<TaskView> = Vec::with_capacity(summaries.len());
         let mut input_paths: HashMap<String, String> = HashMap::new();
         let mut presets: HashMap<String, String> = HashMap::new();
         let mut progress_texts: HashMap<String, String> = HashMap::new();
@@ -1143,23 +1570,8 @@ impl UiQueueBridge {
             .retain(|ptr, _| present_preset_ptrs.contains(ptr));
         for summary in summaries.iter() {
             let id = summary.id.as_str().to_owned();
-            let preset_ptr = summary
-                .preset
-                .as_ref()
-                .map(|preset| Arc::as_ptr(preset) as usize)
-                .unwrap_or(0);
-            let cache_stale = state.task_cache.get(&id).is_none_or(|cache| {
-                cache.revision != summary.revision
-                    || cache.name != summary.name
-                    || cache.preset_ptr != preset_ptr
-            });
-            if cache_stale {
-                let preset_json = Self::preset_json_for_summary(state, summary);
-                let cache = self.task_cache(summary, preset_json);
-                state.task_cache.insert(id.clone(), cache);
-            }
             // Arc 缓存克隆只增引用计数（不深克隆命令行/总览/预设 JSON）。
-            let cache = state.task_cache.get(&id).cloned().unwrap_or_default();
+            let cache = self.task_cache_for(state, summary);
             if !summary.input.as_os_str().is_empty() {
                 input_paths.insert(id.clone(), summary.input.to_string_lossy().into_owned());
             }
@@ -1188,7 +1600,7 @@ impl UiQueueBridge {
             } else {
                 None
             };
-            let task = task_ui(
+            let task = task_view(
                 summary,
                 &cache.command_line,
                 &cache.parameter_overview,
@@ -1212,13 +1624,13 @@ impl UiQueueBridge {
             state.close_log_task(&task_id);
         }
         // 只给已请求任务采集性能计数器（多 Tab 各自 1s 节流）。
-        let mut performance: HashMap<String, QueuePerformanceUi> = HashMap::new();
+        let mut performance: HashMap<String, TaskPerformanceView> = HashMap::new();
         for summary in summaries.iter() {
             let task_id = summary.id.as_str();
             if state.requested_logs.contains(task_id) {
                 performance.insert(
                     task_id.to_owned(),
-                    self.performance_ui(Some(summary), state),
+                    self.performance_view(Some(summary), state),
                 );
             }
         }
@@ -1229,8 +1641,8 @@ impl UiQueueBridge {
             .iter()
             .next()
             .and_then(|task_id| logs.get(task_id).cloned());
-        let stats = ffmpegfreeui_rs_ui::pages::queue::QueueStats::from_tasks(&tasks);
-        QueueUiSnapshot {
+        let stats = QueueStatsView::from_tasks(&tasks);
+        QueueView {
             tasks,
             stats,
             log,
@@ -1242,121 +1654,87 @@ impl UiQueueBridge {
             estimate_size_over_input,
         }
     }
-
-    /// 构建并发布一次预构建快照（批末/惰性重建调用）；`generation` 在持锁时捕获，
-    /// 若构建期间又有新事件，发布代次落后于当前代次，下一次读取会再重建。
-    pub fn publish_snapshot(&self) -> Arc<QueueUiSnapshot> {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let generation = self.generation.load(Ordering::Acquire);
-        let size_version = self.size_worker.version();
-        let snapshot = Arc::new(self.build_snapshot(&mut state));
-        drop(state);
-        if let Ok(mut published) = self.published.lock() {
-            *published = Some((generation, size_version, Arc::clone(&snapshot)));
-        }
-        self.publish_count.fetch_add(1, Ordering::Relaxed);
-        snapshot
-    }
-
-    /// 返回已发布 Arc（未变化时直接复用，不等待 BridgeState 锁）。
-    fn snapshot_shared_impl(&self) -> Arc<QueueUiSnapshot> {
-        let generation = self.generation.load(Ordering::Acquire);
-        let size_version = self.size_worker.version();
-        if let Ok(published) = self.published.lock()
-            && let Some((published_generation, published_size_version, snapshot)) =
-                published.as_ref()
-            && *published_generation == generation
-            && *published_size_version == size_version
-        {
-            return Arc::clone(snapshot);
-        }
-        self.publish_snapshot()
-    }
 }
 
-impl QueueBridge for UiQueueBridge {
-    fn snapshot(&self) -> QueueUiSnapshot {
-        (*self.snapshot_shared_impl()).clone()
-    }
+/// 预设/任务变化比较（忽略预设内容深比较，用 Arc 指针判等；`revision` 覆盖预设内容变化）。
+fn summary_changed(previous: &TaskSummary, next: &TaskSummary) -> bool {
+    let preset_ptr = |preset: &Option<Arc<PresetV6>>| {
+        preset
+            .as_ref()
+            .map(|preset| Arc::as_ptr(preset) as usize)
+            .unwrap_or(0)
+    };
+    next.name != previous.name
+        || next.input != previous.input
+        || next.output != previous.output
+        || next.output_auto_named != previous.output_auto_named
+        || next.feature != previous.feature
+        || next.state != previous.state
+        || next.progress != previous.progress
+        || next.current_step != previous.current_step
+        || next.step_count != previous.step_count
+        || next.step_display != previous.step_display
+        || next.step_state != previous.step_state
+        || next.allow_auto_start != previous.allow_auto_start
+        || next.manual_stop != previous.manual_stop
+        || next.disconnected != previous.disconnected
+        || next.input_size != previous.input_size
+        || next.elapsed != previous.elapsed
+        || next.executing != previous.executing
+        || next.pid != previous.pid
+        || next.revision != previous.revision
+        || next.step_commands != previous.step_commands
+        || next.failure != previous.failure
+        || next.command_line_args != previous.command_line_args
+        || preset_ptr(&next.preset) != preset_ptr(&previous.preset)
+}
 
-    fn snapshot_shared(&self) -> Arc<QueueUiSnapshot> {
-        self.snapshot_shared_impl()
-    }
+/// 新快照相对上次摘要变化/新增的任务 id（顺序与快照一致）。
+fn changed_task_ids(previous: &[TaskSummary], next: &[TaskSummary]) -> Vec<String> {
+    let previous_by_id: HashMap<&str, &TaskSummary> = previous
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary))
+        .collect();
+    next.iter()
+        .filter(|summary| {
+            previous_by_id
+                .get(summary.id.as_str())
+                .is_none_or(|previous| summary_changed(previous, summary))
+        })
+        .map(|summary| summary.id.as_str().to_owned())
+        .collect()
+}
 
-    fn send(&self, command: QueueUiCommand) {
-        match command {
-            QueueUiCommand::Start(ids) => self.queue.start_tasks(&ids),
-            QueueUiCommand::Pause(ids) => self.queue.pause_tasks(&ids),
-            QueueUiCommand::Resume(ids) => self.queue.resume_tasks(&ids),
-            QueueUiCommand::Stop(ids) => self.queue.stop_tasks(&ids),
-            QueueUiCommand::Remove(ids) => self.queue.remove_tasks(&ids),
-            QueueUiCommand::Reset(ids) => self.queue.reset_tasks(&ids),
-            QueueUiCommand::Reorder { id, to_index } => self.queue.reorder_to_index(&id, to_index),
-            QueueUiCommand::ReorderAll(ids) => self.queue.reorder(&ids),
-            QueueUiCommand::SetAutoStart { id, enabled } => {
-                self.queue.set_task_auto_start(&id, enabled);
-            }
-            QueueUiCommand::Rename { id, name } => self.queue.rename_task(&id, name),
-            QueueUiCommand::ApplyPreset { ids, preset_json } => {
-                match serde_json::from_str::<PresetV6>(&preset_json) {
-                    Ok(preset) => self.queue.apply_preset_tasks(&ids, preset),
-                    Err(error) => self.notify(format!("应用参数面板失败：预设数据无效（{error}）")),
-                }
-            }
-            QueueUiCommand::AddFiles { paths } => {
-                self.notify(format!("拖入 {} 个文件失败：当前预设数据无效", paths.len()));
-            }
-            QueueUiCommand::AddPresetFiles { paths, preset_json } => {
-                // 旧 UI 命令（无来源/编号）：按队列来源异步批量添加，编号由桥生成。
-                self.enqueue_preset_batch(paths, &preset_json, QueueBatchOrigin::Queue, false, 0)
-            }
-            QueueUiCommand::RequestLog(id) => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.request_log(id);
-                    self.generation.fetch_add(1, Ordering::Release);
-                }
-            }
-            QueueUiCommand::CloseLogTask(id) => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.close_log_task(&id);
-                    self.generation.fetch_add(1, Ordering::Release);
-                }
-            }
-            QueueUiCommand::CloseLog => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.close_logs();
-                    self.generation.fetch_add(1, Ordering::Release);
-                }
-            }
+/// 失败的 Error 任务 → `ServiceEvent::TaskFailed`（同一失败只发布一次；任务恢复非失败态后
+/// 清理，可再次发布）。
+fn collect_task_failed_events(
+    state: &mut QueueState,
+    summaries: &[TaskSummary],
+    derived: &mut Vec<ServiceEvent>,
+) {
+    let failed_now: HashSet<&str> = summaries
+        .iter()
+        .filter(|summary| summary.state == TaskState::Error && summary.failure.is_some())
+        .map(|summary| summary.id.as_str())
+        .collect();
+    state
+        .failed_published
+        .retain(|task_id, _| failed_now.contains(task_id.as_str()));
+    for summary in summaries {
+        if summary.state != TaskState::Error {
+            continue;
         }
-    }
-
-    fn add_preset_files(&self, request: QueueBatchAddRequest) {
-        self.enqueue_preset_batch(
-            request.paths,
-            &request.preset_json,
-            request.origin,
-            request.check_missing,
-            request.request_id,
-        );
-    }
-
-    fn set_self_recovery(&self, enabled: bool) {
-        self.queue.set_self_recovery(enabled);
-    }
-
-    fn reload_settings(&self, settings: &Settings) {
-        // 设置页保存后即时生效：更新桥共享开关 + 下发引擎 ReloadSettings。
-        self.queue.reload_settings(settings);
-    }
-
-    fn save_queue_before_quit(&self) -> Result<(), String> {
-        //  / 3FUI `FormClosing → 立即保存队列()`：同步等引擎 `SaveQueueNow` 应答
-        // 失败文本由引擎错误决定，UI 按 3FUI :152-158 弹「保存编码队列失败：{err}」并可取消退出。
-        self.queue.save_now()
+        let Some(failure) = summary.failure.as_ref() else {
+            continue;
+        };
+        let task_id = summary.id.as_str().to_owned();
+        if state.failed_published.get(&task_id) == Some(failure) {
+            continue;
+        }
+        if let Some(dto) = task_failed_dto(summary) {
+            state.failed_published.insert(task_id, failure.clone());
+            derived.push(ServiceEvent::TaskFailed(dto));
+        }
     }
 }
 
@@ -1434,7 +1812,7 @@ fn progress_text_for(summary: &TaskSummary, progress: &Progress) -> String {
 }
 
 /// 3FUI `默认时间文本` + `格式化旧版耗时`（完成时）。
-fn elapsed_text_for(state: &mut BridgeState, summary: &TaskSummary, id: &str) -> String {
+fn elapsed_text_for(state: &mut QueueState, summary: &TaskSummary, id: &str) -> String {
     // 断开任务（3FUI `恢复进程仍在运行`）无法读取实时输出：总耗时用「已保存耗时 + 计时器」
     // 的冻结值（`TaskSummary::elapsed`，引擎恢复时含 saved_elapsed），不再本地累加。
     if summary.disconnected {
@@ -1532,32 +1910,12 @@ fn latest_log_for(summary: &TaskSummary, log: Option<&TaskLogCache>) -> (Option<
 }
 
 /// 是否可作为队列卡片底行展示的原始进度日志。
-fn is_displayable_progress(entry: &QueueLogEntryUi) -> bool {
-    entry.level == QueueLogLevel::Progress && !entry.is_error && !entry.text.trim().is_empty()
-}
-
-/// 核心失败瞬态摘要 → UI 失败摘要（机械透传，不改写字段）。
-fn queue_failure_ui(failure: &TaskFailureSummary) -> QueueFailureUi {
-    match failure {
-        TaskFailureSummary::SpawnFailed => QueueFailureUi::SpawnFailed,
-        TaskFailureSummary::StageExit {
-            exit_code,
-            advice,
-            key_log,
-            stage_display,
-            is_probe,
-        } => QueueFailureUi::StageExit {
-            exit_code: *exit_code,
-            advice: advice.clone(),
-            key_log: key_log.clone(),
-            stage_display: stage_display.clone(),
-            is_probe: *is_probe,
-        },
-    }
+fn is_displayable_progress(entry: &LogEntryView) -> bool {
+    entry.category == LogCategory::Progress && !entry.is_error && !entry.text.trim().is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn task_ui(
+fn task_view(
     summary: &TaskSummary,
     command_line: &str,
     parameter_overview: &OverviewDocument,
@@ -1567,8 +1925,8 @@ fn task_ui(
     elapsed_text: String,
     completed_size: Option<SizeValue>,
     estimate_size_over_input: &mut HashSet<String>,
-) -> QueueTaskUi {
-    let state = task_state_ui(summary.state);
+) -> TaskView {
+    let state = summary.state;
     let percent = progress.percent.clamp(0.0, 1.0) as f32;
     let executing = summary.executing;
     // UI 渲染/快照路径不再同步读文件元数据；输入大小只用引擎在任务开始时缓存的
@@ -1604,7 +1962,7 @@ fn task_ui(
     } else {
         String::new()
     };
-    QueueTaskUi {
+    TaskView {
         id: summary.id.as_str().to_owned(),
         name: summary.name.clone(),
         state,
@@ -1645,12 +2003,13 @@ fn task_ui(
                 summary.state,
                 TaskState::Completed | TaskState::Stopped | TaskState::Error
             ),
-        can_sort: !executing && !state.is_active(),
+        can_sort: !executing && !matches!(summary.state, TaskState::Running | TaskState::Paused),
         output_path: (!summary.output.as_os_str().is_empty())
             .then(|| summary.output.to_string_lossy().into_owned()),
         command_line: command_line.to_owned(),
         parameter_overview: parameter_overview.clone(),
-        failure: summary.failure.as_ref().map(queue_failure_ui),
+        failure: summary.failure.clone(),
+        dto: task_dto(summary),
     }
 }
 
@@ -1712,21 +2071,16 @@ fn estimate_over_input(input_size: u64, progress: &Progress) -> bool {
     estimate_bytes > input_size as f64
 }
 
-fn task_state_ui(state: TaskState) -> QueueTaskState {
-    match state {
-        TaskState::Pending => QueueTaskState::Pending,
-        TaskState::Running => QueueTaskState::Running,
-        TaskState::Paused => QueueTaskState::Paused,
-        TaskState::Completed => QueueTaskState::Completed,
-        TaskState::Stopped => QueueTaskState::Stopped,
-        TaskState::Error => QueueTaskState::Error,
-    }
-}
-
 /// 合并一次 `TaskLog` 事件（结构版本变化时清空重建；上限跟随 `log_keep`）。
 ///
 /// `latest_progress` 是引擎独立于「进度日志保留」设置维护的最近一条完整原始进度行：
 /// 即使进度日志关闭/被裁剪（`entries` 中没有进度条目），它仍会更新队列卡片底行。
+///
+/// 返回本次实际新增且保留的条目（每条带会话内单调 `seq`，长度 ≤ `log_keep`，用于
+/// `ServiceEvent::TaskLog`）；重置/结构变化只清空条目缓存，`next_seq` 保持单调不回退。
+///
+/// `log_keep` 在发送前应用：单次事件超过上限时只保留最新 `cap` 条并只为它们分配 seq；
+/// 事件负载不会超过缓存上限。底行进度仍扫描全部入站条目（即使进度条目被保留行数裁掉）。
 fn apply_log_event(
     cache: &mut TaskLogCache,
     entries: &[LogEntry],
@@ -1735,23 +2089,43 @@ fn apply_log_event(
     structure_version: u64,
     reset: bool,
     cap: usize,
-) {
+) -> Vec<LogEntryView> {
     if reset || cache.structure_version != structure_version {
         cache.entries.clear();
         cache.last_progress = None;
     }
+    // 底行进度优先看全部入站条目（与旧桥一致：进度条目被 log_keep 裁掉后底行仍保留）；
+    // 被裁掉的进度条目没有会话 seq（仅作底行展示，不进入日志快照）。
     for entry in entries {
-        let entry = log_entry_ui(entry);
-        if is_displayable_progress(&entry) {
-            cache.last_progress = Some(entry.clone());
+        let view = log_entry_view(entry, 0);
+        if is_displayable_progress(&view) {
+            cache.last_progress = Some(view);
         }
-        cache.entries.push_back(entry);
+    }
+    // 发送前应用 log_keep 裁剪：只保留入站条目的最新 cap 条，避免事件负载超过上限；
+    // 随后只为保留条目分配会话单调 seq（不会产生被丢弃条目的 seq 空洞）。
+    let retained: &[LogEntry] = if cap > 0 && entries.len() > cap {
+        &entries[entries.len() - cap..]
+    } else {
+        entries
+    };
+    let mut appended = Vec::with_capacity(retained.len());
+    for entry in retained {
+        let seq = cache.next_seq;
+        cache.next_seq = cache.next_seq.saturating_add(1);
+        let view = log_entry_view(entry, seq);
+        if is_displayable_progress(&view) {
+            cache.last_progress = Some(view.clone());
+        }
+        cache.entries.push_back(view.clone());
+        appended.push(view);
     }
     // 引擎的独立进度记录优先：`reset`/结构变化清空后若事件仍携带进度则恢复底行
     // （例如运行中把「进度日志保留」改为关闭）；普通输出事件不会清除已有进度。
     if let Some(progress) = latest_progress {
-        cache.last_progress = Some(latest_progress_ui(progress));
+        cache.last_progress = Some(latest_progress_view(progress));
     }
+    // 非重置事件追加后仍可能超上限（旧条目先被裁掉；本次 retained 均保留）。
     if cap > 0 {
         while cache.entries.len() > cap {
             cache.entries.pop_front();
@@ -1759,35 +2133,29 @@ fn apply_log_event(
     }
     cache.version = version;
     cache.structure_version = structure_version;
+    appended
 }
 
-/// 引擎独立进度记录 → 日志窗口/卡片底行条目（始终为进度级别，非错误）。
-fn latest_progress_ui(progress: &LatestProgress) -> QueueLogEntryUi {
-    QueueLogEntryUi {
-        time_text: format_log_time(progress.time),
+/// 引擎独立进度记录 → 日志窗口/卡片底行条目（始终为进度级别，非错误；`seq=0` 不入日志条目）。
+fn latest_progress_view(progress: &LatestProgress) -> LogEntryView {
+    LogEntryView {
+        seq: 0,
+        time: format_log_time(progress.time),
         stage: progress.stage.clone(),
         text: progress.text.replace(['\r', '\n'], " "),
-        level: QueueLogLevel::Progress,
+        category: LogCategory::Progress,
         is_error: false,
     }
 }
 
-fn log_entry_ui(entry: &LogEntry) -> QueueLogEntryUi {
-    QueueLogEntryUi {
-        time_text: format_log_time(entry.time),
+fn log_entry_view(entry: &LogEntry, seq: u64) -> LogEntryView {
+    LogEntryView {
+        seq,
+        time: format_log_time(entry.time),
         stage: entry.stage.clone(),
         text: entry.text.replace(['\r', '\n'], " "),
-        level: log_level_ui(entry.category),
+        category: entry.category,
         is_error: entry.is_error,
-    }
-}
-
-fn log_level_ui(category: LogCategory) -> QueueLogLevel {
-    match category {
-        LogCategory::System => QueueLogLevel::System,
-        LogCategory::Progress => QueueLogLevel::Progress,
-        LogCategory::Error => QueueLogLevel::Error,
-        _ => QueueLogLevel::Output,
     }
 }
 
@@ -1795,21 +2163,22 @@ fn format_log_time(time: SystemTime) -> String {
     ffmpegfreeui_rs_core::queue::log::format_wall_time_hms(time)
 }
 
-/// 由桥缓存生成单个任务日志快照。
+/// 由桥缓存生成单个任务日志视图。
 ///
-/// 已请求但尚未产生日志的任务返回空日志（版本 0），UI 据此区分「加载中」（快照无该任务）
-/// 与「该任务暂无日志」（已请求、空内容），不会一直停在加载态。
-fn task_log_ui_from(state: &BridgeState, task_id: &str, task_name: &str) -> QueueLogUi {
+/// 已请求但尚未产生日志的任务返回空日志（版本 0、next_seq 1），UI 据此区分「加载中」
+/// （快照无该任务）与「该任务暂无日志」（已请求、空内容），不会一直停在加载态。
+fn task_log_view_from(state: &QueueState, task_id: &str, task_name: &str) -> TaskLogView {
     let cache = state.logs.get(task_id);
-    QueueLogUi {
+    TaskLogView {
         task_id: task_id.to_owned(),
         task_name: task_name.to_owned(),
         version: cache.map_or(0, |cache| cache.version),
         structure_version: cache.map_or(0, |cache| cache.structure_version),
+        next_seq: cache.map_or(1, |cache| cache.next_seq),
         entries: cache
             .map(|cache| cache.entries.iter().cloned().collect())
             .unwrap_or_default(),
-        performance: QueuePerformanceUi::default(),
+        performance: TaskPerformanceView::default(),
     }
 }
 
@@ -1817,9 +2186,9 @@ fn task_log_ui_from(state: &BridgeState, task_id: &str, task_name: &str) -> Queu
 fn assemble_logs(
     requested: &BTreeSet<String>,
     summaries: &[TaskSummary],
-    state: &BridgeState,
-    performance: &HashMap<String, QueuePerformanceUi>,
-) -> HashMap<String, QueueLogUi> {
+    state: &QueueState,
+    performance: &HashMap<String, TaskPerformanceView>,
+) -> HashMap<String, TaskLogView> {
     let mut logs = HashMap::with_capacity(requested.len());
     for task_id in requested {
         let Some(summary) = summaries
@@ -1828,7 +2197,7 @@ fn assemble_logs(
         else {
             continue;
         };
-        let mut log = task_log_ui_from(state, task_id, &summary.name);
+        let mut log = task_log_view_from(state, task_id, &summary.name);
         log.performance = performance.get(task_id).cloned().unwrap_or_default();
         logs.insert(task_id.clone(), log);
     }
@@ -1836,24 +2205,22 @@ fn assemble_logs(
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)] // 测试里逐字段设置更直观
 
     use super::*;
-    use crate::bus::AppBus;
-    use crate::queue_wiring::CommandSettings;
-    use crate::queue_wiring::QueueRuntime;
+    use crate::api::queue::{task_detail_dto, task_dto};
+    use crate::queue::wiring::{QueueRuntimeSwitches, SaveSlot, current_exe_dir};
+    use crate::runtime::{ServiceConfig, ServiceRuntime};
     use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
     use ffmpegfreeui_rs_core::preset::{EditMethod, PresetV6, VideoEncoderType};
+    use ffmpegfreeui_rs_core::queue::progress::Progress;
+    use ffmpegfreeui_rs_core::queue::{QueueEvent, StepState, TaskId, TaskState, TaskSummary};
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
-    use ffmpegfreeui_rs_ui::events::{
-        AppUiEvent, QueueBatchAddOutcome, QueueBatchOrigin, UiEventSink,
-    };
     use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1861,7 +2228,7 @@ mod tests {
             .expect("系统时间")
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "ffmpegfreeui-rs-bridge-{tag}-{}-{nanos}",
+            "ffmpegfreeui-rs-service-bridge-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).expect("创建临时目录");
@@ -1879,92 +2246,6 @@ mod tests {
         predicate()
     }
 
-    /// 批次结果事件测试共享的 UI sink（app 全局 sink 每进程只能安装一次）。
-    fn batch_test_sink() -> &'static Arc<crate::ui_event_sink::AppUiEventSink> {
-        static SINK: OnceLock<Arc<crate::ui_event_sink::AppUiEventSink>> = OnceLock::new();
-        SINK.get_or_init(|| {
-            let sink = Arc::new(crate::ui_event_sink::AppUiEventSink::new());
-            let _ = crate::ui_event_sink::install_ui_event_sink(Arc::clone(&sink));
-            sink
-        })
-    }
-
-    /// 串行化会消费全局 sink 的测试，避免并行测试互相截走事件。
-    fn batch_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// 等待一个 `QueueBatchAddFinished` 事件（其它事件被丢弃并返回 None）。
-    fn wait_batch_result(
-        sink: &crate::ui_event_sink::AppUiEventSink,
-        timeout: Duration,
-        mut predicate: impl FnMut(&u64, &QueueBatchOrigin, &QueueBatchAddOutcome) -> bool,
-    ) -> Option<(u64, QueueBatchOrigin, QueueBatchAddOutcome)> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            while let Some(event) = UiEventSink::try_recv(sink) {
-                if let AppUiEvent::QueueBatchAddFinished {
-                    request_id,
-                    origin,
-                    outcome,
-                } = event
-                    && predicate(&request_id, &origin, &outcome)
-                {
-                    return Some((request_id, origin, outcome));
-                }
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn drain_batch_results(
-        sink: &crate::ui_event_sink::AppUiEventSink,
-    ) -> Vec<(u64, QueueBatchOrigin, QueueBatchAddOutcome)> {
-        let mut results = Vec::new();
-        while let Some(event) = UiEventSink::try_recv(sink) {
-            if let AppUiEvent::QueueBatchAddFinished {
-                request_id,
-                origin,
-                outcome,
-            } = event
-            {
-                results.push((request_id, origin, outcome));
-            }
-        }
-        results
-    }
-
-    fn batch_request(
-        paths: Vec<String>,
-        preset_json: String,
-        origin: QueueBatchOrigin,
-        check_missing: bool,
-        request_id: u64,
-    ) -> ffmpegfreeui_rs_ui::pages::queue::QueueBatchAddRequest {
-        ffmpegfreeui_rs_ui::pages::queue::QueueBatchAddRequest {
-            paths,
-            preset_json,
-            origin,
-            check_missing,
-            request_id,
-        }
-    }
-
-    /// 独立桥（不注册为 runtime 的事件转发目标）：用于确定性测试快照构建/缓存，
-    /// 避免与事件转发线程的启动空快照竞争。
-    fn standalone_bridge(runtime: &QueueRuntime, bus: &AppBus) -> UiQueueBridge {
-        UiQueueBridge::new(
-            runtime.queue.clone(),
-            bus.event_sender(),
-            Arc::new(AtomicUsize::new(500)),
-            Arc::new(AtomicBool::new(true)),
-        )
-    }
-
     fn test_settings() -> Settings {
         let mut settings = Settings::default();
         settings.queue.auto_start = false;
@@ -1972,9 +2253,230 @@ mod tests {
         settings
     }
 
+    /// 无引擎的独立队列服务（伪命令通道；用于纯视图/缓存/日志测试与批处理结果观察）。
+    fn bare_service() -> (Arc<QueueService>, Arc<ServiceEventBus>) {
+        bare_service_with_settings(Settings::default())
+    }
+
+    /// 带指定设置（如 `log_keep`）的无引擎独立队列服务。
+    fn bare_service_with_settings(settings: Settings) -> (Arc<QueueService>, Arc<ServiceEventBus>) {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let switches = QueueRuntimeSwitches::new(&settings, Path::new(""));
+        let snapshot = Arc::new(Mutex::new(Arc::from(Vec::<TaskSummary>::new())));
+        let queue = QueueWiring::new(tx, snapshot, switches, Arc::new(SaveSlot::default()));
+        let log_keep = queue.log_keep();
+        let log_performance = queue.log_performance();
+        let events = Arc::new(ServiceEventBus::new());
+        let service = QueueService::new(queue, Arc::clone(&events), log_keep, log_performance);
+        (service, events)
+    }
+
+    /// 启动真实引擎（不创建事件泵；调用方可自行创建独立总线服务或手动喂事件）。
+    fn start_engine(tag: &str, settings: Settings) -> (ServiceRuntime, PathBuf, QueueWiring) {
+        let root = temp_root(tag);
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().expect("创建数据目录");
+        let runtime = ServiceRuntime::start(ServiceConfig {
+            data: paths,
+            settings,
+            exe_dir: current_exe_dir(),
+            output_roots: None,
+        })
+        .expect("启动服务运行时");
+        let queue = runtime.queue().clone();
+        (runtime, root, queue)
+    }
+
+    /// 与引擎共用一个独立事件总线的队列服务（不接运行时总线；用于确定性的批处理结果测试）。
+    fn standalone_service(queue: &QueueWiring) -> (Arc<QueueService>, Arc<ServiceEventBus>) {
+        let events = Arc::new(ServiceEventBus::new());
+        let service = QueueService::new(
+            queue.clone(),
+            Arc::clone(&events),
+            queue.log_keep(),
+            queue.log_performance(),
+        );
+        (service, events)
+    }
+
+    /// 测试事件泵：把运行时总线事件喂给 `QueueService`（等价 app 适配线程/Web 事件泵），
+    /// 并在批末只发布一次快照；同时记录收到的全部事件供断言。
+    struct Harness {
+        root: PathBuf,
+        runtime: Option<ServiceRuntime>,
+        queue: QueueWiring,
+        service: Arc<QueueService>,
+        recorded: Arc<Mutex<Vec<ServiceEvent>>>,
+        pump: Option<JoinHandle<()>>,
+    }
+
+    impl Harness {
+        fn start(tag: &str, settings: Settings) -> Self {
+            Self::start_at(temp_root(tag), settings)
+        }
+
+        fn start_at(root: PathBuf, settings: Settings) -> Self {
+            let paths = DataPaths::from_root(&root);
+            paths.ensure_dirs().expect("创建数据目录");
+            let runtime = ServiceRuntime::start(ServiceConfig {
+                data: paths,
+                settings,
+                exe_dir: current_exe_dir(),
+                output_roots: None,
+            })
+            .expect("启动服务运行时");
+            let queue = runtime.queue().clone();
+            let service = QueueService::new(
+                queue.clone(),
+                runtime.event_bus(),
+                queue.log_keep(),
+                queue.log_performance(),
+            );
+            let batches = runtime.subscribe_batches();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let pump_service = Arc::clone(&service);
+            let pump_queue = queue.clone();
+            let pump_recorded = Arc::clone(&recorded);
+            let pump = std::thread::Builder::new()
+                .name("ffmpegfreeui-rs-service-bridge-test".to_owned())
+                .spawn(move || {
+                    while let Ok(batch) = batches.recv() {
+                        let mut had_queue_event = false;
+                        for event in batch {
+                            if let ServiceEvent::Queue(queue_event) = &event {
+                                had_queue_event = true;
+                                match queue_event {
+                                    QueueEvent::Snapshot(_) => pump_service
+                                        .apply_snapshot_shared(pump_queue.snapshot_shared()),
+                                    _ => pump_service.apply_event(queue_event),
+                                }
+                            }
+                            pump_recorded
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(event);
+                        }
+                        if had_queue_event {
+                            pump_service.publish_snapshot();
+                        }
+                    }
+                })
+                .expect("创建测试事件泵");
+            Self {
+                root,
+                runtime: Some(runtime),
+                queue,
+                service,
+                recorded,
+                pump: Some(pump),
+            }
+        }
+
+        fn since(&self, mark: usize) -> Vec<ServiceEvent> {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(mark..)
+                .map(<[ServiceEvent]>::to_vec)
+                .unwrap_or_default()
+        }
+
+        fn stop(&mut self, stop_running: bool) -> crate::queue::wiring::ShutdownSummary {
+            let runtime = self.runtime.take().expect("运行时已关闭");
+            let summary = if stop_running {
+                runtime.shutdown_stop_running()
+            } else {
+                runtime.shutdown()
+            };
+            if let Some(pump) = self.pump.take() {
+                pump.join().ok();
+            }
+            summary
+        }
+
+        fn shutdown(mut self, stop_running: bool) -> crate::queue::wiring::ShutdownSummary {
+            let summary = self.stop(stop_running);
+            std::fs::remove_dir_all(&self.root).ok();
+            summary
+        }
+
+        fn shutdown_keep_root(
+            mut self,
+            stop_running: bool,
+        ) -> crate::queue::wiring::ShutdownSummary {
+            self.stop(stop_running)
+        }
+    }
+
+    fn collect_bus_until(
+        rx: &crossbeam_channel::Receiver<ServiceEvent>,
+        timeout: Duration,
+        mut predicate: impl FnMut(&ServiceEvent) -> bool,
+    ) -> Vec<ServiceEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return events;
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(event) => {
+                    let matched = predicate(&event);
+                    events.push(event);
+                    if matched {
+                        return events;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return events,
+            }
+        }
+    }
+
+    fn wait_batch(
+        rx: &crossbeam_channel::Receiver<ServiceEvent>,
+        request_id: u64,
+        timeout: Duration,
+    ) -> Option<BatchOutcome> {
+        let events = collect_bus_until(
+            rx,
+            timeout,
+            |event| matches!(event, ServiceEvent::Batch(outcome) if outcome.request_id == request_id),
+        );
+        events.into_iter().find_map(|event| match event {
+            ServiceEvent::Batch(outcome) if outcome.request_id == request_id => Some(outcome),
+            _ => None,
+        })
+    }
+
+    fn drain_bus(rx: &crossbeam_channel::Receiver<ServiceEvent>) -> Vec<ServiceEvent> {
+        rx.try_iter().collect()
+    }
+
+    /// 等待下一条 `ServiceEvent::TaskLog`（丢弃其前的其它事件），返回 `(entries, next_seq, reset)`。
+    fn wait_task_log_event(
+        rx: &crossbeam_channel::Receiver<ServiceEvent>,
+        timeout: Duration,
+    ) -> Option<(Vec<LogEntryView>, u64, bool)> {
+        collect_bus_until(rx, timeout, |event| {
+            matches!(event, ServiceEvent::TaskLog { .. })
+        })
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::TaskLog {
+                entries,
+                next_seq,
+                reset,
+                ..
+            } => Some((entries, next_seq, reset)),
+            _ => None,
+        })
+    }
+
     fn summary_for(state: TaskState) -> TaskSummary {
         TaskSummary {
-            id: ffmpegfreeui_rs_core::queue::TaskId::from_string("task-1"),
+            id: TaskId::from_string("task-1"),
             name: "任务 1".to_owned(),
             input: PathBuf::from("/videos/in.mp4"),
             output: PathBuf::new(),
@@ -1985,7 +2487,7 @@ mod tests {
             current_step: -1,
             step_count: 0,
             step_display: String::new(),
-            step_state: ffmpegfreeui_rs_core::queue::StepState::Pending,
+            step_state: StepState::Pending,
             allow_auto_start: false,
             manual_stop: false,
             disconnected: false,
@@ -2003,7 +2505,7 @@ mod tests {
 
     fn summary_for_id(id: &str, state: TaskState) -> TaskSummary {
         let mut summary = summary_for(state);
-        summary.id = ffmpegfreeui_rs_core::queue::TaskId::from_string(id);
+        summary.id = TaskId::from_string(id);
         summary.name = format!("任务 {id}");
         summary
     }
@@ -2037,6 +2539,12 @@ mod tests {
             stage: String::new(),
             text: text.to_owned(),
         }
+    }
+
+    fn mkv_preset() -> PresetV6 {
+        let mut preset = PresetV6::default();
+        preset.output_container = "mkv".to_owned();
+        preset
     }
 
     /// 结构版本变化（清空/裁剪）时桥清空缓存并用全量条目重建；上限跟随 log_keep。
@@ -2091,12 +2599,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["e", "f"]
         );
+        // 会话内单调 seq：重置/裁剪继续分配（a=1、b=2、c=3，重置重建 c=4、d=5，
+        // 裁掉旧条目后 e=6、f=7），不回退。
+        assert_eq!(
+            cache
+                .entries
+                .iter()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        assert_eq!(cache.next_seq, 8);
     }
 
     /// 多任务日志请求幂等、可单独关闭；`CloseLog` 清空全部。
     #[test]
     fn requested_logs_support_multiple_tasks_and_individual_close() {
-        let mut state = BridgeState::default();
+        let mut state = QueueState::default();
         state.request_log("task-a");
         state.request_log("task-b");
         // 同一任务重复请求幂等。
@@ -2117,7 +2636,7 @@ mod tests {
     /// `snapshot.logs` 同时提供多个已请求任务的日志；未请求任务不进入快照。
     #[test]
     fn multiple_requested_logs_are_assembled_per_task() {
-        let mut state = BridgeState::default();
+        let mut state = QueueState::default();
         state.request_log("task-a");
         state.request_log("task-b");
         let mut cache_a = TaskLogCache::default();
@@ -2138,15 +2657,17 @@ mod tests {
         let mut performance = HashMap::new();
         performance.insert(
             "task-a".to_owned(),
-            QueuePerformanceUi {
+            TaskPerformanceView {
                 cpu_percent: Some(12.5),
-                ..QueuePerformanceUi::default()
+                ..TaskPerformanceView::default()
             },
         );
         let logs = assemble_logs(&state.requested_logs, &summaries, &state, &performance);
         assert_eq!(logs.len(), 2);
         assert_eq!(logs["task-a"].entries[0].text, "a-log");
+        assert_eq!(logs["task-a"].entries[0].seq, 1);
         assert_eq!(logs["task-a"].task_name, "任务 task-a");
+        assert_eq!(logs["task-a"].next_seq, 2);
         assert_eq!(logs["task-b"].entries[0].text, "b-log");
         assert_eq!(logs["task-a"].version, 3);
         assert_eq!(
@@ -2167,12 +2688,13 @@ mod tests {
     /// 已请求但尚无日志数据的任务返回空日志（UI 显示「暂无日志」而非一直加载）。
     #[test]
     fn requested_log_without_cache_is_empty_not_missing() {
-        let state = BridgeState::default();
-        let log = task_log_ui_from(&state, "task-a", "任务 A");
+        let state = QueueState::default();
+        let log = task_log_view_from(&state, "task-a", "任务 A");
         assert_eq!(log.task_id, "task-a");
         assert_eq!(log.task_name, "任务 A");
         assert_eq!(log.version, 0);
         assert_eq!(log.structure_version, 0);
+        assert_eq!(log.next_seq, 1);
         assert!(log.entries.is_empty());
     }
 
@@ -2204,6 +2726,8 @@ mod tests {
     /// 预设任务实时生成实际命令行与参数总览；预设变化后 revision 失效重建。
     #[test]
     fn command_text_overview_and_revision_cache() {
+        use crate::queue::wiring::CommandSettings;
+
         let mut preset = PresetV6::default();
         preset.output_container = "mkv".to_owned();
         preset.custom_full_command = "-c copy".to_owned();
@@ -2283,7 +2807,7 @@ mod tests {
         summary.input_size = 4096;
         summary.progress.size_kb = 1;
         let mut estimate = HashSet::new();
-        let task = task_ui(
+        let task = task_view(
             &summary,
             "",
             &OverviewDocument::default(),
@@ -2323,7 +2847,7 @@ mod tests {
         running.progress.size_kb = 1; // 1 KB 不大于 1 KB
         running.progress.percent = 0.5;
         let mut estimate = HashSet::new();
-        let task = task_ui(
+        let task = task_view(
             &running,
             "",
             &OverviewDocument::default(),
@@ -2338,7 +2862,7 @@ mod tests {
         assert!(estimate.contains("task-1"), "预估 2KB > 输入 1KB 应标黄");
         running.progress.size_kb = 2;
         let mut estimate = HashSet::new();
-        let task = task_ui(
+        let task = task_view(
             &running,
             "",
             &OverviewDocument::default(),
@@ -2353,7 +2877,7 @@ mod tests {
 
         // 错误任务可停止/可移除/可重置；暂停中不可移除/不可排序。
         let error = summary_for(TaskState::Error);
-        let task = task_ui(
+        let task = task_view(
             &error,
             "",
             &OverviewDocument::default(),
@@ -2367,7 +2891,7 @@ mod tests {
         assert!(task.can_stop && task.can_remove && task.can_reset);
         let mut paused = summary_for(TaskState::Paused);
         paused.executing = true;
-        let task = task_ui(
+        let task = task_view(
             &paused,
             "",
             &OverviewDocument::default(),
@@ -2392,7 +2916,7 @@ mod tests {
         let mut paused = summary_for(TaskState::Paused);
         paused.executing = true;
         paused.progress.eta_text = "5m52s".to_owned();
-        let task = task_ui(
+        let task = task_view(
             &paused,
             "",
             &OverviewDocument::default(),
@@ -2411,7 +2935,7 @@ mod tests {
         // 运行中同样显示剩余。
         let mut running = summary_for(TaskState::Running);
         running.progress.eta_text = "1m30s".to_owned();
-        let task = task_ui(
+        let task = task_view(
             &running,
             "",
             &OverviewDocument::default(),
@@ -2431,7 +2955,7 @@ mod tests {
         ] {
             let mut summary = summary_for(state);
             summary.progress.eta_text = "5m52s".to_owned();
-            let task = task_ui(
+            let task = task_view(
                 &summary,
                 "",
                 &OverviewDocument::default(),
@@ -2450,7 +2974,7 @@ mod tests {
         }
         // 暂停但 ETA 尚不可用：剩余列为空，只显示已用。
         let no_eta = summary_for(TaskState::Paused);
-        let task = task_ui(
+        let task = task_view(
             &no_eta,
             "",
             &OverviewDocument::default(),
@@ -2527,7 +3051,7 @@ mod tests {
             vec![ISSUE_PROGRESS, HANDLER],
             "缓存按真实顺序包含进度行与其后的 metadata 输出"
         );
-        assert_eq!(cache.entries[1].level, QueueLogLevel::Output);
+        assert_eq!(cache.entries[1].category, LogCategory::Output);
         for state in [TaskState::Running, TaskState::Paused] {
             assert_eq!(
                 latest_log_for(&summary_for(state), Some(&cache)),
@@ -2767,7 +3291,7 @@ mod tests {
             cache
                 .entries
                 .iter()
-                .all(|entry| entry.level != QueueLogLevel::Progress),
+                .all(|entry| entry.category != LogCategory::Progress),
             "进度日志保留关闭时日志条目不得包含进度行"
         );
         for state in [TaskState::Running, TaskState::Paused] {
@@ -2869,7 +3393,7 @@ mod tests {
             1,
         );
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].level, QueueLogLevel::Output);
+        assert_eq!(cache.entries[0].category, LogCategory::Output);
         for state in [TaskState::Running, TaskState::Paused] {
             assert_eq!(
                 latest_log_for(&summary_for(state), Some(&cache)),
@@ -3016,7 +3540,7 @@ mod tests {
     }
 
     /// Issue #10（默认设置完整链路，失败复现）：默认 `progress_log_keep=0` 时，真实 FFmpeg
-    /// 进度行经 `LogBuffer` → 引擎 `TaskLog` → 事件转发线程 → `UiQueueBridge` 后必须成为
+    /// 进度行经 `LogBuffer` → 引擎 `TaskLog` → 事件转发线程 → `QueueService` 后必须成为
     /// 队列卡片底行；其后输出的 `handler_name` 普通日志不得覆盖它，且进度日志仍不进入日志窗口。
     #[test]
     #[cfg(unix)]
@@ -3058,25 +3582,19 @@ mod tests {
             .ffmpeg_versions
             .set_feature_dir(FfmpegFeature::PrimaryEncode, Some(fake_dir_text.as_str()));
 
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&settings, &paths, &bus).expect("启动队列引擎");
-        let bridge = runtime.bridge();
-        runtime
-            .queue
-            .add_command_line_task("进度底行", Vec::new(), false);
+        let harness = Harness::start("default-progress-bottom", settings);
+        let queue = harness.queue.clone();
+        let service = Arc::clone(&harness.service);
+        queue.add_command_line_task("进度底行", Vec::new(), false);
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 1,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 1, Duration::from_secs(3)),
             "任务未出现在快照中"
         );
-        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
-        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        let id = queue.snapshot()[0].id.as_str().to_owned();
+        queue.start_tasks(std::slice::from_ref(&id));
         assert!(
             wait_until(
-                || runtime
-                    .queue
+                || queue
                     .snapshot()
                     .first()
                     .is_some_and(|task| task.state == TaskState::Running),
@@ -3088,7 +3606,7 @@ mod tests {
         assert!(
             wait_until(
                 || {
-                    let state = bridge.state.lock().expect("桥状态锁");
+                    let state = service.lock_state();
                     state.logs.get(&id).is_some_and(|cache| {
                         cache
                             .entries
@@ -3100,7 +3618,7 @@ mod tests {
             ),
             "桥未收到进度行之后的 handler_name 普通日志"
         );
-        let snapshot = bridge.snapshot();
+        let snapshot = service.snapshot();
         let task = snapshot.tasks.first().expect("应有任务");
         assert_eq!(
             task.latest_log.as_deref(),
@@ -3110,10 +3628,10 @@ mod tests {
         );
 
         // 进度日志保留行为不变：默认关闭时进度条目仍不得出现在日志窗口，普通输出正常保留。
-        bridge.send(QueueUiCommand::RequestLog(id.clone()));
+        service.request_log(&id);
         assert!(
             wait_until(
-                || bridge
+                || service
                     .snapshot()
                     .log
                     .as_ref()
@@ -3122,11 +3640,11 @@ mod tests {
             ),
             "RequestLog 后应能取到任务日志"
         );
-        let log = bridge.snapshot().log.expect("日志窗口数据");
+        let log = service.snapshot().log.expect("日志窗口数据");
         assert!(
             log.entries
                 .iter()
-                .all(|entry| entry.level != QueueLogLevel::Progress),
+                .all(|entry| entry.category != LogCategory::Progress),
             "progress_log_keep=0 时进度日志仍不得保留在日志窗口：{:?}",
             log.entries
         );
@@ -3138,7 +3656,7 @@ mod tests {
             log.entries
         );
 
-        let shutdown = runtime.shutdown(true);
+        let shutdown = harness.shutdown(true);
         assert!(!shutdown.timed_out, "引擎退出超时");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -3180,25 +3698,20 @@ mod tests {
             .ffmpeg_versions
             .set_feature_dir(FfmpegFeature::PrimaryEncode, Some(fake_dir_text.as_str()));
 
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&settings, &paths, &bus).expect("启动队列引擎");
-        let bridge = runtime.bridge();
-        runtime
-            .queue
-            .add_command_line_task("进度保留开启", Vec::new(), false);
+        let harness = Harness::start("progress-retention-enabled", settings);
+        let queue = harness.queue.clone();
+        let service = Arc::clone(&harness.service);
+        queue.add_command_line_task("进度保留开启", Vec::new(), false);
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 1,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 1, Duration::from_secs(3)),
             "任务未出现在快照中"
         );
-        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
-        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        let id = queue.snapshot()[0].id.as_str().to_owned();
+        queue.start_tasks(std::slice::from_ref(&id));
         assert!(
             wait_until(
                 || {
-                    let state = bridge.state.lock().expect("桥状态锁");
+                    let state = service.lock_state();
                     state.logs.get(&id).is_some_and(|cache| {
                         cache
                             .entries
@@ -3210,17 +3723,17 @@ mod tests {
             ),
             "桥未收到进度行之后的 handler_name 普通日志"
         );
-        let snapshot = bridge.snapshot();
+        let snapshot = service.snapshot();
         let task = snapshot.tasks.first().expect("应有任务");
         assert_eq!(
             task.latest_log.as_deref(),
             Some(ISSUE_PROGRESS),
             "进度保留开启时底行仍显示完整原始进度行"
         );
-        bridge.send(QueueUiCommand::RequestLog(id.clone()));
+        service.request_log(&id);
         assert!(
             wait_until(
-                || bridge
+                || service
                     .snapshot()
                     .log
                     .as_ref()
@@ -3229,11 +3742,11 @@ mod tests {
             ),
             "RequestLog 后应能取到任务日志"
         );
-        let log = bridge.snapshot().log.expect("日志窗口数据");
+        let log = service.snapshot().log.expect("日志窗口数据");
         assert!(
-            log.entries
-                .iter()
-                .any(|entry| entry.level == QueueLogLevel::Progress && entry.text == ISSUE_PROGRESS),
+            log.entries.iter().any(
+                |entry| entry.category == LogCategory::Progress && entry.text == ISSUE_PROGRESS
+            ),
             "进度保留开启时进度行应保留在日志窗口：{:?}",
             log.entries
         );
@@ -3245,18 +3758,13 @@ mod tests {
             log.entries
         );
 
-        let shutdown = runtime.shutdown(true);
+        let shutdown = harness.shutdown(true);
         assert!(!shutdown.timed_out, "引擎退出超时");
         std::fs::remove_dir_all(&root).ok();
     }
 
     /// 真实 FFmpeg（环境变量门控）：默认 `progress_log_keep=0` 下，真实 ffmpeg 的原始进度行
     /// 仍成为运行中队列卡片底行（Issue #10），完成后底行清空。
-    ///
-    /// 运行：
-    /// `FFMPEGFREEUI_RS_TEST_FFMPEG=1 scripts/cargo.sh test -p ffmpegfreeui-rs-app \
-    ///     --bin ffmpegfreeui-rs real_ffmpeg_progress_bottom_line_with_default_settings \
-    ///     -- --ignored --nocapture`
     #[test]
     #[ignore = "需要真实 ffmpeg：设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 后运行 --ignored"]
     #[cfg(unix)]
@@ -3265,22 +3773,17 @@ mod tests {
             eprintln!("跳过真实 ffmpeg 测试：设置 FFMPEGFREEUI_RS_TEST_FFMPEG=1 后运行 --ignored");
             return;
         }
-        let root = temp_root("real-ffmpeg-bottom");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
         let settings = test_settings();
         assert_eq!(
             settings.queue.progress_log_keep, 0,
             "默认设置必须关闭进度日志保留"
         );
-        let bus = AppBus::new();
-        let Some(runtime) = QueueRuntime::start(&settings, &paths, &bus) else {
-            panic!("FFMPEGFREEUI_RS_TEST_FFMPEG=1 但未解析到本机 ffmpeg/ffprobe");
-        };
-        let bridge = runtime.bridge();
+        let harness = Harness::start("real-ffmpeg-bottom", settings);
+        let queue = harness.queue.clone();
+        let service = Arc::clone(&harness.service);
         // 真实 ffmpeg：3 秒 testsrc 按原生帧率（-re）实时产出，输出到 null 封装器，
         // stderr 持续打印真实 FFmpeg 进度行（frame/fps/q/size/time/bitrate/speed/elapsed）。
-        runtime.queue.add_command_line_task(
+        queue.add_command_line_task(
             "真实进度",
             vec![
                 "-hide_banner".to_owned(),
@@ -3296,24 +3799,21 @@ mod tests {
             false,
         );
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 1,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 1, Duration::from_secs(3)),
             "任务未出现在快照中"
         );
-        let id = runtime.queue.snapshot()[0].id.as_str().to_owned();
-        runtime.queue.start_tasks(std::slice::from_ref(&id));
+        let id = queue.snapshot()[0].id.as_str().to_owned();
+        queue.start_tasks(std::slice::from_ref(&id));
         // 运行中观察底行：必须出现真实 FFmpeg 原始进度行（完整字段）。
         let mut observed: Option<String> = None;
         assert!(
             wait_until(
                 || {
-                    let snapshot = bridge.snapshot();
+                    let snapshot = service.snapshot();
                     let Some(task) = snapshot.tasks.first() else {
                         return false;
                     };
-                    if task.state != QueueTaskState::Running {
+                    if task.state != TaskState::Running {
                         return false;
                     }
                     let Some(latest) = task.latest_log.as_deref() else {
@@ -3333,7 +3833,7 @@ mod tests {
                 Duration::from_secs(10)
             ),
             "真实 ffmpeg 运行中未在底行观察到完整原始进度行（实际底行：{:?}）",
-            bridge
+            service
                 .snapshot()
                 .tasks
                 .first()
@@ -3347,8 +3847,7 @@ mod tests {
         // 完成后底行清空（既有语义：仅运行/暂停/错误显示底行）。
         assert!(
             wait_until(
-                || runtime
-                    .queue
+                || queue
                     .snapshot()
                     .first()
                     .is_some_and(|task| task.state == TaskState::Completed),
@@ -3360,9 +3859,9 @@ mod tests {
         assert!(
             wait_until(
                 || {
-                    let snapshot = bridge.snapshot();
+                    let snapshot = service.snapshot();
                     if let Some(task) = snapshot.tasks.first()
-                        && task.state == QueueTaskState::Completed
+                        && task.state == TaskState::Completed
                     {
                         after = Some(task.latest_log.clone());
                         return true;
@@ -3374,89 +3873,52 @@ mod tests {
             "桥未同步到完成任务快照"
         );
         assert_eq!(after, Some(None), "完成后底行应清空");
-        let shutdown = runtime.shutdown(false);
+        let shutdown = harness.shutdown(false);
         assert!(!shutdown.timed_out, "引擎退出超时");
-        std::fs::remove_dir_all(&root).ok();
     }
 
-    /// 回归（用户反馈）：准备文件页「加入编码队列」经桥发送 `AddPresetFiles` 后，
-    /// 引擎中必须真的出现任务；此前只写 UI 本地占位状态，任务列表永远为空。
+    /// 回归（用户反馈）：准备文件页「加入编码队列」经服务批量入口后，
+    /// 引擎中必须真的出现任务。
     #[test]
     fn add_preset_files_creates_queue_tasks() {
-        let root = temp_root("add-preset");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
+        let (runtime, root, queue) = start_engine("add-preset", test_settings());
+        let (service, _events) = standalone_service(&queue);
         let input = root.join("输入 片段.mp4");
         std::fs::write(&input, b"fake media").expect("写测试输入文件");
-        let bus = AppBus::new();
-        let Some(runtime) = QueueRuntime::start(&test_settings(), &paths, &bus) else {
-            eprintln!("跳过：本机未找到 ffmpeg，无法启动队列引擎");
-            return;
-        };
-        let bridge = UiQueueBridge::new(
-            runtime.queue.clone(),
-            bus.event_sender(),
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(500)),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        );
-        let mut preset = PresetV6::default();
-        // 3FUI `验证可添加任务`：常规输出模式必须填写输出后缀，否则拒绝加入队列。
-        preset.output_container = "mkv".to_owned();
+        let preset = mkv_preset();
         let preset_json = serde_json::to_string(&preset).expect("序列化预设");
-        bridge.send(QueueUiCommand::AddPresetFiles {
-            paths: vec![input.to_string_lossy().into_owned()],
-            preset_json,
-        });
+        service.add_preset_files(vec![input.clone()], Some(preset_json));
         assert!(
-            wait_until(
-                || !runtime.queue.snapshot().is_empty(),
-                Duration::from_secs(3)
-            ),
+            wait_until(|| !queue.snapshot().is_empty(), Duration::from_secs(3)),
             "AddPresetFiles 未在引擎中创建任务"
         );
-        let summary = runtime.queue.snapshot()[0].clone();
+        let summary = queue.snapshot()[0].clone();
         assert!(
             summary.name.contains("输入"),
             "任务名应来自文件名，实际：{}",
             summary.name
         );
         assert!(
-            runtime
-                .queue
+            queue
                 .command_line_text(summary.id.as_str())
                 .is_some_and(|text| text.contains("输入 片段.mp4")),
             "命令行应包含输入文件"
         );
-        let shutdown = runtime.shutdown(false);
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out, "引擎退出超时");
         std::fs::remove_dir_all(&root).ok();
     }
 
     /// 回归（用户反馈：编码任务实时信息一直为空/进度 0%）：`TaskProgress` 事件必须
-    /// 合并进桥快照（引擎的共享快照只在结构变化时更新），并且百分比不能二次除以 100。
+    /// 合并进队列视图（引擎的共享快照只在结构变化时更新），并且百分比不能二次除以 100。
     #[test]
     fn task_progress_events_update_bridge_snapshot() {
-        let root = temp_root("progress-merge");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let Some(runtime) = QueueRuntime::start(&test_settings(), &paths, &bus) else {
-            eprintln!("跳过：本机未找到 ffmpeg，无法启动队列引擎");
-            return;
-        };
-        let bridge = runtime.bridge();
-        runtime
-            .queue
-            .add_command_line_task("进度任务", vec!["-version".to_owned()], false);
-        assert!(
-            wait_until(
-                || !runtime.queue.snapshot().is_empty(),
-                Duration::from_secs(3)
-            ),
-            "任务未出现在快照中"
-        );
-        let task_id = runtime.queue.snapshot()[0].id.clone();
-        let progress = ffmpegfreeui_rs_core::queue::progress::Progress {
+        let (service, _events) = bare_service();
+        let summary = summary_for(TaskState::Pending);
+        let task_id = summary.id.clone();
+        service.apply_event(&QueueEvent::Snapshot(vec![summary]));
+        let progress = Progress {
             percent: 0.5,
             speed_text: "2.0x".to_owned(),
             size_text: "10 MB".to_owned(),
@@ -3464,13 +3926,13 @@ mod tests {
             quality: "28".to_owned(),
             bitrate_text: "1500 kbps".to_owned(),
             eta_text: "1m00s".to_owned(),
-            ..ffmpegfreeui_rs_core::queue::progress::Progress::default()
+            ..Progress::default()
         };
-        bridge.apply_event(&QueueEvent::TaskProgress {
+        service.apply_event(&QueueEvent::TaskProgress {
             id: task_id,
             progress: Box::new(progress),
         });
-        let snapshot = bridge.snapshot();
+        let snapshot = service.snapshot();
         let task = snapshot.tasks.first().expect("应有任务");
         assert!(
             (task.progress - 0.5).abs() < 0.001,
@@ -3485,29 +3947,20 @@ mod tests {
         // 3FUI `默认时间文本`：未处理任务不显示剩余/已用（进度事件本身仍被合并）。
         assert!(task.remaining_text.is_empty());
         assert!(task.elapsed_text.is_empty());
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out, "引擎退出超时");
-        std::fs::remove_dir_all(&root).ok();
+        service.shutdown_workers();
     }
 
     /// 回归（用户反馈：任务失败后没有日志可查）：失败任务的 ffmpeg 错误输出必须能
-    /// 通过 `RequestLog` 从桥里取到（UI 修复行选中后即可打开日志窗口）。
+    /// 通过 `request_log` 从服务取到（UI 修复行选中后即可打开日志窗口）。
     #[test]
     fn failed_task_logs_are_available_through_bridge() {
-        let root = temp_root("failed-log");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
         let mut settings = test_settings();
         settings.queue.auto_start = true;
-        let Some(runtime) = QueueRuntime::start(&settings, &paths, &bus) else {
-            eprintln!("跳过：本机未找到 ffmpeg，无法启动队列引擎");
-            return;
-        };
-        // 用 runtime 自带的桥（生产路径：事件转发线程会把日志同步进桥缓存）。
-        let bridge = runtime.bridge();
+        let harness = Harness::start("failed-log", settings);
+        let queue = harness.queue.clone();
+        let service = Arc::clone(&harness.service);
         // 用命令行任务制造真实失败（非法参数 → ffmpeg exit != 0）。
-        runtime.queue.add_command_line_task(
+        queue.add_command_line_task(
             "失败任务",
             vec!["-hide_banner".to_owned(), "-bad_option".to_owned()],
             true,
@@ -3515,8 +3968,7 @@ mod tests {
         assert!(
             wait_until(
                 || {
-                    runtime
-                        .queue
+                    queue
                         .snapshot()
                         .iter()
                         .any(|task| matches!(task.state, TaskState::Error | TaskState::Completed))
@@ -3525,16 +3977,15 @@ mod tests {
             ),
             "失败任务未进入终态"
         );
-        let summary = runtime
-            .queue
+        let summary = queue
             .snapshot()
             .into_iter()
             .find(|task| task.name == "失败任务")
             .expect("失败任务应存在");
-        bridge.send(QueueUiCommand::RequestLog(summary.id.as_str().to_owned()));
+        service.request_log(summary.id.as_str());
         assert!(
             wait_until(
-                || bridge
+                || service
                     .snapshot()
                     .log
                     .as_ref()
@@ -3543,193 +3994,38 @@ mod tests {
             ),
             "RequestLog 后应能取到任务日志"
         );
-        let log = bridge.snapshot().log.expect("日志窗口数据");
+        let log = service.snapshot().log.expect("日志窗口数据");
         assert!(
             log.entries.iter().any(|entry| entry.is_error),
             "失败任务日志应包含错误行：{:?}",
             log.entries
         );
-        let shutdown = runtime.shutdown(false);
+        let shutdown = harness.shutdown(false);
         assert!(!shutdown.timed_out, "引擎退出超时");
-        std::fs::remove_dir_all(&root).ok();
     }
 
-    /// 无效预设 JSON / 不存在文件：不建任务、不 panic（错误通过通知回 UI）。
+    /// 无效预设 JSON / 不存在文件：不建任务、不 panic（错误通过 Batch 事件回 UI）。
     #[test]
     fn add_preset_files_rejects_invalid_input() {
-        let root = temp_root("add-preset-invalid");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let Some(runtime) = QueueRuntime::start(&test_settings(), &paths, &bus) else {
-            eprintln!("跳过：本机未找到 ffmpeg，无法启动队列引擎");
-            return;
-        };
-        let bridge = UiQueueBridge::new(
-            runtime.queue.clone(),
-            bus.event_sender(),
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(500)),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        let (runtime, root, queue) = start_engine("add-preset-invalid", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
+        let request_id = service.add_preset_files(
+            vec![PathBuf::from("/不存在/的文件.mp4")],
+            Some("{不是合法预设".to_owned()),
         );
-        bridge.send(QueueUiCommand::AddPresetFiles {
-            paths: vec!["/不存在/的文件.mp4".to_owned()],
-            preset_json: "{不是合法预设".to_owned(),
-        });
+        let batch = wait_batch(&events, request_id, Duration::from_secs(3))
+            .expect("无效预设应发布 Batch 结果");
+        assert!(
+            matches!(batch.kind, BatchOutcomeKind::Failed { .. }),
+            "无效预设应报告 Failed：{:?}",
+            batch.kind
+        );
+        assert_eq!(batch.added, 0);
         std::thread::sleep(Duration::from_millis(150));
-        assert!(runtime.queue.snapshot().is_empty(), "无效输入不应创建任务");
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out, "引擎退出超时");
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    ///  / 3FUI `编码队列展示策略_v6.vb:25-32`：断开任务
-    /// - 大小列用「恢复输出大小」（进度已由引擎回填）；
-    /// - 时间列用「已保存耗时 + 计时器」冻结总耗时（不再本地累加）；
-    /// - 进度/效率/质量/比特率由 UI helper 清空。
-    #[test]
-    fn disconnected_task_uses_saved_size_and_frozen_total_elapsed() {
-        let mut summary = summary_for(TaskState::Running);
-        summary.disconnected = true;
-        summary.executing = true;
-        summary.pid = Some(4321);
-        summary.elapsed = Duration::from_secs(65);
-        summary.progress.size_kb = 2048;
-        summary.progress.size_text = "2.0 MB".to_owned();
-        summary.progress.percent = 0.42;
-        summary.progress.percent_text = "42.0%".to_owned();
-        summary.progress.speed_text = "2.5x".to_owned();
-        summary.progress.quality = "q=24".to_owned();
-        summary.progress.bitrate_text = "1500 kbps".to_owned();
-
-        let mut state = BridgeState::default();
-        let elapsed_text = elapsed_text_for(&mut state, &summary, "task-1");
-        assert_eq!(
-            elapsed_text,
-            format_compact_time(65.0),
-            "断开任务总耗时 = 已保存耗时 + 计时器（冻结）"
-        );
-        assert!(state.timers.is_empty(), "断开任务不得创建本地累加计时器");
-
-        let mut estimate = HashSet::new();
-        let task = task_ui(
-            &summary,
-            "",
-            &OverviewDocument::default(),
-            None,
-            false,
-            &summary.progress,
-            elapsed_text,
-            None,
-            &mut estimate,
-        );
-        assert!(task.disconnected);
-        assert_eq!(task.output_size_text, "2.0 MB");
-        // 3FUI 展示策略：`{size} 断开` / `{mm:ss} 断开`，数值列清空。
-        assert_eq!(
-            ffmpegfreeui_rs_ui::pages::queue::format_size_estimate(&task),
-            "2.0 MB 断开"
-        );
-        assert_eq!(
-            ffmpegfreeui_rs_ui::pages::queue::format_remaining_elapsed(&task),
-            format!("{} 断开", format_compact_time(65.0))
-        );
-        assert!(
-            ffmpegfreeui_rs_ui::pages::queue::format_progress_text(&task, "42.0%").is_empty(),
-            "断开任务进度必须清空"
-        );
-        assert!(
-            ffmpegfreeui_rs_ui::pages::queue::format_speed_text(&task).is_empty(),
-            "断开任务效率必须清空"
-        );
-        assert!(
-            ffmpegfreeui_rs_ui::pages::queue::format_quality_text(&task).is_empty(),
-            "断开任务质量必须清空"
-        );
-        assert!(
-            ffmpegfreeui_rs_ui::pages::queue::format_bitrate_text(&task).is_empty(),
-            "断开任务比特率必须清空"
-        );
-    }
-
-    /// 断开任务恢复输出大小只有 KB 数值（无文本）时用 `format_size` 兜底。
-    #[test]
-    fn disconnected_task_without_size_text_falls_back_to_progress_kb() {
-        let mut summary = summary_for(TaskState::Paused);
-        summary.disconnected = true;
-        summary.elapsed = Duration::from_secs(5);
-        summary.progress.size_kb = 1024;
-        let mut state = BridgeState::default();
-        let elapsed_text = elapsed_text_for(&mut state, &summary, "task-1");
-        let mut estimate = HashSet::new();
-        let task = task_ui(
-            &summary,
-            "",
-            &OverviewDocument::default(),
-            None,
-            false,
-            &summary.progress,
-            elapsed_text,
-            None,
-            &mut estimate,
-        );
-        assert_eq!(task.output_size_text, format_size(1024));
-        assert_eq!(
-            ffmpegfreeui_rs_ui::pages::queue::format_size_estimate(&task),
-            format!("{} 断开", format_size(1024))
-        );
-    }
-
-    /// UI 退出确认框「立即保存队列」走 `QueueBridge::save_queue_before_quit`
-    /// → `QueueWiring::save_now` → 引擎 `SaveQueueNow`（失败文本可让 UI 取消退出）。
-    #[test]
-    fn save_queue_before_quit_uses_engine_save_now() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        let root = temp_root("bridge-save-before-quit");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let Some(runtime) = QueueRuntime::start(&test_settings(), &paths, &bus) else {
-            eprintln!("跳过：本机未找到 ffmpeg，无法启动队列引擎");
-            return;
-        };
-        let bridge = UiQueueBridge::new(
-            runtime.queue.clone(),
-            bus.event_sender(),
-            Arc::new(AtomicUsize::new(500)),
-            Arc::new(AtomicBool::new(true)),
-        );
-        // 空队列且无待写变化：立即保存成功且不写盘（v3 无变化不写；空检查点只在有变化时写）。
-        bridge.save_queue_before_quit().expect("空队列保存应成功");
-        assert!(
-            !ffmpegfreeui_rs_core::queue::queue_file_path(&paths).exists(),
-            "空队列无变化保存不得凭空写文件"
-        );
-
-        runtime
-            .queue
-            .add_command_line_task("退出保存任务", vec!["-version".to_owned()], false);
-        assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 1,
-                Duration::from_secs(3)
-            ),
-            "任务未出现"
-        );
-        bridge.save_queue_before_quit().expect("退出前保存应成功");
-        match ffmpegfreeui_rs_core::queue::load_journal(
-            &ffmpegfreeui_rs_core::queue::queue_file_path(&paths),
-        ) {
-            ffmpegfreeui_rs_core::queue::JournalLoad::Loaded(loaded) => {
-                let tasks = loaded.file.to_tasks();
-                assert_eq!(tasks.len(), 1);
-                assert_eq!(tasks[0].name, "退出保存任务");
-            }
-            other => panic!("退出前保存应写出有效 v3 队列：{other:?}"),
-        }
-
-        let shutdown = runtime.shutdown(false);
+        assert!(queue.snapshot().is_empty(), "无效输入不应创建任务");
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out, "引擎退出超时");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -3752,22 +4048,20 @@ mod tests {
         }
 
         // 第一次启动：无 v3 文件 → 旧 pending 不加载、不删除、不提示。
-        let bus = AppBus::new();
-        let events = bus.event_receiver();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
+        let harness = Harness::start_at(root.clone(), test_settings());
         std::thread::sleep(Duration::from_millis(300));
         assert!(
-            runtime.queue.snapshot().is_empty(),
+            harness.queue.snapshot().is_empty(),
             "旧 pending 不得被迁移入队"
         );
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < deadline {
-            if let Ok(AppEvent::Notice { message, .. }) =
-                events.recv_timeout(Duration::from_millis(50))
-            {
-                assert!(!message.contains("已恢复"), "启动不得提示恢复：{message}");
-            }
-        }
+        assert!(
+            !harness.since(0).iter().any(|event| matches!(
+                event,
+                ServiceEvent::Notice { text, .. } if text.contains("已恢复")
+            )),
+            "启动不得提示恢复：{:?}",
+            harness.since(0)
+        );
         for pending_path in &pending_paths {
             assert_eq!(
                 std::fs::read(pending_path).expect("读取旧 pending"),
@@ -3776,18 +4070,18 @@ mod tests {
             );
         }
         // 第一次保存 v3 后旧 pending 仍保留（只有成功恢复 v3 或关闭开关才删除）。
-        runtime
+        harness
             .queue
             .add_command_line_task("v3任务", vec!["-version".to_owned()], false);
         assert!(
             wait_until(
-                || runtime.queue.snapshot().len() == 1,
+                || harness.queue.snapshot().len() == 1,
                 Duration::from_secs(3)
             ),
             "任务未出现"
         );
-        runtime.queue.save_now().expect("保存 v3 队列");
-        let summary = runtime.shutdown_detach();
+        harness.queue.save_now().expect("保存 v3 队列");
+        let summary = harness.shutdown_keep_root(false);
         assert!(!summary.timed_out);
         for pending_path in &pending_paths {
             assert_eq!(
@@ -3798,27 +4092,27 @@ mod tests {
         }
 
         // 第二次启动：成功恢复 v3 → 静默恢复并删除两处旧 pending。
-        let bus = AppBus::new();
-        let events = bus.event_receiver();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
+        let harness = Harness::start_at(root.clone(), test_settings());
         assert!(
             wait_until(
-                || runtime.queue.snapshot().len() == 1,
+                || harness.queue.snapshot().len() == 1,
                 Duration::from_secs(3)
             ),
             "v3 任务未恢复"
         );
-        let summary = runtime.queue.snapshot().remove(0);
-        assert_eq!(summary.name, "v3任务");
-        assert_eq!(summary.state, TaskState::Pending);
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < deadline {
-            if let Ok(AppEvent::Notice { message, .. }) =
-                events.recv_timeout(Duration::from_millis(50))
-            {
-                assert!(!message.contains("已恢复"), "v3 恢复必须静默：{message}");
-            }
-        }
+        let mut summary = harness.queue.snapshot();
+        let restored = summary.remove(0);
+        assert_eq!(restored.name, "v3任务");
+        assert_eq!(restored.state, TaskState::Pending);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !harness.since(0).iter().any(|event| matches!(
+                event,
+                ServiceEvent::Notice { text, .. } if text.contains("已恢复")
+            )),
+            "v3 恢复必须静默：{:?}",
+            harness.since(0)
+        );
         for pending_path in &pending_paths {
             assert!(
                 !pending_path.exists(),
@@ -3826,144 +4120,56 @@ mod tests {
                 pending_path.display()
             );
         }
-        let summary = runtime.shutdown_detach();
+        let summary = harness.shutdown(false);
         assert!(!summary.timed_out);
         std::fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn task_ui_maps_failure_summary_to_queue_failure_ui() {
-        use ffmpegfreeui_rs_core::queue::TaskFailureSummary;
-        use ffmpegfreeui_rs_ui::pages::queue::QueueFailureUi;
-
-        let mut summary = summary_for(TaskState::Error);
-        let stage_failure = TaskFailureSummary::StageExit {
-            exit_code: Some(1),
-            advice: "检查编码参数".to_owned(),
-            key_log: Some("Error while decoding".to_owned()),
-            stage_display: "编码".to_owned(),
-            is_probe: true,
-        };
-        summary.failure = Some(stage_failure.clone());
-        let mut estimate = HashSet::new();
-        let task = task_ui(
-            &summary,
-            "",
-            &OverviewDocument::default(),
-            None,
-            true,
-            &summary.progress,
-            String::new(),
-            None,
-            &mut estimate,
-        );
-        assert_eq!(
-            task.failure,
-            Some(QueueFailureUi::StageExit {
-                exit_code: Some(1),
-                advice: "检查编码参数".to_owned(),
-                key_log: Some("Error while decoding".to_owned()),
-                stage_display: "编码".to_owned(),
-                is_probe: true,
-            })
-        );
-
-        let mut spawn_summary = summary_for(TaskState::Error);
-        spawn_summary.failure = Some(TaskFailureSummary::SpawnFailed);
-        let spawn_task = task_ui(
-            &spawn_summary,
-            "",
-            &OverviewDocument::default(),
-            None,
-            true,
-            &spawn_summary.progress,
-            String::new(),
-            None,
-            &mut estimate,
-        );
-        assert_eq!(
-            spawn_task.failure,
-            Some(QueueFailureUi::SpawnFailed),
-            "SpawnFailed 应透传到 UI 失败摘要"
-        );
-
-        let clear_summary = summary_for(TaskState::Pending);
-        let clear_task = task_ui(
-            &clear_summary,
-            "",
-            &OverviewDocument::default(),
-            None,
-            false,
-            &clear_summary.progress,
-            String::new(),
-            None,
-            &mut estimate,
-        );
-        assert_eq!(clear_task.failure, None);
-    }
-
     // ---------------- 批量 worker / 结果事件 ----------------
 
-    /// `batch_result_event_once`：一次批量请求只产生一条 `QueueBatchAddFinished`，
+    /// `batch_result_event_once`：一次批量请求只产生一条 `ServiceEvent::Batch`，
     /// 结果携带请求编号/来源/数量，并真的把任务发布到引擎。
     #[test]
     fn batch_result_event_once() {
-        use ffmpegfreeui_rs_ui::pages::queue::{QueueBatchAddRequest, QueueBridge};
-
-        let _guard = batch_test_lock();
-        let root = temp_root("batch-result-once");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
+        let (runtime, root, queue) = start_engine("batch-result-once", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
         let input = root.join("批量输入.mp4");
         std::fs::write(&input, b"fake media").expect("写输入");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
-        let sink = batch_test_sink();
-        let mut preset = PresetV6::default();
-        preset.output_container = "mkv".to_owned();
-        let preset_json = serde_json::to_string(&preset).expect("序列化预设");
-        bridge.add_preset_files(batch_request(
-            vec![input.to_string_lossy().into_owned()],
-            preset_json,
-            QueueBatchOrigin::Queue,
-            false,
-            42,
-        ));
+        let preset_json = serde_json::to_string(&mkv_preset()).expect("序列化预设");
+        let request_id = service.submit_batch(BatchRequest {
+            paths: vec![input],
+            preset_json: Some(preset_json),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 42,
+        });
+        assert_eq!(request_id, 42, "显式 request_id 必须原样保留");
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 1,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 1, Duration::from_secs(3)),
             "批量请求未在引擎中创建任务"
         );
-        let result = wait_batch_result(sink, Duration::from_secs(3), |request_id, origin, _| {
-            *request_id == 42 && *origin == QueueBatchOrigin::Queue
-        });
-        assert_eq!(
-            result,
-            Some((
-                42,
-                QueueBatchOrigin::Queue,
-                QueueBatchAddOutcome::Added { count: 1 }
-            )),
-            "成功后应产生一次 Added(1) 结果事件"
-        );
+        let outcome = wait_batch(&events, 42, Duration::from_secs(3))
+            .expect("成功后应产生一次 Batch 结果事件");
+        assert_eq!(outcome.added, 1);
+        assert_eq!(outcome.origin, BatchOrigin::Queue);
+        assert_eq!(outcome.kind, BatchOutcomeKind::Added { count: 1 });
+        assert!(outcome.failures.is_empty());
         std::thread::sleep(Duration::from_millis(120));
-        let duplicates: Vec<_> = drain_batch_results(sink)
+        let duplicates: Vec<_> = drain_bus(&events)
             .into_iter()
-            .filter(|(request_id, _, _)| *request_id == 42)
+            .filter(
+                |event| matches!(event, ServiceEvent::Batch(outcome) if outcome.request_id == 42),
+            )
             .collect();
         assert!(
             duplicates.is_empty(),
             "同一请求不得重复报告结果：{duplicates:?}"
         );
-        // trait 默认/批量接口存在且可调用（兼容旧假桥的默认转发）。
-        let _: &dyn QueueBridge = &bridge;
-        let _ =
-            QueueBatchAddRequest::new(Vec::new(), String::new(), QueueBatchOrigin::Prepare, true);
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out, "引擎退出超时");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -3971,39 +4177,28 @@ mod tests {
     /// 空路径批次：报告 `Added(0)`，不创建任务、不发布批量命令。
     #[test]
     fn batch_add_empty_paths_reports_added_zero() {
-        let _guard = batch_test_lock();
-        let root = temp_root("batch-empty");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = runtime.bridge();
-        let sink = batch_test_sink();
-        let mut preset = PresetV6::default();
-        preset.output_container = "mkv".to_owned();
-        let preset_json = serde_json::to_string(&preset).expect("序列化预设");
-        bridge.add_preset_files(batch_request(
-            Vec::new(),
-            preset_json,
-            QueueBatchOrigin::Queue,
-            false,
-            51,
-        ));
-        let result = wait_batch_result(sink, Duration::from_secs(3), |request_id, _, _| {
-            *request_id == 51
+        let (runtime, root, queue) = start_engine("batch-empty", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
+        let preset_json = serde_json::to_string(&mkv_preset()).expect("序列化预设");
+        service.submit_batch(BatchRequest {
+            paths: Vec::new(),
+            preset_json: Some(preset_json),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 51,
         });
-        assert_eq!(
-            result,
-            Some((
-                51,
-                QueueBatchOrigin::Queue,
-                QueueBatchAddOutcome::Added { count: 0 }
-            )),
-            "空批只报告 Added(0)"
-        );
+        let outcome =
+            wait_batch(&events, 51, Duration::from_secs(3)).expect("空批应发布 Batch 结果");
+        assert_eq!(outcome.added, 0);
+        assert_eq!(outcome.kind, BatchOutcomeKind::Added { count: 0 });
+        assert!(outcome.failures.is_empty());
         std::thread::sleep(Duration::from_millis(80));
-        assert!(runtime.queue.snapshot().is_empty(), "空批不得创建任务");
-        let shutdown = runtime.shutdown(false);
+        assert!(queue.snapshot().is_empty(), "空批不得创建任务");
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -4011,17 +4206,10 @@ mod tests {
     /// 缺失检查（准备来源按输入顺序找第一个非文件）、目录递归、批次 FIFO 与停止后不再入队。
     #[test]
     fn batch_worker_missing_dir_order_stop() {
-        let _guard = batch_test_lock();
-        let root = temp_root("batch-worker");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = runtime.bridge();
-        let sink = batch_test_sink();
-        let mut preset = PresetV6::default();
-        preset.output_container = "mkv".to_owned();
-        let preset_json = serde_json::to_string(&preset).expect("序列化预设");
+        let (runtime, root, queue) = start_engine("batch-worker", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
+        let preset_json = serde_json::to_string(&mkv_preset()).expect("序列化预设");
 
         // 1) 准备来源：按输入顺序找到第一个缺失路径即返回 MissingFile，不展开、不入队。
         let existing = root.join("准备存在.mp4");
@@ -4031,75 +4219,69 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).expect("创建目录");
         std::fs::write(dir.join("d1.mp4"), b"d1").expect("写目录文件");
         std::fs::write(dir.join("sub").join("d2.mkv"), b"d2").expect("写嵌套文件");
-        bridge.add_preset_files(batch_request(
-            vec![
-                existing.to_string_lossy().into_owned(),
-                missing.to_string_lossy().into_owned(),
-                dir.to_string_lossy().into_owned(),
-            ],
-            preset_json.clone(),
-            QueueBatchOrigin::Prepare,
-            true,
-            61,
-        ));
-        let result = wait_batch_result(sink, Duration::from_secs(3), |request_id, _, _| {
-            *request_id == 61
+        service.submit_batch(BatchRequest {
+            paths: vec![existing.clone(), missing.clone(), dir.clone()],
+            preset_json: Some(preset_json.clone()),
+            preset: None,
+            origin: BatchOrigin::Prepare,
+            check_missing: true,
+            allow_auto_start: true,
+            request_id: 61,
         });
+        let outcome =
+            wait_batch(&events, 61, Duration::from_secs(3)).expect("缺失检查应发布 Batch 结果");
         assert_eq!(
-            result,
-            Some((
-                61,
-                QueueBatchOrigin::Prepare,
-                QueueBatchAddOutcome::MissingFile {
-                    path: missing.to_string_lossy().into_owned()
-                }
-            )),
+            outcome.kind,
+            BatchOutcomeKind::MissingFile {
+                path: missing.to_string_lossy().into_owned()
+            },
             "缺失检查应命中第一个缺失文件（目录也算缺失）"
         );
+        assert_eq!(outcome.origin, BatchOrigin::Prepare);
+        assert_eq!(outcome.added, 0);
+        assert_eq!(
+            outcome.failures,
+            vec![BatchFailure {
+                input: missing.to_string_lossy().into_owned(),
+                message: "找不到文件".to_owned(),
+            }]
+        );
         std::thread::sleep(Duration::from_millis(80));
-        assert!(runtime.queue.snapshot().is_empty(), "缺失时不得展开/入队");
+        assert!(queue.snapshot().is_empty(), "缺失时不得展开/入队");
 
         // 2) 目录递归 + 批次 FIFO：批次 62（目录 + 直接文件）先于批次 63。
         let direct = root.join("直接文件.mp4");
         std::fs::write(&direct, b"direct").expect("写直接文件");
         let tail = root.join("尾部文件.mp4");
         std::fs::write(&tail, b"tail").expect("写尾部文件");
-        bridge.add_preset_files(batch_request(
-            vec![
-                dir.to_string_lossy().into_owned(),
-                direct.to_string_lossy().into_owned(),
-            ],
-            preset_json.clone(),
-            QueueBatchOrigin::Queue,
-            false,
-            62,
-        ));
-        bridge.add_preset_files(batch_request(
-            vec![tail.to_string_lossy().into_owned()],
-            preset_json.clone(),
-            QueueBatchOrigin::Queue,
-            false,
-            63,
-        ));
+        service.submit_batch(BatchRequest {
+            paths: vec![dir.clone(), direct.clone()],
+            preset_json: Some(preset_json.clone()),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 62,
+        });
+        service.submit_batch(BatchRequest {
+            paths: vec![tail.clone()],
+            preset_json: Some(preset_json.clone()),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 63,
+        });
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 4,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 4, Duration::from_secs(3)),
             "目录内 2 文件 + 直接文件 + 尾部文件应共 4 个任务，实际：{:?}",
-            runtime
-                .queue
+            queue
                 .snapshot()
                 .iter()
                 .map(|task| task.name.clone())
                 .collect::<Vec<_>>()
         );
-        let names: Vec<String> = runtime
-            .queue
-            .snapshot()
-            .into_iter()
-            .map(|task| task.name)
-            .collect();
+        let names: Vec<String> = queue.snapshot().into_iter().map(|task| task.name).collect();
         assert!(
             names.contains(&"d1.mp4".to_owned()) && names.contains(&"d2.mkv".to_owned()),
             "目录应递归展开全部普通文件：{names:?}"
@@ -4113,121 +4295,44 @@ mod tests {
             Some("尾部文件.mp4"),
             "批次按 FIFO 顺序发布：{names:?}"
         );
-        let mut results: Vec<_> = drain_batch_results(sink)
-            .into_iter()
-            .filter(|(request_id, _, _)| matches!(*request_id, 62 | 63))
-            .collect();
-        results.sort_by_key(|(request_id, _, _)| *request_id);
-        assert_eq!(
-            results,
-            vec![
-                (
-                    62,
-                    QueueBatchOrigin::Queue,
-                    QueueBatchAddOutcome::Added { count: 3 }
-                ),
-                (
-                    63,
-                    QueueBatchOrigin::Queue,
-                    QueueBatchAddOutcome::Added { count: 1 }
-                ),
-            ]
-        );
+        let outcome_62 =
+            wait_batch(&events, 62, Duration::from_secs(3)).expect("批次 62 应发布 Batch 结果");
+        assert_eq!(outcome_62.kind, BatchOutcomeKind::Added { count: 3 });
+        assert_eq!(outcome_62.added, 3);
+        let outcome_63 =
+            wait_batch(&events, 63, Duration::from_secs(3)).expect("批次 63 应发布 Batch 结果");
+        assert_eq!(outcome_63.kind, BatchOutcomeKind::Added { count: 1 });
+        assert_eq!(outcome_63.added, 1);
 
         // 3) 停止后方 worker 不再向引擎发布命令（通道关闭/停止标志）。
-        bridge.shutdown_workers();
+        service.shutdown_workers();
         let after_stop = root.join("停止后.mp4");
         std::fs::write(&after_stop, b"stop").expect("写停止后文件");
-        bridge.add_preset_files(batch_request(
-            vec![after_stop.to_string_lossy().into_owned()],
-            preset_json,
-            QueueBatchOrigin::Queue,
-            false,
-            64,
-        ));
-        let stopped = wait_batch_result(sink, Duration::from_secs(3), |request_id, _, _| {
-            *request_id == 64
+        service.submit_batch(BatchRequest {
+            paths: vec![after_stop],
+            preset_json: Some(preset_json),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 64,
         });
+        let stopped =
+            wait_batch(&events, 64, Duration::from_secs(3)).expect("停止后请求应报告 Batch 结果");
         assert!(
-            matches!(
-                stopped,
-                Some((
-                    64,
-                    QueueBatchOrigin::Queue,
-                    QueueBatchAddOutcome::Failed { .. }
-                ))
-            ),
-            "worker 停止后请求应报告失败而不是静默入队：{stopped:?}"
+            matches!(stopped.kind, BatchOutcomeKind::Failed { .. }),
+            "worker 停止后请求应报告失败而不是静默入队：{:?}",
+            stopped.kind
         );
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(
-            runtime.queue.snapshot().len(),
-            4,
-            "worker 停止后不得再发布批量任务"
-        );
-        let shutdown = runtime.shutdown(false);
+        assert_eq!(queue.snapshot().len(), 4, "worker 停止后不得再发布批量任务");
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out);
         std::fs::remove_dir_all(&root).ok();
     }
 
     // ---------------- 桥接分段校验与共享预设 ----------------
-
-    /// 某次批量请求的 UI 事件捕获（用于断言只产生一条错误呈现事件）。
-    #[derive(Debug, Default)]
-    struct BatchUiCapture {
-        events: usize,
-        dialog: Option<(String, String)>,
-        notices: usize,
-        outcome: Option<QueueBatchAddOutcome>,
-        added: bool,
-    }
-
-    /// 收集某次批量请求的 UI 事件（同时记录错误模态、通知与成功/失败结果）。
-    fn collect_batch_ui_events(
-        sink: &crate::ui_event_sink::AppUiEventSink,
-        timeout: Duration,
-        request_id: u64,
-    ) -> BatchUiCapture {
-        let deadline = Instant::now() + timeout;
-        let mut capture = BatchUiCapture::default();
-        let mut outcome_seen_at: Option<Instant> = None;
-        loop {
-            while let Some(event) = UiEventSink::try_recv(sink) {
-                capture.events += 1;
-                match event {
-                    AppUiEvent::ShowErrorDialog { title, message } => {
-                        capture.dialog = Some((title, message));
-                    }
-                    AppUiEvent::Notice { .. } => {
-                        capture.notices += 1;
-                    }
-                    AppUiEvent::QueueBatchAddFinished {
-                        request_id: id,
-                        outcome: result,
-                        ..
-                    } if id == request_id => {
-                        if matches!(result, QueueBatchAddOutcome::Added { .. }) {
-                            capture.added = true;
-                        }
-                        capture.outcome = Some(result);
-                    }
-                    _ => {}
-                }
-            }
-            if capture.outcome.is_some() && outcome_seen_at.is_none() {
-                outcome_seen_at = Some(Instant::now());
-            }
-            // 结果到达后再短暂排空：确保能观测到任何额外推送的模态/通知（防止双呈现回归）。
-            if outcome_seen_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(80)) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        capture
-    }
 
     /// 有效分段预设（无冲突；libx264/正常输出/分段 1 分钟）。
     fn segment_bridge_preset() -> PresetV6 {
@@ -4243,21 +4348,9 @@ mod tests {
     /// 零任务、零目录枚举、不通知成功；无冲突预设仍执行输出后缀检查。
     #[test]
     fn bridge_rejects_segment_conflict_before_suffix_check_with_zero_tasks() {
-        let root = temp_root("segment-conflict-bridge");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        // 独立 sink：只观察本桥的批量结果事件，不读取进程级全局 UI sink（其它测试/
-        // 运行时的自恢复提示等事件会并发进入全局 sink，造成测试间串扰）。
-        let sink = Arc::new(crate::ui_event_sink::AppUiEventSink::new());
-        let bridge = UiQueueBridge::new_with_batch_event_sink(
-            runtime.queue.clone(),
-            bus.event_sender(),
-            Arc::new(AtomicUsize::new(500)),
-            Arc::new(AtomicBool::new(true)),
-            Arc::clone(&sink),
-        );
+        let (runtime, root, queue) = start_engine("segment-conflict-bridge", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
         // 目录里有文件：若错误地先展开目录，就会产生任务。
         let input_dir = root.join("输入目录");
         std::fs::create_dir_all(&input_dir).expect("创建输入目录");
@@ -4268,87 +4361,105 @@ mod tests {
         conflict_preset.clip_method = EditMethod::Rough;
         conflict_preset.output_container.clear();
         let conflict_json = serde_json::to_string(&conflict_preset).expect("序列化预设");
-        bridge.add_preset_files(batch_request(
-            vec![input_dir.to_string_lossy().into_owned()],
-            conflict_json,
-            QueueBatchOrigin::Queue,
-            false,
-            81,
-        ));
-        let capture = collect_batch_ui_events(sink.as_ref(), Duration::from_secs(3), 81);
-        let expected = ffmpegfreeui_rs_core::segment::SegmentConflict::ClipRange.message();
-        assert!(
-            capture.dialog.is_none(),
-            "不得另推 ShowErrorDialog（错误模态由批量结果统一呈现一次）：{:?}",
-            capture.dialog
+        service.submit_batch(BatchRequest {
+            paths: vec![input_dir.clone()],
+            preset_json: Some(conflict_json),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 81,
+        });
+        // 分段冲突只能产生一条 Batch 事件（不另推通知/错误模态）。
+        let captured = collect_bus_until(
+            &events,
+            Duration::from_secs(3),
+            |event| matches!(event, ServiceEvent::Batch(outcome) if outcome.request_id == 81),
         );
+        let expected = ffmpegfreeui_rs_core::segment::SegmentConflict::ClipRange.message();
+        assert_eq!(captured.len(), 1, "冲突只能产生一条事件：{captured:?}");
+        let outcome = match &captured[0] {
+            ServiceEvent::Batch(outcome) => outcome.clone(),
+            other => panic!("应为 Batch 事件：{other:?}"),
+        };
         assert_eq!(
-            capture.outcome,
-            Some(QueueBatchAddOutcome::Rejected {
+            outcome.kind,
+            BatchOutcomeKind::Rejected {
                 title: "无法分段编码".to_owned(),
                 message: expected.clone(),
-            }),
+            },
             "批量结果必须携带模态标题/正文的拒绝语义（不通知成功）"
         );
-        assert!(!capture.added, "冲突时不得报告 Added");
-        assert_eq!(capture.notices, 0, "冲突不得额外发送通知（只呈现一次错误）");
+        assert_eq!(outcome.added, 0);
         assert_eq!(
-            capture.events, 1,
-            "冲突只能产生一条 UI 事件（由批量结果统一驱动模态与 pending 解除）：{:?}",
-            capture
+            outcome.failures,
+            vec![BatchFailure {
+                input: String::new(),
+                message: format!("无法分段编码：{expected}"),
+            }]
         );
         assert!(
-            runtime.queue.snapshot().is_empty(),
+            queue.snapshot().is_empty(),
             "冲突时零任务加入（不得先展开目录/建任务）"
         );
         assert_eq!(
-            bridge.segment_conflict_checks.load(Ordering::Relaxed),
+            service.segment_conflict_checks.load(Ordering::Relaxed),
             1,
             "分段冲突校验应执行一次"
         );
         assert_eq!(
-            bridge.batch_worker.expanded_batches.load(Ordering::Acquire),
+            service
+                .batch_worker
+                .expanded_batches
+                .load(Ordering::Acquire),
             0,
             "冲突失败必须零目录枚举（不得提交给批量 worker）"
         );
 
         // 输出后缀检查仍在（且不因分段冲突改变呈现）：分段关闭 + 缺后缀 → 既有提示。
-        let mut suffix_preset = PresetV6::default();
-        suffix_preset.output_container.clear();
-        let suffix_json = serde_json::to_string(&suffix_preset).expect("序列化预设");
-        bridge.add_preset_files(batch_request(
-            vec![input_dir.to_string_lossy().into_owned()],
-            suffix_json,
-            QueueBatchOrigin::Queue,
-            false,
-            82,
-        ));
-        let capture = collect_batch_ui_events(sink.as_ref(), Duration::from_secs(3), 82);
-        assert!(
-            capture.dialog.is_none(),
-            "输出后缀检查保持现有通知通道，不弹分段错误模态：{:?}",
-            capture.dialog
+        let suffix_json = serde_json::to_string(&PresetV6::default()).expect("序列化预设");
+        service.submit_batch(BatchRequest {
+            paths: vec![input_dir.clone()],
+            preset_json: Some(suffix_json),
+            preset: None,
+            origin: BatchOrigin::Queue,
+            check_missing: false,
+            allow_auto_start: true,
+            request_id: 82,
+        });
+        let captured = collect_bus_until(
+            &events,
+            Duration::from_secs(3),
+            |event| matches!(event, ServiceEvent::Batch(outcome) if outcome.request_id == 82),
         );
-        assert!(!capture.added, "缺后缀不得加入任务");
-        assert_eq!(capture.notices, 0, "桥接结果不额外发送通知事件");
-        match capture.outcome {
-            Some(QueueBatchAddOutcome::Failed { message }) => assert!(
+        assert_eq!(
+            captured.len(),
+            1,
+            "缺后缀只产生一条 Batch 事件：{captured:?}"
+        );
+        let outcome = match &captured[0] {
+            ServiceEvent::Batch(outcome) => outcome.clone(),
+            other => panic!("应为 Batch 事件：{other:?}"),
+        };
+        assert_eq!(outcome.added, 0);
+        match outcome.kind {
+            BatchOutcomeKind::Failed { message } => assert!(
                 message.contains("常规输出模式需要填写输出后缀"),
                 "输出后缀检查必须仍生效：{message}"
             ),
             other => panic!("缺后缀应报告 Failed：{other:?}"),
         }
+        assert_eq!(queue.snapshot().len(), 0, "缺后缀检查失败仍应零任务");
         assert_eq!(
-            runtime.queue.snapshot().len(),
-            0,
-            "缺后缀检查失败仍应零任务"
-        );
-        assert_eq!(
-            bridge.batch_worker.expanded_batches.load(Ordering::Acquire),
+            service
+                .batch_worker
+                .expanded_batches
+                .load(Ordering::Acquire),
             0,
             "缺后缀失败同样不展开目录"
         );
-        let shutdown = runtime.shutdown(false);
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -4357,60 +4468,42 @@ mod tests {
     /// 不与冲突检查互相修改（共享只读快照保持原值）。
     #[test]
     fn batch_shared_preset_not_revalidated_or_deep_copied() {
-        let _guard = batch_test_lock();
-        let root = temp_root("segment-batch-shared");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
-        let sink = batch_test_sink();
+        let (runtime, root, queue) = start_engine("segment-batch-shared", test_settings());
+        let (service, bus) = standalone_service(&queue);
+        let events = bus.subscribe();
         let input_dir = root.join("批量分段输入");
         std::fs::create_dir_all(&input_dir).expect("创建输入目录");
         std::fs::write(input_dir.join("一.mp4"), b"one").expect("写输入一");
         std::fs::write(input_dir.join("二.mkv"), b"two").expect("写输入二");
         let preset = segment_bridge_preset();
         let original = preset.clone();
-        let preset_json = serde_json::to_string(&preset).expect("序列化预设");
-        while UiEventSink::try_recv(&**sink).is_some() {}
-
-        bridge.add_preset_files(batch_request(
-            vec![input_dir.to_string_lossy().into_owned()],
-            preset_json,
-            QueueBatchOrigin::Queue,
-            false,
-            71,
-        ));
-        let outcome = wait_batch_result(sink, Duration::from_secs(3), |request_id, _, _| {
-            *request_id == 71
-        });
+        let request_id = service.submit_preset_batch(vec![input_dir], Arc::new(preset), true, 71);
+        assert_eq!(request_id, 71);
+        let outcome =
+            wait_batch(&events, 71, Duration::from_secs(3)).expect("两个输入应一次批量加入");
         assert_eq!(
-            outcome,
-            Some((
-                71,
-                QueueBatchOrigin::Queue,
-                QueueBatchAddOutcome::Added { count: 2 }
-            )),
+            outcome.kind,
+            BatchOutcomeKind::Added { count: 2 },
             "两个输入应一次批量加入"
         );
         assert!(
-            wait_until(
-                || runtime.queue.snapshot().len() == 2,
-                Duration::from_secs(3)
-            ),
+            wait_until(|| queue.snapshot().len() == 2, Duration::from_secs(3)),
             "两个任务应出现在快照中"
         );
         assert_eq!(
-            bridge.segment_conflict_checks.load(Ordering::Relaxed),
+            service.segment_conflict_checks.load(Ordering::Relaxed),
             1,
             "同一批次只做一次分段冲突校验（不得按文件重复校验）"
         );
         assert_eq!(
-            bridge.batch_worker.expanded_batches.load(Ordering::Acquire),
+            service
+                .batch_worker
+                .expanded_batches
+                .load(Ordering::Acquire),
             1,
             "目录只展开一次"
         );
-        let summaries = runtime.queue.snapshot();
+        let summaries = queue.snapshot();
         let first = summaries[0].preset.as_ref().expect("任务一应有预设");
         let second = summaries[1].preset.as_ref().expect("任务二应有预设");
         assert!(
@@ -4424,14 +4517,15 @@ mod tests {
         );
         assert_eq!(first.video_segment_minutes, 1);
         assert_eq!(first.output_container, "mkv");
-        let shutdown = runtime.shutdown(false);
+        drop(service);
+        let shutdown = runtime.shutdown();
         assert!(!shutdown.timed_out);
         std::fs::remove_dir_all(&root).ok();
     }
 
     // ---------------- 预构建 Arc 快照 / 缓存 / 事件批处理 ----------------
 
-    fn no_io_summary(root: &std::path::Path) -> TaskSummary {
+    fn no_io_summary(root: &Path) -> TaskSummary {
         let input = root.join("输入.mp4");
         std::fs::write(&input, vec![0u8; 4096]).expect("写输入");
         let mut summary = summary_for_id("task-no-io", TaskState::Pending);
@@ -4447,18 +4541,15 @@ mod tests {
     #[test]
     fn snapshot_shared_no_serde_or_metadata() {
         let root = temp_root("snapshot-no-io");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let mut summary = no_io_summary(&root);
         let mut preset = PresetV6::default();
         preset.output_container = "mp4".to_owned();
         summary.preset = Some(Arc::new(preset));
-        bridge.apply_snapshot_shared(Arc::from(vec![summary]));
+        counters::reset();
+        service.apply_snapshot_shared(Arc::from(vec![summary]));
         // 首次构建（允许首次对共享预设序列化一次），但绝不能同步读文件元数据。
-        let first = bridge.snapshot_shared();
+        let first = service.snapshot_shared();
         assert_eq!(
             counters::metadata_reads(),
             0,
@@ -4469,7 +4560,7 @@ mod tests {
         assert!(!task.size_over_input);
         // 无新事件/大小结果：再次调用直接复用已发布 Arc，不重新序列化/读盘。
         counters::reset();
-        let second = bridge.snapshot_shared();
+        let second = service.snapshot_shared();
         assert!(
             Arc::ptr_eq(&first, &second),
             "未变化时应直接复用发布的 Arc 快照"
@@ -4487,27 +4578,20 @@ mod tests {
             "元数据入口可读取文件大小"
         );
         assert_eq!(counters::metadata_reads(), 1);
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
+        service.shutdown_workers();
         std::fs::remove_dir_all(&root).ok();
     }
 
     /// 一次事件批处理只在批末 publish 一次；批内最新进度体现在快照中。
     #[test]
     fn event_batch_publishes_once() {
-        let root = temp_root("event-batch-publish");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let mut summary = summary_for(TaskState::Pending);
-        summary.id = ffmpegfreeui_rs_core::queue::TaskId::from_string("batch-event-task");
+        summary.id = TaskId::from_string("batch-event-task");
         let id = summary.id.clone();
-        bridge.apply_snapshot_shared(Arc::from(vec![summary]));
-        let _base = bridge.snapshot_shared();
-        let before = bridge.publish_count.load(Ordering::Acquire);
+        service.apply_snapshot_shared(Arc::from(vec![summary]));
+        let _base = service.snapshot_shared();
+        let before = service.publish_count.load(Ordering::Acquire);
         let events: Vec<QueueEvent> = (1..=9)
             .map(|step| QueueEvent::TaskProgress {
                 id: id.clone(),
@@ -4517,9 +4601,9 @@ mod tests {
                 }),
             })
             .collect();
-        let snapshot = bridge.apply_events_and_publish(&events);
+        let snapshot = service.apply_events_and_publish(&events);
         assert_eq!(
-            bridge.publish_count.load(Ordering::Acquire) - before,
+            service.publish_count.load(Ordering::Acquire) - before,
             1,
             "9 条事件批处理只 publish 一次"
         );
@@ -4528,26 +4612,18 @@ mod tests {
             "批内最后一条进度应体现在发布快照中"
         );
         // 无新事件：snapshot_shared 不再 publish，复用同一 Arc。
-        let before = bridge.publish_count.load(Ordering::Acquire);
-        let again = bridge.snapshot_shared();
-        assert_eq!(bridge.publish_count.load(Ordering::Acquire), before);
+        let before = service.publish_count.load(Ordering::Acquire);
+        let again = service.snapshot_shared();
+        assert_eq!(service.publish_count.load(Ordering::Acquire), before);
         assert!(Arc::ptr_eq(&snapshot, &again));
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
-        std::fs::remove_dir_all(&root).ok();
+        service.shutdown_workers();
     }
 
     /// N=1000 个共享同一预设 Arc 的任务：同一 Arc 只序列化预设 JSON 一次；
     /// 缓存命中后的 snapshot_shared 不再重复序列化。
     #[test]
     fn n1000_no_repeated_preset_serialization() {
-        let root = temp_root("n1000-preset");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let preset = Arc::new(PresetV6 {
             output_container: "mkv".to_owned(),
             ..PresetV6::default()
@@ -4561,8 +4637,8 @@ mod tests {
             summaries.push(summary);
         }
         counters::reset();
-        bridge.apply_snapshot_shared(Arc::from(summaries));
-        let snapshot = bridge.snapshot_shared();
+        service.apply_snapshot_shared(Arc::from(summaries));
+        let snapshot = service.snapshot_shared();
         assert_eq!(snapshot.tasks.len(), 1000);
         assert_eq!(
             counters::preset_serializations(),
@@ -4579,7 +4655,7 @@ mod tests {
             "每个任务都应拿到缓存中的预设 JSON"
         );
         counters::reset();
-        let again = bridge.snapshot_shared();
+        let again = service.snapshot_shared();
         assert_eq!(
             counters::preset_serializations(),
             0,
@@ -4587,22 +4663,14 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&snapshot, &again));
         assert_eq!(counters::metadata_reads(), 0);
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
-        std::fs::remove_dir_all(&root).ok();
+        service.shutdown_workers();
     }
 
     /// `TaskUiCache`：revision/名称/预设 Arc 变化才重建；同一 revision 命中缓存，
     /// 共享预设 JSON 只从缓存克隆。
     #[test]
     fn task_ui_cache_revision_invalidation() {
-        let root = temp_root("task-ui-cache");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let preset_a = Arc::new(PresetV6 {
             output_container: "mkv".to_owned(),
             custom_full_command: "-c copy".to_owned(),
@@ -4613,14 +4681,14 @@ mod tests {
         summary.revision = 1;
         summary.name = "缓存任务A".to_owned();
         counters::reset();
-        bridge.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
-        let first = bridge.snapshot_shared();
+        service.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
+        let first = service.snapshot_shared();
         assert_eq!(counters::preset_serializations(), 1);
         assert!(first.tasks[0].command_line.contains("-c copy"));
         // 同一 revision/名称/预设 Arc：命中缓存，不重复序列化。
         counters::reset();
-        bridge.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
-        let cached = bridge.snapshot_shared();
+        service.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
+        let cached = service.snapshot_shared();
         assert_eq!(
             counters::preset_serializations(),
             0,
@@ -4637,8 +4705,8 @@ mod tests {
             ..PresetV6::default()
         }));
         counters::reset();
-        bridge.apply_snapshot_shared(Arc::from(vec![changed.clone()]));
-        let second = bridge.snapshot_shared();
+        service.apply_snapshot_shared(Arc::from(vec![changed.clone()]));
+        let second = service.snapshot_shared();
         assert_eq!(
             counters::preset_serializations(),
             1,
@@ -4654,14 +4722,11 @@ mod tests {
             ..PresetV6::default()
         }));
         counters::reset();
-        bridge.apply_snapshot_shared(Arc::from(vec![ptr_changed]));
-        let third = bridge.snapshot_shared();
+        service.apply_snapshot_shared(Arc::from(vec![ptr_changed]));
+        let third = service.snapshot_shared();
         assert_eq!(counters::preset_serializations(), 1);
         assert!(third.tasks[0].command_line.contains("aac"));
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
-        std::fs::remove_dir_all(&root).ok();
+        service.shutdown_workers();
     }
 
     // ---------------- 已完成文件大小 worker / 生命周期 ----------------
@@ -4816,11 +4881,7 @@ mod tests {
     #[test]
     fn size_key_invalidation_reset_rerun() {
         let root = temp_root("size-invalidation");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let input = root.join("in.mp4");
         let output_one = root.join("out1.mp4");
         let output_two = root.join("out2.mp4");
@@ -4834,10 +4895,10 @@ mod tests {
         summary.input_size = 4096;
         summary.progress.size_kb = 1;
         summary.revision = 1;
-        bridge.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
+        service.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
         assert!(
             wait_until(
-                || bridge
+                || service
                     .snapshot_shared()
                     .tasks
                     .first()
@@ -4848,7 +4909,7 @@ mod tests {
         );
         let key_one = size_key("size-task", 1, &input, &output_one);
         assert_eq!(
-            bridge.size_worker.cached_value(&key_one),
+            service.size_worker.cached_value(&key_one),
             Some(SizeValue {
                 output: Some(2048),
                 input: 4096
@@ -4863,10 +4924,10 @@ mod tests {
         changed.revision = 2;
         changed.output = output_two;
         changed.progress.size_kb = 1;
-        bridge.apply_snapshot_shared(Arc::from(vec![changed]));
+        service.apply_snapshot_shared(Arc::from(vec![changed]));
         assert!(
             wait_until(
-                || bridge
+                || service
                     .snapshot_shared()
                     .tasks
                     .first()
@@ -4875,7 +4936,7 @@ mod tests {
             ),
             "新 revision 应回填新输出大小 3 KB (75%)，而不是旧结果"
         );
-        let task = bridge
+        let task = service
             .snapshot_shared()
             .tasks
             .first()
@@ -4884,19 +4945,17 @@ mod tests {
         assert_eq!(task.output_size_text, "3 KB (75%)");
         assert!(!task.size_over_input);
         assert!(
-            bridge.size_worker.cached_value(&key_one).is_none(),
+            service.size_worker.cached_value(&key_one).is_none(),
             "旧 revision 键应在构建时被清理"
         );
         assert_eq!(
-            bridge.size_worker.cached_value(&key_two),
+            service.size_worker.cached_value(&key_two),
             Some(SizeValue {
                 output: Some(3072),
                 input: 4096
             })
         );
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
+        service.shutdown_workers();
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -4905,11 +4964,7 @@ mod tests {
     #[test]
     fn size_worker_output_missing_fallback() {
         let root = temp_root("size-missing-output");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = standalone_bridge(&runtime, &bus);
+        let (service, _events) = bare_service();
         let input = root.join("in.mp4");
         let missing_output = root.join("missing.mp4");
         std::fs::write(&input, vec![0u8; 2048]).expect("写输入");
@@ -4919,26 +4974,26 @@ mod tests {
         summary.input_size = 2048;
         summary.progress.size_kb = 3;
         summary.revision = 1;
-        bridge.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
+        service.apply_snapshot_shared(Arc::from(vec![summary.clone()]));
         // 首次构建会为 Completed 任务提交后台大小查询。
-        let _initial = bridge.snapshot_shared();
+        let _initial = service.snapshot_shared();
         let key = size_key("missing-size-task", 1, &input, &missing_output);
         assert!(
             wait_until(
-                || bridge.size_worker.cached_value(&key).is_some(),
+                || service.size_worker.cached_value(&key).is_some(),
                 Duration::from_secs(3)
             ),
             "worker 应记录缺失输出结果"
         );
         assert_eq!(
-            bridge.size_worker.cached_value(&key),
+            service.size_worker.cached_value(&key),
             Some(SizeValue {
                 output: None,
                 input: 0
             }),
             "输出不存在时不读输入，结果为 None/0"
         );
-        let task = bridge
+        let task = service
             .snapshot_shared()
             .tasks
             .first()
@@ -4953,9 +5008,7 @@ mod tests {
             completed_size_text(&summary, Some(SizeValue::default()), 2048).0,
             "3 KB"
         );
-        bridge.shutdown_workers();
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
+        service.shutdown_workers();
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -5017,40 +5070,720 @@ mod tests {
     /// 退出时批量/大小 worker 线程都必须被停止并真正退出（无孤儿线程）。
     #[test]
     fn worker_shutdown_no_orphan() {
-        let root = temp_root("worker-shutdown");
-        let paths = DataPaths::from_root(&root);
-        paths.ensure_dirs().expect("创建数据目录");
-        let bus = AppBus::new();
-        let runtime = QueueRuntime::start(&test_settings(), &paths, &bus).expect("启动队列引擎");
-        let bridge = runtime.bridge();
+        let (service, _events) = bare_service();
         assert!(
-            !bridge.batch_worker.finished.load(Ordering::Acquire),
+            !service.batch_worker.finished.load(Ordering::Acquire),
             "批量 worker 应在运行"
         );
         assert!(
-            !bridge.size_worker.finished.load(Ordering::Acquire),
+            !service.size_worker.finished.load(Ordering::Acquire),
             "大小 worker 应在运行"
         );
-        let shutdown = runtime.shutdown(false);
-        assert!(!shutdown.timed_out);
+        service.shutdown_workers();
         assert!(
             wait_until(
-                || bridge.batch_worker.finished.load(Ordering::Acquire),
+                || service.batch_worker.finished.load(Ordering::Acquire),
                 Duration::from_secs(2)
             ),
             "批量 worker 线程必须退出"
         );
         assert!(
             wait_until(
-                || bridge.size_worker.finished.load(Ordering::Acquire),
+                || service.size_worker.finished.load(Ordering::Acquire),
                 Duration::from_secs(2)
             ),
             "大小 worker 线程必须退出"
         );
-        assert!(bridge.batch_worker.stop.load(Ordering::Acquire));
-        assert!(bridge.size_worker.stop.load(Ordering::Acquire));
+        assert!(service.batch_worker.stop.load(Ordering::Acquire));
+        assert!(service.size_worker.stop.load(Ordering::Acquire));
         // 幂等：重复 shutdown_workers 不 panic。
-        bridge.shutdown_workers();
-        std::fs::remove_dir_all(&root).ok();
+        service.shutdown_workers();
+    }
+
+    // ---------------- 新增：日志 seq / 请求缓存 / 事件总线 / DTO 映射 ----------------
+
+    /// 日志条目按会话内单调 `seq` 分配；`after_seq` 只返回更新的条目；
+    /// 结构变化重置后 seq 继续递增不回退；`next_seq` 为下一条待分配序号。
+    #[test]
+    fn log_entries_assign_monotonic_seq_and_after_seq_filters() {
+        let (service, bus) = bare_service();
+        let summary = summary_for_id("task-log-seq", TaskState::Running);
+        let task_id = summary.id.clone();
+        service.apply_event(&QueueEvent::Snapshot(vec![summary.clone()]));
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(1, "a"), log_entry(2, "b")],
+            version: 1,
+            structure_version: 1,
+            reset: false,
+            latest_progress: None,
+        });
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(3, "c")],
+            version: 2,
+            structure_version: 1,
+            reset: false,
+            latest_progress: None,
+        });
+
+        let (all, next_seq) = service
+            .log_snapshot("task-log-seq", None)
+            .expect("任务存在应有日志快照");
+        assert_eq!(
+            all.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "日志条目必须按到达顺序获得会话内单调 seq"
+        );
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(next_seq, 4, "next_seq 为下一条日志待分配序号");
+
+        let (after_one, next_seq) = service
+            .log_snapshot("task-log-seq", Some(1))
+            .expect("任务存在");
+        assert_eq!(
+            after_one.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![2, 3],
+            "after_seq=1 只返回 seq > 1 的条目"
+        );
+        assert_eq!(next_seq, 4);
+
+        let (after_latest, next_seq) = service
+            .log_snapshot("task-log-seq", Some(3))
+            .expect("任务存在");
+        assert!(after_latest.is_empty(), "after_seq=3 无更新条目");
+        assert_eq!(next_seq, 4, "after_seq 大于最新时 next_seq 仍为当前值");
+
+        // 结构变化（reset）后缓存清空重建，但 seq 保持单调不回退。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(4, "d")],
+            version: 3,
+            structure_version: 2,
+            reset: true,
+            latest_progress: None,
+        });
+        let (rebuilt, next_seq) = service
+            .log_snapshot("task-log-seq", None)
+            .expect("任务存在");
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].seq, 4, "重置后 seq 必须继续递增");
+        assert_eq!(rebuilt[0].text, "d");
+        assert_eq!(next_seq, 5);
+        let (after_old, _) = service
+            .log_snapshot("task-log-seq", Some(3))
+            .expect("任务存在");
+        assert_eq!(after_old.len(), 1, "重置后的新条目应满足 after_seq=3");
+        assert!(service.log_snapshot("missing-task", None).is_none());
+
+        // 派生事件中的 TaskLog 条目同样携带 seq/next_seq/reset：
+        // 首事件（缓存结构版本 0→1）与 reset 事件为全量重建，中间事件为增量。
+        let derived: Vec<ServiceEvent> = bus.subscribe().try_iter().collect();
+        let log_events: Vec<(Vec<u64>, u64, bool)> = derived
+            .into_iter()
+            .filter_map(|event| match event {
+                ServiceEvent::TaskLog {
+                    entries,
+                    next_seq,
+                    reset,
+                    ..
+                } => Some((
+                    entries.iter().map(|entry| entry.seq).collect(),
+                    next_seq,
+                    reset,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            log_events,
+            vec![
+                (vec![1, 2], 3, true),
+                (vec![3], 4, false),
+                (vec![4], 5, true),
+            ],
+            "ServiceEvent::TaskLog 必须携带新增条目的 seq、next_seq 与 reset"
+        );
+        service.shutdown_workers();
+    }
+
+    /// `TaskLog` 的 reset/超限裁剪与后续增量语义（供日志窗口消费）：
+    /// - reset/结构版本变化 → `reset=true`，`entries` 为按 `log_keep` 裁剪后的全量替换内容；
+    /// - 增量 → `reset=false`，`entries` 为本次追加且保留的条目（超限时发送前裁剪）；
+    /// - `after_seq` 过滤与后续增量在 reset 后仍保持单调、不重复、不超上限。
+    #[test]
+    fn log_reset_event_marks_reset_trims_to_log_keep_and_keeps_after_seq_semantics() {
+        let mut settings = Settings::default();
+        settings.queue.log_keep = 3;
+        let (service, bus) = bare_service_with_settings(settings);
+        let events = bus.subscribe();
+        let summary = summary_for_id("task-log-cap", TaskState::Running);
+        let task_id = summary.id.clone();
+        service.apply_service_event(&ServiceEvent::Queue(QueueEvent::Snapshot(vec![summary])));
+        // 丢弃 Snapshot 派生的 TaskUpdated，便于按事件顺序断言 TaskLog。
+        let _ = collect_bus_until(&events, Duration::from_millis(80), |_| false);
+
+        // 首事件（缓存结构版本 0→1，缓存为空）：按全量重建标记 reset=true，a,b → seq 1,2。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(1, "a"), log_entry(2, "b")],
+            version: 1,
+            structure_version: 1,
+            reset: false,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) =
+            wait_task_log_event(&events, Duration::from_secs(1)).expect("首条 TaskLog 事件");
+        assert!(reset, "缓存为空 + 结构版本变化应按全量重建标记 reset");
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(next_seq, 3);
+
+        // 增量 c（结构版本不变）：reset=false、seq 3；缓存达到上限 3。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(3, "c")],
+            version: 2,
+            structure_version: 1,
+            reset: false,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) =
+            wait_task_log_event(&events, Duration::from_secs(1)).expect("增量 TaskLog 事件");
+        assert!(!reset, "结构版本不变的增量必须 reset=false");
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(next_seq, 4);
+
+        // reset=true 全量 5 条（> log_keep=3）：发送前裁到最后 3 条，seq 4,5,6，reset=true。
+        let full: Vec<LogEntry> = ["r1", "r2", "r3", "r4", "r5"]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| log_entry(index as u64 + 1, text))
+            .collect();
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: full,
+            version: 3,
+            structure_version: 2,
+            reset: true,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) =
+            wait_task_log_event(&events, Duration::from_secs(1)).expect("reset TaskLog 事件");
+        assert!(reset, "reset=true 必须标记 reset 供消费方替换缓存");
+        assert_eq!(
+            entries.len(),
+            3,
+            "TaskLog 事件必须在发送前应用 log_keep 裁剪（不超上限）"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r3", "r4", "r5"]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+        assert_eq!(next_seq, 7);
+        assert!(entries.len() <= 3, "事件负载不得超过 log_keep");
+
+        let (all, all_next) = service
+            .log_snapshot("task-log-cap", None)
+            .expect("任务存在");
+        assert_eq!(all.len(), 3, "缓存视图同样受 log_keep 限制");
+        assert_eq!(all, entries, "log_snapshot 与 reset 事件负载一致");
+        assert_eq!(all_next, 7);
+        let (after_old, after_old_next) = service
+            .log_snapshot("task-log-cap", Some(3))
+            .expect("任务存在");
+        assert_eq!(
+            after_old, entries,
+            "reset 后 after_seq=旧游标 3 返回重建的全量新条目（seq 均 > 3）"
+        );
+        assert_eq!(after_old_next, 7);
+        let (after_reset, _) = service
+            .log_snapshot("task-log-cap", Some(6))
+            .expect("任务存在");
+        assert!(after_reset.is_empty(), "after_seq=最新 seq 时无条目");
+
+        // 后续增量 d：reset=false、seq 7；缓存裁掉旧条目后为 r4,r5,d（seq 5,6,7）。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(4, "d")],
+            version: 4,
+            structure_version: 2,
+            reset: false,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) =
+            wait_task_log_event(&events, Duration::from_secs(1)).expect("后续增量 TaskLog 事件");
+        assert!(!reset, "reset 后的正常追加必须 reset=false");
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![7]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d"]
+        );
+        assert_eq!(next_seq, 8);
+        let (after_prev, _) = service
+            .log_snapshot("task-log-cap", Some(6))
+            .expect("任务存在");
+        assert_eq!(
+            after_prev, entries,
+            "后续增量按 after_seq=6 精确返回新条目（不重复旧条目）"
+        );
+        let (all, _) = service
+            .log_snapshot("task-log-cap", None)
+            .expect("任务存在");
+        assert_eq!(
+            all.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![5, 6, 7],
+            "缓存按上限裁剪旧条目"
+        );
+
+        // 超限的增量事件（4 条 > cap 3）：发送前裁到最后 3 条（seq 8,9,10），不超上限。
+        let incoming: Vec<LogEntry> = ["e1", "e2", "e3", "e4"]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| log_entry(index as u64 + 1, text))
+            .collect();
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: incoming,
+            version: 5,
+            structure_version: 2,
+            reset: false,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) =
+            wait_task_log_event(&events, Duration::from_secs(1)).expect("超限增量 TaskLog 事件");
+        assert!(!reset);
+        assert_eq!(entries.len(), 3, "增量事件也必须在发送前应用 log_keep 裁剪");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e2", "e3", "e4"]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![8, 9, 10]
+        );
+        assert_eq!(next_seq, 11);
+
+        // 结构版本变化但引擎未带 reset 标记：等价地按 reset=true 发布全量替换。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: task_id.clone(),
+            entries: vec![log_entry(1, "z")],
+            version: 6,
+            structure_version: 3,
+            reset: false,
+            latest_progress: None,
+        });
+        let (entries, next_seq, reset) = wait_task_log_event(&events, Duration::from_secs(1))
+            .expect("结构版本变化 TaskLog 事件");
+        assert!(reset, "结构版本变化（缓存重建）必须标记 reset");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "z");
+        assert_eq!(entries[0].seq, 11);
+        assert_eq!(next_seq, 12);
+        let (all, _) = service
+            .log_snapshot("task-log-cap", None)
+            .expect("任务存在");
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z"]
+        );
+        service.shutdown_workers();
+    }
+
+    /// `TaskProgress` 派生事件的状态/已用时间取当前共享快照（而非滞后的摘要缓存）；
+    /// 共享快照缺失（合成事件）时回退已应用摘要缓存。
+    #[test]
+    fn task_progress_event_uses_current_shared_snapshot_state_and_elapsed() {
+        let (service, bus) = bare_service();
+        let events = bus.subscribe();
+        let task_id = TaskId::from_string("task-progress-current");
+        let pending = summary_for_id(task_id.as_str(), TaskState::Pending);
+        service.apply_event(&QueueEvent::Snapshot(vec![pending]));
+        let _ = collect_bus_until(&events, Duration::from_millis(80), |_| false);
+
+        // 模拟运行时事件泵：共享快照已用最新 Snapshot 更新为 Running/已用 6500ms，
+        // 而本服务的摘要缓存仍是旧 Pending（进度事件先于同批 Snapshot 被应用）。
+        let mut running = summary_for_id(task_id.as_str(), TaskState::Running);
+        running.elapsed = Duration::from_millis(6500);
+        *service
+            .queue
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::from(vec![running]);
+
+        service.apply_event(&QueueEvent::TaskProgress {
+            id: task_id.clone(),
+            progress: Box::new(Progress {
+                percent: 0.6,
+                speed_text: "2.0x".to_owned(),
+                ..Progress::default()
+            }),
+        });
+        let view = collect_bus_until(&events, Duration::from_secs(1), |event| {
+            matches!(event, ServiceEvent::TaskProgress(_))
+        })
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::TaskProgress(view) => Some(view),
+            _ => None,
+        })
+        .expect("应发布 TaskProgress");
+        assert_eq!(view.task_id, task_id.as_str());
+        assert_eq!(
+            view.state,
+            TaskState::Running,
+            "进度事件状态必须取当前共享快照（不是滞后摘要缓存）"
+        );
+        assert_eq!(view.elapsed_ms, 6500, "已用时间必须取当前共享快照");
+        assert_eq!(view.progress.percent, 0.6);
+
+        // 共享快照缺失时回退已应用的摘要缓存（合成事件测试路径）。
+        *service
+            .queue
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::from(Vec::new());
+        let mut paused = summary_for_id(task_id.as_str(), TaskState::Paused);
+        paused.elapsed = Duration::from_millis(3000);
+        service.apply_event(&QueueEvent::Snapshot(vec![paused]));
+        service.apply_event(&QueueEvent::TaskProgress {
+            id: task_id,
+            progress: Box::new(Progress {
+                percent: 0.6,
+                ..Progress::default()
+            }),
+        });
+        let view = collect_bus_until(&events, Duration::from_secs(1), |event| {
+            matches!(event, ServiceEvent::TaskProgress(_))
+        })
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::TaskProgress(view) => Some(view),
+            _ => None,
+        })
+        .expect("应发布 TaskProgress");
+        assert_eq!(
+            view.state,
+            TaskState::Paused,
+            "共享快照缺失时回退已应用摘要"
+        );
+        assert_eq!(view.elapsed_ms, 3000);
+        service.shutdown_workers();
+    }
+
+    /// `request_log` 幂等；`close_log_task` 移除请求缓存（请求集合/性能缓存/视图日志），
+    /// 日志条目缓存保留供 `log_snapshot` 重同步（保持旧桥语义）。
+    #[test]
+    fn request_log_is_idempotent_and_close_removes_cache() {
+        let (service, _events) = bare_service();
+        let summary = summary_for_id("task-log-req", TaskState::Running);
+        service.apply_event(&QueueEvent::Snapshot(vec![summary]));
+        service.request_log("task-log-req");
+        service.request_log("task-log-req");
+        {
+            let state = service.lock_state();
+            assert_eq!(
+                state.requested_logs.iter().cloned().collect::<Vec<_>>(),
+                vec!["task-log-req".to_owned()],
+                "重复请求幂等（集合不重复）"
+            );
+        }
+        let view = service.snapshot();
+        assert!(view.logs.contains_key("task-log-req"));
+        let _ = view.log.expect("兼容单日志字段");
+        // 请求后缓存已有日志条目；关闭只移除请求缓存，不删条目（供 after_seq 重同步）。
+        service.apply_event(&QueueEvent::TaskLog {
+            id: TaskId::from_string("task-log-req"),
+            entries: vec![log_entry(1, "保留条目")],
+            version: 1,
+            structure_version: 1,
+            reset: false,
+            latest_progress: None,
+        });
+        service.close_log_task("task-log-req");
+        let view = service.snapshot();
+        assert!(
+            !view.logs.contains_key("task-log-req"),
+            "关闭后不再把该任务日志放入视图缓存"
+        );
+        assert!(view.log.is_none());
+        {
+            let state = service.lock_state();
+            assert!(state.requested_logs.is_empty(), "请求集合已移除");
+            assert!(
+                !state.last_performance.contains_key("task-log-req"),
+                "性能缓存已移除"
+            );
+        }
+        let (entries, next_seq) = service
+            .log_snapshot("task-log-req", None)
+            .expect("日志条目缓存保留供重同步");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "保留条目");
+        assert_eq!(next_seq, 2);
+        // 关闭全部：逐项清空请求集合与性能缓存。
+        service.request_log("task-log-req");
+        service.request_log("task-other");
+        service.close_logs();
+        let state = service.lock_state();
+        assert!(state.requested_logs.is_empty());
+        assert!(state.last_performance.is_empty());
+        service.shutdown_workers();
+    }
+
+    /// 共享事件总线向全部订阅者（app 适配线程 + Web hub）交付同一事件。
+    #[test]
+    fn service_event_bus_delivers_to_multiple_subscribers() {
+        let (service, bus) = bare_service();
+        let first = bus.subscribe();
+        let second = bus.subscribe();
+        assert_eq!(bus.subscriber_count(), 2);
+
+        service.notice(NoticeLevel::Warning, "多订阅者通知");
+        for receiver in [&first, &second] {
+            match receiver.recv_timeout(Duration::from_secs(1)) {
+                Ok(ServiceEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                    key: None,
+                }) => assert_eq!(text, "多订阅者通知"),
+                other => panic!("两个订阅者都应收到通知：{other:?}"),
+            }
+        }
+
+        // 批量结果同样送给全部订阅者（无效预设 → Batch Failed）。
+        let request_id = service.add_preset_files(Vec::new(), None);
+        for receiver in [&first, &second] {
+            match receiver.recv_timeout(Duration::from_secs(1)) {
+                Ok(ServiceEvent::Batch(outcome)) => {
+                    assert_eq!(outcome.request_id, request_id);
+                    assert!(matches!(outcome.kind, BatchOutcomeKind::Failed { .. }));
+                }
+                other => panic!("两个订阅者都应收到 Batch：{other:?}"),
+            }
+        }
+        service.shutdown_workers();
+    }
+
+    /// `apply_service_event` 只消费 `ServiceEvent::Queue`（供 app 适配线程/Web 事件泵共用），
+    /// 派生事件返回 `false` 且不改变队列视图。
+    #[test]
+    fn apply_service_event_consumes_only_queue_events() {
+        let (service, _bus) = bare_service();
+        assert!(
+            !service.apply_service_event(&ServiceEvent::Notice {
+                level: NoticeLevel::Info,
+                text: "派生通知".to_owned(),
+                key: None,
+            }),
+            "非队列事件不进入视图缓存"
+        );
+        assert!(
+            service.apply_service_event(&ServiceEvent::Queue(QueueEvent::Snapshot(vec![
+                summary_for_id("task-svc", TaskState::Pending)
+            ])))
+        );
+        assert!(
+            service
+                .snapshot()
+                .tasks
+                .iter()
+                .any(|task| task.id == "task-svc"),
+            "Queue(Snapshot) 应更新队列视图"
+        );
+        assert!(service.apply_service_event(&ServiceEvent::Queue(QueueEvent::QueueChanged)));
+        service.shutdown_workers();
+    }
+
+    /// 队列服务派生事件契约：Snapshot 变化 → `TaskUpdated`（含 TaskDto）；进度事件 →
+    /// `TaskProgress`；新失败 → `TaskFailed`（DTO 含退出码/关键日志/建议，同一失败不重复）；
+    /// 通知 → `Notice`。
+    #[test]
+    fn queue_service_publishes_task_updated_progress_failed_and_notice_events() {
+        let (service, bus) = bare_service();
+        let events = bus.subscribe();
+
+        let running = summary_for_id("task-events", TaskState::Running);
+        service.apply_event(&QueueEvent::Snapshot(vec![running]));
+        let updated = collect_bus_until(
+            &events,
+            Duration::from_secs(1),
+            |event| matches!(event, ServiceEvent::TaskUpdated(view) if view.id == "task-events"),
+        )
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::TaskUpdated(view) => Some(view),
+            _ => None,
+        })
+        .expect("Snapshot 变化任务应发布 TaskUpdated");
+        assert_eq!(updated.id, "task-events");
+        assert_eq!(updated.state, TaskState::Running);
+        assert_eq!(updated.dto.id, "task-events");
+        assert_eq!(updated.dto.state, "running");
+
+        let progress = Progress {
+            percent: 0.25,
+            speed_text: "1.5x".to_owned(),
+            ..Progress::default()
+        };
+        service.apply_event(&QueueEvent::TaskProgress {
+            id: TaskId::from_string("task-events"),
+            progress: Box::new(progress.clone()),
+        });
+        let progress_event = collect_bus_until(&events, Duration::from_secs(1), |event| {
+            matches!(event, ServiceEvent::TaskProgress(_))
+        })
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::TaskProgress(view) => Some(view),
+            _ => None,
+        })
+        .expect("TaskProgress 事件应发布派生 TaskProgress");
+        assert_eq!(progress_event.task_id, "task-events");
+        assert_eq!(progress_event.state, TaskState::Running);
+        assert_eq!(progress_event.progress, progress);
+        assert_eq!(progress_event.elapsed_ms, 0);
+
+        let mut failed = summary_for_id("task-failed", TaskState::Error);
+        failed.failure = Some(TaskFailureSummary::StageExit {
+            exit_code: Some(1),
+            advice: "检查编码参数".to_owned(),
+            key_log: Some("Error while decoding".to_owned()),
+            stage_display: "编码".to_owned(),
+            is_probe: false,
+        });
+        service.apply_event(&QueueEvent::Snapshot(vec![failed.clone()]));
+        let batch = collect_bus_until(&events, Duration::from_secs(1), |event| {
+            matches!(event, ServiceEvent::TaskFailed(_))
+        });
+        let mut saw_updated = false;
+        let mut failure_dto = None;
+        for event in batch {
+            match event {
+                ServiceEvent::TaskUpdated(view) => {
+                    assert_eq!(view.id, "task-failed");
+                    assert_eq!(view.state, TaskState::Error);
+                    saw_updated = true;
+                }
+                ServiceEvent::TaskFailed(dto) => failure_dto = Some(dto),
+                _ => {}
+            }
+        }
+        assert!(saw_updated, "失败任务也应先发布 TaskUpdated");
+        let dto = failure_dto.expect("Error + failure 应发布 TaskFailed");
+        assert_eq!(dto.id, "task-failed");
+        assert_eq!(dto.title, "编码失败（退出码 1）");
+        assert_eq!(dto.exit_code, Some(1));
+        assert_eq!(dto.key_log.as_deref(), Some("Error while decoding"));
+        assert_eq!(dto.suggestions, vec!["检查编码参数".to_owned()]);
+        assert_eq!(dto.suppress_key, None);
+
+        // 同一失败不重复发布（快照未变化时无 TaskUpdated/TaskFailed）。
+        service.apply_event(&QueueEvent::Snapshot(vec![failed]));
+        let repeated = collect_bus_until(&events, Duration::from_millis(120), |_| false);
+        assert!(
+            repeated.is_empty(),
+            "同一快照/同一失败不得重复发布派生事件：{repeated:?}"
+        );
+
+        service.notice(NoticeLevel::Info, "派生通知");
+        let notice = collect_bus_until(&events, Duration::from_secs(1), |event| {
+            matches!(event, ServiceEvent::Notice { .. })
+        })
+        .into_iter()
+        .find_map(|event| match event {
+            ServiceEvent::Notice { level, text, key } => Some((level, text, key)),
+            _ => None,
+        })
+        .expect("notice 应发布 Notice");
+        assert_eq!(notice, (NoticeLevel::Info, "派生通知".to_owned(), None));
+        service.shutdown_workers();
+    }
+
+    /// 任务 DTO 映射：列表 `TaskDto` 不含 preset；详情 `TaskDetailDto` 含预设全文与步骤。
+    #[test]
+    fn task_dto_mapping_excludes_preset_and_detail_includes_preset() {
+        let mut preset = PresetV6::default();
+        preset.output_container = "mkv".to_owned();
+        preset.preset_note = "详情专用备注".to_owned();
+        let mut summary = summary_for(TaskState::Running);
+        summary.name = "映射任务".to_owned();
+        summary.preset = Some(Arc::new(preset.clone()));
+        summary.step_commands = vec!["ffmpeg -i in.mp4 out.mkv".to_owned()];
+        summary.current_step = 0;
+        summary.step_count = 1;
+        summary.step_display = "编码".to_owned();
+        summary.step_state = StepState::Running;
+
+        let dto = task_dto(&summary);
+        assert_eq!(dto.id, "task-1");
+        let value = serde_json::to_value(&dto).expect("序列化 TaskDto");
+        assert!(
+            value.get("preset").is_none(),
+            "列表 TaskDto 不得包含 preset 字段"
+        );
+        assert_eq!(value["state"], "running");
+
+        let detail = task_detail_dto(&summary);
+        assert_eq!(detail.task, dto, "详情内任务项与列表 DTO 一致");
+        assert_eq!(
+            detail.preset.as_ref(),
+            Some(&preset),
+            "详情必须包含预设全文"
+        );
+        assert_eq!(detail.steps.len(), 1);
+        assert_eq!(detail.steps[0].index, 0);
+        assert_eq!(detail.steps[0].display, "编码");
+        assert_eq!(detail.steps[0].state, "running");
+        assert_eq!(detail.steps[0].command, "ffmpeg -i in.mp4 out.mkv");
+        let value = serde_json::to_value(&detail).expect("序列化 TaskDetailDto");
+        assert_eq!(value["preset"]["输出容器"], "mkv");
+        assert_eq!(value["preset"]["预设备注"], "详情专用备注");
+        assert!(value["task"].get("preset").is_none());
+        assert_eq!(value["steps"][0]["command"], "ffmpeg -i in.mp4 out.mkv");
+
+        // 命令行任务（无预设）：详情 preset 省略，列表字段保持不变。
+        let mut command = summary_for(TaskState::Pending);
+        command.command_line_args = Some(vec!["-version".to_owned()]);
+        let detail = task_detail_dto(&command);
+        assert!(detail.preset.is_none());
+        assert!(detail.steps.is_empty());
+        let value = serde_json::to_value(&detail).expect("序列化 TaskDetailDto");
+        assert!(value.get("preset").is_none(), "无预设时详情省略 preset");
     }
 }

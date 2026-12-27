@@ -57,19 +57,30 @@ impl WindowLayout {
 }
 
 /// 读取整个布局对象；文件缺失/损坏/非对象时返回 `None`（调用方按默认值处理）。
+///
+/// 浏览器端不读写本机布局文件（布局/列宽不跨刷新持久化，仅 egui 内存 + localStorage）。
 #[must_use]
 pub fn load_raw(root: &Path) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(layout_path(root)).ok()?;
-    match serde_json::from_str::<Value>(&text).ok()? {
-        Value::Object(map) => Some(map),
-        _ => None,
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = root;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let text = std::fs::read_to_string(layout_path(root)).ok()?;
+        match serde_json::from_str::<Value>(&text).ok()? {
+            Value::Object(map) => Some(map),
+            _ => None,
+        }
     }
 }
 
-/// 为合并写入读取已有布局对象。
+/// 为合并写入读取已有布局对象（仅桌面持久化）。
 ///
 /// 只有文件不存在才视为空布局（随后原子创建新文件）；文件存在但不可读、JSON 损坏或
 /// 根值不是对象时返回错误，调用方不得用新内容覆盖原文件。其它读取错误原样返回。
+#[cfg(not(target_arch = "wasm32"))]
 fn load_for_update(root: &Path) -> std::io::Result<Option<Map<String, Value>>> {
     let path = layout_path(root);
     let text = match std::fs::read_to_string(&path) {
@@ -96,9 +107,17 @@ fn load_for_update(root: &Path) -> std::io::Result<Option<Map<String, Value>>> {
 /// 不改动原文件。目录不可写/磁盘满等写入失败也返回错误，由调用方决定是否提示；
 /// 本函数不 panic。
 pub fn save_raw(root: &Path, key: &str, value: Value) -> std::io::Result<()> {
-    let mut map = load_for_update(root)?.unwrap_or_default();
-    map.insert(key.to_owned(), value);
-    write_object(root, &map)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (root, key, value);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut map = load_for_update(root)?.unwrap_or_default();
+        map.insert(key.to_owned(), value);
+        write_object(root, &map)
+    }
 }
 
 /// 读取窗口几何；文件缺失、字段缺失或数值不可用时返回 `None`。
@@ -127,25 +146,34 @@ pub fn load(root: &Path) -> Option<WindowLayout> {
 /// 返回错误并保留原文件，只有文件不存在才创建新布局。`pos` 为 `None`（Wayland 等拿不到
 /// 外框位置）时只更新尺寸，不改写已有 `window_x/y` 及其单位标记。
 pub fn save_window(root: &Path, size: (f32, f32), pos: Option<(f32, f32)>) -> std::io::Result<()> {
-    let (w, h) = size;
-    if !w.is_finite() || !h.is_finite() || w < MIN_WINDOW_W || h < MIN_WINDOW_H {
-        return Ok(());
-    }
-    let mut map = load_for_update(root)?.unwrap_or_default();
-    map.insert("window_w".to_owned(), Value::from(f64::from(w)));
-    map.insert("window_h".to_owned(), Value::from(f64::from(h)));
-    if let Some((x, y)) = pos
-        && x.is_finite()
-        && y.is_finite()
+    #[cfg(target_arch = "wasm32")]
     {
-        map.insert("window_x".to_owned(), Value::from(f64::from(x)));
-        map.insert("window_y".to_owned(), Value::from(f64::from(y)));
-        map.insert(POS_UNIT_KEY.to_owned(), Value::from(POS_UNIT_PHYSICAL));
+        let _ = (root, size, pos);
+        Ok(())
     }
-    write_object(root, &map)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (w, h) = size;
+        if !w.is_finite() || !h.is_finite() || w < MIN_WINDOW_W || h < MIN_WINDOW_H {
+            return Ok(());
+        }
+        let mut map = load_for_update(root)?.unwrap_or_default();
+        map.insert("window_w".to_owned(), Value::from(f64::from(w)));
+        map.insert("window_h".to_owned(), Value::from(f64::from(h)));
+        if let Some((x, y)) = pos
+            && x.is_finite()
+            && y.is_finite()
+        {
+            map.insert("window_x".to_owned(), Value::from(f64::from(x)));
+            map.insert("window_y".to_owned(), Value::from(f64::from(y)));
+            map.insert(POS_UNIT_KEY.to_owned(), Value::from(POS_UNIT_PHYSICAL));
+        }
+        write_object(root, &map)
+    }
 }
 
-/// 原子写布局对象：先写 `ui-layout.json.tmp` 再改名替换，避免半截 JSON。
+/// 原子写布局对象：先写 `ui-layout.json.tmp` 再改名替换，避免半截 JSON（仅桌面持久化）。
+#[cfg(not(target_arch = "wasm32"))]
 fn write_object(root: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
     let path = layout_path(root);
     if let Some(parent) = path.parent() {

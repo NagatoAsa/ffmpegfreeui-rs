@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePrecision, BitrateView};
 
-use crate::pages::tools::{host, nice_bounds, status_line, take_dropped_paths};
+use crate::pages::tools::{
+    action_disabled_reason, host, nice_bounds, record_action_anchor, record_anchor, status_line,
+    take_dropped_paths,
+};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -286,6 +289,8 @@ pub struct BitratePageState {
     pub chart_zoom: f32,
     /// 图表横向偏移比例（0=从 0 开始）。
     pub chart_offset: f32,
+    /// Web 端远程文件选择器（`FilePicker`；原生不使用）。
+    pub web_picker: Option<crate::file_picker::FilePicker>,
 }
 
 impl Default for BitratePageState {
@@ -298,6 +303,7 @@ impl Default for BitratePageState {
             status: String::new(),
             chart_zoom: 1.0,
             chart_offset: 0.0,
+            web_picker: None,
         }
     }
 }
@@ -531,8 +537,10 @@ fn labeled_enum_combo<T: Copy + PartialEq>(
 
 /// 渲染比特率页（3FUI 6.6.8 `Form_v6_集成工具_比特率可视化` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
-    let _ = app;
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
 
     // 拖放文件/目录（Wayland 部分合成器不提供跨应用拖放，可用路径框）。
     let dropped = take_dropped_paths(ui);
@@ -551,12 +559,27 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
 
     // 3FUI `Panel1` 工具栏：添加文件 100 / 上移 60 / 下移 60 / 移除选中 100 / 移除全部 100。
     super::tool_row(ui, |ui| {
-        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .set_title("添加媒体文件")
-                .add_filter("所有文件", &["*"])
-                .pick_files()
-        {
+        let add_files_button =
+            super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0);
+        record_anchor(add_files_button.rect, "tools.bitrate.add_files");
+        let add_files_clicked = add_files_button.clicked();
+        #[cfg(target_arch = "wasm32")]
+        if add_files_clicked {
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFiles,
+            );
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-bitrate-add-files"),
+            crate::native_picker::FallbackPickKind::Files,
+            "添加媒体文件",
+            &[("所有文件", &["*"])],
+            None,
+            None,
+            add_files_clicked,
+        ) {
             page.add_files(paths);
         }
         if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
@@ -575,7 +598,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
                 state.clear_results();
             }
         }
-        super::inline_note(ui, "操作同理，双击使用可视化选择器");
+        super::inline_note(ui, crate::components::notice::VISUAL_SELECTOR_HINT);
     });
 
     // 3FUI `UltraDetailListView1`：灰圆角壳、36px 紧表头、末列贴右；空态保留完整灰壳。
@@ -710,32 +733,42 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.set_min_height(42.0);
         if running {
-            if super::tone_button(ui, "停止分析", widgets::ButtonTone::Danger, 100.0).clicked()
-            {
+            let stop_button =
+                super::tone_button(ui, "停止分析", widgets::ButtonTone::Danger, 100.0);
+            record_anchor(stop_button.rect, "tools.bitrate.stop");
+            if stop_button.clicked() {
                 if let Some(host) = host() {
                     host.cancel_bitrate_run();
                 }
                 page.status = "已请求停止分析".to_owned();
             }
-        } else if super::tone_button(ui, "开始分析", widgets::ButtonTone::Positive, 100.0).clicked()
-        {
-            let requests = page.requests();
-            if requests.is_empty() {
-                page.status = "请先添加媒体文件".to_owned();
-            } else if let Err(error) = validate_view(page.precision, page.view) {
-                page.status = error;
-            } else {
-                match host() {
-                    Some(host) => {
-                        page.chart_zoom = 1.0;
-                        page.chart_offset = 0.0;
-                        match host.start_bitrate_run(requests, page.precision, page.view) {
-                            Ok(()) => page.status = "开始分析".to_owned(),
-                            Err(error) => page.status = format!("无法开始分析：{error}"),
+        } else {
+            let start_button = ui
+                .add_enabled_ui(!web_blocked, |ui| {
+                    super::tone_button(ui, "开始分析", widgets::ButtonTone::Positive, 100.0)
+                })
+                .inner
+                .on_disabled_hover_text(web_reason.as_str());
+            record_action_anchor(start_button.rect, "tools.bitrate.start", !web_blocked);
+            if start_button.clicked() && !web_blocked {
+                let requests = page.requests();
+                if requests.is_empty() {
+                    page.status = "请先添加媒体文件".to_owned();
+                } else if let Err(error) = validate_view(page.precision, page.view) {
+                    page.status = error;
+                } else {
+                    match host() {
+                        Some(host) => {
+                            page.chart_zoom = 1.0;
+                            page.chart_offset = 0.0;
+                            match host.start_bitrate_run(requests, page.precision, page.view) {
+                                Ok(()) => page.status = "开始分析".to_owned(),
+                                Err(error) => page.status = format!("无法开始分析：{error}"),
+                            }
                         }
-                    }
-                    _ => {
-                        page.status = "工具运行器不可用，无法运行 ffprobe 包分析".to_owned();
+                        _ => {
+                            page.status = "工具运行器不可用，无法运行 ffprobe 包分析".to_owned();
+                        }
                     }
                 }
             }
@@ -802,6 +835,14 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut BitratePageState) {
         .unwrap_or_default();
     // 原版空数据也始终显示完整空坐标图；已有数据复用同一版式叠加折线。
     bitrate_chart(ui, page, &analyses, theme);
+
+    // Web: drive the remote file picker (FilePicker) and add picked files.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(outcome) =
+        crate::pages::tools::show_remote_picker(&mut page.web_picker, ui.ctx(), &theme)
+    {
+        page.add_files(outcome.paths);
+    }
 }
 
 /// 多文件叠加折线图：x=帧序号（每帧）或时间戳；y=区间总码量（每秒时显示码率）。

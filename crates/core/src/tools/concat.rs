@@ -102,11 +102,11 @@ pub fn new_concat_manifest_path(data_dir: &Path, id: impl Into<String>) -> PathB
 pub fn new_manifest_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let nanos = crate::time::SystemTime::now()
+        .duration_since(crate::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(counter);
-    let pid = u64::from(std::process::id());
+    let pid = u64::from(crate::runtime::process_id());
     format!(
         "{:016x}{:08x}{:08x}",
         nanos,
@@ -416,7 +416,7 @@ mod tests {
     fn concat_validation_matches_3fui_messages() {
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-concat-validate-{}",
-            std::process::id()
+            crate::runtime::process_id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let first = dir.join("a.mkv");

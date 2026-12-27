@@ -21,7 +21,12 @@ use ffmpegfreeui_rs_core::tools::extract::{
     validate_extract,
 };
 
-use crate::pages::tools::{host, status_line, take_dropped_paths};
+#[cfg(target_arch = "wasm32")]
+use crate::pages::tools::{ServerToolRequest, submit_server_tool};
+use crate::pages::tools::{
+    action_disabled_reason, host, is_probe_pending, record_action_anchor, record_anchor,
+    status_line, take_dropped_paths,
+};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -177,6 +182,21 @@ pub struct ExtractPageState {
     pub status: String,
     /// 错误/警告。
     pub warnings: Vec<String>,
+    /// Web 端远程文件选择器（`FilePicker`；原生不使用）。
+    pub web_picker: Option<crate::file_picker::FilePicker>,
+    /// Web 端选择器目标（打开源文件/选择输出目录）。
+    pub web_picker_target: Option<ExtractPickerTarget>,
+    /// Web 端源文件探测正在等待异步探测结果（下一帧重试）。
+    pub web_probing: bool,
+}
+
+/// Web 端抽流页文件选择器目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractPickerTarget {
+    /// 选择源媒体文件（媒体根单选）。
+    OpenSource,
+    /// 选择输出目录（媒体根文件夹）。
+    OutputDir,
 }
 
 /// 由媒体信息 + 源文件生成抽流展示行（按流顺序）。
@@ -224,9 +244,22 @@ pub fn output_path_for(output_dir: &str, source: &str, row: &ExtractStreamRow) -
     }
 }
 
+/// 输出路径是否已被占用：桌面探测本机文件；浏览器端不访问本机 FS（由服务端校验/覆盖）。
+fn output_exists(path: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        path.exists()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// 3FUI `获取唯一输出路径`：文件已存在或本轮已占用时追加 `_1`、`_2`…
 pub fn unique_output_path(path: &Path, used: &mut HashSet<PathBuf>) -> PathBuf {
-    if !path.exists() && !used.contains(path) {
+    if !output_exists(path) && !used.contains(path) {
         used.insert(path.to_path_buf());
         return path.to_path_buf();
     }
@@ -241,7 +274,7 @@ pub fn unique_output_path(path: &Path, used: &mut HashSet<PathBuf>) -> PathBuf {
     let mut counter = 1;
     loop {
         let candidate = path.with_file_name(format!("{stem}_{counter}{extension}"));
-        if !candidate.exists() && !used.contains(&candidate) {
+        if !output_exists(&candidate) && !used.contains(&candidate) {
             used.insert(candidate.clone());
             return candidate;
         }
@@ -251,8 +284,15 @@ pub fn unique_output_path(path: &Path, used: &mut HashSet<PathBuf>) -> PathBuf {
 
 /// 渲染抽流页（3FUI 6.6.8 `Form_v6_集成工具_抽流` 结构）。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
-    let _ = app;
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
+
+    // Web: source probe waiting on the async probe cache -> retry each frame.
+    if page.web_probing && !page.source.trim().is_empty() {
+        probe_source(page);
+    }
 
     let run_state = host().and_then(|host| host.extract_run_state());
     let snapshot = run_state.as_ref().map(|state| state.snapshot());
@@ -264,6 +304,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
         page.source = path.to_string_lossy().into_owned();
         probe_source(page);
     }
+    let mut extract_clicked = false;
 
     // 标题与说明同一行（原版单个 HtmlColorLabel）。
     super::page_title(
@@ -278,12 +319,32 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.set_min_height(42.0);
         let toolbar_width = ui.available_width();
-        if super::tone_button(ui, "打开文件", widgets::ButtonTone::Positive, 100.0).clicked()
-            && !running
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择要抽流的媒体文件")
-                .add_filter("所有文件", &["*"])
-                .pick_file()
+        let open_button = ui
+            .add_enabled_ui(!web_blocked, |ui| {
+                super::tone_button(ui, "打开文件", widgets::ButtonTone::Positive, 100.0)
+            })
+            .inner
+            .on_disabled_hover_text(web_reason.as_str());
+        record_action_anchor(open_button.rect, "tools.extract.open", !web_blocked);
+        let open_clicked = open_button.clicked() && !running;
+        #[cfg(target_arch = "wasm32")]
+        if open_clicked {
+            page.web_picker_target = Some(ExtractPickerTarget::OpenSource);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFiles,
+            );
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-extract-open"),
+            crate::native_picker::FallbackPickKind::File,
+            "选择要抽流的媒体文件",
+            &[("所有文件", &["*"])],
+            None,
+            None,
+            open_clicked,
+        ) && let Some(path) = paths.into_iter().next()
         {
             page.source = path.to_string_lossy().into_owned();
             probe_source(page);
@@ -293,19 +354,29 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
                 .as_ref()
                 .map(|snapshot| snapshot.percent)
                 .unwrap_or(0.0);
-            if widgets::danger_button(ui, &format!("{percent:.1}%")).clicked() {
+            let stop_button = widgets::danger_button(ui, &format!("{percent:.1}%"));
+            record_anchor(stop_button.rect, "tools.extract.stop");
+            if stop_button.clicked() {
                 if let Some(host) = host() {
                     host.cancel_extract();
                 }
                 page.status = "已请求取消".to_owned();
             }
-        } else if super::tone_button(ui, "提取所选", widgets::ButtonTone::Positive, 100.0).clicked()
-        {
-            extract_selected(page, &run_state, ui, theme);
+        } else {
+            let extract_button = ui
+                .add_enabled_ui(!web_blocked, |ui| {
+                    super::tone_button(ui, "提取所选", widgets::ButtonTone::Positive, 100.0)
+                })
+                .inner
+                .on_disabled_hover_text(web_reason.as_str());
+            record_action_anchor(extract_button.rect, "tools.extract.start", !web_blocked);
+            if extract_button.clicked() && !web_blocked {
+                extract_clicked = true;
+            }
         }
-        if super::tone_button(ui, "清除页面", widgets::ButtonTone::Neutral, 100.0).clicked()
-            && !running
-        {
+        let clear_button = super::tone_button(ui, "清除页面", widgets::ButtonTone::Neutral, 100.0);
+        record_anchor(clear_button.rect, "tools.extract.clear");
+        if clear_button.clicked() && !running {
             clear_page(page);
         }
         // 3FUI `MCB_输出位置`（可编辑下拉：输出到原目录 / 浏览 ...）。
@@ -321,21 +392,42 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
             combo_width,
             "输出到原目录",
         );
+        record_anchor(response.response.rect, "tools.extract.output");
+        let browse_output = response.changed && output == "浏览 ...";
+        #[cfg(target_arch = "wasm32")]
+        if browse_output {
+            page.web_picker_target = Some(ExtractPickerTarget::OutputDir);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFolder,
+            );
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-extract-output-dir"),
+            crate::native_picker::FallbackPickKind::Folder,
+            "选择抽流输出目录",
+            &[],
+            None,
+            None,
+            browse_output,
+        ) && let Some(path) = paths.into_iter().next()
+        {
+            page.output_dir = path.to_string_lossy().into_owned();
+        }
         if response.changed {
             if output == "输出到原目录" {
                 page.output_dir.clear();
             } else if output == "浏览 ..." {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择抽流输出目录")
-                    .pick_folder()
-                {
-                    page.output_dir = path.to_string_lossy().into_owned();
-                }
+                // 浏览由统一选择器入口处理。
             } else {
                 page.output_dir = output;
             }
         }
     });
+
+    // 统一选择器入口：每帧调用（按钮触发/内置保存选择器确认续跑）。
+    extract_selected(page, &run_state, ui, theme, extract_clicked);
 
     // 3FUI `UltraDetailListView1`：隐藏表头、单列铺满；空态也保留整块灰圆角面板。
     let list_width = ui.available_width();
@@ -370,6 +462,10 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
                                 let response = ui.add_enabled_ui(!running, |ui| {
                                     widgets::list_checkbox(ui, "", &mut checked)
                                 });
+                                record_anchor(
+                                    response.inner.rect,
+                                    &format!("tools.extract.row.{}", row.index),
+                                );
                                 if response.inner.changed() {
                                     if checked {
                                         page.selected.insert(row.index);
@@ -424,6 +520,28 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut ExtractPageState) {
     for warning in &page.warnings {
         widgets::wrapped_label(ui, warning.clone(), theme.error, theme.font_small);
     }
+
+    // Web: drive the remote file picker (FilePicker) and apply the outcome.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(outcome) =
+        crate::pages::tools::show_remote_picker(&mut page.web_picker, ui.ctx(), &theme)
+    {
+        match page.web_picker_target.take() {
+            Some(ExtractPickerTarget::OpenSource) => {
+                if let Some(path) = outcome.paths.first() {
+                    page.source = path.to_string_lossy().into_owned();
+                    page.web_probing = false;
+                    probe_source(page);
+                }
+            }
+            Some(ExtractPickerTarget::OutputDir) => {
+                if let Some(dir) = outcome.paths.first() {
+                    page.output_dir = dir.to_string_lossy().into_owned();
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 /// 估算列表下方状态/警告实际需要的高度（约56字符一行、每行24px，另留8px间距）。
@@ -463,6 +581,7 @@ fn probe_source(page: &mut ExtractPageState) {
         page.status = "请先选择媒体文件".to_owned();
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if !Path::new(&source).is_file() {
         page.status = "文件不存在".to_owned();
         return;
@@ -473,6 +592,7 @@ fn probe_source(page: &mut ExtractPageState) {
     };
     match host.probe_media(FfmpegFeature::Extract, Path::new(&source)) {
         Ok(media) => {
+            page.web_probing = false;
             page.rows = build_rows(&media, &source);
             page.selected = page
                 .rows
@@ -484,7 +604,14 @@ fn probe_source(page: &mut ExtractPageState) {
             page.warnings.clear();
             page.status = format!("已读取 {} 个流", page.rows.len());
         }
-        Err(error) => page.status = format!("读取失败：{error}"),
+        Err(error) if is_probe_pending(&error) => {
+            page.status = "正在读取媒体流…".to_owned();
+            page.web_probing = true;
+        }
+        Err(error) => {
+            page.web_probing = false;
+            page.status = format!("读取失败：{error}");
+        }
     }
 }
 
@@ -493,9 +620,15 @@ fn extract_selected(
     run_state: &Option<Arc<ExtractRunState>>,
     ui: &mut egui::Ui,
     theme: theme::Theme,
+    triggered: bool,
 ) {
+    let save_picker_key = egui::Id::unique("tools-extract-single-save");
+    if !triggered && !crate::native_picker::has_pending_picker(ui.ctx(), save_picker_key) {
+        return;
+    }
     page.warnings.clear();
     let source = page.source.trim().to_owned();
+    #[cfg(not(target_arch = "wasm32"))]
     if !Path::new(&source).is_file() {
         page.status = "请先打开存在的媒体文件".to_owned();
         return;
@@ -515,6 +648,7 @@ fn extract_selected(
         page.status = "未设置有效输出目录".to_owned();
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if !dir.is_dir() {
         page.status = "输出目录不存在".to_owned();
         return;
@@ -535,15 +669,28 @@ fn extract_selected(
     }
 
     let mut outputs: Vec<(ExtractTarget, PathBuf)> = Vec::new();
-    if targets.len() == 1 {
+    // Web: no save dialog; single selections use the 3FUI auto name in the
+    // chosen output directory (the server generates the same name).
+    #[cfg(target_arch = "wasm32")]
+    let single_save_dialog = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let single_save_dialog = targets.len() == 1;
+    if single_save_dialog {
         let (target, name) = targets.remove(0);
-        let picked = rfd::FileDialog::new()
-            .set_title("保存抽取的流")
-            .set_directory(&dir)
-            .set_file_name(&name)
-            .save_file();
-        let Some(path) = picked else {
-            page.status = "已取消".to_owned();
+        let picked = crate::native_picker::pick_paths(
+            ui.ctx(),
+            save_picker_key,
+            crate::native_picker::FallbackPickKind::Save,
+            "保存抽取的流",
+            &[],
+            Some(dir.clone()),
+            Some(&name),
+            triggered,
+        );
+        let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+            if triggered && !crate::native_picker::has_pending_picker(ui.ctx(), save_picker_key) {
+                page.status = "已取消".to_owned();
+            }
             return;
         };
         outputs.push((target, path));
@@ -573,19 +720,41 @@ fn extract_selected(
     }
 
     let Some(host) = host() else {
-        page.status = "工具运行器不可用：命令未提交".to_owned();
+        page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
         return;
     };
     if run_state.is_none() {
         page.status = "抽流运行器不可用".to_owned();
         return;
     }
-    let duration = media.duration_seconds().unwrap_or(0.0);
-    match host.start_extract(PathBuf::from(&source), commands, duration) {
-        Ok(()) => page.status = "开始提取".to_owned(),
-        Err(error) => page.status = format!("无法开始提取：{error}"),
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Web: send the structured extract request; the server validates the
+        // media root/output dir and runs the extraction.
+        let _ = &host;
+        let targets: Vec<ExtractTarget> =
+            outputs.iter().map(|(target, _)| target.clone()).collect();
+        if submit_server_tool(ServerToolRequest::Extract {
+            source: PathBuf::from(&source),
+            output_dir: page.output_dir.trim().to_owned(),
+            targets,
+        }) {
+            page.status = "开始提取".to_owned();
+        } else {
+            page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+        }
+        let _ = (commands, ui, theme);
+        return;
     }
-    let _ = (ui, theme);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let duration = media.duration_seconds().unwrap_or(0.0);
+        match host.start_extract(PathBuf::from(&source), commands, duration) {
+            Ok(()) => page.status = "开始提取".to_owned(),
+            Err(error) => page.status = format!("无法开始提取：{error}"),
+        }
+        let _ = (ui, theme);
+    }
 }
 
 #[cfg(test)]

@@ -9,12 +9,12 @@
 //! v0.11.0 起不再提供旧 v2 journal / 旧全量 JSON 兼容读取、旧 pending 缓存迁移；
 //! 引擎恢复/保存见 `engine.rs`，旧 pending 清理辅助见 `cache.rs` 与 [`journal_v3`]。
 
+use crate::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -642,7 +642,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PersistError
     let temp_path = parent.join(format!(
         "{}{}-{}",
         temp_file_prefix(&file_name),
-        std::process::id(),
+        crate::runtime::process_id(),
         TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| -> std::io::Result<()> {
@@ -746,7 +746,7 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-persist-{tag}-{}-{unique}",
-            std::process::id()
+            crate::runtime::process_id()
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
         dir
@@ -838,7 +838,7 @@ mod tests {
     #[test]
     fn process_identity_reads_self_pid() {
         let (start_ticks, boot_id) =
-            process_identity(std::process::id()).expect("Linux 下自身进程身份必须可读");
+            process_identity(crate::runtime::process_id()).expect("Linux 下自身进程身份必须可读");
         assert!(start_ticks > 0, "starttime 必须为正");
         assert!(!boot_id.is_empty(), "boot_id 必须非空");
         assert_eq!(boot_id, boot_id.trim(), "boot_id 应去除首尾空白");

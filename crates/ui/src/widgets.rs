@@ -1,4 +1,4 @@
-//! 通用表单控件与数据表格封装（`` §8.1/§8.2/§8.4）。
+//! 通用表单控件与数据表格封装。
 //!
 //! 目标：页面代码只组合这里的高层控件，不重复实现"标签 + 参数名 + 提示 + 输入/下拉/开关"
 //! 等样板布局；所有颜色/尺寸走 [`crate::theme`]，控件外观在整站保持一致。
@@ -87,7 +87,7 @@ fn theme(ui: &egui::Ui) -> Theme {
 pub fn spinner(ui: &mut egui::Ui) -> egui::Response {
     let response = ui.add(egui::Spinner::new());
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(33));
+        .request_repaint_after(crate::time::Duration::from_millis(33));
     response
 }
 
@@ -183,7 +183,73 @@ fn apply_control_visuals(ui: &mut egui::Ui, theme: &Theme) {
     widgets.open.weak_bg_fill = theme.control_surface_pressed;
 }
 
-/// 绘制 3FUI 控件表面：灰 α40（hover α60 / pressed α80）+ 可选 focus 白 α80 描边。
+/// 共享下拉/复合控件表面：控件表面 token（灰 α40/60/80）+ 控件高与内边距。
+///
+/// 原生/Web/e2e 的自定义下拉（含 e2e 选项锚点变体、前缀控件）统一调用本函数，
+/// 不再在页面内复制 `visuals_mut().widgets` 赋值。
+pub(crate) fn apply_combo_control_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    apply_control_visuals(ui, theme);
+    ui.spacing_mut().interact_size.y = theme.control_height_md;
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
+}
+
+/// 自定义下拉表面（如准备页排序框的 3FUI 64/79/94 表面）：四态填充 + 无描边 + 圆角。
+pub(crate) fn apply_combo_surface_visuals(
+    ui: &mut egui::Ui,
+    surface: ButtonSurface,
+    radius: egui::CornerRadius,
+) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = surface.inactive;
+    widgets.hovered.weak_bg_fill = surface.hovered;
+    widgets.active.weak_bg_fill = surface.pressed;
+    widgets.open.weak_bg_fill = surface.pressed;
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.bg_stroke = egui::Stroke::NONE;
+        widget.corner_radius = radius;
+    }
+}
+
+/// 文本输入控件（前缀输入框）共享视觉：水印色 + 清除全局 text override。
+pub(crate) fn apply_text_edit_visuals(ui: &mut egui::Ui, theme: &Theme) {
+    let visuals = ui.visuals_mut();
+    visuals.weak_text_color = Some(theme.watermark);
+    visuals.override_text_color = None;
+}
+
+/// 默认 `TextEdit` 的普通外观替代 frame：主题输入底色 + 圆角 + 调用方内边距，
+/// 不带 egui 聚焦时使用的 `selection.stroke` 焦点描边（用户要求聚焦不出现额外焦点框）。
+///
+/// 未自定义 frame 的裸 `TextEdit` 在聚焦时会被 egui 以 `selection.stroke`（主题 accent 蓝）
+/// 描边；本项目统一改用本 helper，保持常态外观与内边距不变、仅移除聚焦描边。
+pub(crate) fn plain_text_edit_frame(theme: &Theme, margin: egui::Margin) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme.input_bg)
+        .corner_radius(theme.corner_lg())
+        .inner_margin(margin)
+}
+
+/// 在闭包内抑制 egui 默认 `TextEdit` 聚焦描边（供 `DragValue`/`Slider` 内部
+/// 无法传入自定义 frame 的文本编辑使用）：把 `selection.stroke` 宽度置 0，颜色保留正文色
+/// 以维持文本选区文字可见；不改变控件外观/交互，仅移除聚焦时的 1px 描边。
+pub(crate) fn with_no_text_edit_focus_stroke<R>(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        ui.visuals_mut().selection.stroke = egui::Stroke::new(0.0, theme.text);
+        add(ui)
+    })
+    .inner
+}
+
+/// 绘制 3FUI 控件表面：灰 α40（hover α60 / pressed α80）；不绘制焦点描边/焦点环。
 fn paint_control_surface(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -191,17 +257,8 @@ fn paint_control_surface(
     theme: &Theme,
     hovered: bool,
     pressed: bool,
-    focused: bool,
 ) {
     painter.rect_filled(rect, radius, control_surface_color(theme, hovered, pressed));
-    if focused {
-        painter.rect_stroke(
-            rect,
-            radius,
-            egui::Stroke::new(1.0, theme.focus_border),
-            egui::StrokeKind::Inside,
-        );
-    }
 }
 
 /// 下拉弹层项视觉（背景/边框由全局 window_fill/window_stroke 提供）。
@@ -444,8 +501,8 @@ pub fn labeled_row_with_label_color<'a>(
 
 /// 单行 3FUI 表面输入框：自绘灰 α40 底板 + 无框 `TextEdit` 文本层。
 ///
-/// - 常态 220 灰 α40、hover α60、按下/聚焦 α80、无常态描边；
-/// - focus 时绘制 1px `focus_border`（深色白 α80 / 浅色蓝）；
+/// - 常态 220 灰 α40、hover α60、按下 α80、无常态描边；
+/// - 聚焦时不绘制焦点环/焦点描边（保留输入光标与文本选区；用户要求聚焦不出现额外框）；
 /// - 文本左内边距 `inset`，水印 `watermark`，正文 Silver/主题正文色。
 #[allow(clippy::too_many_arguments)]
 fn single_line_surface_input(
@@ -462,7 +519,6 @@ fn single_line_surface_input(
     let enabled = ui.is_enabled();
     let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
     let hovered = enabled && ui.rect_contains_pointer(planned);
-    let focused = enabled && ui.memory(|memory| memory.has_focus(id));
     let pressed = enabled
         && ui.input(|input| {
             input.pointer.primary_down()
@@ -474,7 +530,7 @@ fn single_line_surface_input(
     let (rect, outer_response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter().clone();
-    paint_control_surface(&painter, rect, radius, &theme, hovered, pressed, focused);
+    paint_control_surface(&painter, rect, radius, &theme, hovered, pressed);
     let text_color = if enabled {
         theme.text
     } else {
@@ -510,19 +566,10 @@ fn single_line_surface_input(
             },
         )
         .inner;
-    // 点击/键盘聚焦可能发生在本帧；在文本层之后补焦点描边，保证首帧即可见。
-    if enabled && ui.memory(|memory| memory.has_focus(id)) {
-        painter.rect_stroke(
-            rect,
-            radius,
-            egui::Stroke::new(1.0, theme.focus_border),
-            egui::StrokeKind::Inside,
-        );
-    }
     inner.union(outer_response)
 }
 
-/// 单行文本输入（3FUI：高 32、圆角 10、灰 α40 表面、无常态边框、焦点白 α80）。
+/// 单行文本输入（3FUI：高 32、圆角 10、灰 α40 表面、无常态/焦点边框）。
 pub fn text_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -572,6 +619,11 @@ pub enum PathPickMode {
 ///
 /// 用户既可以直接输入路径，也可以点按钮调用系统文件选择器；返回值在文本变化
 /// 或选择器写入路径时 `.changed` 为 true。
+/// Web：`path_field` 的跨帧远端文件/目录选择器（按控件 id 保存于 egui 临时数据）。
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+struct RemotePathPicker(Option<crate::file_picker::FilePicker>);
+
 pub fn path_field(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -582,6 +634,8 @@ pub fn path_field(
     title: &str,
 ) -> egui::Response {
     let theme = theme(ui);
+    #[cfg(feature = "e2e")]
+    let browse_anchor = format!("path_field.{id_salt:?}.browse");
     ui.push_id(id_salt, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -600,18 +654,74 @@ pub fn path_field(
             );
             let button_response = semantic_button(ui, "选择…", ButtonTone::Neutral, button_width)
                 .on_hover_text("使用系统文件选择器（仍可直接输入路径）");
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control(&browse_anchor, button_response.rect);
             let mut changed = text_response.changed();
-            if button_response.clicked() {
-                let dialog = rfd::FileDialog::new().set_title(title);
-                let picked = match mode {
-                    PathPickMode::File => dialog.pick_file(),
-                    PathPickMode::SaveFile => dialog.save_file(),
-                    PathPickMode::Folder => dialog.pick_folder(),
-                };
-                if let Some(path) = picked {
-                    *value = path.to_string_lossy().into_owned();
-                    changed = true;
+            // 统一选择器入口：桌面默认系统对话框；无头/容器或系统对话框不可用时回退内置 picker。
+            let pick_kind = match mode {
+                PathPickMode::File => crate::native_picker::FallbackPickKind::File,
+                PathPickMode::SaveFile => crate::native_picker::FallbackPickKind::Save,
+                PathPickMode::Folder => crate::native_picker::FallbackPickKind::Folder,
+            };
+            let clicked = button_response.clicked();
+            // Web：浏览器没有系统文件对话框，经共享 FilePicker 浏览服务端媒体根内
+            // 文件/目录（保存到本机不可用；仍可直接输入路径）。原生走系统对话框不变。
+            #[cfg(target_arch = "wasm32")]
+            let mut remote_path: Option<String> = None;
+            #[cfg(target_arch = "wasm32")]
+            {
+                use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
+                let picker_id = ui.make_persistent_id("remote-path-picker");
+                let pending = ui
+                    .ctx()
+                    .data_mut(|data| data.remove_temp::<RemotePathPicker>(picker_id))
+                    .and_then(|mut wrapper| wrapper.0.take());
+                if let Some(mut pending) = pending {
+                    let active_theme = crate::theme::current(ui.ctx());
+                    match pending.show(ui.ctx(), &active_theme) {
+                        FilePickerAction::Open => {
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(picker_id, RemotePathPicker(Some(pending)));
+                            });
+                        }
+                        FilePickerAction::Cancelled => {}
+                        FilePickerAction::Confirmed(outcome) => {
+                            if let Some(path) = outcome.paths.into_iter().next() {
+                                remote_path = Some(path.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
                 }
+                if clicked {
+                    let picker_mode = match mode {
+                        PathPickMode::Folder => FilePickerMode::OpenFolder,
+                        PathPickMode::File | PathPickMode::SaveFile => FilePickerMode::OpenFiles,
+                    };
+                    let picker = FilePicker::new(picker_mode, FilePicker::default_start_dir());
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(picker_id, RemotePathPicker(Some(picker)));
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
+            let picked = crate::native_picker::pick_paths(
+                ui.ctx(),
+                ui.scope_id(),
+                pick_kind,
+                title,
+                &[],
+                None,
+                None,
+                clicked,
+            );
+            if let Some(path) = picked.and_then(|paths| paths.into_iter().next()) {
+                *value = path.to_string_lossy().into_owned();
+                changed = true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(path) = remote_path {
+                *value = path;
+                changed = true;
             }
             let mut response = text_response.union(button_response);
             if changed {
@@ -663,9 +773,7 @@ pub fn combo_field(
     let response = ui
         .push_id(id_salt, |ui| {
             ui.scope(|ui| {
-                apply_control_visuals(ui, &theme);
-                ui.spacing_mut().interact_size.y = theme.control_height_md;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
+                apply_combo_control_visuals(ui, &theme);
                 let width = width.min(ui.available_width()).max(80.0);
                 egui::ComboBox::from_id_salt("field")
                     .width(width)
@@ -724,23 +832,19 @@ pub fn editable_combo(
     let radius = control_radius(&theme);
     let enabled = ui.is_enabled();
     let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
-    let focused = enabled && ui.memory(|memory| memory.has_focus(text_id));
     let hovered = enabled && ui.rect_contains_pointer(planned);
     let pressed = enabled
-        && (focused
-            || ui.input(|input| {
-                input.pointer.primary_down()
-                    && input
-                        .pointer
-                        .hover_pos()
-                        .is_some_and(|pos| planned.contains(pos))
-            }));
+        && ui.input(|input| {
+            input.pointer.primary_down()
+                && input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pos| planned.contains(pos))
+        });
     let (outer_rect, outer_response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter().clone();
-    paint_control_surface(
-        &painter, outer_rect, radius, &theme, hovered, pressed, focused,
-    );
+    paint_control_surface(&painter, outer_rect, radius, &theme, hovered, pressed);
     let text_color = if enabled {
         theme.text
     } else {
@@ -795,16 +899,8 @@ pub fn editable_combo(
             },
         )
         .inner;
-    if enabled && !focused && ui.memory(|memory| memory.has_focus(text_id)) {
-        painter.rect_stroke(
-            outer_rect,
-            radius,
-            egui::Stroke::new(1.0, theme.focus_border),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let arrow_response = arrow_response
-        .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
+    let arrow_response =
+        arrow_response.on_hover_text(crate::components::notice::CANDIDATE_LIST_HOVER_HINT);
     let mut chosen: Option<String> = None;
     egui::Popup::menu(&arrow_response)
         .id(popup_id)
@@ -1141,7 +1237,7 @@ pub fn slider_field(
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), theme.slider_height),
                 egui::Layout::left_to_right(egui::Align::Center),
-                |ui| ui.add(slider),
+                |ui| with_no_text_edit_focus_stroke(ui, &theme, |ui| ui.add(slider)),
             )
             .inner
         })
@@ -1552,14 +1648,6 @@ pub fn param_slider(
                 egui::Color32::from_white_alpha(150)
             },
         );
-        if enabled && response.has_focus() && keyboard_focus_visible(ui.ctx()) {
-            painter.rect_stroke(
-                thumb_rect.expand(2.0),
-                egui::CornerRadius::same(options.thumb_radius.saturating_add(2)),
-                egui::Stroke::new(2.0, theme.accent),
-                egui::StrokeKind::Outside,
-            );
-        }
     }
     if (*value - old_value).abs() > f64::EPSILON {
         response.mark_changed();
@@ -1750,9 +1838,10 @@ pub fn param_slider_row(
                             .speed(spec.step)
                             .fixed_decimals(spec.decimals)
                             .update_while_editing(false);
-                        changed |= ui
-                            .add_sized(egui::vec2(drag_width, theme.control_height), drag)
-                            .changed();
+                        changed |= with_no_text_edit_focus_stroke(ui, &theme, |ui| {
+                            ui.add_sized(egui::vec2(drag_width, theme.control_height), drag)
+                                .changed()
+                        });
                     });
                 });
             })
@@ -1784,21 +1873,19 @@ pub fn multiline_field(
         let width = width.min(ui.available_width()).max(48.0);
         let radius = control_radius(&theme);
         let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
-        let focused = enabled && ui.memory(|memory| memory.has_focus(id));
         let hovered = enabled && ui.rect_contains_pointer(planned);
         let pressed = enabled
-            && (focused
-                || ui.input(|input| {
-                    input.pointer.primary_down()
-                        && input
-                            .pointer
-                            .hover_pos()
-                            .is_some_and(|pos| planned.contains(pos))
-                }));
+            && ui.input(|input| {
+                input.pointer.primary_down()
+                    && input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|pos| planned.contains(pos))
+            });
         let (rect, outer_response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let painter = ui.painter().clone();
-        paint_control_surface(&painter, rect, radius, &theme, hovered, pressed, focused);
+        paint_control_surface(&painter, rect, radius, &theme, hovered, pressed);
         let text_color = if enabled {
             theme.text
         } else {
@@ -1828,14 +1915,6 @@ pub fn multiline_field(
                 },
             )
             .inner;
-        if enabled && !focused && ui.memory(|memory| memory.has_focus(id)) {
-            painter.rect_stroke(
-                rect,
-                radius,
-                egui::Stroke::new(1.0, theme.focus_border),
-                egui::StrokeKind::Inside,
-            );
-        }
         inner.union(outer_response)
     })
     .inner
@@ -1909,7 +1988,10 @@ pub fn editable_list(
                         let edit_width = (ui.available_width() - 96.0).max(80.0);
                         let response = ui.add_sized(
                             egui::vec2(edit_width, 26.0),
-                            egui::TextEdit::singleline(item).margin(egui::Margin::symmetric(6, 2)),
+                            egui::TextEdit::singleline(item).frame(plain_text_edit_frame(
+                                &theme,
+                                egui::Margin::symmetric(6, 2),
+                            )),
                         );
                         if response.gained_focus() || response.clicked() {
                             outcome.action = Some(ListAction::Select(index));
@@ -2031,109 +2113,6 @@ pub struct TableKeyboardState {
     pub pending_focus: Option<usize>,
     /// 上一帧渲染出的可见行范围（闭区间）。
     pub visible: Option<(usize, usize)>,
-}
-
-/// 最近一次改变焦点呈现方式的输入设备（只用来决定「是否画键盘焦点环」，不影响控件持有焦点）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusInputModality {
-    /// 初始值、以及最近一次是鼠标按下/触摸：不画辅助焦点环（避免点击后的蓝色辅助框）。
-    Pointer,
-    /// 最近一次是键盘按键（Tab/方向键/Enter/Space 等）：保留键盘焦点可见性。
-    Keyboard,
-}
-
-fn focus_input_modality_id() -> egui::Id {
-    egui::Id::unique("ffmpegfreeui-rs-focus-input-modality")
-}
-
-/// 当前是否应以「键盘焦点可见」方式绘制强调色焦点环。
-///
-/// egui 的 `Response::has_focus` 只表示控件持有键盘焦点，不区分焦点来自鼠标点击还是键盘。
-/// 本项目自绘的 2px 强调色焦点环因此在鼠标点击后也出现，成为用户看到的蓝色辅助框。
-/// 这里按输入事件顺序记录最近一次输入模态：
-/// - 指针按下（`PointerButton { pressed: true }`）→ `Pointer`，隐藏辅助焦点环；
-/// - 任意按键按下（`Key { pressed: true }`，含 Tab/方向键/Enter/Space）→ `Keyboard`，显示焦点环。
-///
-/// 模态保存在 Context 临时数据中（不写盘），任意控件/页面都可在同帧调用，无需额外初始化；
-/// 控件仍照常通过 `request_focus`/`has_focus` 接收键盘操作，文本输入框的编辑焦点描边、
-/// 文本选区、列表选中高亮等语义状态不受影响。
-#[must_use]
-pub fn keyboard_focus_visible(ctx: &egui::Context) -> bool {
-    // 必须读原始事件：控件（滑块/表格）会在当帧 consume_key，把事件从 `input.events`
-    // 中移除；若在控件绘制后再查 events，就会漏掉键盘输入而误判为鼠标模态。
-    let events = ctx.input(|input| input.raw.events.clone());
-    ctx.data_mut(|data| {
-        let mut modality = data
-            .get_temp::<FocusInputModality>(focus_input_modality_id())
-            .unwrap_or(FocusInputModality::Pointer);
-        for event in &events {
-            match event {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if !modifiers.ctrl
-                    && !modifiers.alt
-                    && !modifiers.command
-                    && matches!(
-                        key,
-                        egui::Key::Tab
-                            | egui::Key::ArrowLeft
-                            | egui::Key::ArrowRight
-                            | egui::Key::ArrowUp
-                            | egui::Key::ArrowDown
-                            | egui::Key::Home
-                            | egui::Key::End
-                            | egui::Key::PageUp
-                            | egui::Key::PageDown
-                            | egui::Key::Enter
-                            | egui::Key::Space
-                    ) =>
-                {
-                    modality = FocusInputModality::Keyboard;
-                }
-                egui::Event::PointerButton { pressed: true, .. } => {
-                    modality = FocusInputModality::Pointer;
-                }
-                _ => {}
-            }
-        }
-        data.insert_temp(focus_input_modality_id(), modality);
-        modality == FocusInputModality::Keyboard
-    })
-}
-
-/// 应用帧末尾给当前键盘焦点控件描边（egui 默认不绘制焦点框；本项目自绘 2px 强调色焦点环）。
-///
-/// 只对“本帧实际渲染”的焦点控件生效（`read_response` 找不到时跳过），因此滚动后不可见的
-/// 控件不会在错误位置留下焦点框。焦点环画在 Foreground 层，不参与交互、不抢焦点。
-/// 只有最近输入来自键盘时才绘制（见 [`keyboard_focus_visible`]）；鼠标点击后不出现蓝色辅助框，
-/// 键盘 Tab/方向键导航时仍完整保留可见焦点环。
-pub fn paint_keyboard_focus_ring(ctx: &egui::Context, theme: &Theme) {
-    if !keyboard_focus_visible(ctx) {
-        return;
-    }
-    let Some(id) = ctx.memory(|memory| memory.focused()) else {
-        return;
-    };
-    let Some(response) = ctx.read_response(id) else {
-        return;
-    };
-    let rect = response.rect;
-    if !rect.is_positive() || !rect.is_finite() {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("ffmpegfreeui-rs-keyboard-focus-ring"),
-    ));
-    painter.rect_stroke(
-        rect.expand(2.0),
-        egui::CornerRadius::same(theme.radius_sm),
-        egui::Stroke::new(2.0, theme.accent),
-        egui::StrokeKind::Inside,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,6 +2444,23 @@ pub(crate) fn body_blank_primary_clicked(
 /// 首列还会叠加右侧滚动槽预留（即高亮卡左侧 gutter），使首列文字落在高亮卡内
 /// `8px` 处；其余列从本列左缘内缩 8px。表头与正文共用同一规则。
 pub const DYN_TABLE_CELL_PADDING_LEFT: f32 = 8.0;
+
+/// 通用表格/文件选择器单元格基础右内边距（px）；与
+/// [`DYN_TABLE_CELL_PADDING_LEFT`] 对称。
+///
+/// 行高亮卡右缘（`row_item_rect`）与单元格内容右缘重合，因此右对齐的表头/数据
+/// 必须在内容侧自行退让本内边距，避免文字贴住高亮圆角卡右缘。表头与数据行共用
+/// 同一规则；左对齐单元格不受影响。
+pub const DYN_TABLE_CELL_PADDING_RIGHT: f32 = 8.0;
+
+/// 在右对齐单元格内预留共享右内边距。
+///
+/// 在 `Layout::right_to_left` 作用域内、添加文字/控件之前调用：`add_space` 将
+/// 右对齐光标向左推进 [`DYN_TABLE_CELL_PADDING_RIGHT`]，使后续内容右缘距单元格
+/// 右缘（即高亮卡右缘）保留该内边距。表头与数据行共用，保证右缘对齐一致。
+pub fn right_aligned_cell_padding(ui: &mut egui::Ui) {
+    ui.add_space(DYN_TABLE_CELL_PADDING_RIGHT);
+}
 
 /// 共享表格行包装器：与 `egui_extras::TableRow` 接口对齐，并在 `col` 内统一施加
 /// 单元格左内边距与圆角高亮所需的视觉规则。调用方照常调用 `row.col(|ui| ...)`。
@@ -3453,6 +3449,211 @@ impl ButtonTone {
     }
 }
 
+/// 按钮表面三态 token（inactive / hovered / pressed）。
+///
+/// 默认取主题 `button_bg` / `button_bg_hover` / `button_bg_pressed`；页面需要
+/// 特例表面（如准备页 3FUI 64/79/94、单层面板复制按钮）时显式构造，不再各自
+/// 改写 `ui.visuals_mut().widgets`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonSurface {
+    /// 常态表面。
+    pub inactive: egui::Color32,
+    /// 悬停表面。
+    pub hovered: egui::Color32,
+    /// 按下表面。
+    pub pressed: egui::Color32,
+}
+
+impl ButtonSurface {
+    /// 主题按钮表面（`button_bg*`）。
+    #[must_use]
+    pub fn themed(theme: &Theme) -> Self {
+        Self {
+            inactive: theme.button_bg,
+            hovered: theme.button_bg_hover,
+            pressed: theme.button_bg_pressed,
+        }
+    }
+}
+
+/// 共享尺寸按钮样式：表面三态 + 圆角/字号/文字色/描边 + 可选 widget 状态覆盖。
+#[derive(Debug, Clone, Copy)]
+pub struct ButtonStyle {
+    /// 常态/悬停/按下表面。
+    pub surface: ButtonSurface,
+    /// 按钮圆角（`None` = 沿用主题默认圆角）。
+    pub radius: Option<egui::CornerRadius>,
+    /// 字号。
+    pub font_size: f32,
+    /// 文字色（`None` = 沿用主题按钮文字色）。
+    pub text_color: Option<egui::Color32>,
+    /// 按钮描边（`None` = 无描边）。
+    pub stroke: Option<egui::Stroke>,
+    /// 四态前景色覆盖（`None` = 沿用主题）。
+    pub state_fg: Option<egui::Color32>,
+    /// 四态背景描边覆盖（`None` = 沿用主题）。
+    pub state_bg_stroke: Option<egui::Stroke>,
+    /// 四态圆角覆盖（`None` = 沿用主题）。
+    pub state_radius: Option<egui::CornerRadius>,
+    /// 四态 expansion 覆盖（`None` = 沿用主题）。
+    pub expansion: Option<f32>,
+}
+
+impl ButtonStyle {
+    /// 主题按钮样式（`button_bg*`）。
+    #[must_use]
+    pub fn themed(theme: &Theme, font_size: f32, radius: Option<egui::CornerRadius>) -> Self {
+        Self {
+            surface: ButtonSurface::themed(theme),
+            radius,
+            font_size,
+            text_color: None,
+            stroke: None,
+            state_fg: None,
+            state_bg_stroke: None,
+            state_radius: None,
+            expansion: None,
+        }
+    }
+}
+
+/// 把共享按钮样式写入当前作用域的 widget visuals。
+///
+/// 供 [`surface_button`] / [`surface_menu_button`] 与需要原生 `MenuButton` 同款
+/// 表面的作用域复用；页面不再直接操作 `visuals_mut().widgets`。
+pub fn apply_button_style(ui: &mut egui::Ui, style: &ButtonStyle) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = style.surface.inactive;
+    widgets.hovered.weak_bg_fill = style.surface.hovered;
+    widgets.active.weak_bg_fill = style.surface.pressed;
+    widgets.open.weak_bg_fill = style.surface.pressed;
+    if style.state_fg.is_none()
+        && style.state_bg_stroke.is_none()
+        && style.state_radius.is_none()
+        && style.expansion.is_none()
+    {
+        return;
+    }
+    let fg = style.state_fg.map(|color| egui::Stroke::new(1.0, color));
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        if let Some(fg) = fg {
+            widget.fg_stroke = fg;
+        }
+        if let Some(stroke) = style.state_bg_stroke {
+            widget.bg_stroke = stroke;
+        }
+        if let Some(radius) = style.state_radius {
+            widget.corner_radius = radius;
+        }
+        if let Some(expansion) = style.expansion {
+            widget.expansion = expansion;
+        }
+    }
+}
+
+fn styled_button_widget(
+    text: &str,
+    width: f32,
+    height: f32,
+    style: &ButtonStyle,
+) -> egui::Button<'static> {
+    let mut rich = egui::RichText::new(text.to_owned()).size(style.font_size);
+    if let Some(color) = style.text_color {
+        rich = rich.color(color);
+    }
+    let mut button = egui::Button::new(rich)
+        .min_size(egui::vec2(width, height))
+        .stroke(style.stroke.unwrap_or(egui::Stroke::NONE));
+    if let Some(radius) = style.radius {
+        button = button.corner_radius(radius);
+    }
+    button
+}
+
+/// 统一尺寸表面按钮（启用/禁用）；启用状态与 hover/pressed 由共享样式驱动。
+pub fn surface_button_enabled(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    style: ButtonStyle,
+    enabled: bool,
+) -> egui::Response {
+    ui.scope(|ui| {
+        apply_button_style(ui, &style);
+        ui.add_enabled(enabled, styled_button_widget(text, width, height, &style))
+    })
+    .inner
+}
+
+/// 统一尺寸表面按钮（启用）。
+pub fn surface_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    style: ButtonStyle,
+) -> egui::Response {
+    surface_button_enabled(ui, text, width, height, style, true)
+}
+
+/// 居中标签的共享表面按钮（整行/固定宽复制按钮）。
+///
+/// 与旧页面 `ui.add_sized(vec2(width, height), Button)` 的布局等价：标签在按钮内
+/// 水平居中。`surface_button` 直接 `add_enabled(Button::min_size)` 时会继承父级
+/// 布局的文本对齐方式，整行按钮在纵向布局下会变成左对齐；需要与 v0.11.0 原生
+/// 视觉一致的整行/固定宽按钮使用本函数。
+pub fn surface_button_centered(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    style: ButtonStyle,
+) -> egui::Response {
+    ui.scope(|ui| {
+        apply_button_style(ui, &style);
+        ui.add_sized(
+            egui::vec2(width, height),
+            styled_button_widget(text, width, height, &style),
+        )
+    })
+    .inner
+}
+
+/// 带共享按钮表面的原生菜单按钮（队列工具条等）；`add_contents` 为菜单内容。
+pub fn surface_menu_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    style: ButtonStyle,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    ui.scope(|ui| {
+        apply_button_style(ui, &style);
+        ui.menu_button(text, add_contents).response
+    })
+    .inner
+}
+
+/// 继承全局主题样式的普通按钮（等价 `ui.add(egui::Button::new(text))`）。
+pub fn plain_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text))
+}
+
+/// 继承全局主题样式的普通按钮（带启用状态）。
+pub fn plain_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(text))
+}
+
+/// 继承全局主题样式的普通按钮（固定尺寸；等价 `ui.add_sized(size, Button::new(text))`）。
+pub fn plain_button_sized(ui: &mut egui::Ui, text: &str, size: egui::Vec2) -> egui::Response {
+    ui.add_sized(size, egui::Button::new(text))
+}
+
 /// 3FUI 语义按钮：统一灰 α40/hover α60/pressed α80 表面、圆角 10、高 32、无边框，
 /// 仅文字色随 [`ButtonTone`] 变化。`min_width` 为最小宽度（0 表示按内容自适应）。
 pub fn semantic_button(
@@ -3505,8 +3706,13 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.scope(|ui| {
         apply_control_visuals(ui, &theme);
         ui.visuals_mut().override_text_color = None;
-        let text_stroke = egui::Stroke::new(1.0, theme.button_primary_text);
+        // 主按钮沿用主题 primary 三态 token；不能用 `.fill(固定色)` 覆盖 hover/pressed。
         let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = theme.button_primary_bg;
+        widgets.hovered.weak_bg_fill = theme.button_primary_hover;
+        widgets.active.weak_bg_fill = theme.button_primary_pressed;
+        widgets.open.weak_bg_fill = theme.button_primary_pressed;
+        let text_stroke = egui::Stroke::new(1.0, theme.button_primary_text);
         widgets.inactive.fg_stroke = text_stroke;
         widgets.hovered.fg_stroke = text_stroke;
         widgets.active.fg_stroke = text_stroke;
@@ -3518,7 +3724,6 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
                     .color(theme.button_primary_text),
             )
             .min_size(egui::vec2(0.0, theme.button_height))
-            .fill(theme.button_primary_bg)
             .corner_radius(control_radius(&theme)),
         )
     })
@@ -3962,7 +4167,10 @@ fn clamp_notification_y(y: f32, size: egui::Vec2, screen: egui::Rect) -> f32 {
     y.clamp(min_y, max_y)
 }
 
-/// 绘制通知浮层（ExFloatingTip：锚定触发控件；无锚点默认右上角标题栏下方）。
+/// 绘制通知浮层：固定右上角、标题栏下方 8px 起向下堆叠，多条不重叠。
+///
+/// 忽略触发控件锚点：保证通知不随页面/列表位置漂移、不覆盖标题栏，且连续触发时
+/// 按卡片尺寸与 8px 间距向下堆叠；放不下的后续通知隐藏（不叠在同一位置）。
 pub fn show_notifications(
     ctx: &egui::Context,
     notifications: &mut VecDeque<Notification>,
@@ -3984,43 +4192,30 @@ pub fn show_notifications(
     let mut suppressed_key: Option<String> = None;
     let mut default_y = screen.top() + NOTIFICATION_DEFAULT_TOP;
     let mut default_stack: Vec<egui::Rect> = Vec::new();
-    let mut anchors_stack: Vec<egui::Rect> = Vec::new();
 
     for (index, notification) in notifications.iter().enumerate() {
         let opacity = notification.opacity();
         if opacity <= 0.001 {
             continue;
         }
-        let appear = (notification.created_at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-        // 无锚点堆栈不做下移 slide（淡入由 opacity 负责）：入场帧也保持 8px 间距与边界。
-        // 锚定通知保留原有 slide，并在下方统一按窗口安全边距 clamp，避免动画越出底缘。
-        let slide = if notification.anchor.is_some() {
-            12.0 * (1.0 - appear)
-        } else {
-            0.0
-        };
         let layout = notification_layout(ctx, &theme, notification);
-        let mut position = notification_position(notification.anchor, layout.size, screen);
-        if notification.anchor.is_none() {
-            // 无锚点通知在右上角向下堆叠；放不下的后续通知不绘制，避免重叠/越界。
-            let Some(stacked) = stack_default_notification(
-                egui::pos2(position.x, default_y),
-                layout.size,
-                &default_stack,
-                screen,
-            ) else {
-                continue;
-            };
-            position = stacked;
-            default_stack.push(egui::Rect::from_min_size(position, layout.size));
-            default_y = position.y + layout.size.y + NOTIFICATION_ANCHOR_GAP;
-        } else {
-            // 同一锚点的多条通知向上错开（有界迭代，窗口顶部一次 clamp）。
-            position = stack_anchored_notification(position, layout.size, &anchors_stack, screen);
-            anchors_stack.push(egui::Rect::from_min_size(position, layout.size));
+        // 固定右上角（忽略锚点）：从标题栏下方 8px 起向下堆叠，入场帧也不越界/不重叠。
+        let base = notification_position(None, layout.size, screen);
+        let Some(mut position) = stack_default_notification(
+            egui::pos2(base.x, default_y),
+            layout.size,
+            &default_stack,
+            screen,
+        ) else {
+            continue;
+        };
+        // 极矮窗口里 stack 会把卡片夹到标题栏区域；宁可隐藏也不覆盖标题栏。
+        if position.y < screen.top() + NOTIFICATION_DEFAULT_TOP - 0.01 {
+            continue;
         }
-        // 入场 slide 下移最多 12px；必须在动画之后再按窗口安全边距 clamp，避免超底缘。
-        position.y = clamp_notification_y(position.y + slide, layout.size, screen);
+        default_stack.push(egui::Rect::from_min_size(position, layout.size));
+        default_y = position.y + layout.size.y + NOTIFICATION_ANCHOR_GAP;
+        position.y = clamp_notification_y(position.y, layout.size, screen);
         let accent = notification.level.color(&theme);
         let icon_color = egui::Color32::from_rgba_unmultiplied(
             accent.r(),
@@ -4104,7 +4299,7 @@ pub fn show_notifications(
     if notifications.iter().any(|notification| {
         notification.fading() || notification.created_at.elapsed().as_millis() < 200
     }) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        ctx.request_repaint_after(crate::time::Duration::from_millis(50));
     }
     suppressed_key.into_iter().collect()
 }
@@ -4264,12 +4459,28 @@ pub fn show_confirm_modal(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option
     outcome
 }
 
-/// Critical 错误模态：阻塞式遮罩 + 标题/正文 + 单个「确定」按钮。
+/// 错误模态动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorModalAction {
+    /// 点击「确定」或按 Esc/点击遮罩关闭。
+    Dismiss,
+    /// 点击「查看日志」：由调用方关闭模态并打开关联任务日志。
+    ViewLog,
+}
+
+/// 「查看日志」动作按钮文字（仅 [`ErrorDialog::task_id`] 为 `Some` 时显示）。
+pub const ERROR_VIEW_LOG_TEXT: &str = "查看日志";
+
+/// Critical 错误模态：阻塞式遮罩 + 标题/正文 + 「确定」（任务失败弹窗额外提供
+/// 「查看日志」）。
 ///
-/// 返回 `Some(true)`（点击确定）/`Some(false)`（Esc/点击遮罩）/`None`（未关闭）。
+/// 返回 `Some(Dismiss)`（确定/Esc/遮罩）或 `Some(ViewLog)`（查看日志）/`None`（未关闭）。
 /// 文案全部来自调用方([`ErrorDialog`])，UI 不硬编码错误内容。
 #[must_use]
-pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<bool> {
+pub fn show_error_modal_action(
+    ctx: &egui::Context,
+    dialog: &ErrorDialog,
+) -> Option<ErrorModalAction> {
     let theme = theme::current(ctx);
     let entrance = overlay_entrance(
         ctx,
@@ -4277,7 +4488,8 @@ pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<boo
         &format!("{}|{}", dialog.title, dialog.message),
         theme.animation_open,
     );
-    let mut outcome: Option<bool> = None;
+    let mut outcome: Option<ErrorModalAction> = None;
+    let has_view_log = dialog.task_id.is_some();
     let modal = egui::Modal::new(egui::Id::unique("ffmpegfreeui-rs-error-modal"))
         .frame(modal_frame(&theme))
         .backdrop_color(theme.modal_backdrop.gamma_multiply(entrance))
@@ -4286,18 +4498,36 @@ pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<boo
             ui.set_width(460.0);
             modal_content(ui, &theme, &dialog.title, theme.error, &dialog.message);
             modal_button_area(ui, &theme, |ui| {
-                if modal_button(ui, &theme, &dialog.confirm_text, true).clicked() {
-                    outcome = Some(true);
+                let confirm = modal_button(ui, &theme, &dialog.confirm_text, true);
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control("error.confirm", confirm.rect);
+                if confirm.clicked() {
+                    outcome = Some(ErrorModalAction::Dismiss);
+                }
+                if has_view_log {
+                    let view_log = modal_button(ui, &theme, ERROR_VIEW_LOG_TEXT, false);
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("error.view_log", view_log.rect);
+                    if view_log.clicked() {
+                        outcome = Some(ErrorModalAction::ViewLog);
+                    }
                 }
             });
         });
     if modal.backdrop_response.clicked() {
-        outcome = Some(false);
+        outcome = Some(ErrorModalAction::Dismiss);
     }
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-        outcome = Some(false);
+        outcome = Some(ErrorModalAction::Dismiss);
     }
     outcome
+}
+
+/// Critical 错误模态（兼容入口）：`Some(true)`（确定/关闭）/`Some(false)`（Esc/遮罩）/
+/// `None`（未关闭）；「查看日志」动作请使用 [`show_error_modal_action`]。
+#[must_use]
+pub fn show_error_modal(ctx: &egui::Context, dialog: &ErrorDialog) -> Option<bool> {
+    show_error_modal_action(ctx, dialog).map(|action| matches!(action, ErrorModalAction::Dismiss))
 }
 
 /// 绘制信息模态（`-test` 的「哔哔」；单「确定」，标题用强调色与 Critical 错误区分）。
@@ -4489,7 +4719,7 @@ fn secondary_window_entrance(ctx: &egui::Context, id: egui::Id) -> SecondaryWind
     let progress = secondary_window_progress(elapsed, SECONDARY_WINDOW_ENTRANCE_SECONDS);
     if progress < 1.0 {
         // 入场期间主动请求续帧：主界面静止时 eframe/egui 默认不重绘。
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        ctx.request_repaint_after(crate::time::Duration::from_millis(16));
     }
     SecondaryWindowEntrance {
         elapsed,
@@ -5412,7 +5642,7 @@ mod tests {
     }
 
     #[test]
-    fn text_and_search_fields_use_3fui_surface_geometry_and_focus_border() {
+    fn text_and_search_fields_use_3fui_surface_geometry_without_focus_ring() {
         for theme in [Theme::dark(), Theme::light()] {
             let ctx = egui::Context::default();
             let mut style_theme = theme;
@@ -5459,9 +5689,10 @@ mod tests {
                 "搜索框应为灰 α40 表面、圆角 5、高 30、无常态边框：{rects:?}"
             );
 
-            // 点击聚焦后，轮廓应为白 α80（浅色为蓝色焦点 token），且仍保持表面/圆角。
+            // 点击聚焦后仍保持表面/圆角，不绘制焦点描边/焦点环；输入焦点语义保留。
             let pos = field_rect.center();
             output.textures_delta.clear();
+            let mut focused_edit = false;
             let _ = ctx.run_ui(
                 test_input(vec![
                     egui::Event::PointerMoved(pos),
@@ -5484,19 +5715,28 @@ mod tests {
                 },
             );
             let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                focused_edit = ui.ctx().text_edit_focused();
                 let _ = text_field(ui, "surface-text", &mut buffer, "水印", 220.0);
                 let _ = search_field(ui, "surface-search", &mut search, "搜索", 180.0);
             });
+            assert!(focused_edit, "点击后文本输入框仍应持有编辑焦点");
             let focused_shapes = collect_rect_shapes(&output);
+            assert!(
+                !focused_shapes.iter().any(|shape| {
+                    (shape.rect.width() - 220.0).abs() <= 0.5
+                        && (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.stroke != egui::Stroke::NONE
+                }),
+                "聚焦 TextField 不得绘制焦点描边/焦点环：{focused_shapes:?}"
+            );
             assert!(
                 focused_shapes.iter().any(|shape| {
                     (shape.rect.width() - 220.0).abs() <= 0.5
                         && (shape.rect.height() - 32.0).abs() <= 0.5
-                        && shape.stroke.color == theme.focus_border
-                        && (shape.stroke.width - 1.0).abs() <= 0.01
+                        && shape.corner_radius == radius_lg
+                        && shape.stroke == egui::Stroke::NONE
                 }),
-                "聚焦 TextField 应绘制 1px 焦点描边（{}）：{focused_shapes:?}",
-                if theme.is_light() { "light" } else { "dark" }
+                "聚焦后 TextField 仍保持表面/圆角：{focused_shapes:?}"
             );
             output.textures_delta.clear();
         }
@@ -6245,10 +6485,8 @@ mod tests {
                 render_param_slider_frame(&ctx, &mut value, 0.0..=10.0, options, Vec::new(), false);
             assert!(response.has_focus(), "param_slider 应可获得键盘焦点");
             assert!(
-                rects.iter().any(|shape| {
-                    (shape.stroke.width - 2.0).abs() <= 0.01 && shape.stroke.color == theme.accent
-                }),
-                "聚焦滑块应绘制 2px accent 焦点环：{rects:?}"
+                !rects.iter().any(|shape| shape.stroke.width >= 1.5),
+                "聚焦滑块不得绘制 2px 焦点环：{rects:?}"
             );
 
             // 禁用：点击/键盘都不能改值，且把手与轨道被压暗。
@@ -6337,6 +6575,93 @@ mod tests {
             "Tab 应能把焦点移到 param_slider（focused={:?}）",
             ctx.memory(|memory| memory.focused())
         );
+    }
+
+    /// `DragValue` 聚焦进入文本编辑时，不得出现 egui 默认 `TextEdit` 的聚焦描边
+    /// （蓝色 accent 描边）；通过 `with_no_text_edit_focus_stroke` 抑制。
+    #[test]
+    fn drag_value_focus_edit_has_no_focus_outline() {
+        for theme in [Theme::dark(), Theme::light()] {
+            // 测试前提：未抑制时，裸 DragValue 聚焦编辑会被 egui 默认 TextEdit 描上
+            // accent 焦点描边（证明本用例确实覆盖到聚焦编辑帧）。
+            let raw_ctx = egui::Context::default();
+            let mut raw_style = theme;
+            raw_style.animations = false;
+            raw_style.apply(&raw_ctx, 1.0);
+            let mut raw_value = 5.0_f64;
+            let raw_id = std::cell::Cell::new(None);
+            let mut raw_output = raw_ctx.run_ui(test_input(Vec::new()), |ui| {
+                let response = ui.add(egui::DragValue::new(&mut raw_value));
+                raw_id.set(Some(response.id));
+                response.request_focus();
+            });
+            raw_output.textures_delta.clear();
+            let mut raw_output = raw_ctx.run_ui(test_input(Vec::new()), |ui| {
+                let _ = ui.add(egui::DragValue::new(&mut raw_value));
+            });
+            assert!(
+                raw_ctx.memory(|memory| {
+                    memory.has_focus(raw_id.get().expect("裸 DragValue 应有稳定 id"))
+                }),
+                "裸 DragValue 应进入聚焦编辑帧"
+            );
+            let mut raw_focus_strokes = 0;
+            visit_shapes(&raw_output, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && rect.stroke.width > 0.0
+                    && rect.stroke.color == theme.accent
+                {
+                    raw_focus_strokes += 1;
+                }
+            });
+            assert!(
+                raw_focus_strokes >= 1,
+                "测试前提失败：裸 DragValue 聚焦编辑应出现 egui 默认 accent 描边"
+            );
+            raw_output.textures_delta.clear();
+
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut value = 5.0_f64;
+            let focus_id = std::cell::Cell::new(None);
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                let response = super::with_no_text_edit_focus_stroke(ui, &theme, |ui| {
+                    ui.add(egui::DragValue::new(&mut value))
+                });
+                focus_id.set(Some(response.id));
+                response.request_focus();
+            });
+            output.textures_delta.clear();
+            // 第二帧：DragValue 持有焦点时进入文本编辑模式（内部 TextEdit）。
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                let _ = super::with_no_text_edit_focus_stroke(ui, &theme, |ui| {
+                    ui.add(egui::DragValue::new(&mut value))
+                });
+            });
+            let id = focus_id.get().expect("DragValue 应有稳定 id");
+            assert!(
+                ctx.memory(|memory| memory.has_focus(id)),
+                "DragValue 应保持焦点以继续文本编辑"
+            );
+            let mut focus_strokes = 0;
+            visit_shapes(&output, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && rect.stroke.width > 0.0
+                    && rect.stroke.color == theme.accent
+                {
+                    focus_strokes += 1;
+                }
+            });
+            assert_eq!(
+                focus_strokes,
+                0,
+                "DragValue 聚焦编辑不得绘制 accent 焦点描边（主题 {}）",
+                if theme.is_light() { "light" } else { "dark" }
+            );
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -7854,6 +8179,60 @@ mod tests {
             "按钮 pressed 表面应为 220 灰 α80：{:?}",
             collect_rect_shapes(&output)
         );
+    }
+
+    /// 共享主按钮（版本管理「添加新 FFmpeg」/「立即保存」等）必须按主题 primary
+    /// 三态 token 切换背景（不能固定蓝色覆盖 hover/pressed）。
+    #[test]
+    fn primary_button_uses_primary_hover_and_pressed_tokens() {
+        for mut theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let mut button_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(test_input(Vec::new()), |ui| {
+                button_rect = primary_button(ui, "添加新 FFmpeg").rect;
+            });
+            output.textures_delta.clear();
+            let has_fill = |output: &egui::FullOutput, fill| {
+                collect_rect_shapes(output)
+                    .iter()
+                    .any(|shape| shape.rect == button_rect && shape.fill == fill)
+            };
+            assert!(
+                has_fill(&output, theme.button_primary_bg),
+                "主按钮常态应为 primary_bg"
+            );
+            let center = button_rect.center();
+            let mut output =
+                ctx.run_ui(test_input(vec![egui::Event::PointerMoved(center)]), |ui| {
+                    let _ = primary_button(ui, "添加新 FFmpeg");
+                });
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_primary_hover),
+                "主按钮 hover 应为 primary_hover"
+            );
+            let mut output = ctx.run_ui(
+                test_input(vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ui| {
+                    let _ = primary_button(ui, "添加新 FFmpeg");
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_primary_pressed),
+                "主按钮 pressed 应为 primary_pressed"
+            );
+        }
     }
 
     #[test]
@@ -10067,12 +10446,11 @@ mod tests {
         assert_eq!(outcome.keyboard_move, None);
     }
 
-    /// 统计一帧中的 2px+ 强调色描边矩形（全局键盘焦点环 / 滑块焦点环）。
-    fn count_accent_ring_shapes(output: &egui::FullOutput, theme: &Theme) -> usize {
+    /// 统计一帧中的焦点环类矩形：2px+ 描边（全局/滑块/自定义焦点环）。
+    fn count_focus_outline_shapes(output: &egui::FullOutput) -> usize {
         let mut count = 0;
         visit_shapes(output, &mut |shape| {
             if let egui::Shape::Rect(rect) = shape
-                && rect.stroke.color == theme.accent
                 && rect.stroke.width >= 1.5
             {
                 count += 1;
@@ -10081,10 +10459,10 @@ mod tests {
         count
     }
 
-    /// 用户第 8 项：鼠标点击按钮/复选框/参数滑块后，即使控件持有焦点也不画强调色辅助框；
-    /// 键盘操作后焦点环恢复可见，再点鼠标又隐藏（深/浅主题都覆盖）。
+    /// 用户要求：不再绘制任何焦点环/焦点描边；鼠标点击与键盘导航的表情高亮不受影响，
+    /// 键盘 Tab/方向键/Space 等焦点语义仍保留（深/浅主题）。
     #[test]
-    fn mouse_clicks_hide_focus_rings_while_keyboard_keeps_them() {
+    fn focus_never_paints_rings_but_keeps_keyboard_focus_semantics() {
         let click_events = |pos: egui::Pos2| {
             vec![
                 egui::Event::PointerMoved(pos),
@@ -10117,14 +10495,12 @@ mod tests {
                 egui::Rect::NOTHING,
                 egui::Rect::NOTHING,
             )));
-            let mut ring_counts = Vec::new();
-            let mut keyboard_visible = false;
+            let mut outline_counts = Vec::new();
             let mut focused_flags = Vec::new();
             let run = |events: Vec<egui::Event>,
                        checked: &mut bool,
                        value: &mut f64,
-                       ring_counts: &mut Vec<usize>,
-                       keyboard_visible: &mut bool,
+                       outline_counts: &mut Vec<usize>,
                        focused_flags: &mut Vec<bool>| {
                 let mut output = ctx.run_ui(test_input(events), |ui| {
                     let button = secondary_button(ui, "鼠标按钮");
@@ -10139,45 +10515,40 @@ mod tests {
                     *rects.borrow_mut() = (button.rect, checkbox.rect, slider.rect);
                     focused_flags.push(checkbox.has_focus());
                     focused_flags.push(slider.has_focus());
-                    *keyboard_visible = super::keyboard_focus_visible(ui.ctx());
-                    super::paint_keyboard_focus_ring(ui.ctx(), &theme);
                 });
-                ring_counts.push(count_accent_ring_shapes(&output, &theme));
+                outline_counts.push(count_focus_outline_shapes(&output));
                 output.textures_delta.clear();
             };
             run(
                 Vec::new(),
                 &mut checked,
                 &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
+                &mut outline_counts,
                 &mut focused_flags,
             );
 
-            // 1) 点击复选框：切换值并持有焦点，但鼠标模态下不得出现强调色框。
+            // 1) 点击复选框：切换值并持有焦点，不出现任何焦点轮廓。
             let (_, checkbox_rect, _) = *rects.borrow();
             focused_flags.clear();
-            ring_counts.clear();
+            outline_counts.clear();
             run(
                 click_events(checkbox_rect.center()),
                 &mut checked,
                 &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
+                &mut outline_counts,
                 &mut focused_flags,
             );
             assert!(checked, "点击复选框应切换值");
             assert!(
                 focused_flags.first().copied().unwrap_or(false),
-                "点击后复选框仍持有键盘焦点（仅隐藏鼠标触发的辅助框）"
+                "点击后复选框仍持有焦点（方向键/Space 可继续操作）"
             );
-            assert!(!keyboard_visible, "鼠标点击后应处于指针模态");
-            assert_eq!(ring_counts[0], 0, "点击复选框不得绘制蓝色焦点框");
+            assert_eq!(outline_counts[0], 0, "点击复选框不得绘制焦点环/描边");
 
-            // 2) 点击滑块：request_focus 仍发生（可继续用方向键），但无蓝色焦点环。
+            // 2) 点击滑块：request_focus 仍发生，数值更新且无焦点环。
             let (_, _, slider_rect) = *rects.borrow();
             focused_flags.clear();
-            ring_counts.clear();
+            outline_counts.clear();
             let slider_press = egui::pos2(
                 slider_rect.left() + slider_rect.width() * 0.7,
                 slider_rect.center().y,
@@ -10186,8 +10557,7 @@ mod tests {
                 click_events(slider_press),
                 &mut checked,
                 &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
+                &mut outline_counts,
                 &mut focused_flags,
             );
             assert!(value > 2.0, "点击滑块应更新数值，实际 {value}");
@@ -10195,162 +10565,174 @@ mod tests {
                 focused_flags.get(1).copied().unwrap_or(false),
                 "点击滑块仍应持有焦点以支持方向键"
             );
-            assert_eq!(ring_counts[0], 0, "点击滑块不得绘制蓝色焦点环");
+            assert_eq!(outline_counts[0], 0, "点击滑块不得绘制焦点环/描边");
 
-            // 3) 点击普通按钮：同样不出现强调色框。
-            let (button_rect, _, _) = *rects.borrow();
-            ring_counts.clear();
-            run(
-                click_events(button_rect.center()),
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            assert_eq!(ring_counts[0], 0, "点击普通按钮不得出现蓝色辅助框");
-            // 重新把焦点放回滑块，随后用键盘方向键。
-            run(
-                click_events(slider_press),
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
+            // 3) 方向键仍能调整滑块；键盘模态下同样不画焦点环。
             let before_key = value;
-            ring_counts.clear();
+            outline_counts.clear();
             run(
                 vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
                 &mut checked,
                 &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
+                &mut outline_counts,
                 &mut focused_flags,
             );
-            assert!(keyboard_visible, "方向键后应切回键盘模态");
-            assert!(value < before_key, "方向键应仍能调整滑块数值");
-            assert!(
-                ring_counts[0] >= 1,
-                "键盘聚焦滑块必须保留 2px 强调色焦点环（主题 {}）",
-                if theme.is_light() { "light" } else { "dark" }
-            );
-
-            // 4) 键盘聚焦后再点击滑块：环立即消失，焦点/键盘操作能力不被破坏。
-            ring_counts.clear();
-            focused_flags.clear();
-            run(
-                click_events(slider_press),
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            assert!(
-                focused_flags.get(1).copied().unwrap_or(false),
-                "从键盘切回鼠标后滑块仍持有焦点"
-            );
-            assert_eq!(ring_counts[0], 0, "键盘焦点后点击应恢复为无辅助框");
-
-            // 5) 鼠标点击后的快捷键/普通按键不得把控件重新当成键盘焦点来画蓝环：
-            // Ctrl+Z、Esc、F5、普通字母、Ctrl+Tab 均不迁移焦点呈现模态；连续两帧都无环。
-            for (label, key, modifiers) in [
-                ("Ctrl+Z", egui::Key::Z, egui::Modifiers::CTRL),
-                ("Esc", egui::Key::Escape, egui::Modifiers::NONE),
-                ("F5", egui::Key::F5, egui::Modifiers::NONE),
-                ("普通字母 A", egui::Key::A, egui::Modifiers::NONE),
-                ("Ctrl+Tab", egui::Key::Tab, egui::Modifiers::CTRL),
-            ] {
-                ring_counts.clear();
-                run(
-                    vec![key_event(key, modifiers)],
-                    &mut checked,
-                    &mut value,
-                    &mut ring_counts,
-                    &mut keyboard_visible,
-                    &mut focused_flags,
-                );
-                run(
-                    Vec::new(),
-                    &mut checked,
-                    &mut value,
-                    &mut ring_counts,
-                    &mut keyboard_visible,
-                    &mut focused_flags,
-                );
-                assert!(
-                    !keyboard_visible,
-                    "{label} 之后的稳定帧不应处于键盘焦点模态"
-                );
-                assert!(
-                    ring_counts.iter().all(|&count| count == 0),
-                    "{label}（鼠标焦点后）不得绘制 accent 焦点环，连续两帧计数={ring_counts:?}"
-                );
-            }
-
-            // 6) 真正的焦点导航/操作键恢复焦点环：先方向键操作滑块，再 Tab 导航。
-            run(
-                click_events(slider_press),
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            let before_arrow = value;
-            ring_counts.clear();
-            run(
-                vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            assert!(keyboard_visible, "纯方向键应切回键盘焦点模态");
-            assert!(value < before_arrow, "方向键仍应能调整滑块");
-            assert!(ring_counts[0] >= 1, "方向键后应恢复可见焦点环");
-
-            ring_counts.clear();
-            run(
-                click_events(slider_press),
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            assert_eq!(ring_counts[0], 0, "再次点击后应隐藏焦点环");
-            ring_counts.clear();
-            run(
-                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
-                &mut checked,
-                &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
-                &mut focused_flags,
-            );
-            // Tab 的目标控件在下一帧才按新焦点位置重新绘制，稳定帧必须出现焦点环。
             run(
                 Vec::new(),
                 &mut checked,
                 &mut value,
-                &mut ring_counts,
-                &mut keyboard_visible,
+                &mut outline_counts,
                 &mut focused_flags,
             );
-            assert!(keyboard_visible, "Tab 应切回键盘焦点模态");
+            assert!(value < before_key, "方向键应仍能调整滑块数值");
             assert!(
-                ring_counts.iter().any(|&count| count >= 1),
-                "Tab 导航后应恢复可见焦点环，实际计数={ring_counts:?}"
+                outline_counts.iter().all(|&count| count == 0),
+                "键盘方向键操作不得绘制焦点环/描边，计数={outline_counts:?}"
+            );
+
+            // 4) Tab 焦点导航仍移动键盘焦点；任何控件都不出现焦点环。
+            run(
+                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                &mut checked,
+                &mut value,
+                &mut outline_counts,
+                &mut focused_flags,
+            );
+            run(
+                Vec::new(),
+                &mut checked,
+                &mut value,
+                &mut outline_counts,
+                &mut focused_flags,
+            );
+            assert!(
+                ctx.memory(|memory| memory.focused().is_some()),
+                "Tab 仍应移动键盘焦点"
+            );
+            assert!(
+                outline_counts.iter().all(|&count| count == 0),
+                "Tab 焦点导航不得绘制焦点环/描边，计数={outline_counts:?}"
             );
         }
     }
 
-    /// 通用表格行：鼠标点击行仍可选中/持有焦点但不画强调色焦点框；键盘方向键导航保留焦点框。
+    /// 文本输入框：点击/输入/方向键/Tab/Shift+Tab 均不得绘制焦点环或 `focus_border` 描边；
+    /// 输入光标、文本编辑与焦点语义保留（深/浅主题）。
     #[test]
-    fn dyn_table_mouse_click_hides_accent_ring_but_keyboard_navigation_keeps_it() {
+    fn text_editing_and_tab_focus_keep_semantics_without_focus_ring() {
+        let click_events = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut buffer = String::new();
+            let field_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let run = |events: Vec<egui::Event>, buffer: &mut String| -> (usize, bool, bool) {
+                let mut text_edit_focused = false;
+                let mut output = ctx.run_ui(test_input(events), |ui| {
+                    let field = text_field(ui, "focus-text-edit", buffer, "水印", 220.0);
+                    field_rect.set(field.rect);
+                    let _ = secondary_button(ui, "下一个");
+                    text_edit_focused = ui.ctx().text_edit_focused();
+                });
+                let outlines = count_focus_outline_shapes(&output);
+                let field_has_stroke = collect_rect_shapes(&output).iter().any(|shape| {
+                    (shape.rect.width() - 220.0).abs() <= 0.5
+                        && (shape.rect.height() - 32.0).abs() <= 0.5
+                        && shape.stroke != egui::Stroke::NONE
+                });
+                output.textures_delta.clear();
+                (outlines, text_edit_focused, field_has_stroke)
+            };
+
+            // 布局稳定。
+            let _ = run(Vec::new(), &mut buffer);
+            let field_center = field_rect.get().center();
+
+            // 1) 点击输入框：聚焦但无焦点描边/环。
+            let _ = run(click_events(field_center), &mut buffer);
+            let (outlines, editing, field_stroke) = run(Vec::new(), &mut buffer);
+            assert!(editing, "点击后应聚焦文本输入框");
+            assert_eq!(outlines, 0, "点击输入框不得绘制焦点环/描边");
+            assert!(!field_stroke, "点击输入框不得绘制 1px focus_border 描边");
+
+            // 2) 输入空格 + 文本（如 “E2E Local Font”）：仍可编辑，无焦点环/描边。
+            let _ = run(
+                vec![
+                    key_event(egui::Key::Space, egui::Modifiers::NONE),
+                    egui::Event::Text(" ".to_owned()),
+                ],
+                &mut buffer,
+            );
+            let (outlines, editing, field_stroke) = run(Vec::new(), &mut buffer);
+            assert_eq!(buffer, " ", "空格应写入输入框");
+            assert!(editing, "输入空格后输入框仍应持有焦点");
+            assert_eq!(outlines, 0, "输入空格后不得绘制焦点环/描边");
+            assert!(!field_stroke, "输入空格后不得绘制 focus_border 描边");
+
+            // 3) 方向键、普通字符、Ctrl+A：编辑输入不绘制焦点环/描边。
+            for events in [
+                vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+                vec![
+                    key_event(egui::Key::A, egui::Modifiers::NONE),
+                    egui::Event::Text("a".to_owned()),
+                ],
+                vec![key_event(egui::Key::A, egui::Modifiers::CTRL)],
+            ] {
+                let _ = run(events, &mut buffer);
+                let (outlines, editing, field_stroke) = run(Vec::new(), &mut buffer);
+                assert!(editing, "编辑键后输入框仍应持有焦点");
+                assert_eq!(outlines, 0, "文本编辑按键不得绘制焦点环/描边");
+                assert!(!field_stroke, "编辑键不得绘制 focus_border 描边");
+            }
+            assert!(buffer.contains('a'), "普通字符应写入输入框: {buffer:?}");
+
+            // 4) Tab 离开输入框：仍移动焦点，但不绘制焦点环/描边。
+            let _ = run(
+                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                &mut buffer,
+            );
+            let (outlines, editing, field_stroke) = run(Vec::new(), &mut buffer);
+            assert!(!editing, "Tab 后焦点应离开文本输入框");
+            assert!(
+                ctx.memory(|memory| memory.focused().is_some()),
+                "Tab 仍应把焦点移到下一控件"
+            );
+            assert_eq!(outlines, 0, "Tab 离开输入框不得绘制焦点环/描边");
+            assert!(!field_stroke, "Tab 离开输入框后仍无 focus_border 描边");
+
+            // 5) Shift+Tab 回到输入框：焦点语义保留，仍无焦点环/描边。
+            let _ = run(
+                vec![key_event(egui::Key::Tab, egui::Modifiers::SHIFT)],
+                &mut buffer,
+            );
+            let (outlines, editing, field_stroke) = run(Vec::new(), &mut buffer);
+            assert!(editing, "Shift+Tab 应重新聚焦文本输入框");
+            assert_eq!(outlines, 0, "键盘聚焦输入框不得绘制焦点环/描边");
+            assert!(!field_stroke, "键盘聚焦输入框不得绘制 focus_border 描边");
+        }
+    }
+
+    /// 通用表格行：鼠标点击与键盘方向键导航均不绘制焦点环，但行焦点/移动语义保留。
+    #[test]
+    fn dyn_table_click_and_keyboard_navigation_keep_semantics_without_focus_ring() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -10387,18 +10769,17 @@ mod tests {
                         rows_for_table.borrow_mut().push(row.response().rect);
                     },
                 );
-                super::paint_keyboard_focus_ring(ui.ctx(), &theme);
             });
-            let rings = count_accent_ring_shapes(&output, &theme);
+            let outlines = count_focus_outline_shapes(&output);
             output.textures_delta.clear();
-            (rings, outcome.clicked, outcome.keyboard_move)
+            (outlines, outcome.clicked, outcome.keyboard_move)
         };
         // 布局稳定（首帧 sizing pass）。
         let _ = run(Vec::new());
         let _ = run(Vec::new());
         let row_rect = rows.borrow()[1];
         let pos = row_rect.center();
-        let (rings, clicked, _) = run(vec![
+        let (outlines, clicked, _) = run(vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
                 pos,
@@ -10413,61 +10794,47 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]);
-        assert_eq!(rings, 0, "点击表格行后不得出现蓝色焦点框");
+        assert_eq!(outlines, 0, "点击表格行不得绘制焦点环/描边");
         assert_eq!(clicked, Some(1));
         assert!(
             ctx.memory(|memory| memory.focused().is_some()),
             "点击后行仍持有焦点（方向键可继续导航）"
         );
-        let (_, _, moved) = run(vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        let (outlines, _, moved) =
+            run(vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert_eq!(outlines, 0, "键盘导航不得绘制焦点环/描边");
         assert_eq!(moved, Some(2), "方向键应继续在行间移动");
         let _ = run(Vec::new());
-        let (rings, _, _) = run(Vec::new());
-        assert!(rings >= 1, "键盘导航后必须保留行级强调色焦点框");
+        let (outlines, _, _) = run(Vec::new());
+        assert_eq!(outlines, 0, "键盘导航稳定帧不得绘制焦点环/描边");
     }
 
-    /// 全局焦点环：焦点控件外 2px 强调色描边（只绘制、不抢焦点）。
+    /// 帧末不再为聚焦控件绘制任何焦点环/焦点描边；请求焦点的控件仍持有焦点。
     #[test]
-    fn keyboard_focus_ring_is_painted_around_focused_widget() {
-        let ctx = egui::Context::default();
-        let theme = Theme::dark();
-        theme.apply(&ctx, 1.0);
-        let mut button_rect = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(
-            keyboard_test_input(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]),
-            |ui| {
-                let response = super::secondary_button(ui, "焦点按钮");
-                response.request_focus();
-                button_rect = response.rect;
-                assert!(response.has_focus());
-                super::paint_keyboard_focus_ring(ui.ctx(), &theme);
-            },
-        );
-        output.textures_delta.clear();
-        let ring_rect = button_rect.expand(2.0);
-        let mut found = false;
-        for clipped in &output.shapes {
-            fn visit(shape: &egui::Shape, target: egui::Rect, theme: &Theme, found: &mut bool) {
-                match shape {
-                    egui::Shape::Rect(rect) => {
-                        if rect.rect == target
-                            && rect.stroke.color == theme.accent
-                            && rect.stroke.width >= 1.5
-                        {
-                            *found = true;
-                        }
-                    }
-                    egui::Shape::Vec(shapes) => {
-                        for shape in shapes {
-                            visit(shape, target, theme, found);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            visit(&clipped.shape, ring_rect, &theme, &mut found);
+    fn focused_widget_has_no_focus_ring_shapes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let mut style_theme = theme;
+            style_theme.animations = false;
+            style_theme.apply(&ctx, 1.0);
+            let mut button_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                keyboard_test_input(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]),
+                |ui| {
+                    let response = super::secondary_button(ui, "焦点按钮");
+                    response.request_focus();
+                    button_rect = response.rect;
+                    assert!(response.has_focus());
+                },
+            );
+            assert_eq!(
+                count_focus_outline_shapes(&output),
+                0,
+                "聚焦控件不得绘制任何焦点环/焦点描边（主题 {}，控件 {button_rect:?}）",
+                if theme.is_light() { "light" } else { "dark" }
+            );
+            output.textures_delta.clear();
         }
-        assert!(found, "焦点环应绘制为 {ring_rect:?} 的强调色描边");
     }
 
     /// Esc 释放表格焦点（不形成键盘陷阱），且不改变选择（选择由页面处理）。
@@ -11048,6 +11415,40 @@ mod tests {
                 seen.len() >= 8,
                 "参数面板整体只记录到 {} 个表单间距，探针接线可能失效：{seen:?}",
                 seen.len()
+            );
+        }
+    }
+
+    /// 回归：共享居中表面按钮的标签必须在按钮内水平居中。
+    ///
+    /// 旧调用点使用 `ui.add_sized(..., Button)`；若改回 `surface_button` 的父级布局
+    /// 对齐，纵向布局下整行/固定宽按钮标签会贴左。本测试锁定居中 helper 的几何。
+    #[test]
+    fn surface_button_centered_centers_label_in_vertical_layout() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let style = ButtonStyle::themed(&theme, theme.font_button, None);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut button_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                button_rect = surface_button_centered(ui, "复制参数总览", 420.0, 35.0, style).rect;
+            });
+            output.textures_delta.clear();
+            let label = collect_text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == "复制参数总览")
+                .map(|(_, rect)| rect)
+                .expect("居中按钮应绘制标签");
+            assert!(
+                (label.center().x - button_rect.center().x).abs() <= 1.5,
+                "居中按钮标签应与按钮中心对齐：label={label:?} button={button_rect:?}"
             );
         }
     }

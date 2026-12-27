@@ -1,0 +1,44 @@
+[package]
+name = "ffmpegfreeui-rs-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "ffmpegfreeui-rs-web"
+path = "src/main.rs"
+
+[lib]
+name = "ffmpegfreeui_rs_web"
+path = "src/lib.rs"
+
+[dependencies]
+ffmpegfreeui-rs-core = { workspace = true }
+ffmpegfreeui-rs-platform = { workspace = true }
+ffmpegfreeui-rs-service = { path = "../service" }
+axum = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+argon2 = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+futures-core = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+
+[lints.cargo]
+# 先声明认证依赖（argon2/rand/base64/sha2）：Cargo 依赖由本 crate 维护，
+# 其他 crate 不修改本文件；这些依赖在接入 AuthService 前暂未使用。
+# 经批准（依赖豁免）增加直接依赖 `futures-core = "0.3"`：仅 web 使用，
+# 已在 Cargo.lock/registry（无新 crate；Cargo.lock 仅追加 web→futures-core 依赖边），用于
+# `/media` Range 的 `Body::from_stream` 流式读取（SSE 可复用）；当前直接依赖无法
+# 构造流式响应体（axum `Body::new` 需 `http_body::Frame`、`from_stream` 需
+# `futures_core::Stream`，均非 web 直接依赖；tokio 无 ReaderStream）。
+# 依赖仅 web 使用（无新增 crate）。
+unused_dependencies = "allow"

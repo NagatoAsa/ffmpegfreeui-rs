@@ -22,9 +22,9 @@
 //!   避免删掉同一目录树下正在使用的条目；
 //! - `<数据目录>/tmp` 只删超过 [`STALE_TEMP_MAX_AGE`] 的一级子项，正在运行的任务不受影响。
 
+use crate::time::{Duration, SystemTime};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
 
 /// 旧版（非便携）运行时在系统临时目录里的命名前缀。
 pub const LEGACY_TEMP_PREFIX: &str = "ffmpegfreeui-rs";
@@ -285,6 +285,7 @@ fn older_than(metadata: &std::fs::Metadata, min_age: Duration, now: SystemTime) 
     let Ok(modified) = metadata.modified() else {
         return false;
     };
+    let modified = crate::time::from_std_system_time(modified);
     now.duration_since(modified)
         .map(|age| age >= min_age)
         .unwrap_or(false)

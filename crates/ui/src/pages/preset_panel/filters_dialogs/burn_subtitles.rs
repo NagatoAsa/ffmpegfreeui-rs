@@ -188,6 +188,7 @@ fn left_column(ui: &mut egui::Ui, preset: &mut PresetV6) {
     )
     .on_hover_text(SUBTITLE_FOLDER_TOOLTIP);
     record_layout("path", "字幕文件路径", Some(320.0), &response);
+    crate::pages::tools::record_anchor(response.rect, "param.burn.subtitle_folder");
 
     group_block(ui, "内嵌的流配置", "");
     let response = field_block(ui, "流索引", "", |ui| {
@@ -251,12 +252,14 @@ fn middle_column(ui: &mut egui::Ui, preset: &mut PresetV6) {
         }
         2 => {
             let theme = crate::theme::current(ui.ctx());
-            let response = ui.add_sized(
-                egui::vec2(100.0, theme.control_height),
-                egui::DragValue::new(&mut preset.subtitle_style_size)
-                    .range(0.0..=400.0)
-                    .speed(1.0),
-            );
+            let response = widgets::with_no_text_edit_focus_stroke(ui, &theme, |ui| {
+                ui.add_sized(
+                    egui::vec2(100.0, theme.control_height),
+                    egui::DragValue::new(&mut preset.subtitle_style_size)
+                        .range(0.0..=400.0)
+                        .speed(1.0),
+                )
+            });
             record_layout("value", "字体大小", Some(100.0), &response);
         }
         _ => {}
@@ -325,6 +328,7 @@ fn middle_column(ui: &mut egui::Ui, preset: &mut PresetV6) {
     )
     .on_hover_text(FONTS_DIR_TOOLTIP);
     record_layout("path", "字体文件夹", Some(330.0), &response);
+    crate::pages::tools::record_anchor(response.rect, "param.burn.fonts_dir");
 }
 
 /// 列内表头标签（3FUI `Panel11` 的 64/192 宽 HCL；无 10px 左内边距）。

@@ -23,7 +23,9 @@ use ffmpegfreeui_rs_core::ffmpeg::{
 use ffmpegfreeui_rs_core::settings::FfmpegVersionSettings;
 
 use crate::ffmpeg::{FfmpegPaths, SystemSearchDirs, is_executable_file, system_lookup_executable};
-use crate::process::{ChildHandle, LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
+use crate::process::{
+    ChildHandle, LineEvent, ProcessError, ProcessRunner, SpawnSpec, SystemProcessRunner,
+};
 
 /// 单个组件 `-version` 检测的超时。
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -584,6 +586,27 @@ fn terminate_and_cleanup(child: &mut ChildHandle, pid: u32) {
     force_kill_process_group(pid);
 }
 
+/// 启动失败是否属于「目标文件正被写入」的短暂状态（Unix `ETXTBSY`）。
+///
+/// 例如外部安装器正在替换二进制，或多测试并行时 fork 出的子进程短暂继承了夹具
+/// 写入 fd；在超时预算内重试即可，不改变组件不可用/超时的既有语义。
+fn spawn_is_transiently_busy(error: &ProcessError) -> bool {
+    match error {
+        ProcessError::Spawn { source, .. } => {
+            #[cfg(unix)]
+            {
+                source.raw_os_error() == Some(libc::ETXTBSY)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = source;
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// 运行 `<program> -version`；仅当进程退出码为 0 且未超时/取消时返回合并输出。
 fn run_version_command(
     program: &Path,
@@ -593,11 +616,21 @@ fn run_version_command(
     if is_cancelled(cancel) {
         return None;
     }
-    let runner = SystemProcessRunner;
-    let spec = SpawnSpec::new(program).arg("-version");
-    let mut child = runner.spawn(spec).ok()?;
-    let pid = child.pid();
     let deadline = Instant::now() + timeout;
+    let runner = SystemProcessRunner;
+    let mut child = loop {
+        match runner.spawn(SpawnSpec::new(program).arg("-version")) {
+            Ok(child) => break child,
+            Err(error) if spawn_is_transiently_busy(&error) => {
+                if is_cancelled(cancel) || Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(WAIT_POLL_INTERVAL);
+            }
+            Err(_) => return None,
+        }
+    };
+    let pid = child.pid();
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut stdout_closed = false;

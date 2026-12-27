@@ -8,7 +8,7 @@
 //!
 //! 已知移植差异：3FUI 的「选择后缀」是分组右键菜单（视频/音频/图片/常用容器），egui 用
 //! 嵌套菜单实现同一份分组列表；输出位置/子文件夹起始点是可编辑下拉（首项语义保留），
-//! 浏览动作仍调用系统文件夹选择器（见报告「可接受移植差异」第 3 条）。
+//! 浏览动作仍调用系统文件夹选择器。
 
 use std::sync::mpsc::Sender;
 
@@ -17,6 +17,8 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::preset::{AutoNamingOption, OutputFileParamUsage};
 
 use crate::events::UiCommand;
+#[cfg(target_arch = "wasm32")]
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
 use crate::pages::preset_panel::combo_labeled_field;
 use crate::pages::preset_panel::prefixed_field;
 use crate::state::AppState;
@@ -43,6 +45,78 @@ pub const COMMON_SUFFIXES: [&str; 2] = [".mp4", ".mkv"];
 
 /// 起始点常驻标签（上游 `PrefixText` 语义）。
 const STRUCTURE_ROOT_LABEL: &str = "保留子文件夹结构的起始点";
+
+/// Web：输出目录/起始点的远端目录选择器（媒体根已有目录；不创建目录）。
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+struct PendingOutputPicker {
+    picker: Option<FilePicker>,
+    target: OutputPickTarget,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for PendingOutputPicker {
+    fn default() -> Self {
+        Self {
+            picker: None,
+            target: OutputPickTarget::Location,
+        }
+    }
+}
+
+/// Web 目录选择目标。
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputPickTarget {
+    Location,
+    StructureRoot,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn output_picker_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-output-folder-picker")
+}
+
+/// 每帧驱动远端目录选择器（媒体根内已有目录；无 mkdir）；确认后写回预设字段。
+#[cfg(target_arch = "wasm32")]
+fn poll_output_picker(state: &mut AppState, ctx: &egui::Context) {
+    let pending = ctx.data_mut(|data| data.remove_temp::<PendingOutputPicker>(output_picker_id()));
+    let Some(mut pending) = pending else {
+        return;
+    };
+    let Some(mut picker) = pending.picker.take() else {
+        return;
+    };
+    match picker.show(ctx, &state.theme) {
+        FilePickerAction::Open => {
+            pending.picker = Some(picker);
+            ctx.data_mut(|data| data.insert_temp(output_picker_id(), pending));
+        }
+        FilePickerAction::Cancelled => {}
+        FilePickerAction::Confirmed(outcome) => {
+            if let Some(path) = outcome.paths.into_iter().next() {
+                let value = path.to_string_lossy().into_owned();
+                match pending.target {
+                    OutputPickTarget::Location => {
+                        state.preset.output_location = value;
+                        state.preset_modified = true;
+                    }
+                    OutputPickTarget::StructureRoot => {
+                        state.preset.output_location_structure_root = value;
+                        state.preset_modified = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_output_anchor(name: &str, rect: egui::Rect) {
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control(name, rect);
+    #[cfg(not(feature = "e2e"))]
+    let _ = (name, rect);
+}
 
 /// 起始点输入框水印（说明这是输入文件路径的一部分）。
 const STRUCTURE_ROOT_WATER: &str = "这是输入文件路径的一部分";
@@ -74,10 +148,10 @@ pub(crate) static TEST_MP4_CHECKBOX_RECT: std::sync::Mutex<Option<egui::Rect>> =
 
 /// 当前行剩余可见宽度：以滚动视口右边界裁剪，避免把滚动内容撑宽导致水平越界。
 fn remaining_visible_width(ui: &egui::Ui) -> f32 {
-    // ScrollArea 的 content Ui 宽度可能比可视视口多出滚动槽宽度，不能以 available_width
-    // 直接当右界；以滚动视口（clip_rect）右缘为硬上限。ScrollArea 的内容 Ui 已按全局
-    // `bar_inner_margin` 让出滚动条间距，因此不再额外减本页 gutter。
-    let safe_right = ui.clip_rect().right();
+    // 以当前 Ui 的 `max_rect` 右缘为硬上限：页面/卡片内边距与滚动槽已在父 Ui 的
+    // max_rect 中扣除；`clip_rect` 仍是窗口级裁剪矩形（不随 Frame 内边距收缩），
+    // 直接用它会把宽控件画进页面右内边距，贴到窗口右缘。
+    let safe_right = ui.max_rect().right();
     (safe_right - ui.cursor().left() - 2.0).max(0.0)
 }
 
@@ -182,29 +256,18 @@ pub fn container_is_mp4(container: &str) -> bool {
 fn suffix_menu_button(ui: &mut egui::Ui, current: &mut String) -> bool {
     let mut changed = false;
     let theme = crate::theme::current(ui.ctx());
-    // egui 的 menu_style 默认把 button_padding.x 压成 2px，项目文字会紧贴 hover 高亮框左缘。
-    // 通过 MenuConfig 覆盖菜单样式（子菜单继承同一配置），让项目文字/hover 框保留 10px 左内边距。
-    // 同时恢复上游项高 28、圆角 5、悬停/按下灰 α60/α80 与菜单外边距 10。
-    let menu_config =
-        egui::containers::menu::MenuConfig::new().style(move |style: &mut egui::Style| {
-            egui::containers::menu::menu_style(style);
-            style.spacing.menu_margin = egui::Margin::same(SUFFIX_MENU_MARGIN);
-            style.spacing.button_padding = egui::vec2(SUFFIX_MENU_ITEM_PADDING_X, 0.0);
-            style.spacing.interact_size.y = SUFFIX_MENU_ITEM_HEIGHT;
-            style.spacing.item_spacing.y = 0.0;
-            let widgets = &mut style.visuals.widgets;
-            for widget in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-                &mut widgets.open,
-            ] {
-                widget.corner_radius = egui::CornerRadius::same(SUFFIX_MENU_ITEM_RADIUS);
-            }
-            widgets.hovered.weak_bg_fill = theme.control_surface_hover;
-            widgets.active.weak_bg_fill = theme.control_surface_pressed;
-            widgets.open.weak_bg_fill = theme.control_surface_pressed;
-        });
+    // 菜单样式复用共享 3FUI 菜单配置：保留 10px 左内边距、项高 28、圆角 5、
+    // 悬停/按下灰 α60/α80 与菜单外边距 10（子菜单继承同一配置）。
+    let menu_config = crate::components::menu::styled_menu_config(
+        &theme,
+        crate::components::menu::MenuStyle {
+            margin: SUFFIX_MENU_MARGIN,
+            item_padding_x: SUFFIX_MENU_ITEM_PADDING_X,
+            item_height: SUFFIX_MENU_ITEM_HEIGHT,
+            item_radius: SUFFIX_MENU_ITEM_RADIUS,
+            item_spacing_y: 0.0,
+        },
+    );
     let (_menu_button_response, _) = egui::containers::menu::MenuButton::new("选择后缀")
         .config(menu_config)
         .ui(ui, |ui| {
@@ -254,6 +317,8 @@ fn suffix_menu_button(ui: &mut egui::Ui, current: &mut String) -> bool {
 /// 输出文件设置页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = state.theme;
+    #[cfg(target_arch = "wasm32")]
+    poll_output_picker(state, ui.ctx());
     #[cfg(test)]
     if crate::layout_probe::is_enabled() {
         if let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock() {
@@ -294,6 +359,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     "后缀",
                     SUFFIX_FIELD_WIDTH,
                 );
+                record_output_anchor("param.output_container", response.rect);
                 #[cfg(test)]
                 if crate::layout_probe::is_enabled()
                     && let Ok(mut slot) = TEST_SUFFIX_ROW_RECTS.lock()
@@ -383,6 +449,37 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 remaining_visible_width(ui),
                 "输出到原目录",
             );
+            let browse_output = response.changed && location == "浏览 ...";
+            record_output_anchor("param.output_location", response.response.rect);
+            #[cfg(target_arch = "wasm32")]
+            if browse_output {
+                let picker =
+                    FilePicker::new(FilePickerMode::OpenFolder, FilePicker::default_start_dir());
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        output_picker_id(),
+                        PendingOutputPicker {
+                            picker: Some(picker),
+                            target: OutputPickTarget::Location,
+                        },
+                    );
+                });
+                ui.ctx().request_repaint();
+            }
+            if let Some(paths) = crate::native_picker::pick_paths(
+                ui.ctx(),
+                egui::Id::unique("preset-output-location"),
+                crate::native_picker::FallbackPickKind::Folder,
+                "选择输出位置",
+                &[],
+                None,
+                None,
+                browse_output,
+            ) && let Some(path) = paths.into_iter().next()
+            {
+                state.preset.output_location = path.to_string_lossy().into_owned();
+                state.preset_modified = true;
+            }
             if response.changed {
                 if location == "输出到原目录" {
                     state.preset.output_location.clear();
@@ -390,13 +487,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     state.preset.output_location_structure_root.clear();
                     state.preset_modified = true;
                 } else if location == "浏览 ..." {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("选择输出位置")
-                        .pick_folder()
-                    {
-                        state.preset.output_location = path.to_string_lossy().into_owned();
-                        state.preset_modified = true;
-                    }
+                    // 浏览由统一选择器入口处理（桌面系统对话框/内置回退）。
                 } else {
                     state.preset.output_location = location;
                     state.preset_modified = true;
@@ -437,16 +528,43 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                         STRUCTURE_ROOT_WATER,
                     );
                     widgets::info_icon(ui, STRUCTURE_ROOT_TOOLTIP);
+                    let browse_root = response.changed && root == "浏览 ...";
+                    record_output_anchor("param.output_structure_root", response.response.rect);
+                    #[cfg(target_arch = "wasm32")]
+                    if browse_root {
+                        let picker = FilePicker::new(
+                            FilePickerMode::OpenFolder,
+                            FilePicker::default_start_dir(),
+                        );
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                output_picker_id(),
+                                PendingOutputPicker {
+                                    picker: Some(picker),
+                                    target: OutputPickTarget::StructureRoot,
+                                },
+                            );
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(paths) = crate::native_picker::pick_paths(
+                        ui.ctx(),
+                        egui::Id::unique("preset-output-structure-root"),
+                        crate::native_picker::FallbackPickKind::Folder,
+                        "选择保留子文件夹结构的起始目录",
+                        &[],
+                        None,
+                        None,
+                        browse_root,
+                    ) && let Some(path) = paths.into_iter().next()
+                    {
+                        state.preset.output_location_structure_root =
+                            path.to_string_lossy().into_owned();
+                        state.preset_modified = true;
+                    }
                     if response.changed {
                         if root == "浏览 ..." {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("选择保留子文件夹结构的起始目录")
-                                .pick_folder()
-                            {
-                                state.preset.output_location_structure_root =
-                                    path.to_string_lossy().into_owned();
-                                state.preset_modified = true;
-                            }
+                            // 浏览由统一选择器入口处理。
                         } else {
                             state.preset.output_location_structure_root = root;
                             state.preset_modified = true;

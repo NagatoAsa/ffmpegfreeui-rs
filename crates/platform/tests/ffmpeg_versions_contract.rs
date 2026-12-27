@@ -12,6 +12,8 @@ use std::ffi::OsString;
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::time::Instant;
@@ -69,6 +71,24 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// 同一测试二进制内「写可执行夹具 + 运行被测子进程」的串行锁（仅 Unix 测试使用）。
+///
+/// 根因：`std::fs::write` 写夹具脚本时会短暂持有可写 fd；若另一个测试线程此时
+/// fork/exec 自己的脚本，子进程在 exec 之前会继承该可写 fd，导致本测试随后 exec
+/// 自己刚写完的脚本时命中 `ETXTBSY`（Text file busy，偶发失败）。把写夹具与
+/// 运行被测扫描/检测的测试串行化，可确定性地消除该跨测试 fd 继承竞态；
+/// 断言强度与并行检测（`scan_concurrency_at_most_four` 内部并发）均不改变。
+#[cfg(unix)]
+static FIXTURE_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取夹具进程锁；单个测试失败后不因锁中毒而连带其它测试失败。
+#[cfg(unix)]
+fn lock_fixture_processes() -> std::sync::MutexGuard<'static, ()> {
+    FIXTURE_PROCESS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn path_text(path: &Path) -> String {
@@ -759,6 +779,7 @@ fn resolve_queue_programs_maps_all_features() {
 #[cfg(unix)]
 #[test]
 fn scan_groups_and_order() {
+    let _guard = lock_fixture_processes();
     let root = TempDir::new("scan-groups");
     let cwd_dir = root.join("cwd");
     let exe_dir = root.join("exe");
@@ -918,6 +939,7 @@ fn candidate(dir: &Path) -> ScanCandidate {
 #[cfg(unix)]
 #[test]
 fn detect_directory_version_components_and_shared() {
+    let _guard = lock_fixture_processes();
     let root = TempDir::new("detect");
     let dir = root.join("versioned");
     write_script(
@@ -979,9 +1001,46 @@ fn detect_directory_version_components_and_shared() {
     assert_eq!(entry.version_text(), "未找到组件");
 }
 
+/// 回归：可执行夹具仍被写入（持有可写句柄）时 exec 会得到 `ETXTBSY`；
+/// 检测应在超时预算内等待/重试短暂忙，而不是把该组件直接判为不可用。
+#[cfg(unix)]
+#[test]
+fn detect_directory_retries_while_executable_is_being_written() {
+    let _guard = lock_fixture_processes();
+    let root = TempDir::new("detect-busy");
+    let dir = root.join("busy");
+    let script = write_script(
+        &dir,
+        FfmpegComponent::Ffmpeg,
+        &version_script(FfmpegComponent::Ffmpeg, "8.0.1", false),
+    );
+
+    // 持有可写句柄：此时 exec 该脚本会返回 ETXTBSY；稍后释放，模拟并行测试 fork
+    // 时继承写入 fd / 外部安装器正在替换二进制。
+    let busy = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("打开夹具写句柄失败");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(busy);
+    });
+
+    let entry = detect_directory(&candidate(&dir), None, VERSION_TIMEOUT);
+    release.join().expect("释放写句柄线程不应 panic");
+    assert_eq!(
+        entry.version.as_deref(),
+        Some("8.0.1"),
+        "短暂 ETXTBSY 应在超时内重试成功"
+    );
+    assert!(entry.available);
+    assert!(!entry.shared);
+}
+
 #[cfg(unix)]
 #[test]
 fn detect_directory_falls_back_to_next_component_and_requires_exit_zero() {
+    let _guard = lock_fixture_processes();
     let root = TempDir::new("detect-fallback");
     let dir = root.join("fallback");
     // ffmpeg 输出了版本行但退出码非 0 → 不算成功。
@@ -1037,6 +1096,7 @@ fn detect_directory_falls_back_to_next_component_and_requires_exit_zero() {
 #[cfg(unix)]
 #[test]
 fn detect_directory_timeout_continues_with_next_component() {
+    let _guard = lock_fixture_processes();
     let root = TempDir::new("detect-timeout");
     let dir = root.join("slow-ffmpeg");
     write_executable(&dir, FfmpegComponent::Ffmpeg, "#!/bin/sh\nsleep 30\n");
@@ -1075,6 +1135,7 @@ fn spawn_child_script(dir: &Path, component: FfmpegComponent) -> (PathBuf, PathB
 #[cfg(unix)]
 #[test]
 fn scan_timeout_and_cancel_kills_children() {
+    let _guard = lock_fixture_processes();
     // 超时：进程树（脚本 + 后台 sleep 子进程）都应被终止。
     let root = TempDir::new("scan-timeout");
     let timeout_dir = root.join("timeout");
@@ -1183,6 +1244,7 @@ fn scan_timeout_and_cancel_kills_children() {
 #[cfg(unix)]
 #[test]
 fn scan_concurrency_at_most_four() {
+    let _guard = lock_fixture_processes();
     let root = TempDir::new("scan-concurrency");
     let mut dirs = Vec::new();
     let mut custom_refs = Vec::new();

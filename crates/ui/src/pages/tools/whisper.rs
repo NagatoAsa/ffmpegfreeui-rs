@@ -11,13 +11,23 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::tools::whisper::{
-    WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions, build_whisper_command,
-    extension_for_format, validate_whisper_options, with_format_extension,
+    WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions, extension_for_format,
+    with_format_extension,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::tools::whisper::{build_whisper_command, validate_whisper_options};
 
-use crate::pages::tools::{enum_combo, status_line, submit_queue_scheduled, take_dropped_paths};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::tools::submit_queue_scheduled;
+#[cfg(target_arch = "wasm32")]
+use crate::pages::tools::{ServerToolRequest, submit_server_tool};
+use crate::pages::tools::{
+    action_disabled_reason, enum_combo, record_action_anchor, record_anchor, status_line,
+    take_dropped_paths, whisper_filter_disabled_reason,
+};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -314,6 +324,9 @@ fn slider_value_from_text(text: &str, default: f64, min: f64, max: f64) -> f64 {
 /// 无能力横幅，标题说明同行；字段成对/成组单行；数字参数使用彩色 TrackBar。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
 
     let dropped = take_dropped_paths(ui);
     if let Some(path) = dropped.first() {
@@ -327,7 +340,13 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
     // 能力探测结果只用于是否可入队，不再在主界面常驻横幅/状态胶囊。
     let filters = app.capabilities.as_ref().map(|caps| caps.filters.clone());
     let available = filters.as_ref().map(whisper_filter_available);
-    let clickable = available != Some(false);
+    let filter_block = whisper_filter_disabled_reason(available);
+    let add_disabled_reason = if web_blocked {
+        web_reason.clone()
+    } else {
+        filter_block.unwrap_or("").to_owned()
+    };
+    let clickable = available != Some(false) && !web_blocked;
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -347,6 +366,9 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
             "Whisper 滤镜入队前会再次校验当前 ffmpeg 构建；如缺少滤镜会给出原因。",
         );
     });
+    if let Some(reason) = filter_block {
+        widgets::wrapped_label(ui, reason, theme.error, theme.font_small);
+    }
     ui.add_space(8.0);
 
     let input_before = page.input.clone();
@@ -360,61 +382,94 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
             widgets::semantic_button(ui, "添加到编码队列", widgets::ButtonTone::Neutral, 150.0)
                 .on_hover_text("校验 whisper 参数并加入编码队列（不直接执行）")
         });
-        if add.inner.clicked() {
+        record_action_anchor(add.inner.rect, "tools.whisper.add_queue", clickable);
+        let add = add
+            .inner
+            .on_disabled_hover_text(add_disabled_reason.as_str());
+        if add.clicked() {
             page.errors.clear();
             let result = (|| -> Result<(), String> {
                 let options = build_options(page)?;
-                validate_whisper_options(&options).map_err(|error| {
-                    error
-                        .to_string()
-                        .trim_start_matches("参数无效：")
-                        .to_owned()
-                })?;
-                let filters = filters
-                    .clone()
-                    .ok_or_else(|| "尚未完成 ffmpeg 能力探测，无法校验 whisper 滤镜".to_owned())?;
-                let command =
-                    build_whisper_command(&options, &filters).map_err(|error| error.to_string())?;
-                let stem = Path::new(&options.destination)
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "字幕".to_owned());
-                let task_name = format!("Whisper 生成字幕 {stem}");
-                if task_name.is_empty() {
-                    return Err("任务名为空".to_owned());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // Web: server validates paths/models/filters and builds the
+                    // command; the browser cannot inspect local files.
+                    if submit_server_tool(ServerToolRequest::Whisper {
+                        options: Box::new(options),
+                    }) {
+                        page.status = "正在提交…".to_owned();
+                    } else {
+                        page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+                    }
+                    return Ok(());
                 }
-                if submit_queue_scheduled(
-                    FfmpegFeature::PrimaryEncode,
-                    &task_name,
-                    Some(options.input.clone()),
-                    vec![command],
-                ) {
-                    page.status = "已添加到编码队列".to_owned();
-                } else {
-                    page.status = "工具运行器不可用：命令未提交".to_owned();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    validate_whisper_options(&options).map_err(|error| {
+                        error
+                            .to_string()
+                            .trim_start_matches("参数无效：")
+                            .to_owned()
+                    })?;
+                    let filters = filters.clone().ok_or_else(|| {
+                        "尚未完成 ffmpeg 能力探测，无法校验 whisper 滤镜".to_owned()
+                    })?;
+                    let command = build_whisper_command(&options, &filters)
+                        .map_err(|error| error.to_string())?;
+                    let stem = Path::new(&options.destination)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "字幕".to_owned());
+                    let task_name = format!("Whisper 生成字幕 {stem}");
+                    if task_name.is_empty() {
+                        return Err("任务名为空".to_owned());
+                    }
+                    if submit_queue_scheduled(
+                        FfmpegFeature::PrimaryEncode,
+                        &task_name,
+                        Some(options.input.clone()),
+                        vec![command],
+                    ) {
+                        page.status = "已添加到编码队列".to_owned();
+                    } else {
+                        page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+                    }
+                    Ok(())
                 }
-                Ok(())
             })();
             if let Err(error) = result {
                 page.errors.push(error);
             }
         }
-        if super::tone_button(ui, "重置页面", widgets::ButtonTone::Neutral, 100.0).clicked() {
+        let reset_button = super::tone_button(ui, "重置页面", widgets::ButtonTone::Neutral, 100.0);
+        record_anchor(reset_button.rect, "tools.whisper.reset");
+        if reset_button.clicked() {
             reset_page(page);
         }
-        if super::tone_button(ui, "输出文件另存为", widgets::ButtonTone::Neutral, 150.0).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择字幕输出文件")
-                .add_filter("所有文件", &["*"])
-                .set_file_name(
-                    Path::new(&page.destination)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )
-                .save_file()
+        // 桌面专属「另存为」系统对话框：Web 无等价（输出路径可直接在文本框中填写），静默隐藏。
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            page.destination = path.to_string_lossy().into_owned();
+            let save_as_button =
+                super::tone_button(ui, "输出文件另存为", widgets::ButtonTone::Neutral, 150.0);
+            record_anchor(save_as_button.rect, "tools.whisper.save_as");
+            let save_as_clicked = save_as_button.clicked();
+            let default_name = Path::new(&page.destination)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(paths) = crate::native_picker::pick_paths(
+                ui.ctx(),
+                egui::Id::unique("tools-whisper-save"),
+                crate::native_picker::FallbackPickKind::Save,
+                "选择字幕输出文件",
+                &[("所有文件", &["*"])],
+                None,
+                Some(&default_name),
+                save_as_clicked,
+            ) && let Some(path) = paths.into_iter().next()
+            {
+                page.destination = path.to_string_lossy().into_owned();
+            }
         }
     });
     ui.add_space(8.0);
@@ -430,13 +485,14 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        widgets::text_field(
+        let input_field = widgets::text_field(
             ui,
             "whisper-input",
             &mut page.input,
             "视频或音频文件（可拖入文件/目录）",
             input_width,
         );
+        record_anchor(input_field.rect, "tools.whisper.input");
         super::cell(ui, 120.0, 32.0, |ui| {
             widgets::text_field(
                 ui,
@@ -471,13 +527,14 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        widgets::text_field(
+        let model_field = widgets::text_field(
             ui,
             "whisper-model",
             &mut page.model,
             "/models/ggml-medium.bin",
             model_width,
         );
+        record_anchor(model_field.rect, "tools.whisper.model");
         super::cell(ui, 120.0, 32.0, |ui| {
             widgets::combo_enum_field(
                 ui,
@@ -766,13 +823,14 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut WhisperPageState) {
                 150.0,
             );
         });
-        widgets::text_field(
+        let destination_field = widgets::text_field(
             ui,
             "whisper-destination",
             &mut page.destination,
             "输出文件",
             destination_width,
         );
+        record_anchor(destination_field.rect, "tools.whisper.destination");
     });
 
     status_line(ui, theme, &page.status);

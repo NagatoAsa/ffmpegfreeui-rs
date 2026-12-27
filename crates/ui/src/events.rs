@@ -7,8 +7,10 @@
 //!
 //! 队列、播放器与设置命令由应用层按副作用分别桥接。
 
+use crate::time::Duration;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+
+use crate::time::Instant;
 
 use eframe::egui;
 
@@ -274,6 +276,17 @@ pub enum ConfirmAction {
     None,
 }
 
+impl ConfirmAction {
+    /// 是否为桌面退出/停服生命周期动作。
+    ///
+    /// 浏览器壳（wasm）不得构造或渲染这类确认：Web 没有退出程序/停止服务的概念，
+    /// 服务生命周期归容器/编排器；登出只结束浏览器会话。
+    #[must_use]
+    pub fn is_quit(self) -> bool {
+        matches!(self, Self::Quit | Self::QuitIgnoreSaveError)
+    }
+}
+
 /// 确认对话框内容（暗色卡片 + 遮罩，由 `app` 渲染）。
 #[derive(Debug, Clone)]
 pub struct ConfirmDialog {
@@ -348,6 +361,8 @@ pub struct ErrorDialog {
     pub message: String,
     /// 唯一「确定」按钮文字。
     pub confirm_text: String,
+    /// 关联任务 id（仅任务失败弹窗）：`Some` 时额外提供「查看日志」动作。
+    pub task_id: Option<String>,
 }
 
 impl ErrorDialog {
@@ -358,7 +373,15 @@ impl ErrorDialog {
             title: title.into(),
             message: message.into(),
             confirm_text: "确定".to_owned(),
+            task_id: None,
         }
+    }
+
+    /// 关联失败任务 id：错误模态额外显示「查看日志」动作（点击后打开该任务日志）。
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
     }
 }
 
@@ -525,6 +548,8 @@ pub enum AppUiEvent {
         title: String,
         /// 正文（如「恢复编码队列失败：{err}」）。
         message: String,
+        /// 关联任务 id（任务失败弹窗）：`Some` 时提供「查看日志」动作。
+        task_id: Option<String>,
     },
     /// 展示阻塞式信息模态（单「确定」；如 `-test` 的「哔哔」）。
     ShowInfoDialog {
@@ -545,6 +570,27 @@ pub enum AppUiEvent {
         /// 结果。
         outcome: QueueBatchAddOutcome,
     },
+}
+
+/// 待处理的「打开任务日志」请求（错误弹窗「查看日志」→ 队列页日志窗口）。
+static OPEN_TASK_LOG_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// 请求队列页打开指定任务的日志窗口（由错误弹窗「查看日志」动作触发）。
+///
+/// 队列页下一帧消费该请求：选中该任务并打开/激活其日志 Tab。
+pub fn request_open_task_log(task_id: impl Into<String>) {
+    *OPEN_TASK_LOG_REQUEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task_id.into());
+}
+
+/// 取走待处理的打开任务日志请求（一次性；无请求为 `None`）。
+#[must_use]
+pub fn take_open_task_log() -> Option<String> {
+    OPEN_TASK_LOG_REQUEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
 }
 
 /// UI 事件 sink：app 侧实现，UI 每帧 `try_recv` 轮询（非阻塞）。
@@ -655,6 +701,34 @@ pub enum UiCommand {
     SaveSettings,
     /// 立即把当前自恢复开关下发给队列引擎（不等设置写盘：写盘失败时内存/运行时开关也已生效）。
     ApplyQueueSelfRecovery,
+}
+
+/// 浏览器壳把 `UiCommand` 映射到的 FFmpeg 后端命令。
+///
+/// 原生 `app.rs` 直接处理 `UiCommand::{RecheckFfmpeg,ScanFfmpegVersions}`（本地探测/扫描
+/// 线程）；wasm 壳通过本映射委托 `FfmpegBackend`（服务端 `/ffmpeg`、`/ffmpeg/scan`、
+/// `/ffmpeg/capabilities`），不启动本地进程/线程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfmpegCommand {
+    /// 重新读取 `/ffmpeg` 状态并探测能力（`UiCommand::RecheckFfmpeg`）。
+    Recheck,
+    /// 扫描指定代次（`UiCommand::ScanFfmpegVersions`）。
+    Scan {
+        /// 发起扫描时的页面代次。
+        generation: u64,
+    },
+}
+
+/// 从 `UiCommand` 提取 FFmpeg 后端命令；其它命令返回 `None`。
+#[must_use]
+pub fn ffmpeg_command(command: &UiCommand) -> Option<FfmpegCommand> {
+    match command {
+        UiCommand::RecheckFfmpeg => Some(FfmpegCommand::Recheck),
+        UiCommand::ScanFfmpegVersions { generation } => Some(FfmpegCommand::Scan {
+            generation: *generation,
+        }),
+        _ => None,
+    }
 }
 
 impl UiCommand {

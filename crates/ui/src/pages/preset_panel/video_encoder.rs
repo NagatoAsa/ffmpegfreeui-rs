@@ -1,11 +1,13 @@
 //! 视频参数 | 编码器：媒体类型 → 编码标准 → 编码器三级联动 + 通用设置/特定选项/
 //! 分段编码 & 断点续编/基准测试四组，以及编码器基准测试卡片与 GPU/线程说明。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::command::generate_benchmark_stage;
 use ffmpegfreeui_rs_core::encoder::{
     EncoderKind, ResolvedVideoEncoder, VideoEncoderData, find_video_encoder, video_categories_of,
@@ -162,7 +164,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     state.benchmark.poll();
     if state.benchmark.is_running() {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
+            .request_repaint_after(crate::time::Duration::from_millis(100));
     }
     if let Some(message) = state.benchmark.take_pending_dialog() {
         state.error_dialog = Some(ErrorDialog::new("基准测试失败", message));
@@ -873,7 +875,9 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
         // 开始 / 停止 + 运行状态。
         ui.horizontal(|ui| {
             let can_start = block_reason.is_none() && !running && !confirm_pending;
-            let start = ui.add_enabled(can_start, egui::Button::new("开始测试"));
+            let start = widgets::plain_button_enabled(ui, "开始测试", can_start);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("benchmark.start", start.rect);
             let start = match &block_reason {
                 Some(reason) if !running => start.on_disabled_hover_text(reason),
                 _ => start,
@@ -881,7 +885,9 @@ fn render_benchmark_card(state: &mut AppState, ui: &mut egui::Ui) {
             if start.clicked() {
                 state.benchmark.request_start();
             }
-            let stop = ui.add_enabled(running, egui::Button::new("停止"));
+            let stop = widgets::plain_button_enabled(ui, "停止", running);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("benchmark.cancel", stop.rect);
             if stop.clicked() {
                 state.benchmark.stop();
             }
@@ -1067,10 +1073,16 @@ fn render_benchmark_confirm(state: &mut AppState, ui: &egui::Ui) {
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("开始测试").clicked() {
+            let confirm = ui.button("开始测试");
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("benchmark.confirm.start", confirm.rect);
+            if confirm.clicked() {
                 action = Some(true);
             }
-            if ui.button("取消").clicked() {
+            let cancel = ui.button("取消");
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("benchmark.confirm.cancel", cancel.rect);
+            if cancel.clicked() {
                 action = Some(false);
             }
         });
@@ -1083,6 +1095,18 @@ fn render_benchmark_confirm(state: &mut AppState, ui: &egui::Ui) {
 }
 
 /// 生成基准测试命令并启动（预设快照；之后的参数改动不影响本次测试）。
+#[cfg(target_arch = "wasm32")]
+fn start_benchmark(state: &mut AppState) {
+    // 浏览器不生成/执行本地命令：把当前预设快照与分辨率下标交给服务端基准运行。
+    let resolution_index = state.benchmark.resolution_index();
+    let preset = state.preset.clone();
+    if let Err(error) = state.benchmark.start_remote(preset, resolution_index) {
+        state.benchmark.report_failure(error);
+    }
+}
+
+/// 生成基准测试命令并启动（预设快照；之后的参数改动不影响本次测试）。
+#[cfg(not(target_arch = "wasm32"))]
 fn start_benchmark(state: &mut AppState) {
     // 基准测试使用「主要编码任务」功能解析的 ffmpeg。
     let program: PathBuf = state

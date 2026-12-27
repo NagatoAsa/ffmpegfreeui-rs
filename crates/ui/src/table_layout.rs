@@ -20,6 +20,82 @@ pub const DEFAULT_COLUMN_MIN_WIDTH: f32 = 24.0;
 /// `grow = true` 的尾部/弹性列默认可收缩到的最小宽度。
 pub const DEFAULT_FILL_MIN_WIDTH: f32 = 48.0;
 
+/// 表格作用域视觉 token（行文字/斑马底/悬停/选中/表头描边）。
+///
+/// 各页只传入本表所需的 token，由共享函数写入当前 `Ui`；页面不再直接操作
+/// `visuals_mut().widgets`。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TableVisuals {
+    /// 表格行文字色（`visuals.override_text_color`）。
+    pub row_text: Option<egui::Color32>,
+    /// 斑马行底色（`visuals.faint_bg_color`）。
+    pub alt_bg: Option<egui::Color32>,
+    /// 悬停行填充（`widgets.hovered.weak_bg_fill`）。
+    pub hover_weak_bg: Option<egui::Color32>,
+    /// 悬停行背景（`widgets.hovered.bg_fill`；可设透明关闭整行底色）。
+    pub hover_bg: Option<egui::Color32>,
+    /// 选中行背景（`selection.bg_fill`）。
+    pub row_selected_bg: Option<egui::Color32>,
+    /// 选中行文字描边（`selection.stroke`）。
+    pub row_selected_stroke: Option<egui::Stroke>,
+    /// 悬停描边（`widgets.hovered.bg_stroke`）。
+    pub hover_bg_stroke: Option<egui::Stroke>,
+    /// 非交互描边（`widgets.noninteractive.bg_stroke`）。
+    pub noninteractive_bg_stroke: Option<egui::Stroke>,
+    /// 激活描边（`widgets.active.bg_stroke`）。
+    pub active_bg_stroke: Option<egui::Stroke>,
+    /// `style.interaction.selectable_labels` 覆盖。
+    pub selectable_labels: Option<bool>,
+}
+
+impl TableVisuals {
+    /// 把本表 token 写入当前作用域；`None` 字段保持主题默认。
+    pub fn apply(&self, ui: &mut egui::Ui) {
+        if let Some(selectable) = self.selectable_labels {
+            ui.style_mut().interaction.selectable_labels = selectable;
+        }
+        let visuals = ui.visuals_mut();
+        if let Some(color) = self.row_text {
+            visuals.override_text_color = Some(color);
+        }
+        if let Some(color) = self.alt_bg {
+            visuals.faint_bg_color = color;
+        }
+        if let Some(color) = self.hover_weak_bg {
+            visuals.widgets.hovered.weak_bg_fill = color;
+        }
+        if let Some(color) = self.hover_bg {
+            visuals.widgets.hovered.bg_fill = color;
+        }
+        if let Some(color) = self.row_selected_bg {
+            visuals.selection.bg_fill = color;
+        }
+        if let Some(stroke) = self.row_selected_stroke {
+            visuals.selection.stroke = stroke;
+        }
+        if let Some(stroke) = self.hover_bg_stroke {
+            visuals.widgets.hovered.bg_stroke = stroke;
+        }
+        if let Some(stroke) = self.noninteractive_bg_stroke {
+            visuals.widgets.noninteractive.bg_stroke = stroke;
+        }
+        if let Some(stroke) = self.active_bg_stroke {
+            visuals.widgets.active.bg_stroke = stroke;
+        }
+    }
+}
+
+/// 保存当前 `Ui` 的 visuals（表格作用域外恢复用）。
+#[must_use]
+pub fn save_visuals(ui: &egui::Ui) -> egui::Visuals {
+    ui.visuals().clone()
+}
+
+/// 恢复此前 [`save_visuals`] 的 visuals（共享表格作用域用）。
+pub fn restore_visuals(ui: &mut egui::Ui, saved: egui::Visuals) {
+    *ui.visuals_mut() = saved;
+}
+
 /// 单列布局约束。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColumnSpec {

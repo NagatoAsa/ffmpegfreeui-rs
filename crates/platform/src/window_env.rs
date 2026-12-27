@@ -9,6 +9,56 @@ use ffmpegfreeui_rs_core::settings::LinuxBackend;
 #[cfg(target_os = "linux")]
 const LINUX_BACKEND_ENV: &str = "FFMPEGFREEUI_RS_BACKEND";
 
+/// 宿主机平台（用于可测试地判断 Linux 专属“窗口后端”设置是否有效）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackendHost {
+    /// Linux（X11 / Wayland 后端设置生效）。
+    Linux,
+    /// Windows（窗口后端设置无效，应隐藏/禁用）。
+    Windows,
+    /// macOS（窗口后端设置无效）。
+    MacOs,
+    /// 其它平台（窗口后端设置无效）。
+    Other,
+}
+
+impl WindowBackendHost {
+    /// 当前编译/运行宿主平台。
+    #[must_use]
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
+            Self::Other
+        }
+    }
+}
+
+/// 指定宿主上「设置 → 界面显示 → 窗口后端」是否有效（仅 Linux 的 X11/Wayland 需要）。
+///
+/// Windows/macOS 的窗口由系统管理，`ui.linux_backend` 设置无作用，设置页应隐藏该行。
+#[must_use]
+pub fn window_backend_setting_available(host: WindowBackendHost) -> bool {
+    host == WindowBackendHost::Linux
+}
+
+/// 当前宿主上「窗口后端」设置是否有效。
+#[must_use]
+pub fn window_backend_setting_available_here() -> bool {
+    window_backend_setting_available(WindowBackendHost::current())
+}
+
 /// 已完成解析与必要环境准备的窗口后端选择。
 ///
 /// 非 Linux 平台不读取或修改窗口环境，实例为空结构。
@@ -134,5 +184,25 @@ mod tests {
             resolve_linux_backend(LinuxBackend::Wayland, Some("bogus")),
             LinuxBackend::Wayland
         );
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn window_backend_setting_is_linux_only() {
+        assert!(window_backend_setting_available(WindowBackendHost::Linux));
+        assert!(!window_backend_setting_available(
+            WindowBackendHost::Windows
+        ));
+        assert!(!window_backend_setting_available(WindowBackendHost::MacOs));
+        assert!(!window_backend_setting_available(WindowBackendHost::Other));
+        // 当前宿主结果与平台条件一致。
+        #[cfg(target_os = "linux")]
+        assert!(window_backend_setting_available_here());
+        #[cfg(not(target_os = "linux"))]
+        assert!(!window_backend_setting_available_here());
     }
 }

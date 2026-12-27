@@ -164,7 +164,7 @@ impl FilterDialogKind {
     }
 
     /// 弹窗尺寸表：逐项对齐 3FUI `Form_v6_参数面板_*.Designer.vb` 的 ClientSize
-    /// （96 DPI = egui points；来源 alignment-report §4.1）。
+    /// （96 DPI = egui points）。
     fn default_size(self) -> [f32; 2] {
         match self {
             // 烧录字幕 1184×611（+344 高相对旧 720→按 Designer 611，含最小高度修正）。
@@ -313,23 +313,35 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     {
         guard.open = None;
     }
+
+    // 画面裁剪弹窗关闭（完成/标题栏 X/Esc）：取消远端裁剪预览并释放缓存。
+    if (close || !window_open) && kind == FilterDialogKind::Crop {
+        crop::release_remote_preview(ctx);
+    }
 }
 
-/// `FFMPEGFREEUI_RS_DIALOG_DEMO=<key>`：截图/演示时自动打开一次弹窗。
+/// `FFMPEGFREEUI_RS_DIALOG_DEMO=<key>`：截图/演示时自动打开一次弹窗（仅桌面环境变量）。
 fn demo_inject(state: &mut AppState) {
-    let Ok(mut guard) = dialog_state().lock() else {
-        return;
-    };
-    if guard.demo_done || guard.open.is_some() {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = state;
     }
-    guard.demo_done = true;
-    let Ok(value) = std::env::var("FFMPEGFREEUI_RS_DIALOG_DEMO") else {
-        return;
-    };
-    if let Some(kind) = FilterDialogKind::from_env_key(&value) {
-        apply_demo_patch(kind, &mut state.preset);
-        guard.open = Some(kind);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(mut guard) = dialog_state().lock() else {
+            return;
+        };
+        if guard.demo_done || guard.open.is_some() {
+            return;
+        }
+        guard.demo_done = true;
+        let Ok(value) = std::env::var("FFMPEGFREEUI_RS_DIALOG_DEMO") else {
+            return;
+        };
+        if let Some(kind) = FilterDialogKind::from_env_key(&value) {
+            apply_demo_patch(kind, &mut state.preset);
+            guard.open = Some(kind);
+        }
     }
 }
 
@@ -564,6 +576,8 @@ pub(crate) fn master_switch(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let response = widgets::switch_field(ui, id, enabled, text);
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(&format!("filter_dialog.switch.{id}"), response.rect);
                 changed = response.changed();
                 record_layout("switch", text, None, &response);
             });

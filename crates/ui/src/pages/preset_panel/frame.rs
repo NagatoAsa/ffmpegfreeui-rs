@@ -189,7 +189,12 @@ fn filter_group(
         for row in button_rows {
             multi_column_row(ui, |ui| {
                 for (label, kind) in *row {
-                    if widgets::toolbar_button(ui, label, 150.0).clicked() {
+                    let response = widgets::toolbar_button(ui, label, 150.0);
+                    crate::pages::tools::record_anchor(
+                        response.rect,
+                        &format!("param.frame.filter.{label}"),
+                    );
+                    if response.clicked() {
                         filters_dialogs::open(state, *kind);
                     }
                 }
@@ -379,6 +384,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             // 画面裁剪交互(150)+ crop(150)+ 行内说明(Fill)。
             multi_column_row(ui, |ui| {
                 let crop_button = widgets::toolbar_button(ui, "画面裁剪交互", CROP_BUTTON_WIDTH);
+                crate::pages::tools::record_anchor(crop_button.rect, "param.frame.crop");
                 #[cfg(test)]
                 if let Ok(mut slot) = TEST_CROP_BUTTON_RECT.lock() {
                     *slot = Some(crop_button.rect);

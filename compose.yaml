@@ -1,0 +1,102 @@
+name: ffmpegfreeui-rs
+
+# 浏览器 WebUI 单服务部署示例。默认非 root；数据、媒体与 FFmpeg 由宿主机卷提供。
+# 镜像不含 FFmpeg/Node/X11/wgpu，使用时需在「FFmpeg 版本管理」登记并分配宿主 FFmpeg。
+#
+# 快速开始、权限、密码、反向代理、GPU 透传与故障排查见 README 与 docs/DOCKER.md。
+# 非 1000 宿主必须保留 env 前缀：env UID=$(id -u) GID=$(id -g) docker compose up -d --build
+# 默认不启用 GPU 透传；需要硬件编码时见下方「可选：GPU / 硬件编码透传」分区。
+
+services:
+  web:
+    # === 基础服务 ===
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${FFMPEGFREEUI_IMAGE:-ffmpegfreeui-rs:local}
+    # 默认与宿主用户一致；非 1000 宿主用 env UID=$(id -u) GID=$(id -g) 注入。
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      # 默认仅绑定回环；局域网直连设 FFMPEGFREEUI_BIND=0.0.0.0；TLS 交给同机反向代理。
+      - "${FFMPEGFREEUI_BIND:-127.0.0.1}:${FFMPEGFREEUI_PORT:-8080}:8080"
+    environment:
+      # 密码必须外部注入；留空时服务启动失败（退出码 2）。修改环境变量密码需
+      # `docker compose up -d --force-recreate`；仅修改密码文件时可 `restart`。
+      FFMPEGFREEUI_RS_WEB_PASSWORD: ${FFMPEGFREEUI_RS_WEB_PASSWORD:-}
+      # 容器内媒体根与反向代理/Cookie 配置：
+      FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS: ${FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS:-/media}
+      FFMPEGFREEUI_RS_WEB_ALLOWED_ORIGINS: ${FFMPEGFREEUI_RS_WEB_ALLOWED_ORIGINS:-}
+      FFMPEGFREEUI_RS_WEB_COOKIE_SECURE: ${FFMPEGFREEUI_RS_WEB_COOKIE_SECURE:-0}
+      # NVIDIA NVENC（可选）：需同时取消 GPU 分区的 # gpus: all；默认只 utility,compute，
+      # 缺 video 会缺 libnvidia-encode；仅 utility,video 缺 compute（CUDA/libcuda）；utility 保留 NVML 监控。
+      # NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      # 可选：改用挂载的密码文件（优先于环境变量）；启用文末 secrets 后取消下一行注释。
+      # FFMPEGFREEUI_RS_WEB_PASSWORD_FILE: /run/secrets/ffmpegfreeui_rs_web_password
+      # 仅显式 root 启动时生效；默认空值（root 留空回退 1000/1000，非 root 留空不告警）。
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
+    volumes:
+      # /data 必须对容器用户可写；/media 为媒体根；/opt/ffmpeg 为宿主 FFmpeg。
+      - ./data:/data
+      - ${MEDIA_DIR:-./media}:/media
+      - ${FFMPEG_DIR:-./ffmpeg}:/opt/ffmpeg:ro
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+    # === 可选：GPU / 硬件编码透传（默认关闭；未在 GPU 环境实机验证） ===
+    # VAAPI/QSV/NVENC 硬件编码需同时满足：设备透传 + 宿主 FFmpeg 编入对应编码器 + 预设选择对应编码器。
+    # GPU 监控（含 NVML）是独立链路，另需驱动/设备与 /sys 或 utility 能力。
+    # 步骤、验证与失败排查见 README「Docker 中启用硬件编码（GPU 透传）」与 docs/DOCKER.md §6。
+    #
+    # Intel/AMD VAAPI/QSV：取消下面 5 行注释；宿主需有 /dev/dri 且 FFmpeg 支持 vaapi/qsv。
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - render
+    #   - video
+    #
+    # NVIDIA NVENC/NVML：宿主安装并配置 nvidia-container-toolkit；Compose 需支持 gpus 字段
+    # （旧版用 deploy reservations 或 docker run --gpus all）。取消下一行注释，并取消 environment 中
+    # NVIDIA_DRIVER_CAPABILITIES 的注释（compute,utility,video 或 all；compute=CUDA/libcuda，utility=NVML，
+    # video=libnvidia-encode/libnvcuvid；默认只 utility,compute 缺 video；仅 utility,video 缺 compute；
+    # 仅 video 丢 NVML）；FFmpeg 只需 nvenc；NVML/编码库由 NVIDIA 运行时注入，不是 FFmpeg 目录。
+    # gpus: all
+    #
+    # GPU 监控（可选，独立链路）：容器默认已有 /proc；NVIDIA NVML 还需 utility 能力；需要时把下面一项合并到上方 volumes 列表
+    # （不要重复 volumes: 键）：
+    #   - /sys:/sys:ro
+
+    # === 可选：只读根文件系统 ===
+    # 取消下面 2 行注释；/data、/media 仍需可写卷，/tmp 使用临时文件系统。
+    # read_only: true
+    # tmpfs:
+    #   - /tmp
+
+    # === 反向代理 / TLS ===
+    # 应用不内置 TLS，默认仅回环。反代转发到 127.0.0.1:8080 并保留 Host；TLS 在反代终止时
+    # 设 FFMPEGFREEUI_RS_WEB_COOKIE_SECURE=1；仅当反代改写 Host 时设置
+    # FFMPEGFREEUI_RS_WEB_ALLOWED_ORIGINS。详见 docs/DOCKER.md §5。
+
+    # === 显式 root 启动：PUID/PGID ===
+    # PUID/PGID 已在上方 environment 映射（默认空值）。
+    # 方式 A：把 user 改为 "0:0"（留空回退 1000/1000；需指定时传入 PUID/PGID）。
+    # 方式 B：不改文件：env UID=0 GID=0 PUID=$(id -u) PGID=$(id -g) docker compose up -d
+    # 该模式会清空 group_add 补充组，GPU 透传优先使用默认非 root；入口只 chown /data。
+    #
+    # === 可选：密码文件（推荐生产） ===
+    # 取消 environment 中 FFMPEGFREEUI_RS_WEB_PASSWORD_FILE 的注释，并启用文末 secrets 分区。
+    # 只修改挂载的密码文件时用 `docker compose restart`；修改环境变量密码需重建容器。
+    #
+    # === 升级 / 备份 / 互斥 ===
+    # 升级：docker compose down → 备份 ./data → 更新镜像/源码 → docker compose up -d。
+    # 备份 ./data 即可保留设置/预设/队列；同一 ./data 只能由 Web 或桌面版一方使用。
+    # 任务状态与完整升级/备份说明见 docs/DOCKER.md §8。
+
+# === 可选：密码文件 secrets（与 web 的 FFMPEGFREEUI_RS_WEB_PASSWORD_FILE 配套） ===
+# 取消下面 3 行注释：
+# secrets:
+#   ffmpegfreeui_rs_web_password:
+#     file: ./secrets/web_password.txt
+# 并在 services.web 下加入：
+# secrets:
+#   - ffmpegfreeui_rs_web_password

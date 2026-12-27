@@ -1,0 +1,84 @@
+[package]
+name = "ffmpegfreeui-rs-ui-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WASM browser shell and HTTP/SSE adapters for the egui WebUI"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[features]
+# 浏览器 e2e 测试钩子（`window.__ffmpegfreeuiE2E`、`ui::e2e` 控件锚点）。
+# 仅 `scripts/build-webui-wasm.sh --e2e` 启用；生产构建不包含任何 e2e 代码/字符串。
+e2e = ["ffmpegfreeui-rs-ui/e2e"]
+
+# Pure Rust model dependencies shared by the wasm shell and the non-wasm `core`
+# tests (`crates/ui-web/src/core/**` is compiled natively so its state machines
+# and DTO/command mapping are unit-tested without a browser). No new crates:
+# these are the existing workspace dependencies previously listed only under
+# the wasm target table.
+[dependencies]
+ffmpegfreeui-rs-core = { workspace = true }
+ffmpegfreeui-rs-ui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Native `tests/files_model.rs` drives `ui::file_picker::FilePicker::show` (egui
+# context/frames) through an installed fake `FileSource`; egui is already a
+# workspace dependency of `ui` and of the wasm target below (no new crate).
+[dev-dependencies]
+egui = { workspace = true }
+
+# Browser-only. Native targets compile an empty stub so workspace checks do not
+# need wasm dependencies; the real artifact is the wasm32 build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ffmpegfreeui-rs-platform-wasm = { package = "ffmpegfreeui-rs-platform-wasm", path = "../platform-wasm" }
+eframe = { workspace = true, features = ["glow"] }
+egui = { workspace = true }
+log = "0.4"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+web-sys = { version = "=0.3.107", features = [
+    "AddEventListenerOptions",
+    "Blob",
+    "BlobPropertyBag",
+    "Clipboard",
+    "console",
+    "Document",
+    "DomRect",
+    "Element",
+    "Event",
+    "EventSource",
+    "EventTarget",
+    "File",
+    "FileList",
+    "FileReader",
+    "Headers",
+    "History",
+    "HtmlAnchorElement",
+    "HtmlAudioElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlTextAreaElement",
+    "HtmlVideoElement",
+    "Location",
+    "MediaError",
+    "MessageEvent",
+    "Navigator",
+    "Node",
+    "Performance",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Storage",
+    "Url",
+    "Window",
+] }

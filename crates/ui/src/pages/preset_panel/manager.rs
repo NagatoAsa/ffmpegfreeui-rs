@@ -1,40 +1,61 @@
-//! 预设管理：来源、保存新预设/覆盖保存、导入/导出、拖拽排序、变更名称/备注、
+//! 预设管理：来源、保存新预设/覆盖保存/复制、导入/导出、拖拽排序、变更名称/备注、
 //! 重置整个面板与只读预览。
 //!
 //! 对齐 3FUI 6.6.8 `Form_v6_参数面板_预设管理(.Designer).vb`：
 //! - 工具条两行：来源 + `保存新预设` + `额外保存输出位置` + `导入` + `导出` +
-//!   `重置整个面板`；第二行：`覆盖保存当前` + 预设名称 + `变更名称`；底部：预设备注 + `变更备注`；
+//!   `重置整个面板`；第二行：`复制` + `覆盖保存当前` + 预设名称 + `变更名称`；
+//!   底部：预设备注 + `变更备注`；
 //! - 单击列表项 = 预览（右侧参数总览/命令行预览），双击 = 读取到参数面板；
 //! - `保存新预设` 永远创建新文件：重名自动追加 `-2`、`-3`…，绝不覆盖已有文件；
 //! - `覆盖保存当前` 只对“用户自定义”来源且已选中项可用，执行前二次确认；
 //! - 用户来源可拖拽排序（顺序写入 `.preset-order.txt`）；内置/社区来源顺序固定；
 //! - 用户/社区预设选中后按 Delete 删除；Linux 无回收站，本实现永久删除且删除前确认。
 //!
+//! 全部读写操作经 [`PresetBackend`]（原生 = 包装 `PresetStore` 的
+//! `LocalPresetBackend`，浏览器 = `HttpPresetBackend`）；本文件不再直接读写预设存储，
+//! 通过每帧 `take_events()` 消费后端事件更新列表/当前预设/预览/通知/加载态。
+//!
 //! 移植差异：三栏比例、提示条位置、Linux 永久删除语义（见 合理差异）。
 //! 上游 6.6.8 已移除旧“读取”按钮，加载改为双击列表项；本实现同步移除。
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
 use ffmpegfreeui_rs_core::preset::PresetV6;
-use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::preset::io::PresetStore;
 use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 
 use crate::components::overview::{OverviewSurface, OverviewViewConfig, show_document};
 use crate::events::UiCommand;
 use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::remote::presets::LocalPresetBackend;
+use crate::remote::presets::{PresetBackend, PresetBackendEvent};
 use crate::state::{AppState, PresetListEntry, PresetSource};
 use crate::theme::Theme;
 use crate::widgets;
 
 /// 预览缓存 key（egui 临时存储，不写入 `AppState`）。
 const PREVIEW_KEY: &str = "preset-manager-preview";
-/// 待确认操作 key（保存新预设/覆盖保存/重置整个面板/删除）。
+/// 待确认操作 key（保存新预设/覆盖保存/加载/重置整个面板/删除）。
 const PENDING_KEY: &str = "preset-manager-pending";
 /// 拖拽排序临时状态 key（仅用户来源）。
 const DRAG_KEY: &str = "preset-manager-drag";
+/// 管理页进行中的操作（加载态/重复操作禁用；不写入 `AppState`）。
+const OPS_KEY: &str = "preset-manager-pending-ops";
+/// 进行中的加载/预览请求意图（`Loaded` 事件据此区分“加载到面板”与“只预览”）。
+const REQUESTS_KEY: &str = "preset-manager-load-requests";
+/// 删除完成后待选中的旧下标。
+const POST_DELETE_KEY: &str = "preset-manager-post-delete";
+/// 原生导入/导出文件选择器的触发标记（仅桌面）。
+#[cfg(not(target_arch = "wasm32"))]
+const IMPORT_TRIGGER_KEY: &str = "preset-manager-import-request";
+/// 原生导出文件选择器的触发标记（仅桌面）。
+#[cfg(not(target_arch = "wasm32"))]
+const EXPORT_TRIGGER_KEY: &str = "preset-manager-export-request";
 
 /// 页面说明（语义对齐上游 Designer:437，按平台差异重写，不照抄文案）。
 const PAGE_DESC: &str = "先选择预设来源，双击列表项加载（Tab 聚焦行后 Enter/Space 同效）；用户预设可拖拽排序或 Alt+↑/↓ 调整顺序；Delete 删除选中项（Linux 为永久删除，删除前确认；仅在文本输入框聚焦时不响应）";
@@ -47,6 +68,11 @@ const WATER_NOTE: &str =
     "这里显示选中的预设项备注，备注会在鼠标移上时显示在侧边，如果有相同的名称则会显示一样的";
 /// 参数总览预览空态/无选择回退文本。
 const PREVIEW_EMPTY_TEXT: &str = "选择预设后显示参数总览";
+/// 预览读取中的占位文本。
+const PREVIEW_LOADING_TEXT: &str = "正在读取预设…";
+/// 预设来源下拉说明。
+const SOURCE_TOOLTIP: &str =
+    "选择预设来源：开发者内置只读；用户自定义可保存、覆盖与拖拽排序；从社区下载只读";
 
 /// 行 B 名称输入框的最小宽度（再窄就无法辨认完整名称）。
 const NAME_ROW_MIN_WIDTH: f32 = 160.0;
@@ -72,7 +98,7 @@ pub fn source_label(source: PresetSource) -> &'static str {
 /// 待确认操作类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PendingKind {
-    /// 保存新预设（确认框显示最终唯一名）。
+    /// 保存新预设（确认框显示最终唯一名/请求名称）。
     SaveNew,
     /// 覆盖保存当前预设。
     Overwrite,
@@ -81,6 +107,8 @@ enum PendingKind {
     Reset,
     /// 删除选中预设。
     Delete,
+    /// 加载预设到参数面板（当前参数面板有未保存修改时）。
+    Load,
 }
 
 /// 待确认操作（确认框正文 + 目标名称）。
@@ -95,14 +123,30 @@ impl PendingConfirm {
     /// 确认框正文（语义对齐上游，中文自写）。
     fn message(&self) -> String {
         match self.kind {
-            PendingKind::SaveNew => format!("确认新建用户预设：{}？", self.name),
+            PendingKind::SaveNew => {
+                if self.name.trim().is_empty() {
+                    "确认新建用户预设（名称将自动生成）？".to_owned()
+                } else {
+                    format!("确认新建用户预设：{}？", self.name)
+                }
+            }
             PendingKind::Overwrite => format!("确认覆盖当前预设：{}？", self.name),
             PendingKind::Reset => "确认重置当前参数面板的全部参数？".to_owned(),
             PendingKind::Delete => {
-                format!(
-                    "确认删除预设：{}？（Linux 为永久删除，不可恢复）",
-                    self.name
-                )
+                #[cfg(target_arch = "wasm32")]
+                {
+                    format!("确认删除预设：{}？（删除后不可恢复）", self.name)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    format!(
+                        "确认删除预设：{}？（Linux 为永久删除，不可恢复）",
+                        self.name
+                    )
+                }
+            }
+            PendingKind::Load => {
+                format!("当前参数面板有未保存修改，确认加载预设：{}？", self.name)
             }
         }
     }
@@ -113,6 +157,173 @@ impl PendingConfirm {
 struct DragState {
     from: usize,
     insert_at: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 后端包装 / 临时状态
+// ---------------------------------------------------------------------------
+
+/// 预设管理页当前使用的后端。
+enum ManagerBackend {
+    /// 原生：包装 `PresetStore` 的同步本地后端（保留重名避让名称预览等桌面行为）。
+    #[cfg(not(target_arch = "wasm32"))]
+    Local(Arc<LocalPresetBackend>),
+    /// 浏览器：由 `ui-web` 在启动时安装的 HTTP 后端。
+    #[cfg(target_arch = "wasm32")]
+    Installed(Arc<dyn PresetBackend>),
+}
+
+impl ManagerBackend {
+    fn as_trait(&self) -> &dyn PresetBackend {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            ManagerBackend::Local(backend) => backend.as_ref(),
+            #[cfg(target_arch = "wasm32")]
+            ManagerBackend::Installed(backend) => backend.as_ref(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local(&self) -> &LocalPresetBackend {
+        match self {
+            ManagerBackend::Local(backend) => backend,
+        }
+    }
+
+    /// 本地后端可用 `PresetStore::unique_user_name` 预览最终唯一名；
+    /// 浏览器端由服务端决定实际名称（`None`，确认框显示请求的基名）。
+    fn unique_user_name(&self, base: &str) -> Option<Result<String, String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(self.local().unique_user_name(base))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = base;
+            None
+        }
+    }
+}
+
+/// 解析当前渲染使用的预设后端（浏览器未安装适配器时返回 `None`）。
+fn resolve_backend(_state: &AppState) -> Option<ManagerBackend> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(ManagerBackend::Local(Arc::new(LocalPresetBackend::new(
+            PresetStore::new(_state.data.preset_dir.clone()),
+        ))))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::remote::presets::preset_backend().map(ManagerBackend::Installed)
+    }
+}
+
+/// 管理页进行中的操作（用于加载态与阻止重复提交 UI）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ManagerPending {
+    list: bool,
+    load: bool,
+    preview: bool,
+    save_new: bool,
+    overwrite: bool,
+    copy: bool,
+    delete: bool,
+    rename: bool,
+    update_note: bool,
+    reorder: bool,
+}
+
+impl ManagerPending {
+    /// 是否有会改动服务端/本机预设存储的操作在进行中。
+    fn any_mutation(self) -> bool {
+        self.save_new
+            || self.overwrite
+            || self.copy
+            || self.delete
+            || self.rename
+            || self.update_note
+            || self.reorder
+    }
+}
+
+/// 一次 `request_load` 的用途。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadPurpose {
+    /// 仅读取选中项预览（不加载到参数面板）。
+    Preview,
+    /// 加载到参数面板。
+    Load,
+}
+
+/// 一次加载/预览请求（在途或排队）。
+///
+/// 后端 `Loaded`/`Failed{action:"load"}` 事件不带请求 id（`Failed` 甚至没有名称），
+/// 因此管理页串行化 load 系列请求：同一时刻至多一个在途请求，事件可无歧义归属；
+/// 被新意图取代的在途请求标记 `superseded`，其结果（成功或失败）直接忽略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoadFlight {
+    source: PresetSource,
+    name: String,
+    purpose: LoadPurpose,
+    superseded: bool,
+}
+
+/// 进行中的加载/预览请求状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LoadRequests {
+    /// 唯一在途的 `request_load`（等待结果）。
+    active: Option<LoadFlight>,
+    /// 在途请求结束后要发出的最新意图。
+    pending: Option<LoadFlight>,
+}
+
+fn ops_id() -> egui::Id {
+    egui::Id::unique(OPS_KEY)
+}
+
+fn requests_id() -> egui::Id {
+    egui::Id::unique(REQUESTS_KEY)
+}
+
+fn post_delete_id() -> egui::Id {
+    egui::Id::unique(POST_DELETE_KEY)
+}
+
+fn load_ops(ctx: &egui::Context) -> ManagerPending {
+    ctx.data(|data| data.get_temp(ops_id()).unwrap_or_default())
+}
+
+fn store_ops(ctx: &egui::Context, ops: ManagerPending) {
+    ctx.data_mut(|data| {
+        data.insert_temp(ops_id(), ops);
+    });
+}
+
+fn update_ops(ctx: &egui::Context, update: impl FnOnce(&mut ManagerPending)) {
+    let mut ops = load_ops(ctx);
+    update(&mut ops);
+    store_ops(ctx, ops);
+}
+
+fn load_requests(ctx: &egui::Context) -> LoadRequests {
+    ctx.data(|data| data.get_temp(requests_id()).unwrap_or_default())
+}
+
+fn store_requests(ctx: &egui::Context, requests: LoadRequests) {
+    ctx.data_mut(|data| {
+        data.insert_temp(requests_id(), requests);
+    });
+}
+
+fn take_post_delete(ctx: &egui::Context) -> Option<usize> {
+    ctx.data_mut(|data| data.remove_temp::<usize>(post_delete_id()))
+}
+
+fn store_post_delete(ctx: &egui::Context, index: usize) {
+    ctx.data_mut(|data| {
+        data.insert_temp(post_delete_id(), index);
+    });
 }
 
 fn pending_id() -> egui::Id {
@@ -141,6 +352,16 @@ fn store_pending(ui: &egui::Ui, pending: Option<PendingConfirm>) {
 fn clear_drag(ui: &egui::Ui) {
     ui.data_mut(|data| data.remove_temp::<DragState>(drag_id()));
 }
+
+/// e2e 锚点记录（仅 `e2e` feature 生效；非 e2e 构建为空操作）。
+#[cfg(feature = "e2e")]
+fn record_anchor(name: &str, response: &egui::Response) {
+    crate::e2e::record_control(name, response.rect);
+}
+
+/// e2e 锚点记录（仅 `e2e` feature 生效；非 e2e 构建为空操作）。
+#[cfg(not(feature = "e2e"))]
+fn record_anchor(_name: &str, _response: &egui::Response) {}
 
 /// 给按钮/复选框加 tooltip：启用时提示用途，禁用时说明原因。
 fn button_tooltip(
@@ -230,35 +451,140 @@ fn checkbox_width_for(ui: &egui::Ui, text: &str, theme: &Theme) -> f32 {
     theme.checkbox_size + widgets::CHECKBOX_TEXT_GAP + galley.size().x
 }
 
+/// 当前来源是否只读（内置恒只读；浏览器端社区只读；原生社区保持可改名/备注/删除的旧行为）。
+fn edit_disabled_reason(backend: &dyn PresetBackend, source: PresetSource) -> Option<&'static str> {
+    match source {
+        PresetSource::Builtin => Some("内置预设只读：切换到“用户自定义”后操作"),
+        PresetSource::Community if backend.supports_browser_io() => {
+            Some("社区预设只读：请先复制到“用户自定义”后再修改")
+        }
+        _ => None,
+    }
+}
+
+/// 预设来源下拉。
+///
+/// 非 e2e 构建直接复用 `widgets::combo_enum_field`（保持桌面外观不变）；e2e 构建用同一
+/// 视觉参数自绘以记录每个选项的锚点（`preset.sources.*`），供 Playwright 选择来源。
+#[cfg(not(feature = "e2e"))]
+fn preset_source_combo(
+    ui: &mut egui::Ui,
+    current: &mut PresetSource,
+    width: f32,
+) -> widgets::FieldResponse {
+    let options = [
+        (PresetSource::Builtin, source_label(PresetSource::Builtin)),
+        (PresetSource::User, source_label(PresetSource::User)),
+        (
+            PresetSource::Community,
+            source_label(PresetSource::Community),
+        ),
+    ];
+    widgets::combo_enum_field(
+        ui,
+        "preset-source",
+        current,
+        &options,
+        width,
+        Some(SOURCE_TOOLTIP),
+    )
+}
+
+/// 预设来源下拉（e2e 构建：与 `widgets::combo_enum_field` 相同视觉，额外记录选项锚点）。
+#[cfg(feature = "e2e")]
+fn preset_source_combo(
+    ui: &mut egui::Ui,
+    current: &mut PresetSource,
+    width: f32,
+) -> widgets::FieldResponse {
+    let theme = crate::theme::current(ui.ctx());
+    let mut changed = false;
+    let options = [
+        (
+            PresetSource::Builtin,
+            source_label(PresetSource::Builtin),
+            "builtin",
+        ),
+        (PresetSource::User, source_label(PresetSource::User), "user"),
+        (
+            PresetSource::Community,
+            source_label(PresetSource::Community),
+            "community",
+        ),
+    ];
+    let response = ui
+        .push_id("preset-source", |ui| {
+            ui.scope(|ui| {
+                // 复用共享下拉表面；e2e/来源锚点差异仅限于记录锚点。
+                widgets::apply_combo_control_visuals(ui, &theme);
+                let selected = options
+                    .iter()
+                    .find(|(value, _, _)| value == current)
+                    .map(|(_, label, _)| (*label).to_owned())
+                    .unwrap_or_else(|| "（未知）".to_owned());
+                let combo = egui::ComboBox::from_id_salt("enum-field")
+                    .width(width)
+                    .selected_text(
+                        egui::RichText::new(selected)
+                            .size(theme.font_body)
+                            .color(theme.text),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(width);
+                        widgets::apply_popup_item_visuals(ui, &theme);
+                        for (value, label, anchor) in options {
+                            let response = ui.selectable_value(current, value, label);
+                            record_anchor(&format!("preset.sources.{anchor}"), &response);
+                            if response.changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                record_anchor("preset.sources", &combo.response);
+                combo.response
+            })
+            .inner
+        })
+        .inner;
+    let response = response.on_hover_text(SOURCE_TOOLTIP);
+    widgets::FieldResponse { response, changed }
+}
+
 /// 行 B 的「预设名称输入框 + 变更名称按钮」片段（同一行或独立一行复用）。
 fn preset_name_and_rename(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    store: &PresetStore,
-    builtin: bool,
+    ctx: &egui::Context,
+    backend: &dyn PresetBackend,
+    editable: bool,
+    disabled_reason: &str,
     name_width: f32,
 ) {
-    // 内置来源下名称只读（3FUI `更新操作可用状态`），避免误以为可改名。
-    ui.add_enabled_ui(!builtin, |ui| {
-        widgets::text_field(
-            ui,
-            "preset-name",
-            &mut state.preset_name_input,
-            WATER_NAME,
-            name_width,
-        );
-    });
+    // 只读来源下名称只读（3FUI `更新操作可用状态`），避免误以为可改名。
+    let name = ui
+        .add_enabled_ui(editable, |ui| {
+            widgets::text_field(
+                ui,
+                "preset-name",
+                &mut state.preset_name_input,
+                WATER_NAME,
+                name_width,
+            )
+        })
+        .inner;
+    record_anchor("preset.name", &name);
     ui.add_space(8.0);
     let rename = ui
-        .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更名称"))
+        .add_enabled_ui(editable, |ui| widgets::secondary_button(ui, "变更名称"))
         .inner;
+    record_anchor("preset.rename", &rename);
     let rename = button_tooltip(
         rename,
         "把选中预设重命名为名称输入框中的名称",
-        "内置预设只读：切换到“用户自定义”后可改名",
+        disabled_reason,
     );
     if rename.clicked() {
-        rename_preset(state, ui, store);
+        rename_preset(ctx, state, backend);
     }
 }
 
@@ -277,20 +603,35 @@ fn requested_save_name(state: &AppState) -> String {
 
 /// 预设管理页。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
-    let store = PresetStore::new(state.data.preset_dir.clone());
+    let Some(backend) = resolve_backend(state) else {
+        render_missing_backend(ui);
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let backend_trait = backend.as_trait();
+    // 原生导入/导出文件选择器结果先转成后端事件；浏览器端由 HttpPresetBackend 内部处理。
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_preset_pickers(state, &ctx, backend.local());
+    apply_preset_events(state, &ctx, backend_trait);
     if state.preset_list_dirty {
         // 列表内容变化（来源切换/刷新/保存后）时取消进行中的拖拽，避免用旧下标写排序文件。
         clear_drag(ui);
-        refresh_list(state, &store);
+        request_preset_list(state, &ctx, backend_trait);
     }
-    // 选中项的预览只依赖预设文件；选择变化时按需读取一次（与 3FUI 选中即预览一致）。
-    ensure_preview(ui, state, &store);
+    // 选中项的预览只依赖预设内容；选择变化时按需读取一次（与 3FUI 选中即预览一致）。
+    ensure_preview(&ctx, state, backend_trait);
     if state.selected_preset_name.is_none() {
-        clear_preview(ui);
+        clear_preview(&ctx);
     }
-    let preview = load_preview(ui);
+    let preview = load_preview(&ctx);
     let theme = state.theme;
     let mut pending = load_pending(ui);
+    let mutating = load_ops(&ctx).any_mutation();
+    let edit_reason = edit_disabled_reason(backend_trait, state.preset_source);
+    let editable = edit_reason.is_none();
+    let builtin = state.preset_source == PresetSource::Builtin;
+    let export_readonly_web =
+        backend_trait.supports_browser_io() && state.preset_source == PresetSource::Community;
 
     widgets::page_scroll(ui, "param-manager", |ui| {
         let viewport = ui.available_size();
@@ -302,152 +643,217 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             |ui| {
                 ui.set_width(content_width);
                 ui.set_max_width(content_width);
-        widgets::inline_title_description(
-            ui,
-            "预设管理",
-            "先选择预设来源，双击列表加载，拖拽可排序，Delete 删除选中项",
-        )
-        .on_hover_text(PAGE_DESC);
+                widgets::inline_title_description(
+                    ui,
+                    "预设管理",
+                    "先选择预设来源，双击列表加载，拖拽可排序，Delete 删除选中项",
+                )
+                .on_hover_text(PAGE_DESC);
 
-        // ---- 工具条（3FUI `Panel1` 两行）----
-        widgets::param_flat_card(ui, |ui| {
-            let builtin = state.preset_source == PresetSource::Builtin;
+                // ---- 工具条（3FUI `Panel1` 两行）----
+                widgets::param_flat_card(ui, |ui| {
+                    // 行 A：来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板。
+                    // 窄窗口下按剩余宽度整项折行（960×540@2.0 不越界）：`add_enabled_ui`
+                    // 内的按钮是子 Ui，不会触发 egui 自动折行，必须显式 `end_row`。
+                    ui.horizontal_wrapped(|ui| {
+                        let mut source = state.preset_source;
+                        let response = wrapped_row_item(ui, 0.0, 150.0, |ui| {
+                            preset_source_combo(ui, &mut source, 150.0)
+                        });
+                        record_anchor("preset.sources", &response.response);
+                        if response.changed && source != state.preset_source {
+                            state.preset_source = source;
+                            state.preset_list_dirty = true;
+                            state.selected_preset_name = None;
+                            state.preset_name_input.clear();
+                            pending = None;
+                            store_pending(ui, None);
+                            clear_preview(&ctx);
+                            cancel_all_requests(&ctx);
+                        }
 
-            // 行 A：来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板。
-            // 窄窗口下按剩余宽度整项折行（960×540@2.0 不越界）：`add_enabled_ui`
-            // 内的按钮是子 Ui，不会触发 egui 自动折行，必须显式 `end_row`。
-            ui.horizontal_wrapped(|ui| {
-                let mut source = state.preset_source;
-                let sources = [
-                    (PresetSource::Builtin, source_label(PresetSource::Builtin)),
-                    (PresetSource::User, source_label(PresetSource::User)),
-                    (
-                        PresetSource::Community,
-                        source_label(PresetSource::Community),
-                    ),
-                ];
-                let response = wrapped_row_item(ui, 0.0, 150.0, |ui| {
-                    widgets::combo_enum_field(
-                        ui,
-                        "preset-source",
-                        &mut source,
-                        &sources,
-                        150.0,
-                        Some("选择预设来源：开发者内置只读；用户自定义可保存、覆盖与拖拽排序；从社区下载只读"),
-                    )
-                });
-                if response.changed && source != state.preset_source {
-                    state.preset_source = source;
-                    state.preset_list_dirty = true;
-                    state.selected_preset_name = None;
-                    state.preset_name_input.clear();
-                    pending = None;
-                    store_pending(ui, None);
-                    clear_preview(ui);
-                }
+                        // 保存新预设（永不覆盖，重名自动避让）。
+                        let save_new_width = button_width_for(ui, "保存新预设", theme.font_button);
+                        let save_new = wrapped_row_item(ui, 8.0, save_new_width, |ui| {
+                            ui.add_enabled_ui(!builtin && !mutating, |ui| {
+                                widgets::secondary_button(ui, "保存新预设")
+                            })
+                            .inner
+                        });
+                        record_anchor("preset.save_new", &save_new);
+                        record_anchor("param.save_as", &save_new);
+                        record_anchor("param.save_new", &save_new);
+                        let save_new = button_tooltip(
+                            save_new,
+                            "创建新的用户预设文件：重名自动追加 -2/-3…，绝不覆盖已有文件",
+                            if builtin {
+                                "内置预设只读：切换到“用户自定义”后可保存"
+                            } else {
+                                "正在处理预设操作，请稍候"
+                            },
+                        );
+                        if save_new.clicked() {
+                            pending = request_save_new(state, &backend);
+                        }
 
-                // 保存新预设（永不覆盖，重名自动避让）。
-                let save_new_width = button_width_for(ui, "保存新预设", theme.font_button);
-                let save_new = wrapped_row_item(ui, 8.0, save_new_width, |ui| {
-                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "保存新预设"))
-                        .inner
-                });
-                let save_new = button_tooltip(
-                    save_new,
-                    "创建新的用户预设文件：重名自动追加 -2/-3…，绝不覆盖已有文件",
-                    "内置预设只读：切换到“用户自定义”后可保存",
-                );
-                if save_new.clicked() {
-                    pending = request_save_new(state, &store);
-                }
+                        // 额外保存输出位置（复选框语义：是否把输出目录/起始点/机器名写入预设）。
+                        let extra_width = checkbox_width_for(ui, "额外保存输出位置", &theme);
+                        let extra = wrapped_row_item(ui, 0.0, extra_width, |ui| {
+                            ui.add_enabled_ui(!builtin, |ui| {
+                                widgets::param_checkbox(
+                                    ui,
+                                    "额外保存输出位置",
+                                    &mut state.preset.extra_save_output_location,
+                                )
+                            })
+                            .inner
+                        });
+                        record_anchor("preset.extra_save_output_location", &extra);
+                        let _ = button_tooltip(
+                            extra,
+                            "把输出目录、保留子文件夹结构的起始点与计算机名一并写入预设",
+                            "内置预设只读：切换到“用户自定义”后可修改",
+                        );
 
-                // 额外保存输出位置（复选框语义：是否把输出目录/起始点/机器名写入预设）。
-                let extra_width = checkbox_width_for(ui, "额外保存输出位置", &theme);
-                let extra = wrapped_row_item(ui, 0.0, extra_width, |ui| {
-                    ui.add_enabled_ui(!builtin, |ui| {
-                        widgets::param_checkbox(
-                            ui,
-                            "额外保存输出位置",
-                            &mut state.preset.extra_save_output_location,
-                        )
-                    })
-                    .inner
-                });
-                let _ = button_tooltip(
-                    extra,
-                    "把输出目录、保留子文件夹结构的起始点与计算机名一并写入预设",
-                    "内置预设只读：切换到“用户自定义”后可修改",
-                );
+                        let import_width = button_width_for(ui, "导入", theme.font_button);
+                        let import = wrapped_row_item(ui, 0.0, import_width, |ui| {
+                            ui.add_enabled_ui(!builtin && !mutating, |ui| {
+                                widgets::secondary_button(ui, "导入")
+                            })
+                            .inner
+                        });
+                        record_anchor("preset.import", &import);
+                        let import = button_tooltip(
+                            import,
+                            "从 3FUI 预设 JSON 导入到用户目录（同名自动追加序号，不覆盖）",
+                            if builtin {
+                                "内置预设只读：切换到“用户自定义”后可导入"
+                            } else {
+                                "正在处理预设操作，请稍候"
+                            },
+                        );
+                        if import.clicked() {
+                            import_preset(state, &ctx, backend_trait);
+                        }
 
-                let import_width = button_width_for(ui, "导入", theme.font_button);
-                let import = wrapped_row_item(ui, 0.0, import_width, |ui| {
-                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导入"))
-                        .inner
-                });
-                let import = button_tooltip(
-                    import,
-                    "从 3FUI 预设 JSON 导入到用户目录（同名自动追加序号，不覆盖）",
-                    "内置预设只读：切换到“用户自定义”后可导入",
-                );
-                if import.clicked() {
-                    import_preset(state, ui, &store);
-                }
+                        let export_width = button_width_for(ui, "导出", theme.font_button);
+                        let export = wrapped_row_item(ui, 0.0, export_width, |ui| {
+                            ui.add_enabled_ui(!builtin && !export_readonly_web, |ui| {
+                                widgets::secondary_button(ui, "导出")
+                            })
+                            .inner
+                        });
+                        record_anchor("preset.export", &export);
+                        let export = button_tooltip(
+                            export,
+                            "把选中的用户/社区预设复制导出为 JSON 文件",
+                            if builtin {
+                                "内置预设只读：切换到“用户自定义”后可导出"
+                            } else {
+                                "社区预设只读：请先复制到“用户自定义”后再导出"
+                            },
+                        );
+                        if export.clicked() {
+                            export_preset(state, &ctx, backend_trait);
+                        }
 
-                let export_width = button_width_for(ui, "导出", theme.font_button);
-                let export = wrapped_row_item(ui, 0.0, export_width, |ui| {
-                    ui.add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "导出"))
-                        .inner
-                });
-                let export = button_tooltip(
-                    export,
-                    "把选中的用户/社区预设复制导出为 JSON 文件",
-                    "内置预设只读：切换到“用户自定义”后可导出",
-                );
-                if export.clicked() {
-                    export_preset(state, &store);
-                }
-
-                let reset_width = button_width_for(ui, "重置整个面板", theme.font_button);
-                let reset = wrapped_row_item(ui, 0.0, reset_width, |ui| {
-                    widgets::secondary_button(ui, "重置整个面板")
-                });
-                let reset = button_tooltip(
-                    reset,
-                    "把当前参数面板的全部参数页恢复默认值，并清空预设名称（重置前需确认）",
-                    "",
-                );
-                if reset.clicked() {
-                    pending = Some(PendingConfirm {
-                        kind: PendingKind::Reset,
-                        name: String::new(),
+                        let reset_width = button_width_for(ui, "重置整个面板", theme.font_button);
+                        let reset = wrapped_row_item(ui, 0.0, reset_width, |ui| {
+                            widgets::secondary_button(ui, "重置整个面板")
+                        });
+                        record_anchor("preset.reset", &reset);
+                        let reset = button_tooltip(
+                            reset,
+                            "把当前参数面板的全部参数页恢复默认值，并清空预设名称（重置前需确认）",
+                            "",
+                        );
+                        if reset.clicked() {
+                            pending = Some(PendingConfirm {
+                                kind: PendingKind::Reset,
+                                name: String::new(),
+                            });
+                        }
                     });
-                }
-            });
 
-            // 行 B：覆盖保存当前 → 预设名称 → 变更名称。
-            // `horizontal_wrapped` 的 `available_width` 返回整行最大宽度（不是当前行
-            // 剩余宽度），不能用来算名称框；改用 `available_rect_before_wrap` + 按钮实测
-            // 宽度，窄窗口让名称输入与「变更名称」独立成行，保证按钮始终可见。
-            ui.add_space(2.0);
-            let content_width = ui.available_width();
-            let rename_width = button_width_for(ui, "变更名称", theme.font_button);
-            let mut row_layout = NameRowLayout {
-                name_width: NAME_ROW_MIN_WIDTH,
-                on_own_row: false,
-            };
-            ui.horizontal_wrapped(|ui| {
+                    // 行 B：复制 → 覆盖保存当前 → 预设名称 → 变更名称。
+                    // `horizontal_wrapped` 的 `available_width` 返回整行最大宽度（不是当前行
+                    // 剩余宽度），不能用来算名称框；改用 `available_rect_before_wrap` + 按钮实测
+                    // 宽度，窄窗口让名称输入与「变更名称」独立成行，保证按钮始终可见。
+                    ui.add_space(2.0);
+                    let content_width = ui.available_width();
+                    let rename_width = button_width_for(ui, "变更名称", theme.font_button);
+                    let mut row_layout = NameRowLayout {
+                        name_width: NAME_ROW_MIN_WIDTH,
+                        on_own_row: false,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                let copy_width = button_width_for(ui, "复制", theme.font_button);
+                let can_copy = state.selected_preset_name.is_some() && !mutating;
+                let copy = wrapped_row_item(ui, 0.0, copy_width, |ui| {
+                    ui.add_enabled_ui(can_copy, |ui| widgets::secondary_button(ui, "复制"))
+                        .inner
+                });
+                record_anchor("preset.copy", &copy);
+                let copy = button_tooltip(
+                    copy,
+                    "复制选中的预设为新的用户预设（重名自动追加 -2/-3…；不改变当前参数面板内容）",
+                    "请先在列表中选择预设",
+                );
+                if copy.clicked() {
+                    copy_preset(&ctx, state, backend_trait);
+                }
+                ui.add_space(8.0);
+                let overwrite_enabled = can_overwrite(state) && !mutating;
                 let overwrite = ui
-                    .add_enabled_ui(can_overwrite(state), |ui| {
+                    .add_enabled_ui(overwrite_enabled, |ui| {
                         widgets::secondary_button(ui, "覆盖保存当前")
                     })
                     .inner;
+                record_anchor("preset.overwrite", &overwrite);
+                record_anchor("param.save", &overwrite);
+                record_anchor("param.overwrite", &overwrite);
                 let overwrite = button_tooltip(
                     overwrite,
                     "用当前参数面板内容覆盖选中的用户预设文件（需二次确认）",
-                    "仅“用户自定义”预设可覆盖：请先在左侧列表选择一个用户预设",
+                    if can_overwrite(state) {
+                        "正在处理预设操作，请稍候"
+                    } else {
+                        "仅“用户自定义”预设可覆盖：请先在左侧列表选择一个用户预设"
+                    },
                 );
                 if overwrite.clicked() {
-                    pending = request_overwrite(state);
+                    pending = request_overwrite(state, backend_trait);
+                }
+                // Web：用当前参数面板预设（已保存用预设名/未保存用 preset_json）把准备
+                // 页文件加入编码队列；在保存/另存旁提供「应用到队列」入口（原生布局不变）。
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let apply_width = button_width_for(ui, "应用到队列", theme.font_button);
+                    let apply = wrapped_row_item(ui, 8.0, apply_width, |ui| {
+                        ui.add_enabled_ui(!mutating && !state.prepare_join_pending(), |ui| {
+                            widgets::secondary_button(ui, "应用到队列")
+                        })
+                        .inner
+                    });
+                    record_anchor("param.apply_queue", &apply);
+                    if apply.clicked() {
+                        let bridge = crate::pages::queue::bridge();
+                        match crate::pages::prepare::apply_current_preset_to_queue(
+                            state,
+                            bridge.as_deref(),
+                        ) {
+                            Ok(_) => {}
+                            Err(message)
+                                if message.starts_with("准备文件列表为空") =>
+                            {
+                                state.info(message);
+                            }
+                            Err(message) => {
+                                state.error(crate::state::batch_add_failure_tip(&message));
+                            }
+                        }
+                    }
+                    ui.add_space(8.0);
                 }
                 ui.add_space(8.0);
                 row_layout = name_row_layout(
@@ -456,172 +862,266 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     rename_width,
                 );
                 if !row_layout.on_own_row {
-                    preset_name_and_rename(ui, state, &store, builtin, row_layout.name_width);
+                    preset_name_and_rename(
+                        ui,
+                        state,
+                        &ctx,
+                        backend_trait,
+                        editable,
+                        edit_reason.unwrap_or("内置预设只读：切换到“用户自定义”后可改名"),
+                        row_layout.name_width,
+                    );
                 }
             });
-            if row_layout.on_own_row {
-                ui.horizontal_wrapped(|ui| {
-                    preset_name_and_rename(ui, state, &store, builtin, row_layout.name_width);
-                });
-            }
-            widgets::wrapped_label(ui, NOTE_SAVE, theme.text_secondary, theme.font_small);
-
-            // 二次确认区（保存新预设 / 覆盖保存 / 重置整个面板；删除确认也在列表触发后显示）。
-            if let Some(confirm) = pending.clone() {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    widgets::wrapped_label(ui, confirm.message(), theme.warning, theme.font_small);
-                    let confirmed = match confirm.kind {
-                        PendingKind::SaveNew => widgets::secondary_button(ui, "保存").clicked(),
-                        PendingKind::Overwrite => widgets::danger_button(ui, "覆盖").clicked(),
-                        PendingKind::Reset => widgets::danger_button(ui, "重置").clicked(),
-                        PendingKind::Delete => widgets::danger_button(ui, "删除").clicked(),
-                    };
-                    if confirmed {
-                        match confirm.kind {
-                            PendingKind::SaveNew => {
-                                perform_save_new(state, ui, &store, &confirm.name);
-                            }
-                            PendingKind::Overwrite => {
-                                perform_overwrite(state, ui, &store, &confirm.name);
-                            }
-                            PendingKind::Reset => reset_panel(state),
-                            PendingKind::Delete => {
-                                delete_preset(state, ui, &store, &confirm.name);
-                            }
-                        }
-                        pending = None;
-                    }
-                    if widgets::secondary_button(ui, "取消").clicked() {
-                        pending = None;
-                    }
-                });
-            }
-        });
-        store_pending(ui, pending.clone());
-        ui.add_space(10.0);
-
-        // ---- 主区三栏：预设列表 | 参数总览（只读） | 命令行预览（只读）----
-        let available = ui.available_size();
-        let column_height = (available.y - 110.0).max(300.0);
-        let total_gap = MANAGER_COLUMN_GAP * 2.0;
-        let three_columns =
-            available.x >= 3.0 * MANAGER_MIN_COLUMN_WIDTH + total_gap;
-        if three_columns {
-            // 三栏等宽等高；间距只由 MANAGER_COLUMN_GAP 提供（清零父级 item_spacing，
-            // 避免 add_space + 默认 item_spacing 双重叠加把第三栏顶出右界）。
-            let column_width = ((available.x - total_gap) / 3.0).max(1.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| list_column(ui, state, &store, theme, column_height),
-                );
-                ui.add_space(MANAGER_COLUMN_GAP);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
-                );
-                ui.add_space(MANAGER_COLUMN_GAP);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
-                );
-            });
-        } else {
-            // 窄窗口无法容纳三栏时纵向堆叠，各栏占满可用宽并保留相同内容高度。
-            let column_width = ui.available_width().max(1.0);
-            ui.vertical(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| list_column(ui, state, &store, theme, column_height),
-                );
-                ui.add_space(MANAGER_COLUMN_GAP);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
-                );
-                ui.add_space(MANAGER_COLUMN_GAP);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, column_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
-                );
-            });
-        }
-        ui.add_space(10.0);
-
-        // ---- 底部行：预设备注（Fill，单行水印）+ 变更备注(3FUI Panel4)----
-        widgets::param_flat_card(ui, |ui| {
-            let builtin = state.preset_source == PresetSource::Builtin;
-            let row_height = theme.row_height;
-            let row_width = ui.available_width();
-            let gap = 10.0;
-            let note_button_width = button_width_for(ui, "变更备注", theme.font_button);
-            let min_field_width = 120.0;
-            if row_width >= min_field_width + gap + note_button_width {
-                let note_width = (row_width - gap - note_button_width).clamp(120.0, 1200.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(row_width, row_height),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        // 内置来源下备注只读（3FUI `更新操作可用状态`）；水印语义见 WATER_NOTE。
-                        ui.add_enabled_ui(!builtin, |ui| {
-                            widgets::text_field(
+                    if row_layout.on_own_row {
+                        ui.horizontal_wrapped(|ui| {
+                            preset_name_and_rename(
                                 ui,
-                                "preset-note",
-                                &mut state.preset.preset_note,
-                                WATER_NOTE,
-                                note_width,
+                                state,
+                                &ctx,
+                                backend_trait,
+                                editable,
+                                edit_reason.unwrap_or("内置预设只读：切换到“用户自定义”后可改名"),
+                                row_layout.name_width,
                             );
                         });
-                        ui.add_space(gap);
-                        let note = ui
-                            .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
-                            .inner;
-                        let note = button_tooltip(
-                            note,
-                            "把备注写回选中的用户/社区预设文件",
-                            "内置预设只读：切换到“用户自定义”后可修改备注",
-                        );
-                        if note.clicked() {
-                            update_note(state, ui, &store);
-                        }
-                    },
-                );
-            } else {
-                ui.vertical(|ui| {
-                    ui.add_enabled_ui(!builtin, |ui| {
-                        widgets::text_field(
+                    }
+                    widgets::wrapped_label(ui, NOTE_SAVE, theme.text_secondary, theme.font_small);
+                    if mutating {
+                        widgets::wrapped_label(
                             ui,
-                            "preset-note",
-                            &mut state.preset.preset_note,
-                            WATER_NOTE,
-                            row_width.max(48.0),
+                            "正在处理预设操作…",
+                            theme.text_secondary,
+                            theme.font_small,
                         );
-                    });
-                    ui.add_space(4.0);
-                    let note = ui
-                        .add_enabled_ui(!builtin, |ui| widgets::secondary_button(ui, "变更备注"))
-                        .inner;
-                    let note = button_tooltip(
-                        note,
-                        "把备注写回选中的用户/社区预设文件",
-                        "内置预设只读：切换到“用户自定义”后可修改备注",
-                    );
-                    if note.clicked() {
-                        update_note(state, ui, &store);
+                    }
+
+                    // 二次确认区（保存新预设 / 覆盖保存 / 加载 / 重置整个面板；删除确认也在列表触发后显示）。
+                    if let Some(confirm) = pending.clone() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            widgets::wrapped_label(
+                                ui,
+                                confirm.message(),
+                                theme.warning,
+                                theme.font_small,
+                            );
+                            let confirmed = match confirm.kind {
+                                PendingKind::SaveNew => {
+                                    let button = widgets::secondary_button(ui, "保存");
+                                    record_anchor("preset.save_new.confirm", &button);
+                                    button.clicked()
+                                }
+                                PendingKind::Overwrite => {
+                                    let button = widgets::danger_button(ui, "覆盖");
+                                    record_anchor("preset.overwrite.confirm", &button);
+                                    button.clicked()
+                                }
+                                PendingKind::Reset => {
+                                    let button = widgets::danger_button(ui, "重置");
+                                    record_anchor("preset.reset.confirm", &button);
+                                    button.clicked()
+                                }
+                                PendingKind::Delete => {
+                                    let button = widgets::danger_button(ui, "删除");
+                                    record_anchor("preset.delete", &button);
+                                    record_anchor("preset.delete.confirm", &button);
+                                    button.clicked()
+                                }
+                                PendingKind::Load => {
+                                    let button = widgets::secondary_button(ui, "加载");
+                                    record_anchor("preset.load.confirm", &button);
+                                    button.clicked()
+                                }
+                            };
+                            if confirmed {
+                                match confirm.kind {
+                                    PendingKind::SaveNew => {
+                                        perform_save_new(&ctx, state, backend_trait, &confirm.name);
+                                    }
+                                    PendingKind::Overwrite => {
+                                        perform_overwrite(
+                                            &ctx,
+                                            state,
+                                            backend_trait,
+                                            &confirm.name,
+                                        );
+                                    }
+                                    PendingKind::Reset => reset_panel(state),
+                                    PendingKind::Delete => {
+                                        delete_preset(&ctx, state, backend_trait, &confirm.name);
+                                    }
+                                    PendingKind::Load => {
+                                        confirm_load_pending(
+                                            &ctx,
+                                            state,
+                                            backend_trait,
+                                            &confirm.name,
+                                        );
+                                    }
+                                }
+                                pending = None;
+                            }
+                            let cancel = widgets::secondary_button(ui, "取消");
+                            record_anchor("preset.confirm.cancel", &cancel);
+                            if cancel.clicked() {
+                                pending = None;
+                            }
+                        });
                     }
                 });
-            }
-        });
+                store_pending(ui, pending.clone());
+                ui.add_space(10.0);
+
+                // ---- 主区三栏：预设列表 | 参数总览（只读） | 命令行预览（只读）----
+                let available = ui.available_size();
+                let column_height = (available.y - 110.0).max(300.0);
+                let total_gap = MANAGER_COLUMN_GAP * 2.0;
+                let three_columns = available.x >= 3.0 * MANAGER_MIN_COLUMN_WIDTH + total_gap;
+                if three_columns {
+                    // 三栏等宽等高；间距只由 MANAGER_COLUMN_GAP 提供（清零父级 item_spacing，
+                    // 避免 add_space + 默认 item_spacing 双重叠加把第三栏顶出右界）。
+                    let column_width = ((available.x - total_gap) / 3.0).max(1.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| list_column(ui, state, backend_trait, theme, column_height),
+                        );
+                        ui.add_space(MANAGER_COLUMN_GAP);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
+                        );
+                        ui.add_space(MANAGER_COLUMN_GAP);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
+                        );
+                    });
+                } else {
+                    // 窄窗口无法容纳三栏时纵向堆叠，各栏占满可用宽并保留相同内容高度。
+                    let column_width = ui.available_width().max(1.0);
+                    ui.vertical(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| list_column(ui, state, backend_trait, theme, column_height),
+                        );
+                        ui.add_space(MANAGER_COLUMN_GAP);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| overview_preview_card(ui, preview.as_ref(), theme, column_height),
+                        );
+                        ui.add_space(MANAGER_COLUMN_GAP);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, column_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| command_preview_card(ui, preview.as_ref(), theme, column_height),
+                        );
+                    });
+                }
+                ui.add_space(10.0);
+
+                // ---- 底部行：预设备注（Fill，单行水印）+ 变更备注(3FUI Panel4)----
+                widgets::param_flat_card(ui, |ui| {
+                    let note_reason = edit_disabled_reason(backend_trait, state.preset_source);
+                    let note_editable = note_reason.is_none();
+                    let note_disabled_hint =
+                        note_reason.unwrap_or("内置预设只读：切换到“用户自定义”后可修改备注");
+                    let row_height = theme.row_height;
+                    let row_width = ui.available_width();
+                    let gap = 10.0;
+                    let note_button_width = button_width_for(ui, "变更备注", theme.font_button);
+                    let min_field_width = 120.0;
+                    if row_width >= min_field_width + gap + note_button_width {
+                        let note_width = (row_width - gap - note_button_width).clamp(120.0, 1200.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_width, row_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                // 只读来源下备注只读（3FUI `更新操作可用状态`）；水印语义见 WATER_NOTE。
+                                let note_field = ui
+                                    .add_enabled_ui(note_editable, |ui| {
+                                        widgets::text_field(
+                                            ui,
+                                            "preset-note",
+                                            &mut state.preset.preset_note,
+                                            WATER_NOTE,
+                                            note_width,
+                                        )
+                                    })
+                                    .inner;
+                                record_anchor("preset.note", &note_field);
+                                ui.add_space(gap);
+                                let note = ui
+                                    .add_enabled_ui(note_editable, |ui| {
+                                        widgets::secondary_button(ui, "变更备注")
+                                    })
+                                    .inner;
+                                record_anchor("preset.note_save", &note);
+                                let note = button_tooltip(
+                                    note,
+                                    "把备注写回选中的用户/社区预设文件",
+                                    note_disabled_hint,
+                                );
+                                if note.clicked() {
+                                    update_note(&ctx, state, backend_trait);
+                                }
+                            },
+                        );
+                    } else {
+                        ui.vertical(|ui| {
+                            let note_field = ui
+                                .add_enabled_ui(note_editable, |ui| {
+                                    widgets::text_field(
+                                        ui,
+                                        "preset-note",
+                                        &mut state.preset.preset_note,
+                                        WATER_NOTE,
+                                        row_width.max(48.0),
+                                    )
+                                })
+                                .inner;
+                            record_anchor("preset.note", &note_field);
+                            ui.add_space(4.0);
+                            let note = ui
+                                .add_enabled_ui(note_editable, |ui| {
+                                    widgets::secondary_button(ui, "变更备注")
+                                })
+                                .inner;
+                            record_anchor("preset.note_save", &note);
+                            let note = button_tooltip(
+                                note,
+                                "把备注写回选中的用户/社区预设文件",
+                                note_disabled_hint,
+                            );
+                            if note.clicked() {
+                                update_note(&ctx, state, backend_trait);
+                            }
+                        });
+                    }
+                });
             },
+        );
+    });
+}
+
+/// 预设后端未安装时的错误页（不得静默退化为本地预设目录）。
+fn render_missing_backend(ui: &mut egui::Ui) {
+    let theme = crate::theme::current(ui.ctx());
+    widgets::page_scroll(ui, "param-manager", |ui| {
+        widgets::inline_title_description(ui, "预设管理", "预设服务不可用");
+        widgets::wrapped_label(
+            ui,
+            "无法加载预设：预设服务不可用",
+            theme.error,
+            theme.font_body,
         );
     });
 }
@@ -630,11 +1130,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 fn list_column(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    store: &PresetStore,
+    backend: &dyn PresetBackend,
     theme: Theme,
     height: f32,
 ) {
-    widgets::list_shell_frame(&theme)
+    let ctx = ui.ctx().clone();
+    let list_loading = load_ops(&ctx).list;
+    let list_frame = widgets::list_shell_frame(&theme)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -647,6 +1149,14 @@ fn list_column(
                     state.preset_list.len()
                 ),
             );
+            if list_loading {
+                widgets::wrapped_label(
+                    ui,
+                    "正在加载预设列表…",
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+            }
             ui.add_space(4.0);
             let can_drag = state.preset_source == PresetSource::User;
             let list_height = (height - 92.0).max(180.0);
@@ -674,6 +1184,10 @@ fn list_column(
                             button = button.sense(egui::Sense::click_and_drag());
                         }
                         let response = ui.add(button);
+                        record_anchor(&format!("preset.row.{index}"), &response);
+                        if selected {
+                            record_anchor("preset.load", &response);
+                        }
                         let response = if entry.note.trim().is_empty() {
                             response
                         } else {
@@ -699,10 +1213,11 @@ fn list_column(
                                     || input.key_pressed(egui::Key::Space)
                             });
                         if response.double_clicked() || keyboard_activate {
-                            select_entry(ui, state, store, entry);
-                            load_preset(state, ui, store);
+                            if let Some(confirm) = request_load_entry(&ctx, state, backend, entry) {
+                                store_pending(ui, Some(confirm));
+                            }
                         } else if response.clicked() {
-                            select_entry(ui, state, store, entry);
+                            select_entry(&ctx, state, backend, entry);
                         }
                         ui.add_space(2.0);
                     }
@@ -738,7 +1253,7 @@ fn list_column(
                                     active.from,
                                     active.insert_at,
                                 );
-                                commit_reorder(state, store, reordered);
+                                commit_reorder(&ctx, state, backend, reordered);
                             }
                             drag = None;
                         } else {
@@ -768,7 +1283,7 @@ fn list_column(
             if !typing
                 && drag.is_none()
                 && ui.input(|input| input.key_pressed(egui::Key::Delete))
-                && let Some(confirm) = request_delete(state)
+                && let Some(confirm) = request_delete(state, backend)
             {
                 store_pending(ui, Some(confirm));
             }
@@ -793,11 +1308,12 @@ fn list_column(
                             keyboard_reorder_insert_at(from, state.preset_list.len(), alt_up)
                     {
                         let reordered = reordered_entries(&state.preset_list, from, insert_at);
-                        commit_reorder(state, store, reordered);
+                        commit_reorder(&ctx, state, backend, reordered);
                     }
                 }
             }
         });
+    record_anchor("preset.list", &list_frame.response);
 }
 
 /// 参数总览只读预览栏：经共享 `components::overview` 渲染（类别着色、无行号、`surface=None`）。
@@ -815,6 +1331,15 @@ fn overview_preview_card(
             widgets::param_group_title(ui, "参数总览");
             if let Some(error) = preview.and_then(|preview| preview.error.as_ref()) {
                 widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+                return;
+            }
+            if preview.is_some_and(|preview| preview.loading) {
+                widgets::wrapped_label(
+                    ui,
+                    PREVIEW_LOADING_TEXT,
+                    theme.text_secondary,
+                    theme.font_small,
+                );
                 return;
             }
             let empty = OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT);
@@ -875,6 +1400,15 @@ fn command_preview_card(
                 widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
                 return;
             }
+            if preview.loading {
+                widgets::wrapped_label(
+                    ui,
+                    PREVIEW_LOADING_TEXT,
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+                return;
+            }
             let wrap_width = (ui.available_width() - 8.0).max(120.0);
             let preview_line_height =
                 ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(theme.font_mono)));
@@ -911,32 +1445,56 @@ struct PresetPreview {
     command: String,
     /// 读取失败原因（成功时为 `None`）。
     error: Option<String>,
+    /// 正在从后端读取（显示“正在读取预设…”占位而不是旧预览）。
+    loading: bool,
 }
 
 fn preview_id() -> egui::Id {
     egui::Id::unique(PREVIEW_KEY)
 }
 
-fn load_preview(ui: &egui::Ui) -> Option<PresetPreview> {
-    ui.data(|data| data.get_temp::<PresetPreview>(preview_id()))
+fn load_preview(ctx: &egui::Context) -> Option<PresetPreview> {
+    ctx.data(|data| data.get_temp::<PresetPreview>(preview_id()))
 }
 
-fn store_preview(ui: &egui::Ui, preview: PresetPreview) {
-    ui.data_mut(|data| data.insert_temp(preview_id(), preview));
+fn store_preview(ctx: &egui::Context, preview: PresetPreview) {
+    ctx.data_mut(|data| data.insert_temp(preview_id(), preview));
 }
 
-fn clear_preview(ui: &egui::Ui) {
-    ui.data_mut(|data| data.remove_temp::<PresetPreview>(preview_id()));
+fn clear_preview(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<PresetPreview>(preview_id()));
+}
+
+/// 预览来自当前 `state.preset`（读取成功后使用，避免再次读取）。
+fn preview_from_loaded(name: &str, preset: &PresetV6) -> PresetPreview {
+    PresetPreview {
+        name: name.to_owned(),
+        overview: OverviewDocument::from_lines(preset_overview_lines(preset), PREVIEW_EMPTY_TEXT),
+        command: preset_command_preview(preset),
+        error: None,
+        loading: false,
+    }
+}
+
+/// 预览读取失败（`error` 为后端失败原因；与旧行为一致显示“读取失败：…”）。
+fn preview_error(name: &str, message: &str) -> PresetPreview {
+    PresetPreview {
+        name: name.to_owned(),
+        overview: OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT),
+        command: String::new(),
+        error: Some(format!("读取失败：{message}")),
+        loading: false,
+    }
 }
 
 /// 若选中项与预览缓存不一致，重新读取一次（选择/刷新后调用）。
-fn ensure_preview(ui: &egui::Ui, state: &AppState, store: &PresetStore) {
+fn ensure_preview(ctx: &egui::Context, state: &mut AppState, backend: &dyn PresetBackend) {
     let Some(selected) = state.selected_preset_name.clone() else {
         return;
     };
-    if load_preview(ui)
+    if load_preview(ctx)
         .as_ref()
-        .is_some_and(|preview| preview.name == selected)
+        .is_some_and(|preview| preview.name == selected && !preview.loading)
     {
         return;
     }
@@ -945,184 +1503,632 @@ fn ensure_preview(ui: &egui::Ui, state: &AppState, store: &PresetStore) {
         .iter()
         .find(|entry| entry.name == selected)
         .map_or(state.preset_source, |entry| entry.source);
-    let preview = build_preview(store, &selected, source);
-    store_preview(ui, preview);
+    let requests = load_requests(ctx);
+    let is_target = |flight: &LoadFlight| {
+        flight.source == source && flight.name.eq_ignore_ascii_case(&selected) && !flight.superseded
+    };
+    if requests.active.as_ref().is_some_and(is_target)
+        || requests.pending.as_ref().is_some_and(is_target)
+    {
+        return;
+    }
+    request_preview(ctx, state, backend, source, &selected);
+    apply_preset_events(state, ctx, backend);
 }
 
-fn build_preview(store: &PresetStore, name: &str, source: PresetSource) -> PresetPreview {
-    match read_preset(store, name, source) {
-        Ok(preset) => PresetPreview {
-            name: name.to_owned(),
-            overview: OverviewDocument::from_lines(
-                preset_overview_lines(&preset),
-                PREVIEW_EMPTY_TEXT,
-            ),
-            command: preset_command_preview(&preset),
-            error: None,
-        },
-        Err(error) => PresetPreview {
-            name: name.to_owned(),
-            overview: OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT),
-            command: String::new(),
-            error: Some(format!("读取失败：{error}")),
-        },
+// ---------------------------------------------------------------------------
+// 事件消费与操作
+// ---------------------------------------------------------------------------
+
+/// 消费已安装预设后端的 `take_events()` 并更新 `AppState`/预览缓存/通知/加载态。
+///
+/// 管理页每次渲染调用；浏览器壳在登录后的每一帧也调用一次，保证离开管理页期间到达的
+/// 异步结果仍能更新状态。事件处理会按需通过同一后端触发后续请求（列表刷新/预览读取），
+/// 并按 FIFO 继续消费它们同步产生的事件（最多 64 轮，防止事件风暴）。
+pub fn apply_preset_events(state: &mut AppState, ctx: &egui::Context, backend: &dyn PresetBackend) {
+    for _ in 0..64 {
+        let events = backend.take_events();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            handle_preset_event(state, ctx, backend, event);
+        }
     }
 }
 
-/// 预览来自当前 `state.preset`（读取成功后使用，避免再次读盘）。
-fn preview_from_current(state: &AppState, name: &str) -> PresetPreview {
+fn clear_op(ctx: &egui::Context, action: &str) {
+    update_ops(ctx, |ops| match action {
+        "list" => ops.list = false,
+        "load" => ops.load = false,
+        "save_new" => ops.save_new = false,
+        "overwrite" => ops.overwrite = false,
+        "copy" => ops.copy = false,
+        "delete" => ops.delete = false,
+        "rename" => ops.rename = false,
+        "update_note" => ops.update_note = false,
+        "reorder" => ops.reorder = false,
+        _ => {}
+    });
+}
+
+/// 失败消息加操作前缀（原生与浏览器后端统一口径；已带前缀的不重复叠加）。
+fn failure_text(action: &str, message: &str) -> String {
+    let prefix = match action {
+        "load" => "读取预设失败：",
+        "save_new" => "新建预设失败：",
+        "overwrite" => "覆盖保存失败：",
+        "copy" => "复制预设失败：",
+        "delete" => "删除预设失败：",
+        "rename" => "重命名失败：",
+        "update_note" => "更新备注失败：",
+        "reorder" => "保存预设排序失败：",
+        "import" => "导入预设失败：",
+        "export" => "导出预设失败：",
+        "list" => "读取预设列表失败：",
+        _ => "预设操作失败：",
+    };
+    let marker = prefix.trim_end_matches('：');
+    if message.starts_with(marker) {
+        message.to_owned()
+    } else {
+        format!("{prefix}{message}")
+    }
+}
+
+/// 请求列表（不消费事件；供事件处理内部触发后续刷新）。
+fn begin_list_request(ctx: &egui::Context, state: &mut AppState, backend: &dyn PresetBackend) {
+    let source = state.preset_source;
+    state.preset_list_dirty = false;
+    update_ops(ctx, |ops| ops.list = true);
+    backend.request_list(source);
+}
+
+/// 请求刷新当前来源列表并消费同步事件。
+pub fn request_preset_list(state: &mut AppState, ctx: &egui::Context, backend: &dyn PresetBackend) {
+    begin_list_request(ctx, state, backend);
+    apply_preset_events(state, ctx, backend);
+}
+
+/// 加载/预览在途状态变化后同步 UI 加载标记（仅供加载态/诊断；不影响操作门控）。
+fn sync_load_ops(ctx: &egui::Context, requests: &LoadRequests) {
+    let active_load = requests
+        .active
+        .as_ref()
+        .is_some_and(|flight| !flight.superseded && flight.purpose == LoadPurpose::Load);
+    let active_preview = requests
+        .active
+        .as_ref()
+        .is_some_and(|flight| !flight.superseded && flight.purpose == LoadPurpose::Preview);
+    let pending_load = requests
+        .pending
+        .as_ref()
+        .is_some_and(|flight| flight.purpose == LoadPurpose::Load);
+    let pending_preview = requests
+        .pending
+        .as_ref()
+        .is_some_and(|flight| flight.purpose == LoadPurpose::Preview);
+    update_ops(ctx, |ops| {
+        ops.load = active_load || pending_load;
+        ops.preview = active_preview || pending_preview;
+    });
+}
+
+fn preview_loading(name: &str) -> PresetPreview {
     PresetPreview {
         name: name.to_owned(),
-        overview: OverviewDocument::from_lines(
-            preset_overview_lines(&state.preset),
-            PREVIEW_EMPTY_TEXT,
-        ),
-        command: preset_command_preview(&state.preset),
+        overview: OverviewDocument::from_lines(Vec::new(), PREVIEW_EMPTY_TEXT),
+        command: String::new(),
         error: None,
+        loading: true,
     }
 }
 
-/// 从磁盘/内置列表刷新预设列表。
-fn refresh_list(state: &mut AppState, store: &PresetStore) {
-    state.preset_list_dirty = false;
-    let mut entries: Vec<PresetListEntry> = Vec::new();
-    match state.preset_source {
-        PresetSource::Builtin => {
-            for (name, preset) in builtin_presets() {
-                entries.push(PresetListEntry {
-                    name: name.to_owned(),
-                    note: preset.preset_note.clone(),
-                    source: PresetSource::Builtin,
-                });
-            }
-        }
-        PresetSource::User => match store.list_user() {
-            Ok(list) => entries.extend(list.into_iter().map(|entry| PresetListEntry {
-                name: entry.name,
-                note: entry.note,
-                source: PresetSource::User,
-            })),
-            Err(error) => state.error(format!("读取用户预设列表失败：{error}")),
-        },
-        PresetSource::Community => match store.list_community() {
-            Ok(list) => entries.extend(list.into_iter().map(|entry| PresetListEntry {
-                name: entry.name,
-                note: entry.note,
-                source: PresetSource::Community,
-            })),
-            Err(error) => state.error(format!("读取社区预设列表失败：{error}")),
-        },
-    }
-    state.preset_list = entries;
-    // 3FUI 刷新列表后尽量保持原选中项；找不到则清空选择（不自动选中第一项）。
-    if let Some(selected) = state.selected_preset_name.clone()
-        && !state
-            .preset_list
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(&selected))
+/// 取消排队/在途的预览请求（选中的预设已不存在）：在途请求标记忽略，加载意图保留。
+fn cancel_preview_request(ctx: &egui::Context) {
+    let mut requests = load_requests(ctx);
+    let mut changed = false;
+    if requests
+        .pending
+        .as_ref()
+        .is_some_and(|flight| flight.purpose == LoadPurpose::Preview)
     {
-        state.selected_preset_name = None;
-        if state.preset_name_input == selected {
-            state.preset_name_input.clear();
-        }
+        requests.pending = None;
+        changed = true;
+    }
+    if let Some(active) = requests.active.as_mut()
+        && active.purpose == LoadPurpose::Preview
+        && !active.superseded
+    {
+        active.superseded = true;
+        changed = true;
+    }
+    if changed {
+        store_requests(ctx, requests);
+        sync_load_ops(ctx, &load_requests(ctx));
     }
 }
 
-/// 选中列表项：只更新名称/备注并刷新预览，不加载到参数面板。
-fn select_entry(ui: &egui::Ui, state: &mut AppState, store: &PresetStore, entry: &PresetListEntry) {
+/// 取消全部排队/在途的加载与预览意图（来源切换）：在途请求标记忽略，结果不再影响 UI。
+fn cancel_all_requests(ctx: &egui::Context) {
+    let mut requests = load_requests(ctx);
+    if let Some(active) = requests.active.as_mut()
+        && !active.superseded
+    {
+        active.superseded = true;
+    }
+    requests.pending = None;
+    store_requests(ctx, requests);
+    sync_load_ops(ctx, &load_requests(ctx));
+}
+
+/// 在途请求结束后发出排队的下一意图（同一时刻仍至多一个在途请求）。
+fn start_next_load_request(ctx: &egui::Context, state: &AppState, backend: &dyn PresetBackend) {
+    let mut requests = load_requests(ctx);
+    if requests.active.is_some() {
+        return;
+    }
+    let Some(mut next) = requests.pending.take() else {
+        store_requests(ctx, requests);
+        sync_load_ops(ctx, &load_requests(ctx));
+        return;
+    };
+    if next.purpose == LoadPurpose::Preview
+        && !state
+            .selected_preset_name
+            .as_deref()
+            .is_some_and(|selected| selected.eq_ignore_ascii_case(&next.name))
+    {
+        // 选中项已变化：这个排队中的预览已过期，ensure_preview 会按当前选中重新请求。
+        store_requests(ctx, requests);
+        sync_load_ops(ctx, &load_requests(ctx));
+        return;
+    }
+    next.superseded = false;
+    requests.active = Some(next.clone());
+    store_requests(ctx, requests);
+    sync_load_ops(ctx, &load_requests(ctx));
+    backend.request_load(next.source, &next.name);
+}
+
+/// 开始一次预览读取（不消费事件）：写入“读取中”占位并排队/发出 `request_load`。
+fn request_preview(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    source: PresetSource,
+    name: &str,
+) {
+    let mut requests = load_requests(ctx);
+    let target = LoadFlight {
+        source,
+        name: name.to_owned(),
+        purpose: LoadPurpose::Preview,
+        superseded: false,
+    };
+    if let Some(active) = requests.active.as_mut() {
+        let same = active.source == target.source && active.name.eq_ignore_ascii_case(&target.name);
+        if same && !active.superseded {
+            // 同一目标已有在途请求：加载会同时更新预览，预览本身即所需结果。
+            return;
+        }
+        if active.purpose == LoadPurpose::Load && !active.superseded {
+            // 不打断用户已请求的加载；在其完成后补一次预览（除非排队中已是加载）。
+            if requests.pending.as_ref().is_some_and(|pending| {
+                pending.purpose == LoadPurpose::Load
+                    || (pending.source == target.source
+                        && pending.name.eq_ignore_ascii_case(&target.name))
+            }) {
+                return;
+            }
+            requests.pending = Some(target);
+            store_requests(ctx, requests);
+            store_preview(ctx, preview_loading(name));
+            sync_load_ops(ctx, &load_requests(ctx));
+            return;
+        }
+        // 在途的是旧预览（或已取代的请求）：忽略其结果，排队最新预览。
+        if !active.superseded {
+            active.superseded = true;
+        }
+        requests.pending = Some(target);
+        store_requests(ctx, requests);
+        store_preview(ctx, preview_loading(name));
+        sync_load_ops(ctx, &load_requests(ctx));
+        return;
+    }
+    if requests
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.purpose == LoadPurpose::Load)
+    {
+        // 不应发生（队列加载会在 active 结束时立刻发出）；绝不因预览丢弃加载意图。
+        return;
+    }
+    requests.pending = Some(target);
+    let pending = requests.pending.take().expect("刚写入的预览意图");
+    requests.active = Some(pending.clone());
+    store_requests(ctx, requests);
+    store_preview(ctx, preview_loading(name));
+    sync_load_ops(ctx, &load_requests(ctx));
+    let _ = state;
+    backend.request_load(pending.source, &pending.name);
+}
+
+/// 选中列表项（只更新名称/备注并请求预览，不加载到参数面板；不消费事件）。
+fn select_entry_now(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    entry: &PresetListEntry,
+) {
     state.selected_preset_name = Some(entry.name.clone());
     state.preset_name_input = entry.name.clone();
     state.preset.preset_note = entry.note.clone();
-    store_preview(ui, build_preview(store, &entry.name, entry.source));
+    request_preview(ctx, state, backend, entry.source, &entry.name);
 }
 
-/// 读取预设（内置克隆 / 用户与社区读文件）。
-fn read_preset(store: &PresetStore, name: &str, source: PresetSource) -> Result<PresetV6, String> {
-    match source {
-        PresetSource::Builtin => builtin_presets()
-            .into_iter()
-            .find(|(builtin_name, _)| builtin_name.eq_ignore_ascii_case(name))
-            .map(|(_, preset)| preset)
-            .ok_or_else(|| format!("找不到内置预设：{name}")),
-        PresetSource::User | PresetSource::Community => {
-            store.load(name).map_err(|error| error.to_string())
+/// 选中列表项（单击）：更新名称/备注、请求预览并消费同步事件。
+pub fn select_entry(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    entry: &PresetListEntry,
+) {
+    select_entry_now(ctx, state, backend, entry);
+    apply_preset_events(state, ctx, backend);
+}
+
+/// 请求把预设加载到参数面板并消费同步事件（调用方已完成未保存修改确认）。
+///
+/// 若同一预设在途的只是一次预览请求，则直接将其升级为加载（一次响应同时加载并更新预览）；
+/// 否则取代旧意图并排队，保证同一时刻只有一个在途 `request_load`。
+pub fn request_preset_load(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    source: PresetSource,
+    name: &str,
+) {
+    let mut requests = load_requests(ctx);
+    let target = LoadFlight {
+        source,
+        name: name.to_owned(),
+        purpose: LoadPurpose::Load,
+        superseded: false,
+    };
+    if let Some(active) = requests.active.as_mut() {
+        let same = active.source == target.source && active.name.eq_ignore_ascii_case(&target.name);
+        if same && !active.superseded && active.purpose == LoadPurpose::Preview {
+            active.purpose = LoadPurpose::Load;
+            requests.pending = None;
+            store_requests(ctx, requests);
+            sync_load_ops(ctx, &load_requests(ctx));
+            apply_preset_events(state, ctx, backend);
+            return;
         }
-    }
-}
-
-/// 载入预设到参数面板（双击）。
-fn load_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
-    let name = state
-        .selected_preset_name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| state.preset_name_input.trim().to_owned());
-    if name.is_empty() {
-        state.error("请先在列表中选择预设");
+        if same && !active.superseded && active.purpose == LoadPurpose::Load {
+            requests.pending = None;
+            store_requests(ctx, requests);
+            sync_load_ops(ctx, &load_requests(ctx));
+            apply_preset_events(state, ctx, backend);
+            return;
+        }
+        if !active.superseded {
+            active.superseded = true;
+        }
+        requests.pending = Some(target);
+        store_requests(ctx, requests);
+        sync_load_ops(ctx, &load_requests(ctx));
+        apply_preset_events(state, ctx, backend);
         return;
     }
-    let source = state
+    requests.pending = Some(target);
+    let pending = requests.pending.take().expect("刚写入的加载意图");
+    requests.active = Some(pending.clone());
+    store_requests(ctx, requests);
+    sync_load_ops(ctx, &load_requests(ctx));
+    backend.request_load(pending.source, &pending.name);
+    apply_preset_events(state, ctx, backend);
+}
+
+fn confirm_load_pending(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    name: &str,
+) {
+    let (source, actual_name) = state
         .preset_list
         .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(&name))
-        .map_or(state.preset_source, |entry| entry.source);
-    match read_preset(store, &name, source) {
-        Ok(preset) => {
-            state.preset = preset;
-            state.selected_preset_name = Some(name.clone());
-            state.preset_name_input = name.clone();
-            state.preset_modified = false;
-            store_preview(ui, preview_from_current(state, &name));
-            state.info(format!("已读取预设：{name}"));
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .map_or((state.preset_source, name.to_owned()), |entry| {
+            (entry.source, entry.name.clone())
+        });
+    request_preset_load(ctx, state, backend, source, &actual_name);
+}
+
+/// 双击/Enter：有未保存修改时先要求确认，否则直接加载。
+fn request_load_entry(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    entry: &PresetListEntry,
+) -> Option<PendingConfirm> {
+    if state.preset_modified {
+        return Some(PendingConfirm {
+            kind: PendingKind::Load,
+            name: entry.name.clone(),
+        });
+    }
+    request_preset_load(ctx, state, backend, entry.source, &entry.name);
+    None
+}
+
+/// 刷新用户列表与选中项预览（保存新/覆盖/复制/重命名/备注/导入共用；不消费事件）。
+fn refresh_user_list_and_preview(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    name: &str,
+) {
+    state.preset_source = PresetSource::User;
+    state.selected_preset_name = Some(name.to_owned());
+    state.preset_name_input = name.to_owned();
+    begin_list_request(ctx, state, backend);
+    request_preview(ctx, state, backend, PresetSource::User, name);
+}
+
+fn handle_load_failure(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    backend: &dyn PresetBackend,
+    message: &str,
+) {
+    let mut requests = load_requests(ctx);
+    let Some(active) = requests.active.take() else {
+        // 无在途请求（已取消/已重置/过期）：不打扰用户，也不影响后续请求。
+        return;
+    };
+    store_requests(ctx, requests);
+    if active.superseded {
+        // 被取代的请求失败：静默丢弃，继续发出排队中的最新意图。
+        start_next_load_request(ctx, state, backend);
+        return;
+    }
+    match active.purpose {
+        LoadPurpose::Load => state.error(failure_text("load", message)),
+        LoadPurpose::Preview => {
+            if state
+                .selected_preset_name
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(&active.name))
+            {
+                store_preview(ctx, preview_error(&active.name, message));
+            }
         }
-        Err(error) => state.error(format!("读取预设失败：{error}")),
+    }
+    // 加载失败只结束当前加载；若排队中有预览/加载意图则继续（预失败不会清掉加载意图）。
+    start_next_load_request(ctx, state, backend);
+}
+
+fn handle_preset_event(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    backend: &dyn PresetBackend,
+    event: PresetBackendEvent,
+) {
+    match event {
+        PresetBackendEvent::Listed { source, entries } => {
+            if source != state.preset_source {
+                return;
+            }
+            update_ops(ctx, |ops| ops.list = false);
+            state.preset_list_dirty = false;
+            state.preset_list = entries;
+            if let Some(index) = take_post_delete(ctx) {
+                if state.preset_list.is_empty() {
+                    state.selected_preset_name = None;
+                    state.preset_name_input.clear();
+                    clear_preview(ctx);
+                    cancel_preview_request(ctx);
+                } else {
+                    let next = index.min(state.preset_list.len() - 1);
+                    let entry = state.preset_list[next].clone();
+                    select_entry_now(ctx, state, backend, &entry);
+                }
+                return;
+            }
+            if let Some(selected) = state.selected_preset_name.clone()
+                && !state
+                    .preset_list
+                    .iter()
+                    .any(|entry| entry.name.eq_ignore_ascii_case(&selected))
+            {
+                state.selected_preset_name = None;
+                if state.preset_name_input == selected {
+                    state.preset_name_input.clear();
+                }
+                clear_preview(ctx);
+                cancel_preview_request(ctx);
+            }
+        }
+        PresetBackendEvent::Loaded {
+            source,
+            name,
+            preset,
+        } => {
+            let mut requests = load_requests(ctx);
+            let Some(active) = requests.active.take() else {
+                // 无在途请求（已取消/已重置/过期）：不覆盖当前选择与预设。
+                return;
+            };
+            if active.source != source || !active.name.eq_ignore_ascii_case(&name) {
+                // 不匹配当前在途请求的迟到事件：保持在途请求继续等待自己的结果。
+                requests.active = Some(active);
+                store_requests(ctx, requests);
+                return;
+            }
+            store_requests(ctx, requests);
+            if !active.superseded {
+                match active.purpose {
+                    LoadPurpose::Load => {
+                        state.preset = *preset;
+                        state.selected_preset_name = Some(name.clone());
+                        state.preset_name_input = name.clone();
+                        state.preset_modified = false;
+                        store_preview(ctx, preview_from_loaded(&name, &state.preset));
+                        state.info(format!("已读取预设：{name}"));
+                    }
+                    LoadPurpose::Preview => {
+                        if state
+                            .selected_preset_name
+                            .as_deref()
+                            .is_some_and(|selected| selected.eq_ignore_ascii_case(&name))
+                        {
+                            store_preview(ctx, preview_from_loaded(&name, &preset));
+                        }
+                    }
+                }
+            }
+            start_next_load_request(ctx, state, backend);
+        }
+        PresetBackendEvent::SavedNew { name } => {
+            update_ops(ctx, |ops| ops.save_new = false);
+            state.preset_modified = false;
+            refresh_user_list_and_preview(ctx, state, backend, &name);
+            state.info(format!("已新建预设：{name}"));
+        }
+        PresetBackendEvent::Saved { name } => {
+            update_ops(ctx, |ops| ops.overwrite = false);
+            state.preset_modified = false;
+            refresh_user_list_and_preview(ctx, state, backend, &name);
+            state.info(format!("已覆盖保存预设：{name}"));
+        }
+        PresetBackendEvent::Copied { source: _, name } => {
+            update_ops(ctx, |ops| ops.copy = false);
+            refresh_user_list_and_preview(ctx, state, backend, &name);
+            state.info(format!("已复制预设：{name}"));
+        }
+        PresetBackendEvent::Deleted { name } => {
+            update_ops(ctx, |ops| ops.delete = false);
+            let index = state
+                .preset_list
+                .iter()
+                .position(|entry| entry.name.eq_ignore_ascii_case(&name))
+                .unwrap_or(0);
+            store_post_delete(ctx, index);
+            begin_list_request(ctx, state, backend);
+            state.info(format!("已删除预设：{name}"));
+        }
+        PresetBackendEvent::Renamed {
+            old_name: _,
+            new_name,
+        } => {
+            update_ops(ctx, |ops| ops.rename = false);
+            refresh_user_list_and_preview(ctx, state, backend, &new_name);
+            state.info(format!("已变更预设名称：{new_name}"));
+        }
+        PresetBackendEvent::NoteSaved { name, note } => {
+            update_ops(ctx, |ops| ops.update_note = false);
+            state.preset.preset_note = note;
+            refresh_user_list_and_preview(ctx, state, backend, &name);
+            state.info("已更新预设备注");
+        }
+        PresetBackendEvent::OrderSaved { source } => {
+            update_ops(ctx, |ops| ops.reorder = false);
+            if source == PresetSource::User {
+                state.info("已更新用户预设排序");
+            }
+        }
+        PresetBackendEvent::Imported { name } => {
+            refresh_user_list_and_preview(ctx, state, backend, &name);
+            state.info(format!("已导入预设：{name}"));
+        }
+        PresetBackendEvent::Exported { .. } => {
+            state.info("已导出预设");
+        }
+        PresetBackendEvent::Failed { action, message } => {
+            clear_op(ctx, &action);
+            match action.as_str() {
+                "load" => handle_load_failure(state, ctx, backend, &message),
+                "overwrite" => {
+                    // 文件/预设已不存在（或覆盖失败）：与桌面一致刷新列表并提示。
+                    state.error(if message.contains("已不存在") {
+                        message
+                    } else {
+                        failure_text("overwrite", &message)
+                    });
+                    begin_list_request(ctx, state, backend);
+                }
+                "reorder" => {
+                    state.error(failure_text("reorder", &message));
+                    // 失败时回退为列表顺序（下一次列表事件重新读取顺序文件）。
+                    state.preset_list_dirty = true;
+                    begin_list_request(ctx, state, backend);
+                }
+                "list" => {
+                    state.error(format!(
+                        "读取{}预设列表失败：{}",
+                        state.preset_source.title(),
+                        message
+                    ));
+                }
+                _ => state.error(failure_text(&action, &message)),
+            }
+        }
     }
 }
 
-/// “保存新预设”点击：计算最终唯一名并请求确认。
-fn request_save_new(state: &mut AppState, store: &PresetStore) -> Option<PendingConfirm> {
+// ---------------------------------------------------------------------------
+// 用户操作（经后端 + 事件）
+// ---------------------------------------------------------------------------
+
+/// “保存新预设”点击：计算最终唯一名（本地）或请求基名（Web）并请求确认。
+fn request_save_new(state: &mut AppState, backend: &ManagerBackend) -> Option<PendingConfirm> {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
         return None;
     }
     let base = requested_save_name(state);
-    match store.unique_user_name(&base) {
-        Ok(name) => Some(PendingConfirm {
-            kind: PendingKind::SaveNew,
-            name,
-        }),
-        Err(error) => {
+    let name = match backend.unique_user_name(&base) {
+        Some(Ok(name)) => name,
+        Some(Err(error)) => {
             state.error(format!("无法为预设生成唯一名称：{error}"));
-            None
+            return None;
         }
-    }
+        None => base,
+    };
+    Some(PendingConfirm {
+        kind: PendingKind::SaveNew,
+        name,
+    })
 }
 
-/// 确认后创建新用户预设（绝不覆盖；成功后切到用户来源并选中新项）。
-fn perform_save_new(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
-    match store.save_new(name, &state.preset, state.preset.extra_save_output_location) {
-        Ok(saved_name) => {
-            state.preset_source = PresetSource::User;
-            state.selected_preset_name = Some(saved_name.clone());
-            state.preset_name_input = saved_name.clone();
-            state.preset_modified = false;
-            state.preset_list_dirty = true;
-            refresh_list(state, store);
-            store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
-            state.info(format!("已新建预设：{saved_name}"));
-        }
-        Err(error) => state.error(format!("新建预设失败：{error}")),
-    }
+/// 确认后创建新用户预设（绝不覆盖；成功后切到用户来源并选中返回实际名称）。
+pub fn perform_save_new(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    name: &str,
+) {
+    update_ops(ctx, |ops| ops.save_new = true);
+    backend.save_new(name, &state.preset, state.preset.extra_save_output_location);
+    apply_preset_events(state, ctx, backend);
 }
 
 /// “覆盖保存当前”点击：只允许用户来源且已选中，请求二次确认。
-fn request_overwrite(state: &mut AppState) -> Option<PendingConfirm> {
+fn request_overwrite(state: &mut AppState, backend: &dyn PresetBackend) -> Option<PendingConfirm> {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
         return None;
     }
     if state.preset_source == PresetSource::Community {
-        state.error("社区预设只读：请先用“保存新预设”另存到用户自定义，再修改");
+        if backend.supports_browser_io() {
+            state.error("社区预设只读：请先用“复制”另存到用户自定义，再修改");
+        } else {
+            state.error("社区预设只读：请先用“保存新预设”另存到用户自定义，再修改");
+        }
         return None;
     }
     let name = state.selected_preset_name.clone()?;
@@ -1132,41 +2138,50 @@ fn request_overwrite(state: &mut AppState) -> Option<PendingConfirm> {
     })
 }
 
-/// 确认后覆盖选中用户预设（文件已不存在时刷新列表并提示）。
-fn perform_overwrite(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
-    if !store.user_preset_path(name).is_file() {
-        state.preset_list_dirty = true;
-        refresh_list(state, store);
-        state.error("选中的预设文件已不存在，列表已刷新");
+/// 确认后覆盖选中用户预设（文件已不存在时由后端失败事件刷新列表并提示）。
+pub fn perform_overwrite(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    name: &str,
+) {
+    update_ops(ctx, |ops| ops.overwrite = true);
+    backend.overwrite(name, &state.preset, state.preset.extra_save_output_location);
+    apply_preset_events(state, ctx, backend);
+}
+
+/// 复制选中的预设为新的用户预设（源可为内置/用户/社区；实际新名见 `Copied` 事件）。
+fn copy_preset(ctx: &egui::Context, state: &mut AppState, backend: &dyn PresetBackend) {
+    let Some(name) = state
+        .selected_preset_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+    else {
+        state.error("请先在列表中选择预设");
         return;
-    }
-    match store.save_with_output_location(
-        name,
-        &state.preset,
-        state.preset.extra_save_output_location,
-    ) {
-        Ok(saved_name) => {
-            state.preset_source = PresetSource::User;
-            state.selected_preset_name = Some(saved_name.clone());
-            state.preset_name_input = saved_name.clone();
-            state.preset_modified = false;
-            state.preset_list_dirty = true;
-            refresh_list(state, store);
-            store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
-            state.info(format!("已覆盖保存预设：{saved_name}"));
-        }
-        Err(error) => state.error(format!("覆盖保存失败：{error}")),
-    }
+    };
+    let source = state
+        .preset_list
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+        .map_or(state.preset_source, |entry| entry.source);
+    update_ops(ctx, |ops| ops.copy = true);
+    backend.copy(source, &name);
+    apply_preset_events(state, ctx, backend);
 }
 
 /// 删除请求：只做校验并返回待确认操作（Linux 永久删除前确认）。
-fn request_delete(state: &mut AppState) -> Option<PendingConfirm> {
+fn request_delete(state: &mut AppState, backend: &dyn PresetBackend) -> Option<PendingConfirm> {
     let Some(name) = state.selected_preset_name.clone() else {
         state.error("请先在列表中选择要删除的预设");
         return None;
     };
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设不能删除");
+        return None;
+    }
+    if backend.supports_browser_io() && state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先用“复制”另存到用户自定义，再删除");
         return None;
     }
     Some(PendingConfirm {
@@ -1176,9 +2191,13 @@ fn request_delete(state: &mut AppState) -> Option<PendingConfirm> {
 }
 
 /// 变更选中预设的文件名（3FUI `变更名称`）。
-fn rename_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
+fn rename_preset(ctx: &egui::Context, state: &mut AppState, backend: &dyn PresetBackend) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
+        return;
+    }
+    if backend.supports_browser_io() && state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先用“复制”另存到用户自定义，再修改");
         return;
     }
     let Some(old_name) = state.selected_preset_name.clone() else {
@@ -1190,154 +2209,182 @@ fn rename_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
         state.error("预设名称不能为空");
         return;
     }
-    match store.rename(&old_name, &new_name) {
-        Ok(saved_name) => {
-            state.preset_source = PresetSource::User;
-            state.selected_preset_name = Some(saved_name.clone());
-            state.preset_name_input = saved_name.clone();
-            state.preset_list_dirty = true;
-            refresh_list(state, store);
-            store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
-            state.info(format!("已变更预设名称：{saved_name}"));
-        }
-        Err(error) => state.error(format!("重命名失败：{error}")),
-    }
+    update_ops(ctx, |ops| ops.rename = true);
+    backend.rename(&old_name, &new_name);
+    apply_preset_events(state, ctx, backend);
 }
 
-/// 更新选中预设的备注（3FUI `变更备注`；社区预设会复制到用户目录）。
-fn update_note(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
+/// 更新选中预设的备注（3FUI `变更备注`；原生社区预设会复制到用户目录）。
+fn update_note(ctx: &egui::Context, state: &mut AppState, backend: &dyn PresetBackend) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
+        return;
+    }
+    if backend.supports_browser_io() && state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先用“复制”另存到用户自定义，再修改");
         return;
     }
     let Some(name) = state.selected_preset_name.clone() else {
         state.error("请先在列表中选择预设");
         return;
     };
-    let mut preset = match store.load(&name) {
-        Ok(preset) => preset,
-        Err(error) => {
-            state.error(format!("更新备注失败：{error}"));
-            return;
-        }
-    };
-    preset.preset_note = state.preset.preset_note.trim().to_owned();
-    match store.save(&name, &preset) {
-        Ok(saved_name) => {
-            state.preset_source = PresetSource::User;
-            state.selected_preset_name = Some(saved_name.clone());
-            state.preset_name_input = saved_name.clone();
-            state.preset_list_dirty = true;
-            refresh_list(state, store);
-            store_preview(ui, build_preview(store, &saved_name, PresetSource::User));
-            state.info("已更新预设备注");
-        }
-        Err(error) => state.error(format!("更新备注失败：{error}")),
-    }
+    let note = state.preset.preset_note.trim().to_owned();
+    update_ops(ctx, |ops| ops.update_note = true);
+    backend.update_note(&name, &note);
+    apply_preset_events(state, ctx, backend);
 }
 
 /// 删除指定用户/社区预设（内置只读；确认后调用）。
 ///
 /// 3FUI 删除到 Windows 回收站；Linux 没有等价回收站且本仓库未引入回收站依赖，
-/// 因此这里调用 `PresetStore::delete` 永久删除（平台限制）。
-fn delete_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore, name: &str) {
+/// 因此这里调用后端删除（平台限制）。
+fn delete_preset(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    name: &str,
+) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设不能删除");
         return;
     }
-    let old_index = state
-        .preset_list
-        .iter()
-        .position(|entry| entry.name == name)
-        .unwrap_or(0);
-    match store.delete(name) {
-        Ok(()) => {
-            state.preset_list_dirty = true;
-            refresh_list(state, store);
-            if state.preset_list.is_empty() {
-                state.selected_preset_name = None;
-                state.preset_name_input.clear();
-                clear_preview(ui);
-            } else {
-                let next = old_index.min(state.preset_list.len() - 1);
-                let entry = state.preset_list[next].clone();
-                select_entry(ui, state, store, &entry);
-            }
-            state.info(format!("已删除预设：{name}"));
-        }
-        Err(error) => state.error(format!("删除预设失败：{error}")),
+    if backend.supports_browser_io() && state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先用“复制”另存到用户自定义，再删除");
+        return;
     }
+    update_ops(ctx, |ops| ops.delete = true);
+    backend.delete(name);
+    apply_preset_events(state, ctx, backend);
 }
 
-/// 从原生文件对话框导入 3FUI 预设（可多选；同名自动追加序号，不覆盖）。
-fn import_preset(state: &mut AppState, ui: &egui::Ui, store: &PresetStore) {
+/// 请求导入 3FUI 预设（浏览器：经后端打开隐藏 `<input type=file>`；原生：系统选择器）。
+fn import_preset(state: &mut AppState, ctx: &egui::Context, backend: &dyn PresetBackend) {
     if state.preset_source == PresetSource::Builtin {
         state.error("内置预设只能读取");
         return;
     }
-    let Some(paths) = rfd::FileDialog::new()
-        .add_filter("JSON 预设", &["json"])
-        .set_title("导入预设")
-        .pick_files()
+    if backend.supports_browser_io() {
+        backend.begin_import();
+        apply_preset_events(state, ctx, backend);
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique(IMPORT_TRIGGER_KEY), true);
+        });
+        #[cfg(target_arch = "wasm32")]
+        state.error("预设服务不可用");
+    }
+}
+
+/// 请求导出选中的用户/社区预设（浏览器：经 `BrowserOps::download`；原生：系统保存框）。
+fn export_preset(state: &mut AppState, ctx: &egui::Context, backend: &dyn PresetBackend) {
+    if state.preset_source == PresetSource::Builtin {
+        state.error("内置预设只能读取");
+        return;
+    }
+    if backend.supports_browser_io() && state.preset_source == PresetSource::Community {
+        state.error("社区预设只读：请先复制到“用户自定义”后再导出");
+        return;
+    }
+    let Some(name) = state
+        .selected_preset_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
     else {
-        return;
-    };
-    let mut imported = 0usize;
-    let mut last_name = None;
-    for path in paths {
-        match store.import_file(&path) {
-            Ok(name) => {
-                imported += 1;
-                last_name = Some(name);
-            }
-            Err(error) => state.error(format!("导入预设失败（{}）：{error}", path.display())),
-        }
-    }
-    if imported == 0 {
-        return;
-    }
-    state.preset_source = PresetSource::User;
-    state.preset_list_dirty = true;
-    refresh_list(state, store);
-    if let Some(name) = last_name {
-        state.selected_preset_name = Some(name.clone());
-        state.preset_name_input = name.clone();
-        store_preview(ui, build_preview(store, &name, PresetSource::User));
-    }
-    state.info("已导入预设");
-}
-
-/// 导出选中的用户/社区预设文件(3FUI `.vb:499-512`)。
-fn export_preset(state: &mut AppState, store: &PresetStore) {
-    if state.preset_source == PresetSource::Builtin {
-        state.error("内置预设只能读取");
-        return;
-    }
-    let Some(name) = state.selected_preset_name.clone() else {
         state.error("请先在列表中选择预设");
         return;
     };
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("JSON 预设", &["json"])
-        .set_file_name(format!("{name}.json"))
-        .set_title("导出预设")
-        .save_file()
-    else {
-        return;
-    };
-    match store.export_file(&name, &path) {
-        Ok(()) => state.info("已导出预设"),
-        Err(error) => state.error(format!("导出预设失败：{error}")),
+    let source = state
+        .preset_list
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+        .map_or(state.preset_source, |entry| entry.source);
+    if backend.supports_browser_io() {
+        backend.begin_export(source, &name);
+        apply_preset_events(state, ctx, backend);
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = source;
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::unique(EXPORT_TRIGGER_KEY), true);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        state.error("预设服务不可用");
     }
 }
 
-/// `重置整个面板`：把当前参数面板恢复为默认预设并清空名称（3FUI `重置面板`：
-/// 重置所有参数页 + 清空名称输入，列表选中项与预览保持不变）。
+/// 原生统一选择器入口：每帧轮询导入/导出选择结果并转成后端事件。
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_preset_pickers(state: &mut AppState, ctx: &egui::Context, backend: &LocalPresetBackend) {
+    let import_trigger = ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::unique(IMPORT_TRIGGER_KEY))
+            .unwrap_or(false)
+    });
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ctx,
+        egui::Id::unique("preset-manager-import-picker"),
+        crate::native_picker::FallbackPickKind::Files,
+        "导入预设",
+        &[("JSON 预设", &["json"])],
+        None,
+        None,
+        import_trigger,
+    ) {
+        backend.import_paths(&paths);
+    }
+
+    let export_trigger = ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::unique(EXPORT_TRIGGER_KEY))
+            .unwrap_or(false)
+    });
+    let default_name = state
+        .selected_preset_name
+        .as_ref()
+        .map(|name| format!("{name}.json"))
+        .unwrap_or_default();
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ctx,
+        egui::Id::unique("preset-manager-export-picker"),
+        crate::native_picker::FallbackPickKind::Save,
+        "导出预设",
+        &[("JSON 预设", &["json"])],
+        None,
+        Some(&default_name),
+        export_trigger,
+    ) && let Some(path) = paths.into_iter().next()
+    {
+        let Some(name) = state.selected_preset_name.clone() else {
+            state.error("请先在列表中选择预设");
+            return;
+        };
+        let source = state
+            .preset_list
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+            .map_or(state.preset_source, |entry| entry.source);
+        backend.export_to(source, &name, &path);
+    }
+}
+
 fn reset_panel(state: &mut AppState) {
     state.preset = PresetV6::default();
     state.preset_name_input.clear();
     state.preset_modified = true;
     state.info("已重置参数面板");
+}
+
+/// 清理管理页临时状态（预览缓存、待确认、拖拽、请求意图）；登出/401/会话结束时调用。
+pub fn reset_transient_state(ctx: &egui::Context) {
+    clear_preview(ctx);
+    ctx.data_mut(|data| {
+        data.remove_temp::<PendingConfirm>(pending_id());
+        data.remove_temp::<DragState>(drag_id());
+        data.remove_temp::<usize>(post_delete_id());
+    });
+    store_ops(ctx, ManagerPending::default());
+    store_requests(ctx, LoadRequests::default());
 }
 
 /// 拖拽落点下标（`0..=行数`）：按指针纵坐标与各行中心比较。
@@ -1395,23 +2442,23 @@ fn order_file_names(entries: &[PresetListEntry]) -> Vec<String> {
 }
 
 /// 把重排结果写回 `.preset-order.txt` 并更新内存列表（拖拽与键盘 Alt+↑/↓ 共用）。
-fn commit_reorder(state: &mut AppState, store: &PresetStore, reordered: Vec<PresetListEntry>) {
-    match store.write_order(&order_file_names(&reordered)) {
-        Ok(()) => {
-            state.preset_list = reordered;
-            state.info("已更新用户预设排序");
-        }
-        Err(error) => {
-            state.error(format!("保存预设排序失败：{error}"));
-            // 失败时回退为磁盘顺序（下一次刷新重新读取排序文件）。
-            state.preset_list_dirty = true;
-        }
-    }
+fn commit_reorder(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    backend: &dyn PresetBackend,
+    reordered: Vec<PresetListEntry>,
+) {
+    let names = order_file_names(&reordered);
+    update_ops(ctx, |ops| ops.reorder = true);
+    backend.reorder(PresetSource::User, &names);
+    state.preset_list = reordered;
+    apply_preset_events(state, ctx, backend);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffmpegfreeui_rs_core::preset::builtin::builtin_presets;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
 
     fn test_state(tag: &str) -> AppState {
@@ -1422,6 +2469,11 @@ mod tests {
         // 保证默认“用户自定义”来源下的用户目录为空，避免历史残留影响列表断言。
         let _ = std::fs::remove_dir_all(&root);
         AppState::new(DataPaths::from_root(&root), Settings::default())
+    }
+
+    /// 与 `state` 使用同一数据目录的原生本地预设后端（测试直接驱动管理页操作）。
+    fn test_backend(state: &AppState) -> LocalPresetBackend {
+        LocalPresetBackend::new(PresetStore::new(state.data.preset_dir.clone()))
     }
 
     /// 跑两帧无输入事件的管理器页（用于默认来源/列表刷新断言）。
@@ -1449,6 +2501,13 @@ mod tests {
             note: String::new(),
             source,
         }
+    }
+
+    fn last_notice(state: &AppState) -> &str {
+        state
+            .notifications
+            .back()
+            .map_or("", |notice| notice.text.as_str())
     }
 
     #[test]
@@ -1491,6 +2550,22 @@ mod tests {
             }
             .message(),
             "确认删除预设：旧预设？（Linux 为永久删除，不可恢复）"
+        );
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::Load,
+                name: "我的预设".to_owned(),
+            }
+            .message(),
+            "当前参数面板有未保存修改，确认加载预设：我的预设？"
+        );
+        assert_eq!(
+            PendingConfirm {
+                kind: PendingKind::SaveNew,
+                name: String::new(),
+            }
+            .message(),
+            "确认新建用户预设（名称将自动生成）？"
         );
     }
 
@@ -1642,21 +2717,9 @@ mod tests {
         state.preset.preset_note = "新内容".to_owned();
         state.preset_name_input = "甲".to_owned();
 
-        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let backend = ManagerBackend::Local(Arc::new(test_backend(&state)));
         let ctx = egui::Context::default();
-        let raw = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 900.0),
-            )),
-            ..egui::RawInput::default()
-        };
-        let mut pending = None;
-        let mut output = ctx.run_ui(raw(), |_ui| {
-            pending = request_save_new(&mut state, &store);
-        });
-        output.textures_delta.clear();
-        let pending = pending.expect("保存新预设应进入确认流程");
+        let pending = request_save_new(&mut state, &backend).expect("保存新预设应进入确认流程");
         assert_eq!(pending.kind, PendingKind::SaveNew);
         assert_eq!(pending.name, "甲-2", "确认框应显示最终唯一名");
         assert!(store.user_dir().join("甲.json").is_file());
@@ -1665,10 +2728,7 @@ mod tests {
             "确认前不得写入"
         );
 
-        let mut output = ctx.run_ui(raw(), |ui| {
-            perform_save_new(&mut state, ui, &store, &pending.name);
-        });
-        output.textures_delta.clear();
+        perform_save_new(&ctx, &mut state, backend.as_trait(), &pending.name);
         assert!(store.user_dir().join("甲-2.json").is_file());
         assert_eq!(
             store.load("甲-2").expect("读取新预设").preset_note,
@@ -1696,21 +2756,9 @@ mod tests {
         state.preset_name_input = "待删".to_owned();
         state.preset_list = vec![entry("待删", PresetSource::User)];
 
-        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let backend = test_backend(&state);
         let ctx = egui::Context::default();
-        let raw = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 900.0),
-            )),
-            ..egui::RawInput::default()
-        };
-        let mut pending = None;
-        let mut output = ctx.run_ui(raw(), |_ui| {
-            pending = request_delete(&mut state);
-        });
-        output.textures_delta.clear();
-        let pending = pending.expect("删除应进入确认流程");
+        let pending = request_delete(&mut state, &backend).expect("删除应进入确认流程");
         assert_eq!(pending.kind, PendingKind::Delete);
         assert_eq!(pending.name, "待删");
         assert!(
@@ -1718,10 +2766,7 @@ mod tests {
             "确认前不得删除"
         );
 
-        let mut output = ctx.run_ui(raw(), |ui| {
-            delete_preset(&mut state, ui, &store, &pending.name);
-        });
-        output.textures_delta.clear();
+        delete_preset(&ctx, &mut state, &backend, &pending.name);
         assert!(!store.user_dir().join("待删.json").exists());
         assert!(state.preset_list.is_empty());
         assert!(state.selected_preset_name.is_none());
@@ -1740,21 +2785,9 @@ mod tests {
         state.preset_source = PresetSource::User;
         state.selected_preset_name = Some("已消失".to_owned());
 
-        let (_cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<crate::events::UiCommand>();
+        let backend = test_backend(&state);
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1400.0, 900.0),
-                )),
-                ..egui::RawInput::default()
-            },
-            |ui| {
-                perform_overwrite(&mut state, ui, &store, "已消失");
-            },
-        );
-        output.textures_delta.clear();
+        perform_overwrite(&ctx, &mut state, &backend, "已消失");
         assert!(!store.user_dir().join("已消失.json").exists());
         assert!(!state.preset_list_dirty, "刷新列表后清空脏标记");
         let last = state.notifications.back().expect("应提示文件已不存在");
@@ -1773,7 +2806,16 @@ mod tests {
         let store = PresetStore::new(root.join("Preset_v6"));
         std::fs::create_dir_all(store.user_dir()).expect("创建用户目录");
         std::fs::write(store.user_dir().join("损坏.json"), b"{ not json").expect("写坏文件");
-        let preview = build_preview(&store, "损坏", PresetSource::User);
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        let backend = test_backend(&state);
+        let ctx = egui::Context::default();
+        select_entry(
+            &ctx,
+            &mut state,
+            &backend,
+            &entry("损坏", PresetSource::User),
+        );
+        let preview = load_preview(&ctx).expect("应缓存预览结果");
         let error = preview.error.expect("应报告读取失败");
         assert!(error.starts_with("读取失败："), "提示：{error}");
         assert!(preview.overview.is_empty());
@@ -1862,41 +2904,31 @@ mod tests {
         assert_eq!(state.preset_list.len(), 1);
         assert!(state.selected_preset_name.is_none());
 
+        let backend = test_backend(&state);
+
         // 单击选中：只预览 + 回填名称/备注，不加载参数面板。
         let entry = state.preset_list[0].clone();
-        let mut output = ctx.run_ui(raw(), |ui| {
-            select_entry(ui, &mut state, &store, &entry);
-            let preview = load_preview(ui).expect("应生成预览");
-            assert_eq!(preview.name, "甲");
-            assert!(!preview.overview.is_empty());
-        });
-        output.textures_delta.clear();
+        select_entry(&ctx, &mut state, &backend, &entry);
+        let preview = load_preview(&ctx).expect("应生成预览");
+        assert_eq!(preview.name, "甲");
+        assert!(!preview.overview.is_empty());
         assert_eq!(state.preset_name_input, "甲");
         assert_eq!(state.preset.preset_note, "备注");
         assert_eq!(state.preset.output_container, "");
 
         // 变更名称：用户预设改名后旧文件删除、新文件存在。
         state.preset_name_input = "乙".to_owned();
-        let mut output = ctx.run_ui(raw(), |ui| {
-            rename_preset(&mut state, ui, &store);
-        });
-        output.textures_delta.clear();
+        rename_preset(&ctx, &mut state, &backend);
         assert!(store.user_dir().join("乙.json").is_file());
         assert!(!store.user_dir().join("甲.json").exists());
 
         // 变更备注：写回选中预设文件。
         state.preset.preset_note = "新备注".to_owned();
-        let mut output = ctx.run_ui(raw(), |ui| {
-            update_note(&mut state, ui, &store);
-        });
-        output.textures_delta.clear();
+        update_note(&ctx, &mut state, &backend);
         assert_eq!(store.load("乙").expect("读取预设").preset_note, "新备注");
 
         // Delete：Linux 无回收站 → 永久删除（平台限制）。
-        let mut output = ctx.run_ui(raw(), |ui| {
-            delete_preset(&mut state, ui, &store, "乙");
-        });
-        output.textures_delta.clear();
+        delete_preset(&ctx, &mut state, &backend, "乙");
         assert!(!store.user_dir().join("乙.json").exists());
         assert!(state.preset_list.is_empty());
         std::fs::remove_dir_all(&root).ok();
@@ -2038,7 +3070,7 @@ mod tests {
         }
     }
 
-    /// 6.6.8 §5.1：行 A「来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板」
+    /// 6.6.8：行 A「来源 → 保存新预设 → 额外保存输出位置 → 导入 → 导出 → 重置整个面板」
     /// 与行 B「覆盖保存当前 → 名称 → 变更名称」各一行；底部备注行「备注(Fill)→ 变更备注」。
     #[test]
     fn toolbar_row_order_matches_6_6_8_spec() {
@@ -2246,7 +3278,7 @@ mod tests {
     fn render_list_frame(
         ctx: &egui::Context,
         state: &mut AppState,
-        store: &PresetStore,
+        backend: &dyn PresetBackend,
         events: Vec<egui::Event>,
         focus_text_edit: bool,
     ) -> Option<PendingConfirm> {
@@ -2258,7 +3290,7 @@ mod tests {
                 let edit = ui.add(egui::TextEdit::singleline(&mut text));
                 edit.request_focus();
             }
-            list_column(ui, state, store, theme, 420.0);
+            list_column(ui, state, backend, theme, 420.0);
             pending_after = load_pending(ui);
         });
         output.textures_delta.clear();
@@ -2289,7 +3321,7 @@ mod tests {
     fn preset_row_enter_loads_preset_and_updates_preview() {
         let ctx = egui::Context::default();
         let mut state = test_state("enter-load");
-        let store = PresetStore::new(state.data.preset_dir.clone());
+        let backend = test_backend(&state);
         let entries = builtin_entries(2);
         let first = entries[0].name.clone();
         state.preset_source = PresetSource::Builtin;
@@ -2300,7 +3332,7 @@ mod tests {
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
             false,
         );
@@ -2312,7 +3344,7 @@ mod tests {
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
             false,
         );
@@ -2336,7 +3368,7 @@ mod tests {
     fn preset_row_space_loads_focused_second_row() {
         let ctx = egui::Context::default();
         let mut state = test_state("space-load");
-        let store = PresetStore::new(state.data.preset_dir.clone());
+        let backend = test_backend(&state);
         let entries = builtin_entries(2);
         let second = entries[1].name.clone();
         state.preset_source = PresetSource::Builtin;
@@ -2346,21 +3378,21 @@ mod tests {
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
             false,
         );
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
             false,
         );
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
             false,
         );
@@ -2369,10 +3401,472 @@ mod tests {
     }
 
     #[test]
+    fn loading_with_unsaved_changes_requires_confirmation() {
+        let ctx = egui::Context::default();
+        let mut state = test_state("load-confirm");
+        let backend = test_backend(&state);
+        let entries = builtin_entries(2);
+        let first = entries[0].name.clone();
+        state.preset_source = PresetSource::Builtin;
+        state.preset_list = entries;
+        state.preset = PresetV6::default();
+        state.preset_modified = true;
+        render_list_frame(
+            &ctx,
+            &mut state,
+            &backend,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            false,
+        );
+        let pending = render_list_frame(
+            &ctx,
+            &mut state,
+            &backend,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            false,
+        )
+        .expect("有未保存修改时加载必须先确认");
+        assert_eq!(pending.kind, PendingKind::Load);
+        assert_eq!(pending.name, first);
+        assert_eq!(
+            state.preset,
+            PresetV6::default(),
+            "确认前不得用目标预设覆盖当前编辑"
+        );
+        assert!(state.preset_modified, "取消/确认前保持未保存标记");
+
+        confirm_load_pending(&ctx, &mut state, &backend, &pending.name);
+        assert_eq!(state.preset, builtin_preset(&first), "确认后加载目标预设");
+        assert_eq!(state.selected_preset_name.as_deref(), Some(first.as_str()));
+        assert!(!state.preset_modified, "加载成功后清除未保存标记");
+    }
+
+    #[test]
+    fn copy_creates_user_preset_and_selects_actual_name() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-copy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        let preset = PresetV6 {
+            preset_note: "原件".to_owned(),
+            ..PresetV6::default()
+        };
+        store.save("甲", &preset).expect("保存源预设");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![entry("甲", PresetSource::User)];
+        state.selected_preset_name = Some("甲".to_owned());
+        state.preset_name_input = "甲".to_owned();
+        let backend = test_backend(&state);
+        let ctx = egui::Context::default();
+
+        copy_preset(&ctx, &mut state, &backend);
+
+        assert!(
+            store.user_dir().join("甲-2.json").is_file(),
+            "复制应创建新文件"
+        );
+        assert_eq!(store.load("甲-2").expect("读取副本").preset_note, "原件");
+        assert_eq!(
+            state.selected_preset_name.as_deref(),
+            Some("甲-2"),
+            "复制后选中服务端/存储返回的实际新名称"
+        );
+        assert_eq!(state.preset_name_input, "甲-2");
+        assert_eq!(state.preset_source, PresetSource::User);
+        assert!(
+            state.preset_list.iter().any(|entry| entry.name == "甲-2"),
+            "复制后刷新列表：{:?}",
+            state.preset_list
+        );
+        assert_eq!(state.preset, PresetV6::default(), "复制不改变当前参数面板");
+        assert!(
+            last_notice(&state).contains("已复制预设：甲-2"),
+            "提示：{}",
+            last_notice(&state)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_and_export_events_update_list_and_notify() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-import-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PresetStore::new(root.join("Preset_v6"));
+        std::fs::create_dir_all(&root).expect("创建测试数据目录");
+        let source = root.join("导入文件.json");
+        std::fs::write(&source, r#"{"预设备注":"导入备注","输出容器":".mp4"}"#)
+            .expect("写导入文件");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        let backend = test_backend(&state);
+        let ctx = egui::Context::default();
+
+        backend.import_paths(&[source]);
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert!(store.user_dir().join("导入文件.json").is_file());
+        assert_eq!(state.preset_source, PresetSource::User);
+        assert_eq!(state.selected_preset_name.as_deref(), Some("导入文件"));
+        assert!(
+            state
+                .preset_list
+                .iter()
+                .any(|entry| entry.name == "导入文件")
+        );
+        assert!(
+            last_notice(&state).contains("已导入预设：导入文件"),
+            "提示：{}",
+            last_notice(&state)
+        );
+
+        let dest = root.join("导出文件.json");
+        backend.export_to(PresetSource::User, "导入文件", &dest);
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert!(dest.is_file(), "导出应写出目标 JSON 文件");
+        assert!(last_notice(&state).contains("已导出预设"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 只记录 `request_load`、由测试手动推送事件的后端（验证加载/预览串行状态机）。
+    #[derive(Default)]
+    struct DelayedBackend {
+        events: std::sync::Mutex<std::collections::VecDeque<PresetBackendEvent>>,
+        load_calls: std::sync::Mutex<Vec<(PresetSource, String)>>,
+    }
+
+    impl DelayedBackend {
+        fn push(&self, event: PresetBackendEvent) {
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(event);
+        }
+
+        fn load_calls(&self) -> Vec<(PresetSource, String)> {
+            self.load_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl PresetBackend for DelayedBackend {
+        fn request_list(&self, _source: PresetSource) {}
+
+        fn request_load(&self, source: PresetSource, name: &str) {
+            self.load_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((source, name.to_owned()));
+        }
+
+        fn save_new(&self, _name: &str, _preset: &PresetV6, _extra: bool) {}
+
+        fn overwrite(&self, _name: &str, _preset: &PresetV6, _extra: bool) {}
+
+        fn copy(&self, _source: PresetSource, _name: &str) {}
+
+        fn delete(&self, _name: &str) {}
+
+        fn rename(&self, _old: &str, _new: &str) {}
+
+        fn update_note(&self, _name: &str, _note: &str) {}
+
+        fn reorder(&self, _source: PresetSource, _names: &[String]) {}
+
+        fn begin_import(&self) {}
+
+        fn begin_export(&self, _source: PresetSource, _name: &str) {}
+
+        fn take_events(&self) -> Vec<PresetBackendEvent> {
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .drain(..)
+                .collect()
+        }
+
+        fn supports_browser_io(&self) -> bool {
+            true
+        }
+    }
+
+    /// 被取代的预览成功响应不得留下“失败丢弃令牌”而吞掉后续真实加载失败。
+    #[test]
+    fn cancelled_preview_success_does_not_swallow_later_load_failure() {
+        let backend = DelayedBackend::default();
+        let mut state = test_state("load-flight-cancel");
+        let ctx = egui::Context::default();
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+        ];
+
+        select_entry(&ctx, &mut state, &backend, &entry("甲", PresetSource::User));
+        assert_eq!(
+            backend.load_calls(),
+            vec![(PresetSource::User, "甲".to_owned())]
+        );
+        select_entry(&ctx, &mut state, &backend, &entry("乙", PresetSource::User));
+        assert_eq!(
+            backend.load_calls().len(),
+            1,
+            "串行化：新预览等待在途预览结束，避免在途失败归属歧义"
+        );
+        assert_eq!(state.selected_preset_name.as_deref(), Some("乙"));
+
+        // 旧的甲预览成功：结果忽略（选中已是乙），不残留任何计数；乙预览随即发出。
+        backend.push(PresetBackendEvent::Loaded {
+            source: PresetSource::User,
+            name: "甲".to_owned(),
+            preset: Box::new(PresetV6::default()),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert_eq!(
+            backend.load_calls(),
+            vec![
+                (PresetSource::User, "甲".to_owned()),
+                (PresetSource::User, "乙".to_owned()),
+            ]
+        );
+        assert_eq!(state.selected_preset_name.as_deref(), Some("乙"));
+        assert!(
+            load_preview(&ctx).is_some_and(|preview| preview.name == "乙" && preview.loading),
+            "新预览处于读取中，未被旧响应覆盖"
+        );
+
+        backend.push(PresetBackendEvent::Loaded {
+            source: PresetSource::User,
+            name: "乙".to_owned(),
+            preset: Box::new(PresetV6 {
+                preset_note: "乙备注".to_owned(),
+                ..PresetV6::default()
+            }),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        let preview = load_preview(&ctx).expect("乙预览应加载完成");
+        assert_eq!(preview.name, "乙");
+        assert!(!preview.loading && preview.error.is_none());
+
+        // 真正的加载失败必须可见（旧行为此处会被残留令牌吞掉并永久“加载中”）。
+        request_preset_load(&ctx, &mut state, &backend, PresetSource::User, "丙");
+        let before = state.notifications.len();
+        backend.push(PresetBackendEvent::Failed {
+            action: "load".to_owned(),
+            message: "找不到预设：丙".to_owned(),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert!(
+            state.notifications.len() > before,
+            "加载失败应产生通知：{:?}",
+            state.notifications
+        );
+        assert!(
+            last_notice(&state).contains("读取预设失败：找不到预设：丙"),
+            "提示：{}",
+            last_notice(&state)
+        );
+        let requests = load_requests(&ctx);
+        assert!(
+            requests.active.is_none() && requests.pending.is_none(),
+            "失败后不应残留请求/意图"
+        );
+        assert!(!load_ops(&ctx).load && !load_ops(&ctx).preview);
+    }
+
+    /// 预览失败不得清掉已排队的加载意图（加载仍在预览失败后发出）。
+    #[test]
+    fn preview_failure_preserves_pending_load_intent() {
+        let backend = DelayedBackend::default();
+        let mut state = test_state("load-flight-preview-fail");
+        let ctx = egui::Context::default();
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![
+            entry("甲", PresetSource::User),
+            entry("乙", PresetSource::User),
+        ];
+
+        select_entry(&ctx, &mut state, &backend, &entry("甲", PresetSource::User));
+        request_preset_load(&ctx, &mut state, &backend, PresetSource::User, "乙");
+        assert_eq!(
+            backend.load_calls(),
+            vec![(PresetSource::User, "甲".to_owned())],
+            "加载乙应排队等待在途预览甲"
+        );
+
+        // 预览甲失败：静默；排队的加载乙必须照常发出，不被当作加载失败清掉。
+        backend.push(PresetBackendEvent::Failed {
+            action: "load".to_owned(),
+            message: "找不到预设：甲".to_owned(),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert_eq!(
+            backend.load_calls(),
+            vec![
+                (PresetSource::User, "甲".to_owned()),
+                (PresetSource::User, "乙".to_owned()),
+            ],
+            "预览失败后加载乙必须发出"
+        );
+        assert!(
+            state.notifications.is_empty(),
+            "被取代预览的失败不应弹加载错误：{:?}",
+            state.notifications
+        );
+        let requests = load_requests(&ctx);
+        let active = requests.active.as_ref().expect("加载乙在途");
+        assert_eq!(active.purpose, LoadPurpose::Load);
+        assert_eq!(active.name, "乙");
+
+        let loaded = PresetV6 {
+            preset_note: "乙备注".to_owned(),
+            ..PresetV6::default()
+        };
+        backend.push(PresetBackendEvent::Loaded {
+            source: PresetSource::User,
+            name: "乙".to_owned(),
+            preset: Box::new(loaded.clone()),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert_eq!(state.preset, loaded, "加载意图保留并成功加载乙");
+        assert_eq!(state.selected_preset_name.as_deref(), Some("乙"));
+        assert!(!state.preset_modified);
+        assert!(load_requests(&ctx).active.is_none());
+        assert!(!load_ops(&ctx).load);
+    }
+
+    /// 加载失败后排队中的预览仍发出；预览结果不加载到参数面板。
+    #[test]
+    fn load_failure_keeps_pending_preview() {
+        let backend = DelayedBackend::default();
+        let mut state = test_state("load-flight-load-fail");
+        let ctx = egui::Context::default();
+        state.preset_source = PresetSource::User;
+        state.preset_list = vec![
+            entry("乙", PresetSource::User),
+            entry("丙", PresetSource::User),
+        ];
+
+        request_preset_load(&ctx, &mut state, &backend, PresetSource::User, "乙");
+        assert_eq!(
+            backend.load_calls(),
+            vec![(PresetSource::User, "乙".to_owned())]
+        );
+        select_entry(&ctx, &mut state, &backend, &entry("丙", PresetSource::User));
+        assert_eq!(backend.load_calls().len(), 1, "预览丙排队等待加载乙");
+        assert_eq!(state.selected_preset_name.as_deref(), Some("丙"));
+
+        backend.push(PresetBackendEvent::Failed {
+            action: "load".to_owned(),
+            message: "找不到预设：乙".to_owned(),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert!(
+            last_notice(&state).contains("读取预设失败：找不到预设：乙"),
+            "加载失败应提示：{}",
+            last_notice(&state)
+        );
+        assert_eq!(
+            backend.load_calls(),
+            vec![
+                (PresetSource::User, "乙".to_owned()),
+                (PresetSource::User, "丙".to_owned()),
+            ],
+            "加载失败后排队预览丙应发出"
+        );
+        let preview_preset = PresetV6 {
+            preset_note: "丙备注".to_owned(),
+            ..PresetV6::default()
+        };
+        backend.push(PresetBackendEvent::Loaded {
+            source: PresetSource::User,
+            name: "丙".to_owned(),
+            preset: Box::new(preview_preset),
+        });
+        apply_preset_events(&mut state, &ctx, &backend);
+        let preview = load_preview(&ctx).expect("丙预览应加载");
+        assert_eq!(preview.name, "丙");
+        assert!(!preview.loading);
+        assert_eq!(state.preset, PresetV6::default(), "预览不得加载到参数面板");
+        assert_eq!(state.selected_preset_name.as_deref(), Some("丙"));
+        assert!(!load_ops(&ctx).load && !load_ops(&ctx).preview);
+    }
+
+    /// 原生多文件导入连续产生多个 `Loaded` 后，后续加载/预览失败不得被吞或卡在加载中。
+    #[test]
+    fn multi_file_import_does_not_swallow_later_load_or_preview_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-manager-multi-import-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("创建测试数据目录");
+        let first = root.join("第一个.json");
+        let second = root.join("第二个.json");
+        std::fs::write(&first, r#"{"预设备注":"第一份","输出容器":".mp4"}"#)
+            .expect("写第一份导入文件");
+        std::fs::write(&second, r#"{"预设备注":"第二份","输出容器":".mkv"}"#)
+            .expect("写第二份导入文件");
+        let mut state = AppState::new(DataPaths::from_root(&root), Settings::default());
+        let backend = test_backend(&state);
+        let ctx = egui::Context::default();
+
+        backend.import_paths(&[first, second]);
+        apply_preset_events(&mut state, &ctx, &backend);
+        assert!(state.preset_list.iter().any(|entry| entry.name == "第一个"));
+        assert!(state.preset_list.iter().any(|entry| entry.name == "第二个"));
+        assert_eq!(state.selected_preset_name.as_deref(), Some("第二个"));
+        let preview = load_preview(&ctx).expect("导入后应生成最后一项预览");
+        assert_eq!(preview.name, "第二个");
+        assert!(!preview.loading, "多文件导入后预览不得停在读取中");
+        assert!(preview.error.is_none(), "提示：{:?}", preview.error);
+        let requests = load_requests(&ctx);
+        assert!(
+            requests.active.is_none() && requests.pending.is_none(),
+            "多文件导入后不得残留请求/令牌"
+        );
+
+        // 之后的加载失败必须可见。
+        request_preset_load(&ctx, &mut state, &backend, PresetSource::User, "不存在");
+        assert!(
+            last_notice(&state).contains("读取预设失败：找不到预设：不存在"),
+            "提示：{}",
+            last_notice(&state)
+        );
+        // 之后的预览失败必须写进预览错误区（不被吞）。
+        select_entry(
+            &ctx,
+            &mut state,
+            &backend,
+            &entry("缺失预览", PresetSource::User),
+        );
+        let preview = load_preview(&ctx).expect("预览应有结果");
+        assert_eq!(preview.name, "缺失预览");
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("读取失败：")),
+            "预览失败应可见：{:?}",
+            preview.error
+        );
+        assert!(!preview.loading, "预览失败后不得永久加载中");
+        let requests = load_requests(&ctx);
+        assert!(requests.active.is_none() && requests.pending.is_none());
+        assert!(!load_ops(&ctx).load && !load_ops(&ctx).preview);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn preset_row_delete_requests_confirm_when_row_focused() {
         let ctx = egui::Context::default();
         let mut state = test_state("delete-focused");
-        let store = PresetStore::new(state.data.preset_dir.clone());
+        let backend = test_backend(&state);
         state.preset_source = PresetSource::User;
         state.preset_list = vec![
             entry("甲", PresetSource::User),
@@ -2383,14 +3877,14 @@ mod tests {
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
             false,
         );
         let pending = render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)],
             false,
         );
@@ -2403,7 +3897,7 @@ mod tests {
     fn preset_delete_ignored_while_text_edit_focused() {
         let ctx = egui::Context::default();
         let mut state = test_state("delete-guard");
-        let store = PresetStore::new(state.data.preset_dir.clone());
+        let backend = test_backend(&state);
         state.preset_source = PresetSource::User;
         state.preset_list = vec![entry("甲", PresetSource::User)];
         state.selected_preset_name = Some("甲".to_owned());
@@ -2411,7 +3905,7 @@ mod tests {
         let pending = render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)],
             true,
         );
@@ -2424,6 +3918,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = test_state("alt-order");
         let store = PresetStore::new(state.data.preset_dir.clone());
+        let backend = test_backend(&state);
         state.preset_source = PresetSource::User;
         state.preset_list = vec![
             entry("甲", PresetSource::User),
@@ -2434,14 +3929,14 @@ mod tests {
         render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
             false,
         );
         let pending = render_list_frame(
             &ctx,
             &mut state,
-            &store,
+            &backend,
             vec![
                 egui::Event::ModifiersChanged(egui::Modifiers::ALT),
                 key_event(egui::Key::ArrowDown, egui::Modifiers::ALT),

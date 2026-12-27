@@ -1,5 +1,5 @@
-//! ffmpegfreeui-rs 可执行入口：解析命令行 → 解析启动参数 → 单实例 → 数据目录/设置 →
-//! 事件总线 → 启动 UI。
+//! ffmpegfreeui-rs 可执行入口：解析命令行 → 解析启动参数 → 数据目录解析/`ensure_dirs` →
+//! 单实例转发（成功即退）→ 数据目录独占锁 → 载入设置/默认 → 事件总线 → 启动 UI。
 //!
 //! 启动参数（与 3FUI 语义一致）：
 //! - `-i <文件>` + `--preset-file <预设>`：加入编码队列的预设任务；
@@ -8,7 +8,8 @@
 //! - `-test`：阻塞式信息模态「哔哔」（3FUI `MsgBox(..., Information)`）；
 //! - `fullscreen`：无边框最大化启动(3FUI `FormBorderStyle.None` + `WindowState.Maximized`)。
 //!
-//! 队列引擎：启动时由 [`queue_wiring::QueueRuntime`] 接入 `AppBus`；
+//! 队列引擎：启动时由 service [`ServiceRuntime`] 启动并接线 `AppBus`（[`startup`] 适配：
+//! `ServiceEvent` → `AppEvent`/UI 通知/错误、启动参数 → service 队列命令）；
 //! 启动恢复由引擎静默完成（v3 `QueueTasks.json` → 断开判定/修复；旧格式不读取，无用户提示）
 //! 启动参数/单实例请求转换为队列命令，`QueueEvent` 转发为 `AppEvent`；
 //! 退出时按 3FUI `FormClosing` 语义（`其他初始化.vb:135-179`）：UI 先确认并立即保存队列
@@ -22,18 +23,23 @@
 
 mod bus;
 mod cli;
-mod queue_bridge;
-mod queue_wiring;
 mod single_instance;
+mod startup;
 mod tool_host;
 mod ui_event_sink;
+mod ui_queue_bridge;
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use ffmpegfreeui_rs_core::ffmpeg::{ALL_FFMPEG_FEATURES, FfmpegFeature};
 use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
-use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegPaths, resolve_feature, resolve_queue_programs};
+use ffmpegfreeui_rs_platform::data_dir_lock::{DataDirLock, LockError, lock_error_message};
+use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+use ffmpegfreeui_rs_service::ffmpeg::FfmpegService;
+use ffmpegfreeui_rs_service::runtime::{ServiceConfig, ServiceError, ServiceRuntime};
+use ffmpegfreeui_rs_service::tools::{ToolProcess, ToolService};
 
 use bus::AppBus;
 use single_instance::{AcquireOutcome, SingleInstanceListener};
@@ -98,28 +104,12 @@ fn main() -> ExitCode {
         eprintln!("[ffmpegfreeui-rs][警告] 运行时临时目录已注册，跳过重复设置");
     }
 
-    // 首次运行写入默认设置文件；读取失败时回退默认值（不阻塞启动）。
-    let settings = paths.load_or_default();
-    if !paths.settings_file.is_file() {
-        match paths.save_atomic(&settings) {
-            Ok(()) => {}
-            Err(err) => eprintln!("[ffmpegfreeui-rs][警告] 无法保存默认设置：{err}"),
-        }
-    }
-
-    // 窗口后端决定在创建任何线程之前完成：此处进程仍只有主线程，下面的
-    // `acquire_single_instance` 在首实例绑定成功时会启动单实例 accept 线程，之后队列引擎、
-    // 事件日志/分发线程和 UI 后台线程才会陆续创建。解析只读环境、不修改进程环境；
-    // 结果传给 UI，Linux 的 X11 强制由创建事件循环时的 winit builder 完成。
-    let prepared_window_backend =
-        ffmpegfreeui_rs_platform::window_env::prepare_window_backend(settings.ui.linux_backend);
-
-    // 应用级事件总线：启动参数、单实例转发与后台错误都汇总到这里。
-    let app_bus = AppBus::new();
-
     //  复审：单实例判定必须在**队列引擎启动之前**完成。
     // 否则第二实例在等待转发应答（最长 2s）期间，引擎 startup 的 500ms 去抖保存会与
     // 主实例并发写/删 `QueueTasks.json`；Forwarded 分支转发参数后立即退出、不启动引擎。
+    // v0.11.1：单实例转发也必须在**数据目录锁之前**（启动顺序）：已运行实例转发成功
+    // 即退出，既不取锁也不等待锁；`--data-dir` 只决定本进程数据目录，不改变单实例
+    // socket/端口与转发判定（第二实例仍转发给已运行实例并退出）。
     let screenshot_mode = cli.screenshot.is_some();
     // 3FUI `ApplicationEvents.vb:52-55`：`fullscreen` 只在首启生效（无边框最大化）。
     let fullscreen = startup.fullscreen;
@@ -129,6 +119,35 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // 数据目录独占锁：在载入设置、启动 UI/队列引擎之前获取，保证桌面与 Web（包括多开的
+    // 桌面实例）不会同时写同一数据目录。失败时 stderr 输出含锁路径的中文提示并 exit 1。
+    // `--self-test`/`--help`/`--version` 已在上方提前返回；`--screenshot` 使用独立临时数据
+    // 目录（自动化验收），不取用户数据目录锁。
+    let _data_dir_lock = match acquire_desktop_data_lock(&paths.root, screenshot_mode) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("[ffmpegfreeui-rs][错误] {}", lock_error_message(&err));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 首次运行写入默认设置文件；读取失败时回退默认值（不阻塞启动）。
+    let settings = paths.load_or_default();
+    if !paths.settings_file.is_file() {
+        match paths.save_atomic(&settings) {
+            Ok(()) => {}
+            Err(err) => eprintln!("[ffmpegfreeui-rs][警告] 无法保存默认设置：{err}"),
+        }
+    }
+
+    // 窗口后端决定：只读环境、不修改进程环境；函数线程安全（单实例 accept 线程可能已启动），
+    // 结果传给 UI，Linux 的 X11 强制由创建事件循环时的 winit builder 完成。
+    let prepared_window_backend =
+        ffmpegfreeui_rs_platform::window_env::prepare_window_backend(settings.ui.linux_backend);
+
+    // 应用级事件总线：启动参数、单实例转发与后台错误都汇总到这里。
+    let app_bus = AppBus::new();
+
     // UI 事件桥（Notice/PanelPatch/启动参数/退出请求/错误模态）：必须在队列引擎启动前安装，
     // 否则启动恢复失败(`QueueLoadFailed`)的「恢复失败」Critical 模态事件会丢失。
     let ui_sink = std::sync::Arc::new(ui_event_sink::AppUiEventSink::new());
@@ -136,17 +155,15 @@ fn main() -> ExitCode {
         eprintln!("[ffmpegfreeui-rs][警告] UI 事件 sink 已安装，跳过重复安装");
     }
 
-    // FFmpeg 路径：按「设置 → FFmpeg 版本管理」的功能分配解析（Primary 供工具宿主/日志使用；
-    // 队列引擎内部使用同一 `settings.ffmpeg_versions` 解析 8 功能表）。解析永不失败。
+    // FFmpeg 路径：经 service `FfmpegService` 按「设置 → FFmpeg 版本管理」的功能分配解析
+    // （Primary 供工具宿主/日志使用；队列引擎内部使用同一 `settings.ffmpeg_versions` 解析
+    // 8 功能表）。解析永不失败。
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_default();
-    let resolved_ffmpeg_paths: FfmpegPaths = resolve_feature(
-        &settings.ffmpeg_versions,
-        &exe_dir,
-        FfmpegFeature::PrimaryEncode,
-    );
+    let ffmpeg_service = FfmpegService::new(&settings.ffmpeg_versions, &exe_dir);
+    let resolved_ffmpeg_paths: FfmpegPaths = ffmpeg_service.resolve(FfmpegFeature::PrimaryEncode);
     // 启动日志记录实际解析结果：从桌面启动时可在 journalctl 中确认用的是哪个 ffmpeg
     // （自动探测可能命中发行版裁剪版，如 Fedora 的 ffmpeg-free）。
     eprintln!(
@@ -155,7 +172,7 @@ fn main() -> ExitCode {
         resolved_ffmpeg_paths.ffprobe.display(),
     );
     for feature in ALL_FFMPEG_FEATURES {
-        let paths = resolve_feature(&settings.ffmpeg_versions, &exe_dir, feature);
+        let paths = ffmpeg_service.resolve(feature);
         let assignment = settings
             .ffmpeg_versions
             .assigned_dir(feature)
@@ -169,27 +186,51 @@ fn main() -> ExitCode {
         );
     }
     // 工具宿主消费同一份按功能解析路径表（ffmpeg/ffprobe；ffplay 由 UI 播放器按功能表获取）。
-    let feature_programs = resolve_queue_programs(&settings.ffmpeg_versions, &exe_dir);
+    let feature_programs = ffmpeg_service.feature_programs();
 
-    // 队列引擎接线：ffmpeg 可用时启动单所有者引擎线程并接管 AppCommand。
+    // 队列引擎：service `ServiceRuntime` 启动单所有者引擎线程并接线 `AppBus`。
     // 启动恢复由引擎 `startup` 静默完成（3FUI `FormMain_v6_Shown → 恢复持久化队列`
     // 无询问/无提示；坏文件由 `QueueLoadFailed` → UI 错误模态「恢复编码队列失败：…」）。
+    // 桌面输出根保持 `None`（不限制输出位置；Web 才传媒体根）。
     let mut queue_runtime =
-        start_queue_engine_if_allowed(!single_instance.exit_now, &settings, &paths, &app_bus);
+        match start_queue_engine_if_allowed(!single_instance.exit_now, &settings, &paths, &exe_dir)
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("[ffmpegfreeui-rs][错误] 队列引擎启动失败：{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let mut queue_adapters: Option<startup::QueueAdapters> = None;
     if let Some(runtime) = &queue_runtime {
         eprintln!("[ffmpegfreeui-rs] 队列引擎已启动");
         // 队列页桥必须在 UI 启动前全局安装一次（ui::pages::queue 每帧读取）。
-        if ffmpegfreeui_rs_ui::pages::queue::install_bridge(runtime.bridge()).is_err() {
+        let queue_service = startup::create_queue_service(runtime);
+        let bridge = startup::create_queue_bridge(std::sync::Arc::clone(&queue_service));
+        if ffmpegfreeui_rs_ui::pages::queue::install_bridge(bridge.clone()).is_err() {
             eprintln!("[ffmpegfreeui-rs][警告] 队列页桥已安装，跳过重复安装");
         }
-        // 集成工具宿主（工具页执行/探测/加入队列）。
+        // service 事件 → AppBus/UI（含启动期间缓存的恢复/加载失败事件）+ 启动参数消费。
+        queue_adapters = Some(startup::spawn_queue_adapters(
+            runtime,
+            runtime.queue().clone(),
+            queue_service,
+            bridge,
+            &paths,
+            &app_bus,
+        ));
+        // 集成工具宿主（工具页执行/探测/加入队列）：与启动日志共享同一 `FfmpegService` 实例
+        // （能力/VMAF/HDR/CUDA 探测与缓存单一 owner；ToolService 不另建缓存）。
         {
-            let queue_handle = runtime.queue.clone();
-            let tools_host = std::sync::Arc::new(tool_host::AppToolsHost::new(
-                feature_programs.clone(),
-                app_bus.clone(),
-                Some(queue_handle),
-            ));
+            let tools_service = ToolService::new(
+                Some(runtime.queue().clone()),
+                Arc::new(Mutex::new(ffmpeg_service)),
+                feature_programs,
+                runtime.event_bus(),
+                paths.tmp_dir.join("tools"),
+                ToolProcess::platform(),
+            );
+            let tools_host = Arc::new(tool_host::AppToolsHost::new(tools_service, app_bus.clone()));
             if ffmpegfreeui_rs_ui::pages::tools::install_host(tools_host).is_err() {
                 eprintln!("[ffmpegfreeui-rs][警告] 工具宿主已安装，跳过重复安装");
             }
@@ -232,9 +273,12 @@ fn main() -> ExitCode {
     // - `:163` 停止调试播放器进程（ffmpeg 视频 / ffplay 音频）。
     let had_running_or_paused = queue_runtime
         .as_ref()
-        .is_some_and(|runtime| runtime.queue.has_running_or_paused());
+        .is_some_and(|runtime| runtime.queue().has_running_or_paused());
     if let Some(runtime) = queue_runtime.take() {
-        let summary = runtime.shutdown_detach();
+        let summary = match queue_adapters.take() {
+            Some(adapters) => adapters.shutdown(runtime),
+            None => runtime.shutdown(),
+        };
         let mode = if had_running_or_paused {
             "保留运行中任务（断开，重启后自动恢复）"
         } else {
@@ -283,9 +327,25 @@ fn single_instance_exit_now(outcome: &AcquireOutcome) -> bool {
     matches!(outcome, AcquireOutcome::Forwarded)
 }
 
-/// 抢单实例：首实例启动监听；已运行实例转发参数后标记退出；失败允许多开。
+/// 桌面启动取数据目录锁：截图模式跳过（返回 `Ok(None)`）；否则非阻塞取锁。
 ///
-/// 必须在 [`queue_wiring::QueueRuntime::start`] **之前**调用（见 [`single_instance_exit_now`]）。
+/// 锁占用/IO 失败返回 [`LockError`]，由调用方输出 [`lock_error_message`] 并退出 1。
+/// `--help`/`--version`/`--self-test` 在到达此处前已提前返回，不会取锁；
+/// `--data-dir` 解析出的数据目录根作为 `data_root` 传入，单实例转发判定不受其影响。
+fn acquire_desktop_data_lock(
+    data_root: &Path,
+    screenshot_mode: bool,
+) -> Result<Option<DataDirLock>, LockError> {
+    if !cli::should_acquire_data_dir_lock(screenshot_mode) {
+        return Ok(None);
+    }
+    DataDirLock::acquire(data_root).map(Some)
+}
+
+/// 抢单实例：首实例启动监听；已运行实例转发参数后标记退出；失败不阻塞启动
+/// （多开不同数据目录仍可能，同一数据目录由 [`acquire_desktop_data_lock`] 互斥）。
+///
+/// 必须在 [`ServiceRuntime::start`] **之前**调用（见 [`single_instance_exit_now`]）。
 fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> SingleInstanceStartup {
     if !instance_enabled {
         return SingleInstanceStartup {
@@ -314,7 +374,9 @@ fn acquire_single_instance(instance_enabled: bool, raw_args: &[String]) -> Singl
             }
         }
         AcquireOutcome::Unavailable { reason } => {
-            eprintln!("[ffmpegfreeui-rs][警告] 单实例不可用，允许多开：{reason}");
+            eprintln!(
+                "[ffmpegfreeui-rs][警告] 单实例不可用，继续启动（同一数据目录仍由数据目录锁互斥）：{reason}"
+            );
             SingleInstanceStartup {
                 listener: None,
                 exit_now: false,
@@ -333,12 +395,18 @@ fn start_queue_engine_if_allowed(
     allowed: bool,
     settings: &Settings,
     paths: &DataPaths,
-    app_bus: &AppBus,
-) -> Option<queue_wiring::QueueRuntime> {
+    exe_dir: &Path,
+) -> Result<Option<ServiceRuntime>, ServiceError> {
     if allowed {
-        queue_wiring::QueueRuntime::start(settings, paths, app_bus)
+        ServiceRuntime::start(ServiceConfig {
+            data: paths.clone(),
+            settings: settings.clone(),
+            exe_dir: exe_dir.to_path_buf(),
+            output_roots: None,
+        })
+        .map(Some)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -631,9 +699,10 @@ mod tests {
 
         let root = TempDataDir::new("forwarded");
         let paths = DataPaths::from_root(&root.path);
-        let app_bus = AppBus::new();
         // `allowed=false` 对应 Forwarded 路径：主流程在引擎启动前已 return。
-        let runtime = start_queue_engine_if_allowed(false, &Settings::default(), &paths, &app_bus);
+        let runtime =
+            start_queue_engine_if_allowed(false, &Settings::default(), &paths, Path::new(""))
+                .expect("转发路径不得因启动错误而失败");
         assert!(runtime.is_none(), "第二实例不得启动队列引擎");
         assert!(
             !ffmpegfreeui_rs_core::queue::persistence::queue_file_path(&paths).exists(),
@@ -649,8 +718,8 @@ mod tests {
         let app_shutdown_needle = concat!("AppCommand::", "Shutdown");
         for (name, source) in [
             ("main.rs", include_str!("main.rs")),
-            ("queue_wiring.rs", include_str!("queue_wiring.rs")),
-            ("queue_bridge.rs", include_str!("queue_bridge.rs")),
+            ("startup.rs", include_str!("startup.rs")),
+            ("ui_queue_bridge.rs", include_str!("ui_queue_bridge.rs")),
         ] {
             assert!(
                 !source.contains(kill_needle),
@@ -674,7 +743,151 @@ mod tests {
         );
     }
 
+    /// v0.11.1：桌面启动顺序 = ensure_dirs → 单实例（成功即退）→ 数据目录锁 →
+    /// 载入设置 → 队列引擎/UI；help/version/self-test 在数据目录解析/取锁前提前返回，
+    /// 截图模式不取锁；锁失败分支写 stderr 并 exit 1。
+    #[test]
+    fn startup_order_single_instance_then_data_lock_then_settings_then_engine() {
+        let source = include_str!("main.rs");
+        let position = |needle: &str| {
+            source
+                .find(needle)
+                .unwrap_or_else(|| panic!("main.rs 缺少启动顺序片段：{needle}"))
+        };
+        let help_branch = position("if cli.help {");
+        let version_branch = position("if cli.version {");
+        let self_test_branch = position("match cli.self_test_directory() {");
+        let paths_resolve = position("let paths = DataPaths::resolve(");
+        let ensure_dirs = position("paths.ensure_dirs()");
+        let single_instance = position("let single_instance = acquire_single_instance(");
+        let data_lock = position("let _data_dir_lock = match acquire_desktop_data_lock(");
+        let settings = position("let settings = paths.load_or_default();");
+        let engine = position("start_queue_engine_if_allowed(!single_instance.exit_now");
+
+        // 主顺序。
+        assert!(
+            paths_resolve < ensure_dirs
+                && ensure_dirs < single_instance
+                && single_instance < data_lock
+                && data_lock < settings
+                && settings < engine,
+            "桌面启动顺序应为 ensure_dirs → 单实例 → 数据锁 → 设置 → 引擎"
+        );
+
+        // help/version/self-test：均在数据目录解析（以及单实例/取锁）之前提前返回，不取锁。
+        for (name, branch) in [
+            ("help", help_branch),
+            ("version", version_branch),
+            ("self-test", self_test_branch),
+        ] {
+            assert!(
+                branch < paths_resolve && branch < single_instance && branch < data_lock,
+                "{name} 分支必须在 ensure_dirs/单实例/取锁之前提前返回"
+            );
+        }
+        let early_exit_region = &source[help_branch..paths_resolve];
+        assert!(
+            early_exit_region.contains("return ExitCode::SUCCESS;"),
+            "help/version 应直接成功返回"
+        );
+        assert!(
+            early_exit_region.contains("return run_self_test_command(work_dir)"),
+            "self-test 应直接运行自检并返回"
+        );
+        assert!(
+            !early_exit_region.contains("DataDirLock")
+                && !early_exit_region.contains("acquire_single_instance(")
+                && !early_exit_region.contains("should_acquire_data_dir_lock"),
+            "help/version/self-test 提前返回路径不得引用数据目录锁或单实例"
+        );
+        // self-test 的错误返回（exit 1）确实位于取锁之前的独立分支。
+        let self_test_failure = early_exit_region
+            .find("return ExitCode::FAILURE;")
+            .map(|offset| help_branch + offset)
+            .expect("self-test 参数错误分支应有 exit 1");
+        assert!(
+            self_test_failure < paths_resolve,
+            "self-test 的 exit 1 必须发生在数据目录解析/取锁之前"
+        );
+
+        // 锁失败分支：只截取取锁 match 块（到载入设置为止），断言其中含 stderr 提示 + exit 1；
+        // 全文件的 `return ExitCode::FAILURE` 会被 self-test 分支满足，不能作为锁分支证据。
+        let lock_failure_region = &source[data_lock..settings];
+        assert!(
+            lock_failure_region.contains("lock_error_message(&err)"),
+            "锁失败分支应输出含锁路径的中文错误"
+        );
+        assert!(
+            lock_failure_region.contains("eprintln!"),
+            "锁失败分支应写 stderr"
+        );
+        assert!(
+            lock_failure_region.contains("return ExitCode::FAILURE;"),
+            "锁失败分支应 exit 1"
+        );
+        assert!(
+            self_test_failure < data_lock,
+            "self-test 的 exit 1 不在锁失败区域内（锁分支断言不被其满足）"
+        );
+        // 正常桌面启动以 `--data-dir` 解析出的根取锁；截图模式不取锁（helper 内判定）。
+        assert!(source.contains("acquire_desktop_data_lock(&paths.root, screenshot_mode)"));
+        assert!(source.contains("if !cli::should_acquire_data_dir_lock(screenshot_mode)"));
+    }
+
+    /// v0.11.1：真正覆盖桌面取锁的三条分支——空闲成功、锁占用失败（Busy + 含唯一路径与
+    /// 关闭提示的错误消息）、截图模式跳过（锁被占用时仍 `Ok(None)` 且不影响现有持锁）。
+    #[test]
+    fn desktop_data_lock_covers_success_busy_and_screenshot_branches() {
+        use ffmpegfreeui_rs_platform::data_dir_lock::LOCK_FILE_NAME;
+
+        let root = TempDataDir::new("lock-branches");
+        let lock_path = root.path.join(LOCK_FILE_NAME);
+
+        // 成功分支：空闲数据目录取锁成功并返回锁。
+        let first = acquire_desktop_data_lock(&root.path, false)
+            .expect("空闲数据目录应取锁成功")
+            .expect("正常桌面启动应返回锁");
+        assert_eq!(first.path(), lock_path.as_path());
+
+        // 占用分支：同一数据目录再次取锁失败为 Busy，路径为唯一临时数据目录下的锁文件；
+        // 错误消息含该唯一路径与关闭提示（即 main 锁失败分支写入 stderr 的内容）。
+        let err = acquire_desktop_data_lock(&root.path, false)
+            .err()
+            .expect("锁被占用时应返回错误");
+        let LockError::Busy { path } = &err else {
+            panic!("锁占用应返回 Busy，实际 {err:?}");
+        };
+        assert_eq!(path, &lock_path);
+        let message = lock_error_message(&err);
+        assert!(
+            message.contains(&lock_path.display().to_string()),
+            "错误消息应含唯一锁路径：{message}"
+        );
+        assert!(
+            message.contains("请先关闭正在使用该数据目录的桌面或 Web 程序"),
+            "错误消息应含关闭提示：{message}"
+        );
+
+        // 截图分支：即使锁被占用也跳过取锁，返回 Ok(None)（不失败、不影响现有持锁）。
+        assert!(
+            acquire_desktop_data_lock(&root.path, true)
+                .expect("截图模式不应因锁被占用而失败")
+                .is_none(),
+            "截图模式应返回 None（不取锁）"
+        );
+
+        // 释放后可再次成功取锁。
+        drop(first);
+        assert!(
+            acquire_desktop_data_lock(&root.path, false)
+                .expect("锁释放后应可再次取锁")
+                .is_some(),
+            "释放后应重新取锁成功"
+        );
+    }
+
     /// v0.11.0：main 不再解析/合并 CLI 路径覆盖，改用版本管理功能解析。
+    /// v0.11.1：8 功能解析与 `feature_programs` 经 service `FfmpegService`。
     #[test]
     fn main_uses_feature_resolution_without_cli_path_overrides() {
         let source = include_str!("main.rs");
@@ -689,7 +902,18 @@ mod tests {
                 "main.rs 不应残留 CLI 路径覆盖/旧会话入口：{needle}"
             );
         }
-        assert!(source.contains("resolve_feature"));
+        // 动态拼接 needle，避免断言文本自身命中源码扫描。
+        assert!(source.contains(concat!("FfmpegService", "::new(")));
+        assert!(source.contains(concat!("ffmpeg_service", ".resolve(")));
+        assert!(source.contains(concat!("ffmpeg_service", ".feature_programs()")));
+        assert!(
+            !source.contains(concat!("resolve_queue_programs", "(")),
+            "main.rs 不应再直接调用平台 8 功能解析"
+        );
+        assert!(
+            !source.contains(concat!("resolve_feature", "(")),
+            "main.rs 不应再直接调用平台单功能解析"
+        );
         assert!(source.contains("run_app_with_prepared_options"));
     }
 }

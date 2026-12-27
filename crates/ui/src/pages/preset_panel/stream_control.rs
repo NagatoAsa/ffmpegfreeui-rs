@@ -514,6 +514,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     let _ = VISUAL_SELECTOR_HEIGHT;
                     let button =
                         widgets::toolbar_button(ui, "可视化流选择器", VISUAL_SELECTOR_WIDTH);
+                    crate::pages::tools::record_anchor(button.rect, "param.stream_control.open");
                     if button.clicked() {
                         let video = join_list(&state.preset.stream_video_map);
                         let audio = join_list(&state.preset.stream_audio_map);
@@ -530,6 +531,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             } else {
                 let _ = VISUAL_SELECTOR_HEIGHT;
                 let button = widgets::toolbar_button(ui, "可视化流选择器", VISUAL_SELECTOR_WIDTH);
+                crate::pages::tools::record_anchor(button.rect, "param.stream_control.open");
                 if button.clicked() {
                     let video = join_list(&state.preset.stream_video_map);
                     let audio = join_list(&state.preset.stream_audio_map);

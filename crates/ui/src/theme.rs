@@ -1,4 +1,4 @@
-//! 主题与视觉 token（`` §6、``）。
+//! 主题与视觉 token。
 //!
 //! 颜色全部来自两套**显式**调色板 [`DARK`]/[`LIGHT`]（169 项 3FUI/LakeUI token
 //! + 9 项修复槽位 `queue_status_*`/`window_border*`/`gauge_track`
@@ -440,8 +440,6 @@ pub struct Palette {
     pub list_row_selected: egui::Color32,
     /// `list_row_hover`：列表行悬停覆盖（深 220 灰 α20 / 浅 #DFEDF7）。
     pub list_row_hover: egui::Color32,
-    /// `focus_border`：输入焦点描边（深 白 α80 / 浅 #005FB8）。
-    pub focus_border: egui::Color32,
     /// `watermark`：输入框水印（深 白 α120 / 浅 #484848）。
     pub watermark: egui::Color32,
     /// `text_description`：标题后的说明文字（深 白 α120 / 浅 #484848）。
@@ -687,7 +685,6 @@ pub static DARK: Palette = Palette {
     list_header_separator: c(80, 80, 80),
     list_row_selected: ca(220, 220, 220, 40),
     list_row_hover: ca(220, 220, 220, 20),
-    focus_border: ca(255, 255, 255, 80),
     watermark: ca(255, 255, 255, 120),
     text_description: ca(255, 255, 255, 120),
     tone_neutral: c(192, 192, 192),
@@ -910,7 +907,6 @@ pub static LIGHT: Palette = Palette {
     list_header_separator: c(112, 112, 112),
     list_row_selected: c(214, 222, 230),
     list_row_hover: c(223, 237, 247),
-    focus_border: c(0, 95, 184),
     watermark: c(72, 72, 72),
     text_description: c(72, 72, 72),
     tone_neutral: c(55, 55, 55),
@@ -1212,7 +1208,7 @@ impl Theme {
     ///
     /// - `Dark`/`Light` 直接选择显式调色板；
     /// - `System` 使用 `ctx.input(|i| i.raw.system_theme)`（egui-winit 填充）；
-    ///   无信号（测试/平台不支持）时回退 `Dark`（与 v0.4.2 默认一致，报告已记录）。
+    ///   无信号（测试/平台不支持）时回退 `Dark`（与 v0.4.2 默认一致）。
     #[must_use]
     pub fn for_mode_with(
         mode: ffmpegfreeui_rs_core::settings::ThemeMode,
@@ -1749,7 +1745,7 @@ pub fn install_fonts(ctx: &egui::Context, family: &str) {
 ///
 /// - Linux：`fc-match` 同时取族名/文件/索引/格式，只有族名确实匹配、格式为
 ///   TrueType/CFF/OpenType 且文件 magic/TTC 面索引校验通过时才使用；
-/// - 其他平台：暂不支持系统字体加载（回退捆绑字体；平台差异记录见报告）。
+/// - 其他平台：暂不支持系统字体加载（回退捆绑字体）。
 #[cfg(target_os = "linux")]
 fn load_system_font(family: &str) -> Option<SystemFont> {
     let family = family.trim();
@@ -2244,7 +2240,7 @@ mod tests {
         use ffmpegfreeui_rs_core::settings::ThemeMode;
         assert!(!Theme::for_mode(ThemeMode::Dark).is_light());
         assert!(Theme::for_mode(ThemeMode::Light).is_light());
-        // System 无信号回退深色（任务书约定；3FUI 0=跟随 Windows 的缺省在报告记录）。
+        // System 无信号回退深色（按约定；3FUI 0=跟随 Windows 默认值）。
         assert!(!Theme::for_mode(ThemeMode::System).is_light());
         assert!(Theme::for_mode_with(ThemeMode::System, Some(egui::Theme::Light)).is_light());
         assert!(!Theme::for_mode_with(ThemeMode::System, Some(egui::Theme::Dark)).is_light());

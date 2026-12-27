@@ -8,6 +8,7 @@ pub mod cleanup;
 pub mod command;
 #[cfg(windows)]
 pub mod console;
+pub mod data_dir_lock;
 pub mod engine_adapter;
 pub mod ffmpeg;
 pub mod ffmpeg_versions;

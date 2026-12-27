@@ -18,12 +18,22 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::tools::mux::{
-    MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind, build_mux_command,
-    default_stream_options, media_stream_tokens, validate_mux_inputs,
+    MuxDefaultOption, MuxDefaults, MuxInput, MuxStreamKind, default_stream_options,
+    media_stream_tokens,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::tools::mux::{build_mux_command, validate_mux_inputs};
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::tools::tool_task_name;
 
-use crate::pages::tools::{host, status_line, submit_queue, take_dropped_paths};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pages::tools::submit_queue;
+#[cfg(target_arch = "wasm32")]
+use crate::pages::tools::{ServerToolRequest, submit_server_tool};
+use crate::pages::tools::{
+    action_disabled_reason, host, is_probe_pending, record_action_anchor, record_anchor,
+    status_line, take_dropped_paths,
+};
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
@@ -68,6 +78,21 @@ pub struct MuxPageState {
     pub warnings: Vec<String>,
     /// 当前操作行（工具栏上移/下移/移除选中用；点文件名或 Tab 进该行字段即选中）。
     pub selected: Option<usize>,
+    /// Web 端远程文件选择器（`FilePicker`；原生不使用）。
+    pub web_picker: Option<crate::file_picker::FilePicker>,
+    /// Web 端选择器目标（添加文件/选择输出目录）。
+    pub web_picker_target: Option<MuxPickerTarget>,
+    /// Web 端双击探测正在等待异步探测结果（下一帧重试）。
+    pub web_probe_index: Option<usize>,
+}
+
+/// Web 端混流页文件选择器目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxPickerTarget {
+    /// 添加输入文件（媒体根多选）。
+    AddFiles,
+    /// 选择输出所在目录（保存在该目录下 `mux_output.mkv`）。
+    OutputDir,
 }
 
 impl MuxPageState {
@@ -159,8 +184,19 @@ fn stream_binding_enabled(selected: Option<usize>, file_count: usize) -> bool {
 /// 渲染混流页（3FUI `Form_v6_集成工具_混流`）：灰圆角六列表格占主区；
 /// 表下三组映射控件即使空态也常驻；底栏同行。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
-    let _ = app;
     let theme = theme::current(ui.ctx());
+    let web_block = action_disabled_reason(app);
+    let web_blocked = web_block.is_some();
+    let web_reason = web_block.clone().unwrap_or_default();
+
+    // Web: double-click probe waiting on the async probe cache -> retry next frame.
+    if let Some(index) = page.web_probe_index {
+        if index < page.files.len() {
+            probe_file(page, index);
+        } else {
+            page.web_probe_index = None;
+        }
+    }
 
     let dropped = take_dropped_paths(ui);
     if !dropped.is_empty() {
@@ -176,12 +212,27 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
     ui.add_space(6.0);
 
     super::tool_row(ui, |ui| {
-        if super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0).clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .set_title("添加要混流的文件")
-                .add_filter("所有文件", &["*"])
-                .pick_files()
-        {
+        let add_response = super::tone_button(ui, "添加文件", widgets::ButtonTone::Positive, 100.0);
+        record_anchor(add_response.rect, "tools.mux.add_files");
+        let add_files_clicked = add_response.clicked();
+        #[cfg(target_arch = "wasm32")]
+        if add_files_clicked {
+            page.web_picker_target = Some(MuxPickerTarget::AddFiles);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFiles,
+            );
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-mux-add-files"),
+            crate::native_picker::FallbackPickKind::Files,
+            "添加要混流的文件",
+            &[("所有文件", &["*"])],
+            None,
+            None,
+            add_files_clicked,
+        ) {
             page.add_files(paths);
         }
         if super::tone_button(ui, "上移", widgets::ButtonTone::Move, 60.0).clicked() {
@@ -197,7 +248,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             page.files.clear();
             page.selected = None;
         }
-        super::inline_note(ui, "操作同理，双击使用可视化选择器");
+        super::inline_note(ui, crate::components::notice::VISUAL_SELECTOR_HINT);
     });
 
     let columns = [
@@ -229,6 +280,12 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
         375.0
     };
     let table_width = ui.available_width();
+    #[cfg(test)]
+    if crate::layout_probe::is_enabled() {
+        crate::layout_probe::record_bounds("mux_table", || "混流列表".to_owned(), {
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(table_width, table_height))
+        });
+    }
     let outcome = ui
         .allocate_ui_with_layout(
             egui::vec2(table_width, table_height),
@@ -285,6 +342,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                                 .on_hover_text(&file.path);
                             });
                         }
+                        record_anchor(row.response().rect, &format!("tools.mux.row.{index}"));
                     },
                 )
             },
@@ -307,6 +365,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
 
     // 1) 先选中一个文件：有选中行才可编辑；空态/越界选中明确禁用并显示“先选中文件”，
     // 不再把输入绑到临时变量后静默丢弃。
+    let triple_control_width = mux_triple_control_width(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.set_min_height(42.0);
@@ -322,7 +381,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                     1 => (&mut file.audio, "mux-audio-stream"),
                     _ => (&mut file.subtitle, "mux-subtitle-stream"),
                 };
-                widgets::text_field(ui, id, buffer, placeholder, 200.0);
+                widgets::text_field(ui, id, buffer, placeholder, triple_control_width);
             }
         } else {
             ui.add_enabled_ui(false, |ui| {
@@ -333,7 +392,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
                         ("mux-stream-needs-selection", kind),
                         &mut empty,
                         "先选中文件",
-                        200.0,
+                        triple_control_width,
                     );
                 }
             });
@@ -343,6 +402,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
     // 2) 章节和元数据：两枚工具复选框，选中行互斥借用。
     let mut chapters_changed = false;
     let mut metadata_changed = false;
+    let triple_control_width = mux_triple_control_width(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.set_min_height(42.0);
@@ -399,6 +459,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             "设定默认的视频轨",
             &mut page.default_video,
             &video,
+            triple_control_width,
         );
         default_combo(
             ui,
@@ -406,6 +467,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             "设定默认的音频轨",
             &mut page.default_audio,
             &audio,
+            triple_control_width,
         );
         default_combo(
             ui,
@@ -413,6 +475,7 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             "设定默认的字幕轨",
             &mut page.default_subtitle,
             &subtitle,
+            triple_control_width,
         );
     });
 
@@ -420,66 +483,130 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.set_min_height(42.0);
-        if super::tone_button(ui, "选择位置", widgets::ButtonTone::Positive, 110.0).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择输出位置")
-                .add_filter("所有文件", &["*"])
-                .save_file()
+        let choose_output =
+            super::tone_button(ui, "选择位置", widgets::ButtonTone::Positive, 110.0);
+        record_anchor(choose_output.rect, "tools.mux.select_output");
+        let choose_output_clicked = choose_output.clicked();
+        #[cfg(target_arch = "wasm32")]
+        if choose_output_clicked {
+            page.web_picker_target = Some(MuxPickerTarget::OutputDir);
+            crate::pages::tools::open_remote_picker(
+                &mut page.web_picker,
+                crate::file_picker::FilePickerMode::OpenFolder,
+            );
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("tools-mux-output"),
+            crate::native_picker::FallbackPickKind::Save,
+            "选择输出位置",
+            &[("所有文件", &["*"])],
+            None,
+            None,
+            choose_output_clicked,
+        ) && let Some(path) = paths.into_iter().next()
         {
             page.output = path.to_string_lossy().into_owned();
         }
         let field_width = (ui.available_width() - 120.0).max(120.0);
-        widgets::text_field(
+        let output_field = widgets::text_field(
             ui,
             "mux-output",
             &mut page.output,
             "输出目标文件路径",
             field_width,
         );
-        if super::tone_button(ui, "启动混流", widgets::ButtonTone::Positive, 110.0).clicked() {
+        record_anchor(output_field.rect, "tools.mux.output");
+        let start_button = ui
+            .add_enabled_ui(!web_blocked, |ui| {
+                super::tone_button(ui, "启动混流", widgets::ButtonTone::Positive, 110.0)
+            })
+            .inner
+            .on_disabled_hover_text(web_reason.as_str());
+        record_action_anchor(start_button.rect, "tools.mux.start", !web_blocked);
+        #[cfg(test)]
+        if crate::layout_probe::is_enabled() {
+            crate::layout_probe::record_bounds(
+                "mux_footer",
+                || "启动混流".to_owned(),
+                start_button.rect,
+            );
+        }
+        if start_button.clicked() && !web_blocked {
             page.errors.clear();
             page.warnings.clear();
-            let result = (|| -> Result<(), String> {
-                let inputs = build_inputs(&page.files)?;
-                let output = PathBuf::from(page.output.trim());
-                let validation = validate_mux_inputs(
-                    &inputs,
-                    &output,
-                    page.chapters_from(),
-                    page.metadata_from(),
-                );
-                page.warnings = validation.warnings.clone();
-                if !validation.is_ok() {
-                    page.errors = validation.errors;
-                    return Ok(());
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Web: server validates paths/streams and builds the mux command.
+                let result = (|| -> Result<(), String> {
+                    let inputs = build_inputs(&page.files)?;
+                    let output = PathBuf::from(page.output.trim());
+                    let submitted = submit_server_tool(ServerToolRequest::Mux {
+                        files: inputs,
+                        output,
+                        defaults: MuxDefaults {
+                            video: page.default_video,
+                            audio: page.default_audio,
+                            subtitle: page.default_subtitle,
+                        },
+                        chapters_from: page.chapters_from(),
+                        metadata_from: page.metadata_from(),
+                    });
+                    if submitted {
+                        page.status = "正在提交…".to_owned();
+                    } else {
+                        page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    page.errors.push(error);
                 }
-                let command = build_mux_command(
-                    &inputs,
-                    &output,
-                    page.chapters_from(),
-                    page.metadata_from(),
-                    &MuxDefaults {
-                        video: page.default_video,
-                        audio: page.default_audio,
-                        subtitle: page.default_subtitle,
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-                let input = inputs.first().map(|input| input.path.clone());
-                if submit_queue(
-                    FfmpegFeature::Mux,
-                    &tool_task_name("混流任务"),
-                    input,
-                    vec![command],
-                ) {
-                    page.status = "已添加到编码队列".to_owned();
-                } else {
-                    page.status = "工具运行器不可用：命令未提交".to_owned();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let result = (|| -> Result<(), String> {
+                    let inputs = build_inputs(&page.files)?;
+                    let output = PathBuf::from(page.output.trim());
+                    let validation = validate_mux_inputs(
+                        &inputs,
+                        &output,
+                        page.chapters_from(),
+                        page.metadata_from(),
+                    );
+                    page.warnings = validation.warnings.clone();
+                    if !validation.is_ok() {
+                        page.errors = validation.errors;
+                        return Ok(());
+                    }
+                    let command = build_mux_command(
+                        &inputs,
+                        &output,
+                        page.chapters_from(),
+                        page.metadata_from(),
+                        &MuxDefaults {
+                            video: page.default_video,
+                            audio: page.default_audio,
+                            subtitle: page.default_subtitle,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let input = inputs.first().map(|input| input.path.clone());
+                    if submit_queue(
+                        FfmpegFeature::Mux,
+                        &tool_task_name("混流任务"),
+                        input,
+                        vec![command],
+                    ) {
+                        page.status = "已添加到编码队列".to_owned();
+                    } else {
+                        page.status = crate::components::notice::TOOL_RUNNER_UNAVAILABLE.to_owned();
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    page.errors.push(error);
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                page.errors.push(error);
             }
         }
     });
@@ -499,6 +626,33 @@ pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut MuxPageState) {
             theme.font_small,
         );
     }
+
+    // Web: drive the remote file picker (FilePicker) and apply the outcome.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(outcome) =
+        crate::pages::tools::show_remote_picker(&mut page.web_picker, ui.ctx(), &theme)
+    {
+        match page.web_picker_target.take() {
+            Some(MuxPickerTarget::AddFiles) => page.add_files(outcome.paths),
+            Some(MuxPickerTarget::OutputDir) => {
+                if let Some(dir) = outcome.paths.first() {
+                    page.output = dir.join("mux_output.mkv").to_string_lossy().into_owned();
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// 行内「标签 120 + 三个等宽控件」的单个控件宽度：在统一页内边距后的内容宽内求解，
+/// 宽窗保持 200px，窄窗等比收缩（三项之和 + 标签 + 间距不超过内容右缘）。
+fn mux_triple_control_width(ui: &egui::Ui) -> f32 {
+    const LABEL_WIDTH: f32 = 120.0;
+    const GAP: f32 = 10.0;
+    const MAX_WIDTH: f32 = 200.0;
+    const MIN_WIDTH: f32 = 72.0;
+    let available = ui.available_width() - LABEL_WIDTH - GAP * 3.0;
+    (available / 3.0).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
 /// 默认流下拉（选项只来自已映射流；空 = 不改动）。
@@ -508,6 +662,7 @@ fn default_combo(
     hint: &str,
     current: &mut Option<usize>,
     options: &[MuxDefaultOption],
+    width: f32,
 ) {
     let selected = current
         .and_then(|index| options.get(index))
@@ -515,7 +670,7 @@ fn default_combo(
         .unwrap_or_else(|| "(不改动)".to_owned());
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
-        .width(200.0)
+        .width(width)
         .show_ui(ui, |ui| {
             widgets::apply_popup_item_visuals(ui, &crate::theme::current(ui.ctx()));
             if ui
@@ -552,6 +707,7 @@ fn probe_file(page: &mut MuxPageState, index: usize) {
     };
     match host.probe_media(FfmpegFeature::Mux, Path::new(&path)) {
         Ok(media) => {
+            page.web_probe_index = None;
             let video = media_stream_tokens(&media, MuxStreamKind::Video, index);
             let audio = media_stream_tokens(&media, MuxStreamKind::Audio, index);
             let subtitle = media_stream_tokens(&media, MuxStreamKind::Subtitle, index);
@@ -563,7 +719,14 @@ fn probe_file(page: &mut MuxPageState, index: usize) {
             }
             page.status = format!("已探测输入 #{}", index + 1);
         }
-        Err(error) => page.status = format!("探测失败：{error}"),
+        Err(error) if is_probe_pending(&error) => {
+            page.status = "正在读取媒体信息…".to_owned();
+            page.web_probe_index = Some(index);
+        }
+        Err(error) => {
+            page.web_probe_index = None;
+            page.status = format!("探测失败：{error}");
+        }
     }
 }
 

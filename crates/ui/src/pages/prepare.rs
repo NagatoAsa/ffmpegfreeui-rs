@@ -1,7 +1,9 @@
 //! 准备文件页：添加文件/文件夹、排序、拖放、加入编码队列。
 
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
@@ -9,15 +11,18 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::events::{NotificationLevel, QueueBatchOrigin, UiCommand};
 use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode, FilePickerOutcome};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::native_picker::{NativePickMode, NativePickOutcome, NativePicker};
-use crate::pages::queue::{QueueBridge, bridge};
+use crate::pages::queue::{QueueBatchAddRequest, QueueBridge, bridge};
 use crate::state::{
     AppState, BATCH_ADD_EMPTY_TIP, BATCH_ADD_EMPTY_TIP_TTL, BATCH_ADD_FAILURE_TIP_TTL,
-    BATCH_ADD_PENDING_TIP, Page, PlatformBackend, PrepareSort, PreparedFile, TaskSummary,
+    BATCH_ADD_PENDING_TIP, FilePickerOwner, Page, PrepareSort, PreparedFile, TaskSummary,
     TaskSummaryState, batch_add_failure_tip,
 };
 use crate::table_layout::{ColumnLayoutState, ColumnSpec};
 use crate::theme::Theme;
+#[cfg(target_arch = "wasm32")]
+use crate::time::Duration;
 use crate::widgets;
 
 /// 3FUI 工具条按钮宽度（对照 1200×700 的 3FUI 截图实测：加入编码队列 130 /
@@ -49,23 +54,6 @@ const HINT_AREA_HEIGHT: f32 = 30.0;
 /// 3FUI 准备页底部提示（Designer `HtmlColorLabel1.Text`，2026-12-14 截图一致）。
 const PREPARE_HINT: &str =
     "可以直接把文件拖进编码队列来开始，如果文件很多或者有其他需求再用这个页面";
-/// Wayland 原生后端提示徽标文案。
-const WAYLAND_BADGE_TEXT: &str = "Wayland 原生模式";
-/// Wayland 原生后端拖放限制说明（完整换行，不裁切）。
-const WAYLAND_NOTICE_TEXT: &str = "系统不支持把文件拖进窗口（winit 0.30 的 Wayland 后端限制）。\
-     请用「添加文件/添加文件夹及子目录」；也可在\
-     「软件设置 → 界面显示 → 窗口后端」改用 X11 后端后重启。";
-/// Wayland 徽标字体与容器参数（与 `widgets::chip` 的视觉样式一致）。
-const WAYLAND_BADGE_FONT_SIZE: f32 = 11.5;
-/// 徽标文字左右内边距。
-const WAYLAND_BADGE_PADDING_X: f32 = 8.0;
-/// 徽标容器固定高度。
-const WAYLAND_BADGE_HEIGHT: f32 = 20.0;
-/// 徽标右缘到说明左缘的列间距。
-const WAYLAND_NOTICE_GAP: f32 = 8.0;
-/// 说明换行的像素舍入保护量：epaint 行宽按整像素取整，可能比 `max_width`
-/// 多出不足 1px；预留 1px 保证窄窗最右字形仍落在可用宽度内。
-const WAYLAND_NOTICE_WRAP_GUARD: f32 = 1.0;
 
 /// 3FUI 控件表面色：对照 1200×700 的 3FUI 准备页截图实测 RGB(64,64,64)。
 /// 工具条按钮、表头与表格底共用同一表面色，比页面底色 RGB(36,36,36) 亮一档；
@@ -102,6 +90,26 @@ fn surface(theme: &Theme) -> egui::Color32 {
         SURFACE_3FUI
     } else {
         theme.button_bg
+    }
+}
+
+/// 准备页工具条按钮悬停表面色（3FUI 深色按 α 叠色约 79；浅色用主题 token）。
+#[cfg(test)]
+fn surface_hover(theme: &Theme) -> egui::Color32 {
+    if is_dark(theme) {
+        egui::Color32::from_rgb(79, 79, 79)
+    } else {
+        theme.button_bg_hover
+    }
+}
+
+/// 准备页工具条按钮按下表面色（3FUI 深色按 α 叠色约 94；浅色用主题 token）。
+#[cfg(test)]
+fn surface_pressed(theme: &Theme) -> egui::Color32 {
+    if is_dark(theme) {
+        egui::Color32::from_rgb(94, 94, 94)
+    } else {
+        theme.button_bg_pressed
     }
 }
 
@@ -154,13 +162,23 @@ fn sized_button_enabled(
     enabled: bool,
 ) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
-    let button = egui::Button::new(egui::RichText::new(text).size(theme.font_button))
-        .min_size(egui::vec2(width, TOOLBAR_BUTTON_HEIGHT))
-        .corner_radius(egui::CornerRadius::same(TOOLBAR_BUTTON_RADIUS))
-        // 3FUI 工具条按钮统一用控件表面色 RGB(64,64,64)（截图实测），没有强调色按钮。
-        .fill(surface(&theme))
-        .stroke(egui::Stroke::NONE);
-    let response = ui.add_enabled(enabled, button);
+    let radius = egui::CornerRadius::same(TOOLBAR_BUTTON_RADIUS);
+    let surface = if is_dark(&theme) {
+        widgets::ButtonSurface {
+            inactive: SURFACE_3FUI,
+            hovered: egui::Color32::from_rgb(79, 79, 79),
+            pressed: egui::Color32::from_rgb(94, 94, 94),
+        }
+    } else {
+        widgets::ButtonSurface::themed(&theme)
+    };
+    let mut style = widgets::ButtonStyle::themed(&theme, theme.font_button, Some(radius));
+    style.surface = surface;
+    style.state_bg_stroke = Some(egui::Stroke::NONE);
+    style.state_radius = Some(radius);
+    style.expansion = Some(0.0);
+    let response =
+        widgets::surface_button_enabled(ui, text, width, TOOLBAR_BUTTON_HEIGHT, style, enabled);
     if enabled {
         response
     } else {
@@ -181,77 +199,6 @@ fn prepare_row_height(ui: &egui::Ui, theme: &Theme) -> f32 {
         .size()
         .y;
     line_height + theme.table_item_padding * 2.0
-}
-
-/// galley 首行文字基线（相对 galley 顶部）。
-fn notice_first_baseline(galley: &egui::Galley) -> f32 {
-    let Some(placed) = galley.rows.first() else {
-        return 0.0;
-    };
-    let Some(glyph) = placed.row.glyphs.first() else {
-        return 0.0;
-    };
-    placed.pos.y + glyph.pos.y
-}
-
-/// Wayland 原生模式提示：左徽标固定测量宽度，右说明只在剩余宽度内换行。
-///
-/// 旧实现放在 `horizontal_wrapped` 中：egui 的横向换行布局按整行可用宽度排版，
-/// 把首行缩进写进 `leading_space`，续行却回到整行左缘（钻到徽标下方）；同时
-/// 横向换行默认按行中心对齐，20px 高的徽标与说明文本顶部/基线不一致。
-/// 这里按实际 galley 度量手工排两列：两列顶部同在行顶，徽标文字按首行基线
-/// 定位，说明 galley 直接以剩余宽度换行，所有续行天然共用说明左轴。
-fn wayland_notice(ui: &mut egui::Ui, theme: &Theme) {
-    let available_width = ui.available_width().max(1.0);
-    let painter = ui.painter().clone();
-    let badge_galley = painter.layout_no_wrap(
-        WAYLAND_BADGE_TEXT.to_owned(),
-        egui::FontId::proportional(WAYLAND_BADGE_FONT_SIZE),
-        theme.warning,
-    );
-    let badge_width = badge_galley.size().x + WAYLAND_BADGE_PADDING_X * 2.0;
-    let notice_width =
-        (available_width - badge_width - WAYLAND_NOTICE_GAP - WAYLAND_NOTICE_WRAP_GUARD).max(1.0);
-    let notice_job = widgets::cjk_layout_job(
-        WAYLAND_NOTICE_TEXT.to_owned(),
-        egui::FontId::proportional(theme.font_small),
-        theme.text_secondary,
-        notice_width,
-    );
-    let notice_galley = painter.layout_job(notice_job);
-    // 保留原横向工具行的 30px 交互高度，Wayland 提示下方工具条位置不跳动。
-    let row_height = WAYLAND_BADGE_HEIGHT
-        .max(notice_galley.size().y)
-        .max(ui.spacing().interact_size.y);
-    let (row_rect, _response) = ui.allocate_exact_size(
-        egui::vec2(available_width, row_height),
-        egui::Sense::hover(),
-    );
-    let badge_rect = egui::Rect::from_min_size(
-        row_rect.left_top(),
-        egui::vec2(badge_width, WAYLAND_BADGE_HEIGHT),
-    );
-    painter.rect_filled(
-        badge_rect,
-        egui::CornerRadius::same(10),
-        egui::Color32::from_rgba_unmultiplied(
-            theme.warning.r(),
-            theme.warning.g(),
-            theme.warning.b(),
-            40,
-        ),
-    );
-    // 徽标容器顶部与说明顶部对齐；容器内文字按真实首行基线定位（仅本页调整，
-    // 不改全局 `widgets::chip` 的高度/居中线）。说明首行基线即行顶加首行基线。
-    let notice_baseline = notice_first_baseline(&notice_galley);
-    let badge_baseline = notice_first_baseline(&badge_galley);
-    let badge_pos = egui::pos2(
-        badge_rect.left() + WAYLAND_BADGE_PADDING_X,
-        row_rect.top() + notice_baseline - badge_baseline,
-    );
-    let notice_pos = egui::pos2(badge_rect.right() + WAYLAND_NOTICE_GAP, row_rect.top());
-    painter.galley(badge_pos, badge_galley, theme.warning);
-    painter.galley(notice_pos, notice_galley, theme.text_secondary);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,15 +382,17 @@ fn prepare_table(
     let mut scroll_to_row: Option<usize> = None;
     ui.scope(|ui| {
         // 表格 token：只在本表格作用域内覆盖（与通用表格一致）。
-        let visuals = ui.visuals_mut();
-        visuals.override_text_color = Some(theme.table_row_text);
-        visuals.widgets.hovered.weak_bg_fill = theme.list_surface_row_hover;
         // 行高亮（选中/悬停）由本页自绘为内缩圆角卡；关闭 egui_extras 逐列铺满的
-        // 零圆角悬停/选中底色（其行悬停色取 widgets.hovered.bg_fill）。
-        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
-        visuals.selection.bg_fill = theme.list_surface_row_selected;
-        // egui_extras 选中行文字色取 `selection.stroke.color`；必须给不透明 token。
-        visuals.selection.stroke = egui::Stroke::new(1.0, theme.table_row_text);
+        // 零圆角悬停/选中底色；选中行文字色取 `selection.stroke.color`（不透明 token）。
+        crate::table_layout::TableVisuals {
+            row_text: Some(theme.table_row_text),
+            hover_weak_bg: Some(theme.list_surface_row_hover),
+            hover_bg: Some(egui::Color32::TRANSPARENT),
+            row_selected_bg: Some(theme.list_surface_row_selected),
+            row_selected_stroke: Some(egui::Stroke::new(1.0, theme.table_row_text)),
+            ..Default::default()
+        }
+        .apply(ui);
         // 3FUI 表头是连续深色带、数据行紧邻：列间/行间都没有间距，
         // 否则 egui 默认 item_spacing.y=6 会把行距从 26 撑到 32。
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -846,10 +795,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     if state.prepared_selected.is_some() && ui.ctx().input(|i| i.key_pressed(egui::Key::Delete)) {
         remove_selected(state);
     }
-    // 截图/自动化钩子：验证「准备文件 → 加入编码队列 → 引擎任务」链路。
+    // 截图/自动化钩子：验证「准备文件 → 加入编码队列 → 引擎任务」链路（仅桌面）。
+    #[cfg(not(target_arch = "wasm32"))]
     maybe_run_queue_demo(state, ui.ctx());
-    // 系统原生文件选择器：后台线程结果轮询（非阻塞）。
+    // 系统原生文件选择器：后台线程结果轮询（非阻塞；浏览器端恒不可用）。
+    #[cfg(not(target_arch = "wasm32"))]
     poll_native_picker(state);
+    #[cfg(not(target_arch = "wasm32"))]
     maybe_open_native_picker_demo(state, ui.ctx());
 
     // 3FUI 准备页没有常驻路径输入框：手动输入路径在系统「添加文件」对话框里完成；
@@ -858,12 +810,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let page_rect = ui.max_rect();
     let toolbar_right = page_rect.right();
 
-    // Wayland 原生窗口无法接收文件管理器拖放（winit 0.30 限制），给出平台提示。
-    if state.platform_backend == PlatformBackend::Wayland {
-        wayland_notice(ui, &theme);
-        ui.add_space(8.0);
-    }
-
     // ---- 工具条（3FUI Panel1 857×40：按钮高 30 + 底部 10；无额外行） ----
     ui.scope(|ui| {
         // 3FUI 工具条按钮间距 10（egui 默认 8）。
@@ -871,26 +817,39 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         ui.horizontal_wrapped(|ui| {
             // 3FUI 截图里 5 个按钮同底色（RGB(64,64,64)），没有强调色主按钮。
             // 异步提交等待结果期间禁用「加入编码队列」（防重入；上游 MB_加入编码队列.Enabled=False）。
-            if sized_button_enabled(
+            let enqueue = sized_button_enabled(
                 ui,
                 "加入编码队列",
                 BTN_ADD_TO_QUEUE_WIDTH,
                 !state.prepare_join_pending(),
-            )
-            .clicked()
-            {
+            );
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("prepare.enqueue", enqueue.rect);
+            if enqueue.clicked() {
                 add_to_queue(state);
             }
-            if sized_button(ui, "添加文件", BTN_ADD_FILES_WIDTH).clicked() {
+            let add_files = sized_button(ui, "添加文件", BTN_ADD_FILES_WIDTH);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("prepare.add_files", add_files.rect);
+            if add_files.clicked() {
                 open_picker(state, FilePickerMode::OpenFiles);
             }
-            if sized_button(ui, "添加文件夹及子目录", BTN_ADD_DIR_WIDTH).clicked() {
+            let add_folder = sized_button(ui, "添加文件夹及子目录", BTN_ADD_DIR_WIDTH);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("prepare.add_folder", add_folder.rect);
+            if add_folder.clicked() {
                 open_picker(state, FilePickerMode::OpenFolder);
             }
-            if sized_button(ui, "移除选中", BTN_REMOVE_SELECTED_WIDTH).clicked() {
+            let remove_selected_button = sized_button(ui, "移除选中", BTN_REMOVE_SELECTED_WIDTH);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("prepare.remove_selected", remove_selected_button.rect);
+            if remove_selected_button.clicked() {
                 remove_selected(state);
             }
-            if sized_button(ui, "移除全部", BTN_REMOVE_ALL_WIDTH).clicked() {
+            let remove_all_button = sized_button(ui, "移除全部", BTN_REMOVE_ALL_WIDTH);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("prepare.remove_all", remove_all_button.rect);
+            if remove_all_button.clicked() {
                 state.prepared_files.clear();
                 state.prepared_selected = None;
                 state.info("已清空准备文件列表");
@@ -906,24 +865,24 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     ui.scope(|ui| {
                         // ModernComboBox：BorderRadius 10、BorderSize 0、底色与按钮同为
                         // 表面色 RGB(64,64,64)；深色下悬停/按下按 3FUI α 叠色约 79/94。
-                        let visuals = ui.visuals_mut();
-                        let radius = egui::CornerRadius::same(SORT_COMBO_RADIUS);
-                        visuals.widgets.inactive.corner_radius = radius;
-                        visuals.widgets.hovered.corner_radius = radius;
-                        visuals.widgets.active.corner_radius = radius;
-                        visuals.widgets.open.corner_radius = radius;
-                        visuals.widgets.inactive.weak_bg_fill = surface(&theme);
-                        if is_dark(&theme) {
-                            visuals.widgets.hovered.weak_bg_fill =
-                                egui::Color32::from_rgb(79, 79, 79);
-                            visuals.widgets.active.weak_bg_fill =
-                                egui::Color32::from_rgb(94, 94, 94);
-                            visuals.widgets.open.weak_bg_fill = egui::Color32::from_rgb(94, 94, 94);
-                            visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                            visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                            visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-                            visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
-                        }
+                        let combo_surface = if is_dark(&theme) {
+                            widgets::ButtonSurface {
+                                inactive: surface(&theme),
+                                hovered: egui::Color32::from_rgb(79, 79, 79),
+                                pressed: egui::Color32::from_rgb(94, 94, 94),
+                            }
+                        } else {
+                            widgets::ButtonSurface {
+                                inactive: surface(&theme),
+                                hovered: theme.control_surface_hover,
+                                pressed: theme.control_surface_pressed,
+                            }
+                        };
+                        widgets::apply_combo_surface_visuals(
+                            ui,
+                            combo_surface,
+                            egui::CornerRadius::same(SORT_COMBO_RADIUS),
+                        );
                         egui::ComboBox::from_id_salt("prepare-sort")
                             .width(combo_width)
                             // 3FUI 初始 SelectedIndex=-1 / Text=""，WaterText="排序"；
@@ -1035,35 +994,50 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     // 内置文件/文件夹选择器（状态保存在 AppState，跨帧保持打开）。
     render_file_picker(state, ui.ctx());
+    // 浏览器端文件夹选择后的递归媒体根收集（经 FileSource 异步轮询；原生不编译）。
+    #[cfg(target_arch = "wasm32")]
+    poll_remote_folder_collect(state, ui.ctx());
 }
 
 /// 打开文件/文件夹选择器：默认使用系统原生对话框（KDE Dolphin/GNOME/Windows 资源管理器），
 /// 仅在显式设置 `FFMPEGFREEUI_RS_INTERNAL_PICKER=1` 或原生不可用时降级到内置选择器。
 fn open_picker(state: &mut AppState, mode: FilePickerMode) {
-    if std::env::var_os("FFMPEGFREEUI_RS_INTERNAL_PICKER").is_some() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器没有系统文件对话框；由 FilePicker 显示“须经服务端文件 API”的明确错误。
         open_picker_at(state, mode, FilePicker::default_start_dir());
-        return;
     }
-    if state.native_picker.is_some() {
-        state.info("系统文件选择器已打开，请先完成或取消当前对话框");
-        return;
-    }
-    let native_mode = match mode {
-        FilePickerMode::OpenFiles => NativePickMode::Files,
-        FilePickerMode::OpenFolder => NativePickMode::Folder,
-    };
-    let start_dir = std::env::current_dir()
-        .ok()
-        .or_else(|| Some(state.data.root.clone()));
-    match NativePicker::open(native_mode, start_dir) {
-        Ok(picker) => state.native_picker = Some(picker),
-        Err(error) => state.error(format!(
-            "无法打开系统文件选择器：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
-        )),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // 无头/容器/显式内部或系统对话框环境不可用：直接使用自研选择器。
+        if !crate::native_picker::system_picker_available() {
+            open_picker_at(state, mode, FilePicker::default_start_dir());
+            return;
+        }
+        if state.native_picker.is_some() {
+            state.info("系统文件选择器已打开，请先完成或取消当前对话框");
+            return;
+        }
+        let native_mode = match mode {
+            FilePickerMode::OpenFiles => NativePickMode::Files,
+            FilePickerMode::OpenFolder => NativePickMode::Folder,
+        };
+        let start_dir = std::env::current_dir()
+            .ok()
+            .or_else(|| Some(state.data.root.clone()));
+        match NativePicker::open(native_mode, start_dir) {
+            Ok(picker) => state.native_picker = Some(picker),
+            Err(error) => {
+                // 系统对话框不可用：回退自研选择器（不阻断准备页添加文件/文件夹）。
+                state.info(format!("系统文件选择器不可用，已切换到内置选择器：{error}"));
+                open_picker_at(state, mode, FilePicker::default_start_dir());
+            }
+        }
     }
 }
 
 /// 轮询系统原生选择器结果（每帧调用，非阻塞）。
+#[cfg(not(target_arch = "wasm32"))]
 fn poll_native_picker(state: &mut AppState) {
     let Some(picker) = state.native_picker.take() else {
         return;
@@ -1072,13 +1046,20 @@ fn poll_native_picker(state: &mut AppState) {
         None => state.native_picker = Some(picker),
         Some(NativePickOutcome::Picked(paths)) => apply_native_picked(state, picker.mode(), paths),
         Some(NativePickOutcome::Cancelled) => {}
-        Some(NativePickOutcome::Failed(error)) => state.error(format!(
-            "系统文件选择器失败：{error}（可设置 FFMPEGFREEUI_RS_INTERNAL_PICKER=1 使用内置选择器）"
-        )),
+        Some(NativePickOutcome::Failed(error)) => {
+            // 系统对话框不可用/失败：回退自研选择器。
+            let fallback_mode = match picker.mode() {
+                NativePickMode::Files => FilePickerMode::OpenFiles,
+                NativePickMode::Folder => FilePickerMode::OpenFolder,
+            };
+            state.info(format!("系统文件选择器不可用，已切换到内置选择器：{error}"));
+            open_picker_at(state, fallback_mode, FilePicker::default_start_dir());
+        }
     }
 }
 
 /// 应用系统选择器结果：文件夹递归收集，文件直接追加（去重 + 排序）。
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_native_picked(state: &mut AppState, mode: NativePickMode, paths: Vec<PathBuf>) {
     let mut files: Vec<PathBuf> = Vec::new();
     match mode {
@@ -1121,8 +1102,12 @@ fn apply_native_picked(state: &mut AppState, mode: NativePickMode, paths: Vec<Pa
 }
 
 /// 截图钩子：`FFMPEGFREEUI_RS_NATIVE_PICKER_DEMO=1` 时自动打开一次系统选择器（供桌面截图验收）。
+#[cfg(not(target_arch = "wasm32"))]
 fn maybe_open_native_picker_demo(state: &mut AppState, ctx: &egui::Context) {
     if !std::env::var("FFMPEGFREEUI_RS_NATIVE_PICKER_DEMO").is_ok_and(|value| value.trim() == "1") {
+        return;
+    }
+    if !crate::native_picker::system_picker_available() {
         return;
     }
     let key = egui::Id::unique("ffmpegfreeui-rs-native-picker-demo-opened");
@@ -1145,34 +1130,58 @@ fn open_picker_at(state: &mut AppState, mode: FilePickerMode, start_dir: PathBuf
     if state.file_picker.is_some() {
         return;
     }
-    state.file_picker =
-        Some(FilePicker::new(mode, start_dir).with_data_dir(state.data.root.clone()));
+    state.set_file_picker(
+        FilePickerOwner::Prepare,
+        FilePicker::new(mode, start_dir).with_data_dir(state.data.root.clone()),
+    );
 }
 
 /// 渲染选择器并消费结果（在 prepare 页 render 末尾调用）。
 fn render_file_picker(state: &mut AppState, ctx: &egui::Context) {
-    // 截图演示钩子：FFMPEGFREEUI_RS_PICKER_DEMO=1 时自动打开一次文件选择器。
+    // 只消费准备页自己的请求：流选择器浮窗等跨页组件可能同时登记 FilePicker，
+    // 壳跨页渲染时不能把对方的文件结果误加入准备列表。
+    if state.file_picker.is_some() && state.file_picker_owner != FilePickerOwner::Prepare {
+        return;
+    }
+    // 截图演示钩子：FFMPEGFREEUI_RS_PICKER_DEMO=1 时自动打开一次文件选择器（仅桌面）。
+    #[cfg(not(target_arch = "wasm32"))]
     if state.file_picker.is_none() && picker_demo_active() && !picker_demo_consumed(ctx) {
         mark_picker_demo_consumed(ctx);
         open_picker_at(state, FilePickerMode::OpenFiles, picker_demo_start_dir());
     }
 
-    let Some(mut picker) = state.file_picker.take() else {
+    let Some(mut picker) = state.take_file_picker(FilePickerOwner::Prepare) else {
         return;
     };
     match picker.show(ctx, &state.theme) {
-        FilePickerAction::Open => state.file_picker = Some(picker),
+        FilePickerAction::Open => state.set_file_picker(FilePickerOwner::Prepare, picker),
         FilePickerAction::Cancelled => {}
-        FilePickerAction::Confirmed(outcome) => apply_picker_outcome(state, outcome),
+        FilePickerAction::Confirmed(outcome) => {
+            // 浏览器端列表条目带真实大小（`/fs/list`）：按选中路径捕获后带入准备列表。
+            let sizes: Vec<Option<u64>> = outcome
+                .paths
+                .iter()
+                .map(|path| {
+                    picker
+                        .entries()
+                        .iter()
+                        .find(|entry| &entry.path == path)
+                        .map(|entry| entry.size_bytes)
+                })
+                .collect();
+            apply_picker_outcome(state, ctx, outcome, &sizes);
+        }
     }
 }
 
 /// 演示钩子是否开启。
+#[cfg(not(target_arch = "wasm32"))]
 fn picker_demo_active() -> bool {
     std::env::var("FFMPEGFREEUI_RS_PICKER_DEMO").is_ok_and(|value| value.trim() == "1")
 }
 
 /// 演示钩子只自动打开一次（取消后不会每帧重新弹出）。
+#[cfg(not(target_arch = "wasm32"))]
 fn picker_demo_consumed(ctx: &egui::Context) -> bool {
     ctx.data(|data| {
         data.get_temp::<bool>(egui::Id::unique("ffmpegfreeui-rs-file-picker-demo-opened"))
@@ -1181,6 +1190,7 @@ fn picker_demo_consumed(ctx: &egui::Context) -> bool {
 }
 
 /// 标记演示钩子已打开。
+#[cfg(not(target_arch = "wasm32"))]
 fn mark_picker_demo_consumed(ctx: &egui::Context) {
     ctx.data_mut(|data| {
         data.insert_temp(
@@ -1191,6 +1201,7 @@ fn mark_picker_demo_consumed(ctx: &egui::Context) {
 }
 
 /// 演示选择器的默认目录：优先截图目录，保证列表里有内容。
+#[cfg(not(target_arch = "wasm32"))]
 fn picker_demo_start_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FFMPEGFREEUI_RS_PICKER_DEMO_DIR") {
         let dir = PathBuf::from(dir);
@@ -1212,15 +1223,29 @@ fn picker_demo_start_dir() -> PathBuf {
 }
 
 /// 合并文件到准备列表（去重 + 重新排序），返回实际新增数量。
+#[cfg(not(target_arch = "wasm32"))]
 fn merge_prepared_files(state: &mut AppState, files: impl IntoIterator<Item = PathBuf>) -> usize {
+    merge_prepared_files_sized(state, files.into_iter().map(|file| (file, None)))
+}
+
+/// 合并文件到准备列表；`Some(size)` 用于覆盖浏览器端列表条目的真实大小
+/// （桌面 `None` 时仍由 `PreparedFile::from_path` 读取本机元数据）。
+fn merge_prepared_files_sized(
+    state: &mut AppState,
+    files: impl IntoIterator<Item = (PathBuf, Option<u64>)>,
+) -> usize {
     let before = state.prepared_files.len();
-    for file in files {
+    for (file, size) in files {
         if !state
             .prepared_files
             .iter()
             .any(|existing| existing.path == file)
         {
-            state.prepared_files.push(PreparedFile::from_path(file));
+            let mut prepared = PreparedFile::from_path(file);
+            if let Some(size) = size {
+                prepared.size_bytes = size;
+            }
+            state.prepared_files.push(prepared);
         }
     }
     let added = state.prepared_files.len() - before;
@@ -1229,39 +1254,177 @@ fn merge_prepared_files(state: &mut AppState, files: impl IntoIterator<Item = Pa
 }
 
 /// 应用选择器结果：文件追加文件，文件夹递归收集后追加。
-fn apply_picker_outcome(state: &mut AppState, outcome: FilePickerOutcome) {
-    match outcome.mode {
-        FilePickerMode::OpenFiles => {
-            let files = outcome
-                .paths
-                .into_iter()
-                .filter(|path| path.is_file())
-                .collect::<Vec<_>>();
-            let added = merge_prepared_files(state, files);
-            if added == 0 {
-                state.info("所选文件已在准备列表中");
-            } else {
-                state.info(format!("已通过浏览添加 {added} 个文件"));
+fn apply_picker_outcome(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    outcome: FilePickerOutcome,
+    sizes: &[Option<u64>],
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器端：选择结果来自服务端媒体根（FilePicker + FileSource）。文件直接加入；
+        // 文件夹经 `/fs/list` 递归收集（跳过隐藏/系统项，异步轮询见
+        // `poll_remote_folder_collect`），不访问本机文件系统。
+        match outcome.mode {
+            FilePickerMode::OpenFiles => {
+                let files: Vec<(PathBuf, Option<u64>)> = outcome
+                    .paths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, path)| (path, sizes.get(index).copied().flatten()))
+                    .collect();
+                let added = merge_prepared_files_sized(state, files);
+                if added == 0 {
+                    state.info("所选文件已在准备列表中");
+                } else {
+                    state.info(format!("已通过浏览添加 {added} 个文件"));
+                }
+            }
+            FilePickerMode::OpenFolder => {
+                let Some(dir) = outcome.paths.into_iter().next() else {
+                    state.error("未选择文件夹");
+                    return;
+                };
+                if start_remote_folder_collect(ctx, dir.clone()) {
+                    state.info(format!("正在从媒体根文件夹添加文件：{}", dir.display()));
+                } else {
+                    state.error("文件数据源不可用，无法收集文件夹".to_owned());
+                }
             }
         }
-        FilePickerMode::OpenFolder => {
-            let Some(dir) = outcome.paths.into_iter().next() else {
-                state.error("未选择文件夹");
-                return;
-            };
-            if !dir.is_dir() {
-                state.error(format!("文件夹不存在：{}", dir.display()));
-                return;
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ctx;
+        let _ = sizes;
+        match outcome.mode {
+            FilePickerMode::OpenFiles => {
+                let files = outcome
+                    .paths
+                    .into_iter()
+                    .filter(|path| path.is_file())
+                    .collect::<Vec<_>>();
+                let added = merge_prepared_files(state, files);
+                if added == 0 {
+                    state.info("所选文件已在准备列表中");
+                } else {
+                    state.info(format!("已通过浏览添加 {added} 个文件"));
+                }
             }
-            let mut files = Vec::new();
-            collect_files(&dir, &mut files, 0);
-            let added = merge_prepared_files(state, files);
-            state.info(format!("已从文件夹添加 {added} 个文件（跳过隐藏/系统项）"));
+            FilePickerMode::OpenFolder => {
+                let Some(dir) = outcome.paths.into_iter().next() else {
+                    state.error("未选择文件夹");
+                    return;
+                };
+                if !dir.is_dir() {
+                    state.error(format!("文件夹不存在：{}", dir.display()));
+                    return;
+                }
+                let mut files = Vec::new();
+                collect_files(&dir, &mut files, 0);
+                let added = merge_prepared_files(state, files);
+                state.info(format!("已从文件夹添加 {added} 个文件（跳过隐藏/系统项）"));
+            }
         }
     }
 }
 
+/// 浏览器端递归收集状态：队列中的待列目录（含深度）、当前请求号与已收集文件。
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Default)]
+struct RemoteFolderCollect {
+    queue: Vec<(PathBuf, usize)>,
+    pending: Option<(u64, PathBuf, usize)>,
+    files: Vec<(PathBuf, u64)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn remote_folder_collect_id() -> egui::Id {
+    egui::Id::unique("ffmpegfreeui-rs-prepare-remote-folder-collect")
+}
+
+/// 开始一次远程文件夹递归收集（每个目录经 `FileSource::request_list` 异步列举）。
+#[cfg(target_arch = "wasm32")]
+fn start_remote_folder_collect(ctx: &egui::Context, dir: PathBuf) -> bool {
+    if crate::remote::files::file_source().is_none() {
+        return false;
+    }
+    let job = RemoteFolderCollect {
+        queue: vec![(dir, 0)],
+        pending: None,
+        files: Vec::new(),
+    };
+    ctx.data_mut(|data| data.insert_temp(remote_folder_collect_id(), job));
+    ctx.request_repaint();
+    true
+}
+
+/// 每帧推进远程文件夹收集：逐目录请求 `/fs/list`，收集非隐藏/非系统文件；完成后
+/// 合并到准备列表并提示（与桌面 `collect_files` 的跳过规则一致）。
+#[cfg(target_arch = "wasm32")]
+fn poll_remote_folder_collect(state: &mut AppState, ctx: &egui::Context) {
+    let Some(source) = crate::remote::files::file_source() else {
+        return;
+    };
+    let mut job = ctx
+        .data(|data| data.get_temp::<RemoteFolderCollect>(remote_folder_collect_id()))
+        .unwrap_or_default();
+    if job.queue.is_empty() && job.pending.is_none() {
+        return;
+    }
+    loop {
+        if let Some((request_id, dir, depth)) = job.pending.take() {
+            let Some(result) = source.poll_list(request_id) else {
+                job.pending = Some((request_id, dir, depth));
+                break;
+            };
+            if let Ok(entries) = result {
+                for entry in entries {
+                    let name = entry.name;
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if name.eq_ignore_ascii_case("System Volume Information")
+                        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+                    {
+                        continue;
+                    }
+                    if entry.is_dir {
+                        if depth < 32 {
+                            job.queue.push((entry.path, depth + 1));
+                        }
+                    } else {
+                        job.files.push((entry.path, entry.size_bytes.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+        let Some((next_dir, depth)) = job.queue.pop() else {
+            break;
+        };
+        let request_id = source.request_list(&next_dir);
+        job.pending = Some((request_id, next_dir, depth));
+    }
+    if job.queue.is_empty() && job.pending.is_none() {
+        let added = merge_prepared_files_sized(
+            state,
+            job.files.into_iter().map(|(path, size)| (path, Some(size))),
+        );
+        state.info(format!("已从文件夹添加 {added} 个文件（跳过隐藏/系统项）"));
+        ctx.data_mut(|data| {
+            data.remove_temp::<RemoteFolderCollect>(remote_folder_collect_id());
+        });
+    } else {
+        ctx.data_mut(|data| {
+            data.insert_temp(remote_folder_collect_id(), job);
+        });
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
 /// 递归收集文件（跳过隐藏项与系统目录；深度上限 32 防符号链接环）。
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 32 {
         return;
@@ -1351,6 +1514,127 @@ fn remove_selected(state: &mut AppState) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 准备页入队语义（Web：已保存预设用预设名，未保存/新建用 preset_json；不写预设）
+// ---------------------------------------------------------------------------
+
+/// 构建准备页/参数面板「应用到队列」的批量请求。
+///
+/// - 已保存且无未保存修改（`selected_preset_name` 有值且 `preset_modified = false`）：
+///   发送预设名（服务端按内置 → 用户 → 社区解析并只读加载），仍随请求附带当前
+///   `preset_json` 作为 UI 契约字段，但适配层只发送 `preset`；
+/// - 未保存修改或新建/未命名：只发送当前参数面板的 `preset_json`（仅内存，不写盘）；
+/// - 不创建目录/不写预设；准备页无「允许自动开始」控件，Web 入队默认不自动开始
+///   （`allow_auto_start: false`，与原版准备页无额外设置的结构一致；服务端字段/队列逻辑不变）。
+pub fn build_prepare_batch_request(
+    state: &AppState,
+    paths: Vec<String>,
+) -> Result<QueueBatchAddRequest, String> {
+    if paths.is_empty() {
+        return Err("没有可添加的文件".to_owned());
+    }
+    let preset_json =
+        serde_json::to_string(&state.preset).map_err(crate::state::preset_serialization_error)?;
+    let saved_name = if state.preset_modified {
+        None
+    } else {
+        state
+            .selected_preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    let request = QueueBatchAddRequest::new(paths, preset_json, QueueBatchOrigin::Prepare, true)
+        .with_allow_auto_start(false);
+    Ok(match saved_name {
+        Some(name) => request.with_preset_name(name),
+        None => request,
+    })
+}
+
+/// 当前已安装的远程媒体根（原生/未安装 = `None`，不做本地校验）。
+///
+/// 队列页 Web 定位/下载（`web_locate_downloads`）复用同一媒体根来源。
+pub(crate) fn remote_media_roots() -> Option<Vec<PathBuf>> {
+    crate::remote::files::file_source()
+        .filter(|source| source.is_remote())
+        .map(|source| source.roots())
+}
+
+/// 本地媒体根校验：路径必须在已配置媒体根内、绝对、无 `..`/NUL。
+///
+/// 浏览器端输入只能来自媒体根；服务端仍会做 canonicalize（符号链接逃逸等）
+/// 并返回中文错误，这里先拒绝明显越界路径，避免无谓请求。
+pub fn validate_prepare_input_paths(
+    paths: &[String],
+    remote_roots: Option<&[PathBuf]>,
+) -> Result<(), String> {
+    let Some(roots) = remote_roots else {
+        return Ok(());
+    };
+    if roots.is_empty() {
+        return Err(crate::file_picker::REMOTE_NO_ROOTS_ERROR.to_owned());
+    }
+    for path in paths {
+        if path.trim().is_empty() {
+            return Err("无效路径：空路径".to_owned());
+        }
+        let candidate = PathBuf::from(path);
+        let invalid = path.contains('\0')
+            || candidate
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            || !candidate.has_root()
+            || !crate::file_picker::is_within_media_roots(roots, &candidate);
+        if invalid {
+            return Err(format!("路径不在允许的媒体根内：{path}"));
+        }
+    }
+    Ok(())
+}
+
+/// 校验并提交一次准备页来源的批量入队（已保存预设名或未保存 `preset_json`）。
+///
+/// 本地校验失败/序列化失败/已有 pending 时返回中文原因且不登记 pending、不发请求。
+pub fn enqueue_prepared_paths(
+    state: &mut AppState,
+    bridge: &dyn QueueBridge,
+    paths: Vec<String>,
+) -> Result<u64, String> {
+    if state.prepare_join_pending() {
+        return Err(BATCH_ADD_PENDING_TIP.to_owned());
+    }
+    if paths.is_empty() {
+        return Err("没有可添加的文件".to_owned());
+    }
+    let roots = remote_media_roots();
+    validate_prepare_input_paths(&paths, roots.as_deref())?;
+    let request = build_prepare_batch_request(state, paths)?;
+    state.start_batch_add_request(bridge, request)
+}
+
+/// 参数面板「应用到队列」：用当前参数面板预设把准备页文件加入编码队列。
+///
+/// 未保存修改/新建预设按 `preset_json` 入队（不写预设）；已保存预设用预设名。
+pub fn apply_current_preset_to_queue(
+    state: &mut AppState,
+    bridge: Option<&dyn QueueBridge>,
+) -> Result<u64, String> {
+    if state.prepared_files.is_empty() {
+        return Err("准备文件列表为空：请先在准备页添加文件".to_owned());
+    }
+    let Some(bridge) = bridge else {
+        return Err(crate::state::BATCH_ADD_ENGINE_UNAVAILABLE_TIP.to_owned());
+    };
+    let paths: Vec<String> = state
+        .prepared_files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    enqueue_prepared_paths(state, bridge, paths)
+}
+
 /// 用当前预设把准备文件变成队列任务（异步批量）。
 ///
 /// 正常运行时经 [`QueueBridge::add_preset_files`] 交给 app 侧 FIFO 批量 worker，点击后
@@ -1377,7 +1661,6 @@ fn add_to_queue_with(state: &mut AppState, bridge: Option<&dyn QueueBridge>) {
         );
         return;
     }
-    let count = state.prepared_files.len();
     let paths: Vec<String> = state
         .prepared_files
         .iter()
@@ -1385,19 +1668,28 @@ fn add_to_queue_with(state: &mut AppState, bridge: Option<&dyn QueueBridge>) {
         .collect();
     match bridge {
         Some(bridge) => {
-            if let Err(message) =
-                state.start_batch_add(bridge, QueueBatchOrigin::Prepare, paths, true)
-            {
-                let anchor = state.prepare_list_anchor;
-                state.notify_timed_at(
-                    NotificationLevel::Error,
-                    anchor,
-                    batch_add_failure_tip(&message),
-                    BATCH_ADD_FAILURE_TIP_TTL,
-                );
+            if let Err(message) = enqueue_prepared_paths(state, bridge, paths) {
+                if message == "没有可添加的文件" {
+                    let anchor = state.prepare_list_anchor;
+                    state.notify_timed_at(
+                        NotificationLevel::Info,
+                        anchor,
+                        BATCH_ADD_EMPTY_TIP,
+                        BATCH_ADD_EMPTY_TIP_TTL,
+                    );
+                } else {
+                    let anchor = state.prepare_list_anchor;
+                    state.notify_timed_at(
+                        NotificationLevel::Error,
+                        anchor,
+                        batch_add_failure_tip(&message),
+                        BATCH_ADD_FAILURE_TIP_TTL,
+                    );
+                }
             }
         }
         None => {
+            let count = state.prepared_files.len();
             add_placeholder_tasks(state);
             state.info(format!(
                 "已加入编码队列：{count} 个任务（未连接编码引擎，仅本地预览）"
@@ -1429,6 +1721,7 @@ fn add_placeholder_tasks(state: &mut AppState) {
 
 /// 截图/自动化钩子：`FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO=1` 时注入演示文件并执行一次
 /// 「加入编码队列」，用于端到端验证队列链路（正常运行时环境变量不存在，逻辑不触发）。
+#[cfg(not(target_arch = "wasm32"))]
 fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
     if std::env::var_os("FFMPEGFREEUI_RS_PREPARE_QUEUE_DEMO").is_none() {
         return;
@@ -1506,6 +1799,7 @@ fn maybe_run_queue_demo(state: &mut AppState, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::pages::queue::{QueueBatchAddRequest, QueueUiCommand};
+    use crate::state::PlatformBackend;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use table_interaction_probe::{CellProbe, RowProbe, Snapshot};
 
@@ -1747,282 +2041,120 @@ mod tests {
         egui::Rect::from_min_max(cells[0].cell_rect.min, cells[3].cell_rect.max)
     }
 
-    #[derive(Debug)]
-    struct NoticeTextGeometry {
-        text: String,
-        pos: egui::Pos2,
-        size: egui::Vec2,
-        rows: usize,
-        elided: bool,
-        row_lefts: Vec<f32>,
-        row_rights: Vec<f32>,
-        first_baseline: f32,
-        first_center_y: f32,
-    }
-
-    impl NoticeTextGeometry {
-        fn rect(&self) -> egui::Rect {
-            egui::Rect::from_min_size(self.pos, self.size)
-        }
-    }
-
-    /// 收集一帧里的 Wayland 提示文字/徽标背景几何（真实 egui 排版结果，不走估算）。
-    fn collect_notice_shapes(
-        output: &egui::FullOutput,
-        badge_fill: egui::Color32,
-    ) -> (Vec<NoticeTextGeometry>, Vec<egui::Rect>) {
-        fn walk(
-            shape: &egui::Shape,
-            badge_fill: egui::Color32,
-            texts: &mut Vec<NoticeTextGeometry>,
-            badge_rects: &mut Vec<egui::Rect>,
-        ) {
+    /// 收集一帧中所有文本 (`text`, `rect`)（真实 egui 排版结果，不走估算）。
+    fn collect_text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {
-                egui::Shape::Text(text_shape) => {
-                    let galley = &text_shape.galley;
-                    let pos = text_shape.pos;
-                    let first_glyph = galley
-                        .rows
-                        .first()
-                        .and_then(|placed| placed.row.glyphs.first())
-                        .map(|glyph| {
-                            (
-                                galley.rows[0].pos.y,
-                                glyph.pos.y,
-                                glyph.font_ascent,
-                                glyph.font_height,
-                            )
-                        });
-                    let first_baseline = first_glyph
-                        .map(|(row_top, baseline, _, _)| pos.y + row_top + baseline)
-                        .unwrap_or(pos.y);
-                    let first_center_y = first_glyph
-                        .map(|(row_top, baseline, ascent, height)| {
-                            pos.y + row_top + baseline - ascent + height * 0.5
-                        })
-                        .unwrap_or(pos.y);
-                    let mut row_lefts = Vec::new();
-                    let mut row_rights = Vec::new();
-                    for placed in &galley.rows {
-                        let visible: Vec<_> = placed
-                            .row
-                            .glyphs
-                            .iter()
-                            .filter(|glyph| !glyph.chr.is_whitespace())
-                            .collect();
-                        let left = visible.first().map_or(pos.x + placed.pos.x, |glyph| {
-                            pos.x + placed.pos.x + glyph.pos.x
-                        });
-                        let right = visible.iter().fold(left, |max_right, glyph| {
-                            max_right.max(pos.x + placed.pos.x + glyph.pos.x + glyph.advance_width)
-                        });
-                        row_lefts.push(left);
-                        row_rights.push(right);
-                    }
-                    texts.push(NoticeTextGeometry {
-                        text: galley.text().to_owned(),
-                        pos,
-                        size: galley.size(),
-                        rows: galley.rows.len(),
-                        elided: galley.elided,
-                        row_lefts,
-                        row_rights,
-                        first_baseline,
-                        first_center_y,
-                    });
-                }
-                egui::Shape::Rect(rect) => {
-                    if rect.fill == badge_fill {
-                        badge_rects.push(rect.rect);
-                    }
+                egui::Shape::Text(text) => {
+                    let galley = &text.galley;
+                    out.push((
+                        galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, galley.size()),
+                    ));
                 }
                 egui::Shape::Vec(shapes) => {
                     for shape in shapes {
-                        walk(shape, badge_fill, texts, badge_rects);
+                        walk(shape, out);
                     }
                 }
                 _ => {}
             }
         }
-
-        let mut texts = Vec::new();
-        let mut badge_rects = Vec::new();
+        let mut out = Vec::new();
         for clipped in &output.shapes {
-            walk(&clipped.shape, badge_fill, &mut texts, &mut badge_rects);
+            walk(&clipped.shape, &mut out);
         }
-        (texts, badge_rects)
+        out
     }
 
-    fn notice_badge_fill(theme: &Theme) -> egui::Color32 {
-        egui::Color32::from_rgba_unmultiplied(
-            theme.warning.r(),
-            theme.warning.g(),
-            theme.warning.b(),
-            40,
-        )
-    }
-
-    /// 回归（用户反馈）：Wayland 原生模式徽标与说明两列顶部对齐、首行基线一致、
-    /// 所有续行回到说明首行左轴且只在剩余宽度内换行，窄窗无横向溢出。
-    #[test]
-    fn wayland_notice_columns_align_baseline_and_wrap_inside_remaining_width() {
-        for (theme_name, theme) in [("深色", Theme::dark()), ("浅色", Theme::light())] {
-            for width in [850.0_f32, 600.0, 480.0] {
-                let mut harness = RenderHarness::geometry(theme, PlatformBackend::Wayland);
-                let _ = harness.geometry_frame(width);
-                let output = harness.geometry_frame(width);
-                let (texts, badge_rects) =
-                    collect_notice_shapes(&output, notice_badge_fill(&theme));
-                let badge = texts
-                    .iter()
-                    .find(|text| text.text == WAYLAND_BADGE_TEXT)
-                    .unwrap_or_else(|| {
-                        panic!("{theme_name} {width}px 缺少 Wayland 徽标文字：{texts:#?}")
-                    });
-                let notice = texts
-                    .iter()
-                    .find(|text| text.text == WAYLAND_NOTICE_TEXT)
-                    .unwrap_or_else(|| {
-                        panic!("{theme_name} {width}px 缺少 Wayland 完整说明文字：{texts:#?}")
-                    });
-                let badge_rect = badge_rects
-                    .iter()
-                    .copied()
-                    .find(|rect| rect.contains(badge.rect().center()))
-                    .unwrap_or_else(|| {
-                        panic!("{theme_name} {width}px 找不到徽标背景：{badge_rects:?}")
-                    });
-                assert_eq!(badge.rows, 1, "{theme_name} {width}px 徽标文字应单行");
-                assert!(
-                    notice.rows >= 2,
-                    "{theme_name} {width}px 说明应换行（实际 {} 行）",
-                    notice.rows
-                );
-                assert!(!notice.elided, "{theme_name} {width}px 说明不得被裁切/省略");
-
-                let baseline_gap = (badge.first_baseline - notice.first_baseline).abs();
-                assert!(
-                    baseline_gap <= 1.0,
-                    "{theme_name} {width}px 首行基线差 {baseline_gap:.2}px > 1px：\
-                     徽标 {:.2} 说明 {:.2}",
-                    badge.first_baseline,
-                    notice.first_baseline
-                );
-                let center_gap = (badge.first_center_y - notice.first_center_y).abs();
-                assert!(
-                    center_gap <= 1.0,
-                    "{theme_name} {width}px 首行中心差 {center_gap:.2}px > 1px：\
-                     徽标 {:.2} 说明 {:.2}",
-                    badge.first_center_y,
-                    notice.first_center_y
-                );
-                assert!(
-                    (badge_rect.top() - notice.rect().top()).abs() <= 0.5,
-                    "{theme_name} {width}px 两列顶部应一致：徽标 {:.2} 说明 {:.2}",
-                    badge_rect.top(),
-                    notice.rect().top()
-                );
-                assert!(
-                    badge_rect.left() + 0.5 < badge.rect().left()
-                        && badge.rect().right() < badge_rect.right(),
-                    "{theme_name} {width}px 徽标文字应位于徽标容器内：\
-                     rect={badge_rect:?} text={:?}",
-                    badge.rect()
-                );
-
-                let first_left = notice.row_lefts[0];
-                for (row, left) in notice.row_lefts.iter().enumerate() {
-                    assert!(
-                        (left - first_left).abs() <= 0.01,
-                        "{theme_name} {width}px 说明第 {row} 行左缘 {left:.2} \
-                         应等于首行左缘 {first_left:.2}（不得钻到徽标下方）"
-                    );
-                }
-                assert!(
-                    first_left >= badge_rect.right() + WAYLAND_NOTICE_GAP - 0.01,
-                    "{theme_name} {width}px 说明左缘 {first_left:.2} 应越过徽标右缘 \
-                     {:.2} 加间距 {WAYLAND_NOTICE_GAP}",
-                    badge_rect.right()
-                );
-                assert!(
-                    first_left > badge_rect.right() + 1.0,
-                    "{theme_name} {width}px 说明不得压在徽标下方"
-                );
-                assert!(
-                    badge_rect.right() <= width + 0.01,
-                    "{theme_name} {width}px 徽标右缘 {:.2} 横向溢出",
-                    badge_rect.right()
-                );
-                for (row, right) in notice.row_rights.iter().enumerate() {
-                    assert!(
-                        *right <= width + 0.01,
-                        "{theme_name} {width}px 说明第 {row} 行右缘 {right:.3} 横向溢出\
-                         （徽标 rect={badge_rect:?}，说明 pos={:?} size={:?}，\
-                         row_lefts={:?} row_rights={:?}）",
-                        notice.pos,
-                        notice.size,
-                        notice.row_lefts,
-                        notice.row_rights
-                    );
-                }
-                assert!(
-                    notice.size.x <= width - first_left + 0.5,
-                    "{theme_name} {width}px 说明 galley 宽 {:.2} 超过剩余列宽 {:.2}",
-                    notice.size.x,
-                    width - first_left
-                );
+    fn has_rect_fill(output: &egui::FullOutput, fill: egui::Color32) -> bool {
+        fn walk(shape: &egui::Shape, fill: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => rect.fill == fill,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, fill)),
+                _ => false,
             }
         }
+        output
+            .shapes
+            .iter()
+            .any(|clipped| walk(&clipped.shape, fill))
     }
 
-    /// 非 Wayland 状态不出现该提示行，工具条仍在原页面顶部（不被提示行挤下）。
+    /// 回归（用户反馈）：准备页不再显示 Wayland 原生模式徽标/拖放提示；X11 与 Wayland
+    /// 后端渲染一致（工具条贴页面顶部且位置相同），删除徽标后不留下占位空白。
     #[test]
-    fn wayland_notice_is_hidden_for_x11_and_toolbar_stays_at_original_top() {
+    fn prepare_has_no_wayland_badge_and_toolbar_matches_for_x11_and_wayland() {
         for (theme_name, theme) in [("深色", Theme::dark()), ("浅色", Theme::light())] {
-            let width = 850.0_f32;
-            let mut x11 = RenderHarness::geometry(theme, PlatformBackend::X11);
-            let _ = x11.geometry_frame(width);
-            let x11_output = x11.geometry_frame(width);
-            let (x11_texts, x11_badge_rects) =
-                collect_notice_shapes(&x11_output, notice_badge_fill(&theme));
-            assert!(
-                x11_badge_rects.is_empty(),
-                "{theme_name} X11 不应绘制 Wayland 徽标背景：{x11_badge_rects:?}"
-            );
-            assert!(
-                x11_texts
-                    .iter()
-                    .all(|text| !text.text.contains("Wayland 原生模式")
-                        && !text.text.contains("系统不支持把文件拖进窗口")),
-                "{theme_name} X11 不应出现 Wayland 提示行"
-            );
-            let x11_toolbar = x11_texts
-                .iter()
-                .find(|text| text.text == "加入编码队列")
-                .unwrap_or_else(|| panic!("{theme_name} X11 缺少工具条按钮：{x11_texts:#?}"));
-            assert!(
-                x11_toolbar.rect().top() < 15.0,
-                "{theme_name} X11 工具条应贴页面顶部（实际 top={:.2}）",
-                x11_toolbar.rect().top()
-            );
+            for width in [850.0_f32, 600.0, 480.0] {
+                let badge_fill = egui::Color32::from_rgba_unmultiplied(
+                    theme.warning.r(),
+                    theme.warning.g(),
+                    theme.warning.b(),
+                    40,
+                );
+                let mut x11 = RenderHarness::geometry(theme, PlatformBackend::X11);
+                let _ = x11.geometry_frame(width);
+                let x11_output = x11.geometry_frame(width);
+                let x11_texts = collect_text_rects(&x11_output);
+                let mut wayland = RenderHarness::geometry(theme, PlatformBackend::Wayland);
+                let _ = wayland.geometry_frame(width);
+                let wayland_output = wayland.geometry_frame(width);
+                let wayland_texts = collect_text_rects(&wayland_output);
 
-            let mut wayland = RenderHarness::geometry(theme, PlatformBackend::Wayland);
-            let _ = wayland.geometry_frame(width);
-            let wayland_output = wayland.geometry_frame(width);
-            let (wayland_texts, _) =
-                collect_notice_shapes(&wayland_output, notice_badge_fill(&theme));
-            let wayland_toolbar = wayland_texts
-                .iter()
-                .find(|text| text.text == "加入编码队列")
-                .unwrap_or_else(|| {
-                    panic!("{theme_name} Wayland 缺少工具条按钮：{wayland_texts:#?}")
-                });
-            assert!(
-                wayland_toolbar.rect().top() >= x11_toolbar.rect().top() + 20.0,
-                "{theme_name} Wayland 工具条应位于提示行下方：X11 top={:.2} Wayland top={:.2}",
-                x11_toolbar.rect().top(),
-                wayland_toolbar.rect().top()
-            );
+                for (backend, texts, output) in [
+                    ("X11", &x11_texts, &x11_output),
+                    ("Wayland", &wayland_texts, &wayland_output),
+                ] {
+                    assert!(
+                        !has_rect_fill(output, badge_fill),
+                        "{theme_name} {width}px {backend} 不应绘制 Wayland 徽标背景"
+                    );
+                    assert!(
+                        texts
+                            .iter()
+                            .all(|(text, _)| !text.contains("Wayland 原生模式")
+                                && !text.contains("系统不支持把文件拖进窗口")
+                                && !text.contains("Wayland 后端限制")
+                                && !text.contains("允许自动开始")
+                                && !text.contains("选择已保存预设")
+                                && !text.contains("该来源没有已保存预设")),
+                        "{theme_name} {width}px {backend} 不应出现 Wayland 徽标/提示或 Web 专属准备页控件文案：{texts:#?}"
+                    );
+                }
+
+                let x11_toolbar = x11_texts
+                    .iter()
+                    .find(|(text, _)| text == "加入编码队列")
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name} {width}px X11 缺少工具条按钮：{x11_texts:#?}")
+                    });
+                let wayland_toolbar = wayland_texts
+                    .iter()
+                    .find(|(text, _)| text == "加入编码队列")
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name} {width}px Wayland 缺少工具条按钮：{wayland_texts:#?}")
+                    });
+                assert!(
+                    x11_toolbar.top() < 15.0,
+                    "{theme_name} {width}px X11 工具条应贴页面顶部（实际 top={:.2}）",
+                    x11_toolbar.top()
+                );
+                assert!(
+                    wayland_toolbar.top() < 15.0,
+                    "{theme_name} {width}px Wayland 工具条应贴页面顶部（实际 top={:.2}）",
+                    wayland_toolbar.top()
+                );
+                assert!(
+                    (x11_toolbar.top() - wayland_toolbar.top()).abs() <= 0.01,
+                    "{theme_name} {width}px 工具条位置不得因后端不同：\
+                     X11 top={:.2} Wayland top={:.2}",
+                    x11_toolbar.top(),
+                    wayland_toolbar.top()
+                );
+            }
         }
     }
 
@@ -2168,6 +2300,25 @@ mod tests {
         button_enabled
     }
 
+    fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+
     /// 准备页「加入编码队列」异步提交后进入 pending（禁用/防重入），
     /// 结果经 `QueueBatchAddFinished` 报告；缺失结果保留列表并展示共享提示。
     #[test]
@@ -2273,6 +2424,147 @@ mod tests {
         assert_eq!(notice.text, "还没有准备文件，请先添加文件");
         assert_eq!(notice.ttl, crate::state::BATCH_ADD_EMPTY_TIP_TTL);
         assert_eq!(notice.anchor, Some(anchor));
+    }
+
+    /// 准备页顶部五个工具条按钮均有 hover（79/主题 hover）/ pressed（94/主题 pressed）
+    /// 表面反馈；不再被固定 `.fill(surface)` 覆盖。
+    #[test]
+    fn toolbar_buttons_have_hover_and_pressed_feedback() {
+        let buttons = [
+            ("加入编码队列", BTN_ADD_TO_QUEUE_WIDTH),
+            ("添加文件", BTN_ADD_FILES_WIDTH),
+            ("添加文件夹及子目录", BTN_ADD_DIR_WIDTH),
+            ("移除选中", BTN_REMOVE_SELECTED_WIDTH),
+            ("移除全部", BTN_REMOVE_ALL_WIDTH),
+        ];
+        for mut theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            theme.animations = false;
+            for (text, width) in buttons {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, 1.0);
+                let input = |events| egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 400.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut button_rect = egui::Rect::NOTHING;
+                let mut output = ctx.run_ui(input(Vec::new()), |ui| {
+                    button_rect = sized_button(ui, text, width).rect;
+                });
+                output.textures_delta.clear();
+                let has_fill = |output: &egui::FullOutput, fill| {
+                    rect_shapes(output)
+                        .iter()
+                        .any(|shape| shape.rect == button_rect && shape.fill == fill)
+                };
+                assert!(
+                    has_fill(&output, surface(&theme)),
+                    "「{text}」常态表面应为 {:#?}",
+                    surface(&theme)
+                );
+                let center = button_rect.center();
+                let mut output = ctx.run_ui(input(vec![egui::Event::PointerMoved(center)]), |ui| {
+                    let _ = sized_button(ui, text, width);
+                });
+                output.textures_delta.clear();
+                assert!(
+                    has_fill(&output, surface_hover(&theme)),
+                    "「{text}」hover 表面应为 {:#?}",
+                    surface_hover(&theme)
+                );
+                let mut output = ctx.run_ui(
+                    input(vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ui| {
+                        let _ = sized_button(ui, text, width);
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(
+                    has_fill(&output, surface_pressed(&theme)),
+                    "「{text}」pressed 表面应为 {:#?}",
+                    surface_pressed(&theme)
+                );
+            }
+        }
+    }
+
+    /// 复现用户反馈：准备页空列表连续点击「加入编码队列」，通知固定右上角、
+    /// 不覆盖标题栏、多条不重叠（忽略列表锚点）。
+    #[test]
+    fn empty_list_repeated_clicks_stack_top_right_without_titlebar_overlap() {
+        let mut state = batch_state_with_files(Vec::new());
+        state.prepare_list_anchor = Some(egui::Rect::from_min_size(
+            egui::pos2(10.0, 300.0),
+            egui::vec2(600.0, 200.0),
+        ));
+        let bridge = BatchTestBridge::new();
+        for _ in 0..3 {
+            add_to_queue_with(&mut state, Some(&bridge));
+        }
+        assert_eq!(state.notifications.len(), 3, "连续点击应产生三条通知");
+        let mut notifications = std::mem::take(&mut state.notifications);
+        for notice in notifications.iter_mut() {
+            notice.created_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            notice.ttl = std::time::Duration::from_secs(60);
+            notice.fade = std::time::Duration::from_millis(400);
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 960.0));
+        let mut cards = Vec::new();
+        for pass in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = crate::widgets::show_notifications(ui.ctx(), &mut notifications);
+            });
+            if pass == 2 {
+                cards = rect_shapes(&output)
+                    .into_iter()
+                    .filter(|shape| {
+                        shape.blur_width == 0.0
+                            && (shape.rect.width() - crate::widgets::NOTIFICATION_MAX_WIDTH).abs()
+                                < 0.5
+                    })
+                    .map(|shape| shape.rect)
+                    .collect();
+                cards.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            }
+            output.textures_delta.clear();
+        }
+        assert_eq!(cards.len(), 3, "三条连续空列表提示应全部绘制：{cards:?}");
+        for card in &cards {
+            assert!(
+                (card.right() - (screen.right() - 16.0)).abs() <= 0.6,
+                "通知应固定右上角（右边距 16）：{card:?}"
+            );
+            assert!(
+                card.top() >= 42.0 + 8.0 - 0.5,
+                "通知不得覆盖标题栏：{card:?}"
+            );
+        }
+        for pair in cards.windows(2) {
+            assert!(!pair[0].intersects(pair[1]), "多条通知不得重叠：{pair:?}");
+            assert!(
+                pair[1].top() >= pair[0].bottom() + 8.0 - 0.5,
+                "通知之间应保留 8px 间距：{pair:?}"
+            );
+        }
     }
 
     /// 用户反馈 4：新增「按后缀名」排序——大小写不敏感，同后缀保持原有次序（稳定排序）。
@@ -3205,5 +3497,172 @@ mod tests {
             "行点击同帧不得触发背景清选"
         );
         assert_eq!(harness.state.prepared_selected, Some(1));
+    }
+
+    /// 已保存且无修改的预设用预设名入队；未保存（`preset_modified`）或新建
+    /// （无选中名称）用当前面板的 `preset_json` 入队，绝不写预设。
+    #[test]
+    fn prepare_enqueue_uses_preset_name_or_unsaved_preset_json() {
+        use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let preset = PresetV6 {
+            output_container: "mkv".to_owned(),
+            video_encoder_codec: "libsvtav1".to_owned(),
+            ..PresetV6::default()
+        };
+
+        // 1) 已保存预设 + 无修改 → 预设名。
+        let bridge = BatchTestBridge::new();
+        let mut state = batch_state_with_files(vec![prepared("/videos/输入.mp4")]);
+        state.preset = preset.clone();
+        state.selected_preset_name = Some("我的预设".to_owned());
+        state.preset_modified = false;
+        let request_id =
+            enqueue_prepared_paths(&mut state, &bridge, vec!["/videos/输入.mp4".to_owned()])
+                .expect("已保存预设应可入队");
+        assert_ne!(request_id, 0, "UI 必须提供请求编号用于匹配结果");
+        let request = bridge.requests().remove(0);
+        assert_eq!(request.preset_name.as_deref(), Some("我的预设"));
+        assert_eq!(request.origin, QueueBatchOrigin::Prepare);
+        assert!(request.check_missing);
+        assert!(
+            !request.allow_auto_start,
+            "准备页无自动开始控件：默认不自动开始"
+        );
+        let parsed: PresetV6 =
+            serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
+        assert_eq!(parsed, state.preset);
+        let completion = state.complete_batch_add(
+            request_id,
+            QueueBatchOrigin::Prepare,
+            QueueBatchAddOutcome::Added { count: 1 },
+        );
+        assert!(matches!(
+            completion,
+            crate::state::BatchAddCompletion::Notice(_)
+        ));
+
+        // 2) 有未保存修改 → 只用 preset_json（即使有已保存名称）。
+        let bridge = BatchTestBridge::new();
+        let mut state = batch_state_with_files(vec![prepared("/videos/输入.mp4")]);
+        state.preset = preset.clone();
+        state.selected_preset_name = Some("我的预设".to_owned());
+        state.preset_modified = true;
+        enqueue_prepared_paths(&mut state, &bridge, vec!["/videos/输入.mp4".to_owned()])
+            .expect("未保存修改应可入队");
+        let request = bridge.requests().remove(0);
+        assert_eq!(
+            request.preset_name, None,
+            "未保存修改不得用旧预设名覆盖当前编辑"
+        );
+        assert!(!request.allow_auto_start);
+        let parsed: PresetV6 =
+            serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
+        assert_eq!(parsed, state.preset);
+        assert!(state.preset_modified, "入队不得把预设标记为已保存");
+        assert_eq!(state.prepared_files.len(), 1, "结果到达前不得清空准备列表");
+
+        // 3) 新建/未命名（无 selected_preset_name、无修改）→ preset_json。
+        let bridge = BatchTestBridge::new();
+        let mut state = batch_state_with_files(vec![prepared("/videos/输入.mp4")]);
+        state.preset = preset;
+        state.selected_preset_name = None;
+        state.preset_modified = false;
+        enqueue_prepared_paths(&mut state, &bridge, vec!["/videos/输入.mp4".to_owned()])
+            .expect("新建预设应可入队");
+        let request = bridge.requests().remove(0);
+        assert_eq!(request.preset_name, None);
+        assert!(!request.allow_auto_start);
+        let parsed: PresetV6 =
+            serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
+        assert_eq!(parsed, state.preset);
+    }
+
+    /// 批次失败必须显示每一项失败明细（输入 + 原因），且准备列表保留。
+    #[test]
+    fn prepare_batch_outcome_shows_failures() {
+        use crate::events::{NotificationLevel, QueueBatchAddOutcome, QueueBatchOrigin};
+
+        let outcome = QueueBatchAddOutcome::Failed {
+            message:
+                "/media/a.mp4：预设无效；/media/b.mp4：路径不在允许的媒体根内：/media/escape.mp4"
+                    .to_owned(),
+        };
+        let bridge = BatchTestBridge::new();
+        let mut state = batch_state_with_files(vec![prepared("/media/a.mp4")]);
+        let request_id =
+            enqueue_prepared_paths(&mut state, &bridge, vec!["/media/a.mp4".to_owned()])
+                .expect("入队应进入 pending");
+        let completion =
+            state.complete_batch_add(request_id, QueueBatchOrigin::Prepare, outcome.clone());
+        let tip = match completion {
+            crate::state::BatchAddCompletion::Notice(tip) => tip,
+            other => panic!("失败批次应产生通知：{other:?}"),
+        };
+        assert_eq!(tip.level, NotificationLevel::Error);
+        assert!(tip.text.contains("/media/a.mp4：预设无效"), "{}", tip.text);
+        assert!(
+            tip.text
+                .contains("/media/b.mp4：路径不在允许的媒体根内：/media/escape.mp4"),
+            "{}",
+            tip.text
+        );
+        assert_eq!(state.prepared_files.len(), 1, "失败结果必须保留准备列表");
+        assert_eq!(state.page, Page::Prepare);
+    }
+
+    /// 流选择器浮窗在准备页之上打开 FilePicker 时，准备页不得抢先
+    /// 消费并把文件加入准备列表；准备页自己的请求仍正常显示。
+    #[test]
+    fn prepare_does_not_consume_stream_selector_file_picker() {
+        use crate::state::FilePickerOwner;
+
+        let ctx = egui::Context::default();
+        Theme::dark().apply(&ctx, 1.0);
+        let mut state = batch_state_with_files(Vec::new());
+
+        state.set_file_picker(
+            FilePickerOwner::StreamSelector,
+            FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir()),
+        );
+        // 跨页渲染：准备页在本帧先看到共享 file_picker，必须跳过并保留给流选择器。
+        render_file_picker(&mut state, &ctx);
+        assert!(
+            state.has_file_picker(FilePickerOwner::StreamSelector),
+            "准备页不得消费流选择器浮窗的 FilePicker"
+        );
+        assert!(state.file_picker.is_some());
+        assert!(
+            state.prepared_files.is_empty(),
+            "流选择器选择的文件不得进入准备列表"
+        );
+
+        // 流选择器消费自己的请求后，准备页自己的选择器仍能登记并显示。
+        assert!(
+            state
+                .take_file_picker(FilePickerOwner::StreamSelector)
+                .is_some()
+        );
+        open_picker_at(
+            &mut state,
+            FilePickerMode::OpenFiles,
+            FilePicker::default_start_dir(),
+        );
+        assert!(state.has_file_picker(FilePickerOwner::Prepare));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| render_file_picker(&mut state, ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert!(
+            state.has_file_picker(FilePickerOwner::Prepare),
+            "准备页应正常显示自己的 FilePicker"
+        );
     }
 }

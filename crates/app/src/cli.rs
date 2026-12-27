@@ -584,13 +584,23 @@ fn help_text() -> String {
         "  FFMPEGFREEUI_RS_SINGLE_INSTANCE_PORT 单实例回环端口（Windows；1-65535，默认按用户名派生，非法值回退默认）",
     );
     out.push('\n');
-    out.push_str("  FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE  设为任意值禁用单实例（允许多开）");
+    out.push_str(
+        "  FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE  设为任意值禁用单实例（仍受数据目录锁互斥：同一数据目录只能运行一个桌面/Web 实例）",
+    );
     out.push('\n');
     out.push_str(
         "  FFMPEGFREEUI_RS_ATTACH_CONSOLE      设为任意值时 GUI 启动也接回父控制台（Windows，调试用）",
     );
     out.push('\n');
     out
+}
+
+/// 桌面主路径是否应获取数据目录独占锁（v0.11.1）。
+///
+/// 仅 `--screenshot` 跳过：截图/自动化使用独立临时数据目录，不取用户数据目录锁。
+/// `--help`/`--version`/`--self-test` 在 main 中已提前返回，不会走到取锁步骤。
+pub fn should_acquire_data_dir_lock(screenshot_mode: bool) -> bool {
+    !screenshot_mode
 }
 
 /// 打印中文帮助。
@@ -741,6 +751,37 @@ mod tests {
             ]
         );
         assert!(!cli.help);
+    }
+
+    /// v0.11.1：截图模式不取用户数据目录锁；正常桌面启动取锁。
+    /// v0.11.1：禁用单实例不再意味着可随意多开——帮助必须说明同一数据目录仍受数据目录锁互斥。
+    #[test]
+    fn help_no_single_instance_mentions_data_dir_lock() {
+        let help = help_text();
+        let line = help
+            .lines()
+            .find(|line| line.contains("FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE"))
+            .expect("帮助应列出 FFMPEGFREEUI_RS_NO_SINGLE_INSTANCE");
+        assert!(
+            line.contains("数据目录锁"),
+            "禁用单实例的说明应提示同一数据目录仍受数据目录锁互斥：{line}"
+        );
+        assert!(
+            !line.contains("允许多开"),
+            "帮助不得再声称该开关可无条件多开：{line}"
+        );
+    }
+
+    #[test]
+    fn data_dir_lock_skipped_only_for_screenshot_mode() {
+        assert!(
+            !should_acquire_data_dir_lock(true),
+            "截图模式不取数据目录锁"
+        );
+        assert!(
+            should_acquire_data_dir_lock(false),
+            "正常桌面启动应取数据目录锁"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! 本模块只处理 DTO/读写/写入线程；引擎恢复语义（PID 校验、断开归一、旧 pending 清理时机等）
 //! 由引擎集成负责。
 
+use crate::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -20,7 +21,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
@@ -1718,7 +1718,10 @@ fn archive_hex_suffix() -> String {
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0);
     let sequence = ARCHIVE_COUNTER.fetch_add(1, Ordering::Relaxed) as u32;
-    format!("{nanos:016x}{:08x}{sequence:08x}", std::process::id())
+    format!(
+        "{nanos:016x}{:08x}{sequence:08x}",
+        crate::runtime::process_id()
+    )
 }
 
 fn unique_archive_path(path: &Path) -> PathBuf {
@@ -2515,12 +2518,12 @@ impl WriterWorker {
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
 
+    use crate::time::Duration;
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use sha2::{Digest, Sha256};
 
@@ -2546,7 +2549,7 @@ mod tests {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "ffmpegfreeui-rs-j3-{}-{}-{}",
-                std::process::id(),
+                crate::runtime::process_id(),
                 tag,
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));

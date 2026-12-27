@@ -5,6 +5,9 @@
 //! - 说明代价（频繁写盘、SSD 建议、缓存占用/写入量量级）、恢复限制与强警示；
 //! - 选项改变立即持久化并下发引擎 `SetSelfRecovery`（由设置保存链
 //!   `SaveSettings → QueueWiring::reload_settings` 完成）；不提供“稍后重启生效”；
+//! - Web/WASM：`ApplyQueueSelfRecovery` 经 `SettingsBackend::set_self_recovery`
+//!   → `PUT /api/v1/queue/recovery`（`If-Match`）落盘并下发引擎；页面只修改
+//!   内存值并触发保存命令，不写本地 `Settings.json`；
 //! - 页面布局复用 `settings.rs` 的 `flat_group`/`settings_row`/`setting_note`/`settings_combo`
 //!   约定与共享 `widgets::*` 控件，不新建平行设置控件。
 
@@ -13,7 +16,7 @@ use eframe::egui;
 use crate::state::AppState;
 use crate::widgets;
 
-use super::settings::{flat_group, setting_note, settings_combo, settings_row};
+use super::settings::{flat_group, setting_note, settings_combo_anchored, settings_row};
 
 /// 自恢复开关下拉选项（索引 0 = 启用，默认；索引 1 = 禁用）。
 ///
@@ -35,7 +38,8 @@ pub struct QueueRecoveryOutcome {
 /// 选项变化只修改 `state.settings.queue.self_recovery_enabled` 并返回
 /// [`QueueRecoveryOutcome::save_requested`]；实际持久化与服务开关切换由设置页保存链
 /// （`UiCommand::SaveSettings → persist_settings → QueueBridge::reload_settings →
-/// QueueWiring::reload_settings → QueueCommand::SetSelfRecovery`）完成。
+/// QueueWiring::reload_settings → QueueCommand::SetSelfRecovery`）完成；Web 端由
+/// `UiCommand::ApplyQueueSelfRecovery` → `SettingsBackend::set_self_recovery` 完成。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui) -> QueueRecoveryOutcome {
     let mut outcome = QueueRecoveryOutcome::default();
     let theme = state.theme;
@@ -51,9 +55,10 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui) -> QueueRecoveryOutcome {
         let mut enabled = state.settings.queue.self_recovery_enabled;
         let mut changed = false;
         let _ = settings_row(ui, |ui| {
-            changed = settings_combo(
+            changed = settings_combo_anchored(
                 ui,
                 "编码队列自恢复机制",
+                "recovery.toggle",
                 &mut enabled,
                 &QUEUE_RECOVERY_OPTIONS,
                 200.0,

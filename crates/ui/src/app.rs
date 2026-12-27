@@ -17,9 +17,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
-use ffmpegfreeui_rs_core::settings::{
-    DataPaths, NoticeSnoozeSpan, SystemStateWhileRunning, WindowChromeMode,
-};
+use ffmpegfreeui_rs_core::settings::{DataPaths, SystemStateWhileRunning, WindowChromeMode};
 // Linux 后端枚举只在 Linux 上使用（非 Linux 不参与后端探测）。
 #[cfg(target_os = "linux")]
 use ffmpegfreeui_rs_core::settings::LinuxBackend;
@@ -38,7 +36,7 @@ use crate::events::{
 };
 use crate::pages::queue::{QueueFailureUi, QueueTaskState, QueueTaskUi};
 use crate::screenshot::ScreenshotHarness;
-use crate::state::{AppState, NavEntry, PlatformBackend, PreparedFile, SettingsPage};
+use crate::state::{AppState, PlatformBackend, PreparedFile, SettingsPage};
 use crate::ui_layout::{self, WindowLayout};
 use crate::widgets;
 use crate::window_scale::{
@@ -378,44 +376,6 @@ fn persist_settings(state: &mut AppState) -> bool {
     }
 }
 
-/// 把用户点「不再提示」的通知 key 写入设置；返回设置是否有变化。
-///
-/// 持久化由调用方负责([`persist_settings`])，避免在展示路径里重复保存。
-fn apply_suppressed_notices(state: &mut AppState, keys: Vec<String>) -> bool {
-    let mut changed = false;
-    for key in keys {
-        changed |= state.settings.suppress_notice(&key);
-        // 永久免打扰后清理同 key 的定时项，避免设置里留下无意义条目。
-        changed |= state.settings.clear_notice_snooze(&key);
-    }
-    changed
-}
-
-/// 应用报错引导的免打扰选择：今日/本月写定时免打扰，永久写 `suppressed_notices`。
-///
-/// 返回设置是否发生变化（`Close` 恒为 false），由调用方复用 [`persist_settings`] 落盘。
-fn apply_notice_guide_choice(
-    state: &mut AppState,
-    key: &str,
-    choice: events::NoticeSnoozeChoice,
-) -> bool {
-    match choice {
-        events::NoticeSnoozeChoice::Close => false,
-        events::NoticeSnoozeChoice::Today => {
-            state.settings.snooze_notice(key, NoticeSnoozeSpan::Today)
-        }
-        events::NoticeSnoozeChoice::ThisMonth => state
-            .settings
-            .snooze_notice(key, NoticeSnoozeSpan::ThisMonth),
-        events::NoticeSnoozeChoice::Forever => {
-            let suppressed = state.settings.suppress_notice(key);
-            // 永久免打扰后不再保留同一 key 的临时截止时间，避免设置里积累无意义条目。
-            let cleared = state.settings.clear_notice_snooze(key);
-            suppressed || cleared
-        }
-    }
-}
-
 /// 保存设置并在成功后把新设置下发到队列引擎（无需重启）。
 ///
 /// 队列桥以参数注入（`ui::app` 传全局 [`crate::pages::queue::bridge`]），便于单测验证
@@ -663,7 +623,7 @@ fn apply_power_action(action: PowerAction) -> Result<(), String> {
 ///
 /// 说明：UI crate 与 app crate 是「app → ui」单向依赖，UI 无法直接读取 `AppBus::event_receiver`；
 /// 队列状态通过 core-encoder 提供的全局 `QueueBridge`(`ui::pages::queue::bridge`)获取。
-/// 其它 AppEvent（启动参数/PanelPatch 通知）需由 app 侧扩展桥接口后再接入（见 task-25 报告遗留）。
+/// 其它 AppEvent（启动参数/PanelPatch 通知）需由 app 侧扩展桥接口后再接入（遗留项）。
 #[derive(Debug, Default)]
 struct QueueWatcher {
     last_states: std::collections::HashMap<String, crate::pages::queue::QueueTaskState>,
@@ -985,19 +945,6 @@ fn stream_selector_demo_allowed(screenshot_mode: bool, startup_page: Option<&str
         })
 }
 
-/// 一级导航显示文本：编码队列有进行中任务（运行/暂停/断开）时显示 `编码队列 (N)`。
-///
-/// 3FUI `FormMain_v6.vb:142-145`：`编码队列` 选项卡文本按 `获取进行中任务数量` 追加计数
-/// （`Agent 智能体` 选项卡同理；本移植没有 Agent 智能体，故不显示）。。
-#[must_use]
-fn nav_label(page: crate::state::Page, running_or_paused: usize) -> String {
-    if page == crate::state::Page::Queue && running_or_paused > 0 {
-        format!("编码队列 ({running_or_paused})")
-    } else {
-        page.title().to_owned()
-    }
-}
-
 impl FfmpegFreeuiRsApp {
     fn new(
         ctx: egui::Context,
@@ -1298,8 +1245,18 @@ impl FfmpegFreeuiRsApp {
                     };
                     self.state.notify(level, text);
                 }
-                crate::events::AppUiEvent::ShowErrorDialog { title, message } => {
-                    self.state.show_error_dialog(title, message);
+                crate::events::AppUiEvent::ShowErrorDialog {
+                    title,
+                    message,
+                    task_id,
+                } => {
+                    if let Some(task_id) = task_id {
+                        self.state.error_dialog = Some(
+                            crate::events::ErrorDialog::new(title, message).with_task_id(task_id),
+                        );
+                    } else {
+                        self.state.show_error_dialog(title, message);
+                    }
                 }
                 crate::events::AppUiEvent::ShowInfoDialog { title, message } => {
                     self.state.show_message_dialog(title, message);
@@ -1568,15 +1525,10 @@ impl FfmpegFreeuiRsApp {
         let _ = frame;
     }
 
-    /// 应用主题（启动/设置变化/系统主题变化后调用）。
+    /// 应用主题（启动/设置变化/系统主题变化后调用）；实现与 Web 壳共用。
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        let mut theme = crate::theme::Theme::for_mode_ctx(ctx, self.state.settings.ui.theme);
-        // 截图模式关闭动画，保证首帧就是稳定终态（入场动画不污染截图验收）。
-        theme.animations = self.state.settings.ui.animations && self.state.screenshot.is_none();
-        self.state.theme = theme;
-        theme.apply(ctx, self.state.scale);
+        crate::shell::overlays::apply_theme(ctx, &mut self.state);
         self.applied_scale = self.state.scale;
-        ctx.request_repaint();
     }
 
     // ------------------------------------------------------------------
@@ -1626,21 +1578,9 @@ impl FfmpegFreeuiRsApp {
                     },
                 );
 
-                // ---- 右侧：窗口按钮（最小化 / 最大化 / 关闭，各 35×42）----
-                let button_width = CAPTION_BUTTON_WIDTH;
-                let height = rect.height();
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.right() - button_width, rect.top()),
-                    egui::vec2(button_width, height),
-                );
-                let maximize_rect = close_rect.translate(egui::vec2(-button_width, 0.0));
-                let minimize_rect = maximize_rect.translate(egui::vec2(-button_width, 0.0));
-
-                for (kind, button_rect) in [
-                    (WindowButton::Minimize, minimize_rect),
-                    (WindowButton::Maximize, maximize_rect),
-                    (WindowButton::Close, close_rect),
-                ] {
+                // ---- 右侧：窗口按钮（最小化 / 最大化 / 关闭，各 35×42；高亮上下留 5）----
+                let window_buttons = titlebar_button_rects(rect);
+                for (kind, button_rect) in window_buttons {
                     let response = ui.interact(
                         button_rect,
                         egui::Id::unique(("titlebar-button", kind)),
@@ -1671,7 +1611,7 @@ impl FfmpegFreeuiRsApp {
                 // ---- 拖动区域（按钮左侧全部区域）：拖动窗口 / 双击最大化 ----
                 let drag_rect = egui::Rect::from_min_max(
                     rect.left_top(),
-                    egui::pos2(minimize_rect.left() - 4.0, rect.bottom()),
+                    egui::pos2(window_buttons[0].1.left() - 4.0, rect.bottom()),
                 );
                 let drag = ui.interact(
                     drag_rect,
@@ -1709,82 +1649,24 @@ impl FfmpegFreeuiRsApp {
         }
     }
 
-    /// 左侧一级导航：搜索框 + 分组 + 分隔线 + 页面项 + 选中条。
+    /// 左侧一级导航：搜索框 + 分组 + 分隔线 + 页面项 + 选中条（与 Web 壳共用布局）。
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
-        let theme = self.state.theme;
-        let filter = self.state.nav_filter.clone();
         // 编码队列导航项按 3FUI `FormMain_v6.vb:142-145` 追加进行中任务数量。
         let running_or_paused = self.running_or_paused_tasks();
-        egui::Panel::left("ffmpegfreeui-rs-sidebar")
-            .exact_size(theme.sidebar_width)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(sidebar_frame(&theme))
-            .show(ui, |ui| {
-                // 3FUI：搜索框 180×30 @ (10,10)，然后 10px 间距后首项 y=50。
-                ui.spacing_mut().item_spacing.y = 0.0;
-                widgets::search_field(
-                    ui,
-                    "nav-search",
-                    &mut self.state.nav_filter,
-                    "搜索选项卡标题",
-                    180.0,
-                );
-                ui.add_space(10.0);
-                let nav_scroll = egui::ScrollArea::vertical()
-                    .id_salt("ffmpegfreeui-rs-main-nav")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for entry in crate::state::NAV {
-                            match *entry {
-                                NavEntry::Section(text) => widgets::nav_section(ui, text),
-                                NavEntry::Separator => widgets::nav_separator(ui),
-                                NavEntry::Page(page) => {
-                                    let title = nav_label(page, running_or_paused);
-                                    if crate::state::nav_filter_matches(&filter, page.title())
-                                        && widgets::nav_item(ui, &title, page == self.state.page)
-                                            .clicked()
-                                    {
-                                        self.state.navigate(page);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                crate::wheel::record_scroll_target(
-                    ui,
-                    &nav_scroll,
-                    crate::wheel::TargetKind::Rows,
-                    theme.item_height,
-                );
-            });
+        crate::shell::nav::sidebar(
+            ui,
+            &mut self.state,
+            running_or_paused,
+            crate::shell::nav::NATIVE_SIDEBAR_IDS,
+        );
     }
 
-    /// 页面内容区总内边距。
-    ///
-    /// - 起始页 15；
-    /// - 队列 0：工具条/表格自带内边距；
-    /// - 参数面板 / 集成工具 / 软件设置 0：导航贴窗口左缘，内容区由页面内部提供 20px
-    ///   内边距（`preset_panel` / `tools` / `settings` 的 `Frame`）；
-    /// - 其余 20。
-    fn page_content_padding(page: crate::state::Page) -> f32 {
-        match page {
-            crate::state::Page::Start => 15.0,
-            crate::state::Page::Queue
-            | crate::state::Page::ParameterPanel
-            | crate::state::Page::Tools
-            | crate::state::Page::Settings => 0.0,
-            _ => 20.0,
-        }
-    }
-
-    /// 内容区：按当前页面路由渲染。
+    /// 内容区：按当前页面路由渲染（padding/壳体与 Web 壳共用）。
     fn show_content(&mut self, ui: &mut egui::Ui) {
         let theme = self.state.theme;
-        let padding = Self::page_content_padding(self.state.page);
+        let padding = crate::shell::nav::page_content_padding(self.state.page);
         egui::CentralPanel::default()
-            .frame(content_frame(&theme, padding))
+            .frame(crate::shell::nav::content_frame(&theme, padding))
             .show(ui, |ui| {
                 crate::pages::render_page(self.state.page, &mut self.state, ui, &self.cmd_tx);
             });
@@ -1829,40 +1711,17 @@ impl FfmpegFreeuiRsApp {
     /// 浮层：通知、确认模态、拖放提示。
     fn show_overlays(&mut self, ctx: &egui::Context) {
         // 用户点「不再提示」→ 写入设置并静默持久化（失败时才提示错误）。
-        let suppressed_notices = widgets::show_notifications(ctx, &mut self.state.notifications);
-        if apply_suppressed_notices(&mut self.state, suppressed_notices) {
+        if crate::shell::overlays::show_notifications(ctx, &mut self.state) {
             persist_settings(&mut self.state);
         }
 
-        // Critical 错误模态（阻塞式，单「确定」）；文案由 app 事件逐字传入。
-        if let Some(dialog) = self.state.error_dialog.clone()
-            && widgets::show_error_modal(ctx, &dialog).is_some()
-        {
-            self.state.dismiss_error_dialog();
-        }
-
-        // 信息模态（`-test` 的「哔哔」；阻塞式，单「确定」）。
-        if let Some(dialog) = self.state.message_dialog.clone()
-            && widgets::show_message_modal(ctx, &dialog).is_some()
-        {
-            self.state.dismiss_message_dialog();
-        }
-
-        // 报错新手引导（3 个免打扰档 + 关闭）：错误/信息/确认模态优先，避免同时叠加多个模态。
-        if self.state.error_dialog.is_none()
-            && self.state.message_dialog.is_none()
-            && self.state.confirm.is_none()
-            && let Some(guide) = self.state.notice_guide.clone()
-            && let Some(choice) = widgets::show_error_guide_modal(ctx, &guide)
-        {
-            self.state.dismiss_error_guide();
-            if apply_notice_guide_choice(&mut self.state, &guide.key, choice) {
-                persist_settings(&mut self.state);
-            }
+        // Critical 错误模态 / 信息模态 / 报错新手引导（共享实现，Web 壳复用）。
+        if crate::shell::overlays::show_error_dialogs(ctx, &mut self.state) {
+            persist_settings(&mut self.state);
         }
 
         if let Some(dialog) = self.state.confirm.clone() {
-            match widgets::show_confirm_modal(ctx, &dialog) {
+            match crate::shell::overlays::show_confirm(ctx, &dialog) {
                 Some(true) => {
                     self.state.confirm = None;
                     match dialog.action {
@@ -2163,10 +2022,6 @@ impl eframe::App for FfmpegFreeuiRsApp {
         self.show_overlays(&ctx);
         self.show_demo_windows(&ctx);
 
-        // 键盘焦点可见：egui 默认不绘制键盘焦点框，这里在所有浮层之后为当前焦点控件补一个
-        // 2px 强调色焦点环（Foreground 层、不参与交互、不抢焦点）。
-        crate::widgets::paint_keyboard_focus_ring(&ctx, &self.state.theme);
-
         // 窗口尺寸/位置持久化：只写普通、稳定、非过渡帧（变化超过 1px，节流 500ms）。
         if let Some(metrics) = metrics.as_ref() {
             self.persist_window_layout(metrics);
@@ -2190,34 +2045,6 @@ impl eframe::App for FfmpegFreeuiRsApp {
 // ---------------------------------------------------------------------------
 
 /// 一级侧栏壳体：深色为 3FUI 实色 `bg_nav_primary`（#303030，不再透明叠成 #2B2B2B）；
-/// 浅色保留显式半透明面板 token，让既有浅色背景图仍可透出。
-fn sidebar_frame(theme: &crate::theme::Theme) -> egui::Frame {
-    let fill = if theme.is_light() {
-        theme.translucent_panel()
-    } else {
-        theme.bg_nav_primary
-    };
-    egui::Frame::NONE
-        .fill(fill)
-        .inner_margin(egui::Margin::same(10))
-}
-
-/// 页面画布壳体：深色为 3FUI 实色 `bg`（#181818）；浅色保留显式半透明画布 token，
-/// 不遮挡既有浅色背景图。`padding` 为页面内容总边距。
-fn content_frame(theme: &crate::theme::Theme, padding: f32) -> egui::Frame {
-    let margin = if padding <= 0.0 {
-        egui::Margin::ZERO
-    } else {
-        egui::Margin::same(padding as i8)
-    };
-    let fill = if theme.is_light() {
-        theme.bg_translucent
-    } else {
-        theme.bg
-    };
-    egui::Frame::NONE.fill(fill).inner_margin(margin)
-}
-
 /// 标题栏按钮动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TitlebarAction {
@@ -2378,7 +2205,27 @@ fn titlebar_border_color(theme: &crate::theme::Theme, active: bool) -> egui::Col
     }
 }
 
-/// 绘制窗口按钮（3FUI ThisIsYourWindow：35×42、圆角 5、token 底色/符号）。
+/// 标题栏窗口按钮交互矩形（35×42，铺满标题栏高度）。
+///
+/// hover/pressed 高亮在 [`paint_window_button`] 内上下各内缩 [`CAPTION_PADDING`]，
+/// 既保留整高点击区域，又不让高亮贴标题栏上/下边缘。
+fn titlebar_button_rects(rect: egui::Rect) -> [(WindowButton, egui::Rect); 3] {
+    let width = CAPTION_BUTTON_WIDTH;
+    let height = rect.height();
+    let close = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - width, rect.top()),
+        egui::vec2(width, height),
+    );
+    let maximize = close.translate(egui::vec2(-width, 0.0));
+    let minimize = maximize.translate(egui::vec2(-width, 0.0));
+    [
+        (WindowButton::Minimize, minimize),
+        (WindowButton::Maximize, maximize),
+        (WindowButton::Close, close),
+    ]
+}
+
+/// 绘制窗口按钮（3FUI ThisIsYourWindow：35×42 交互区域、圆角 5、token 底色/符号）。
 #[allow(clippy::too_many_arguments)]
 fn paint_window_button(
     ui: &egui::Ui,
@@ -2406,9 +2253,14 @@ fn paint_window_button(
     } else {
         None
     };
+    // 高亮上下各内缩 5px（交互区域仍为整高 42），避免色块贴标题栏上下边缘。
+    let highlight_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.top() + CAPTION_PADDING),
+        egui::pos2(rect.right(), rect.bottom() - CAPTION_PADDING),
+    );
     if let Some(fill) = fill {
         painter.rect_filled(
-            rect,
+            highlight_rect,
             egui::CornerRadius::same(theme.caption_button_radius),
             fill,
         );
@@ -2539,6 +2391,7 @@ fn spawn_capability_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::overlays::{apply_notice_guide_choice, apply_suppressed_notices};
     use crate::state::Page;
     use ffmpegfreeui_rs_core::settings::{Settings, WindowChromeMode};
     use ffmpegfreeui_rs_platform::monitor::{CpuSnapshot, MemSnapshot};
@@ -2594,39 +2447,6 @@ mod tests {
         let color = theme.translucent_titlebar();
         assert_eq!(color, egui::Color32::from_rgb(0x30, 0x30, 0x30));
         assert_eq!(color.a(), 255, "标题栏底色必须不透明");
-    }
-
-    #[test]
-    fn shell_frames_use_solid_dark_tokens_and_keep_light_background_bleed() {
-        let dark = crate::theme::Theme::dark();
-        assert_eq!(
-            sidebar_frame(&dark).fill,
-            egui::Color32::from_rgb(0x30, 0x30, 0x30)
-        );
-        assert_eq!(
-            dark.bg_nav_secondary,
-            egui::Color32::from_rgb(0x24, 0x24, 0x24)
-        );
-        assert_eq!(
-            content_frame(&dark, 0.0).fill,
-            egui::Color32::from_rgb(0x18, 0x18, 0x18)
-        );
-        assert_eq!(sidebar_frame(&dark).fill.a(), 255, "深色一级栏必须实色");
-        assert_eq!(dark.bg_nav_secondary.a(), 255, "深色二级栏必须实色");
-        assert_eq!(content_frame(&dark, 20.0).fill.a(), 255, "深色画布必须实色");
-        assert_eq!(
-            content_frame(&dark, 20.0).inner_margin,
-            egui::Margin::same(20)
-        );
-        assert_eq!(content_frame(&dark, 0.0).inner_margin, egui::Margin::ZERO);
-
-        // 浅色背景图是既有功能：保留显式半透明面板/画布 token 透出，不套用深色实色。
-        let light = crate::theme::Theme::light();
-        assert_eq!(sidebar_frame(&light).fill, light.translucent_panel());
-        assert_eq!(content_frame(&light, 20.0).fill, light.bg_translucent);
-        assert!(sidebar_frame(&light).fill.a() < 255);
-        assert!(content_frame(&light, 20.0).fill.a() < 255);
-        assert_eq!(light.bg_nav_secondary.a(), 255);
     }
 
     #[test]
@@ -3626,19 +3446,6 @@ mod tests {
     }
 
     #[test]
-    fn nav_label_appends_running_queue_count() {
-        // 3FUI `FormMain_v6.vb:142-145` 给「编码队列」选项卡追加进行中任务数量；
-        // Agent 智能体在本移植不存在，因此不显示该计数。
-        assert_eq!(nav_label(Page::Queue, 0), "编码队列");
-        assert_eq!(nav_label(Page::Queue, 3), "编码队列 (3)");
-        assert_eq!(nav_label(Page::Start, 3), "起始页面");
-        // 其它页面标题不追加计数。
-        for page in [Page::Prepare, Page::ParameterPanel, Page::Settings] {
-            assert_eq!(nav_label(page, 9), page.title());
-        }
-    }
-
-    #[test]
     fn window_chrome_env_override_wins_over_setting() {
         assert!(!resolve_window_chrome(
             WindowChromeMode::System,
@@ -4187,34 +3994,6 @@ mod tests {
     }
 
     #[test]
-    fn page_content_padding_matches_u4_skeleton() {
-        // 起始页 15；队列 0；带二级导航的页面 0（导航贴窗口左缘，内容区在页面内部加 20）；
-        // 其余页面 20。
-        assert_eq!(FfmpegFreeuiRsApp::page_content_padding(Page::Start), 15.0);
-        assert_eq!(FfmpegFreeuiRsApp::page_content_padding(Page::Queue), 0.0);
-        for page in [Page::ParameterPanel, Page::Tools, Page::Settings] {
-            assert_eq!(
-                FfmpegFreeuiRsApp::page_content_padding(page),
-                0.0,
-                "{page:?}"
-            );
-        }
-        for page in [
-            Page::Prepare,
-            Page::Probe,
-            Page::Player,
-            Page::Monitor,
-            Page::About,
-        ] {
-            assert_eq!(
-                FfmpegFreeuiRsApp::page_content_padding(page),
-                20.0,
-                "{page:?}"
-            );
-        }
-    }
-
-    #[test]
     fn stream_selector_demo_env_only_allowed_in_screenshot_or_injected_page() {
         // 普通运行（无截图、无 --page 注入）必须忽略 FFMPEGFREEUI_RS_STREAM_SELECTOR_DEMO。
         assert!(!stream_selector_demo_allowed(false, None));
@@ -4323,6 +4102,96 @@ mod tests {
             egui::Color32::from_rgb(0x70, 0x70, 0x70)
         );
         assert_eq!(titlebar_border_color(&light, false), light.window_border);
+    }
+
+    /// 标题栏最小化/最大化/关闭按钮：交互区域 35×42 保留；hover/pressed 高亮使用
+    /// caption/close token，且高亮矩形上下各内缩 5px（不贴标题栏上/下边缘）。
+    #[test]
+    fn titlebar_window_buttons_keep_vertical_inset_and_state_tokens() {
+        let content = egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(1174.0, 42.0));
+        let buttons = titlebar_button_rects(content);
+        for (kind, rect) in buttons {
+            assert!(
+                (rect.width() - 35.0).abs() < 0.01,
+                "{kind:?} 宽应为 35：{rect:?}"
+            );
+            assert!(
+                (rect.height() - 42.0).abs() < 0.01,
+                "{kind:?} 高应为 42：{rect:?}"
+            );
+            assert!((rect.top() - content.top()).abs() < 0.01);
+            assert!((rect.bottom() - content.bottom()).abs() < 0.01);
+        }
+        assert!(buttons[0].1.left() < buttons[1].1.left());
+        assert!(buttons[1].1.left() < buttons[2].1.left());
+        assert!((buttons[2].1.right() - content.right()).abs() < 0.01);
+        assert!(
+            buttons[2].1.left() < buttons[2].1.right(),
+            "关闭按钮应位于最右侧"
+        );
+
+        let ctx = egui::Context::default();
+        for mut theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            for (hovered, pressed) in [(true, false), (false, true)] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1184.0, 661.0),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        for (kind, rect) in buttons {
+                            paint_window_button(
+                                ui, &theme, rect, kind, hovered, pressed, true, false,
+                            );
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+                fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                    match shape {
+                        egui::Shape::Rect(rect) => out.push(rect.clone()),
+                        egui::Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                walk(shape, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut shapes = Vec::new();
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, &mut shapes);
+                }
+                for (kind, rect) in buttons {
+                    let expected = match (kind, hovered, pressed) {
+                        (WindowButton::Close, true, false) => theme.close_button_hover_bg,
+                        (WindowButton::Close, false, true) => theme.danger,
+                        (_, true, false) => theme.caption_button_hover_bg,
+                        (_, false, true) => theme.caption_button_pressed_bg,
+                        _ => unreachable!("测试只覆盖 hover/pressed"),
+                    };
+                    let highlight_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), rect.top() + 5.0),
+                        egui::pos2(rect.right(), rect.bottom() - 5.0),
+                    );
+                    assert!(
+                        shapes.iter().any(|shape| {
+                            shape.rect == highlight_rect
+                                && shape.fill == expected
+                                && shape.blur_width == 0.0
+                        }),
+                        "{kind:?} hover={hovered} pressed={pressed} 高亮色应为 {expected:?} 且在 {highlight_rect:?}（上下各留 5）：{shapes:?}"
+                    );
+                    assert!(highlight_rect.top() >= content.top() + 5.0);
+                    assert!(highlight_rect.bottom() <= content.bottom() - 5.0);
+                }
+            }
+        }
     }
 
     #[test]

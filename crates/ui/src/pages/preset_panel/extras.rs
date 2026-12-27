@@ -245,9 +245,13 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
         // 3FUI Panel1 单行工具条：添加预制项(200) → 删除所选(100) → 全部清空(100)
         // → 导出(70) → 导入(70)；JSON 目标路径是本实现补充的一行（3FUI 直接弹文件对话框）。
         let default_path = state.data.root.join("metadata.json");
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut path = load_string(ui, META_PATH_ID, || default_path.display().to_string());
         let show_id = egui::Id::unique(META_PATH_SHOW_ID);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
+        #[cfg(target_arch = "wasm32")]
+        let show_path = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             wrapped_toolbar_item(ui, 0.0, TABLE_ADD_WIDTH, |ui| {
@@ -291,17 +295,20 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Metadata, "元数据");
             }
-            let toggle_text = if show_path {
-                "收起路径"
-            } else {
-                "JSON 路径…"
-            };
-            let toggle_width = text_button_width(ui, toggle_text);
-            let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
-                widgets::secondary_button(ui, toggle_text)
-            });
-            if toggle.clicked() {
-                show_path = !show_path;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let toggle_text = if show_path {
+                    "收起路径"
+                } else {
+                    "JSON 路径…"
+                };
+                let toggle_width = text_button_width(ui, toggle_text);
+                let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
+                    widgets::secondary_button(ui, toggle_text)
+                });
+                if toggle.clicked() {
+                    show_path = !show_path;
+                }
             }
         });
         ui.data_mut(|data| data.insert_temp(show_id, show_path));
@@ -309,6 +316,7 @@ fn metadata_tab(state: &mut AppState, ui: &mut egui::Ui) {
         if !show_path && crate::layout_probe::is_enabled() {
             hidden_json_path_probe(ui, &mut path, "extras-metadata-json", "元数据");
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if show_path && json_path_row(ui, &mut path, "extras-metadata-json", "元数据") {
             store_string(ui, META_PATH_ID, path);
         }
@@ -439,28 +447,36 @@ fn chapter_tab(state: &mut AppState, ui: &mut egui::Ui) {
                     width,
                     "选择章节文件",
                 );
+                let (filter_name, extensions): (&str, &[&str]) = if state.preset.chapter_source
+                    == ChapterSource::MediaFile
+                {
+                    (
+                        "媒体文件",
+                        &[
+                            "mp4", "mkv", "mov", "m4v", "webm", "mp3", "m4a", "flac", "wav", "ogg",
+                        ],
+                    )
+                } else {
+                    ("FFmetadata 或文本文档", &["txt", "ffmetadata", "metadata"])
+                };
+                let browse_chapter = response.changed && path == CHAPTER_BROWSE;
+                if let Some(paths) = crate::native_picker::pick_paths(
+                    ui.ctx(),
+                    egui::Id::unique("extras-chapter-file"),
+                    crate::native_picker::FallbackPickKind::File,
+                    "选择章节文件",
+                    &[(filter_name, extensions)],
+                    None,
+                    None,
+                    browse_chapter,
+                ) && let Some(picked) = paths.into_iter().next()
+                {
+                    state.preset.chapter_file_path = picked.to_string_lossy().into_owned();
+                    state.preset_modified = true;
+                }
                 if response.changed {
                     if path == CHAPTER_BROWSE {
-                        let (filter_name, extensions): (&str, &[&str]) =
-                            if state.preset.chapter_source == ChapterSource::MediaFile {
-                                (
-                                    "媒体文件",
-                                    &[
-                                        "mp4", "mkv", "mov", "m4v", "webm", "mp3", "m4a", "flac",
-                                        "wav", "ogg",
-                                    ],
-                                )
-                            } else {
-                                ("FFmetadata 或文本文档", &["txt", "ffmetadata", "metadata"])
-                            };
-                        if let Some(picked) = rfd::FileDialog::new()
-                            .set_title("选择章节文件")
-                            .add_filter(filter_name, extensions)
-                            .pick_file()
-                        {
-                            state.preset.chapter_file_path = picked.to_string_lossy().into_owned();
-                            state.preset_modified = true;
-                        }
+                        // 浏览由统一选择器入口处理。
                     } else {
                         state.preset.chapter_file_path = path;
                         state.preset_modified = true;
@@ -1022,9 +1038,13 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
         );
 
         let default_path = state.data.root.join("attachments.json");
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut path = load_string(ui, ATTACH_PATH_ID, || default_path.display().to_string());
         let show_id = egui::Id::unique(ATTACH_PATH_SHOW_ID);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut show_path = ui.data(|data| data.get_temp::<bool>(show_id).unwrap_or(false));
+        #[cfg(target_arch = "wasm32")]
+        let show_path = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             wrapped_toolbar_item(ui, 0.0, TABLE_ADD_WIDTH, |ui| {
@@ -1068,17 +1088,20 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
             if buttons.import.clicked() {
                 import_json(state, Path::new(&path), JsonPurpose::Attachment, "附件");
             }
-            let toggle_text = if show_path {
-                "收起路径"
-            } else {
-                "JSON 路径…"
-            };
-            let toggle_width = text_button_width(ui, toggle_text);
-            let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
-                widgets::secondary_button(ui, toggle_text)
-            });
-            if toggle.clicked() {
-                show_path = !show_path;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let toggle_text = if show_path {
+                    "收起路径"
+                } else {
+                    "JSON 路径…"
+                };
+                let toggle_width = text_button_width(ui, toggle_text);
+                let toggle = wrapped_toolbar_item(ui, TOOLBAR_GAP, toggle_width, |ui| {
+                    widgets::secondary_button(ui, toggle_text)
+                });
+                if toggle.clicked() {
+                    show_path = !show_path;
+                }
             }
         });
         ui.data_mut(|data| data.insert_temp(show_id, show_path));
@@ -1086,6 +1109,7 @@ fn attachment_tab(state: &mut AppState, ui: &mut egui::Ui) {
         if !show_path && crate::layout_probe::is_enabled() {
             hidden_json_path_probe(ui, &mut path, "extras-attachment-json", "附件");
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if show_path && json_path_row(ui, &mut path, "extras-attachment-json", "附件") {
             store_string(ui, ATTACH_PATH_ID, path);
         }
@@ -1266,10 +1290,26 @@ fn json_buttons(ui: &mut egui::Ui) -> JsonButtons {
         widgets::toolbar_button(ui, "全部清空", TABLE_BUTTON_WIDTH)
     });
     let export_width = text_button_width(ui, "导出").max(JSON_BUTTON_WIDTH);
+    #[cfg(target_arch = "wasm32")]
+    let export = wrapped_toolbar_item(ui, TOOLBAR_GAP, export_width, |ui| {
+        ui.add_enabled_ui(false, |ui| {
+            widgets::toolbar_button(ui, "导出", JSON_BUTTON_WIDTH)
+        })
+        .inner
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     let export = wrapped_toolbar_item(ui, TOOLBAR_GAP, export_width, |ui| {
         widgets::toolbar_button(ui, "导出", JSON_BUTTON_WIDTH)
     });
     let import_width = text_button_width(ui, "导入").max(JSON_BUTTON_WIDTH);
+    #[cfg(target_arch = "wasm32")]
+    let import = wrapped_toolbar_item(ui, TOOLBAR_GAP, import_width, |ui| {
+        ui.add_enabled_ui(false, |ui| {
+            widgets::toolbar_button(ui, "导入", JSON_BUTTON_WIDTH)
+        })
+        .inner
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     let import = wrapped_toolbar_item(ui, TOOLBAR_GAP, import_width, |ui| {
         widgets::toolbar_button(ui, "导入", JSON_BUTTON_WIDTH)
     });
@@ -1282,6 +1322,7 @@ fn json_buttons(ui: &mut egui::Ui) -> JsonButtons {
 }
 
 /// JSON 目标路径行（本实现补充：3FUI 用系统文件对话框直接选择，没有常驻路径控件）。
+#[cfg(not(target_arch = "wasm32"))]
 fn json_path_row(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, what: &str) -> bool {
     // 使用 `text_field` + 「选择…」按钮组合（等价 `path_field`）：`path_field` 不接入
     // layout_probe，而元数据子页是 extras 的默认态，需要至少一个可记录控件。
@@ -1300,11 +1341,17 @@ fn json_path_row(ui: &mut egui::Ui, path: &mut String, id_salt: &'static str, wh
         )
         .changed();
         ui.add_space(8.0);
-        if widgets::secondary_button(ui, "选择…").clicked()
-            && let Some(picked) = rfd::FileDialog::new()
-                .set_title(format!("选择{what} JSON 文件"))
-                .add_filter("JSON", &["json"])
-                .save_file()
+        let browse_json = widgets::secondary_button(ui, "选择…").clicked();
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique(("extras-json-path", id_salt)),
+            crate::native_picker::FallbackPickKind::Save,
+            &format!("选择{what} JSON 文件"),
+            &[("JSON", &["json"])],
+            None,
+            None,
+            browse_json,
+        ) && let Some(picked) = paths.into_iter().next()
         {
             *path = picked.to_string_lossy().into_owned();
             changed = true;
@@ -1355,35 +1402,45 @@ fn export_json(state: &mut AppState, path: &Path, purpose: JsonPurpose, what: &s
 
 /// 从文件导入元数据/附件 JSON。
 fn import_json(state: &mut AppState, path: &Path, purpose: JsonPurpose, what: &str) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) => {
-            state.error(format!(
-                "读取{what} JSON 失败（{}）：{error}",
-                path.display()
-            ));
-            return;
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器不能读本机文件；改用 FileSource/BrowserOps 导入。
+        let _ = (path, purpose, what);
+        state.error("无法读取本机文件".to_owned());
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                state.error(format!(
+                    "读取{what} JSON 失败（{}）：{error}",
+                    path.display()
+                ));
+                return;
+            }
+        };
+        match purpose {
+            JsonPurpose::Metadata => match import_metadata_json(&text) {
+                Ok(items) => {
+                    let count = items.len();
+                    state.preset.metadata_items = items;
+                    state.preset_modified = true;
+                    state.info(format!("已导入 {count} 条元数据：{}", path.display()));
+                }
+                Err(error) => state.error(format!("{what} JSON 解析失败：{error}")),
+            },
+            JsonPurpose::Attachment => match import_attachment_json(&text) {
+                Ok(items) => {
+                    let count = items.len();
+                    state.preset.attachment_items = items;
+                    state.preset_modified = true;
+                    state.info(format!("已导入 {count} 条附件：{}", path.display()));
+                }
+                Err(error) => state.error(format!("{what} JSON 解析失败：{error}")),
+            },
         }
-    };
-    match purpose {
-        JsonPurpose::Metadata => match import_metadata_json(&text) {
-            Ok(items) => {
-                let count = items.len();
-                state.preset.metadata_items = items;
-                state.preset_modified = true;
-                state.info(format!("已导入 {count} 条元数据：{}", path.display()));
-            }
-            Err(error) => state.error(format!("{what} JSON 解析失败：{error}")),
-        },
-        JsonPurpose::Attachment => match import_attachment_json(&text) {
-            Ok(items) => {
-                let count = items.len();
-                state.preset.attachment_items = items;
-                state.preset_modified = true;
-                state.info(format!("已导入 {count} 条附件：{}", path.display()));
-            }
-            Err(error) => state.error(format!("{what} JSON 解析失败：{error}")),
-        },
     }
 }
 
@@ -1393,6 +1450,7 @@ fn export_metadata_json(items: &[MetadataItem]) -> Result<String, String> {
 }
 
 /// JSON 文本 → 元数据列表。
+#[cfg(not(target_arch = "wasm32"))]
 fn import_metadata_json(text: &str) -> Result<Vec<MetadataItem>, String> {
     serde_json::from_str(text).map_err(|error| error.to_string())
 }
@@ -1403,61 +1461,77 @@ fn export_attachment_json(items: &[AttachmentItem]) -> Result<String, String> {
 }
 
 /// JSON 文本 → 附件列表。
+#[cfg(not(target_arch = "wasm32"))]
 fn import_attachment_json(text: &str) -> Result<Vec<AttachmentItem>, String> {
     serde_json::from_str(text).map_err(|error| error.to_string())
 }
 
-/// 写文本文件（自动创建父目录）。
+/// 写文本文件（自动创建父目录）；浏览器端不能写本机文件（改浏览器下载）。
 fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
+        let _ = (path, text);
+        Err("无法写入本机文件".to_owned())
     }
-    std::fs::write(path, text).map_err(|error| format!("写入文件失败：{error}"))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
+        }
+        std::fs::write(path, text).map_err(|error| format!("写入文件失败：{error}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 空态提示 / 调试数据
 // ---------------------------------------------------------------------------
 
-/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且三项均为空时填充。
+/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且三项均为空时填充（仅桌面环境变量）。
 fn seed_demo(state: &mut AppState) {
-    if std::env::var_os(DEMO_ENV).is_none() {
-        return;
-    }
-    if !state.preset.metadata_items.is_empty()
-        || !state.preset.attachment_items.is_empty()
-        || !state.preset.chapter_file_path.trim().is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        return;
+        let _ = state;
     }
-    state.preset.metadata_items = vec![
-        MetadataItem {
-            field_name: "title".to_owned(),
-            value: "ffmpegfreeui-rs 示例输出".to_owned(),
-        },
-        MetadataItem {
-            field_name: "artist".to_owned(),
-            value: "ffmpegfreeui-rs".to_owned(),
-        },
-        MetadataItem {
-            field_name: "comment".to_owned(),
-            value: "由 ffmpegfreeui-rs 生成；支持 <InputFileName> 等通配字符串".to_owned(),
-        },
-    ];
-    state.preset.chapter_source = ChapterSource::TextFile;
-    state.preset.chapter_file_path = "章节示例.txt".to_owned();
-    state.preset.attachment_items = vec![
-        AttachmentItem {
-            attachment_type: AttachmentType::Image,
-            file_path: "封面示例.png".to_owned(),
-        },
-        AttachmentItem {
-            attachment_type: AttachmentType::FontFile,
-            file_path: "字体示例.ttf".to_owned(),
-        },
-    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os(DEMO_ENV).is_none() {
+            return;
+        }
+        if !state.preset.metadata_items.is_empty()
+            || !state.preset.attachment_items.is_empty()
+            || !state.preset.chapter_file_path.trim().is_empty()
+        {
+            return;
+        }
+        state.preset.metadata_items = vec![
+            MetadataItem {
+                field_name: "title".to_owned(),
+                value: "ffmpegfreeui-rs 示例输出".to_owned(),
+            },
+            MetadataItem {
+                field_name: "artist".to_owned(),
+                value: "ffmpegfreeui-rs".to_owned(),
+            },
+            MetadataItem {
+                field_name: "comment".to_owned(),
+                value: "由 ffmpegfreeui-rs 生成；支持 <InputFileName> 等通配字符串".to_owned(),
+            },
+        ];
+        state.preset.chapter_source = ChapterSource::TextFile;
+        state.preset.chapter_file_path = "章节示例.txt".to_owned();
+        state.preset.attachment_items = vec![
+            AttachmentItem {
+                attachment_type: AttachmentType::Image,
+                file_path: "封面示例.png".to_owned(),
+            },
+            AttachmentItem {
+                attachment_type: AttachmentType::FontFile,
+                file_path: "字体示例.ttf".to_owned(),
+            },
+        ];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,7 +1542,8 @@ fn load_tab(ui: &egui::Ui) -> ExtrasTab {
     if let Some(tab) = ui.data_mut(|data| data.get_temp::<ExtrasTab>(egui::Id::unique(TAB_ID))) {
         return tab;
     }
-    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
+    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响；仅桌面）。
+    #[cfg(not(target_arch = "wasm32"))]
     if std::env::var_os(DEMO_ENV).is_some()
         && let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB")
     {
@@ -1490,6 +1565,7 @@ fn load_string(ui: &egui::Ui, key: &str, default: impl FnOnce() -> String) -> St
         .unwrap_or_else(default)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn store_string(ui: &egui::Ui, key: &str, value: String) {
     ui.data_mut(|data| data.insert_temp(egui::Id::unique(key), value));
 }

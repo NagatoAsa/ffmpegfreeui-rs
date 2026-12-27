@@ -1,0 +1,10 @@
+[package]
+name = "ffmpegfreeui-rs-platform-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser (wasm32) compile/data shim for the reused egui WebUI"
+
+
+[dependencies]
+ffmpegfreeui-rs-core = { workspace = true }

@@ -10,6 +10,7 @@
 //! 共享组件：按钮/徽标/菜单/滚动目标登记复用 `widgets`、`components::{badge,menu}` 与 `wheel`；
 //! 表格使用与共享表格相同的 `Theme`、`TableColumn`/`ColumnWidth` 与列表壳，支持分组行与双行行高。
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,17 +20,39 @@ use eframe::egui;
 use egui_extras::Column;
 use ffmpegfreeui_rs_core::ffmpeg::{ALL_FFMPEG_FEATURES, FfmpegFeature};
 use ffmpegfreeui_rs_core::settings::FfmpegVersionSettings;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_platform::ffmpeg_versions::identify_custom_dirs;
 use ffmpegfreeui_rs_platform::ffmpeg_versions::{
-    FfmpegVersionEntry, VersionGroup, identify_custom_dirs, normalize_folder_path,
+    FfmpegVersionEntry, VersionGroup, normalize_folder_path,
 };
 
 use crate::components::badge::{StatusTone, status_badge};
 use crate::components::menu::{menu_item, menu_item_checked, menu_separator};
 use crate::events::{FfmpegVersionScanResult, NotificationLevel, UiCommand};
-use crate::native_picker::{NativePickMode, NativePickOutcome, NativePicker};
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::widgets::{self, ColumnWidth, TableColumn};
+
+/// 版本表行高亮卡左右留边：复用共享表格 `row_item_rect` 的内缩口径，避免高亮贴住
+/// 列表壳左右边缘与滚动槽。
+pub(crate) const VERSION_ROW_HIGHLIGHT_SIDE_INSET: f32 = 4.0;
+/// 版本表行高亮卡上下留边：保证圆角完整落在行内，不贴表头/下一行/列表壳边缘。
+pub(crate) const VERSION_ROW_HIGHLIGHT_VERTICAL_INSET: f32 = 3.0;
+
+/// 版本表行高亮卡矩形：左右调用共享 [`widgets::row_item_rect`]（整行内缩到高亮卡），
+/// 再上下内缩，保证 `table_row_radius` 圆角完整、不越出列表壳/表体视口。
+fn version_row_highlight_rect(row_rect: egui::Rect) -> egui::Rect {
+    if !row_rect.is_positive() {
+        return row_rect;
+    }
+    let card = widgets::row_item_rect(row_rect, VERSION_ROW_HIGHLIGHT_SIDE_INSET, row_rect.right());
+    let top = row_rect.top() + VERSION_ROW_HIGHLIGHT_VERTICAL_INSET;
+    let bottom = row_rect.bottom() - VERSION_ROW_HIGHLIGHT_VERTICAL_INSET;
+    egui::Rect::from_min_max(
+        egui::pos2(card.left(), top),
+        egui::pos2(card.right(), bottom),
+    )
+}
 
 /// 版本管理页渲染结果：交给设置页保存链。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +68,8 @@ pub struct FfmpegVersionsOutcome {
 pub struct FfmpegVersionsPageState {
     /// 最近一次扫描结果（扫描中保留旧列表直到新结果到达）。
     pub entries: Vec<FfmpegVersionEntry>,
+    /// Web 端容器内 FFmpeg 目录路径输入（如 `/opt/ffmpeg`；原生不使用）。
+    pub path_input: String,
     /// 当前选中行（规范化目录字符串）。
     pub selected: Option<String>,
     /// 是否正在后台扫描。
@@ -59,8 +84,6 @@ pub struct FfmpegVersionsPageState {
     pub error: Option<String>,
     /// 行拖动源目录（仅自定义组）。
     pub drag_source: Option<String>,
-    /// 「添加新 FFmpeg」系统目录选择器（非阻塞轮询）。
-    pub add_picker: Option<NativePicker>,
     /// 键盘焦点所在条目目录（上一帧）。
     pub kb_focused_entry: Option<String>,
     /// 键盘焦点控件 id（上一帧）。
@@ -158,6 +181,53 @@ impl FfmpegVersionsPageState {
             .find(|entry| dirs_equal(&entry.folder, selected))
     }
 }
+
+/// 校验 Web 端输入的容器内 FFmpeg 目录。
+///
+/// 浏览器只接受容器内的绝对 POSIX 路径（如 `/opt/ffmpeg`）：空白/空串与相对路径
+/// 返回中文错误，不调用本机文件选择器、不探测本机文件系统；末尾多余 `/` 归一化
+/// （根目录保留为 `/`）。
+///
+/// # Errors
+/// 输入为空、非绝对路径或包含控制字符时返回中文提示。
+pub fn validate_container_path_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入容器内的 FFmpeg 目录路径（如 /opt/ffmpeg）".to_owned());
+    }
+    if !trimmed.starts_with('/') {
+        return Err("请输入容器内的绝对路径（如 /opt/ffmpeg）".to_owned());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("目录路径不能包含控制字符".to_owned());
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    Ok(if stripped.is_empty() {
+        "/".to_owned()
+    } else {
+        stripped.to_owned()
+    })
+}
+
+/// e2e 控件锚点（仅 `e2e` feature 构建记录；生产构建为空操作）。
+#[cfg(feature = "e2e")]
+fn record_anchor(name: &str, response: &egui::Response) {
+    crate::e2e::record_control(name, response.rect);
+}
+
+/// e2e 控件锚点（生产构建）。
+#[cfg(not(feature = "e2e"))]
+fn record_anchor(_name: &str, _response: &egui::Response) {}
+
+/// e2e 矩形锚点（用于表格行等以矩形而非单个控件记录的命中区域）。
+#[cfg(feature = "e2e")]
+fn record_rect(name: &str, rect: egui::Rect) {
+    crate::e2e::record_control(name, rect);
+}
+
+/// e2e 矩形锚点（生产构建）。
+#[cfg(not(feature = "e2e"))]
+fn record_rect(_name: &str, _rect: egui::Rect) {}
 
 // ---------------------------------------------------------------------------
 // 路径比较与设置操作辅助
@@ -327,8 +397,8 @@ pub fn render(
     let mut outcome = FfmpegVersionsOutcome::default();
     let theme = state.theme;
 
-    // 1) 非阻塞轮询「添加新 FFmpeg」目录选择器与拖入路径。
-    poll_add_picker(state, &mut outcome, cmd_tx);
+    // 1) 处理拖入路径（「添加新 FFmpeg」目录选择器在工具条后按统一入口逐帧渲染）。
+    #[cfg(not(target_arch = "wasm32"))]
     handle_dropped_paths(state, ui, &mut outcome, cmd_tx);
 
     widgets::page_header(ui, PAGE_TITLE, PAGE_DESCRIPTION);
@@ -348,12 +418,50 @@ pub fn render(
     let selected_has_features = selected_entry.as_ref().is_some_and(|entry| {
         !explicit_features(&state.settings.ffmpeg_versions, &entry.folder).is_empty()
     });
+    #[cfg(not(target_arch = "wasm32"))]
     let mut add_clicked = false;
+    #[cfg(target_arch = "wasm32")]
+    let mut add_clicked = false;
+    #[cfg(target_arch = "wasm32")]
+    let mut scan_clicked = false;
     let mut remove_clicked = false;
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
-        if widgets::primary_button(ui, "添加新 FFmpeg").clicked() {
-            add_clicked = true;
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.label(
+                egui::RichText::new("容器内路径")
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
+            );
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut state.ffmpeg_versions.path_input)
+                    .hint_text("容器内 FFmpeg 目录（如 /opt/ffmpeg）")
+                    .desired_width(260.0)
+                    .frame(widgets::plain_text_edit_frame(
+                        &theme,
+                        egui::Margin::symmetric(10, 5),
+                    )),
+            );
+            record_anchor("ffmpeg.add_dir", &input);
+            if input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                add_clicked = true;
+            }
+            let add_scan = widgets::primary_button(ui, "添加并扫描");
+            record_anchor("ffmpeg.scan", &add_scan);
+            if add_scan.clicked() {
+                add_clicked = true;
+            }
+            let rescan = widgets::secondary_button(ui, "重新扫描");
+            if rescan.clicked() {
+                scan_clicked = true;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if widgets::primary_button(ui, "添加新 FFmpeg").clicked() {
+                add_clicked = true;
+            }
         }
         let remove = ui.add_enabled_ui(selected_custom, |ui| widgets::secondary_button(ui, "移除"));
         let remove_response = if selected_custom {
@@ -363,6 +471,7 @@ pub fn render(
                 .inner
                 .on_disabled_hover_text("只有自定义目录可以移除")
         };
+        record_anchor("ffmpeg.remove", &remove_response);
         if remove_response.clicked() {
             remove_clicked = true;
         }
@@ -376,6 +485,7 @@ pub fn render(
                 .inner
                 .on_disabled_hover_text("选中的目录没有已分配的功能")
         };
+        record_anchor("ffmpeg.reset", &reset_response);
         if reset_response.clicked() {
             reset_clicked = true;
         }
@@ -389,8 +499,40 @@ pub fn render(
         }
     });
 
-    if add_clicked {
-        open_add_picker(state);
+    // 统一选择器入口：桌面默认系统目录对话框；无头/容器或系统对话框不可用时回退内置 picker。
+    // Web 端不调用本机选择器/拖放：改为容器内路径文本输入 + 服务端扫描。
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let add_start_dir = state
+            .ffmpeg_versions
+            .selected
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .or_else(|| Some(state.data.root.clone()));
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique("ffmpeg-versions-add-picker"),
+            crate::native_picker::FallbackPickKind::Folder,
+            "选择包含 ffmpeg、ffprobe 或 ffplay 的文件夹",
+            &[],
+            add_start_dir,
+            None,
+            add_clicked,
+        ) {
+            add_ffmpeg_folders(state, &paths, &mut outcome, cmd_tx);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if scan_clicked && !add_clicked {
+            let generation = state.ffmpeg_versions.start_scan();
+            let _ = cmd_tx.send(UiCommand::ScanFfmpegVersions { generation });
+        }
+        if add_clicked {
+            add_container_dir(state, &mut outcome, cmd_tx);
+        }
     }
     if remove_clicked && let Some(entry) = selected_entry.as_ref() {
         remove_custom_folder(state, &entry.folder, cmd_tx, &mut outcome);
@@ -404,56 +546,20 @@ pub fn render(
         widgets::wrapped_label(ui, error, theme.error, theme.font_small);
     }
 
+    // Web：无挂载/未配置提示（列表/解析表在其后，保持列表在页面上部可操作）。
+    #[cfg(target_arch = "wasm32")]
+    render_web_unavailable_hint(state, ui);
+
     // 4) 分组列表。
     render_list(state, ui, cmd_tx, &mut outcome);
+
+    // Web：8 功能已解析路径表（每功能目录/ffmpeg/ffprobe/不可用）与保存/分配控件。
+    #[cfg(target_arch = "wasm32")]
+    render_web_resolution(state, ui, cmd_tx, &mut outcome);
     outcome
 }
 
-fn open_add_picker(state: &mut AppState) {
-    if state.ffmpeg_versions.add_picker.is_some() {
-        state.info("系统文件选择器已打开，请先完成或取消当前对话框");
-        return;
-    }
-    let start_dir = state
-        .ffmpeg_versions
-        .selected
-        .as_ref()
-        .map(PathBuf::from)
-        .filter(|path| path.is_dir())
-        .or_else(|| std::env::current_dir().ok())
-        .or_else(|| Some(state.data.root.clone()));
-    match NativePicker::open(NativePickMode::Folder, start_dir) {
-        Ok(picker) => state.ffmpeg_versions.add_picker = Some(picker),
-        Err(error) => state.notify(
-            NotificationLevel::Error,
-            format!("添加 FFmpeg 失败。{error}"),
-        ),
-    }
-}
-
-fn poll_add_picker(
-    state: &mut AppState,
-    outcome: &mut FfmpegVersionsOutcome,
-    cmd_tx: &Sender<UiCommand>,
-) {
-    let Some(picker) = state.ffmpeg_versions.add_picker.take() else {
-        return;
-    };
-    match picker.poll() {
-        None => state.ffmpeg_versions.add_picker = Some(picker),
-        Some(NativePickOutcome::Picked(paths)) => {
-            add_ffmpeg_folders(state, &paths, outcome, cmd_tx);
-        }
-        Some(NativePickOutcome::Cancelled) => {}
-        Some(NativePickOutcome::Failed(error)) => {
-            state.notify(
-                NotificationLevel::Error,
-                format!("添加 FFmpeg 失败。{error}"),
-            );
-        }
-    }
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 fn handle_dropped_paths(
     state: &mut AppState,
     ui: &egui::Ui,
@@ -487,6 +593,7 @@ fn handle_dropped_paths(
 }
 
 /// 从目录/文件路径识别并登记自定义 FFmpeg 目录（文件取父目录；目录检查自身与 `bin`）。
+#[cfg(not(target_arch = "wasm32"))]
 fn add_ffmpeg_folders(
     state: &mut AppState,
     paths: &[PathBuf],
@@ -527,12 +634,62 @@ fn add_ffmpeg_folders(
     apply_settings_change(state, cmd_tx, true);
 }
 
+/// Web 端：校验容器内路径、登记到自定义目录并触发保存 + 服务端扫描。
+///
+/// 浏览器不调用本机目录选择器/拖放；目录是否真实存在/包含 ffmpeg 由服务端
+/// `POST /ffmpeg/scan` 与 `PUT /ffmpeg/versions` 校验（无挂载时明确显示不可用）。
+#[cfg(target_arch = "wasm32")]
+fn add_container_dir(
+    state: &mut AppState,
+    outcome: &mut FfmpegVersionsOutcome,
+    cmd_tx: &Sender<UiCommand>,
+) {
+    match validate_container_path_input(&state.ffmpeg_versions.path_input) {
+        Ok(dir) => {
+            let already_registered = state
+                .settings
+                .ffmpeg_versions
+                .custom_dirs
+                .iter()
+                .any(|existing| dirs_equal(existing, &dir));
+            state.settings.ffmpeg_versions.add_custom_dir(&dir);
+            state.ffmpeg_versions.selected = Some(dir.clone());
+            state.ffmpeg_versions.path_input.clear();
+            if already_registered {
+                state.notify(
+                    NotificationLevel::Info,
+                    format!("目录已在自定义列表中：{dir}，正在重新扫描"),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    format!("已添加 FFmpeg 目录：{dir}"),
+                );
+            }
+            outcome.changed = true;
+            outcome.save_requested = true;
+            apply_settings_change(state, cmd_tx, true);
+        }
+        Err(message) => {
+            state.notify(NotificationLevel::Warning, message);
+        }
+    }
+}
+
 /// 应用 `settings.ffmpeg_versions` 到运行时功能表（Primary 变化时重探能力），并按需重新扫描。
 fn apply_settings_change(state: &mut AppState, cmd_tx: &Sender<UiCommand>, rescan: bool) {
-    let primary_changed = state.apply_ffmpeg_version_settings();
-    if primary_changed {
-        let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
+    // 原生：本地重新解析路径表；Primary 变化时重新探测能力。
+    // Web：服务端在保存成功后经 `FfmpegEvent::VersionsSaved` 重解析并请求能力，
+    // 浏览器端不做本地路径解析/本机探测。
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let primary_changed = state.apply_ffmpeg_version_settings();
+        if primary_changed {
+            let _ = cmd_tx.send(UiCommand::RecheckFfmpeg);
+        }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &state;
     if rescan {
         let generation = state.ffmpeg_versions.start_scan();
         let _ = cmd_tx.send(UiCommand::ScanFfmpegVersions { generation });
@@ -757,6 +914,186 @@ fn build_display_rows(entries: &[FfmpegVersionEntry]) -> Vec<DisplayRow> {
     rows
 }
 
+/// Web 端：无挂载/未配置 FFmpeg 的提示与能力不可用原因（置于列表上方，保证可见）。
+#[cfg(target_arch = "wasm32")]
+fn render_web_unavailable_hint(state: &AppState, ui: &mut egui::Ui) {
+    let theme = state.theme;
+    if let Some(hint) = state.ffmpeg_unconfigured_hint() {
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(theme.card)
+            .stroke(egui::Stroke::new(1.0, theme.warning))
+            .corner_radius(egui::CornerRadius::same(theme.radius_dialog))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                widgets::wrapped_label(ui, hint.to_owned(), theme.warning, theme.font_small);
+            });
+        ui.add_space(4.0);
+    }
+    if let Some(error) = &state.capabilities_error {
+        widgets::wrapped_label(
+            ui,
+            format!("能力不可用：{error}"),
+            theme.error,
+            theme.font_small,
+        );
+    }
+}
+
+/// Web 端：8 功能已解析路径表（每功能目录/ffmpeg/ffprobe/不可用标识）+ 容器内保存与
+/// 功能分配控件（全部经 `FfmpegBackend`；原生页面不渲染本区）。
+#[cfg(target_arch = "wasm32")]
+fn render_web_resolution(
+    state: &mut AppState,
+    ui: &mut egui::Ui,
+    cmd_tx: &Sender<UiCommand>,
+    outcome: &mut FfmpegVersionsOutcome,
+) {
+    let theme = state.theme;
+    ui.add_space(8.0);
+    let capability_unavailable = state.capabilities_error.is_some();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("已解析功能与路径")
+                .size(theme.font_body)
+                .strong()
+                .color(theme.text),
+        );
+        let save = widgets::secondary_button(ui, "保存版本设置");
+        record_anchor("ffmpeg.save", &save);
+        if save.clicked() {
+            let _ = cmd_tx.send(UiCommand::SaveSettings);
+        }
+    });
+    widgets::wrapped_label(
+        ui,
+        "在上方列表中选择一个目录后，可在此为各功能分配/取消分配；右键列表行同样可分配。"
+            .to_owned(),
+        theme.text_secondary,
+        theme.font_small,
+    );
+
+    let selected_folder = state
+        .ffmpeg_versions
+        .selected_entry()
+        .map(|entry| entry.folder.clone());
+    let mut toggles: Vec<(FfmpegFeature, Option<String>)> = Vec::new();
+    for feature in ALL_FFMPEG_FEATURES {
+        let assigned = state
+            .settings
+            .ffmpeg_versions
+            .assigned_dir(feature)
+            .map(str::to_owned);
+        let dir_label = state
+            .settings
+            .ffmpeg_versions
+            .assigned_dir_with_fallback(feature)
+            .map_or_else(|| "未分配（回退系统自动查找）".to_owned(), str::to_owned);
+        let paths = state
+            .ffmpeg_feature_paths
+            .as_ref()
+            .map(|table| table.get(feature));
+        let ffmpeg_path = paths
+            .as_ref()
+            .map(|paths| paths.ffmpeg.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ffprobe_path = paths
+            .as_ref()
+            .map(|paths| paths.ffprobe.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let available =
+            (!ffmpeg_path.is_empty() || !ffprobe_path.is_empty()) && !capability_unavailable;
+        let assigned_matches_selected = selected_folder.as_deref().is_some_and(|selected| {
+            assigned
+                .as_deref()
+                .is_some_and(|dir| dirs_equal(dir, selected))
+        });
+        let label =
+            if assigned_matches_selected || (selected_folder.is_none() && assigned.is_some()) {
+                "取消分配"
+            } else {
+                "分配选中目录"
+            };
+        let enabled = assigned_matches_selected || selected_folder.is_some() || assigned.is_some();
+        egui::Frame::NONE
+            .fill(theme.card)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(egui::CornerRadius::same(theme.radius_lg))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(feature.title())
+                            .size(theme.font_body)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    if available {
+                        status_badge(ui, "可用", StatusTone::Success);
+                    } else {
+                        status_badge(ui, "不可用", StatusTone::Danger);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("目录：{dir_label}"))
+                            .size(theme.font_small)
+                            .color(theme.text_secondary),
+                    );
+                    let button = widgets::plain_button_enabled(ui, label, enabled);
+                    record_anchor(&format!("ffmpeg.assign.{}", feature.id()), &button);
+                    let button = if !enabled {
+                        button.on_disabled_hover_text("请先在下方列表中选择或添加一个目录")
+                    } else {
+                        button
+                    };
+                    if button.clicked() {
+                        if assigned_matches_selected {
+                            toggles.push((feature, None));
+                        } else if let Some(selected) = selected_folder.clone() {
+                            toggles.push((feature, Some(selected)));
+                        } else if assigned.is_some() {
+                            toggles.push((feature, None));
+                        }
+                    }
+                });
+                let ffmpeg_text = if ffmpeg_path.is_empty() {
+                    "—".to_owned()
+                } else {
+                    ffmpeg_path.clone()
+                };
+                let ffprobe_text = if ffprobe_path.is_empty() {
+                    "—".to_owned()
+                } else {
+                    ffprobe_path.clone()
+                };
+                widgets::wrapped_label(
+                    ui,
+                    format!("ffmpeg：{ffmpeg_text}    ffprobe：{ffprobe_text}"),
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+                if let Some(assigned) = &assigned {
+                    ui.label(
+                        egui::RichText::new(format!("已分配：{assigned}"))
+                            .size(theme.font_small)
+                            .color(theme.text),
+                    );
+                }
+            });
+        ui.add_space(4.0);
+    }
+    if !toggles.is_empty() {
+        for (feature, target) in toggles {
+            state
+                .settings
+                .ffmpeg_versions
+                .set_feature_dir(feature, target.as_deref());
+        }
+        outcome.changed = true;
+        outcome.save_requested = true;
+        apply_settings_change(state, cmd_tx, false);
+    }
+}
+
 fn render_list(
     state: &mut AppState,
     ui: &mut egui::Ui,
@@ -776,9 +1113,13 @@ fn render_list(
                 );
             });
         } else {
+            #[cfg(target_arch = "wasm32")]
+            let empty_text = "暂无 FFmpeg 版本条目。请在页面顶部输入容器内 FFmpeg 目录（如 /opt/ffmpeg）并点击「添加并扫描」。";
+            #[cfg(not(target_arch = "wasm32"))]
+            let empty_text = "暂无 FFmpeg 版本条目。可点击「添加新 FFmpeg」或把包含 ffmpeg、ffprobe 或 ffplay 的文件夹拖到此处。";
             widgets::wrapped_label(
                 ui,
-                "暂无 FFmpeg 版本条目。可点击「添加新 FFmpeg」或把包含 ffmpeg、ffprobe 或 ffplay 的文件夹拖到此处。".to_owned(),
+                empty_text.to_owned(),
                 theme.text_secondary,
                 theme.font_small,
             );
@@ -917,12 +1258,15 @@ fn render_list(
 
     let _ = widgets::list_shell_frame(&theme).show(ui, |ui| {
         ui.scope(|ui| {
-            ui.style_mut().interaction.selectable_labels = false;
             ui.spacing_mut().item_spacing.y = 0.0;
-            let visuals = ui.visuals_mut();
-            visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
-            visuals.widgets.hovered.weak_bg_fill = egui::Color32::TRANSPARENT;
-            visuals.selection.bg_fill = egui::Color32::TRANSPARENT;
+            crate::table_layout::TableVisuals {
+                selectable_labels: Some(false),
+                hover_bg: Some(egui::Color32::TRANSPARENT),
+                hover_weak_bg: Some(egui::Color32::TRANSPARENT),
+                row_selected_bg: Some(egui::Color32::TRANSPARENT),
+                ..Default::default()
+            }
+            .apply(ui);
 
             let mut builder = egui_extras::TableBuilder::new(ui)
                 .id_salt("settings-ffmpeg-versions-table")
@@ -959,6 +1303,14 @@ fn render_list(
             });
             let body_output = table.body(|mut body| {
                 let body_viewport = body.max_rect();
+                #[cfg(test)]
+                if crate::layout_probe::is_enabled() {
+                    crate::layout_probe::record_bounds(
+                        "version_table_body",
+                        || "版本表表体".to_owned(),
+                        body_viewport,
+                    );
+                }
                 let row_painter = body
                     .ui_mut()
                     .painter()
@@ -992,7 +1344,9 @@ fn render_list(
                         DisplayRow::Entry(entry_index) => {
                             let entry = &entries[entry_index];
                             let slot = row_painter.add(egui::Shape::Noop);
+                            let mut row_cells = egui::Rect::NOTHING;
                             row.col(|ui| {
+                                row_cells = row_cells.union(ui.max_rect());
                                 ui.add_space(widgets::DYN_TABLE_CELL_PADDING_LEFT);
                                 let available = (ui.available_width() - 4.0).max(0.0);
                                 let version_color = if entry.available {
@@ -1029,6 +1383,7 @@ fn render_list(
                                 });
                             });
                             row.col(|ui| {
+                                row_cells = row_cells.union(ui.max_rect());
                                 ui.add_space(widgets::DYN_TABLE_CELL_PADDING_LEFT);
                                 let available = (ui.available_width() - 4.0).max(0.0);
                                 let names: Vec<&str> = entry
@@ -1058,6 +1413,7 @@ fn render_list(
                                 .on_hover_text(text);
                             });
                             row.col(|ui| {
+                                row_cells = row_cells.union(ui.max_rect());
                                 ui.add_space(widgets::DYN_TABLE_CELL_PADDING_LEFT);
                                 if entry.shared {
                                     status_badge(ui, "共享 (Shared)", StatusTone::Warning);
@@ -1066,6 +1422,7 @@ fn render_list(
                                 }
                             });
                             row.col(|ui| {
+                                row_cells = row_cells.union(ui.max_rect());
                                 ui.add_space(widgets::DYN_TABLE_CELL_PADDING_LEFT);
                                 let available = (ui.available_width() - 4.0).max(0.0);
                                 let (text, weak) = used_features_text(&settings, &entry.folder);
@@ -1088,10 +1445,33 @@ fn render_list(
                             });
 
                             let response = row.response();
-                            let row_rect = response.rect;
+                            // 用四列单元格矩形并集作为整行矩形（与共享表格 `DynTableRow`
+                            // 同口径）；`row.response().rect` 可能含表格空白/滚动槽而越出表体。
+                            let row_rect = if row_cells.is_positive() {
+                                row_cells
+                            } else {
+                                response.rect
+                            };
+                            record_rect(&format!("ffmpeg.entry.{}", entry.folder), row_rect);
                             let is_selected = selected
                                 .as_deref()
                                 .is_some_and(|selected| dirs_equal(selected, &entry.folder));
+                            let highlight_rect = version_row_highlight_rect(row_rect);
+                            #[cfg(test)]
+                            if crate::layout_probe::is_enabled() {
+                                crate::layout_probe::record_bounds(
+                                    "version_row",
+                                    || entry.folder.clone(),
+                                    row_rect,
+                                );
+                                if is_selected || response.hovered() {
+                                    crate::layout_probe::record_bounds(
+                                        "version_row_highlight",
+                                        || entry.folder.clone(),
+                                        highlight_rect,
+                                    );
+                                }
+                            }
                             if is_selected || response.hovered() {
                                 let fill = if is_selected {
                                     theme.list_surface_row_selected
@@ -1101,7 +1481,7 @@ fn render_list(
                                 row_painter.set(
                                     slot,
                                     egui::Shape::rect_filled(
-                                        row_rect,
+                                        highlight_rect,
                                         egui::CornerRadius::same(theme.table_row_radius),
                                         fill,
                                     ),

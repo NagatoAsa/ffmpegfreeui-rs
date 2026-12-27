@@ -9,11 +9,11 @@
 //! 所有持久化均为 UTF-8 无 BOM JSON，写入使用「临时文件 + rename」原子替换。
 //! 支持设置校验（`validate_and_fix`）、自定义编码器兼容解析与 3FUI Settings 导入。
 
+use crate::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -1520,7 +1520,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ffmpegfreeui-rs-temp".to_owned());
-    let temp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}", crate::runtime::process_id()));
 
     let result = (|| {
         let mut file = std::fs::File::create(&temp_path)?;
@@ -1558,7 +1558,7 @@ mod tests {
     #![allow(clippy::field_reassign_with_default)] // 测试里逐个设置字段更直观
 
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1567,7 +1567,7 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-{tag}-{}-{nanos}",
-            std::process::id()
+            crate::runtime::process_id()
         ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
         dir
@@ -1866,7 +1866,7 @@ mod tests {
 
     #[test]
     fn legacy_override_args_transfer_key_is_tolerated_but_ignored() {
-        // task-52：删除「覆盖参数传递」功能后，旧 Settings.json 里的
+        // 删除「覆盖参数传递」功能后，旧 Settings.json 里的
         // `behavior.override_args_transfer` 必须被容忍忽略（不报错、不丢其它配置），
         // 重新保存时该键不再写出。
         let legacy = r#"{

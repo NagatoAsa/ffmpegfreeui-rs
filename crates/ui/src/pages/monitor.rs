@@ -18,19 +18,22 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+#[cfg(target_arch = "wasm32")]
+use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 use ffmpegfreeui_rs_platform::gpu::{EngineKind, EngineUsage};
 use ffmpegfreeui_rs_platform::monitor::{
-    CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, SystemSample, detect_cpu_groups,
-    detect_gpus,
+    CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, SystemSample,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_platform::monitor::{detect_cpu_groups, detect_gpus};
 
 use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::theme;
+use crate::time::{Duration, Instant};
 use crate::widgets;
 
 /// 历史采样点上限（CPU/每核/内存各一份）。
@@ -43,6 +46,20 @@ const GPU_SOURCE_WATER: &str = "选择显卡数据来源";
 const CPU_GROUP_ALL: &str = "全部核心";
 /// 本项目内置 GPU 数据源名称。
 const GPU_SOURCE_BUILTIN: &str = "内置监控";
+/// 尚无采样时的等待提示（原生来自后台监控线程；浏览器来自服务采样）。
+#[cfg(not(target_arch = "wasm32"))]
+const WAITING_SAMPLE_TEXT: &str = "等待后台系统采样…（后台监控线程每 1 秒采样一次）";
+/// 浏览器端没有本地监控线程：使用中性等待提示（不出现 Web 专属说明）。
+#[cfg(target_arch = "wasm32")]
+const WAITING_SAMPLE_TEXT: &str = "等待系统采样…（每 1 秒采样一次）";
+/// 长时间无数据时的说明（原生保留 `/proc` 提示）。
+#[cfg(not(target_arch = "wasm32"))]
+const EMPTY_MONITOR_HINT: &str =
+    "性能监控页依赖后台监控线程的第一次采样；若长时间无数据，请检查 /proc 是否可读。";
+/// 浏览器端无本地 `/proc`：使用中性说明。
+#[cfg(target_arch = "wasm32")]
+const EMPTY_MONITOR_HINT: &str =
+    "性能监控页依赖系统采样；若长时间无数据，请检查监控数据源是否可用。";
 /// 内置 GPU 数据源说明（Windows 原生 / Linux 旧路径）。
 const GPU_SOURCE_BUILTIN_TOOLTIP: &str = "内置监控：Windows（DXGI+PDH，NVIDIA 温度/功耗走 NVML）；Linux（NVIDIA NVML .so / AMD sysfs / Intel i915+xe fdinfo+rc6，无子进程）";
 /// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
@@ -78,6 +95,10 @@ struct MonitorPageState {
     /// 仅旧平台/兼容后端使用；Windows/Linux 原生适配器走 Native 分支，直接从
     /// 后台 `SystemSample.gpus/gpu_engines` 读取，UI 线程不再采样。
     manual_gpu: Option<(usize, Instant, GpuSnapshot)>,
+    /// 是否暂停刷新（浏览器页面按钮；原生恒为 false）。
+    paused: bool,
+    /// 暂停时冻结显示的样本（恢复后丢弃）。
+    paused_sample: Option<SystemSample>,
 }
 
 /// 内存历史点（字节）。
@@ -133,6 +154,59 @@ impl MonitorPageState {
         }
     }
 
+    /// 暂停/恢复刷新：暂停时冻结当前显示的样本并停止摄入/轮询，恢复后丢弃冻结样本。
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn toggle_pause(&mut self, current: Option<&SystemSample>) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.paused_sample = current.cloned();
+        } else {
+            self.paused_sample = None;
+        }
+    }
+
+    /// 当前应显示的样本：暂停时使用冻结样本，否则使用实时样本。
+    fn visible_sample(&self, live: Option<&SystemSample>) -> Option<SystemSample> {
+        if self.paused {
+            self.paused_sample.clone()
+        } else {
+            live.cloned()
+        }
+    }
+
+    /// 浏览器端：由服务端样本重建显卡下拉设备列表（全部标记为 Native，直接读取
+    /// 样本快照，不在 UI 线程调用本机采样）。
+    #[cfg(target_arch = "wasm32")]
+    fn sync_wasm_gpu_devices(&mut self, sample: &SystemSample) {
+        let devices: Vec<GpuDevice> = sample
+            .gpus
+            .iter()
+            .enumerate()
+            .map(|(index, snapshot)| match snapshot {
+                GpuSnapshot::Nvidia { name, .. } => {
+                    GpuDevice::native(index, name.clone(), GpuVendor::Nvidia)
+                }
+                GpuSnapshot::Amd { name, .. } => {
+                    GpuDevice::native(index, name.clone(), GpuVendor::Amd)
+                }
+                GpuSnapshot::Intel { name, .. } => {
+                    GpuDevice::native(index, name.clone(), GpuVendor::Intel)
+                }
+                GpuSnapshot::Unavailable => {
+                    GpuDevice::new(format!("GPU {index}"), GpuBackend::Unavailable)
+                }
+            })
+            .collect();
+        if self.gpu_devices != devices {
+            self.gpu_devices = devices;
+            self.gpu_selected = if self.gpu_devices.is_empty() {
+                0
+            } else {
+                self.gpu_selected.min(self.gpu_devices.len() - 1)
+            };
+        }
+    }
+
     /// 按节流间隔重新探测 CPU 组/GPU 列表；首次探测时按 3FUI 选中第一个 CPU 组。
     fn refresh_sources_if_due(&mut self) {
         let due = self
@@ -142,23 +216,37 @@ impl MonitorPageState {
             return;
         }
         let first_scan = self.last_source_scan.is_none();
-        let cpu_groups = detect_cpu_groups();
-        let gpu_devices = detect_gpus();
-        if first_scan {
-            // 3FUI `CpuMonitor1_SamplerReady`：Items = 全部核心 + 各组，SelectedIndex = 1。
-            self.cpu_group_selected = usize::from(!cpu_groups.is_empty());
-            self.gpu_source_selected = 0;
-            self.gpu_selected = 0;
-        } else {
-            self.cpu_group_selected = self.cpu_group_selected.min(cpu_groups.len());
-            self.gpu_selected = if gpu_devices.is_empty() {
-                0
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cpu_groups = detect_cpu_groups();
+            let gpu_devices = detect_gpus();
+            if first_scan {
+                // 3FUI `CpuMonitor1_SamplerReady`：Items = 全部核心 + 各组，SelectedIndex = 1。
+                self.cpu_group_selected = usize::from(!cpu_groups.is_empty());
+                self.gpu_source_selected = 0;
+                self.gpu_selected = 0;
             } else {
-                self.gpu_selected.min(gpu_devices.len() - 1)
-            };
+                self.cpu_group_selected = self.cpu_group_selected.min(cpu_groups.len());
+                self.gpu_selected = if gpu_devices.is_empty() {
+                    0
+                } else {
+                    self.gpu_selected.min(gpu_devices.len() - 1)
+                };
+            }
+            self.cpu_groups = cpu_groups;
+            self.gpu_devices = gpu_devices;
         }
-        self.cpu_groups = cpu_groups;
-        self.gpu_devices = gpu_devices;
+        #[cfg(target_arch = "wasm32")]
+        {
+            // 浏览器不能探测本机 CPU 组/GPU：CPU 组只保留「全部核心」；GPU 列表由
+            // 服务端样本同步（`sync_wasm_gpu_devices`）。
+            if first_scan {
+                self.cpu_group_selected = 0;
+                self.gpu_source_selected = 0;
+                self.gpu_selected = 0;
+            }
+            self.cpu_groups.clear();
+        }
         self.last_source_scan = Some(Instant::now());
     }
 
@@ -380,32 +468,91 @@ fn page_state() -> MutexGuard<'static, MonitorPageState> {
     }
 }
 
-/// 页面入口：渲染性能监控页。
-/// 3FUI 平铺分组（无卡片边框，内容直接铺在页面 20 padding 上）。
-fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    add_contents(ui);
-    ui.add_space(8.0);
+/// 重置监控页状态（会话结束/登出时清空历史、暂停与设备缓存）。
+pub fn reset() {
+    let mut page = page_state();
+    *page = MonitorPageState::default();
 }
+
+/// 监控刷新是否被用户暂停（壳据此计算 `set_active` 轮询开关）。
+#[must_use]
+pub fn is_paused() -> bool {
+    page_state().paused
+}
+
+use crate::components::settings::flat_group;
 
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let mut page = page_state();
     page.refresh_sources_if_due();
-    if let Some(sample) = state.sample.as_ref() {
+    // 浏览器端经 `MonitorBackend` 1s 节流轮询服务端 /monitor；暂停时既不请求也不同步新样本。
+    #[cfg(target_arch = "wasm32")]
+    if !page.paused
+        && let Some(backend) = crate::remote::monitor::monitor_backend()
+    {
+        backend.request_sample();
+        if let Some(sample) = backend.latest_sample() {
+            state.sample = Some(sample);
+        }
+    }
+    if !page.paused
+        && let Some(sample) = state.sample.as_ref()
+    {
         page.ingest(sample);
     }
-    let sample = state.sample.clone();
+    let live_sample = state.sample.clone();
+    let sample = page.visible_sample(live_sample.as_ref());
+    #[cfg(target_arch = "wasm32")]
+    if let Some(sample) = sample.as_ref() {
+        page.sync_wasm_gpu_devices(sample);
+    }
     let effective_gpu = sample.as_ref().map(|sample| page.effective_gpu(sample));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(500));
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
     let mem_history: Vec<MemPoint> = page.mem_history.iter().copied().collect();
     let page = &mut *page;
     let theme = theme::current(ui.ctx());
+    #[cfg(target_arch = "wasm32")]
+    let monitor_error = state.monitor_error.clone();
 
     widgets::page_scroll(ui, "monitor-page", |ui| {
         // 3FUI 913×632 内容区：页内再留右侧 20px（避免右侧图表压到窗口右缘被裁），
         // 内容宽不足 900 时降级为纵向堆叠滚动（见两栏分支）。
         let content_width = (ui.available_width() - 20.0).max(200.0);
         ui.set_max_width(content_width);
+        // 浏览器端：暂停/恢复刷新（中性标签，不显示 Web 专属说明）；原生不显示该控件。
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut toggle = false;
+            ui.horizontal_wrapped(|ui| {
+                let label = if page.paused { "恢复" } else { "暂停" };
+                let response = widgets::plain_button(ui, label);
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(
+                    if page.paused {
+                        "monitor.resume"
+                    } else {
+                        "monitor.pause"
+                    },
+                    response.rect,
+                );
+                if response.clicked() {
+                    toggle = true;
+                }
+            });
+            if toggle {
+                let current = sample.clone();
+                page.toggle_pause(current.as_ref());
+            }
+            if let Some(error) = monitor_error.as_deref() {
+                widgets::wrapped_label(
+                    ui,
+                    &format!("监控采样失败：{error}"),
+                    theme.warning,
+                    theme.font_small,
+                );
+            }
+            ui.add_space(6.0);
+        }
         // ---- 概览状态条 ----
         match sample.as_ref() {
             Some(sample) => {
@@ -451,7 +598,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             None => {
                 widgets::wrapped_label(
                     ui,
-                    "等待后台系统采样…（后台监控线程每 1 秒采样一次）",
+                    WAITING_SAMPLE_TEXT,
                     theme.text_secondary,
                     theme.font_small,
                 );
@@ -464,7 +611,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 widgets::section_title(ui, "暂无可显示数据");
                 widgets::wrapped_label(
                     ui,
-                    "性能监控页依赖后台监控线程的第一次采样；若长时间无数据，请检查 /proc 是否可读。",
+                    EMPTY_MONITOR_HINT,
                     theme.text_secondary,
                     theme.font_body,
                 );
@@ -781,7 +928,7 @@ fn gpu_card(
         ui.add_space(6.0);
         let Some(vitals) = GpuVitals::from_snapshot(gpu) else {
             // 不可用：保留原有降级说明（Intel 再补充 i915/xe 降级文案）。
-            widgets::wrapped_label(
+            let _unavailable = widgets::wrapped_label(
                 ui,
                 "不可用：未检测到可读取的 GPU 数据源（Windows：DXGI+PDH；\
                  Linux：NVIDIA NVML .so、amdgpu sysfs 或 i915/xe fdinfo/rc6，均无需子进程）。\
@@ -789,6 +936,8 @@ fn gpu_card(
                 theme.text_secondary,
                 theme.font_small,
             );
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("monitor.gpu_unavailable", _unavailable.rect);
             if selected_intel_device(page).is_some() {
                 ui.add_space(4.0);
                 widgets::wrapped_label(
@@ -2063,6 +2212,33 @@ mod tests {
         state.ingest(&sample(8, 10.0));
         assert_eq!(state.core_history.len(), 8);
         assert_eq!(state.core_history[2].len(), 1);
+    }
+
+    #[test]
+    fn pause_freezes_displayed_sample_and_resume_follows_live_sample() {
+        let first = sample(4, 10.0);
+        let second = sample(4, 20.0);
+        let mut page = MonitorPageState::default();
+        assert_eq!(page.visible_sample(Some(&first)), Some(first.clone()));
+
+        page.toggle_pause(Some(&first));
+        assert!(page.paused);
+        assert_eq!(
+            page.visible_sample(Some(&second)),
+            Some(first.clone()),
+            "暂停后显示冻结样本，不跟随实时采样"
+        );
+
+        page.toggle_pause(Some(&second));
+        assert!(!page.paused);
+        assert!(page.paused_sample.is_none());
+        assert_eq!(
+            page.visible_sample(Some(&second)),
+            Some(second),
+            "恢复后跟随最新实时采样"
+        );
+        // 暂停期间不摄入历史（render 在暂停时跳过 ingest）。
+        assert_eq!(page.sample_count, 0);
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub fn show(ui: &mut egui::Ui, preset: &mut PresetV6) {
         set_enabled(preset, enabled);
     }
     ui.add_enabled_ui(enabled, |ui| {
-        group_block(ui, "目标帧率", "然后就不要在其他地方设置帧率了");
+        group_block(ui, "目标帧率", crate::components::notice::FRAME_RATE_HINT);
         let response = editable_option(
             ui,
             "dialog-fruc-target-fps",

@@ -1,6 +1,6 @@
 //! 队列调度引擎：单所有者线程 + 跨 beam-channel 命令/事件。
 //!
-//! 设计要点（§2/§6/§7/§9）：
+//! 设计要点：
 //! - 单所有者事件循环：独立线程独占 `Vec<Task>` 与运行中子进程，外部只通过
 //!   [`QueueCommand`] 发命令、通过 [`QueueEvent`] 收事件(`crossbeam-channel`)，无锁竞争；
 //! - 并发上限 = `clamp（设置 + 1, 1, 10）`（3FUI 公式，见 [`concurrency_limit`]）；自动调度只处理
@@ -47,12 +47,12 @@
 //!
 //! 单测/集成测试用真实 `sh -c` 子进程实现端口（见 `crates/core/tests/common/`）。
 
+use crate::time::{Duration, Instant, SystemTime};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ use crate::ffmpeg::{FeaturePrograms, FeatureProgramsTable, FfmpegFeature};
 use crate::preset::{CommandStage, OutputFileParamUsage, PresetV6};
 use crate::queue::diagnostics::truncate_key_log;
 use crate::queue::log::{LatestProgress, LogBuffer, LogCategory, LogEntry};
+use crate::queue::output_roots::{OUTPUT_OUT_OF_ROOT_MESSAGE, OutputRootError, OutputRoots};
 use crate::queue::output_safety::{
     cleanup_candidate_for_stage, other_task_uses_output, output_compare_key,
 };
@@ -428,7 +429,7 @@ pub struct RestoredProcess {
     pub saved_output_kb: u64,
 }
 
-/// [`RestoredProcess`] 的别名（对外文档/任务书用名，同一类型）。
+/// [`RestoredProcess`] 的别名（对外文档用名，同一类型）。
 pub type SavedProcessIdentity = RestoredProcess;
 
 // ---------------------------------------------------------------------------
@@ -1265,6 +1266,12 @@ pub struct EngineConfig {
     pub planner: Arc<dyn PlanProvider>,
     /// 数据目录（`QueueTasks.json` 队列持久化文件、旧未处理任务缓存等）。
     pub data: DataPaths,
+    /// 允许写入的输出根（原始路径列表；引擎启动时构造 [`OutputRoots`] 规范化校验）。
+    ///
+    /// `None` = 不限制输出位置（桌面默认，完全沿用既有行为）；`Some` = 任务创建/恢复/
+    /// 自动开始/启动前校验最终输出必须位于这些根内；根配置无效时 fail-closed（所有输出拒绝
+    /// 并记录错误）。桌面不设置，Web 传入媒体根。
+    pub output_roots: Option<Vec<PathBuf>>,
     /// 8 个功能各自解析出的 ffmpeg/ffprobe 路径表（任务开始时按任务功能取一次快照）。
     pub feature_programs: FeatureProgramsTable,
     /// 事件循环 tick。
@@ -1325,6 +1332,7 @@ impl EngineConfig {
             runner,
             planner,
             data,
+            output_roots: None,
             feature_programs: FeatureProgramsTable::all_same("ffmpeg", "ffprobe"),
             tick: Duration::from_millis(50),
             concurrency_setting: 0,
@@ -1350,6 +1358,14 @@ impl EngineConfig {
     /// 设置分段后台 IO 端口（测试注入可阻塞/可取消假实现；生产默认线程 + channel）。
     pub fn with_segment_io(mut self, io: Arc<dyn crate::queue::segment::SegmentIo>) -> Self {
         self.segment_io = io;
+        self
+    }
+
+    /// 设置允许写入的输出根（传入原始根目录；引擎启动时规范化为 [`OutputRoots`]）。
+    ///
+    /// 只能由 Web 运行时按媒体根设置；桌面保持默认 `None`（行为不变）。
+    pub fn with_output_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.output_roots = Some(roots);
         self
     }
 
@@ -1554,8 +1570,8 @@ fn segment_io_ready(runtime: &RunningTask) -> Option<SegmentIoReady> {
 }
 
 /// 当前时间（Unix 纪元起纳秒；系统时间异常回退 0）。
-fn unix_time_ns(time: std::time::SystemTime) -> i128 {
-    time.duration_since(std::time::UNIX_EPOCH)
+fn unix_time_ns(time: crate::time::SystemTime) -> i128 {
+    time.duration_since(crate::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as i128)
         .unwrap_or(0)
 }
@@ -1664,9 +1680,21 @@ fn spawn_engine_writer(
     }
 }
 
+/// 输出根强制状态（`EngineState::new` 时由 `EngineConfig::output_roots` 编译一次）。
+enum OutputRootPolicy {
+    /// 未配置（桌面）：完全沿用既有行为，不触碰文件系统。
+    Unrestricted,
+    /// 已配置且有效：所有最终输出必须位于规范根内。
+    Enforced(OutputRoots),
+    /// 已配置但无效：fail-closed，所有输出拒绝并记录配置错误。
+    Invalid(OutputRootError),
+}
+
 struct EngineState {
     config: EngineConfig,
     event_tx: Sender<QueueEvent>,
+    /// 输出根强制（`None` 配置 → `Unrestricted`，行为与既有完全一致）。
+    output_roots: OutputRootPolicy,
     tasks: Vec<Task>,
     running: HashMap<TaskId, RunningTask>,
     auto_start_enabled: bool,
@@ -1798,6 +1826,20 @@ impl EngineState {
         let auto_start_enabled = config.auto_start;
         let self_recovery_enabled = config.self_recovery_enabled;
         let disconnect_poll_initial_delay = config.disconnect_poll_initial_delay;
+        let output_roots = match config.output_roots.as_ref() {
+            None => OutputRootPolicy::Unrestricted,
+            Some(roots) => match OutputRoots::new(roots.iter().cloned()) {
+                Ok(roots) => OutputRootPolicy::Enforced(roots),
+                Err(error) => {
+                    // 输出根配置无效：fail-closed（所有输出拒绝），并把配置错误记录到 stderr
+                    // 与后续每个被拒绝任务的系统日志。
+                    eprintln!(
+                        "[ffmpegfreeui-rs][警告] 输出根配置无效（所有输出将被拒绝）：{error}"
+                    );
+                    OutputRootPolicy::Invalid(error)
+                }
+            },
+        };
         // 默认 writer（无 v3 文件/测试直接构造 EngineState 用）；`startup` 成功加载 v3 后
         // 会以加载状态重新 seed 替换。
         let writer = match spawn_engine_writer(
@@ -1814,6 +1856,7 @@ impl EngineState {
         Self {
             config,
             event_tx,
+            output_roots,
             tasks: Vec::new(),
             running: HashMap::new(),
             auto_start_enabled,
@@ -2347,8 +2390,8 @@ impl EngineState {
         // 伪随机下标，测试只断言结果属于台词表。
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
             .map(|duration| duration.subsec_nanos() as usize)
             .unwrap_or(0);
         NAMES[(nanos ^ tick.wrapping_mul(0x9E37_79B9)) % NAMES.len()]
@@ -2457,6 +2500,15 @@ impl EngineState {
             let id = task.id.clone();
             self.tasks.push(task);
             self.mark_new_task_dirty(&id);
+        }
+        // 输出根强制（创建）：校验新任务的最终输出（自动命名按预设重算）；拒绝即任务
+        // Error + 系统日志，不进入自动调度。`None` 模式不触碰任何行为。
+        if !matches!(self.output_roots, OutputRootPolicy::Unrestricted) {
+            for index in start_index..self.tasks.len() {
+                if let Err(message) = self.validate_task_output_roots(&self.tasks[index]) {
+                    self.reject_output_root(index, message);
+                }
+            }
         }
         let any_auto_start = self.tasks[start_index..]
             .iter()
@@ -2814,6 +2866,115 @@ impl EngineState {
 
     // ---- 任务启动 / 阶段执行 ----
 
+    // ---- 输出根强制 ----
+
+    /// 计算**创建期**任务的最终输出（纯计算，不修改任务/文件系统）：
+    ///
+    /// - 预设任务且输出为空或标记为自动命名：按预设重算自动命名（与启动时
+    ///   `reserve_output` 同一算法，仅用于创建校验，不改写 `Task.output`）；
+    /// - 其余取 `Task.output`（显式输出/命令行任务）；
+    /// - 空输出或命名算法返回空路径（非正常输出用法/完全自己写）→ `None`。
+    fn final_output_for_task(&self, task: &Task) -> Option<PathBuf> {
+        let auto_name =
+            task.preset.is_some() && (task.output.as_os_str().is_empty() || task.output_auto_named);
+        if auto_name {
+            let preset = task.preset.as_deref()?;
+            let path = crate::command::output::compute_output_path(
+                preset,
+                &task.input,
+                &HashSet::new(),
+                SystemTime::now(),
+            );
+            (!path.as_os_str().is_empty()).then_some(path)
+        } else if task.output.as_os_str().is_empty() {
+            None
+        } else {
+            Some(task.output.clone())
+        }
+    }
+
+    /// 计算**恢复期**任务的最终输出：`Task.output` 非空时直接使用（覆盖已完成/已停止等
+    /// 历史状态的已确定输出）；输出为空（如未开始的自动命名任务）时按预设重算自动命名。
+    fn restored_output_for_task(&self, task: &Task) -> Option<PathBuf> {
+        if !task.output.as_os_str().is_empty() {
+            return Some(task.output.clone());
+        }
+        let preset = task.preset.as_deref()?;
+        let path = crate::command::output::compute_output_path(
+            preset,
+            &task.input,
+            &HashSet::new(),
+            SystemTime::now(),
+        );
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
+
+    /// 按输出根策略校验候选路径：`Unrestricted` 直接通过（不触碰文件系统）；根配置无效时
+    /// fail-closed；`None` 表示无输出路径（仅 `Enforced` 放行）。
+    fn validate_output_roots_path(&self, path: Option<&Path>) -> Result<(), String> {
+        match &self.output_roots {
+            OutputRootPolicy::Unrestricted => Ok(()),
+            OutputRootPolicy::Invalid(error) => Err(error.to_string()),
+            OutputRootPolicy::Enforced(roots) => match path {
+                None => Ok(()),
+                Some(path) => roots
+                    .validate_output(path)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            },
+        }
+    }
+
+    /// 创建时校验任务最终输出（自动命名按预设重算）；`Unrestricted` 不触碰文件系统。
+    fn validate_task_output_roots(&self, task: &Task) -> Result<(), String> {
+        if matches!(self.output_roots, OutputRootPolicy::Unrestricted) {
+            return Ok(());
+        }
+        let path = self.final_output_for_task(task);
+        self.validate_output_roots_path(path.as_deref())
+    }
+
+    /// 恢复时校验任务最终输出（所有状态；`Task.output` 优先，为空时按预设重算）；
+    /// `Unrestricted` 不触碰文件系统。
+    fn validate_restored_output_roots(&self, task: &Task) -> Result<(), String> {
+        if matches!(self.output_roots, OutputRootPolicy::Unrestricted) {
+            return Ok(());
+        }
+        let path = self.restored_output_for_task(task);
+        self.validate_output_roots_path(path.as_deref())
+    }
+
+    /// 启动/恢复续写前校验已确定的最终输出（使用实际 `Task.output`，不重算自动命名）；
+    /// `Unrestricted` 直接通过。
+    fn validate_existing_output_roots(&self, task: &Task) -> Result<(), String> {
+        if matches!(self.output_roots, OutputRootPolicy::Unrestricted) {
+            return Ok(());
+        }
+        let path = (!task.output.as_os_str().is_empty()).then_some(task.output.as_path());
+        self.validate_output_roots_path(path)
+    }
+
+    /// 输出根拒绝收尾：任务置 `Error` + 系统日志（含消息与路径）+ `TaskUpdated`/`TaskLog`；
+    /// 不启动子进程、不改写/删除/迁移文件、不进入失败清理；计入 `BatchCompleted` 失败。
+    fn reject_output_root(&mut self, index: usize, message: String) {
+        let id = self.tasks[index].id.clone();
+        let task = &mut self.tasks[index];
+        task.set_startup_error(Some(message.clone()));
+        // 输出根拒绝不是运行期失败：不生成失败摘要，也不触发失败输出清理。
+        task.failure = None;
+        task.log
+            .append_system("", format!("[ffmpegfreeui-rs] {message}"));
+        task.state = TaskState::Error;
+        self.stats.errors += 1;
+        // 即使本批没有任何任务真正启动，也要让整批完成提示按失败上报。
+        self.completion_had_error = true;
+        self.completion_pending = true;
+        self.mark_task_dirty(&id);
+        self.notify_updated(&id);
+        self.mark_snapshot();
+        self.emit_task_log_snapshot(index);
+    }
+
     fn begin_task(&mut self, id: &TaskId) -> bool {
         let Some(index) = self.find_index(id) else {
             return false;
@@ -2848,7 +3009,12 @@ impl EngineState {
         }
         // 启动前统一预留输出（自动命名重算、同输出互斥、输出==输入、无输出/容器）。
         if let Err(message) = self.reserve_output(index) {
-            self.fail_to_start(index, message);
+            if message.starts_with(OUTPUT_OUT_OF_ROOT_MESSAGE) {
+                // 输出根拒绝：系统日志 + 不进入失败清理；任务 Error 且不 spawn。
+                self.reject_output_root(index, message);
+            } else {
+                self.fail_to_start(index, message);
+            }
             return false;
         }
         let dirty_id = self.tasks[index].id.clone();
@@ -2989,8 +3155,16 @@ impl EngineState {
     /// - 候选为空时：仅「预设 + 常规输出用法 + 无完全自己写」失败（未指定输出/容器）；
     /// - 同输出互斥：任何带候选输出的任务（含手动输出/命令行任务）与其它运行中/执行中
     ///   任务输出比较键相等 → 拒绝；
-    /// - 输出==输入：仅「预设 + 常规输出用法 + 无完全自己写」拒绝。
+    /// - 输出==输入：仅「预设 + 常规输出用法 + 无完全自己写」拒绝；
+    /// - 输出根强制（`EngineConfig::output_roots` 为 `Some` 时）：已确定的最终输出（自动
+    ///   命名候选或显式输出）必须落在允许根内，否则拒绝且不改写任务输出；根配置无效时
+    ///   fail-closed（所有输出拒绝）。`None` 时完全跳过、不触碰文件系统。
     fn reserve_output(&mut self, index: usize) -> Result<(), String> {
+        // 输出根配置无效：fail-closed，所有输出拒绝（消息以统一前缀开头，由 begin_task
+        // 区分输出根拒绝与既有预留错误）。
+        if let OutputRootPolicy::Invalid(error) = &self.output_roots {
+            return Err(error.to_string());
+        }
         let preset = self.tasks[index].preset.clone();
         let auto_name = preset.is_some()
             && (self.tasks[index].output.as_os_str().is_empty()
@@ -3064,6 +3238,13 @@ impl EngineState {
                 return Err("分段输出不能覆盖原片".to_owned());
             }
             return Err("输出文件不能与输入文件相同，请修改输出位置或自动命名方式".to_owned());
+        }
+        // 输出根强制：只校验已确定的最终输出（自动命名候选/显式输出），不改变命名算法与
+        // 任务输出路径；在写回自动命名结果之前校验，拒绝时不改写任务输出。
+        if let OutputRootPolicy::Enforced(roots) = &self.output_roots
+            && let Err(error) = roots.validate_output(&candidate)
+        {
+            return Err(error.to_string());
         }
         if auto_name {
             self.tasks[index].output = candidate;
@@ -3165,7 +3346,7 @@ impl EngineState {
             }
         };
         let input_mtime = match input_meta.modified() {
-            Ok(time) => unix_time_ns(time),
+            Ok(time) => unix_time_ns(crate::time::from_std_system_time(time)),
             Err(error) => {
                 self.fail_to_start(index, format!("无法读取输入文件修改时间：{error}"));
                 return false;
@@ -3183,6 +3364,7 @@ impl EngineState {
         let ffmpeg_mtime = fs::metadata(&programs.ffmpeg)
             .ok()
             .and_then(|meta| meta.modified().ok())
+            .map(crate::time::from_std_system_time)
             .map(unix_time_ns)
             .unwrap_or(0);
         let input_text = input_abs.to_string_lossy().into_owned();
@@ -4987,6 +5169,18 @@ impl EngineState {
     /// 「正在处理/已暂停」任务校验 `saved_process`：存活 → 保留状态 + `disconnected=true`
     /// （断开：进程仍在跑但无法重连输入输出）；不存在/不匹配 → 改「已停止」+ 清 PID。
     /// 3FUI 断开显示用 `恢复输出大小KB`：progress 无数据时用 `saved_output_kb` 回填。
+    ///
+    /// 输出根强制（`EngineConfig::output_roots` 为 `Some`）：对**所有恢复状态**校验最终输出
+    /// （`Task.output` 优先，为空时按预设重算自动命名）；拒绝即置 `Error` + 系统日志并登记
+    /// 为已变化（启动恢复需写盘）。存活的 `Running/Paused` 断开任务保留断开标记与进程身份
+    /// （不发信号/不杀进程/不改写文件），仅状态置 `Error` 且不可 `Resume` 续写（`resume_task`
+    /// 续写前仍会再次校验）；进程已结束的按既有规则转「已停止」；`Stopped/Completed/Error`
+    /// 的既有输出同样被校验并置 `Error`，不因根策略保留可能越界的历史输出任务。
+    ///
+    /// 「`Error` + 存活断开」任务（输出根拒绝后在退出/重启时由
+    /// [`Self::persisted_task_snapshot`] 以 `Running` 代理落盘保留身份）再次恢复时，不因
+    /// 非 `Running/Paused` 清掉 `saved_process`，而是保留 `Error` 与身份、重新接上断开监控
+    /// （可停止/可监控、不发送信号、不续写），避免活进程失联成孤儿。
     fn apply_restored_tasks(&mut self, tasks: Vec<Task>) -> (usize, Vec<TaskId>) {
         let mut disconnected = 0usize;
         let mut changed_ids: Vec<TaskId> = Vec::new();
@@ -5004,14 +5198,7 @@ impl EngineState {
                     .is_some_and(|process| self.process_identity_matches(process));
                 if alive && task.restore_disconnected() {
                     if let Some(process) = saved_process {
-                        // 3FUI `编码队列持久化_v6.vb:107`：恢复输出大小KB = 保存时进度输出大小KB；
-                        // 断开显示「xx KB 断开」用该值（进度无数据时回填，避免显示 0）。
-                        if task.progress.size_kb == 0 && process.saved_output_kb > 0 {
-                            task.progress.size_kb = process.saved_output_kb;
-                            if task.progress.size_text.is_empty() {
-                                task.progress.size_text = format_size(process.saved_output_kb);
-                            }
-                        }
+                        Self::backfill_saved_output_kb(&mut task, &process);
                     }
                     disconnected += 1;
                 } else {
@@ -5019,6 +5206,20 @@ impl EngineState {
                     task.clear_disconnected();
                     changed = true;
                 }
+            } else if task.state == TaskState::Error
+                && let Some(process) = task.saved_process.clone()
+                && self.process_identity_matches(&process)
+            {
+                // 输出根拒绝的存活断开进程（Error + 可确认存活的 saved_process）：保留 Error
+                // 与进程身份，重新接上断开监控（不发信号/不重启/不续写），以便继续监控/停止。
+                task.disconnected = true;
+                task.executing = true;
+                task.stop_requested = false;
+                task.manual_stop = false;
+                task.process_id = Some(process.pid);
+                task.revision = task.revision.wrapping_add(1);
+                Self::backfill_saved_output_kb(&mut task, &process);
+                disconnected += 1;
             } else {
                 // 3FUI：非运行中任务恢复时清 `恢复进程ID`。
                 if task.saved_process.is_some() || task.disconnected {
@@ -5039,11 +5240,32 @@ impl EngineState {
                 }
             }
             self.tasks.push(task);
+            let index = self.tasks.len() - 1;
+            // 所有恢复状态均校验最终输出（`Unrestricted` 在 helper 内早退、不触碰文件系统）；
+            // 拒绝置 Error + 系统日志 + 登记已变化。
+            let rejected = self
+                .validate_restored_output_roots(&self.tasks[index])
+                .err();
+            if let Some(message) = rejected {
+                self.reject_output_root(index, message);
+                changed = true;
+            }
             if changed {
                 changed_ids.push(id);
             }
         }
         (disconnected, changed_ids)
+    }
+
+    /// 3FUI `编码队列持久化_v6.vb:107`：恢复输出大小KB = 保存时进度输出大小KB；
+    /// 断开显示「xx KB 断开」用该值（进度无数据时回填，避免显示 0）。
+    fn backfill_saved_output_kb(task: &mut Task, process: &RestoredProcess) {
+        if task.progress.size_kb == 0 && process.saved_output_kb > 0 {
+            task.progress.size_kb = process.saved_output_kb;
+            if task.progress.size_text.is_empty() {
+                task.progress.size_text = format_size(process.saved_output_kb);
+            }
+        }
     }
 
     /// 恢复持久化队列（[`QueueCommand::RestoreTasks`] 命令入口）：恢复期抑制写盘，
@@ -5451,7 +5673,11 @@ impl EngineState {
     fn respond_to_snapshot(&mut self, request: SnapshotRequest) {
         let response = match request.kind {
             WriteKind::Checkpoint => {
-                let snapshots = self.tasks.iter().map(TaskSnapshot::from_task).collect();
+                let snapshots = self
+                    .tasks
+                    .iter()
+                    .map(Self::persisted_task_snapshot)
+                    .collect();
                 SnapshotResponse::new(request.token, snapshots)
             }
             WriteKind::Delta => {
@@ -5460,7 +5686,7 @@ impl EngineState {
                 let mut seen: HashSet<TaskId> = HashSet::new();
                 for id in request.additions {
                     if let Some(index) = self.find_index(&id) {
-                        snapshots.push(TaskSnapshot::from_task(&self.tasks[index]));
+                        snapshots.push(Self::persisted_task_snapshot(&self.tasks[index]));
                         seen.insert(id);
                     } else {
                         // 新增任务在快照请求前又被删除：按删除处理（读取侧忽略不存在的 ID）。
@@ -5472,7 +5698,7 @@ impl EngineState {
                         continue;
                     }
                     if let Some(index) = self.find_index(&id) {
-                        snapshots.push(TaskSnapshot::from_task(&self.tasks[index]));
+                        snapshots.push(Self::persisted_task_snapshot(&self.tasks[index]));
                     } else {
                         deletes.push(id);
                     }
@@ -5486,6 +5712,23 @@ impl EngineState {
         if let Some(writer) = &self.writer {
             writer.respond(response);
         }
+    }
+
+    /// 写盘用任务快照：v3 只为 `Running/Paused` 任务持久化恢复进程身份字段
+    /// （`persistence::journal_v3::restored_wire_fields`；该文件不在该实现写作用域）。
+    /// 输出根拒绝后仍存活的断开任务在内存中保持 `Error` 展示（可停止/监控、不可续写），
+    /// 落盘时以 `Running` 代理状态保留恢复身份；下次恢复经输出根校验会重新置 `Error`。
+    /// 这样退出/重启后既不会杀进程，也不会丢失监控身份成为孤儿。
+    fn persisted_task_snapshot(task: &Task) -> TaskSnapshot {
+        let mut snapshot = TaskSnapshot::from_task(task);
+        if task.state == TaskState::Error
+            && task.disconnected
+            && task.is_executing()
+            && task.saved_process.is_some()
+        {
+            snapshot.state = TaskState::Running;
+        }
+        snapshot
     }
 
     fn recv_writer_event(&self) -> Result<JournalWriterEvent, WriterWaitError> {
@@ -6034,6 +6277,15 @@ impl EngineState {
         if !self.tasks[index].can_resume() {
             return;
         }
+        // 输出根强制（恢复续写前）：Paused 任务在发送 SIGCONT/恢复子进程前重新校验已确定
+        // 的最终输出；拒绝则不续写、不发送信号，走输出根拒绝收尾（不进入失败清理）。
+        let rejected = self
+            .validate_existing_output_roots(&self.tasks[index])
+            .err();
+        if let Some(message) = rejected {
+            self.reject_output_root(index, message);
+            return;
+        }
         if self.tasks[index].disconnected {
             self.control_disconnected_task(index, ProcessSignal::Continue);
             return;
@@ -6332,7 +6584,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let nanos = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(crate::time::UNIX_EPOCH)
                 .expect("系统时间早于 UNIX_EPOCH")
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
@@ -10808,6 +11060,1217 @@ mod tests {
         });
         assert!(state.schedule_requests.is_empty());
     }
+
+    // ---------------- 输出根强制 ----------------
+
+    use crate::preset::AutoNamingOption;
+    use crate::queue::log::LogCategory;
+    use crate::queue::output_roots::OUTPUT_OUT_OF_ROOT_MESSAGE;
+
+    fn fake_engine_with_roots(
+        dir: &TempDir,
+        roots: Option<Vec<PathBuf>>,
+        concurrency_setting: u32,
+    ) -> (EngineState, Receiver<QueueEvent>, Arc<FakeRunner>) {
+        fake_engine_with_roots_and_control(
+            dir,
+            roots,
+            concurrency_setting,
+            Arc::new(SystemProcessControl::new()),
+        )
+    }
+
+    fn fake_engine_with_roots_and_control(
+        dir: &TempDir,
+        roots: Option<Vec<PathBuf>>,
+        concurrency_setting: u32,
+        process_control: Arc<dyn ProcessControl>,
+    ) -> (EngineState, Receiver<QueueEvent>, Arc<FakeRunner>) {
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let mut config = EngineConfig::new(runner.clone(), planner, data(dir))
+            .with_tick(Duration::from_millis(5))
+            .with_concurrency_setting(concurrency_setting)
+            .with_process_control(process_control);
+        if let Some(roots) = roots {
+            config = config.with_output_roots(roots);
+        }
+        let (tx, rx) = unbounded();
+        (EngineState::new(config, tx), rx, runner)
+    }
+
+    /// 输出根强制 + 失败清理探针：`Permanently` 下若误入失败清理会删除既有输出文件；
+    /// `recycle` 回调若被调用则置位（双通道证明拒绝不进入失败清理）。
+    fn root_guard_engine(
+        dir: &TempDir,
+        root: &Path,
+        process_control: Arc<dyn ProcessControl>,
+    ) -> (
+        EngineState,
+        Receiver<QueueEvent>,
+        Arc<FakeRunner>,
+        Arc<AtomicBool>,
+    ) {
+        let recycle_called = Arc::new(AtomicBool::new(false));
+        let recycle_flag = recycle_called.clone();
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let mut config = EngineConfig::new(runner.clone(), planner, data(dir))
+            .with_tick(Duration::from_millis(5))
+            .with_concurrency_setting(0)
+            .with_process_control(process_control)
+            .with_output_roots(vec![root.to_path_buf()])
+            .with_recycle(Arc::new(move |_path: &Path| {
+                recycle_flag.store(true, Ordering::SeqCst);
+                true
+            }));
+        config.failed_output_delete = FailedOutputDelete::Permanently;
+        let (tx, rx) = unbounded();
+        (EngineState::new(config, tx), rx, runner, recycle_called)
+    }
+
+    /// 真实引擎线程 + 输出根 + 假进程控制（验证 Detach 退出/重启后的断开身份保留）。
+    fn start_engine_with_roots_and_control(
+        dir: &TempDir,
+        roots: Vec<PathBuf>,
+        process_control: Arc<dyn ProcessControl>,
+    ) -> (Sender<QueueCommand>, Receiver<QueueEvent>) {
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let mut config = EngineConfig::new(Arc::new(FakeRunner::default()), planner, data(dir))
+            .with_tick(Duration::from_millis(5))
+            .with_concurrency_setting(0)
+            .with_output_roots(roots)
+            .with_process_control(process_control);
+        config.stop_grace = Duration::from_millis(20);
+        QueueEngine::start(config)
+    }
+
+    fn roots_fixture(dir: &TempDir) -> (PathBuf, PathBuf) {
+        let root = dir.path().join("media");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).expect("创建媒体根");
+        fs::create_dir_all(&outside).expect("创建根外目录");
+        (
+            fs::canonicalize(&root).expect("规范化媒体根"),
+            fs::canonicalize(&outside).expect("规范化根外目录"),
+        )
+    }
+
+    fn outside_location_preset(outside: &Path) -> PresetV6 {
+        PresetV6 {
+            output_container: ".mp4".to_owned(),
+            auto_naming_option: AutoNamingOption::Disabled,
+            output_location: outside.to_string_lossy().into_owned(),
+            runtime_use_output_location: true,
+            ..PresetV6::default()
+        }
+    }
+
+    fn take_events(rx: &Receiver<QueueEvent>) -> Vec<QueueEvent> {
+        rx.try_iter().collect()
+    }
+
+    fn root_message_contains(task: &Task, expected_path: &Path) -> bool {
+        let expected = expected_path.to_string_lossy().into_owned();
+        task.log.entries.iter().any(|entry| {
+            entry.category == LogCategory::System
+                && entry.text.contains(OUTPUT_OUT_OF_ROOT_MESSAGE)
+                && entry.text.contains(&expected)
+        })
+    }
+
+    fn assert_root_logged(task: &Task, expected_path: &Path) {
+        assert!(
+            root_message_contains(task, expected_path),
+            "任务日志必须有系统级输出根拒绝消息（含消息与路径 {expected_path:?}）：{:?}",
+            task.log
+                .entries
+                .iter()
+                .map(|entry| (&entry.category, &entry.text))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn assert_task_events(events: &[QueueEvent], id: &TaskId, expected_path: &Path) {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::TaskUpdated(updated) if updated == id)),
+            "输出根拒绝必须触发 TaskUpdated（{id}）"
+        );
+        let expected = expected_path.to_string_lossy().into_owned();
+        assert!(
+            events.iter().any(|event| match event {
+                QueueEvent::TaskLog {
+                    id: log_id,
+                    entries,
+                    ..
+                } if log_id == id => entries.iter().any(|entry| {
+                    entry.category == LogCategory::System
+                        && entry.text.contains(OUTPUT_OUT_OF_ROOT_MESSAGE)
+                        && entry.text.contains(&expected)
+                }),
+                _ => false,
+            }),
+            "输出根拒绝必须以 TaskLog 快照送达含路径的根消息（{id}）"
+        );
+    }
+
+    #[test]
+    fn batch_with_output_location_outside_roots_creates_error_tasks_and_never_spawns() {
+        let dir = TempDir::new("roots-batch");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let specs = vec![
+            BatchPresetSpec {
+                input: root.join("first.mp4"),
+            },
+            BatchPresetSpec {
+                input: root.join("second.mp4"),
+            },
+        ];
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs,
+            preset: Arc::new(outside_location_preset(&outside)),
+            allow_auto_start: true,
+            request_id: 11,
+        });
+        // 创建期（调度前）即拒绝：任务已 Error、未请求自动调度、未 spawn。
+        assert_eq!(runner.spawn_count(), 0, "创建期拒绝不得启动子进程");
+        assert_eq!(state.tasks.len(), 2);
+        assert!(
+            state.schedule_requests.is_empty(),
+            "创建期拒绝后不得请求自动调度（拒绝发生在创建期而非调度期）"
+        );
+        let expected = [outside.join("first.mp4"), outside.join("second.mp4")];
+        for (task, path) in state.tasks.iter().zip(expected.iter()) {
+            assert_eq!(
+                task.state,
+                TaskState::Error,
+                "创建期即应置 Error，不等待 process_schedule_requests"
+            );
+            assert!(
+                task.output.as_os_str().is_empty(),
+                "创建期拒绝不得写入自动命名的根外输出"
+            );
+            assert_root_logged(task, path);
+            assert!(!path.exists(), "拒绝不得写出根外文件：{path:?}");
+        }
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0, "根外输出不得启动子进程");
+        let events = take_events(&rx);
+        for (task, path) in state.tasks.iter().zip(expected.iter()) {
+            assert_task_events(&events, &task.id, path);
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "创建期拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn enqueue_explicit_output_outside_roots_is_rejected_before_spawn() {
+        let dir = TempDir::new("roots-explicit");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let output = outside.join("clip-out.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "clip".to_owned(),
+            input: root.join("clip.mp4"),
+            output: output.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: false,
+        });
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(
+            state.tasks[0].state,
+            TaskState::Error,
+            "allow_auto_start=false 时也必须在入队即拒绝（不等待自动开始）"
+        );
+        assert_eq!(state.tasks[0].output, output, "拒绝不得改写显式输出路径");
+        assert!(state.tasks[0].startup_error().is_some());
+        assert_root_logged(&state.tasks[0], &output);
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0, "根外输出不得启动子进程");
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "Enqueue 拒绝必须计入 BatchCompleted 失败"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn restored_task_with_outside_output_is_not_auto_started() {
+        let dir = TempDir::new("roots-restore");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        state.auto_start_enabled = false;
+        let output = outside.join("restored-out.mp4");
+        let mut task = Task::new_preset(root.join("restored.mp4"), PresetV6::default());
+        task.name = "restored".to_owned();
+        task.output = output.clone();
+        task.allow_auto_start = true;
+        let id = task.id.clone();
+        state.handle_command(QueueCommand::RestoreTasks(vec![task]));
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(
+            state.tasks[0].state,
+            TaskState::Error,
+            "恢复即拒绝（不等待自动开始）"
+        );
+        assert_eq!(state.tasks[0].output, output, "拒绝不得改写恢复的输出路径");
+        assert_root_logged(&state.tasks[0], &output);
+        // 即使之后打开自动开始、请求调度、手动 Start，也不得 spawn。
+        state.handle_command(QueueCommand::SetAutoStart(true));
+        state.process_schedule_requests();
+        state.schedule_from(0);
+        state.handle_command(QueueCommand::Start(vec![id.clone()]));
+        state.check_completion_sound();
+        assert_eq!(
+            runner.spawn_count(),
+            0,
+            "根外输出的恢复任务不得被自动/手动启动"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        let events = take_events(&rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueueEvent::Restored {
+                tasks: 1,
+                disconnected: 0
+            }
+        )));
+        assert_task_events(&events, &id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "恢复期拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn restore_outside_output_rejection_is_reported_changed_for_save() {
+        let dir = TempDir::new("roots-restore-changed");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, _rx, _runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let mut task = Task::new_preset(root.join("pending.mp4"), PresetV6::default());
+        task.output = outside.join("pending-out.mp4");
+        let id = task.id.clone();
+        let (disconnected, changed) = state.apply_restored_tasks(vec![task]);
+        assert_eq!(disconnected, 0);
+        assert!(
+            changed.contains(&id),
+            "启动恢复拒绝必须登记为已变化以便写盘"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_root_logged(&state.tasks[0], &outside.join("pending-out.mp4"));
+    }
+
+    #[test]
+    fn auto_start_skips_outside_output_without_spawn() {
+        let dir = TempDir::new("roots-autostart");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let output = outside.join("auto-out.mp4");
+        let mut task = Task::new_preset(root.join("auto.mp4"), PresetV6::default());
+        task.name = "auto".to_owned();
+        task.output = output.clone();
+        task.allow_auto_start = true;
+        let id = task.id.clone();
+        state.tasks = vec![task];
+        state.auto_start_enabled = true;
+        state.schedule_from(0);
+        assert_eq!(runner.spawn_count(), 0, "自动开始不得 spawn 根外输出任务");
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_eq!(state.tasks[0].output, output, "拒绝不得改写显式输出路径");
+        assert_root_logged(&state.tasks[0], &output);
+        state.check_completion_sound();
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "自动开始拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn start_command_rejects_outside_output_without_spawn() {
+        let dir = TempDir::new("roots-start");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let output = outside.join("manual-start.mp4");
+        let mut task = Task::new_preset(root.join("manual.mp4"), PresetV6::default());
+        task.name = "manual".to_owned();
+        task.output = output.clone();
+        task.allow_auto_start = false;
+        let id = task.id.clone();
+        state.tasks = vec![task];
+        state.handle_command(QueueCommand::Start(vec![id.clone()]));
+        assert_eq!(runner.spawn_count(), 0, "Start 前校验必须拒绝根外输出");
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_eq!(state.tasks[0].output, output, "拒绝不得改写显式输出路径");
+        assert_root_logged(&state.tasks[0], &output);
+        state.check_completion_sound();
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "Start 拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn auto_named_output_outside_roots_fails_before_spawn() {
+        let dir = TempDir::new("roots-autoname");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let mut task = Task::new_preset(root.join("named.mp4"), outside_location_preset(&outside));
+        task.name = "named".to_owned();
+        task.allow_auto_start = true;
+        let id = task.id.clone();
+        state.tasks = vec![task];
+        state.auto_start_enabled = true;
+        state.schedule_from(0);
+        let expected = outside.join("named.mp4");
+        assert_eq!(runner.spawn_count(), 0, "自动命名根外输出不得 spawn");
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            state.tasks[0].output.as_os_str().is_empty(),
+            "拒绝时不得把根外自动命名路径写回任务"
+        );
+        assert!(!state.tasks[0].output_auto_named);
+        assert_root_logged(&state.tasks[0], &expected);
+        assert!(!expected.exists(), "拒绝不得创建根外输出");
+        state.check_completion_sound();
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &expected);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "自动命名拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn apply_preset_with_outside_output_location_is_rejected_before_spawn() {
+        let dir = TempDir::new("roots-apply");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        state.auto_start_enabled = false;
+        let safe_preset = PresetV6 {
+            output_container: ".mp4".to_owned(),
+            auto_naming_option: AutoNamingOption::Disabled,
+            ..PresetV6::default()
+        };
+        state.handle_command(QueueCommand::AddPreset {
+            name: "apply".to_owned(),
+            input: root.join("apply.mp4"),
+            output: PathBuf::new(),
+            output_auto_named: false,
+            preset: Box::new(safe_preset),
+            allow_auto_start: false,
+        });
+        assert_eq!(state.tasks[0].state, TaskState::Pending);
+        let id = state.tasks[0].id.clone();
+        state.handle_command(QueueCommand::ApplyPreset {
+            ids: vec![id.clone()],
+            preset: Box::new(outside_location_preset(&outside)),
+        });
+        state.handle_command(QueueCommand::SetAutoStart(true));
+        state.process_schedule_requests();
+        let expected = outside.join("apply.mp4");
+        assert_eq!(
+            runner.spawn_count(),
+            0,
+            "替换预设后自动开始不得 spawn 根外输出"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_root_logged(&state.tasks[0], &expected);
+        assert!(!expected.exists());
+        state.check_completion_sound();
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &expected);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "替换预设后的拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn rejected_output_does_not_rewrite_or_delete_existing_file() {
+        let dir = TempDir::new("roots-keep-file");
+        let (root, outside) = roots_fixture(&dir);
+        let output = outside.join("keep.mp4");
+        fs::write(&output, b"KEEP").expect("写已存在输出");
+        let recycle_called = Arc::new(AtomicBool::new(false));
+        let recycle_flag = recycle_called.clone();
+        let runner = Arc::new(FakeRunner::default());
+        let planner: Arc<dyn PlanProvider> = Arc::new(FixedPlanner);
+        let config = EngineConfig::new(runner.clone(), planner, data(&dir))
+            .with_tick(Duration::from_millis(5))
+            .with_concurrency_setting(0)
+            .with_process_control(Arc::new(SystemProcessControl::new()))
+            .with_output_roots(vec![root.clone()])
+            .with_recycle(Arc::new(move |_path: &Path| {
+                recycle_flag.store(true, Ordering::SeqCst);
+                true
+            }));
+        let (tx, rx) = unbounded();
+        let mut state = EngineState::new(config, tx);
+        state.handle_command(QueueCommand::AddPreset {
+            name: "keep".to_owned(),
+            input: root.join("in.mp4"),
+            output: output.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: true,
+        });
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            !recycle_called.load(Ordering::SeqCst),
+            "输出根拒绝不得进入失败清理/回收站"
+        );
+        assert_eq!(
+            fs::read(&output).expect("已存在输出仍可读"),
+            b"KEEP",
+            "拒绝不得改写或删除已存在输出文件"
+        );
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn none_output_roots_keeps_existing_behavior() {
+        let dir = TempDir::new("roots-none");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, None, 9);
+        let explicit_output = outside.join("explicit-out.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "explicit".to_owned(),
+            input: root.join("explicit.mp4"),
+            output: explicit_output.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: true,
+        });
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: vec![BatchPresetSpec {
+                input: root.join("batched.mp4"),
+            }],
+            preset: Arc::new(outside_location_preset(&outside)),
+            allow_auto_start: true,
+            request_id: 3,
+        });
+        state.process_schedule_requests();
+        assert_eq!(
+            runner.spawn_count(),
+            2,
+            "None 模式不得因输出位于任何“根”外而拒绝启动"
+        );
+        assert_eq!(state.tasks.len(), 2);
+        assert_eq!(state.tasks[0].state, TaskState::Running);
+        assert_eq!(state.tasks[0].output, explicit_output, "显式输出保持不变");
+        assert_eq!(state.tasks[1].state, TaskState::Running);
+        assert_eq!(state.tasks[1].output, outside.join("batched.mp4"));
+        assert!(state.tasks[1].output_auto_named);
+        assert!(
+            state
+                .tasks
+                .iter()
+                .all(|task| task.state != TaskState::Error)
+        );
+        let events = take_events(&rx);
+        assert!(
+            !events.iter().any(|event| match event {
+                QueueEvent::TaskLog { entries, .. } => entries
+                    .iter()
+                    .any(|entry| entry.text.contains(OUTPUT_OUT_OF_ROOT_MESSAGE)),
+                _ => false,
+            }),
+            "None 模式不得产生输出根拒绝日志"
+        );
+    }
+
+    #[test]
+    fn invalid_output_roots_config_fails_closed() {
+        let dir = TempDir::new("roots-invalid-config");
+        let (root, _outside) = roots_fixture(&dir);
+        let missing = dir.path().join("missing-root");
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![missing.clone()]), 0);
+        let output = root.join("would-be-allowed.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "invalid-config".to_owned(),
+            input: root.join("in.mp4"),
+            output: output.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: true,
+        });
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        let expected = missing.to_string_lossy().into_owned();
+        assert!(
+            state.tasks[0].log.entries.iter().any(|entry| {
+                entry.category == LogCategory::System
+                    && entry.text.contains(OUTPUT_OUT_OF_ROOT_MESSAGE)
+                    && entry.text.contains(&expected)
+            }),
+            "无效输出根配置必须 fail-closed 并在日志中记录根路径"
+        );
+        assert!(!output.exists());
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &missing);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "配置无效的拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn enqueue_dotdot_escape_output_is_rejected_before_spawn() {
+        let dir = TempDir::new("roots-dotdot");
+        let (root, outside) = roots_fixture(&dir);
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).expect("创建子目录");
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let escape = sub.join("..").join("..").join("outside").join("escape.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "escape".to_owned(),
+            input: root.join("in.mp4"),
+            output: escape.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: true,
+        });
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_eq!(state.tasks[0].output, escape, "拒绝不得改写输出路径");
+        assert_root_logged(&state.tasks[0], &escape);
+        assert!(!outside.join("escape.mp4").exists());
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &escape);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            ".. 逃逸拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn enqueue_symlink_parent_outside_roots_is_rejected_before_spawn() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("roots-symlink");
+        let (root, outside) = roots_fixture(&dir);
+        let link = root.join("linked");
+        symlink(&outside, &link).expect("创建符号链接");
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        // 显式输出经根内符号链接目录指向根外。
+        let explicit = link.join("explicit.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "symlink-explicit".to_owned(),
+            input: root.join("in.mp4"),
+            output: explicit.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: false,
+        });
+        // 自动命名经根内符号链接输出位置写到根外。
+        let auto = link.join("auto.mp4");
+        state.handle_command(QueueCommand::AddPresetBatch {
+            specs: vec![BatchPresetSpec {
+                input: root.join("auto.mp4"),
+            }],
+            preset: Arc::new(outside_location_preset(&link)),
+            allow_auto_start: true,
+            request_id: 12,
+        });
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks.len(), 2);
+        assert!(
+            state
+                .tasks
+                .iter()
+                .all(|task| task.state == TaskState::Error)
+        );
+        assert_root_logged(&state.tasks[0], &explicit);
+        assert_root_logged(&state.tasks[1], &auto);
+        assert!(!outside.join("explicit.mp4").exists());
+        assert!(!outside.join("auto.mp4").exists());
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &explicit);
+        assert_task_events(&events, &state.tasks[1].id, &auto);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "符号链接逃逸拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn enqueue_output_with_missing_parent_is_rejected_before_spawn() {
+        let dir = TempDir::new("roots-missing-parent");
+        let (root, _outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let output = root.join("does-not-exist").join("out.mp4");
+        state.handle_command(QueueCommand::AddPreset {
+            name: "missing-parent".to_owned(),
+            input: root.join("in.mp4"),
+            output: output.clone(),
+            output_auto_named: false,
+            preset: Box::new(PresetV6::default()),
+            allow_auto_start: true,
+        });
+        state.process_schedule_requests();
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_root_logged(&state.tasks[0], &output);
+        assert!(
+            !root.join("does-not-exist").exists(),
+            "拒绝不得创建缺失的输出目录"
+        );
+        let events = take_events(&rx);
+        assert_task_events(&events, &state.tasks[0].id, &output);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "缺失父目录拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn mixed_queue_auto_start_skips_outside_output_and_starts_valid_task() {
+        let dir = TempDir::new("roots-mixed");
+        let (root, outside) = roots_fixture(&dir);
+        let (mut state, rx, runner) = fake_engine_with_roots(&dir, Some(vec![root.clone()]), 0);
+        let bad_output = outside.join("bad-out.mp4");
+        let good_output = root.join("good-out.mp4");
+        let mut bad = Task::new_preset(root.join("bad.mp4"), PresetV6::default());
+        bad.name = "bad".to_owned();
+        bad.output = bad_output.clone();
+        bad.allow_auto_start = true;
+        let mut good = Task::new_preset(root.join("good.mp4"), PresetV6::default());
+        good.name = "good".to_owned();
+        good.output = good_output.clone();
+        good.allow_auto_start = true;
+        let bad_id = bad.id.clone();
+        let good_id = good.id.clone();
+        state.tasks = vec![bad, good];
+        state.auto_start_enabled = true;
+        state.schedule_from(0);
+        assert_eq!(
+            runner.spawn_count(),
+            1,
+            "越界任务跳过，合法任务继续自动开始"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert_eq!(state.tasks[1].state, TaskState::Running);
+        assert_eq!(state.tasks[1].output, good_output);
+        assert_root_logged(&state.tasks[0], &bad_output);
+        assert!(
+            !root_message_contains(&state.tasks[1], &good_output),
+            "合法任务不得出现输出根拒绝日志"
+        );
+        let events = take_events(&rx);
+        assert_task_events(&events, &bad_id, &bad_output);
+        assert!(
+            events.iter().any(
+                |event| matches!(event, QueueEvent::TaskUpdated(updated) if updated == &good_id)
+            ),
+            "合法任务应继续启动并触发 TaskUpdated"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_outside_output_for_pending_stopped_completed_and_disconnected_tasks() {
+        let dir = TempDir::new("roots-restore-all-states");
+        let (root, outside) = roots_fixture(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9301,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        let (mut state, rx, runner) =
+            fake_engine_with_roots_and_control(&dir, Some(vec![root.clone()]), 0, control.clone());
+        let make = |name: &str, task_state: TaskState, output: PathBuf| {
+            let mut task = Task::new_preset(root.join(format!("{name}.mp4")), PresetV6::default());
+            task.name = name.to_owned();
+            task.state = task_state;
+            task.output = output;
+            task
+        };
+        let pending_output = outside.join("pending.mp4");
+        let stopped_output = outside.join("stopped.mp4");
+        let completed_output = outside.join("completed.mp4");
+        let error_output = outside.join("error.mp4");
+        let paused_output = outside.join("paused-alive.mp4");
+        let running_output = outside.join("running-alive.mp4");
+        let stopped_auto_output = outside.join("stopped-auto.mp4");
+        let mut paused = restored_task_with_identity(9301, "paused-alive", TaskState::Paused);
+        paused.output = paused_output.clone();
+        let mut running = restored_task_with_identity(9301, "running-alive", TaskState::Running);
+        running.output = running_output.clone();
+        let mut stopped_auto = Task::new_preset(
+            root.join("stopped-auto.mp4"),
+            outside_location_preset(&outside),
+        );
+        stopped_auto.name = "stopped-auto".to_owned();
+        stopped_auto.state = TaskState::Stopped;
+        assert!(
+            stopped_auto.output.as_os_str().is_empty(),
+            "stopped-auto 应走预设重算而非显式输出"
+        );
+        let tasks = vec![
+            make("pending", TaskState::Pending, pending_output.clone()),
+            make("stopped", TaskState::Stopped, stopped_output.clone()),
+            make("completed", TaskState::Completed, completed_output.clone()),
+            make("error", TaskState::Error, error_output.clone()),
+            paused,
+            running,
+            stopped_auto,
+        ];
+        let ids: Vec<TaskId> = tasks.iter().map(|task| task.id.clone()).collect();
+        state.handle_command(QueueCommand::RestoreTasks(tasks));
+        assert_eq!(runner.spawn_count(), 0, "恢复拒绝不得 spawn");
+        assert_eq!(state.tasks.len(), 7);
+        let expected = [
+            pending_output,
+            stopped_output,
+            completed_output,
+            error_output,
+            paused_output,
+            running_output,
+            stopped_auto_output,
+        ];
+        for (task, path) in state.tasks.iter().zip(expected.iter()) {
+            assert_eq!(
+                task.state,
+                TaskState::Error,
+                "恢复状态 {} 必须因根外输出置 Error 并写系统日志",
+                task.name
+            );
+            assert_root_logged(task, path);
+            assert!(!path.exists(), "恢复拒绝不得写出文件：{path:?}");
+        }
+        // 存活的 Running/Paused：保留断开与进程身份（不发送信号/不杀进程），仅状态置 Error。
+        for index in [4usize, 5usize] {
+            assert!(state.tasks[index].disconnected, "断开标记必须保留");
+            assert!(state.tasks[index].is_executing(), "仍占执行位，可停止");
+            assert!(state.tasks[index].can_stop(), "仍可由用户停止");
+            assert!(
+                !state.tasks[index].can_resume(),
+                "Error 状态不可经 Resume 续写"
+            );
+            assert!(state.tasks[index].saved_process.is_some());
+        }
+        assert!(
+            control.signals().is_empty(),
+            "恢复拒绝不得发送 SIGCONT/SIGTERM/SIGKILL"
+        );
+        let events = take_events(&rx);
+        for (id, path) in ids.iter().zip(expected.iter()) {
+            assert_task_events(&events, id, path);
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueueEvent::Restored {
+                tasks: 7,
+                disconnected: 2
+            }
+        )));
+    }
+
+    #[test]
+    fn resume_paused_disconnected_task_validates_output_roots_before_continuing() {
+        let dir = TempDir::new("roots-resume");
+        let (root, outside) = roots_fixture(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9302,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        let (mut state, rx, runner, recycle) = root_guard_engine(&dir, &root, control.clone());
+        let mut paused = restored_task_with_identity(9302, "paused-resume", TaskState::Paused);
+        paused.output = root.join("resume-inside.mp4");
+        let id = paused.id.clone();
+        state.handle_command(QueueCommand::RestoreTasks(vec![paused]));
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(
+            state.tasks[0].state,
+            TaskState::Paused,
+            "根内输出恢复不得被拒绝"
+        );
+        assert!(state.tasks[0].disconnected);
+        assert!(state.tasks[0].can_resume());
+        // 续写前输出变为根外（如外部/TOCTOU 变化）：Resume 必须校验并拒绝，不发送 SIGCONT。
+        let outside_output = outside.join("resume-outside.mp4");
+        fs::write(&outside_output, b"KEEP-RESUME").expect("写已存在输出");
+        state.tasks[0].output = outside_output.clone();
+        state.handle_command(QueueCommand::Resume(vec![id.clone()]));
+        assert_eq!(runner.spawn_count(), 0);
+        assert!(
+            control.signals().is_empty(),
+            "拒绝续写不得发送 SIGCONT/SIGTERM/SIGKILL"
+        );
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            state.tasks[0].disconnected,
+            "拒绝续写不改写断开进程状态/不杀进程"
+        );
+        assert_eq!(
+            fs::read(&outside_output).expect("已存在输出仍可读"),
+            b"KEEP-RESUME"
+        );
+        assert!(
+            !recycle.load(Ordering::SeqCst),
+            "恢复续写拒绝不得进入失败清理/回收站"
+        );
+        assert_root_logged(&state.tasks[0], &outside_output);
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &outside_output);
+    }
+
+    #[test]
+    fn start_rejection_does_not_enter_failed_output_cleanup() {
+        let dir = TempDir::new("roots-start-cleanup");
+        let (root, outside) = roots_fixture(&dir);
+        let existing = outside.join("keep-start.mp4");
+        fs::write(&existing, b"KEEP-START").expect("写已存在输出");
+        let (mut state, rx, runner, recycle) =
+            root_guard_engine(&dir, &root, Arc::new(SystemProcessControl::new()));
+        let mut task = Task::new_preset(root.join("start-cleanup.mp4"), PresetV6::default());
+        task.name = "start-cleanup".to_owned();
+        task.output = existing.clone();
+        task.allow_auto_start = false;
+        let id = task.id.clone();
+        state.tasks = vec![task];
+        state.handle_command(QueueCommand::Start(vec![id.clone()]));
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            !recycle.load(Ordering::SeqCst),
+            "启动前拒绝不得进入失败清理/回收站"
+        );
+        assert_eq!(
+            fs::read(&existing).expect("已存在输出仍可读"),
+            b"KEEP-START",
+            "启动前拒绝不得删除/改写已存在输出"
+        );
+        assert_root_logged(&state.tasks[0], &existing);
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &existing);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "启动前拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn restore_rejection_does_not_enter_failed_output_cleanup() {
+        let dir = TempDir::new("roots-restore-cleanup");
+        let (root, outside) = roots_fixture(&dir);
+        let existing = outside.join("keep-restore.mp4");
+        fs::write(&existing, b"KEEP-RESTORE").expect("写已存在输出");
+        let (mut state, rx, runner, recycle) =
+            root_guard_engine(&dir, &root, Arc::new(SystemProcessControl::new()));
+        let mut task = Task::new_preset(root.join("restore-cleanup.mp4"), PresetV6::default());
+        task.name = "restore-cleanup".to_owned();
+        task.state = TaskState::Stopped;
+        task.output = existing.clone();
+        let id = task.id.clone();
+        state.handle_command(QueueCommand::RestoreTasks(vec![task]));
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            !recycle.load(Ordering::SeqCst),
+            "恢复拒绝不得进入失败清理/回收站"
+        );
+        assert_eq!(
+            fs::read(&existing).expect("已存在输出仍可读"),
+            b"KEEP-RESTORE",
+            "恢复拒绝不得删除/改写已存在输出"
+        );
+        assert_root_logged(&state.tasks[0], &existing);
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &existing);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "恢复拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn auto_start_rejection_does_not_enter_failed_output_cleanup() {
+        let dir = TempDir::new("roots-autostart-cleanup");
+        let (root, outside) = roots_fixture(&dir);
+        let existing = outside.join("keep-auto.mp4");
+        fs::write(&existing, b"KEEP-AUTO").expect("写已存在输出");
+        let (mut state, rx, runner, recycle) =
+            root_guard_engine(&dir, &root, Arc::new(SystemProcessControl::new()));
+        let mut task = Task::new_preset(root.join("auto-cleanup.mp4"), PresetV6::default());
+        task.name = "auto-cleanup".to_owned();
+        task.output = existing.clone();
+        task.allow_auto_start = true;
+        let id = task.id.clone();
+        state.tasks = vec![task];
+        state.auto_start_enabled = true;
+        state.schedule_from(0);
+        state.check_completion_sound();
+        assert_eq!(runner.spawn_count(), 0);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(
+            !recycle.load(Ordering::SeqCst),
+            "自动开始拒绝不得进入失败清理/回收站"
+        );
+        assert_eq!(
+            fs::read(&existing).expect("已存在输出仍可读"),
+            b"KEEP-AUTO",
+            "自动开始拒绝不得删除/改写已存在输出"
+        );
+        assert_root_logged(&state.tasks[0], &existing);
+        let events = take_events(&rx);
+        assert_task_events(&events, &id, &existing);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::BatchCompleted { has_error: true })),
+            "自动开始拒绝必须计入 BatchCompleted 失败"
+        );
+    }
+
+    #[test]
+    fn rejected_disconnected_process_keeps_identity_on_next_restore_and_stays_monitorable() {
+        let dir = TempDir::new("roots-error-process-restore");
+        let dir2 = TempDir::new("roots-error-process-restore-2");
+        let (root, outside) = roots_fixture(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9401,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        let (mut state, _rx, _runner) =
+            fake_engine_with_roots_and_control(&dir, Some(vec![root.clone()]), 0, control.clone());
+        let outside_output = outside.join("paused-error.mp4");
+        let mut task = restored_task_with_identity(9401, "paused-error", TaskState::Paused);
+        task.output = outside_output.clone();
+        let (disconnected, _changed) = state.apply_restored_tasks(vec![task]);
+        assert_eq!(disconnected, 1);
+        assert_eq!(state.tasks[0].state, TaskState::Error);
+        assert!(state.tasks[0].disconnected);
+        assert_eq!(
+            state.tasks[0]
+                .saved_process
+                .as_ref()
+                .map(|process| process.pid),
+            Some(9401)
+        );
+        assert_eq!(state.tasks[0].process_id, Some(9401));
+        // 模拟退出写盘/下次恢复：快照必须保留 Error + 可监控身份。
+        let snapshot = TaskSnapshot::from_task(&state.tasks[0]);
+        assert_eq!(snapshot.state, TaskState::Error);
+        assert_eq!(
+            snapshot.restored.as_ref().map(|process| process.pid),
+            Some(9401)
+        );
+        let restored = snapshot.to_task();
+        let (mut next, rx, _runner2) =
+            fake_engine_with_roots_and_control(&dir2, Some(vec![root.clone()]), 0, control.clone());
+        next.handle_command(QueueCommand::RestoreTasks(vec![restored]));
+        assert_eq!(next.tasks.len(), 1);
+        assert_eq!(next.tasks[0].state, TaskState::Error);
+        assert!(
+            next.tasks[0].disconnected,
+            "下次恢复必须重新接上断开监控，不得丢失存活进程"
+        );
+        assert!(next.tasks[0].is_executing(), "仍占执行位以便停止/等待");
+        assert_eq!(
+            next.tasks[0]
+                .saved_process
+                .as_ref()
+                .map(|process| process.pid),
+            Some(9401)
+        );
+        assert_eq!(next.tasks[0].process_id, Some(9401));
+        assert!(next.tasks[0].can_stop(), "下次恢复后仍可停止该进程");
+        assert!(!next.tasks[0].can_resume(), "Error 状态不可续写");
+        assert!(control.signals().is_empty(), "下次恢复不得发送信号/杀进程");
+        let events = take_events(&rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueueEvent::Restored {
+                tasks: 1,
+                disconnected: 1
+            }
+        )));
+        // 监控：进程消失后轮询判定已停止，身份清空（不遗留孤儿身份）。
+        control.remove_identity(9401);
+        assert!(next.poll_disconnected());
+        assert_eq!(next.tasks[0].state, TaskState::Stopped);
+        assert!(!next.tasks[0].disconnected);
+        assert!(next.tasks[0].saved_process.is_none());
+        assert_eq!(next.tasks[0].process_id, None);
+        assert!(control.signals().is_empty(), "监控轮询不得发送信号");
+    }
+
+    #[test]
+    fn rejected_disconnected_process_survives_detach_and_is_stoppable_after_restart() {
+        let dir = TempDir::new("roots-error-process-detach");
+        let (root, outside) = roots_fixture(&dir);
+        let control = Arc::new(FakeControl::default());
+        control.set_identity(ProcessIdentity {
+            pid: 9411,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_identity(ProcessIdentity {
+            pid: 9412,
+            start_ticks: 77,
+            boot_id: "test-boot".to_owned(),
+        });
+        control.set_start_utc_ms(9411, 1_700_000_000_123);
+        control.set_start_utc_ms(9412, 1_700_000_000_123);
+        let (tx, rx) =
+            start_engine_with_roots_and_control(&dir, vec![root.clone()], control.clone());
+        let mut paused = restored_task_with_identity(9411, "paused-error", TaskState::Paused);
+        paused.output = outside.join("paused-error.mp4");
+        if let Some(saved) = paused.saved_process.as_mut() {
+            saved.start_time_utc_ms = Some(1_700_000_000_123);
+        }
+        let mut running = restored_task_with_identity(9412, "running-error", TaskState::Running);
+        running.output = outside.join("running-error.mp4");
+        if let Some(saved) = running.saved_process.as_mut() {
+            saved.start_time_utc_ms = Some(1_700_000_000_123);
+        }
+        let running_id = running.id.clone();
+        tx.send(QueueCommand::RestoreTasks(vec![paused, running]))
+            .expect("发送 RestoreTasks");
+        let tasks = wait_snapshot(&rx, Duration::from_secs(3), |tasks| {
+            tasks.len() == 2
+                && tasks
+                    .iter()
+                    .all(|task| task.state == TaskState::Error && task.disconnected)
+        });
+        assert!(tasks.iter().all(|task| task.pid.is_some()));
+        assert!(control.signals().is_empty(), "恢复拒绝不得发送信号");
+        // 退出 Detach：保存队列（Error + 存活断开身份），不杀/不发信号。
+        tx.send(QueueCommand::Detach).expect("发送 Detach");
+        wait_finished(&rx);
+        assert!(
+            control.signals().is_empty(),
+            "Detach 退出不得向根拒绝任务发送信号"
+        );
+        let saved = load_saved_tasks(&dir);
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved.iter().all(|task| task.state == TaskState::Running),
+            "v3 只为 Running/Paused 持久化恢复身份（不改 persistence），落盘以 Running 代理"
+        );
+        let saved_pids: Vec<u32> = saved
+            .iter()
+            .filter_map(|task| task.saved_process.as_ref().map(|process| process.pid))
+            .collect();
+        assert_eq!(
+            saved_pids.len(),
+            2,
+            "退出快照必须保留可监控身份（不得丢失存活进程）"
+        );
+        // 下次启动恢复：重新接上断开监控（Error 保持、身份保留、不发送信号）。
+        let (tx2, rx2) =
+            start_engine_with_roots_and_control(&dir, vec![root.clone()], control.clone());
+        let tasks2 = wait_snapshot(&rx2, Duration::from_secs(3), |tasks| {
+            tasks.len() == 2
+                && tasks.iter().all(|task| {
+                    task.state == TaskState::Error && task.disconnected && task.pid.is_some()
+                })
+        });
+        assert!(tasks2.iter().any(|task| task.pid == Some(9411)));
+        assert!(tasks2.iter().any(|task| task.pid == Some(9412)));
+        assert!(
+            control.signals().is_empty(),
+            "重启恢复不得向根拒绝任务发送信号"
+        );
+        // 监控：9411 进程消失 → PollDisconnected 判定已停止；9412 仍保留断开监控。
+        control.remove_identity(9411);
+        tx2.send(QueueCommand::PollDisconnected)
+            .expect("发送 PollDisconnected");
+        let tasks2 = wait_snapshot(&rx2, Duration::from_secs(3), |tasks| {
+            tasks.iter().any(|task| {
+                task.name == "paused-error"
+                    && task.state == TaskState::Stopped
+                    && !task.disconnected
+                    && task.pid.is_none()
+            }) && tasks.iter().any(|task| {
+                task.name == "running-error"
+                    && task.state == TaskState::Error
+                    && task.disconnected
+                    && task.pid == Some(9412)
+            })
+        });
+        assert!(tasks2.iter().any(|task| task.name == "running-error"));
+        // 可停：9412 仍存活断开，Stop 发 TERM→KILL 并置已停止。
+        tx2.send(QueueCommand::Stop(vec![running_id]))
+            .expect("发送 Stop");
+        let tasks2 = wait_snapshot(&rx2, Duration::from_secs(5), |tasks| {
+            tasks.len() == 2
+                && tasks.iter().all(|task| {
+                    task.state == TaskState::Stopped && !task.disconnected && task.pid.is_none()
+                })
+        });
+        assert!(tasks2.iter().all(|task| task.state == TaskState::Stopped));
+        assert_eq!(
+            control.signals(),
+            vec![(9412, "TERM"), (9412, "KILL")],
+            "Stop 必须终止重启后仍存活的根拒绝进程"
+        );
+        shutdown(&tx2, &rx2);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10822,9 +12285,9 @@ mod tests {
 mod child_affinity_port_tests {
     use super::{ChildHandle, ExitInfo, LineEvent, apply_child_affinity, format_affinity_cores};
     use super::{ProcessAffinityError, ProcessError};
+    use crate::time::Duration;
     use crossbeam_channel::Receiver;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     /// 记录 set_affinity 调用并可注入结果的假子进程句柄。
     #[derive(Default)]
@@ -11634,8 +13097,8 @@ mod failed_output_cleanup_tests {
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-cleanup-non-mp4-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            crate::time::SystemTime::now()
+                .duration_since(crate::time::UNIX_EPOCH)
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));

@@ -5,18 +5,37 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 
+[features]
+# E2E 测试锚点（`crates/ui/src/e2e.rs`）；生产构建不启用。
+e2e = []
+
 [dependencies]
 ffmpegfreeui-rs-core = { workspace = true }
-ffmpegfreeui-rs-platform = { workspace = true }
-eframe = { workspace = true }
 egui = { workspace = true }
 egui_extras = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }
 # 附加内容页元数据/附件 JSON 导入导出
 serde_json = { workspace = true }
 
-# 系统原生文件/文件夹选择器（Linux 走 XDG Desktop Portal：KDE Dolphin/GNOME 等；Windows/macOS 原生）
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ffmpegfreeui-rs-platform = { workspace = true }
+# 原生渲染器：wgpu + X11/Wayland（Web 构建不启用，见下方 wasm 目标）。
+eframe = { workspace = true, features = ["wgpu", "x11", "wayland"] }
+# 系统原生文件/文件夹选择器（Linux 走 XDG Desktop Portal：KDE Dolphin/GNOME 等；Windows/macOS 原生）。
+# wasm 无 rfd FileDialog；Web 端由服务端文件 API 提供选择。
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm 渲染器：仅 glow/WebGL2（单渲染器；不编译 wgpu 及其传递依赖）。
+eframe = { workspace = true, features = ["glow"] }
+# Browser WebUI: the native platform crate targets desktop OSes; a wasm shim
+# exposes the data/API surface the egui pages need. Remote service APIs replace
+# local FS/process/FFmpeg operations. `lib.rs` aliases this crate to
+# `ffmpegfreeui_rs_platform` for wasm builds.
+ffmpegfreeui-rs-platform-wasm = { package = "ffmpegfreeui-rs-platform-wasm", path = "../platform-wasm" }
+# std::time::Instant / SystemTime panic on wasm32-unknown-unknown; UI modules
+# import them through crate::time, which maps to web-time in the browser.
+web-time = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 强制走 winit EventLoopBuilderExtX11，不修改进程环境变量。

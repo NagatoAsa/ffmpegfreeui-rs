@@ -2,40 +2,17 @@
 //!
 //! 3FUI 的 `ModernComboBox.PrefixText` / `ModernTextBox.PrefixText` 把标签和
 //! 控件色画在同一个 32px 控件内部；本文件仅用 egui 原生 `ComboBox` /
-//! `TextEdit` 的富文本与 `prefix` 能力做等价排版，不改共享 widgets 模块。
+//! `TextEdit` 的富文本与 `prefix` 能力做等价排版；控件表面/输入视觉复用
+//! `widgets` 的共享组合控件原语，不再自带样式副本。
 
 use eframe::egui;
 
 use crate::theme::{self, Theme};
 use crate::widgets;
 
-fn style_combo_control(ui: &mut egui::Ui, theme: &Theme) {
-    let radius = egui::CornerRadius::same(theme.radius_lg);
-    let visuals = ui.visuals_mut();
-    let fg = egui::Stroke::new(1.0, theme.button_text);
-    let widgets = &mut visuals.widgets;
-    widgets.inactive.weak_bg_fill = theme.control_surface;
-    widgets.hovered.weak_bg_fill = theme.control_surface_hover;
-    widgets.active.weak_bg_fill = theme.control_surface_pressed;
-    for widget in [
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        widget.bg_stroke = egui::Stroke::NONE;
-        widget.corner_radius = radius;
-        widget.fg_stroke = fg;
-        widget.expansion = 0.0;
-    }
-    widgets.open.weak_bg_fill = theme.control_surface_pressed;
-}
-
 /// 供具体编码器下拉等自定义弹层复用：应用与共享下拉一致的扁平控件表面。
 pub(super) fn apply_combo_visuals(ui: &mut egui::Ui, theme: &Theme) {
-    style_combo_control(ui, theme);
-    ui.spacing_mut().interact_size.y = theme.control_height_md;
-    ui.spacing_mut().button_padding = egui::vec2(10.0, 0.0);
+    widgets::apply_combo_control_visuals(ui, theme);
 }
 
 /// 弹出菜单与窗口左右边界保留的最小安全边距。
@@ -213,17 +190,15 @@ pub(super) fn prefixed_editable(
     let field_width = (width - arrow_width).max(60.0);
     let radius = egui::CornerRadius::same(theme.radius_lg);
     let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
-    let focused = enabled && ui.memory(|memory| memory.has_focus(text_id));
     let hovered = enabled && ui.rect_contains_pointer(planned);
     let pressed = enabled
-        && (focused
-            || ui.input(|input| {
-                input.pointer.primary_down()
-                    && input
-                        .pointer
-                        .hover_pos()
-                        .is_some_and(|pos| planned.contains(pos))
-            }));
+        && ui.input(|input| {
+            input.pointer.primary_down()
+                && input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pos| planned.contains(pos))
+        });
     let (outer_rect, outer_response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter().clone();
@@ -235,14 +210,6 @@ pub(super) fn prefixed_editable(
         theme.control_surface
     };
     painter.rect_filled(outer_rect, radius, fill);
-    if focused {
-        painter.rect_stroke(
-            outer_rect,
-            radius,
-            egui::Stroke::new(1.0, theme.focus_border),
-            egui::StrokeKind::Inside,
-        );
-    }
     let text_color = if enabled {
         theme.text
     } else {
@@ -261,9 +228,7 @@ pub(super) fn prefixed_editable(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.spacing_mut().interact_size.y = height;
-                let visuals = ui.visuals_mut();
-                visuals.weak_text_color = Some(theme.watermark);
-                visuals.override_text_color = None;
+                widgets::apply_text_edit_visuals(ui, &theme);
                 let mut edit = egui::TextEdit::singleline(value)
                     .id(text_id)
                     .frame(
@@ -307,16 +272,13 @@ pub(super) fn prefixed_editable(
             },
         )
         .inner;
-    if enabled && !focused && ui.memory(|memory| memory.has_focus(text_id)) {
-        painter.rect_stroke(
-            outer_rect,
-            radius,
-            egui::Stroke::new(1.0, theme.focus_border),
-            egui::StrokeKind::Inside,
-        );
+    let arrow_response =
+        arrow_response.on_hover_text(crate::components::notice::CANDIDATE_LIST_HOVER_HINT);
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_control(&format!("param.arrow.{prefix}"), arrow_response.rect);
+        crate::e2e::record_control(&format!("param.field.{prefix}"), outer_rect);
     }
-    let arrow_response = arrow_response
-        .on_hover_text("从候选列表选择（第一项为空，可清空后自行输入）；也可直接在左侧输入");
     let mut chosen: Option<String> = None;
     let popup_width = popup_content_width_for_control(ui, outer_rect, 200.0);
     egui::Popup::menu(&arrow_response)
@@ -330,7 +292,9 @@ pub(super) fn prefixed_editable(
             ui.set_max_width(popup_width);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             widgets::apply_popup_item_visuals(ui, &theme);
-            for option in options {
+            for (index, option) in options.iter().enumerate() {
+                #[cfg(not(feature = "e2e"))]
+                let _ = index;
                 let label = if option.is_empty() {
                     widgets::EMPTY_LABEL.to_owned()
                 } else {
@@ -339,6 +303,11 @@ pub(super) fn prefixed_editable(
                 let option_response = ui
                     .selectable_label(value.as_str() == option.as_str(), label)
                     .on_hover_text(option.clone());
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(
+                    &format!("param.option.{prefix}.{index}"),
+                    option_response.rect,
+                );
                 if option_response.clicked() {
                     chosen = Some(option.clone());
                     ui.close();
@@ -389,7 +358,6 @@ pub(super) fn prefixed_text_field(
             let id = ui.make_persistent_id("prefixed-text-edit");
             let planned = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
             let hovered = enabled && ui.rect_contains_pointer(planned);
-            let focused = enabled && ui.memory(|memory| memory.has_focus(id));
             let pressed = enabled && input_pointer_down_in(ui, planned);
             let (rect, outer_response) =
                 ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -402,14 +370,6 @@ pub(super) fn prefixed_text_field(
                 theme.control_surface
             };
             painter.rect_filled(rect, radius, fill);
-            if focused {
-                painter.rect_stroke(
-                    rect,
-                    radius,
-                    egui::Stroke::new(1.0, theme.focus_border),
-                    egui::StrokeKind::Inside,
-                );
-            }
             let inner = ui
                 .scope_builder(
                     egui::UiBuilder::new()
@@ -417,9 +377,7 @@ pub(super) fn prefixed_text_field(
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.spacing_mut().interact_size.y = height;
-                        let visuals = ui.visuals_mut();
-                        visuals.weak_text_color = Some(theme.watermark);
-                        visuals.override_text_color = None;
+                        widgets::apply_text_edit_visuals(ui, &theme);
                         let prefix_text = if prefix.is_empty() {
                             String::new()
                         } else {

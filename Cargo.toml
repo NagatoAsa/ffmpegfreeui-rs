@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/core", "crates/platform", "crates/ui", "crates/app"]
+members = ["crates/core", "crates/platform", "crates/platform-wasm", "crates/service", "crates/ui", "crates/app", "crates/web", "crates/ui-web"]
 resolver = "3"
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 license = "MIT"
 authors = ["NagatoAsa"]
@@ -15,11 +15,10 @@ ffmpegfreeui-rs-core = { path = "crates/core" }
 ffmpegfreeui-rs-platform = { path = "crates/platform" }
 ffmpegfreeui-rs-ui = { path = "crates/ui" }
 
-# GUI（eframe 0.37 + wgpu 已在本机 X11/llvmpipe 软件渲染下验证）
+# GUI（eframe 0.37）。渲染器特性按目标在 crates/ui 拆分：native 用 wgpu + x11/wayland
+# （已在本机 X11/llvmpipe 软件渲染下验证），wasm 仅用 glow/WebGL2；这里只保留
+# 各目标共用的非渲染器特性，避免 wasm 包体被 wgpu 撑大。
 eframe = { version = "0.37", default-features = false, features = [
-    "wgpu",
-    "x11",
-    "wayland",
     "default_fonts",
     "clipboard",
     "links",
@@ -40,6 +39,25 @@ sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 crossbeam-channel = "0.5"
+
+# WebUI 服务（仅 crates/web 使用；用户已批准的 Web 例外，桌面不链接）
+axum = "0.8"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "sync",
+    "time",
+    "fs",
+    "io-util",
+    "macros",
+] }
+tower-http = { version = "0.6", default-features = false, features = ["set-header"] }
+argon2 = "0.5"
+rand = "0.9"
+base64 = "0.22"
+# 仅 web 测试使用（tower::ServiceExt::oneshot 直接调用路由，不引入 HTTP 客户端）
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = "thin"

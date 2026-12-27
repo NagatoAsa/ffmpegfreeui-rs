@@ -23,6 +23,8 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::preset::PresetV6;
 
 use crate::events::UiCommand;
+#[cfg(target_arch = "wasm32")]
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::widgets;
@@ -35,6 +37,13 @@ const VPY_DIR: &str = "VapourSynth";
 const BROWSE_ITEM: &str = "浏览 ...";
 /// 调试演示数据开关（截图/人工演示用，不影响正常用户路径）。
 const DEMO_ENV: &str = "FFMPEGFREEUI_RS_DEMO_PRESET";
+
+/// Web：帧服务器脚本选择器的跨帧状态（egui 临时数据；不写本机文件）。
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+struct PendingFrameServerPicker {
+    picker: Option<FilePicker>,
+}
 
 /// 页面顶部说明（`Form_v6_参数面板_视频帧服务器` resx `HCL_视频帧服务器说明.Text`）。
 const FRAMESERVER_INTRO: [&str; 5] = [
@@ -322,21 +331,75 @@ fn render_script_card(state: &mut AppState, ui: &mut egui::Ui, kind: ScriptKind,
             width,
             "",
         );
+        let (filter_name, extensions) = kind.dialog_filter();
+        let browse_script = response.changed && script == BROWSE_ITEM;
+        #[cfg(target_arch = "wasm32")]
+        let mut picked_remote: Option<String> = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let picker_id = ui.make_persistent_id(("frameserver-script-picker", kind.label()));
+            let pending = ui
+                .ctx()
+                .data_mut(|data| data.remove_temp::<PendingFrameServerPicker>(picker_id));
+            if let Some(mut pending) = pending {
+                let Some(mut picker) = pending.picker.take() else {
+                    return;
+                };
+                let active_theme = crate::theme::current(ui.ctx());
+                match picker.show(ui.ctx(), &active_theme) {
+                    FilePickerAction::Open => {
+                        pending.picker = Some(picker);
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(picker_id, pending));
+                    }
+                    FilePickerAction::Cancelled => {}
+                    FilePickerAction::Confirmed(outcome) => {
+                        if let Some(path) = outcome.paths.into_iter().next() {
+                            picked_remote = Some(path.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            if browse_script {
+                let picker =
+                    FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir());
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        picker_id,
+                        PendingFrameServerPicker {
+                            picker: Some(picker),
+                        },
+                    );
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(paths) = crate::native_picker::pick_paths(
+            ui.ctx(),
+            egui::Id::unique(("frameserver-script", kind.label())),
+            crate::native_picker::FallbackPickKind::File,
+            "选择帧服务器脚本文件",
+            &[(filter_name, extensions)],
+            None,
+            None,
+            browse_script,
+        ) && let Some(path) = paths.into_iter().next()
+        {
+            apply_script_to_preset(&mut state.preset, kind, &relative_to_app(&path, app_dir));
+            state.preset_modified = true;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(picked) = picked_remote {
+            apply_script_to_preset(
+                &mut state.preset,
+                kind,
+                &relative_to_app(&PathBuf::from(picked), app_dir),
+            );
+            state.preset_modified = true;
+        }
         if response.changed {
             if script == BROWSE_ITEM {
-                let (filter_name, extensions) = kind.dialog_filter();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择帧服务器脚本文件")
-                    .add_filter(filter_name, extensions)
-                    .pick_file()
-                {
-                    apply_script_to_preset(
-                        &mut state.preset,
-                        kind,
-                        &relative_to_app(&path, app_dir),
-                    );
-                    state.preset_modified = true;
-                }
+                // 浏览由统一选择器入口处理。
             } else {
                 apply_script_to_preset(&mut state.preset, kind, &script);
                 state.preset_modified = true;
@@ -353,26 +416,36 @@ struct ScriptItem {
 }
 
 /// 扫描脚本目录并返回按名称排序的列表；目录不存在时返回空列表。
+///
+/// 浏览器端没有程序目录/本机脚本文件：恒返回空列表（桌面专属脚本发现）。
 fn list_scripts(app_dir: &Path, kind: ScriptKind) -> Vec<ScriptItem> {
-    let dir = app_dir.join(kind.subdir());
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut scripts: Vec<ScriptItem> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !matches_extensions(&path, kind.extensions()) {
-                return None;
-            }
-            Some(ScriptItem {
-                display: relative_to_app(&path, app_dir),
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app_dir, kind);
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = app_dir.join(kind.subdir());
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut scripts: Vec<ScriptItem> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !matches_extensions(&path, kind.extensions()) {
+                    return None;
+                }
+                Some(ScriptItem {
+                    display: relative_to_app(&path, app_dir),
+                })
             })
-        })
-        .collect();
-    scripts.sort_by(|left, right| left.display.cmp(&right.display));
-    scripts
+            .collect();
+        scripts.sort_by(|left, right| left.display.cmp(&right.display));
+        scripts
+    }
 }
 
 /// 扩展名是否在候选集合内（不区分大小写）。
@@ -399,10 +472,18 @@ fn script_kind_for_path(path: &Path) -> Option<ScriptKind> {
 
 /// 程序目录（可执行文件所在目录）；取不到时退回当前目录。
 fn app_directory() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器没有程序目录（脚本目录扫描为空，路径仅作展示相对基准）。
+        PathBuf::from(".")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 /// 把路径转换为「相对程序目录」的展示文本（在程序目录外则保留绝对路径）。
@@ -412,10 +493,16 @@ fn relative_to_app(path: &Path, app_dir: &Path) -> String {
     } else {
         app_dir.join(path)
     };
-    let app_root = app_dir
-        .canonicalize()
-        .unwrap_or_else(|_| app_dir.to_path_buf());
-    let full = absolute.canonicalize().unwrap_or(absolute);
+    #[cfg(target_arch = "wasm32")]
+    let (app_root, full) = (app_dir.to_path_buf(), absolute);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (app_root, full) = {
+        let app_root = app_dir
+            .canonicalize()
+            .unwrap_or_else(|_| app_dir.to_path_buf());
+        let full = absolute.canonicalize().unwrap_or(absolute);
+        (app_root, full)
+    };
     match full.strip_prefix(&app_root) {
         Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
         Err(_) => full.to_string_lossy().into_owned(),
@@ -452,39 +539,47 @@ fn dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
     })
 }
 
-/// 调试演示：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 且脚本为空时，在程序目录写入示例脚本并填入。
+/// 调试演示：`FFMPEGFREEUI_RS_DEMO_PRESET=1` 且脚本为空时，在程序目录写入示例脚本并填入
+/// （仅桌面；浏览器没有程序目录/环境变量）。
 fn seed_demo(state: &mut AppState, app_dir: &Path) {
-    if std::env::var_os(DEMO_ENV).is_none() {
-        return;
-    }
-    if !state.preset.frameserver_avs_script.trim().is_empty()
-        || !state.preset.frameserver_vpy_script.trim().is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        return;
+        let _ = (state, app_dir);
     }
-    let avs = write_demo_script(
-        app_dir,
-        ScriptKind::AviSynth,
-        "示例.avs",
-        "// ffmpegfreeui-rs 演示用 AviSynth 脚本（不会真正执行）\n\
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os(DEMO_ENV).is_none() {
+            return;
+        }
+        if !state.preset.frameserver_avs_script.trim().is_empty()
+            || !state.preset.frameserver_vpy_script.trim().is_empty()
+        {
+            return;
+        }
+        let avs = write_demo_script(
+            app_dir,
+            ScriptKind::AviSynth,
+            "示例.avs",
+            "// ffmpegfreeui-rs 演示用 AviSynth 脚本（不会真正执行）\n\
          # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
          video = FFVideoSource(\"<FilePath>\")\n\
          return video\n",
-    );
-    if let Some(script) = avs {
-        apply_script_to_preset(&mut state.preset, ScriptKind::AviSynth, &script);
-    }
-    let _ = write_demo_script(
-        app_dir,
-        ScriptKind::VapourSynth,
-        "示例.vpy",
-        "# ffmpegfreeui-rs 演示用 VapourSynth 脚本（不会真正执行）\n\
+        );
+        if let Some(script) = avs {
+            apply_script_to_preset(&mut state.preset, ScriptKind::AviSynth, &script);
+        }
+        let _ = write_demo_script(
+            app_dir,
+            ScriptKind::VapourSynth,
+            "示例.vpy",
+            "# ffmpegfreeui-rs 演示用 VapourSynth 脚本（不会真正执行）\n\
          # 在真实脚本中用 <FilePath> 表示输入文件路径\n\
          import vapoursynth as vs\n\
          core = vs.core\n\
          clip = core.ffms2.Source(\"<FilePath>\")\n\
          clip.set_output()\n",
-    );
+        );
+    }
 }
 
 /// 写入一个演示脚本（幂等）；返回相对程序目录的展示路径。
@@ -494,13 +589,21 @@ fn write_demo_script(
     file_name: &str,
     contents: &str,
 ) -> Option<String> {
-    let dir = app_dir.join(kind.subdir());
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(file_name);
-    if !path.is_file() {
-        std::fs::write(&path, contents).ok()?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app_dir, kind, file_name, contents);
+        None
     }
-    Some(relative_to_app(&path, app_dir))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = app_dir.join(kind.subdir());
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(file_name);
+        if !path.is_file() {
+            std::fs::write(&path, contents).ok()?;
+        }
+        Some(relative_to_app(&path, app_dir))
+    }
 }
 
 #[cfg(test)]

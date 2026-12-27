@@ -28,6 +28,11 @@ use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::ToolCommand;
+use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::extract::ExtractTarget;
+use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput};
+use ffmpegfreeui_rs_core::tools::quality::{QualityCommand, QualityJob};
+use ffmpegfreeui_rs_core::tools::whisper::WhisperOptions;
 use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
 
 use crate::events::UiCommand;
@@ -72,7 +77,7 @@ pub(crate) fn tmp_dir(data: &DataPaths) -> PathBuf {
 }
 
 /// 一次「加入编码队列」请求（3FUI 工具入队：任务名 + 输入/输出 + 命令 + 辅助文件）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolRunRequest {
     /// 队列任务使用的 FFmpeg 功能（合并=Concat、混流=Mux、Whisper=Primary）。
     pub feature: FfmpegFeature,
@@ -87,6 +92,138 @@ pub struct ToolRunRequest {
     /// 是否允许参与自动调度（3FUI：混流/合并 False，Whisper 默认 True；
     /// 引擎仍会再与全局自动开始设置取与）。
     pub allow_auto_start: bool,
+    /// Web 适配：结构化工具请求（服务端 `/tools/{tool}/plan|run` 需要完整参数；
+    /// 原生宿主忽略该字段，继续使用上面的命令/辅助文件路径）。
+    pub server: Option<ServerToolRequest>,
+}
+
+/// Web 端工具请求的结构化参数（映射为 `/tools/{tool}/run` 的 DTO 请求体）。
+///
+/// 服务端 `/tools/{tool}/run` 按工具接收完整参数（文件列表/流选择/输出/模型等），
+/// 而原生 `ToolRunRequest` 只带本地构建好的命令；浏览器不能本地构建/校验命令，
+/// 因此以核心类型携带结构化参数，由 `ui-web` 的宿主映射为 JSON 请求。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerToolRequest {
+    /// 合并（`/tools/concat/run`）。
+    Concat {
+        /// 输入文件（按拼接顺序）。
+        files: Vec<std::path::PathBuf>,
+        /// 输出文件。
+        output: std::path::PathBuf,
+    },
+    /// 混流（`/tools/mux/run`）。
+    Mux {
+        /// 输入文件与流选择。
+        files: Vec<MuxInput>,
+        /// 输出文件。
+        output: std::path::PathBuf,
+        /// 默认流设置。
+        defaults: MuxDefaults,
+        /// 章节来源行。
+        chapters_from: Option<usize>,
+        /// 元数据来源行。
+        metadata_from: Option<usize>,
+    },
+    /// 抽流（`/tools/extract/run`）。
+    Extract {
+        /// 源文件。
+        source: std::path::PathBuf,
+        /// 输出目录（空 = 源文件目录）。
+        output_dir: String,
+        /// 抽流目标。
+        targets: Vec<ExtractTarget>,
+    },
+    /// 质量评测（`/tools/quality/run`）。
+    Quality {
+        /// 评测任务。
+        job: Box<QualityJob>,
+        /// 本地规划的命令（预失败项/展示用）。
+        commands: Vec<QualityCommand>,
+        /// AUTO/手动模型说明。
+        note: String,
+        /// 是否保留已有成绩（只跑缺失项）。
+        preserve_existing: bool,
+    },
+    /// 比特率分析（`/tools/bitrate/run`）。
+    Bitrate {
+        /// 待分析文件。
+        files: Vec<bitrate::BitrateRequestFile>,
+        /// 聚合精度。
+        precision: BitratePrecision,
+        /// 查看类型。
+        view: BitrateView,
+    },
+    /// Whisper 字幕（`/tools/whisper/run`）。
+    Whisper {
+        /// Whisper 参数。
+        options: Box<WhisperOptions>,
+    },
+}
+
+impl ServerToolRequest {
+    /// 该请求使用的 FFmpeg 功能（3FUI：合并/混流/Whisper 主功能/…）。
+    #[must_use]
+    pub fn feature(&self) -> FfmpegFeature {
+        match self {
+            Self::Concat { .. } => FfmpegFeature::Concat,
+            Self::Mux { .. } => FfmpegFeature::Mux,
+            Self::Extract { .. } => FfmpegFeature::Extract,
+            Self::Quality { .. } => FfmpegFeature::Quality,
+            Self::Bitrate { .. } => FfmpegFeature::Bitrate,
+            Self::Whisper { .. } => FfmpegFeature::PrimaryEncode,
+        }
+    }
+
+    /// 稳定工具名（与 `/tools/{tool}` 路由一致）。
+    #[must_use]
+    pub fn tool_id(&self) -> &'static str {
+        match self {
+            Self::Concat { .. } => "concat",
+            Self::Mux { .. } => "mux",
+            Self::Extract { .. } => "extract",
+            Self::Quality { .. } => "quality",
+            Self::Bitrate { .. } => "bitrate",
+            Self::Whisper { .. } => "whisper",
+        }
+    }
+}
+
+/// Web 端同步探测缓存未命中时宿主返回的固定中文提示（见 `ui-web::core::tools`）。
+pub const PROBE_PENDING_MESSAGE: &str = "正在读取媒体信息…";
+
+/// 同步探测错误是否为「异步探测进行中」的固定提示。
+#[must_use]
+pub fn is_probe_pending(error: &str) -> bool {
+    error == PROBE_PENDING_MESSAGE
+}
+
+/// Web 端操作按钮的禁用原因（原生恒为 `None`，保持原有行为）。
+#[must_use]
+pub fn action_disabled_reason(app: &AppState) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.capabilities_disabled_reason()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Web 端 Whisper 滤镜缺失时的禁用原因（原生保持原行为：仅禁用按钮不显示原因）。
+#[must_use]
+pub fn whisper_filter_disabled_reason(available: Option<bool>) -> Option<&'static str> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (available == Some(false))
+            .then_some("当前 FFmpeg 缺少 whisper 滤镜，无法添加 Whisper 字幕任务")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = available;
+        None
+    }
 }
 
 /// 工具页数据/执行宿主（app 侧实现）。
@@ -270,15 +407,17 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>
     }
     let ctx = ui.ctx().clone();
     egui::Frame::NONE
-        .inner_margin(egui::Margin::same(20))
+        .inner_margin(egui::Margin::same(theme.page_padding as i8))
         .show(ui, |ui| {
-            // 工具内容最大 848px，且不超过去掉 20px 内边距后的实际可用宽度。
-            let content_width = ui.available_width().min(848.0);
+            // 工具内容使用统一的页/card 内边距后的全部可用宽度：右侧与左侧同留
+            // `theme.page_padding`，不再用固定 848px 上限在宽窗留下额外空白。
+            let content_width = ui.available_width();
             ui.set_max_width(content_width);
             let tool_page_rect = ui.available_rect_before_wrap();
             if !host_installed() {
                 render_host_banner(ui, theme);
             }
+            render_web_capability_banner(ui, state, theme);
             // 工具页按原版 1200×700 的紧凑首屏排版；列表自己消耗剩余高度并滚动。
             // 不再无条件套整页 ScrollArea，否则可用高度为无穷，Dock Fill 列表与底栏无法对齐，
             // 还会让本来应完整可见的按钮/参数掉到首屏之外。
@@ -327,11 +466,8 @@ fn with_page_state<T: Default + Clone + Send + Sync + 'static>(
     ctx.data_mut(|data| data.insert_temp(id, page_state));
 }
 
-/// 3FUI 平铺分组：无卡片边框（集成工具子 Form 为 20 padding 平铺分组）。
-pub(crate) fn flat_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    add_contents(ui);
-    ui.add_space(8.0);
-}
+/// 3FUI 平铺分组（共享设置/工具/监控布局原语）。
+pub(crate) use crate::components::settings::flat_group;
 
 // ---------------------------------------------------------------------------
 // 3FUI 集成工具布局原语（对齐 6.6.8 `Form_v6_集成工具_*` 的 Panel 行）
@@ -506,21 +642,28 @@ pub fn editable_paths(
         .inner;
     let (outcome, _selected) = outcome;
     let mut changed = outcome.changed;
-    if widgets::secondary_button(ui, "添加文件…")
+    let browse_files = widgets::secondary_button(ui, "添加文件…")
         .on_hover_text("使用系统文件选择器添加一个或多个文件")
-        .clicked()
-        && let Some(paths) = rfd::FileDialog::new()
-            .set_title(label)
-            .add_filter(
+        .clicked();
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ui.ctx(),
+        egui::Id::unique(("tools-editable-paths", id)),
+        crate::native_picker::FallbackPickKind::Files,
+        label,
+        &[
+            (
                 "媒体文件",
                 &[
                     "mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "flv", "mp3", "wav", "flac",
                     "m4a", "aac",
                 ],
-            )
-            .add_filter("所有文件", &["*"])
-            .pick_files()
-    {
+            ),
+            ("所有文件", &["*"]),
+        ],
+        None,
+        None,
+        browse_files,
+    ) {
         for path in paths {
             let text = path.to_string_lossy().into_owned();
             if !items.contains(&text) {
@@ -600,8 +743,109 @@ pub fn submit_queue_with_files(
         commands,
         extra_files,
         allow_auto_start,
+        server: None,
     });
     true
+}
+
+/// Web 端：提交结构化工具请求（经宿主 `/tools/{tool}/plan|run`）。
+///
+/// 原生页面不使用该入口（继续本地构建命令后走 `submit_queue*`）。
+pub fn submit_server_tool(server: ServerToolRequest) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    host.submit_queue(ToolRunRequest {
+        feature: server.feature(),
+        task_name: String::new(),
+        input: None,
+        commands: Vec::new(),
+        extra_files: Vec::new(),
+        allow_auto_start: false,
+        server: Some(server),
+    });
+    true
+}
+
+/// Web 端：远程文件选择器打开（使用 `FilePicker`，浏览服务端媒体根）。
+#[cfg(target_arch = "wasm32")]
+pub fn open_remote_picker(
+    picker: &mut Option<crate::file_picker::FilePicker>,
+    mode: crate::file_picker::FilePickerMode,
+) {
+    if picker.is_none() {
+        *picker = Some(crate::file_picker::FilePicker::new(
+            mode,
+            crate::file_picker::FilePicker::default_start_dir(),
+        ));
+    }
+}
+
+/// Web 端：每帧驱动远程文件选择器，返回确认结果。
+#[cfg(target_arch = "wasm32")]
+pub fn show_remote_picker(
+    picker: &mut Option<crate::file_picker::FilePicker>,
+    ctx: &egui::Context,
+    theme: &Theme,
+) -> Option<crate::file_picker::FilePickerOutcome> {
+    let mut current = picker.take()?;
+    match current.show(ctx, theme) {
+        crate::file_picker::FilePickerAction::Open => {
+            *picker = Some(current);
+            None
+        }
+        crate::file_picker::FilePickerAction::Cancelled => None,
+        crate::file_picker::FilePickerAction::Confirmed(outcome) => Some(outcome),
+    }
+}
+
+/// Web 端：能力不可用横幅（原生 `action_disabled_reason` 恒为 `None`，不渲染）。
+fn render_web_capability_banner(ui: &mut egui::Ui, state: &AppState, theme: Theme) {
+    let Some(reason) = action_disabled_reason(state) else {
+        return;
+    };
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            theme.error.r(),
+            theme.error.g(),
+            theme.error.b(),
+            24,
+        ))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::chip(ui, "FFmpeg 能力不可用", theme.error);
+                widgets::wrapped_label(
+                    ui,
+                    format!("{reason}（工具的探测/计划/运行按钮已禁用）"),
+                    theme.text_secondary,
+                    theme.font_small,
+                );
+            });
+        });
+    ui.add_space(6.0);
+}
+
+/// E2E 测试锚点（仅 `e2e` feature；生产构建不含该模块调用）。
+pub fn record_anchor(rect: egui::Rect, name: &str) {
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_control(name, rect);
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        let _ = (rect, name);
+    }
+}
+
+/// 主操作按钮（开始/打开/入队等）的 e2e 锚点：可用时记录原名，禁用时记录
+/// `<name>_disabled`，供“无 FFmpeg 时操作被禁用”的真实断言（仅 e2e feature）。
+pub fn record_action_anchor(rect: egui::Rect, name: &str, enabled: bool) {
+    if enabled {
+        record_anchor(rect, name);
+    } else {
+        record_anchor(rect, &format!("{name}_disabled"));
+    }
 }
 
 /// 读取本帧拖放的文件/目录并展开（目录取顶层文件，按名称不区分大小写排序）。
@@ -620,28 +864,38 @@ pub fn take_dropped_paths(ui: &egui::Ui) -> Vec<PathBuf> {
 }
 
 /// 展开拖入路径：目录只取顶层文件(3FUI `SearchOption.TopDirectoryOnly`)。
+///
+/// 浏览器端不实现拖放（无上传/拖放/建目录），恒返回空列表；路径选择经 FileSource。
 pub fn expand_dropped_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut result = Vec::new();
-    for path in paths {
-        if path.is_dir() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.is_file())
-                .collect();
-            files.sort_by_key(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().to_lowercase())
-                    .unwrap_or_default()
-            });
-            result.extend(files);
-        } else if path.is_file() {
-            result.push(path);
-        }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = paths;
+        Vec::new()
     }
-    result
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut result = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                let Ok(entries) = std::fs::read_dir(&path) else {
+                    continue;
+                };
+                let mut files: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| path.is_file())
+                    .collect();
+                files.sort_by_key(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase())
+                        .unwrap_or_default()
+                });
+                result.extend(files);
+            } else if path.is_file() {
+                result.push(path);
+            }
+        }
+        result
+    }
 }
 
 /// 页面内状态文字。

@@ -14,21 +14,27 @@
 //! Enter 开始 / Delete 移除 / Space 暂停恢复、名称内联编辑、拖动排序（运行中拒绝）、
 //! 拖文件进列表批量加任务、双击（完成→打开输出 / 未处理→查看参数 / 其它→任务日志）。
 
+use crate::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+
+use crate::time::Instant;
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 use ffmpegfreeui_rs_core::settings::Settings;
-use ffmpegfreeui_rs_platform::paths::{RevealOutcome, reveal_many};
+use ffmpegfreeui_rs_platform::paths::RevealOutcome;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_platform::paths::reveal_many;
 
 use crate::components::menu;
 use crate::events::{ConfirmAction, ConfirmDialog, NotificationLevel, UiCommand};
 pub use crate::events::{QueueBatchAddOutcome, QueueBatchOrigin};
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
+use crate::native_picker;
 use crate::pages::{queue_log, queue_view_params};
 use crate::state::{AppState, TaskSummaryState};
 use crate::table_layout::{ColumnLayoutState, ColumnSpec};
@@ -400,10 +406,18 @@ pub struct QueueBatchAddRequest {
     pub paths: Vec<String>,
     /// `PresetV6` 的 JSON 序列化。
     pub preset_json: String,
+    /// 已保存预设名称（Web `POST /queue/files` 的 `preset` 字段）。
+    ///
+    /// `Some` 时适配层只发送 `preset`（服务端按内置 → 用户 → 社区解析），
+    /// 不再发送 `preset_json`；`None` 时发送 `preset_json`（未保存/新建预设，
+    /// 仅内存不写盘）。
+    pub preset_name: Option<String>,
     /// 来源（准备页/队列页）。
     pub origin: QueueBatchOrigin,
     /// 是否在展开前按输入顺序检查第一个缺失文件（目录也视为缺失）。
     pub check_missing: bool,
+    /// 是否允许批内任务自动开始（Web `POST /queue/files` 的 `allow_auto_start`）。
+    pub allow_auto_start: bool,
     /// 请求编号；`0` 表示由桥生成。
     pub request_id: u64,
 }
@@ -419,10 +433,27 @@ impl QueueBatchAddRequest {
         Self {
             paths,
             preset_json,
+            preset_name: None,
             origin,
             check_missing,
+            allow_auto_start: true,
             request_id: 0,
         }
+    }
+
+    /// 指定已保存预设名称（Web 端 `POST /queue/files` 用预设名入队）。
+    #[must_use]
+    pub fn with_preset_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.preset_name = (!name.trim().is_empty()).then_some(name);
+        self
+    }
+
+    /// 指定批级 `allow_auto_start`（默认 `true`，对应旧桥语义）。
+    #[must_use]
+    pub fn with_allow_auto_start(mut self, allow: bool) -> Self {
+        self.allow_auto_start = allow;
+        self
     }
 
     /// 指定请求编号（UI 侧 pending 关联用）。
@@ -467,6 +498,20 @@ pub trait QueueBridge: Send + Sync {
     /// 默认空实现：演示/截图等未接线环境忽略即可；app 适配层转发给
     /// `QueueWiring::reload_settings`。
     fn reload_settings(&self, _settings: &Settings) {}
+
+    /// 请求任务详情（`GET /tasks/{id}`；Web 查看参数窗口用它回填参数总览、
+    /// 命令行与 `QueueUiSnapshot.presets`）。
+    ///
+    /// 默认空实现：原生/假桥的 `QueueTaskUi` 已携带 `parameter_overview` 与
+    /// `command_line`，无需额外请求。
+    fn request_task_detail(&self, _task_id: &str) {}
+
+    /// 队列快照是否已从远端加载完成（Web 端登录/401 后异步拉取；原生默认 true）。
+    ///
+    /// 未加载时页面不得把空快照误判为「任务已移除」而关闭日志 Tab。
+    fn is_loaded(&self) -> bool {
+        true
+    }
 
     /// 退出确认后立即保存编码队列（3FUI `编码队列_v6.立即保存队列`）。
     ///
@@ -521,6 +566,9 @@ pub struct QueuePageState {
     pub name_editing: Option<String>,
     /// 名称编辑缓冲。
     pub name_buffer: String,
+    /// 进入内联重命名的那次点击尚未遇到后续指针点击；用于把“快速双击”的第二击
+    /// 归为行双击动作，同时避免把编辑框内稍后的双击（选词）吞成行双击。
+    name_edit_click_pending: bool,
     /// 最近一次快照时间（节流）。
     last_snapshot_at: Option<Instant>,
     /// 共享快照缓存（节流窗口内复用桥发布的同一 `Arc`，不逐帧深克隆）。
@@ -531,8 +579,23 @@ pub struct QueuePageState {
     table_rect: Option<egui::Rect>,
     /// 日志窗口状态。
     pub log_view: queue_log::LogWindowState,
+    /// 已同步的日志会话代次（桥在登出/401 清订阅时递增，用于重置日志窗加载标记）。
+    log_session_generation: u64,
     /// 查看参数窗口状态。
     pub params_view: queue_view_params::ParamsViewState,
+    /// 查看参数窗口已请求过任务详情的任务 id（避免重复/失败后逐帧重试；关闭窗口或切换任务后重置）。
+    params_detail_requested: Option<String>,
+    /// Web：等待 `GET /tasks/{id}` 回填预设后执行的「将任务参数覆盖到参数面板」任务 id。
+    ///
+    /// 会话代次变化（登出/401 重登）时与 `detail_requested` 一并清理，避免旧任务 id
+    /// 的挂起动作/预取记录影响同 id 的新任务；原生不请求详情（字段仅原生测试/清理用）。
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pending_params_to_panel: Option<String>,
+    /// Web：已请求过任务详情的选中任务 id（避免逐帧重复请求；任务移除/会话重置后清理）。
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    detail_requested: HashSet<String>,
+    /// 待浏览器异步剪贴板确认的复制反馈（成功/失败通知只在 Promise 确认后显示）。
+    pending_copies: Vec<QueuePendingCopy>,
     /// 上次日志窗口是否打开（检测关闭事件发送 `CloseLog`）。
     log_was_open: bool,
     /// 上次同步到日志窗口的单个选中任务（避免关闭 Tab 后同一选择下一帧又被自动重开）。
@@ -567,11 +630,24 @@ pub struct QueuePageState {
     table_width: Option<f32>,
     /// 8 列当前布局与表头拖动状态（列宽求解/相邻列转移/释放提交共用）。
     column_layout: ColumnLayoutState,
+    /// 无头/容器/强制自研模式下的内置文件选择器（任务管理菜单「添加文件到队列」）。
+    picker: Option<FilePicker>,
     /// 数据目录根（`<数据目录>/ui-layout.json` 所在目录；由 [`render`] 每帧下发）。
     ///
     /// 为 `None` 时（直接调用 [`render_table`] 的测试/预览路径）列宽只在 egui 临时数据里
     /// 保留，不落盘。
     data_root: Option<PathBuf>,
+}
+
+/// 队列页待确认的浏览器剪贴板复制反馈（单个 ticket 一次消费）。
+#[derive(Debug, Clone, Default)]
+struct QueuePendingCopy {
+    /// 异步复制状态机（`Pending` 时无任何可见成功/失败提示）。
+    feedback: crate::remote::browser::CopyFeedback,
+    /// 成功/失败通知锚点（触发按钮/菜单项）。
+    anchor: Option<egui::Rect>,
+    /// 确认成功后的通知文本（如「已复制 2 个路径」）。
+    success: String,
 }
 
 /// 框选（rubber band）状态：在表格空白区按下主键拖动，选中与框选矩形相交的任务行。
@@ -680,6 +756,17 @@ pub fn apply_selection_click(
     let mut result = HashSet::new();
     result.insert(clicked.clone());
     (result, Some(clicked.clone()))
+}
+
+/// 3FUI「慢速点击重命名」的命中判定：仅当行在点击前已选中、指针命中任务名，
+/// 且没有 Ctrl/Shift/Alt/Command 等修饰键时才进入内联编辑；带修饰键的点击
+/// 必须走原生选择逻辑（追加/范围/切换），不能抢成重命名。
+fn should_begin_inline_rename(
+    was_selected: bool,
+    name_clicked: bool,
+    modifiers: egui::Modifiers,
+) -> bool {
+    was_selected && name_clicked && !modifiers.any()
 }
 
 /// 按队列顺序返回选中任务 id（未知 id 忽略）。
@@ -874,6 +961,71 @@ pub fn classify_locate_targets(
             }
             LocateCandidate::Missing => targets.missing += 1,
         }
+    }
+    targets
+}
+
+/// Web 端「复制路径」：选中任务的输出（优先）与输入路径，按队列顺序去重。
+///
+/// 浏览器不能打开本机文件管理器；「复制路径」保留原生定位输入/输出的路径信息，
+/// 不依赖本机文件存在性，也不要求路径在媒体根内（路径来自队列快照）。
+#[must_use]
+pub fn web_locate_copy_paths(snapshot: &QueueUiSnapshot, ids: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    for id in ids {
+        let Some(task) = task_by_id(snapshot, id) else {
+            continue;
+        };
+        if let Some(output) = task
+            .output_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            && seen.insert(output.to_owned())
+        {
+            paths.push(output.to_owned());
+        }
+        if let Some(input) = task_input_path(snapshot, id).filter(|path| !path.trim().is_empty())
+            && seen.insert(input.clone())
+        {
+            paths.push(input);
+        }
+    }
+    paths
+}
+
+/// Web 端可下载输出：仅非未开始任务的输出且位于媒体根内（`/api/v1/media?path=`）。
+///
+/// 与原生定位输出语义一致：未开始任务不定位输出（即使有同名输出路径）；输出不在
+/// 任何媒体根内时不可下载（菜单项静默禁用，不附 Web 说明），用户仍可「复制路径」。
+#[must_use]
+pub fn web_locate_downloads(
+    snapshot: &QueueUiSnapshot,
+    ids: &[String],
+    roots: &[PathBuf],
+) -> Vec<crate::remote::browser::DownloadTarget> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut targets = Vec::new();
+    for id in ids {
+        let Some(task) = task_by_id(snapshot, id) else {
+            continue;
+        };
+        if matches!(task.state, QueueTaskState::Pending) {
+            continue;
+        }
+        let Some(output) = task
+            .output_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+        else {
+            continue;
+        };
+        if !crate::file_picker::is_within_media_roots(roots, std::path::Path::new(output))
+            || !seen.insert(output.to_owned())
+        {
+            continue;
+        }
+        targets.push(crate::remote::browser::media_download_target(output));
     }
     targets
 }
@@ -1567,6 +1719,10 @@ struct Pending {
     open_log: Option<String>,
     open_params: Option<String>,
     open_path: Option<String>,
+    /// Web 定位：复制路径（输出优先 + 输入，按任务顺序去重）。
+    web_locate_copy_paths: Option<Vec<String>>,
+    /// Web 定位：可下载输出（媒体根内、非未开始任务）。
+    web_locate_downloads: Option<Vec<crate::remote::browser::DownloadTarget>>,
     prompt: Option<String>,
 }
 
@@ -1598,11 +1754,23 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
     let ctx = ui.ctx().clone();
     let theme = theme::current(&ctx);
     let mut page = take_page_state(&ctx);
+    // 登出/401 会话清理后（桥清空订阅/缓存）：重置日志窗加载标记与缓存行，
+    // 使重登后已打开的日志 Tab 重新发起 POST 订阅并收到日志。
+    sync_log_session(&mut page, queue_log::session_generation());
     // 列宽落盘位置：与窗口几何共用 `<数据目录>/ui-layout.json`（见 crate::ui_layout）。
     page.data_root = Some(state.data.root.clone());
     let interval = snapshot_interval(&state.settings);
     let snapshot = obtain_snapshot(&mut page, state, interval);
+    // 错误弹窗「查看日志」：选中失败任务并打开日志窗口；任务已被移除时由
+    // `sync_log_selection` 按既有「任务已移除」语义清理。
+    if let Some(task_id) = crate::events::take_open_task_log() {
+        page.selected = HashSet::from([task_id.clone()]);
+        page.log_view.open_task(task_id);
+        page.log_synced_selection = None;
+    }
     prune_selection(&mut page.selected, &snapshot.tasks);
+    sync_web_detail_requests(&mut page, &snapshot);
+    sync_pending_params_to_panel(&mut page, &snapshot, state);
     let show_latest_log = state.settings.queue.show_latest_log;
 
     let mut pending = Pending::default();
@@ -1643,13 +1811,126 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand
 
     poll_locate_completion(&mut page);
     apply_pending(state, &ctx, &mut page, pending, &snapshot, cmd_tx);
+    poll_pending_copy_feedback(state, &mut page);
     sync_log_selection(&mut page, &snapshot);
     render_windows(&ctx, &theme, &snapshot, &mut page, state);
     render_locate_confirm(state, &ctx, &mut page, cmd_tx);
+    poll_queue_picker(&mut page, &ctx, &theme, state);
     put_page_state(&ctx, page);
 
     // 3FUI 队列页按设置刷新速度定时刷新；有运行任务时保持该节奏。
     ctx.request_repaint_after(interval);
+}
+
+/// 同步日志窗会话状态：会话代次变化时清每 Tab 加载标记/缓存行并丢弃节流快照，
+/// 让重登后的队列页从桥重新取快照、对仍打开的日志 Tab 重新订阅。
+fn sync_log_session(page: &mut QueuePageState, generation: u64) {
+    if page.log_session_generation == generation {
+        return;
+    }
+    page.log_session_generation = generation;
+    page.log_view.reset_for_session();
+    page.log_synced_selection = None;
+    // 登出/401 重登后清 Web 任务详情预取记录与延迟动作：任务 id 相同也会被重新
+    // 预取；挂起的「任务参数覆盖到参数面板」不得在重登后套用到旧/新同 id 任务。
+    page.detail_requested.clear();
+    page.pending_params_to_panel = None;
+    page.pending_copies.clear();
+    page.invalidate_snapshot();
+}
+
+/// Web 选中任务时按需请求 `GET /tasks/{id}` 回填参数总览/命令行/预设
+/// （供右键「查看任务参数」「将任务参数覆盖到参数面板」与「应用预设」计数使用）。
+///
+/// 每个任务只请求一次（失败不逐帧重试；打开查看参数窗口仍可重新请求）；任务被移除或
+/// 会话代次变化后清理记录。原生的 `QueueTaskUi` 已携带这些字段，不做额外请求。
+fn sync_web_detail_requests(page: &mut QueuePageState, snapshot: &QueueUiSnapshot) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        page.detail_requested
+            .retain(|id| snapshot.tasks.iter().any(|task| task.id == *id));
+        let selected = selected_ids(&snapshot.tasks, &page.selected);
+        let mut requested = false;
+        for id in selected {
+            if page.detail_requested.contains(&id) {
+                continue;
+            }
+            let Some(task) = task_by_id(snapshot, &id) else {
+                continue;
+            };
+            if !task_needs_detail(task) {
+                continue;
+            }
+            let Some(bridge_handle) = bridge() else {
+                break;
+            };
+            bridge_handle.request_task_detail(&id);
+            page.detail_requested.insert(id);
+            requested = true;
+        }
+        if requested {
+            page.invalidate_snapshot();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (page, snapshot);
+}
+
+/// 「将任务参数覆盖到参数面板」：任务详情已回填预设时立即应用（原生行为不变）；
+/// Web 尚无详情时由 [`sync_pending_params_to_panel`] 在 `GET /tasks/{id}` 回来后应用。
+fn apply_task_preset_to_panel(snapshot: &QueueUiSnapshot, state: &mut AppState, id: &str) -> bool {
+    let Some(preset_json) = snapshot.presets.get(id) else {
+        return false;
+    };
+    let Ok(preset) = serde_json::from_str::<ffmpegfreeui_rs_core::preset::PresetV6>(preset_json)
+    else {
+        return false;
+    };
+    state.preset = preset;
+    state.selected_preset_name = None;
+    state.preset_modified = true;
+    true
+}
+
+/// Web：等待任务详情回填后执行「将任务参数覆盖到参数面板」；任务被移除时放弃。
+fn sync_pending_params_to_panel(
+    page: &mut QueuePageState,
+    snapshot: &QueueUiSnapshot,
+    state: &mut AppState,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(id) = page.pending_params_to_panel.clone() else {
+            return;
+        };
+        if task_by_id(snapshot, &id).is_none() {
+            page.pending_params_to_panel = None;
+            return;
+        }
+        if apply_task_preset_to_panel(snapshot, state, &id) {
+            page.pending_params_to_panel = None;
+            return;
+        }
+        if task_by_id(snapshot, &id).is_some_and(|task| !task_needs_detail(task)) {
+            // 详情已回填但没有预设（命令行任务）：不再等待该动作。
+            page.pending_params_to_panel = None;
+            return;
+        }
+        if !page.detail_requested.contains(&id)
+            && let Some(bridge_handle) = bridge()
+        {
+            bridge_handle.request_task_detail(&id);
+            page.detail_requested.insert(id);
+            page.invalidate_snapshot();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (page, snapshot, state);
+}
+
+/// 任务是否尚无参数详情（`GET /tasks/{id}` 尚未回填总览/回退文本）。
+fn task_needs_detail(task: &QueueTaskUi) -> bool {
+    task.parameter_overview.lines().is_empty() && task.parameter_overview.fallback.is_empty()
 }
 
 /// 获取快照（按设置间隔节流；读取共享 `Arc<QueueUiSnapshot>`，间隔内复用）。
@@ -1671,20 +1952,40 @@ fn obtain_snapshot_with(
     now: Instant,
     bridge_provider: &dyn Fn() -> Option<Arc<dyn QueueBridge>>,
 ) -> Arc<QueueUiSnapshot> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = state;
     let due = page
         .last_snapshot_at
         .is_none_or(|at| now.saturating_duration_since(at) >= interval);
     if due {
         let snapshot = match bridge_provider() {
             Some(bridge) => bridge.snapshot_shared(),
-            None => Arc::new(snapshot_from_app_state(state)),
+            None => {
+                // Web 端不得回退到本地 `AppState.queue` 占位数据（队列引擎在服务端）；
+                // 桥未安装时由页面顶部的适配器缺失提示说明原因。
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Arc::new(QueueUiSnapshot::default())
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    Arc::new(snapshot_from_app_state(state))
+                }
+            }
         };
         page.last_snapshot_at = Some(now);
         page.cached_snapshot = Some(snapshot);
     }
-    page.cached_snapshot
-        .clone()
-        .unwrap_or_else(|| Arc::new(snapshot_from_app_state(state)))
+    page.cached_snapshot.clone().unwrap_or_else(|| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Arc::new(QueueUiSnapshot::default())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Arc::new(snapshot_from_app_state(state))
+        }
+    })
 }
 
 /// 3FUI 任务日志窗口 `同步选择`（多 Tab 适配）：
@@ -1694,18 +1995,33 @@ fn obtain_snapshot_with(
 /// - 多选/未选择时保留已打开 Tab（多 Tab 场景下不再用空态覆盖已打开日志）；
 ///   仅在窗口没有任何 Tab 时显示原来的空态文案。
 fn sync_log_selection(page: &mut QueuePageState, snapshot: &QueueUiSnapshot) {
+    let snapshot_loaded = bridge().is_none_or(|bridge_handle| bridge_handle.is_loaded());
+    sync_log_selection_with_loaded(page, snapshot, snapshot_loaded);
+}
+
+/// 可注入「快照是否已加载」的选择同步实现（供 `sync_log_selection` 与单测使用）。
+fn sync_log_selection_with_loaded(
+    page: &mut QueuePageState,
+    snapshot: &QueueUiSnapshot,
+    snapshot_loaded: bool,
+) {
     if !page.log_view.open {
         page.log_synced_selection = None;
         return;
     }
     // 1) 任务被移除：关闭其 Tab，避免继续请求已不存在任务的日志。
-    let removed: Vec<String> = page
-        .log_view
-        .tabs()
-        .iter()
-        .map(|tab| tab.task_id().to_owned())
-        .filter(|task_id| !snapshot.tasks.iter().any(|task| task.id == *task_id))
-        .collect();
+    // Web 登录/401 后快照异步加载：未加载完成前的空快照不是「任务已移除」，
+    // 不得据此关闭已打开日志 Tab（否则重登后无法重新订阅）。
+    let removed: Vec<String> = if snapshot_loaded {
+        page.log_view
+            .tabs()
+            .iter()
+            .map(|tab| tab.task_id().to_owned())
+            .filter(|task_id| !snapshot.tasks.iter().any(|task| task.id == *task_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !removed.is_empty() {
         for task_id in &removed {
             page.log_view.close_tab(task_id);
@@ -1727,7 +2043,10 @@ fn sync_log_selection(page: &mut QueuePageState, snapshot: &QueueUiSnapshot) {
             // 只在「选择变化」时新增/激活 Tab：用户关闭当前 Tab 后同一选择不再被自动重开。
             if page.log_synced_selection.as_deref() != Some(id.as_str()) {
                 page.log_view.open_task(id.clone());
-                if send_command(QueueUiCommand::RequestLog(id.clone())) {
+                // 已订阅/加载的日志不重复发送 RequestLog：服务端每任务只有一个订阅，
+                // Web 桥按引用计数退订，重复请求会抬高计数导致关闭 Tab 后仍保留订阅。
+                let needs_request = !snapshot.logs.contains_key(id);
+                if needs_request && send_command(QueueUiCommand::RequestLog(id.clone())) {
                     page.log_view.mark_load_requested(id);
                 }
                 page.invalidate_snapshot();
@@ -1751,8 +2070,19 @@ fn sync_log_selection(page: &mut QueuePageState, snapshot: &QueueUiSnapshot) {
     }
 }
 
-/// 引擎未接线提示条。
+/// 引擎/适配器未接线提示条。
+///
+/// Web 端队列由服务端 `QueueBridgeHttp` 驱动：不得显示桌面「队列引擎不可用」
+/// 文案，也不得回退本地占位数据；桥未安装时只提示 Web 适配器缺失。
 fn render_engine_banner(ui: &mut egui::Ui, theme: Theme) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (chip, message) = (
+        "队列引擎不可用",
+        "队列引擎当前不可用（通常因未找到 ffmpeg）：任务列表可能为空、操作不会生效，\
+         请检查「设置 → FFmpeg 版本管理」中的 ffmpeg 功能分配后重启。",
+    );
+    #[cfg(target_arch = "wasm32")]
+    let (chip, message) = ("队列不可用", "队列当前不可用，操作未发送：请刷新页面重试。");
     egui::Frame::NONE
         .fill(egui::Color32::from_rgba_unmultiplied(
             theme.warning.r(),
@@ -1763,14 +2093,8 @@ fn render_engine_banner(ui: &mut egui::Ui, theme: Theme) {
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                widgets::chip(ui, "队列引擎不可用", theme.warning);
-                widgets::wrapped_label(
-                    ui,
-                    "队列引擎当前不可用（通常因未找到 ffmpeg）：任务列表可能为空、操作不会生效，\
-                     请检查「设置 → FFmpeg 版本管理」中的 ffmpeg 功能分配后重启。",
-                    theme.text_secondary,
-                    theme.font_small,
-                );
+                widgets::chip(ui, chip, theme.warning);
+                widgets::wrapped_label(ui, message, theme.text_secondary, theme.font_small);
             });
         });
     ui.add_space(4.0);
@@ -1810,44 +2134,28 @@ fn render_toolbar(
     }
 }
 
-/// 队列工具条按钮（7 个操作按钮与「任务管理菜单」共用）的状态表面：
-/// 常态/悬停/按下取主题 `button_bg` / `button_bg_hover` / `button_bg_pressed`，
-/// 圆角 `corner_sm`、无边框；在作用域内替换 widgets visuals，让原生 Button/MenuButton
-/// 按 egui 的 hover/active 状态自动择色（不能用 `.fill(...)` 固定背景，否则按下/悬停
-/// 永远停在常态色）。
-fn apply_queue_toolbar_button_visuals(ui: &mut egui::Ui, theme: &Theme) {
-    let radius = theme.corner_sm();
-    let fg = egui::Stroke::new(1.0, theme.button_text);
-    let widgets = &mut ui.visuals_mut().widgets;
-    widgets.inactive.weak_bg_fill = theme.button_bg;
-    widgets.hovered.weak_bg_fill = theme.button_bg_hover;
-    widgets.active.weak_bg_fill = theme.button_bg_pressed;
-    widgets.open.weak_bg_fill = theme.button_bg_pressed;
-    for widget in [
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        widget.bg_stroke = egui::Stroke::NONE;
-        widget.fg_stroke = fg;
-        widget.corner_radius = radius;
-        widget.expansion = 0.0;
-    }
+/// 队列工具条按钮（7 个操作按钮与「任务管理菜单」共用）的共享表面样式：
+/// 主题 `button_bg*`、圆角 `corner_sm`、无边框、主题按钮文字色（由共享
+/// [`widgets::surface_button`] / [`widgets::surface_menu_button`] 应用）。
+fn queue_toolbar_style(theme: &Theme) -> widgets::ButtonStyle {
+    let mut style = widgets::ButtonStyle::themed(theme, theme.font_button, Some(theme.corner_sm()));
+    style.state_fg = Some(theme.button_text);
+    style.state_bg_stroke = Some(egui::Stroke::NONE);
+    style.state_radius = Some(theme.corner_sm());
+    style.expansion = Some(0.0);
+    style
 }
 
 /// 队列工具条按钮：60×35（3FUI `Form_v6_编码队列.Designer.vb` 按钮统一 35 高）。
 fn queue_toolbar_button(ui: &mut egui::Ui, text: &str, min_width: f32) -> egui::Response {
     let theme = theme::current(ui.ctx());
-    ui.scope(|ui| {
-        apply_queue_toolbar_button_visuals(ui, &theme);
-        ui.add(
-            egui::Button::new(egui::RichText::new(text).size(theme.font_button))
-                .min_size(egui::vec2(min_width, theme.button_height_lg))
-                .corner_radius(theme.corner_sm()),
-        )
-    })
-    .inner
+    widgets::surface_button(
+        ui,
+        text,
+        min_width,
+        theme.button_height_lg,
+        queue_toolbar_style(&theme),
+    )
 }
 
 /// 工具条左侧：任务管理菜单 + 7 个操作按钮（3FUI `Form_v6_编码队列.Designer.vb:307-338`）。
@@ -1861,13 +2169,19 @@ fn toolbar_buttons(
     let selected = selected_ids(&snapshot.tasks, &page.selected);
     let theme = theme::current(ui.ctx());
     ui.scope(|ui| {
-        // 与 7 个操作按钮共用同一表面 family/圆角/文字色，避免菜单按钮与右侧按钮观感割裂。
-        apply_queue_toolbar_button_visuals(ui, &theme);
         // 3FUI `任务管理菜单` 约 120×35：加宽按钮内边距（高度由 interact_size.y=35 控制）。
         ui.spacing_mut().button_padding = egui::vec2(18.0, 6.0);
-        ui.menu_button("任务管理菜单", |ui| {
-            render_task_menu(ui, snapshot, page, pending, state);
-        });
+        // 与 7 个操作按钮共用同一共享表面样式，避免菜单按钮与右侧按钮观感割裂。
+        let menu = widgets::surface_menu_button(
+            ui,
+            "任务管理菜单",
+            queue_toolbar_style(&theme),
+            |ui| render_task_menu(ui, snapshot, page, pending, state),
+        );
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.menu", menu.rect);
+        #[cfg(not(feature = "e2e"))]
+        let _ = menu;
     });
     ui.add_space(6.0);
     let collect = |predicate: fn(&QueueTaskUi) -> bool| -> Vec<String> {
@@ -1887,7 +2201,13 @@ fn toolbar_buttons(
         ("重置", |task| task.can_reset),
     ];
     for (label, predicate) in buttons {
-        if queue_toolbar_button(ui, label, 60.0).clicked() {
+        let response = queue_toolbar_button(ui, label, 60.0);
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control(
+            &format!("queue.{}", queue_toolbar_anchor(label)),
+            response.rect,
+        );
+        if response.clicked() {
             let ids = collect(predicate);
             if !ids.is_empty() {
                 let command = match label {
@@ -1902,12 +2222,44 @@ fn toolbar_buttons(
             }
         }
     }
+    // Web 无本机文件管理器：定位按钮改为「复制路径」（复制选中任务输出/输入路径，
+    // 原生标签与行为保持不变）。锚点沿用 `queue.locate`。
+    #[cfg(target_arch = "wasm32")]
+    let locate = queue_toolbar_button(ui, "复制路径", 60.0);
+    #[cfg(not(target_arch = "wasm32"))]
     let locate = queue_toolbar_button(ui, "定位", 60.0);
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.locate", locate.rect);
     if locate.clicked() {
-        // 多选批量定位（输出模式；未开始任务不定位输出，回退输入前先确认；空选择由执行阶段提示）。
-        pending.locate_ids = Some(selected.clone());
-        pending.locate_mode = LocateMode::Outputs;
-        pending.locate_anchor = Some(locate.rect);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if selected.is_empty() {
+                pending.prompt = Some("请先选择任务".to_owned());
+            } else {
+                pending.web_locate_copy_paths = Some(web_locate_copy_paths(snapshot, &selected));
+                pending.locate_anchor = Some(locate.rect);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // 多选批量定位（输出模式；未开始任务不定位输出，回退输入前先确认；空选择由执行阶段提示）。
+            pending.locate_ids = Some(selected.clone());
+            pending.locate_mode = LocateMode::Outputs;
+            pending.locate_anchor = Some(locate.rect);
+        }
+    }
+}
+
+/// 工具条动作按钮的 e2e 锚点后缀（3FUI 中文标签 → 稳定英文 id）。
+#[cfg(feature = "e2e")]
+fn queue_toolbar_anchor(label: &str) -> &'static str {
+    match label {
+        "开始" => "start",
+        "暂停" => "pause",
+        "恢复" => "resume",
+        "停止" => "stop",
+        "移除" => "remove",
+        _ => "reset",
     }
 }
 
@@ -1967,11 +2319,13 @@ fn render_task_menu(
         !state.queue_add_pending(),
         Some(crate::state::BATCH_ADD_PENDING_TIP),
     );
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.add_files", add_files.rect);
     if add_files.clicked() {
-        if let Some(paths) = rfd::FileDialog::new()
-            .add_filter("所有文件", &["*"])
-            .set_title("添加文件到队列")
-            .pick_files()
+        if !native_picker::system_picker_available() {
+            open_internal_queue_picker(state, page);
+        } else if let Some(paths) =
+            native_picker::pick_files("添加文件到队列", &[("所有文件", &["*"])])
         {
             let paths: Vec<String> = paths
                 .into_iter()
@@ -1984,6 +2338,8 @@ fn render_task_menu(
         ui.close();
     }
     let copy_selected = ui.button("复制选中任务命令行");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.copy_commands", copy_selected.rect);
     if copy_selected.clicked() {
         let lines: Vec<String> = selected
             .iter()
@@ -1998,25 +2354,80 @@ fn render_task_menu(
         }
         ui.close();
     }
-    if ui.button("打开任务日志").clicked() {
+    let open_log = ui.button("打开任务日志");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.open_log", open_log.rect);
+    if open_log.clicked() {
         open_log_for_selection(page, pending, &selected);
         ui.close();
     }
-    if ui.button("将任务参数覆盖到参数面板").clicked() {
+    // Web 端补齐单任务自动开始与关闭日志窗口入口（共享页面的原生菜单保持不变；
+    // 桥命令映射 `SetAutoStart` / `CloseLog` 已由 core/queue 测试覆盖）。
+    #[cfg(target_arch = "wasm32")]
+    {
+        let all_auto = !selected.is_empty()
+            && selected
+                .iter()
+                .all(|id| task_by_id(snapshot, id).is_some_and(|task| task.auto_start));
+        let auto_start = menu::menu_item_checked(
+            ui,
+            "允许自动开始",
+            all_auto,
+            !selected.is_empty(),
+            Some("请先选择任务"),
+        );
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.auto_start", auto_start.rect);
+        if auto_start.clicked() {
+            let enabled = !all_auto;
+            for id in &selected {
+                pending.command(QueueUiCommand::SetAutoStart {
+                    id: id.clone(),
+                    enabled,
+                });
+            }
+            ui.close();
+        }
+        if page.log_view.open {
+            let close_log = menu::menu_item(ui, "关闭任务日志", true, None);
+            #[cfg(feature = "e2e")]
+            crate::e2e::record_control("queue.close_log", close_log.rect);
+            if close_log.clicked() {
+                page.log_view.close();
+                page.log_synced_selection = None;
+                ui.close();
+            }
+        }
+    }
+    let params_to_panel = ui.button("将任务参数覆盖到参数面板");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.params_to_panel", params_to_panel.rect);
+    if params_to_panel.clicked() {
         // 3FUI：仅单选且任务有预设时生效，其余静默返回（菜单项始终可点）。
         if selected.len() == 1
             && let Some(id) = selected.first()
-            && let Some(preset_json) = snapshot.presets.get(id)
-            && let Ok(preset) =
-                serde_json::from_str::<ffmpegfreeui_rs_core::preset::PresetV6>(preset_json)
+            && !apply_task_preset_to_panel(snapshot, state, id)
         {
-            state.preset = preset;
-            state.selected_preset_name = None;
-            state.preset_modified = true;
+            // Web：任务详情尚未经 GET /tasks/{id} 回填预设时先请求详情，回填后由
+            // `sync_pending_params_to_panel` 应用（原生保持静默返回）。
+            #[cfg(target_arch = "wasm32")]
+            {
+                page.pending_params_to_panel = Some(id.clone());
+                if !page.detail_requested.contains(id)
+                    && let Some(bridge_handle) = bridge()
+                {
+                    bridge_handle.request_task_detail(id);
+                    page.detail_requested.insert(id.clone());
+                    page.invalidate_snapshot();
+                }
+            }
         }
         ui.close();
     }
-    if ui.button("将参数面板应用到选中任务").clicked() {
+    let apply_preset = ui.button("将参数面板应用到选中任务");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.apply_preset", apply_preset.rect);
+    if apply_preset.clicked() {
         if selected.is_empty() {
             state.info("请先选择任务");
         } else {
@@ -2055,11 +2466,17 @@ fn render_task_menu(
         ui.close();
     }
     ui.separator();
-    if ui.button("全选").clicked() {
+    let select_all = ui.button("全选");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.select_all", select_all.rect);
+    if select_all.clicked() {
         page.selected = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
         ui.close();
     }
-    if ui.button("选中所有错误任务").clicked() {
+    let select_errors = ui.button("选中所有错误任务");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.select_errors", select_errors.rect);
+    if select_errors.clicked() {
         if let Some(index) = snapshot
             .tasks
             .iter()
@@ -2070,13 +2487,19 @@ fn render_task_menu(
         }
         ui.close();
     }
-    if ui.button("上移选中任务").clicked() {
+    let move_up = ui.button("上移选中任务");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.move_up", move_up.rect);
+    if move_up.clicked() {
         if let Some(order) = move_selection(&snapshot.tasks, &page.selected, -1) {
             pending.command(QueueUiCommand::ReorderAll(order));
         }
         ui.close();
     }
-    if ui.button("下移选中任务").clicked() {
+    let move_down = ui.button("下移选中任务");
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.move_down", move_down.rect);
+    if move_down.clicked() {
         if let Some(order) = move_selection(&snapshot.tasks, &page.selected, 1) {
             pending.command(QueueUiCommand::ReorderAll(order));
         }
@@ -2371,27 +2794,67 @@ fn queue_row_context_menu(
     // 点击后按分类给出提示、确认或定位。
     let context_selected = selected_ids(&snapshot.tasks, selected);
     ui.set_min_width(170.0);
-    if menu::menu_item(ui, "打开任务日志", true, None).clicked() {
+    let open_log = menu::menu_item(ui, "打开任务日志", true, None);
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.open_log", open_log.rect);
+    if open_log.clicked() {
         open_log_for_selection(page, pending, &context_selected);
         ui.close();
     }
-    let locate_input = menu::menu_item(ui, "定位输入", true, None);
-    if locate_input.clicked() {
-        // 输入模式：直接定位存在的输入文件（不看输出与状态）。
-        pending.locate_ids = Some(context_selected.clone());
-        pending.locate_mode = LocateMode::Inputs;
-        pending.locate_anchor = Some(locate_input.rect);
-        ui.close();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let locate_input = menu::menu_item(ui, "定位输入", true, None);
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.locate_input", locate_input.rect);
+        if locate_input.clicked() {
+            // 输入模式：直接定位存在的输入文件（不看输出与状态）。
+            pending.locate_ids = Some(context_selected.clone());
+            pending.locate_mode = LocateMode::Inputs;
+            pending.locate_anchor = Some(locate_input.rect);
+            ui.close();
+        }
+        let locate_output = menu::menu_item(ui, "定位输出", true, None);
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.locate_output", locate_output.rect);
+        if locate_output.clicked() {
+            // 右键菜单同样支持多选批量定位（输出模式；回退输入前先确认）。
+            pending.locate_ids = Some(context_selected.clone());
+            pending.locate_mode = LocateMode::Outputs;
+            pending.locate_anchor = Some(locate_output.rect);
+            ui.close();
+        }
     }
-    let locate_output = menu::menu_item(ui, "定位输出", true, None);
-    if locate_output.clicked() {
-        // 右键菜单同样支持多选批量定位（输出模式；回退输入前先确认）。
-        pending.locate_ids = Some(context_selected.clone());
-        pending.locate_mode = LocateMode::Outputs;
-        pending.locate_anchor = Some(locate_output.rect);
-        ui.close();
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Web 无本机文件管理器：原「定位输入/输出」位置改为「复制路径」与
+        // 「下载」（输出在媒体根内且非未开始才可下载；不可用项静默禁用，不附 Web 说明）。
+        let copy_paths = menu::menu_item(ui, "复制路径", true, None);
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.locate_copy", copy_paths.rect);
+        if copy_paths.clicked() {
+            if context_selected.is_empty() {
+                pending.prompt = Some("请先选择任务".to_owned());
+            } else {
+                pending.web_locate_copy_paths =
+                    Some(web_locate_copy_paths(snapshot, &context_selected));
+                pending.locate_anchor = Some(copy_paths.rect);
+            }
+            ui.close();
+        }
+        let roots = crate::pages::prepare::remote_media_roots().unwrap_or_default();
+        let downloads = web_locate_downloads(snapshot, &context_selected, &roots);
+        let download = menu::menu_item(ui, "下载", !downloads.is_empty(), None);
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("queue.locate_download", download.rect);
+        if download.clicked() {
+            pending.locate_anchor = Some(download.rect);
+            pending.web_locate_downloads = Some(downloads);
+            ui.close();
+        }
     }
     let copy_command = menu::menu_item(ui, "复制命令行", true, None);
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.copy_command", copy_command.rect);
     if copy_command.clicked() {
         let lines: Vec<String> = context_selected
             .iter()
@@ -2406,7 +2869,10 @@ fn queue_row_context_menu(
         }
         ui.close();
     }
-    if menu::menu_item(ui, "查看任务参数", true, None).clicked() {
+    let view_params = menu::menu_item(ui, "查看任务参数", true, None);
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("queue.view_params", view_params.rect);
+    if view_params.clicked() {
         if let Some(id) = context_selected.first() {
             pending.open_params = Some(id.clone());
         }
@@ -2434,6 +2900,7 @@ fn render_table(
     let mut anchor = page.anchor.take();
     let mut name_editing = page.name_editing.take();
     let mut name_buffer = std::mem::take(&mut page.name_buffer);
+    let mut name_edit_click_pending = page.name_edit_click_pending && name_editing.is_some();
     let mut dragging = page.dragging.take();
     // 本帧实际布局的**行高亮卡矩形**（首列左缘内缩滚动槽 gutter 到界面右缘内缩同一 gutter，
     // 整行高；不含 egui_extras 单元格响应因内容溢出而外扩的宽度）：行交互命中区（行点击/
@@ -2448,6 +2915,21 @@ fn render_table(
     let mut kb_focused_id: Option<egui::Id> = None;
     let mut kb_visible: Option<(usize, usize)> = None;
     let ctx = ui.ctx().clone();
+    if name_edit_click_pending {
+        let (clicked, double_clicked) = ctx.input(|input| {
+            (
+                input.pointer.button_clicked(egui::PointerButton::Primary),
+                input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary),
+            )
+        });
+        // 进入编辑后的下一次单击若不是双击第二击，说明进入编辑的那次双击窗口
+        // 已经结束；之后编辑框内的双击只做文本选词，不再走行双击回退。
+        if clicked && !double_clicked {
+            name_edit_click_pending = false;
+        }
+    }
     let page_rows = ((ui.available_height()
         / heights
             .first()
@@ -2543,24 +3025,20 @@ fn render_table(
     }
 
     // 队列表格 token：行文字/斑马底/选中/表头（只在本表格作用域内覆盖）。
-    let saved_visuals = ui.visuals().clone();
-    {
-        let visuals = ui.visuals_mut();
-        visuals.override_text_color = Some(theme.table_row_text);
-        visuals.faint_bg_color = theme.table_row_alt_bg;
-        visuals.widgets.hovered.weak_bg_fill = theme.table_row_hover;
-        // 行高亮（选中/悬停）由本页自绘为 3FUI 式圆角浅色卡片（见 `paint_queue_row_highlight`）；
-        // egui_extras 的行悬停底色取 `widgets.hovered.bg_fill`，置透明关闭它外扩到列间隙的
-        // 整行矩形填充（不覆盖会落到 egui 默认亮灰 120,120,120，比选中行还亮）。
-        visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
-        // 不再调用 `row.set_selected`：egui_extras 只画零圆角、外扩 3px 填满列间隙的整行
-        // 矩形（v0.10.4 做法，已按 3FUI 官方截图作废），其 `selection.*` 覆盖也不再需要。
-        // 列宽拖动由共享表头手柄接管（egui_extras 不再 resizable），不画辅助线；
-        // 同时静默表格交互描边，确保悬停/拖动时不会出现强调色竖线。
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    let saved_visuals = crate::table_layout::save_visuals(ui);
+    // 行高亮（选中/悬停）由本页自绘为 3FUI 式圆角浅色卡片（见 `paint_queue_row_highlight`）；
+    // 悬停整行 fill/描边置透明/NONE，关闭 egui_extras 外扩到列间隙的整行矩形填充与交互描边。
+    crate::table_layout::TableVisuals {
+        row_text: Some(theme.table_row_text),
+        alt_bg: Some(theme.table_row_alt_bg),
+        hover_weak_bg: Some(theme.table_row_hover),
+        hover_bg: Some(egui::Color32::TRANSPARENT),
+        noninteractive_bg_stroke: Some(egui::Stroke::NONE),
+        hover_bg_stroke: Some(egui::Stroke::NONE),
+        active_bg_stroke: Some(egui::Stroke::NONE),
+        ..Default::default()
     }
+    .apply(ui);
     // 按实际可用宽度自适应列宽；TableBuilder 自带纵向滚动条，先按 egui_extras 的同一口径
     // 扣除 `scroll.allocated_width()`（本主题 bar 8 + 全局内容间距 8 = 16px，不是仅 8px），
     // 否则计划列宽、首帧推定 band_cells 与真实 remainder 末列会相差 8px。
@@ -2657,7 +3135,8 @@ fn render_table(
     let mut column_rects: Vec<egui::Rect> = Vec::with_capacity(column_widths.len());
     let mut table = TableBuilder::new(ui)
         .id_salt("queue-task-table")
-        // 单元格可点击/拖动但**不可聚焦**：焦点改由每行一个行级控件承载（整行键盘焦点环），
+        // 单元格可点击/拖动但**不可聚焦**：焦点改由每行一个行级控件承载（整行键盘焦点，
+        // 不绘制焦点环），
         // 避免 8 列/行都成为 Tab 停靠点，也避免鼠标点击把焦点落到首列单元格上画蓝框。
         .sense(egui::Sense::CLICK | egui::Sense::DRAG)
         .striped(false)
@@ -2732,7 +3211,7 @@ fn render_table(
             let row_color = task.state.color(theme);
             // 行级键盘焦点控件：整行一个可聚焦 id（单元格在 TableBuilder 里设为不可聚焦）。
             // 鼠标点击不请求焦点（不画蓝框）；键盘 Tab/导航聚焦它，app 帧末的全局键盘
-            // 焦点环读到的 rect 即整行矩形，焦点环框住整行而不是某个列单元格。
+            // 焦点控件读到的 rect 即整行矩形，焦点覆盖整行而不是某个列单元格（不绘制焦点环）。
             let row_focus_id =
                 egui::Id::unique(("ffmpegfreeui-rs-queue-row-focus", task.id.as_str()));
             let hovered = page.hovered_task.as_deref() == Some(task.id.as_str());
@@ -2740,6 +3219,7 @@ fn render_table(
             let mut row_pointer: Option<egui::Response> = None;
             let mut card_rect = egui::Rect::NOTHING;
             let mut bottom_line: Option<BottomLineHit> = None;
+            let mut name_hit: Option<egui::Rect> = None;
 
             // 任务名称（可内联编辑；主行下方显示跨整行的原始日志底行）。
             //
@@ -2776,6 +3256,36 @@ fn render_table(
                 // 响应仍覆盖整行（含卡片外 gutter），行交互统一用指针是否落在卡片内把关。
                 card_rect = row_rect;
                 row_rects.push(row_rect);
+                #[cfg(feature = "e2e")]
+                crate::e2e::record_control(&format!("queue.row.{index}"), row_rect);
+                #[cfg(feature = "e2e")]
+                if is_selected {
+                    crate::e2e::record_control(&format!("queue.selected.{}", task.id), row_rect);
+                }
+                #[cfg(feature = "e2e")]
+                {
+                    let state_id = match task.state {
+                        QueueTaskState::Pending => "pending",
+                        QueueTaskState::Running => "running",
+                        QueueTaskState::Paused => "paused",
+                        QueueTaskState::Completed => "completed",
+                        QueueTaskState::Stopped => "stopped",
+                        QueueTaskState::Error => "error",
+                    };
+                    crate::e2e::record_control(&format!("queue.rendered.{}", task.id), row_rect);
+                    crate::e2e::record_control(
+                        &format!("queue.rowstate.{}.{}", task.id, state_id),
+                        row_rect,
+                    );
+                    crate::e2e::record_control(
+                        &format!("queue.rowauto.{}.{}", task.id, u8::from(task.auto_start)),
+                        row_rect,
+                    );
+                    crate::e2e::record_control(
+                        &format!("queue.rowpos.{}.{}", index, task.id),
+                        row_rect,
+                    );
+                }
                 row_focus = Some(ui.interact(
                     row_rect,
                     row_focus_id,
@@ -2798,19 +3308,31 @@ fn render_table(
                     |ui| {
                         let editing = name_editing.as_deref() == Some(task.id.as_str());
                         if editing {
-                            let (name_bottom, lost_focus) = cell_main_line(theme, ui, |ui| {
-                                let response = ui.add_sized(
-                                    egui::vec2(
-                                        ui.available_width().max(80.0),
-                                        theme.control_height,
-                                    ),
-                                    egui::TextEdit::singleline(&mut name_buffer),
-                                );
-                                if !response.has_focus() {
-                                    response.request_focus();
-                                }
-                                (response.rect.bottom(), response.lost_focus())
-                            });
+                            let (name_bottom, lost_focus, edit_rect) =
+                                cell_main_line(theme, ui, |ui| {
+                                    let response = ui.add_sized(
+                                        egui::vec2(
+                                            ui.available_width().max(80.0),
+                                            theme.control_height,
+                                        ),
+                                        egui::TextEdit::singleline(&mut name_buffer).frame(
+                                            widgets::plain_text_edit_frame(
+                                                theme,
+                                                egui::Margin::symmetric(10, 5),
+                                            ),
+                                        ),
+                                    );
+                                    if !response.has_focus() {
+                                        response.request_focus();
+                                    }
+                                    (response.rect.bottom(), response.lost_focus(), response.rect)
+                                });
+                            name_hit = Some(edit_rect);
+                            #[cfg(feature = "e2e")]
+                            crate::e2e::record_control(
+                                &format!("queue.name_edit.{index}"),
+                                edit_rect,
+                            );
                             bottom_line = render_task_bottom_line(
                                 ui,
                                 theme,
@@ -2838,15 +3360,20 @@ fn render_table(
                             }
                         } else {
                             let name_bottom = cell_main_line(theme, ui, |ui| {
-                                ui.add(
+                                let label = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&task.name).color(row_color),
                                     )
                                     .truncate()
                                     .selectable(false),
-                                )
-                                .rect
-                                .bottom()
+                                );
+                                #[cfg(feature = "e2e")]
+                                crate::e2e::record_control(
+                                    &format!("queue.name.{index}"),
+                                    label.rect,
+                                );
+                                name_hit = Some(label.rect);
+                                label.rect.bottom()
                             });
                             bottom_line = render_task_bottom_line(
                                 ui,
@@ -3013,7 +3540,7 @@ fn render_table(
                 hovered_task_next = Some(task.id.clone());
             }
             // 键盘焦点只由键盘导航/Tab 建立（行级焦点控件）；鼠标单击/双击**不**请求焦点，
-            // 因此不会出现「鼠标点到的列被全局键盘焦点环描蓝框」的列级焦点框。
+            // 因此不会出现鼠标点到的列持有键盘焦点的列级焦点框（且全局不再绘制焦点环）。
             let row_focus = row_focus.expect("名称列应创建行级键盘焦点控件");
             if page.kb_pending_focus == Some(index) {
                 row_focus.request_focus();
@@ -3032,6 +3559,10 @@ fn render_table(
                 && name_editing.as_deref() != Some(task.id.as_str())
                 && pointer_in_card
             {
+                let pointer = ctx.input(|input| input.pointer.interact_pos());
+                let name_clicked =
+                    pointer.is_some_and(|pos| name_hit.is_some_and(|rect| rect.contains(pos)));
+                let was_selected = is_selected;
                 let (next, next_anchor) = apply_selection_click(
                     &selected,
                     anchor.as_ref(),
@@ -3042,15 +3573,49 @@ fn render_table(
                 );
                 selected = next;
                 anchor = next_anchor;
+                if should_begin_inline_rename(was_selected, name_clicked, modifiers) {
+                    // 3FUI 「慢速点击重命名」：已选中行再次单击任务名进入内联编辑；
+                    // 原生选择仍先结算（多选收拢等），修饰键点击不会进入编辑。
+                    name_editing = Some(task.id.clone());
+                    name_buffer = task.name.clone();
+                    name_edit_click_pending = true;
+                }
             }
             if response.drag_started() && press_origin_in_card {
                 // 3FUI 允许开始拖动；释放时若运行中任务位置会变化再提示不能排序。
                 dragging = Some(task.id.clone());
             }
-            if response.double_clicked() && pointer_in_card {
+            // 编辑态的内联 TextEdit 会盖住整行响应：只有“进入编辑的那次快速
+            // 双击窗口”或编辑框外的双击才允许用全局双击状态补齐行双击动作；
+            // 编辑框内稍后的双击必须留给 TextEdit 做选词，不能退出编辑或打开
+            // 参数/日志。
+            let editing_this_task = name_editing.as_deref() == Some(task.id.as_str());
+            let pointer_inside_edit = editing_this_task
+                && pointer.is_some_and(|pos| name_hit.is_some_and(|rect| rect.contains(pos)));
+            let global_double_clicked = ctx.input(|input| {
+                input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            });
+            let row_double_clicked = if pointer_inside_edit && !name_edit_click_pending {
+                // 编辑框内的普通双击属于文本选词；只有进入编辑的那次快速双击
+                // 窗口仍打开时才按行双击处理。
+                false
+            } else {
+                response.double_clicked()
+                    || (editing_this_task
+                        && global_double_clicked
+                        && (name_edit_click_pending || !pointer_inside_edit))
+            };
+            if row_double_clicked && pointer_in_card {
                 // WinForms 双击前会先选中该行；同步选择，避免随后日志窗口同步到旧选中任务。
                 selected = HashSet::from([task.id.clone()]);
                 anchor = Some(task.id.clone());
+                // 快速双击的第一击可能已经落入慢速点击重命名；双击必须以动作
+                // （打开参数/日志/输出）为准，退出内联编辑，不能残留编辑态。
+                name_editing = None;
+                name_buffer.clear();
+                name_edit_click_pending = false;
                 // 3FUI `ItemDoubleClick`：完成→默认程序打开输出；未处理→查看参数；其它→任务日志。
                 match task.state {
                     QueueTaskState::Completed => {
@@ -3115,7 +3680,7 @@ fn render_table(
             body_output.inner_rect.bottom(),
         ),
     ));
-    *ui.visuals_mut() = saved_visuals;
+    crate::table_layout::restore_visuals(ui, saved_visuals);
     // 表头内部 N-1 条分隔线手柄：仅表头内起拖、可离开表头继续、释放提交一次；
     // 窗口宽变化只由布局求解归一化，不在这里落盘。
     let resize = crate::table_layout::handle_header_resize(
@@ -3212,6 +3777,7 @@ fn render_table(
     page.anchor = anchor;
     page.name_editing = name_editing;
     page.name_buffer = name_buffer;
+    page.name_edit_click_pending = page.name_editing.is_some() && name_edit_click_pending;
     page.dragging = dragging;
 }
 
@@ -3367,6 +3933,45 @@ fn handle_shortcuts(
     }
 }
 
+/// 无头/容器/强制自研/浏览器模式：打开内置文件选择器（任务管理菜单「添加文件到队列」）。
+/// 浏览器端 `FilePicker` 经已安装的 `FileSource` 读取服务端媒体根（`/fs/roots` +
+/// `/fs/list`），`default_start_dir` 返回首个媒体根，`with_data_dir` 在远程模式无效。
+fn open_internal_queue_picker(state: &AppState, page: &mut QueuePageState) {
+    if page.picker.is_some() {
+        return;
+    }
+    page.picker = Some(
+        FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir())
+            .with_data_dir(state.data.root.clone()),
+    );
+}
+
+/// 渲染队列页内置文件选择器并在确认后提交批量添加（仅强制自研策略下会打开）。
+fn poll_queue_picker(
+    page: &mut QueuePageState,
+    ctx: &egui::Context,
+    theme: &Theme,
+    state: &mut AppState,
+) {
+    let Some(mut picker) = page.picker.take() else {
+        return;
+    };
+    match picker.show(ctx, theme) {
+        FilePickerAction::Open => page.picker = Some(picker),
+        FilePickerAction::Cancelled => {}
+        FilePickerAction::Confirmed(outcome) => {
+            let paths: Vec<String> = outcome
+                .paths
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            if !paths.is_empty() {
+                let _ = submit_queue_batch(state, paths);
+            }
+        }
+    }
+}
+
 /// 队列来源异步批量提交：任务管理菜单/队列表格拖放/窗口拖入共用。
 ///
 /// - 已存在队列来源 pending（`state.queue_add_pending()`）时消费本次操作但不重复提交，
@@ -3458,6 +4063,58 @@ fn handle_dropped_files(ctx: &egui::Context, page: &mut QueuePageState, state: &
 
 // ---- 动作执行 / 窗口 ----
 
+/// 发起一次复制并把反馈纳入队列页：同步结果立即提示；异步剪贴板待确认
+/// （`Pending` 时不显示成功/失败，确认后由 [`poll_pending_copy_feedback`] 通知）。
+fn dispatch_copy(
+    state: &mut AppState,
+    page: &mut QueuePageState,
+    ctx: &egui::Context,
+    text: &str,
+    anchor: Option<egui::Rect>,
+    success: String,
+) {
+    let mut feedback = crate::remote::browser::CopyFeedback::default();
+    match feedback.begin(ctx, text) {
+        crate::remote::browser::CopyProgress::Done(Ok(())) => {
+            notify_locate(state, anchor, NotificationLevel::Info, success);
+        }
+        crate::remote::browser::CopyProgress::Done(Err(notice)) => {
+            notify_locate(state, anchor, NotificationLevel::Error, notice);
+        }
+        crate::remote::browser::CopyProgress::Pending => {
+            page.pending_copies.push(QueuePendingCopy {
+                feedback,
+                anchor,
+                success,
+            });
+        }
+    }
+}
+
+/// 轮询待确认的浏览器剪贴板结果：仅在确认完成后显示成功或失败通知。
+fn poll_pending_copy_feedback(state: &mut AppState, page: &mut QueuePageState) {
+    let mut index = 0;
+    while index < page.pending_copies.len() {
+        match page.pending_copies[index].feedback.poll() {
+            crate::remote::browser::CopyProgress::Pending => index += 1,
+            crate::remote::browser::CopyProgress::Done(result) => {
+                let pending = page.pending_copies.remove(index);
+                match result {
+                    Ok(()) => notify_locate(
+                        state,
+                        pending.anchor,
+                        NotificationLevel::Info,
+                        pending.success,
+                    ),
+                    Err(notice) => {
+                        notify_locate(state, pending.anchor, NotificationLevel::Error, notice)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 执行本帧收集的动作。
 fn apply_pending(
     state: &mut AppState,
@@ -3470,16 +4127,51 @@ fn apply_pending(
     if let Some(text) = pending.copy_text
         && !text.trim().is_empty()
     {
-        ctx.copy_text(text);
-        // 提示带条数（「已复制 N 个任务命令行」），ExFloatingTip 锚定触发按钮。
+        // 同步（原生/同步 fallback）立即提示；浏览器异步剪贴板待确认后才提示成功/失败。
         let notice = copy_commands_notice(pending.copy_count.unwrap_or(1));
-        match pending.copy_anchor {
-            Some(anchor) => state.info_at(anchor, notice),
-            None => state.info(notice),
-        }
+        dispatch_copy(state, page, ctx, &text, pending.copy_anchor, notice);
     }
     if let Some(message) = pending.prompt {
         state.info(message);
+    }
+    if let Some(paths) = pending.web_locate_copy_paths {
+        if paths.is_empty() {
+            notify_locate(
+                state,
+                pending.locate_anchor,
+                NotificationLevel::Info,
+                "没有可复制的路径".to_owned(),
+            );
+        } else {
+            let text = paths.join("\n");
+            let success = format!("已复制 {} 个路径", paths.len());
+            dispatch_copy(state, page, ctx, &text, pending.locate_anchor, success);
+        }
+    }
+    if let Some(targets) = pending.web_locate_downloads {
+        if targets.is_empty() {
+            notify_locate(
+                state,
+                pending.locate_anchor,
+                NotificationLevel::Info,
+                "没有可下载的输出文件".to_owned(),
+            );
+        } else {
+            match crate::remote::browser::download_targets(&targets) {
+                Ok(count) => notify_locate(
+                    state,
+                    pending.locate_anchor,
+                    NotificationLevel::Info,
+                    format!("已开始下载 {count} 个文件"),
+                ),
+                Err(notice) => notify_locate(
+                    state,
+                    pending.locate_anchor,
+                    NotificationLevel::Error,
+                    notice,
+                ),
+            }
+        }
     }
     if let Some(ids) = pending.locate_ids {
         request_locate(
@@ -3497,9 +4189,11 @@ fn apply_pending(
         open_output_file(state, &path);
     }
     if let Some(id) = pending.open_log {
-        page.log_view.open_task(id.clone());
+        let created = page.log_view.open_task(id.clone());
         page.log_synced_selection = Some(id.clone());
-        if send_command(QueueUiCommand::RequestLog(id.clone())) {
+        // 只有新开 Tab 或日志尚未订阅时才请求；重复打开已加载 Tab 保持订阅计数不变。
+        let needs_request = created || !snapshot.logs.contains_key(&id);
+        if needs_request && send_command(QueueUiCommand::RequestLog(id.clone())) {
             // 已在打开的 Tab 中；标记已请求，避免日志窗同帧重复请求。
             page.log_view.mark_load_requested(&id);
             page.invalidate_snapshot();
@@ -3548,8 +4242,14 @@ fn request_locate(
     if page.locate_confirm.is_some() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let plan = plan_locate(snapshot, &ids, mode, |path| {
         std::path::Path::new(path).is_file()
+    });
+    #[cfg(target_arch = "wasm32")]
+    let plan = plan_locate(snapshot, &ids, mode, |_| {
+        // 浏览器没有本机文件可定位；改为复制路径/媒体根内下载。
+        false
     });
     match plan {
         LocatePlan::Notice { level, message } => notify_locate(state, anchor, level, message),
@@ -3641,6 +4341,7 @@ fn render_locate_confirm(
 }
 
 /// 后台定位线程创建失败文案（`定位输入失败：…` / `定位输出失败：…`）。
+#[cfg(not(target_arch = "wasm32"))]
 fn locate_spawn_failed(mode: LocateMode, error: &std::io::Error) -> String {
     format!("{}失败：{error}", mode.title())
 }
@@ -3667,35 +4368,52 @@ fn spawn_locate(
         );
         return;
     }
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let ctx = ctx.clone();
-    let cmd_tx = cmd_tx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("ffmpegfreeui-rs-queue-locate".to_owned())
-        .spawn(move || {
-            let outcome = reveal_many(&paths);
-            let text = locate_notice_text(&targets, &outcome, mode);
-            let level = locate_notice_level(&targets, &outcome);
-            let _ = cmd_tx.send(locate_result_command(level, anchor, text));
-            // 完成信号（发送失败也不影响：线程结束时通道断开同样被视为完成）。
-            let _ = done_tx.send(());
-            ctx.request_repaint();
-        });
-    match spawned {
-        Ok(_) => {
-            page.locate_in_flight = true;
-            page.locate_done = Some(Arc::new(Mutex::new(done_rx)));
-        }
-        Err(error) => {
-            page.locate_in_flight = false;
-            page.locate_done = None;
-            let message = locate_spawn_failed(mode, &error);
-            notify_locate(state, anchor, NotificationLevel::Warning, message);
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器不能调用本机文件管理器/启动后台线程：复制路径。
+        // 正常入口（队列工具条/右键）已直接走复制路径/下载，这里只作兜底。
+        let _ = (mode, cmd_tx);
+        let text = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let success = format!("已复制 {} 个路径", paths.len());
+        dispatch_copy(state, page, ctx, &text, anchor, success);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let ctx = ctx.clone();
+        let cmd_tx = cmd_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ffmpegfreeui-rs-queue-locate".to_owned())
+            .spawn(move || {
+                let outcome = reveal_many(&paths);
+                let text = locate_notice_text(&targets, &outcome, mode);
+                let level = locate_notice_level(&targets, &outcome);
+                let _ = cmd_tx.send(locate_result_command(level, anchor, text));
+                // 完成信号（发送失败也不影响：线程结束时通道断开同样被视为完成）。
+                let _ = done_tx.send(());
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                page.locate_in_flight = true;
+                page.locate_done = Some(Arc::new(Mutex::new(done_rx)));
+            }
+            Err(error) => {
+                page.locate_in_flight = false;
+                page.locate_done = None;
+                let message = locate_spawn_failed(mode, &error);
+                notify_locate(state, anchor, NotificationLevel::Warning, message);
+            }
         }
     }
 }
 
 /// 定位完成的回填命令：有触发控件（工具条「定位」/右键「定位输出」）时带锚点。
+#[cfg(not(target_arch = "wasm32"))]
 fn locate_result_command(
     level: NotificationLevel,
     anchor: Option<egui::Rect>,
@@ -3734,14 +4452,31 @@ fn task_input_path(snapshot: &QueueUiSnapshot, id: &str) -> Option<String> {
     snapshot.input_paths.get(id).cloned()
 }
 
-/// 已完成任务双击：用系统默认程序打开输出文件(Linux `xdg-open`)。
+/// 已完成任务双击：原生用系统默认程序打开输出文件(Linux `xdg-open`)；Web 不能启动
+/// 本机程序，输出在媒体根内时改为下载，否则保留中性提示。
 fn open_output_file(state: &mut AppState, path: &str) {
-    let path = std::path::Path::new(path);
-    if !path.is_file() {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let roots = crate::pages::prepare::remote_media_roots().unwrap_or_default();
+        if crate::file_picker::is_within_media_roots(&roots, std::path::Path::new(path)) {
+            let target = crate::remote::browser::media_download_target(path);
+            match crate::remote::browser::download_targets(std::slice::from_ref(&target)) {
+                Ok(_) => state.info(format!("已开始下载 {}", target.filename)),
+                Err(error) => state.error(error),
+            }
+        } else {
+            state.error("无法打开文件；请使用下载或复制路径".to_owned());
+        }
     }
-    if let Err(error) = spawn_default_program(path) {
-        state.error(format!("打开输出文件失败：{error}"));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = std::path::Path::new(path);
+        if !path.is_file() {
+            return;
+        }
+        if let Err(error) = spawn_default_program(path) {
+            state.error(format!("打开输出文件失败：{error}"));
+        }
     }
 }
 
@@ -3768,7 +4503,7 @@ fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
     ffmpegfreeui_rs_platform::paths::open_file(path).map_err(std::io::Error::other)
 }
 
-#[cfg(all(not(unix), not(windows)))]
+#[cfg(all(not(unix), not(windows), not(target_arch = "wasm32")))]
 fn spawn_default_program(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open")
         .arg(path)
@@ -3782,7 +4517,7 @@ fn render_windows(
     theme: &Theme,
     snapshot: &QueueUiSnapshot,
     page: &mut QueuePageState,
-    state: &AppState,
+    state: &mut AppState,
 ) {
     // 快照任务名 → Tab 标题（新建 Tab 立即显示任务名，重命名即时刷新）。
     page.log_view.sync_task_names(
@@ -3792,6 +4527,17 @@ fn render_windows(
             .map(|task| (task.id.as_str(), task.name.as_str())),
     );
     let was_open = page.log_was_open;
+    // Web 端 `/tasks` DTO 无性能计数字段，静默隐藏计数器行（不附说明）；
+    // 原生仍按 `queue.log_performance` 显示/隐藏（并保留原有导出/选择行为）。
+    #[cfg(target_arch = "wasm32")]
+    let log_outcome = queue_log::show_with_logs_web(
+        ctx,
+        *theme,
+        &mut page.log_view,
+        &snapshot.logs,
+        &snapshot.current_stages,
+    );
+    #[cfg(not(target_arch = "wasm32"))]
     let log_outcome = queue_log::show_with_logs(
         ctx,
         *theme,
@@ -3829,7 +4575,34 @@ fn render_windows(
     let task = target_params_id
         .as_deref()
         .and_then(|id| task_by_id(snapshot, id));
-    let _outcome = queue_view_params::show(ctx, *theme, &mut page.params_view, task);
+    // 查看参数 wasm 数据来源：打开窗口但任务尚无参数总览时，经桥请求
+    // `GET /tasks/{id}`（桥/模型去重；失败后需重新打开或切换任务再试）。
+    if page.params_view.open {
+        if let (Some(id), Some(task)) = (target_params_id.as_deref(), task)
+            && task_needs_detail(task)
+        {
+            if page.params_detail_requested.as_deref() != Some(id) {
+                if let Some(bridge_handle) = bridge() {
+                    bridge_handle.request_task_detail(id);
+                    page.params_detail_requested = Some(id.to_owned());
+                    // Detail arrives asynchronously through the bridge cache;
+                    // drop the throttled snapshot so the next frame picks it up.
+                    page.invalidate_snapshot();
+                }
+            } else {
+                // The detail request was sent for this open window: keep the
+                // page snapshot fresh until the overview is populated.
+                page.invalidate_snapshot();
+            }
+        }
+    } else {
+        page.params_detail_requested = None;
+    }
+    let outcome = queue_view_params::show(ctx, *theme, &mut page.params_view, task);
+    if let Some(notice) = outcome.notice {
+        // 浏览器剪贴板拒绝/不可用时显示可见通知（原生无 BrowserOps 时回退 egui 复制）。
+        state.notify(NotificationLevel::Error, notice);
+    }
 }
 
 #[cfg(test)]
@@ -3899,6 +4672,35 @@ mod tests {
         let (selection, _) =
             apply_selection_click(&empty, Some(&"c".to_owned()), &all, 0, false, true);
         assert_eq!(selection, set(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn inline_rename_requires_selected_name_and_no_modifiers() {
+        assert!(should_begin_inline_rename(
+            true,
+            true,
+            egui::Modifiers::NONE
+        ));
+        for modifiers in [
+            egui::Modifiers::CTRL,
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::ALT,
+            egui::Modifiers::COMMAND,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        ] {
+            assert!(
+                !should_begin_inline_rename(true, true, modifiers),
+                "带修饰键 {modifiers:?} 的任务名点击不得进入重命名"
+            );
+        }
+        assert!(
+            !should_begin_inline_rename(false, true, egui::Modifiers::NONE),
+            "未选中行首次点击只能选择，不能直接改名"
+        );
+        assert!(
+            !should_begin_inline_rename(true, false, egui::Modifiers::NONE),
+            "点击任务名之外不得进入改名"
+        );
     }
 
     #[test]
@@ -4600,6 +5402,35 @@ mod tests {
         assert_send_sync::<QueueUiSnapshot>();
     }
 
+    #[test]
+    fn session_generation_change_resets_log_window_and_snapshot() {
+        let mut page = QueuePageState::default();
+        page.log_view.open_task("a");
+        page.log_view.mark_load_requested("a");
+        page.log_synced_selection = Some("a".to_owned());
+        page.cached_snapshot = Some(Arc::new(QueueUiSnapshot::default()));
+        // Same generation: no-op (normal rendering must not drop cached state).
+        sync_log_session(&mut page, 0);
+        assert_eq!(page.log_synced_selection.as_deref(), Some("a"));
+        assert!(page.cached_snapshot.is_some());
+        assert!(page.log_view.active_load_requested());
+
+        // Session cleanup (logout/401) bumped the generation: clear per-tab load
+        // markers/caches and the throttled snapshot, keep the tab open so the
+        // next render re-subscribes after re-login.
+        sync_log_session(&mut page, 1);
+        assert_eq!(page.log_session_generation, 1);
+        assert!(page.log_view.open && page.log_view.tab_count() == 1);
+        assert!(!page.log_view.active_load_requested());
+        assert!(page.log_synced_selection.is_none());
+        assert!(page.cached_snapshot.is_none());
+
+        // Subsequent frames with the same generation do not reset again.
+        page.log_view.mark_load_requested("a");
+        sync_log_session(&mut page, 1);
+        assert!(page.log_view.active_load_requested());
+    }
+
     // ---- ：单窗口多任务日志 Tab（选择同步 / 打开 / 移除） ----
 
     #[test]
@@ -4678,6 +5509,24 @@ mod tests {
         // 移除最后一个日志任务：窗口保留「任务已移除」空态（旧单窗口行为）。
         sync_log_selection(&mut page, &snapshot_with(Vec::new(), &[]));
         assert!(page.log_view.open);
+        assert_eq!(page.log_view.tab_count(), 0);
+        assert_eq!(page.log_view.notice.as_deref(), Some("任务已移除"));
+    }
+
+    #[test]
+    fn unloaded_snapshot_does_not_close_open_log_tabs() {
+        let mut page = QueuePageState::default();
+        page.log_view.open_task("a");
+        let empty = snapshot_with(Vec::new(), &[]);
+        // Post-login/401: the queue snapshot is still loading, so the empty
+        // snapshot must not be treated as "task removed" (the tab survives and
+        // can re-subscribe once the page renders its log window).
+        sync_log_selection_with_loaded(&mut page, &empty, false);
+        assert_eq!(page.log_view.tab_count(), 1);
+        assert_eq!(page.log_view.active_task_id(), Some("a"));
+        assert!(page.log_view.notice.is_none());
+        // A loaded empty snapshot really means the task was removed.
+        sync_log_selection_with_loaded(&mut page, &empty, true);
         assert_eq!(page.log_view.tab_count(), 0);
         assert_eq!(page.log_view.notice.as_deref(), Some("任务已移除"));
     }
@@ -7079,6 +7928,33 @@ mod row_alignment_tests {
         show_latest_log: bool,
         time: Option<f64>,
     ) -> Vec<TextProbe> {
+        harness_frame_ex_pending(
+            ctx,
+            theme,
+            snapshot,
+            page,
+            textures,
+            size,
+            events,
+            show_latest_log,
+            time,
+        )
+        .0
+    }
+
+    /// 同 [`harness_frame_ex`]，同时返回本帧待处理动作（供双击不应触发动作的断言）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_frame_ex_pending(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        show_latest_log: bool,
+        time: Option<f64>,
+    ) -> (Vec<TextProbe>, Pending) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
@@ -7099,7 +7975,7 @@ mod row_alignment_tests {
         });
         apply_textures(textures, &output.textures_delta);
         output.textures_delta.clear();
-        text_probes(&output)
+        (text_probes(&output), pending)
     }
 
     /// 用固定主题/画幅起一个 headless 表格会话（字体与样式已安装）。
@@ -7126,10 +8002,9 @@ mod row_alignment_tests {
         keyboard_event(egui::Key::Tab, egui::Modifiers::NONE)
     }
 
-    /// 一帧 headless 渲染并返回完整 [`Frame`]；帧末按真实 app 相同顺序调用
-    /// [`crate::widgets::paint_keyboard_focus_ring`]（全局 2px 强调色键盘焦点环）。
+    /// 一帧 headless 渲染并返回完整 [`Frame`]；与真实 app 一致不绘制任何键盘焦点环。
     #[allow(clippy::too_many_arguments)]
-    fn harness_frame_with_ring(
+    fn harness_frame_full(
         ctx: &egui::Context,
         theme: &Theme,
         snapshot: &QueueUiSnapshot,
@@ -7154,7 +8029,6 @@ mod row_alignment_tests {
                 .show(ui, |ui| {
                     render_table(ui, theme, snapshot, page, &mut pending, true);
                 });
-            crate::widgets::paint_keyboard_focus_ring(ui.ctx(), theme);
         });
         apply_textures(textures, &output.textures_delta);
         output.textures_delta.clear();
@@ -7226,6 +8100,68 @@ mod row_alignment_tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// 在行表 harness 中完成一次真实指针点击（可带修饰键）；每帧推进 0.05s，
+    /// 点击后清空修饰键并继续渲染一帧。返回该次点击各帧产生的待处理动作
+    /// （用于断言双击编辑框选词不会打开参数/日志）。
+    #[allow(clippy::too_many_arguments)]
+    fn harness_click_at(
+        ctx: &egui::Context,
+        theme: &Theme,
+        snapshot: &QueueUiSnapshot,
+        page: &mut QueuePageState,
+        textures: &mut HashMap<egui::TextureId, egui::ColorImage>,
+        size: egui::Vec2,
+        time: &mut f64,
+        pos: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Pending {
+        let frames = [
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+            ],
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                },
+            ],
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        ];
+        let mut actions = Pending::default();
+        for events in frames {
+            *time += 0.05;
+            let (_, frame_pending) = harness_frame_ex_pending(
+                ctx,
+                theme,
+                snapshot,
+                page,
+                textures,
+                size,
+                events,
+                false,
+                Some(*time),
+            );
+            actions.open_log = actions.open_log.or(frame_pending.open_log);
+            actions.open_params = actions.open_params.or(frame_pending.open_params);
+            actions.open_path = actions.open_path.or(frame_pending.open_path);
+            actions.commands.extend(frame_pending.commands);
+        }
+        actions
     }
 
     // ---- 表头/内边距/列宽/选中/框选 回归 ----
@@ -8322,7 +9258,7 @@ mod row_alignment_tests {
             let mut page = QueuePageState::default();
             let mut textures = HashMap::new();
             for _ in 0..3 {
-                let _ = harness_frame_with_ring(
+                let _ = harness_frame_full(
                     &ctx,
                     &theme,
                     &snapshot,
@@ -8342,7 +9278,7 @@ mod row_alignment_tests {
             let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let accent = rgb(theme.accent);
 
-            let hovered = harness_frame_with_ring(
+            let hovered = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -8359,7 +9295,7 @@ mod row_alignment_tests {
             );
 
             let target = egui::pos2(point.x + 24.0, page.table_row_rects[1].center().y);
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -8371,7 +9307,7 @@ mod row_alignment_tests {
                     pointer_press(point, egui::Modifiers::NONE),
                 ],
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -8380,7 +9316,7 @@ mod row_alignment_tests {
                 size,
                 vec![egui::Event::PointerMoved(target)],
             );
-            let active = harness_frame_with_ring(
+            let active = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -8399,7 +9335,7 @@ mod row_alignment_tests {
                 None,
                 "{tag}：拖动表头列手柄期间整帧不得出现 accent 辅助线（accent={accent:?}）"
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -8408,7 +9344,7 @@ mod row_alignment_tests {
                 size,
                 vec![pointer_release(target)],
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9011,10 +9947,10 @@ mod row_alignment_tests {
         }
     }
 
-    /// 鼠标单击行内列：只选中行，不请求键盘焦点、不画列级/行级蓝框；
-    /// 键盘导航（Tab 聚焦行级控件 + ↓）仍可用，且焦点环框住整行。
+    /// 鼠标单击行内列：只选中行，不请求键盘焦点、不画焦点框；
+    /// 键盘导航（Tab 聚焦行级控件 + ↓）仍可用，但不再绘制任何焦点环。
     #[test]
-    fn queue_mouse_click_has_no_focus_ring_and_keyboard_navigation_keeps_ring() {
+    fn queue_mouse_click_and_keyboard_navigation_never_paint_focus_ring() {
         let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
         let dims = [size.x as usize, size.y as usize];
         for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
@@ -9023,7 +9959,7 @@ mod row_alignment_tests {
             let mut page = QueuePageState::default();
             let mut textures = HashMap::new();
             for _ in 0..3 {
-                let _ = harness_frame_with_ring(
+                let _ = harness_frame_full(
                     &ctx,
                     &theme,
                     &snapshot,
@@ -9037,7 +9973,7 @@ mod row_alignment_tests {
             assert_eq!(cols.len(), 8, "{tag}：队列表格应有 8 列");
             // 单击第一行（pending）第 3 列「进度」：选中 pending，焦点不落到任何控件。
             let click = egui::pos2(cols[2].center().x, cols[0].bottom() + 6.0 + 20.0);
-            let clicked_frame = harness_frame_with_ring(
+            let clicked_frame = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9056,8 +9992,8 @@ mod row_alignment_tests {
                 "{tag}：点击第一行「进度」列应选中 pending 行"
             );
             // 选择结果在下一帧才画成卡片（与旧 egui_extras 选中填充同一节奏）；再渲染一帧
-            // （指针仍停在点击处）作为「点击后」的稳定画面，蓝框/卡片都在这一帧检查。
-            let clicked_settled = harness_frame_with_ring(
+            // （指针仍停在点击处）作为「点击后」的稳定画面，焦点框/卡片都在这一帧检查。
+            let clicked_settled = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9068,11 +10004,11 @@ mod row_alignment_tests {
             );
             assert!(
                 ctx.memory(|memory| memory.focused()).is_none(),
-                "{tag}：鼠标点击行不得请求键盘焦点（否则帧末全局焦点环会画出列级蓝框）"
+                "{tag}：鼠标点击行不得请求键盘焦点（否则行级焦点控件会持有焦点）"
             );
             let accent = rgb(theme.accent);
             let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            // 点击发生的那一帧（修前蓝框就在这一帧被帧末全局焦点环画出）与下一帧都不能有强调色。
+            // 点击发生的那一帧与下一帧都不能有强调色焦点框。
             let click_pixels = rasterize(&clicked_frame, dims, theme.bg);
             assert_eq!(
                 color_bounds(&click_pixels, dims, accent, 6, whole),
@@ -9094,7 +10030,7 @@ mod row_alignment_tests {
                 &format!("{tag}：点击选中的行应显示 3FUI 式圆角选中卡片"),
             );
             // 键盘导航入口：Tab 聚焦行级控件（整行 rect），不是单列单元格。
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9103,7 +10039,7 @@ mod row_alignment_tests {
                 size,
                 vec![tab_event()],
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9131,8 +10067,8 @@ mod row_alignment_tests {
                 }),
                 "{tag}：键盘焦点控件应覆盖整行 {row0:?}（实际 {focus_rect:?}），不是单列单元格"
             );
-            // ↓：选中移到下一行（running），焦点环（帧末绘制）框住整行 running。
-            let moved = harness_frame_with_ring(
+            // ↓：选中移到下一行（running），焦点仍保留在该行级控件上，但不绘制焦点环。
+            let moved = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9146,38 +10082,36 @@ mod row_alignment_tests {
                 set(&["running"]),
                 "{tag}：键盘 ↓ 应单选下一行（running）"
             );
-            let rows_after_move = page.table_row_rects.clone();
-            let focus_row = rows_after_move[1];
-            let pixels = rasterize(&moved, dims, theme.bg);
-            let bounds = color_bounds(&pixels, dims, accent, 6, whole)
-                .unwrap_or_else(|| panic!("{tag}：键盘导航时焦点环必须可见（accent={accent:?}）"));
-            let (min_x, min_y, max_x, max_y) = bounds;
-            assert!(
-                (min_x as f32) >= focus_row.left() - 3.0
-                    && (min_x as f32) <= focus_row.left()
-                    && (max_x as f32) >= focus_row.right()
-                    && (max_x as f32) <= focus_row.right() + 3.0,
-                "{tag}：焦点环应框住整行左右边界 {focus_row:?}，实际 accent 包围盒 x={min_x}..{max_x}"
+            // 行间移动在下一帧才把焦点交给目标行；稳定帧仍保留键盘焦点。
+            let moved_settled = harness_frame_full(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
             );
             assert!(
-                (min_y as f32) >= focus_row.top() - 3.0
-                    && (min_y as f32) <= focus_row.top()
-                    && (max_y as f32) >= focus_row.bottom()
-                    && (max_y as f32) <= focus_row.bottom() + 3.0,
-                "{tag}：焦点环应框住整行上下边界 {focus_row:?}，实际 accent 包围盒 y={min_y}..{max_y}"
+                ctx.memory(|memory| memory.focused()).is_some(),
+                "{tag}：键盘导航后焦点应保持在行级焦点控件上"
             );
-            assert!(
-                (max_x - min_x + 1) as f32 >= focus_row.width(),
-                "{tag}：键盘焦点环应覆盖整行宽度（行级焦点环，不是列级）"
-            );
+            for frame in [&moved, &moved_settled] {
+                let pixels = rasterize(frame, dims, theme.bg);
+                assert_eq!(
+                    color_bounds(&pixels, dims, accent, 6, whole),
+                    None,
+                    "{tag}：键盘导航帧不得出现强调色焦点框（焦点环已移除）"
+                );
+            }
         }
     }
 
     /// 修前/修后截图：`FFMPEGFREEUI_RS_QUEUE_UI_PNG=<前缀>`（如 `artifacts/ui-2/before`）。
     ///
     /// 输出 `<前缀>-<theme>-selected.png`（选中两行 + 悬停未选中行）、
-    /// `<前缀>-<theme>-click-progress-col.png`（鼠标点击「进度」列后的真实帧，含帧末全局焦点环）、
-    /// `<前缀>-<theme>-keyboard-focus.png`（Tab + ↓ 键盘导航后的行级焦点环）。
+    /// `<前缀>-<theme>-click-progress-col.png`（鼠标点击「进度」列后的真实帧）、
+    /// `<前缀>-<theme>-keyboard-focus.png`（Tab + ↓ 键盘导航后的画面，无焦点环）。
     #[test]
     fn queue_row_highlight_screenshot() {
         let Some(prefix) = std::env::var_os(UI_PNG_ENV) else {
@@ -9199,7 +10133,7 @@ mod row_alignment_tests {
             let mut page = QueuePageState::default();
             let mut textures = HashMap::new();
             for _ in 0..3 {
-                let _ = harness_frame_with_ring(
+                let _ = harness_frame_full(
                     &ctx,
                     &theme,
                     &snapshot,
@@ -9211,7 +10145,7 @@ mod row_alignment_tests {
             }
             let cols = column_rects(&page).to_vec();
             let click = egui::pos2(cols[2].center().x, cols[0].bottom() + 6.0 + 20.0);
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9224,7 +10158,7 @@ mod row_alignment_tests {
                     pointer_release(click),
                 ],
             );
-            let clicked_settled = harness_frame_with_ring(
+            let clicked_settled = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9240,7 +10174,7 @@ mod row_alignment_tests {
                 "click-progress-col",
                 theme.bg,
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9249,7 +10183,7 @@ mod row_alignment_tests {
                 size,
                 vec![tab_event()],
             );
-            let _ = harness_frame_with_ring(
+            let _ = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -9258,7 +10192,7 @@ mod row_alignment_tests {
                 size,
                 Vec::new(),
             );
-            let focused = harness_frame_with_ring(
+            let focused = harness_frame_full(
                 &ctx,
                 &theme,
                 &snapshot,
@@ -10937,5 +11871,377 @@ mod row_alignment_tests {
             }
             other => panic!("默认批量接口应发送 AddPresetFiles：{other:?}"),
         }
+    }
+    #[test]
+    fn internal_queue_picker_opens_builtin_picker() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-queue-picker-{}",
+            std::process::id()
+        ));
+        let state = AppState::new(DataPaths::from_root(root.clone()), Settings::default());
+        let mut page = QueuePageState::default();
+        assert!(page.picker.is_none());
+        open_internal_queue_picker(&state, &mut page);
+        assert!(
+            page.picker
+                .as_ref()
+                .is_some_and(|picker| !picker.is_save_mode())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Web 会话代次变化（登出/401 重登）必须清任务详情预取记录与挂起的
+    /// 「任务参数覆盖到参数面板」/待确认复制反馈：同 id 任务重登后重新预取，
+    /// 旧挂起动作不得覆盖参数面板；同一代次内不做无谓清理。
+    #[test]
+    fn sync_log_session_clears_web_detail_and_pending_state() {
+        let mut page = QueuePageState::default();
+        page.detail_requested.insert("task-a".to_owned());
+        page.pending_params_to_panel = Some("task-a".to_owned());
+        page.pending_copies.push(QueuePendingCopy {
+            anchor: None,
+            success: "已复制 1 个路径".to_owned(),
+            ..QueuePendingCopy::default()
+        });
+        let generation = page.log_session_generation.wrapping_add(1);
+        sync_log_session(&mut page, generation);
+        assert!(
+            page.detail_requested.is_empty(),
+            "re-login must drop detail prefetch markers"
+        );
+        assert!(
+            page.pending_params_to_panel.is_none(),
+            "re-login must drop a pending task->panel override"
+        );
+        assert!(
+            page.pending_copies.is_empty(),
+            "re-login must drop pending clipboard feedback"
+        );
+
+        // Same session generation keeps in-progress Web state.
+        page.detail_requested.insert("task-b".to_owned());
+        page.pending_params_to_panel = Some("task-b".to_owned());
+        sync_log_session(&mut page, generation);
+        assert!(page.detail_requested.contains("task-b"));
+        assert_eq!(page.pending_params_to_panel.as_deref(), Some("task-b"));
+    }
+
+    #[test]
+    fn queue_name_click_rename_respects_modifiers_and_native_selection() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            selected: set(&["pending"]),
+            anchor: Some("pending".to_owned()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let mut time = 0.0;
+        let mut probes = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            probes = harness_frame_ex(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+                false,
+                Some(time),
+            );
+        }
+        let name_pos = |name: &str| {
+            let probe = probes
+                .iter()
+                .find(|probe| probe.text == name)
+                .unwrap_or_else(|| panic!("未找到任务名文本：{name}"));
+            egui::pos2(probe.left + 20.0, (probe.top + probe.bottom) * 0.5)
+        };
+        let pending_pos = name_pos(NAME_PENDING);
+        let paused_pos = name_pos(NAME_PAUSED);
+
+        // Ctrl 点击已选中行任务名：保持原生选择切换（取消选中），不进入重命名。
+        time += 0.5;
+        harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::CTRL,
+        );
+        assert!(page.name_editing.is_none(), "Ctrl 点击不得进入内联重命名");
+        assert!(
+            page.selected.is_empty(),
+            "Ctrl 点击已选中任务名应保持原生 ctrl 切换取消选中：{:?}",
+            page.selected
+        );
+
+        // Shift 点击已选中行任务名：保持原生范围选择，不进入重命名。
+        page.selected = set(&["pending", "paused"]);
+        page.anchor = Some("pending".to_owned());
+        time += 0.5;
+        harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            paused_pos,
+            egui::Modifiers::SHIFT,
+        );
+        assert!(page.name_editing.is_none(), "Shift 点击不得进入内联重命名");
+        assert_eq!(
+            page.selected,
+            set(&["pending", "running", "paused"]),
+            "Shift 点击任务名应保持原生范围选择"
+        );
+
+        // 无修饰键慢速点击已选中行任务名：进入内联重命名。
+        page.selected = set(&["pending"]);
+        page.anchor = Some("pending".to_owned());
+        time += 0.5;
+        harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            page.name_editing.as_deref(),
+            Some("pending"),
+            "无修饰键慢速点击任务名应进入内联重命名"
+        );
+        assert_eq!(page.selected, set(&["pending"]));
+    }
+
+    #[test]
+    fn queue_fast_double_click_clears_inline_rename() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            selected: set(&["pending"]),
+            anchor: Some("pending".to_owned()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let mut time = 0.0;
+        let mut probes = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            probes = harness_frame_ex(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+                false,
+                Some(time),
+            );
+        }
+        let pending_probe = probes
+            .iter()
+            .find(|probe| probe.text == NAME_PENDING)
+            .expect("未找到待处理任务名");
+        let pending_pos = egui::pos2(
+            pending_probe.left + 20.0,
+            (pending_probe.top + pending_probe.bottom) * 0.5,
+        );
+
+        // 双击第一击在已选中行任务名上先落入慢速点击重命名。
+        let first_actions = harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            page.name_editing.as_deref(),
+            Some("pending"),
+            "第一击应进入内联重命名（随后双击必须退出）"
+        );
+        assert!(
+            first_actions.open_params.is_none()
+                && first_actions.open_log.is_none()
+                && first_actions.open_path.is_none(),
+            "双击第一击只进入编辑，不应提前打开参数/日志/输出"
+        );
+
+        // 同一位置在双击时间窗内第二击：进入双击分支，清除编辑态。
+        let second_actions = harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            page.name_editing.is_none(),
+            "快速双击后不得残留内联重命名状态"
+        );
+        assert!(
+            page.name_buffer.is_empty(),
+            "快速双击清除编辑态时应同时清空编辑缓冲"
+        );
+        assert_eq!(
+            second_actions.open_params.as_deref(),
+            Some("pending"),
+            "快速双击第二击应执行查看参数动作"
+        );
+        assert!(
+            second_actions.open_log.is_none() && second_actions.open_path.is_none(),
+            "待处理任务双击应打开参数而非日志/输出"
+        );
+        assert_eq!(page.selected, set(&["pending"]));
+    }
+
+    #[test]
+    fn queue_double_click_inside_rename_edit_keeps_editing_without_actions() {
+        let theme = Theme::dark();
+        let ctx = harness_context(&theme);
+        let snapshot = scenario_snapshot();
+        let mut page = QueuePageState {
+            selected: set(&["pending"]),
+            anchor: Some("pending".to_owned()),
+            ..QueuePageState::default()
+        };
+        let mut textures = HashMap::new();
+        let size = egui::vec2(SCENARIO_WIDTH, SCENARIO_HEIGHT);
+        let mut time = 0.0;
+        let mut probes = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            probes = harness_frame_ex(
+                &ctx,
+                &theme,
+                &snapshot,
+                &mut page,
+                &mut textures,
+                size,
+                Vec::new(),
+                false,
+                Some(time),
+            );
+        }
+        let pending_probe = probes
+            .iter()
+            .find(|probe| probe.text == NAME_PENDING)
+            .expect("未找到待处理任务名");
+        let pending_pos = egui::pos2(
+            pending_probe.left + 20.0,
+            (pending_probe.top + pending_probe.bottom) * 0.5,
+        );
+
+        // 慢速点击已选中任务名进入内联编辑。
+        let enter_actions = harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            page.name_editing.as_deref(),
+            Some("pending"),
+            "慢速点击应进入内联编辑"
+        );
+        assert!(
+            enter_actions.open_params.is_none()
+                && enter_actions.open_log.is_none()
+                && enter_actions.open_path.is_none(),
+            "进入编辑不应打开参数/日志/输出"
+        );
+
+        // 超过进入编辑的双击窗口后，在编辑框内做一次新的双击选词。
+        // 第一击是普通单击（清除“进入编辑点击”窗口），第二击是编辑框内双击。
+        time += 0.5;
+        let first_select_actions = harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            page.name_editing.as_deref(),
+            Some("pending"),
+            "编辑框内第一次单击仍应保留编辑"
+        );
+        assert!(
+            !page.name_edit_click_pending,
+            "进入编辑后的普通单击应结束“进入编辑那次双击”窗口"
+        );
+        let second_select_actions = harness_click_at(
+            &ctx,
+            &theme,
+            &snapshot,
+            &mut page,
+            &mut textures,
+            size,
+            &mut time,
+            pending_pos,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            page.name_editing.as_deref(),
+            Some("pending"),
+            "编辑框内双击选词必须保留内联编辑，不能被行双击回退吞掉"
+        );
+        assert_eq!(
+            page.name_buffer, NAME_PENDING,
+            "编辑框内双击选词不应清空/改动名称编辑缓冲"
+        );
+        assert!(
+            first_select_actions.open_params.is_none()
+                && first_select_actions.open_log.is_none()
+                && first_select_actions.open_path.is_none(),
+            "编辑框内第一次单击不应打开参数/日志/输出"
+        );
+        assert!(
+            second_select_actions.open_params.is_none()
+                && second_select_actions.open_log.is_none()
+                && second_select_actions.open_path.is_none(),
+            "编辑框内双击选词不得打开参数/日志/输出"
+        );
+        assert!(
+            second_select_actions.commands.is_empty(),
+            "编辑框内双击选词不得提交重命名命令：{:?}",
+            second_select_actions.commands
+        );
     }
 }

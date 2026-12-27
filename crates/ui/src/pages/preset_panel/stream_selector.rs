@@ -96,6 +96,8 @@ use ffmpegfreeui_rs_core::probe::streams::{
 use crate::events::UiCommand;
 use crate::pages::tools::host;
 use crate::state::AppState;
+#[cfg(target_arch = "wasm32")]
+use crate::state::FilePickerOwner;
 use crate::theme::Theme;
 use crate::widgets;
 
@@ -962,11 +964,19 @@ fn selection_vec(file_index: &str, kind: StreamKind, checked: &StreamSelection) 
 // 渲染
 // ---------------------------------------------------------------------------
 
+/// 取走属于流选择器浮窗的 FilePicker（不消费准备页等其他页面的请求）。
+#[cfg(target_arch = "wasm32")]
+fn take_selector_picker(state: &mut AppState) -> Option<crate::file_picker::FilePicker> {
+    state.take_file_picker(FilePickerOwner::StreamSelector)
+}
+
 /// 渲染选择器窗口（由 app 每帧调用；未打开时无操作）。
 pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand>) {
     if !state.stream_selector.open {
         return;
     }
+    let web_block = crate::pages::tools::action_disabled_reason(state);
+    let web_reason = web_block.clone().unwrap_or_default();
     let mut selector = std::mem::take(&mut state.stream_selector);
     selector.poll();
 
@@ -994,13 +1004,22 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
             // 顶部面板：三个 100×30「全选」，左对齐、间距 10(Designer:101-180)。
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = STREAM_SELECTOR_BUTTON_GAP;
-                if selector_button(ui, "全选视频", 100.0).clicked() {
+                let all_video = selector_button(ui, "全选视频", 100.0);
+                crate::pages::tools::record_anchor(all_video.rect, "param.stream.select_all_video");
+                if all_video.clicked() {
                     select_all = Some(StreamKind::Video);
                 }
-                if selector_button(ui, "全选音频", 100.0).clicked() {
+                let all_audio = selector_button(ui, "全选音频", 100.0);
+                crate::pages::tools::record_anchor(all_audio.rect, "param.stream.select_all_audio");
+                if all_audio.clicked() {
                     select_all = Some(StreamKind::Audio);
                 }
-                if selector_button(ui, "全选字幕", 100.0).clicked() {
+                let all_subtitle = selector_button(ui, "全选字幕", 100.0);
+                crate::pages::tools::record_anchor(
+                    all_subtitle.rect,
+                    "param.stream.select_all_subtitle",
+                );
+                if all_subtitle.clicked() {
                     select_all = Some(StreamKind::Subtitle);
                 }
             });
@@ -1029,23 +1048,37 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
             // 底部面板：打开文件 / 重置选择（左） + 确认选择（右）。
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = STREAM_SELECTOR_BUTTON_GAP;
-                let open_file_button = selector_button(ui, "打开文件", 100.0);
-                if open_file_button.clicked() {
+                let open_file_button = ui
+                    .add_enabled_ui(web_block.is_none(), |ui| {
+                        selector_button(ui, "打开文件", 100.0)
+                    })
+                    .inner
+                    .on_disabled_hover_text(web_reason.as_str());
+                crate::pages::tools::record_anchor(
+                    open_file_button.rect,
+                    "tools.stream_selector.open",
+                );
+                crate::pages::tools::record_anchor(open_file_button.rect, "param.stream.open");
+                if open_file_button.clicked() && web_block.is_none() {
                     open_file = true;
                     open_file_anchor = Some(open_file_button.rect);
                 }
-                if selector_button(ui, "重置选择", 100.0).clicked() {
+                let reset_button = selector_button(ui, "重置选择", 100.0);
+                crate::pages::tools::record_anchor(reset_button.rect, "param.stream.reset");
+                if reset_button.clicked() {
                     reset = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let enabled = !matches!(selector.snapshot(), StreamProbeSnapshot::Loading);
-                    let response =
-                        ui.add_enabled(enabled, selector_button_widget(&theme, "确认选择", 120.0));
-                    lock_arrow_keys(ui, response.id);
+                    let response = selector_button_enabled(ui, &theme, "确认选择", 120.0, enabled);
+                    crate::pages::tools::record_anchor(response.rect, "param.stream.confirm");
                     if response.clicked() {
                         confirm = true;
                     }
                 });
+                if web_block.is_some() {
+                    widgets::wrapped_label(ui, web_reason.clone(), theme.error, theme.font_small);
+                }
             });
         });
 
@@ -1069,8 +1102,44 @@ pub fn show(state: &mut AppState, ctx: &egui::Context, cmd_tx: &Sender<UiCommand
     if reset {
         selector.reset();
     }
-    if open_file && let Some(path) = rfd::FileDialog::new().pick_file() {
+    // Web: the native picker is unavailable; browse server media roots with the
+    // shared FilePicker and feed the selected path to `start_stream_probe`.
+    #[cfg(target_arch = "wasm32")]
+    if open_file && state.file_picker.is_none() {
+        state.set_file_picker(
+            FilePickerOwner::StreamSelector,
+            crate::file_picker::FilePicker::new(
+                crate::file_picker::FilePickerMode::OpenFiles,
+                crate::file_picker::FilePicker::default_start_dir(),
+            ),
+        );
+    }
+    if let Some(paths) = crate::native_picker::pick_paths(
+        ctx,
+        egui::Id::unique("stream-selector-open"),
+        crate::native_picker::FallbackPickKind::File,
+        "选择媒体文件",
+        &[],
+        None,
+        None,
+        open_file,
+    ) && let Some(path) = paths.into_iter().next()
+    {
         selector.start_file_with_anchor(path, cmd_tx, open_file_anchor);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(mut picker) = take_selector_picker(state) {
+        match picker.show(ctx, &state.theme) {
+            crate::file_picker::FilePickerAction::Open => {
+                state.set_file_picker(FilePickerOwner::StreamSelector, picker);
+            }
+            crate::file_picker::FilePickerAction::Cancelled => {}
+            crate::file_picker::FilePickerAction::Confirmed(outcome) => {
+                if let Some(path) = outcome.paths.into_iter().next() {
+                    selector.start_file_with_anchor(path, cmd_tx, open_file_anchor);
+                }
+            }
+        }
     }
     if let Some(path) = dropped {
         selector.start_file(path, cmd_tx);
@@ -1352,7 +1421,7 @@ fn render_list(ui: &mut egui::Ui, selector: &mut StreamSelectorState, theme: &Th
         handle_list_keys(ui, &data, selector, &rows);
     }
 
-    paint_rows(ui, selector, theme, &rows, list_focused);
+    paint_rows(ui, selector, theme, &rows);
 
     if data.is_empty() {
         ui.add_space(8.0);
@@ -1577,13 +1646,12 @@ fn handle_list_keys(
     }
 }
 
-/// 行视觉（必要的绘制）：选中行整行填充；当前行描边；列表持有键盘焦点时用强调色（焦点矩形）。
+/// 行视觉（必要的绘制）：选中行整行填充；当前行弱描边（不随键盘焦点变成焦点环）。
 fn paint_rows(
     ui: &egui::Ui,
     selector: &StreamSelectorState,
     theme: &Theme,
     rows: &[ListRowLayout],
-    list_focused: bool,
 ) {
     let corner = egui::CornerRadius::same(theme.radius_dialog);
     for layout in rows {
@@ -1603,21 +1671,14 @@ fn paint_rows(
     ui.painter().rect_stroke(
         layout.rect,
         corner,
-        current_row_stroke(
-            theme,
-            list_focused && widgets::keyboard_focus_visible(ui.ctx()),
-        ),
+        current_row_stroke(theme),
         egui::StrokeKind::Inside,
     );
 }
 
-/// 当前行描边：列表持有键盘焦点时用强调色（焦点矩形），失焦时用弱色（仍能区分当前行）。
-fn current_row_stroke(theme: &Theme, list_focused: bool) -> egui::Stroke {
-    if list_focused {
-        egui::Stroke::new(1.5, theme.accent)
-    } else {
-        egui::Stroke::new(1.0, theme.text_weak)
-    }
+/// 当前行描边：始终用弱色区分当前行，不绘制键盘焦点矩形。
+fn current_row_stroke(theme: &Theme) -> egui::Stroke {
+    egui::Stroke::new(1.0, theme.text_weak)
 }
 
 /// `widgets::param_checkbox` 内部方框的矩形（与 `widgets.rs` 一致：左侧、垂直居中、边长
@@ -1758,21 +1819,33 @@ fn title_line_color(theme: &Theme) -> egui::Color32 {
 
 fn selector_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
     let theme = crate::theme::current(ui.ctx());
-    let response = ui.add(selector_button_widget(&theme, text, width));
+    selector_button_enabled(ui, &theme, text, width, true)
+}
+
+fn selector_button_enabled(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    text: &str,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
+    let mut style = widgets::ButtonStyle::themed(
+        theme,
+        theme.font_button,
+        Some(egui::CornerRadius::same(theme.radius_dialog)),
+    );
+    style.text_color = Some(theme.button_text);
+    let response = widgets::surface_button_enabled(
+        ui,
+        text,
+        width,
+        STREAM_SELECTOR_PANEL_HEIGHT,
+        style,
+        enabled,
+    );
     // 上游只有列表处理方向键；按钮获得焦点时方向键不应触发 egui 空间焦点移动。
     lock_arrow_keys(ui, response.id);
     response
-}
-
-fn selector_button_widget(theme: &Theme, text: &str, width: f32) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(text)
-            .size(theme.font_button)
-            .color(theme.button_text),
-    )
-    .min_size(egui::vec2(width, STREAM_SELECTOR_PANEL_HEIGHT))
-    .fill(theme.button_bg)
-    .corner_radius(egui::CornerRadius::same(theme.radius_dialog))
 }
 
 // ---------------------------------------------------------------------------
@@ -3931,14 +4004,13 @@ mod tests {
     }
 
     #[test]
-    fn rows_visually_distinguish_selected_current_and_focused() {
+    fn rows_visually_distinguish_selected_and_current_without_focus_ring() {
         let ctx = egui::Context::default();
         let mut state = test_state();
         open_demo_window(&ctx, &mut state);
         click_row_text(&ctx, &mut state, "0:v:2", 2.0);
         let theme = state.theme;
-        // 鼠标点击获得列表焦点：选中行整行填充，但当前行只显示弱描边，
-        // 不出现键盘模态的强调色辅助框。
+        // 鼠标点击获得列表焦点：选中行整行填充，当前行只显示弱描边，不出现焦点环。
         let output = run_show(&ctx, &mut state, Vec::new(), 2.5);
         let rects = rect_shapes(&output);
         assert!(
@@ -3954,12 +4026,11 @@ mod tests {
             "鼠标点击后当前行应只有弱描边"
         );
         assert!(
-            !rects
-                .iter()
-                .any(|(rect, _, stroke)| stroke.color == theme.accent && rect.width() > 400.0),
-            "仅鼠标点击不应显示蓝色键盘焦点框"
+            !rects.iter().any(|(rect, _, stroke)| rect.width() > 400.0
+                && (stroke.color == theme.accent || stroke.width >= 1.5)),
+            "鼠标点击不应显示焦点框/焦点环"
         );
-        // 键盘输入模态后才显示强调色描边（列表焦点未离开）。
+        // 键盘导航后当前行仍只显示弱描边，不出现焦点环。
         run_show(
             &ctx,
             &mut state,
@@ -3969,12 +4040,19 @@ mod tests {
         let output = run_show(&ctx, &mut state, Vec::new(), 2.8);
         let rects = rect_shapes(&output);
         assert!(
-            rects
-                .iter()
-                .any(|(rect, _, stroke)| stroke.color == theme.accent && rect.width() > 400.0),
-            "键盘操作模态下当前行应有强调色描边"
+            rects.iter().any(|(rect, _, stroke)| {
+                rect.width() > 400.0
+                    && stroke.color == theme.text_weak
+                    && (stroke.width - 1.0).abs() <= 0.01
+            }),
+            "键盘导航下当前行仍应以弱描边区分"
         );
-        // Shift+Tab 让焦点离开列表：当前行描边改为弱色、强调色描边消失，选中填充保留。
+        assert!(
+            !rects.iter().any(|(rect, _, stroke)| rect.width() > 400.0
+                && (stroke.color == theme.accent || stroke.width >= 1.5)),
+            "键盘导航不得显示焦点框/焦点环"
+        );
+        // Shift+Tab 让焦点离开列表：当前行弱描边与选中填充保留，仍无焦点环。
         run_show(
             &ctx,
             &mut state,
@@ -3994,10 +4072,9 @@ mod tests {
             "列表失焦时当前行应有弱色描边"
         );
         assert!(
-            !rects
-                .iter()
-                .any(|(rect, _, stroke)| stroke.color == theme.accent && rect.width() > 400.0),
-            "列表失焦后当前行不应再有强调色描边"
+            !rects.iter().any(|(rect, _, stroke)| rect.width() > 400.0
+                && (stroke.color == theme.accent || stroke.width >= 1.5)),
+            "列表失焦后也不应出现焦点框/焦点环"
         );
         assert!(
             rects
@@ -4006,14 +4083,9 @@ mod tests {
             "选中填充不随焦点变化"
         );
         assert_eq!(
-            current_row_stroke(&theme, true).color,
-            theme.accent,
-            "当前行描边：焦点在列表时用强调色"
-        );
-        assert_eq!(
-            current_row_stroke(&theme, false).color,
+            current_row_stroke(&theme).color,
             theme.text_weak,
-            "当前行描边：列表失焦时用弱色"
+            "当前行描边始终用弱色，不随焦点变成焦点环"
         );
     }
 
@@ -4040,6 +4112,100 @@ mod tests {
         match probe_unavailable_command(None, "不可用") {
             UiCommand::Notify { anchor, .. } => assert_eq!(anchor, None),
             other => panic!("意外命令：{other:?}"),
+        }
+    }
+
+    /// 流选择器顶部/底部按钮：保持 100×30、圆角与键盘锁行为，背景按主题
+    /// button_bg/hover/pressed 切换；确认按钮复用同一启用封装。
+    #[test]
+    fn selector_buttons_have_hover_and_pressed_surface() {
+        fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut shapes);
+            }
+            shapes
+        }
+        for mut theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| {
+                rect = selector_button(ui, "全选视频", 100.0).rect;
+            });
+            output.textures_delta.clear();
+            let has_fill = |output: &egui::FullOutput, fill| {
+                rect_shapes(output)
+                    .iter()
+                    .any(|shape| shape.rect == rect && shape.fill == fill)
+            };
+            assert!(
+                has_fill(&output, theme.button_bg),
+                "流选择器按钮常态应为 button_bg"
+            );
+            let center = rect.center();
+            let mut output = ctx.run_ui(input(vec![egui::Event::PointerMoved(center)]), |ui| {
+                let _ = selector_button(ui, "全选视频", 100.0);
+            });
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_hover),
+                "流选择器按钮 hover 应为 button_bg_hover"
+            );
+            let mut output = ctx.run_ui(
+                input(vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ui| {
+                    let _ = selector_button(ui, "全选视频", 100.0);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_pressed),
+                "流选择器按钮 pressed 应为 button_bg_pressed"
+            );
+            // 确认按钮（带启用状态封装）也使用同一套表面状态。
+            // 用独立 Context 避免上一帧「全选视频」的按下指针状态落在同位置的确认按钮上。
+            let confirm_ctx = egui::Context::default();
+            theme.apply(&confirm_ctx, 1.0);
+            let mut confirm_rect = egui::Rect::NOTHING;
+            let mut output = confirm_ctx.run_ui(input(Vec::new()), |ui| {
+                confirm_rect = selector_button_enabled(ui, &theme, "确认选择", 120.0, true).rect;
+            });
+            output.textures_delta.clear();
+            assert!(
+                rect_shapes(&output)
+                    .iter()
+                    .any(|shape| shape.rect == confirm_rect && shape.fill == theme.button_bg),
+                "确认选择按钮常态应为 button_bg"
+            );
         }
     }
 }

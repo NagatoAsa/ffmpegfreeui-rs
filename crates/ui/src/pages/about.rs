@@ -9,14 +9,35 @@ use crate::events::UiCommand;
 use crate::state::AppState;
 use crate::widgets;
 
-/// 快捷键列表。
-const SHORTCUTS: &[(&str, &str)] = &[
-    ("Enter", "队列页：开始选中任务"),
-    ("Delete", "队列页/准备文件页：移除选中项"),
-    ("Space", "队列页：暂停 / 恢复选中任务"),
-    ("Ctrl+C", "复制命令行 / 选中的参数总览文本"),
-    ("Esc", "关闭确认模态 / 弹窗"),
-];
+/// 「版本与运行环境」字段行；Web 端无本机数据目录（桌面专属项静默隐藏，不显示占位路径）。
+fn environment_rows(state: &AppState, include_data_dir: bool) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
+        ("产品", ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned()),
+        ("版本", ffmpegfreeui_rs_core::VERSION.to_owned()),
+        (
+            "构建",
+            if cfg!(debug_assertions) {
+                "debug（开发构建）"
+            } else {
+                "release"
+            }
+            .to_owned(),
+        ),
+        ("开发者", "NagatoAsa".to_owned()),
+        (
+            "项目主页",
+            "https://github.com/NagatoAsa/ffmpegfreeui-rs".to_owned(),
+        ),
+        (
+            "FFmpeg 版本管理",
+            "请在「设置 → FFmpeg 版本管理」中按功能配置".to_owned(),
+        ),
+    ];
+    if include_data_dir {
+        rows.push(("数据目录", state.data.root.display().to_string()));
+    }
+    rows
+}
 
 /// 关于页：跨平台重实现项目的版本、许可、依赖与快捷键说明。
 pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
@@ -28,7 +49,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             "ffmpegfreeui-rs 是 FFmpegFreeUI（3FUI）的跨平台重实现：用 Rust + egui 重写，非官方、非原作者项目。",
         );
 
-        widgets::card(ui, |ui| {
+        let _overview_card = widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
@@ -69,38 +90,23 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 theme.font_body,
             );
         });
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("about.overview", _overview_card.response.rect);
         ui.add_space(10.0);
 
-        widgets::card(ui, |ui| {
+        let _environment_card = widgets::card(ui, |ui| {
             widgets::section_title(ui, "版本与运行环境");
-            let build = if cfg!(debug_assertions) {
-                "debug（开发构建）"
-            } else {
-                "release"
-            };
-            for (label, value) in [
-                ("产品", ffmpegfreeui_rs_core::PRODUCT_NAME.to_owned()),
-                ("版本", ffmpegfreeui_rs_core::VERSION.to_owned()),
-                ("构建", build.to_owned()),
-                ("开发者", "NagatoAsa".to_owned()),
-                (
-                    "项目主页",
-                    "https://github.com/NagatoAsa/ffmpegfreeui-rs".to_owned(),
-                ),
-                (
-                    "FFmpeg 版本管理",
-                    "请在「设置 → FFmpeg 版本管理」中按功能配置".to_owned(),
-                ),
-                ("数据目录", state.data.root.display().to_string()),
-            ] {
+            for (label, value) in environment_rows(state, cfg!(not(target_arch = "wasm32"))) {
                 widgets::labeled_row(ui, widgets::RowLabel::new(label), |ui| {
                     widgets::wrapped_label(ui, value.clone(), theme.text, theme.font_small);
                 });
             }
         });
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("about.environment", _environment_card.response.rect);
         ui.add_space(10.0);
 
-        widgets::card(ui, |ui| {
+        let _license_card = widgets::card(ui, |ui| {
             widgets::section_title(ui, "许可");
             for (title, body) in [
                 (
@@ -129,9 +135,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui.add_space(6.0);
             }
         });
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("about.license", _license_card.response.rect);
         ui.add_space(10.0);
 
-        widgets::card(ui, |ui| {
+        let _dependencies_card = widgets::card(ui, |ui| {
             widgets::section_title(ui, "第三方依赖");
             for line in [
                 "GUI：egui / eframe / egui_extras 0.37，wgpu 渲染后端（MIT / Apache-2.0）。",
@@ -148,11 +156,15 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 ui.add_space(2.0);
             }
         });
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("about.dependencies", _dependencies_card.response.rect);
         ui.add_space(10.0);
 
-        widgets::card(ui, |ui| {
+        let _shortcuts_card = widgets::card(ui, |ui| {
             widgets::section_title(ui, "快捷键");
-            for (key, action) in SHORTCUTS {
+            // Web 端去掉桌面退出/退出确认语义；原生文案不变。
+            let shortcuts = crate::shell::nav::about_shortcuts(cfg!(target_arch = "wasm32"));
+            for (key, action) in shortcuts {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(*key)
@@ -176,6 +188,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                 theme.font_small,
             );
         });
+        #[cfg(feature = "e2e")]
+        crate::e2e::record_control("about.shortcuts", _shortcuts_card.response.rect);
     });
 }
 
@@ -201,6 +215,38 @@ mod tests {
             walk(&shape.shape, &mut texts);
         }
         texts
+    }
+
+    #[test]
+    fn web_about_environment_rows_hide_local_data_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-about-rows-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new(DataPaths::from_root(root), Settings::default());
+        let native = environment_rows(&state, true);
+        assert!(
+            native.iter().any(|(label, _)| *label == "数据目录"),
+            "native about page keeps the local data directory row"
+        );
+        let web = environment_rows(&state, false);
+        assert!(
+            !web.iter().any(|(label, _)| *label == "数据目录"),
+            "web about page silently hides the desktop-local data directory: {web:?}"
+        );
+        for label in [
+            "产品",
+            "版本",
+            "构建",
+            "开发者",
+            "项目主页",
+            "FFmpeg 版本管理",
+        ] {
+            assert!(
+                web.iter().any(|(name, _)| *name == label),
+                "web about page keeps the native field {label}: {web:?}"
+            );
+        }
     }
 
     #[test]

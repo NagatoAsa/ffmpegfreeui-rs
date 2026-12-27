@@ -5,6 +5,48 @@
 
 use eframe::egui;
 
+use crate::theme::Theme;
+
+/// 自定义菜单样式参数（供 [`styled_menu_config`] 复用；页面不再自写菜单 visuals）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuStyle {
+    /// 菜单外边距（`Margin::same`）。
+    pub margin: i8,
+    /// 菜单项水平内边距（`button_padding.x`，高度留给 `item_height`）。
+    pub item_padding_x: f32,
+    /// 菜单项高度（`interact_size.y`）。
+    pub item_height: f32,
+    /// 菜单项圆角。
+    pub item_radius: u8,
+    /// 菜单项垂直间距。
+    pub item_spacing_y: f32,
+}
+
+/// 共享菜单样式配置：3FUI 菜单项表面（hover/active/open 主题控件色、统一圆角/内边距）。
+pub fn styled_menu_config(theme: &Theme, style: MenuStyle) -> egui::containers::menu::MenuConfig {
+    let hover_fill = theme.control_surface_hover;
+    let pressed_fill = theme.control_surface_pressed;
+    egui::containers::menu::MenuConfig::new().style(move |egui_style: &mut egui::Style| {
+        egui::containers::menu::menu_style(egui_style);
+        egui_style.spacing.menu_margin = egui::Margin::same(style.margin);
+        egui_style.spacing.button_padding = egui::vec2(style.item_padding_x, 0.0);
+        egui_style.spacing.interact_size.y = style.item_height;
+        egui_style.spacing.item_spacing.y = style.item_spacing_y;
+        let widgets = &mut egui_style.visuals.widgets;
+        for widget in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(style.item_radius);
+        }
+        widgets.hovered.weak_bg_fill = hover_fill;
+        widgets.active.weak_bg_fill = pressed_fill;
+        widgets.open.weak_bg_fill = pressed_fill;
+    })
+}
+
 /// 上下文菜单项：语义文本按钮；禁用时给出原因 tooltip；不自动关闭菜单。
 pub fn menu_item(
     ui: &mut egui::Ui,

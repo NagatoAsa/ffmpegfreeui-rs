@@ -6,4 +6,7 @@
 
 pub mod badge;
 pub mod menu;
+pub mod notice;
+pub mod output_area;
 pub mod overview;
+pub mod settings;

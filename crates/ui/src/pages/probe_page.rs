@@ -9,37 +9,56 @@
 //! - （6.6.8 对齐）：页面只有输出文本区一个滚动容器，输出区高度随窗口剩余空间伸缩
 //!   不再在页面外层再套一个滚动区域（避免滚轮双滚动跳动）。
 //!
-//! 本实现保留既有调用逻辑（后台线程启动 ffprobe `-show_format -show_streams -show_chapters
-//! -of json`，见 `ffmpegfreeui_rs_core::probe::commands::media_info_args`）与原始输出内容；
+//! 原生本实现保留既有调用逻辑（后台线程启动 ffprobe `-show_format -show_streams -show_chapters
+//! -of json`，参数由 core 探测命令模块生成）与原始输出内容；
 //! 按 3FUI 结构移除了路径输入框、结构化视图/原始输出 Tab、结构化树与摘要按钮。
 //! 输出区逐行流式追加（与 3FUI `AppendLine` 一致），JSON 语法高亮为本移植附加（3FUI 用
 //! FFmpeg 输出语法高亮器做同类着色）。输出文本可选择，Ctrl+C 复制选中内容，右键菜单保留
 //! 「复制全部」（对齐 3FUI `ModernTextBox` 的选择复制；`LinkDetection=True` 的自动链接
 //! 识别未实现，白名单记录）。行号按逻辑行只标首行（3FUI `ShowLineNumbers` 语义）。
 //!
+//! 远端（wasm / 已安装远端 `ProbeBackend`）：页面结构、按钮、提示与文案
+//! 完全复用原生（整宽按钮 + 输出区）；按钮经远程 `FilePicker` 选择媒体根内文件，
+//! 探测经 `ProbeBackend::probe_raw/poll_probe_raw`（`POST /api/v1/tools/probe/raw`，
+//! 缺省 `media_info`），不启动本机 ffprobe/线程；成功显示 ffprobe 原始 stdout 按行输出
+//! （行号/高亮/选择/复制/滚动与原生同一输出区），失败按原生通知并在输出区显示
+//! `[错误] {message}`。原生未安装远端后端时保持本机 raw ffprobe 输出与既有交互。
+//!
 //! 路由 id：`probe`；截图模式可用环境变量 `FFMPEGFREEUI_RS_PROBE_FILE` 指定样本。
 
-use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
-use ffmpegfreeui_rs_core::probe::commands::media_info_args;
 use ffmpegfreeui_rs_core::probe::{MediaInfo, parse_media_info_json};
-use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
-use ffmpegfreeui_rs_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
 
 use crate::events::UiCommand;
-use crate::state::AppState;
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
+use crate::remote::probe::{ProbeBackend, ProbeRawData};
+use crate::state::{AppState, FilePickerOwner};
 use crate::theme;
+use crate::time::Duration;
 use crate::widgets;
 
 /// 媒体信息按钮文案（语义对齐 3FUI `MB_打开文件.Text`；跨平台改写：ffprobe 不带 `.exe`）。
-const OPEN_FILE_BUTTON_TEXT: &str =
+pub const OPEN_FILE_BUTTON_TEXT: &str =
     "调用 ffprobe 直接展示输出信息，可以把文件直接拖到下方区域；此功能不兼容转译模式！";
+
+/// 未安装远端探针适配器时的中性中文错误。
+const PROBE_ADAPTER_MISSING_MESSAGE: &str = "探针服务不可用";
+/// 远端探测中重绘间隔（非阻塞轮询 `ProbeBackend::poll_probe_raw`）。
+const REMOTE_PROBE_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 输出区空态文案（原生与远端共用）。
+const OUTPUT_EMPTY_HINT: &str =
+    "把文件直接拖到下方区域，或点击上方按钮打开文件；ffprobe 的原始输出会逐行显示在这里。";
+/// 输出区运行中文案（原生与远端共用）。
+const OUTPUT_RUNNING_HINT: &str = "正在解析…";
+/// 输出区错误文案（原生与远端共用）。
+const OUTPUT_ERROR_HINT: &str = "解析失败：见上方通知；可重新选择文件。";
+/// 输出区悬停文案（原生与远端共用）。
+const OUTPUT_HOVER_HINT: &str = "ffprobe 原始输出；可选择文本并按 Ctrl+C 复制，右键可复制全部";
 
 /// 3FUI `Form_v6_媒体信息` ClientSize 883×645 / `ModernTextBox1` 843×563。
 const PAGE_MAX_WIDTH: f32 = 883.0;
@@ -51,7 +70,8 @@ fn output_area_height(available_height: f32) -> f32 {
     (available_height - 2.0).max(OUTPUT_HEIGHT_MIN)
 }
 
-/// 一次成功解析的结果（原始输出 + 解析后的结构，用于完成通知）。
+/// 原生一次成功解析的结果（原始输出 + 解析后的结构，用于完成通知）。
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 struct ProbeOutcome {
     path: PathBuf,
@@ -61,27 +81,83 @@ struct ProbeOutcome {
     elapsed: Duration,
 }
 
-/// 后台线程结果槽：`None` = 运行中，`Some` = 完成(Ok/Err)。
+/// 原生后台线程结果槽：`None` = 运行中，`Some` = 完成(Ok/Err)。
+#[cfg(not(target_arch = "wasm32"))]
 type WorkerSlot = Arc<Mutex<Option<Result<ProbeOutcome, String>>>>;
 
-/// 逐行输出缓冲（后台线程写、UI 每帧读；与 3FUI `ModernTextBox1.AppendLine` 等价）。
+/// 原生逐行输出缓冲（后台线程写、UI 每帧读；与 3FUI `ModernTextBox1.AppendLine` 等价）。
+#[cfg(not(target_arch = "wasm32"))]
 type LiveLines = Arc<Mutex<Vec<String>>>;
+
+/// 远端在途探测请求（`ProbeBackend::poll` 取结果；请求号用于丢弃迟到/被取代结果）。
+struct RemoteProbeRequest {
+    call_id: u64,
+    path: String,
+    backend: Arc<dyn ProbeBackend>,
+}
+
+/// 远端一帧渲染所需的只读视图。
+struct RemoteView {
+    loading: bool,
+    error: Option<String>,
+    lines: Vec<String>,
+}
+
+/// 探针页对外状态快照（e2e/测试诊断；不触发探测）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbePageSnapshot {
+    /// 最近一次选择/请求的文件路径。
+    pub path: Option<String>,
+    /// 是否有在途远端探测。
+    pub loading: bool,
+    /// 最近一次错误（中文；成功/加载中为 `None`）。
+    pub error: Option<String>,
+    /// 是否有成功结果。
+    pub has_result: bool,
+    /// 原始 ffprobe stdout（成功时；未重排/未格式化）。
+    pub raw: Option<String>,
+    /// 所选功能解析出的 ffprobe 显示路径（成功时）。
+    pub ffprobe: Option<String>,
+    /// ffprobe 执行耗时（毫秒；成功时）。
+    pub elapsed_ms: Option<u64>,
+    /// 输出区实际展示的行（成功原始输出行；失败为 `[错误] …`；空态为空）。
+    pub output_lines: Vec<String>,
+}
 
 /// 页面状态。
 #[derive(Default)]
 struct ProbePageState {
-    /// 后台任务槽（运行中非空）。
+    /// 原生：后台任务槽（运行中非空）。
+    #[cfg(not(target_arch = "wasm32"))]
     worker: Option<WorkerSlot>,
-    /// 后台任务开始时间（用于“正在解析”提示）。
+    /// 原生：后台任务开始时间（用于“正在解析”提示）。
+    #[cfg(not(target_arch = "wasm32"))]
     worker_started: Option<Instant>,
-    /// 最近一次成功结果。
+    /// 原生：最近一次成功结果。
+    #[cfg(not(target_arch = "wasm32"))]
     result: Option<ProbeOutcome>,
-    /// 最近一次错误。
+    /// 原生：最近一次错误。
+    #[cfg(not(target_arch = "wasm32"))]
     error: Option<String>,
-    /// 已自动加载过的路径（避免重复触发）。
+    /// 原生：已自动加载过的路径（避免重复触发）。
+    #[cfg(not(target_arch = "wasm32"))]
     auto_loaded: Option<PathBuf>,
-    /// 流式输出行（3FUI 逐行追加；完成后保留最终内容）。
+    /// 原生：流式输出行（3FUI 逐行追加；完成后保留最终内容）。
+    #[cfg(not(target_arch = "wasm32"))]
     live: Option<LiveLines>,
+    /// 原生：无头/容器/强制自研模式下的内置文件选择器。
+    #[cfg(not(target_arch = "wasm32"))]
+    picker: Option<FilePicker>,
+    /// 远端：在途探测请求。
+    remote_request: Option<RemoteProbeRequest>,
+    /// 远端：成功结果（raw stdout + DTO 元数据）。
+    remote_result: Option<ProbeRawData>,
+    /// 远端：最近一次错误。
+    remote_error: Option<String>,
+    /// 远端：最近一次请求路径（e2e/诊断快照）。
+    remote_path: Option<String>,
+    /// 其它页面/测试带入的待探测路径（下一帧渲染消费）。
+    pending_path: Option<String>,
 }
 
 fn page_state() -> MutexGuard<'static, ProbePageState> {
@@ -98,13 +174,299 @@ fn line_number_text(index: usize) -> String {
     format!("{:>4}", index + 1)
 }
 
-/// 媒体信息页按「媒体信息」功能解析当前 ffprobe（启动/设置变化后读取运行时路径表）。
+/// 原生：媒体信息页按「媒体信息」功能解析当前 ffprobe（启动/设置变化后读取运行时路径表）。
+#[cfg(not(target_arch = "wasm32"))]
 fn probe_path_inputs(state: &AppState) -> FfmpegPaths {
     state.feature_paths(FfmpegFeature::MediaInfo)
 }
 
-/// 页面入口：渲染 ffprobe 媒体信息页。
-pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+/// 3FUI `MB_打开文件`：整宽主题按钮（button_bg/hover/pressed + button_border）。
+fn open_file_button(ui: &mut egui::Ui, theme: &theme::Theme, width: f32) -> egui::Response {
+    let mut style =
+        widgets::ButtonStyle::themed(theme, theme.font_body, Some(egui::CornerRadius::same(10)));
+    style.text_color = Some(theme.button_text);
+    style.stroke = Some(egui::Stroke::new(1.0, theme.button_border));
+    widgets::surface_button_centered(ui, OPEN_FILE_BUTTON_TEXT, width, 32.0, style)
+}
+
+/// E2E 锚点（仅 `e2e` feature；生产构建不含）。
+fn record_probe_anchor(name: &str, rect: egui::Rect) {
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_control(name, rect);
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        let _ = (name, rect);
+    }
+}
+
+/// 读取探针页状态快照（e2e/测试诊断）。
+#[must_use]
+pub fn snapshot() -> ProbePageSnapshot {
+    let page = page_state();
+    let result = page.remote_result.as_ref();
+    let output_lines = if let Some(result) = result {
+        result.raw.lines().map(str::to_owned).collect()
+    } else if let Some(error) = page.remote_error.as_deref() {
+        vec![format!("[错误] {error}")]
+    } else {
+        Vec::new()
+    };
+    ProbePageSnapshot {
+        path: page.remote_path.clone(),
+        loading: page.remote_request.is_some(),
+        error: page.remote_error.clone(),
+        has_result: result.is_some(),
+        raw: result.map(|result| result.raw.clone()),
+        ffprobe: result.map(|result| result.ffprobe.clone()),
+        elapsed_ms: result.map(|result| result.elapsed_ms),
+        output_lines,
+    }
+}
+
+/// 清空探测页状态（会话结束/测试隔离）。
+pub fn reset() {
+    let mut page = page_state();
+    page.remote_request = None;
+    page.remote_result = None;
+    page.remote_error = None;
+    page.remote_path = None;
+    page.pending_path = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        page.worker = None;
+        page.worker_started = None;
+        page.result = None;
+        page.error = None;
+        page.auto_loaded = None;
+        page.live = None;
+        page.picker = None;
+    }
+}
+
+/// 从其它页面/测试带入路径：下一帧渲染时开始探测（Web 经远端 `ProbeBackend`；原生走本机）。
+pub fn request_probe(path: impl Into<String>) {
+    page_state().pending_path = Some(path.into());
+}
+
+/// 与原生探针页一致的完成通知（本地解析 raw 统计流/章节；DTO 提供耗时与 ffprobe）。
+fn completion_message(path: &str, media: &MediaInfo, data: &ProbeRawData) -> String {
+    format!(
+        "ffprobe 解析完成：{path}（{} 条流 / {} 个章节，耗时 {}ms；ffprobe：{}）",
+        media.streams.len(),
+        media.chapters.len(),
+        data.elapsed_ms,
+        data.ffprobe
+    )
+}
+
+/// 经 `ProbeBackend::probe_raw` 发起远端 raw 探测（取代旧在途请求；失败/未安装→中文错误）。
+fn start_remote_probe(path: String) {
+    let backend = crate::remote::probe::probe_backend();
+    let mut page = page_state();
+    page.pending_path = None;
+    page.remote_result = None;
+    page.remote_error = None;
+    page.remote_path = Some(path.clone());
+    match backend {
+        Some(backend) => {
+            let call_id = backend.probe_raw(path.clone());
+            page.remote_request = Some(RemoteProbeRequest {
+                call_id,
+                path,
+                backend,
+            });
+        }
+        None => {
+            page.remote_request = None;
+            page.remote_error = Some(PROBE_ADAPTER_MISSING_MESSAGE.to_owned());
+        }
+    }
+}
+
+/// 非阻塞轮询在途远端探测；只接受当前请求号的结果（迟到/被取代结果丢弃）。
+fn poll_remote_probe(state: &mut AppState) {
+    let current = {
+        let page = page_state();
+        page.remote_request.as_ref().map(|request| {
+            (
+                request.call_id,
+                request.path.clone(),
+                Arc::clone(&request.backend),
+            )
+        })
+    };
+    let Some((call_id, path, backend)) = current else {
+        return;
+    };
+    let Some(result) = backend.poll_probe_raw(call_id) else {
+        return;
+    };
+    let mut page = page_state();
+    let is_current = page
+        .remote_request
+        .as_ref()
+        .is_some_and(|request| request.call_id == call_id && request.path == path);
+    if !is_current {
+        return;
+    }
+    page.remote_request = None;
+    match result {
+        Ok(data) => match parse_media_info_json(&data.raw) {
+            Ok(media) => {
+                let message = completion_message(&path, &media, &data);
+                page.remote_result = Some(data);
+                page.remote_error = None;
+                drop(page);
+                state.info(message);
+            }
+            Err(error) => {
+                let message = format!("解析 ffprobe JSON 失败：{error}");
+                page.remote_result = None;
+                page.remote_error = Some(message.clone());
+                drop(page);
+                state.error(format!("ffprobe 解析失败：{message}"));
+            }
+        },
+        Err(message) => {
+            page.remote_result = None;
+            page.remote_error = Some(message.clone());
+            drop(page);
+            state.error(format!("ffprobe 解析失败：{message}"));
+        }
+    }
+}
+
+/// Web：打开远程 `FilePicker`（媒体根内异步浏览）；打开选择器时放弃在途探测。
+fn open_probe_picker(state: &mut AppState) {
+    if state.file_picker.is_some() {
+        return;
+    }
+    {
+        let mut page = page_state();
+        page.remote_request = None;
+    }
+    let picker = FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir())
+        .with_data_dir(state.data.root.clone());
+    state.set_file_picker(FilePickerOwner::Probe, picker);
+}
+
+/// 显示本页的远程 `FilePicker`，返回确认的媒体路径（只消费 `FilePickerOwner::Probe`）。
+fn show_probe_picker(state: &mut AppState, ctx: &egui::Context) -> Option<String> {
+    let mut picker = state.take_file_picker(FilePickerOwner::Probe)?;
+    match picker.show(ctx, &state.theme) {
+        FilePickerAction::Open => {
+            state.set_file_picker(FilePickerOwner::Probe, picker);
+            None
+        }
+        FilePickerAction::Cancelled => None,
+        FilePickerAction::Confirmed(outcome) => outcome
+            .paths
+            .into_iter()
+            .next()
+            .map(|path| path.to_string_lossy().into_owned()),
+    }
+}
+
+/// 探针页远端分支：远程选择器 + 异步 raw 探测 + 原生同款输出区。
+fn render_remote(state: &mut AppState, ui: &mut egui::Ui) {
+    let theme = theme::current(ui.ctx());
+    // 1) 其它页面/测试带入的路径。
+    let pending = page_state().pending_path.take();
+    if let Some(path) = pending {
+        start_remote_probe(path);
+    }
+    // 2) 非阻塞轮询在途探测。
+    poll_remote_probe(state);
+    let view = {
+        let page = page_state();
+        let lines = if let Some(result) = page.remote_result.as_ref() {
+            result.raw.lines().map(str::to_owned).collect()
+        } else if let Some(error) = page.remote_error.as_deref() {
+            vec![format!("[错误] {error}")]
+        } else {
+            Vec::new()
+        };
+        RemoteView {
+            loading: page.remote_request.is_some(),
+            error: page.remote_error.clone(),
+            lines,
+        }
+    };
+
+    ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
+    let button_width = ui.available_width();
+    let open_button = open_file_button(ui, &theme, button_width);
+    record_probe_anchor("probe.open", open_button.rect);
+    let open_clicked = open_button.clicked();
+    ui.add_space(10.0);
+    if view.loading {
+        ui.ctx()
+            .request_repaint_after(REMOTE_PROBE_REPAINT_INTERVAL);
+    }
+    let output_height = output_area_height(ui.available_height());
+    let output_response = output_box(
+        ui,
+        &view.lines,
+        output_height,
+        view.loading,
+        view.error.as_deref(),
+        &theme,
+    );
+    record_probe_anchor("probe.output", output_response.rect);
+
+    // 本帧点击（下一帧呈现加载切换；egui 输入事件后重绘）。
+    if open_clicked {
+        open_probe_picker(state);
+        ui.ctx().request_repaint();
+    }
+    // 远程 FilePicker：确认后开始探测。
+    if let Some(path) = show_probe_picker(state, ui.ctx()) {
+        start_remote_probe(path);
+        ui.ctx().request_repaint();
+    }
+}
+
+/// 页面入口：浏览器/安装远端 `ProbeBackend` 时走远端结构化探测；否则原生本机 ffprobe。
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = cmd_tx;
+        render_remote(state, ui);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if crate::remote::probe::probe_backend().is_some() {
+            let _ = cmd_tx;
+            render_remote(state, ui);
+        } else {
+            render_local(state, ui, cmd_tx);
+        }
+    }
+}
+
+// ===== 原生（非 wasm32）本机 ffprobe 实现 =====
+// 探针页源审计（`task14_probe.rs`）以上方标记为界：公共/远端段不得引用本机进程/线程/文件系统 API。
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::native_picker;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::probe::commands::media_info_args;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_platform::process::{LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+
+/// 原生页面：渲染本机 ffprobe 媒体信息页（raw 输出；无远端 `ProbeBackend` 时使用）。
+#[cfg(not(target_arch = "wasm32"))]
+fn render_local(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
     let theme = theme::current(ui.ctx());
     // 截图模式：用环境变量指定样本文件，首帧自动开始解析（截图前有 2.5s 稳定期）。
     let auto_path = if state.screenshot.is_some() {
@@ -121,7 +483,8 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     });
 
     let mut page = page_state();
-    let mut requested_path: Option<PathBuf> = None;
+    // 其它页面/测试带入的路径（与拖放/选择器同等处理）。
+    let mut requested_path: Option<PathBuf> = page.pending_path.take().map(PathBuf::from);
 
     // 1) 拖放 / 截图自动加载（3FUI：文件拖到输出区即开始）。
     if let Some(candidate) = dropped_path {
@@ -192,17 +555,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
     // 3FUI `MB_打开文件`：整宽按钮，文案逐字。
     let button_width = ui.available_width();
-    let button = ui.add_sized(
-        egui::vec2(button_width, 32.0),
-        egui::Button::new(
-            egui::RichText::new(OPEN_FILE_BUTTON_TEXT)
-                .size(theme.font_body)
-                .color(theme.button_text),
-        )
-        .fill(theme.button_bg)
-        .stroke(egui::Stroke::new(1.0, theme.button_border))
-        .corner_radius(egui::CornerRadius::same(10)),
-    );
+    let button = open_file_button(ui, &theme, button_width);
     if button.clicked() {
         pick_file = true;
     }
@@ -212,20 +565,38 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let output_height = output_area_height(ui.available_height());
     let _ = output_box(ui, &lines, output_height, running, error.as_deref(), &theme);
 
-    // 3) 文件选择（系统原生对话框；与 3FUI `OpenFileDialog` 等价）。
-    if pick_file
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "媒体文件",
-                &[
-                    "mp4", "mkv", "mov", "avi", "flv", "webm", "ts", "m4a", "mp3", "flac", "wav",
-                    "aac", "opus", "ogg", "srt", "ass",
-                ],
-            )
-            .add_filter("所有文件", &["*"])
-            .pick_file()
-    {
-        requested_path = Some(path);
+    // 内置文件选择器：强制自研策略下显示（桌面默认仍用系统原生对话框）。
+    if let Some(mut picker) = page.picker.take() {
+        match picker.show(ui.ctx(), &theme) {
+            FilePickerAction::Open => page.picker = Some(picker),
+            FilePickerAction::Cancelled => {}
+            FilePickerAction::Confirmed(outcome) => {
+                if let Some(path) = outcome.paths.into_iter().next() {
+                    requested_path = Some(path);
+                }
+            }
+        }
+    }
+
+    // 3) 文件选择：桌面默认系统原生对话框；无头/容器/强制自研模式改用内置选择器。
+    if pick_file {
+        if !native_picker::system_picker_available() {
+            open_internal_probe_picker(state, &mut page);
+        } else if let Some(path) = native_picker::pick_file(
+            "选择媒体文件",
+            &[
+                (
+                    "媒体文件",
+                    &[
+                        "mp4", "mkv", "mov", "avi", "flv", "webm", "ts", "m4a", "mp3", "flac",
+                        "wav", "aac", "opus", "ogg", "srt", "ass",
+                    ],
+                ),
+                ("所有文件", &["*"]),
+            ],
+        ) {
+            requested_path = Some(path);
+        }
     }
 
     if let Some(path) = requested_path {
@@ -234,7 +605,22 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     }
 }
 
+/// 原生：无头/容器/强制自研模式：打开内置文件选择器选择媒体文件。
+#[cfg(not(target_arch = "wasm32"))]
+fn open_internal_probe_picker(state: &AppState, page: &mut ProbePageState) {
+    if page.picker.is_some() {
+        return;
+    }
+    page.picker = Some(
+        FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir())
+            .with_data_dir(state.data.root.clone()),
+    );
+}
+
 /// 3FUI `ModernTextBox1` 等价输出区：单块只读文本 + 行号 + 内部滚动 + 右键复制。
+///
+/// 原生与远端 raw ffprobe 输出共用同一输出区、文案、行号/高亮/选择/复制与滚动行为
+/// （`stick_to_bottom(true)`，与原生流式追加完成后保持底部一致）。
 fn output_box(
     ui: &mut egui::Ui,
     lines: &[String],
@@ -243,90 +629,25 @@ fn output_box(
     error: Option<&str>,
     theme: &theme::Theme,
 ) -> egui::Response {
-    let width = ui.available_width();
-    let frame = egui::Frame::NONE
-        .fill(theme.input_bg)
-        .stroke(egui::Stroke::new(
-            1.0,
-            if running {
-                theme.input_border_focus
-            } else {
-                theme.input_border
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(15, 10));
-    let inner_width = (width - 30.0).max(80.0);
-    let inner_height = (height - 20.0).max(120.0);
-    let response = frame
-        .show(ui, |ui| {
-            // 用显式分配的子 Ui 固定输出区大小（3FUI Dock=Fill 在默认 883×645 窗口下即
-            // 843×563；本页保持 Designer 默认尺寸，窗口更高时下方留空，见报告差异表）。
-            ui.allocate_ui_with_layout(
-                egui::vec2(inner_width, inner_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(inner_width);
-                    let probe_line_height = ui.fonts_mut(|fonts| {
-                        fonts.row_height(&egui::FontId::monospace(theme.font_mono))
-                    });
-                    let probe_scroll = egui::ScrollArea::vertical()
-                        .id_salt("probe-output-scroll")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            if lines.is_empty() {
-                                ui.add_space(4.0);
-                                let hint = if running {
-                                    "正在解析…"
-                                } else if error.is_some() {
-                                    "解析失败：见上方通知；可重新选择文件。"
-                                } else {
-                                    "把文件直接拖到下方区域，或点击上方按钮打开文件；\
-                                     ffprobe 的原始输出会逐行显示在这里。"
-                                };
-                                widgets::wrapped_label(
-                                    ui,
-                                    hint,
-                                    theme.placeholder,
-                                    theme.font_small,
-                                );
-                            } else {
-                                // 3FUI `ModernTextBox1`（多行、可选择、Ctrl+C 复制）：
-                                // 整块文本用单个可选 Label 承载，选择可跨行；JSON 着色与行号
-                                // 在同一个 LayoutJob 内（长行换行后不重复行号，只标逻辑行首）。
-                                let job = output_layout_job(lines, theme);
-                                ui.add(egui::Label::new(job).selectable(true));
-                            }
-                            if running {
-                                ui.horizontal(|ui| {
-                                    crate::widgets::spinner(ui);
-                                    ui.label(
-                                        egui::RichText::new("正在解析…")
-                                            .size(theme.font_small)
-                                            .color(theme.accent),
-                                    );
-                                });
-                            }
-                        });
-                    crate::wheel::record_scroll_target(
-                        ui,
-                        &probe_scroll,
-                        crate::wheel::TargetKind::Text,
-                        probe_line_height,
-                    );
-                },
-            );
-        })
-        .response;
-    response.context_menu(|ui| {
-        if ui.button("复制全部").clicked() {
-            ui.ctx().copy_text(lines.join("\n"));
-            ui.close();
-        }
-    });
-    response.on_hover_text("ffprobe 原始输出；可选择文本并按 Ctrl+C 复制，右键可复制全部")
+    let texts = crate::components::output_area::OutputAreaTexts {
+        empty_hint: OUTPUT_EMPTY_HINT,
+        running_hint: OUTPUT_RUNNING_HINT,
+        error_hint: OUTPUT_ERROR_HINT,
+        hover_hint: OUTPUT_HOVER_HINT,
+        copy_all_label: "复制全部",
+        copy_all_e2e_anchor: Some("probe.copy_all"),
+    };
+    crate::components::output_area::show(
+        ui,
+        lines,
+        height,
+        running,
+        error.is_some(),
+        "probe-output-scroll",
+        theme,
+        texts,
+        output_layout_job,
+    )
 }
 
 /// 把逐行输出拼成一个 `LayoutJob`：每逻辑行 `行号 + 两个空格 + JSON 着色文本`。
@@ -359,7 +680,8 @@ fn output_layout_job(lines: &[String], theme: &theme::Theme) -> egui::text::Layo
     job
 }
 
-/// 启动后台 ffprobe 线程（清空上一轮输出与错误）。
+/// 原生：启动后台 ffprobe 线程（清空上一轮输出与错误）。
+#[cfg(not(target_arch = "wasm32"))]
 fn start_analysis(page: &mut ProbePageState, path: PathBuf, paths: FfmpegPaths) {
     let slot: WorkerSlot = Arc::new(Mutex::new(None));
     let live: LiveLines = Arc::new(Mutex::new(Vec::new()));
@@ -395,7 +717,8 @@ fn start_analysis(page: &mut ProbePageState, path: PathBuf, paths: FfmpegPaths) 
     }
 }
 
-/// 后台执行 ffprobe：逐行推入 `live`，返回 （原始输出, MediaInfo, ffprobe 路径）。
+/// 原生：后台执行 ffprobe：逐行推入 `live`，返回 （原始输出, MediaInfo, ffprobe 路径）。
+#[cfg(not(target_arch = "wasm32"))]
 fn run_ffprobe(
     path: PathBuf,
     paths: FfmpegPaths,
@@ -590,6 +913,26 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/probe_media_info.json");
         std::fs::read_to_string(&path).expect("读取 probe_media_info.json 失败")
+    }
+
+    #[test]
+    fn internal_probe_picker_opens_builtin_picker() {
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-probe-picker-{}",
+            std::process::id()
+        ));
+        let state = AppState::new(
+            ffmpegfreeui_rs_core::settings::DataPaths::from_root(root.clone()),
+            ffmpegfreeui_rs_core::settings::Settings::default(),
+        );
+        let mut page = ProbePageState::default();
+        open_internal_probe_picker(&state, &mut page);
+        assert!(
+            page.picker
+                .as_ref()
+                .is_some_and(|picker| !picker.is_save_mode())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -881,5 +1224,137 @@ mod tests {
             PathBuf::from("/primary/ffmpeg/ffprobe"),
             "不得回退到主要编码任务的 ffprobe"
         );
+    }
+
+    /// 媒体信息页整宽「打开文件」按钮：保持尺寸/描边不变，背景按主题
+    /// button_bg/hover/pressed 切换（不再被固定 `.fill(theme.button_bg)` 覆盖）。
+    #[test]
+    fn open_file_button_has_hover_and_pressed_surface() {
+        fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut shapes);
+            }
+            shapes
+        }
+        for mut theme in [theme::Theme::dark(), theme::Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| {
+                rect = open_file_button(ui, &theme, 300.0).rect;
+            });
+            output.textures_delta.clear();
+            let has_fill = |output: &egui::FullOutput, fill| {
+                rect_shapes(output)
+                    .iter()
+                    .any(|shape| shape.rect == rect && shape.fill == fill)
+            };
+            assert!(
+                has_fill(&output, theme.button_bg),
+                "打开文件按钮常态应为 button_bg"
+            );
+            let center = rect.center();
+            let mut output = ctx.run_ui(input(vec![egui::Event::PointerMoved(center)]), |ui| {
+                let _ = open_file_button(ui, &theme, 300.0);
+            });
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_hover),
+                "打开文件按钮 hover 应为 button_bg_hover"
+            );
+            let mut output = ctx.run_ui(
+                input(vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ui| {
+                    let _ = open_file_button(ui, &theme, 300.0);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_pressed),
+                "打开文件按钮 pressed 应为 button_bg_pressed"
+            );
+        }
+    }
+
+    /// 回归：探针页整宽「打开文件」按钮标签应水平居中。
+    ///
+    /// 旧实现 `surface_button` 在纵向布局下将标签左对齐；与 v0.11.0 截图/视觉不符。
+    #[test]
+    fn open_file_button_label_is_centered() {
+        fn text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut rects);
+            }
+            rects
+        }
+        for theme in [theme::Theme::dark(), theme::Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx, 1.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut button_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                button_rect = open_file_button(ui, &theme, 883.0).rect;
+            });
+            output.textures_delta.clear();
+            let label = text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == OPEN_FILE_BUTTON_TEXT)
+                .map(|(_, rect)| rect)
+                .expect("探针打开文件按钮应绘制提示标签");
+            assert!(
+                (label.center().x - button_rect.center().x).abs() <= 1.5,
+                "探针打开文件按钮标签应居中：label={label:?} button={button_rect:?}"
+            );
+        }
     }
 }

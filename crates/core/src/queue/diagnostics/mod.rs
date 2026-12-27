@@ -227,7 +227,7 @@ struct Recognized {
     warning: bool,
 }
 
-/// 按 §2.2.1 候选选择规则扫描句式。
+/// 按候选选择规则扫描句式。
 fn match_patterns(line: &str, start_offset: usize) -> Option<&'static CompiledPattern> {
     if line.is_empty() || start_offset >= line.len() {
         return None;
@@ -371,7 +371,7 @@ fn match_body(line: &str, start: usize) -> Option<&'static CompiledPattern> {
     match_patterns(line, 0)
 }
 
-/// 无状态识别（§2.2 全流程）。
+/// 无状态识别（全流程）。
 fn recognize(line: &str) -> Recognized {
     if line.is_empty() || line.starts_with(SYSTEM_PREFIX) {
         return Recognized {
@@ -465,7 +465,7 @@ fn recognize(line: &str) -> Recognized {
     }
 }
 
-/// 两行是否属于同一 NVENC 编码器（§2.3）。
+/// 两行是否属于同一 NVENC 编码器。
 fn same_encoder(previous: &str, current: &str) -> bool {
     let Some(previous_start) = find_ascii_ci(previous, 0, "_nvenc @") else {
         return true;
@@ -1113,7 +1113,7 @@ mod tests {
         }
         // 首冒号前含普通空格的真实错误不受缩进冒号排除。
         assert_error_rule("  foo bar: Error while decoding", "R150");
-        // 缩进后的错误开头且没有句式命中时仍走未知回退（§2.2 第 8 步先于排除）。
+        // 缩进后的错误开头且没有句式命中时仍走未知回退（第 8 步先于排除）。
         assert_unknown("  Error: frobnicate");
     }
 

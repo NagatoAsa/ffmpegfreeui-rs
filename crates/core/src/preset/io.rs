@@ -15,11 +15,11 @@
 //!   [`PresetStore::save_new`] 用于“保存新预设”，重名自动追加 `-2`/`-3`… 并以排他方式落位，
 //!   **绝不覆盖**已有文件；导入同名预设同样避让。
 
+use crate::time::{SystemTime, UNIX_EPOCH};
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -669,6 +669,7 @@ fn normalized_stem(name: &str) -> String {
 fn modified_time(path: &Path) -> SystemTime {
     std::fs::metadata(path)
         .and_then(|metadata| metadata.modified())
+        .map(crate::time::from_std_system_time)
         .unwrap_or(UNIX_EPOCH)
 }
 
@@ -695,7 +696,7 @@ fn temp_path_for(path: &Path, tag: &str) -> PathBuf {
         .unwrap_or_else(|| "ffmpegfreeui-rs-temp".to_owned());
     parent.join(format!(
         ".{file_name}.{tag}-{}-{}",
-        std::process::id(),
+        crate::runtime::process_id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ))
 }
@@ -773,7 +774,7 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-preset-{tag}-{}-{nanos}-{}",
-            std::process::id(),
+            crate::runtime::process_id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
@@ -1231,7 +1232,7 @@ mod tests {
         PresetIo::save_atomic(&store.community_dir().join("社区旧.json"), &older)
             .expect("写社区预设");
         // 修改时间排序：先写旧，后写新（文件系统 mtime 精度足够）
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(crate::time::Duration::from_millis(20));
         let mut newer = PresetV6::default();
         newer.preset_note = "社区新".to_owned();
         PresetIo::save_atomic(&store.community_dir().join("社区新.json"), &newer)

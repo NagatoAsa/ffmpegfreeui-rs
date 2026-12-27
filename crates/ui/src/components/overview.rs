@@ -17,6 +17,9 @@ use crate::theme::Theme;
 const LINE_NUMBER_H_PADDING: f32 = 4.0;
 /// 可用高度非有限时的回退高度（逻辑点）。
 const FALLBACK_HEIGHT: f32 = 240.0;
+/// `List` 表面的正文右内边距（逻辑点）：与左侧 10px 对称；即使调用方把
+/// `config.padding.right` 留 0（历史配置/查看参数窗口），也保证文字不贴框右缘。
+const OVERVIEW_LIST_RIGHT_PADDING: i8 = 10;
 
 /// 总览表面：`List` 自绘 `list_surface` 圆角表面；`None` 复用外层已有 frame。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +58,9 @@ impl Default for OverviewViewConfig {
             surface: OverviewSurface::List,
             padding: egui::Margin {
                 left: 10,
-                // 右侧不留额外内容边距：与滚动条的间距由全局 `bar_inner_margin` 统一提供。
-                right: 0,
+                // 右侧与左侧对称保留内容内边距：滚动条不一定出现（内容较短时），
+                // 不能只依赖 `bar_inner_margin`，否则文字会贴住框右缘。
+                right: OVERVIEW_LIST_RIGHT_PADDING,
                 top: 8,
                 bottom: 10,
             },
@@ -318,7 +322,11 @@ impl<'a> OverviewView<'a> {
         };
         let margin = egui::Margin {
             left: margin_px(left_margin),
-            right: padding.right,
+            right: if padding.right <= 0 && config.surface == OverviewSurface::List {
+                OVERVIEW_LIST_RIGHT_PADDING
+            } else {
+                padding.right
+            },
             top: padding.top,
             bottom: padding.bottom,
         };

@@ -573,37 +573,45 @@ fn insert_at_char_index(buffer: &mut String, char_index: usize, text: &str) -> u
 // 调试数据与标签页状态
 // ---------------------------------------------------------------------------
 
-/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且四组参数均为空时填充。
+/// 调试演示数据：仅在 `FFMPEGFREEUI_RS_DEMO_PRESET=1` 且四组参数均为空时填充（仅桌面）。
 fn seed_demo(state: &mut AppState) {
-    if std::env::var_os(DEMO_ENV).is_none() {
-        return;
-    }
-    let preset = &mut state.preset;
-    if !preset.custom_video_params.is_empty()
-        || !preset.custom_audio_params.is_empty()
-        || !preset.custom_leading_params.is_empty()
-        || !preset.custom_before_input_params.is_empty()
-        || !preset.custom_after_params.is_empty()
-        || !preset.custom_trailing_params.is_empty()
-        || !preset.custom_full_command.is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        return;
+        let _ = state;
     }
-    preset.custom_video_params = "-profile:v high -level 4.1".to_owned();
-    preset.custom_audio_params = "-b:a 192k -ac 2".to_owned();
-    preset.custom_leading_params = "-threads 8".to_owned();
-    preset.custom_before_input_params = "-itsoffset 0.5 -i 附加输入.mkv".to_owned();
-    preset.custom_after_params = "-movflags +faststart".to_owned();
-    preset.custom_trailing_params = "-report".to_owned();
-    preset.custom_full_command =
-        "-hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>".to_owned();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os(DEMO_ENV).is_none() {
+            return;
+        }
+        let preset = &mut state.preset;
+        if !preset.custom_video_params.is_empty()
+            || !preset.custom_audio_params.is_empty()
+            || !preset.custom_leading_params.is_empty()
+            || !preset.custom_before_input_params.is_empty()
+            || !preset.custom_after_params.is_empty()
+            || !preset.custom_trailing_params.is_empty()
+            || !preset.custom_full_command.is_empty()
+        {
+            return;
+        }
+        preset.custom_video_params = "-profile:v high -level 4.1".to_owned();
+        preset.custom_audio_params = "-b:a 192k -ac 2".to_owned();
+        preset.custom_leading_params = "-threads 8".to_owned();
+        preset.custom_before_input_params = "-itsoffset 0.5 -i 附加输入.mkv".to_owned();
+        preset.custom_after_params = "-movflags +faststart".to_owned();
+        preset.custom_trailing_params = "-report".to_owned();
+        preset.custom_full_command =
+            "-hide_banner -y -i <InputFile> -c:v libsvtav1 -crf 32 <OutputFile>".to_owned();
+    }
 }
 
 fn load_tab(ui: &egui::Ui) -> CustomTab {
     if let Some(tab) = ui.data_mut(|data| data.get_temp::<CustomTab>(egui::Id::unique(TAB_ID))) {
         return tab;
     }
-    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响）。
+    // 演示/截图模式可用 FFMPEGFREEUI_RS_DEMO_TAB 指定初始子页（正常用户不受影响；仅桌面）。
+    #[cfg(not(target_arch = "wasm32"))]
     if std::env::var_os(DEMO_ENV).is_some()
         && let Ok(tab) = std::env::var("FFMPEGFREEUI_RS_DEMO_TAB")
     {

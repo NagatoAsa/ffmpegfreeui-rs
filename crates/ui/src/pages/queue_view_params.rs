@@ -3,8 +3,10 @@
 //! 数据来自 [`crate::pages::queue::QueueTaskUi`] 的 `parameter_overview` /
 //! `command_line`（适配层从 core 预设与命令生成器取得）；本窗口只负责展示与复制。
 
+use crate::time::Duration;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+
+use crate::time::Instant;
 
 use eframe::egui;
 
@@ -13,6 +15,7 @@ use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 use crate::components::overview::{OverviewSurface, OverviewViewConfig, show_document};
 use crate::highlight::{HighlightedText, HighlightedTextStyle};
 use crate::pages::queue::QueueTaskUi;
+use crate::remote::browser::{CopyFeedback, CopyProgress};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -47,6 +50,8 @@ pub struct ParamsViewState {
     copied_at: Option<Instant>,
     /// 实际命令行高亮缓存（本窗口唯一实例）。
     command_highlight: CommandHighlight,
+    /// 浏览器异步剪贴板待确认状态：成功/失败只在确认后反馈（不预发「已复制」）。
+    copy_feedback: CopyFeedback,
 }
 
 impl ParamsViewState {
@@ -54,11 +59,13 @@ impl ParamsViewState {
     pub fn open_task(&mut self, task_id: impl Into<String>) {
         self.task_id = Some(task_id.into());
         self.open = true;
+        self.copy_feedback = CopyFeedback::default();
     }
 
     /// 关闭窗口。
     pub fn close(&mut self) {
         self.open = false;
+        self.copy_feedback = CopyFeedback::default();
     }
 
     /// 复制成功反馈。
@@ -74,12 +81,14 @@ impl ParamsViewState {
 }
 
 /// 窗口动作结果。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParamsWindowOutcome {
     /// 用户关闭窗口（本帧）。
     pub closed: bool,
     /// 本帧二级窗口外框矩形（无窗口时为 `None`；布局回归测试用）。
     pub window_rect: Option<egui::Rect>,
+    /// 复制失败时需展示的可见通知（成功/未复制为 `None`；由队列页统一通知）。
+    pub notice: Option<String>,
 }
 
 /// 窗口标题。
@@ -95,15 +104,11 @@ fn window_title(state: &ParamsViewState, task: Option<&QueueTaskUi>) -> String {
     }
 }
 
-/// 查看参数窗口列底复制按钮（3FUI 355/357×32，本地实现避免改 widgets 原语）。
+/// 查看参数窗口列底复制按钮（3FUI 355/357×32；背景接入主题 button_bg/hover/pressed）。
 fn queue_params_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
     let theme = theme::current(ui.ctx());
-    ui.add_sized(
-        egui::vec2(width.max(80.0), 32.0),
-        egui::Button::new(egui::RichText::new(text).size(theme.font_button))
-            .fill(theme.button_bg)
-            .corner_radius(theme.corner_sm()),
-    )
+    let style = widgets::ButtonStyle::themed(&theme, theme.font_button, Some(theme.corner_sm()));
+    widgets::surface_button_centered(ui, text, width.max(80.0), 32.0, style)
 }
 
 /// 渲染查看参数窗口。
@@ -116,6 +121,12 @@ pub fn show(
     let mut outcome = ParamsWindowOutcome::default();
     if !state.open {
         return outcome;
+    }
+    // 浏览器异步剪贴板只有确认完成才更新「已复制」或显示失败通知。
+    match state.copy_feedback.poll() {
+        CopyProgress::Done(Ok(())) => state.mark_copied(),
+        CopyProgress::Done(Err(notice)) => outcome.notice = Some(notice),
+        CopyProgress::Pending => {}
     }
     let mut open = state.open;
     let window = widgets::secondary_window(
@@ -186,7 +197,7 @@ pub fn show(
                     );
                     ui.add_space(4.0);
                     let copied_recently = state.copied_recently();
-                    if queue_params_button(
+                    let copy_overview = queue_params_button(
                         ui,
                         if copied_recently {
                             "已复制参数总览"
@@ -194,11 +205,18 @@ pub fn show(
                             "复制参数总览"
                         },
                         left_width - 8.0,
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(overview_document.text());
-                        state.mark_copied();
+                    );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control(
+                        "queue.view_params.copy_overview",
+                        copy_overview.rect,
+                    );
+                    if copy_overview.clicked() {
+                        match state.copy_feedback.begin(ctx, &overview_document.text()) {
+                            CopyProgress::Done(Ok(())) => state.mark_copied(),
+                            CopyProgress::Done(Err(notice)) => outcome.notice = Some(notice),
+                            CopyProgress::Pending => {}
+                        }
                     }
                 },
             );
@@ -257,7 +275,7 @@ pub fn show(
                     );
                     ui.add_space(4.0);
                     let copied_recently = state.copied_recently();
-                    if queue_params_button(
+                    let copy_command = queue_params_button(
                         ui,
                         if copied_recently {
                             "已复制实际命令行"
@@ -265,11 +283,15 @@ pub fn show(
                             "复制实际命令行"
                         },
                         right_width - 8.0,
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(task.command_line.clone());
-                        state.mark_copied();
+                    );
+                    #[cfg(feature = "e2e")]
+                    crate::e2e::record_control("queue.view_params.copy_command", copy_command.rect);
+                    if copy_command.clicked() {
+                        match state.copy_feedback.begin(ctx, &task.command_line) {
+                            CopyProgress::Done(Ok(())) => state.mark_copied(),
+                            CopyProgress::Done(Err(notice)) => outcome.notice = Some(notice),
+                            CopyProgress::Pending => {}
+                        }
                     }
                 },
             );
@@ -823,6 +845,217 @@ mod tests {
                         && rect.rect.right() <= window.right() + 1.0,
                     "缩放 {scale} 矩形越出窗口：{:?} vs {window:?}",
                     rect.rect
+                );
+            }
+        }
+    }
+
+    /// 查看参数窗口底部复制按钮：保持 32 高与既有圆角，背景按主题
+    /// button_bg/hover/pressed 切换。
+    /// 浏览器异步剪贴板拒绝/成功：确认前不得标记「已复制」，失败只产生失败通知。
+    #[test]
+    fn view_params_async_copy_marks_copied_only_after_confirmation() {
+        use crate::remote::browser::{BrowserOps, CopyProgress, CopyRequest, FileInputData};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PendingOps {
+            ready: Mutex<Option<Result<(), String>>>,
+        }
+
+        impl BrowserOps for PendingOps {
+            fn download(&self, _url: &str, _filename: &str) {}
+            fn copy_text(&self, _text: &str) -> bool {
+                true
+            }
+            fn begin_copy(&self, _text: &str) -> CopyRequest {
+                CopyRequest::Pending(1)
+            }
+            fn poll_copy_result(&self, ticket: u64) -> Option<Result<(), String>> {
+                (ticket == 1)
+                    .then(|| self.ready.lock().unwrap().take())
+                    .flatten()
+            }
+            fn set_dirty_guard(&self, _enabled: bool) {}
+            fn open_file_input(&self, _accept: &str, _callback_id: u64) {}
+            fn poll_file_input(&self, _callback_id: u64) -> Option<Result<FileInputData, String>> {
+                None
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let ops = PendingOps::default();
+        let mut state = ParamsViewState::default();
+        state.open_task("task-1");
+        assert_eq!(
+            state.copy_feedback.begin_with(&ctx, Some(&ops), "参数总览"),
+            CopyProgress::Pending
+        );
+        assert!(
+            !state.copied_recently(),
+            "async clipboard write must not show 已复制 before confirmation"
+        );
+        assert_eq!(
+            state.copy_feedback.poll_with(Some(&ops)),
+            CopyProgress::Pending
+        );
+        *ops.ready.lock().unwrap() = Some(Err("复制失败：剪贴板不可用".to_owned()));
+        assert_eq!(
+            state.copy_feedback.poll_with(Some(&ops)),
+            CopyProgress::Done(Err("复制失败：剪贴板不可用".to_owned()))
+        );
+        assert!(!state.copied_recently(), "failure must not mark copied");
+
+        // Confirmed success marks copied.
+        let mut state = ParamsViewState::default();
+        state.open_task("task-1");
+        let ops = PendingOps::default();
+        assert_eq!(
+            state.copy_feedback.begin_with(&ctx, Some(&ops), "命令行"),
+            CopyProgress::Pending
+        );
+        assert!(!state.copied_recently());
+        *ops.ready.lock().unwrap() = Some(Ok(()));
+        let progress = state.copy_feedback.poll_with(Some(&ops));
+        assert_eq!(progress, CopyProgress::Done(Ok(())));
+        assert!(
+            !state.copied_recently(),
+            "the state machine itself never marks copied; only the page maps Done(Ok) to 已复制"
+        );
+        // show() maps a confirmed Done(Ok) to mark_copied(); emulate that transition.
+        if matches!(progress, CopyProgress::Done(Ok(()))) {
+            state.mark_copied();
+        }
+        assert!(state.copied_recently());
+    }
+
+    #[test]
+    fn queue_params_button_has_hover_and_pressed_surface() {
+        fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.clone()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut shapes);
+            }
+            shapes
+        }
+        for mut theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| {
+                rect = queue_params_button(ui, "复制参数总览", 200.0).rect;
+            });
+            output.textures_delta.clear();
+            let has_fill = |output: &egui::FullOutput, fill| {
+                rect_shapes(output)
+                    .iter()
+                    .any(|shape| shape.rect == rect && shape.fill == fill)
+            };
+            assert!(
+                has_fill(&output, theme.button_bg),
+                "复制按钮常态应为 button_bg"
+            );
+            let center = rect.center();
+            let mut output = ctx.run_ui(input(vec![egui::Event::PointerMoved(center)]), |ui| {
+                let _ = queue_params_button(ui, "复制参数总览", 200.0);
+            });
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_hover),
+                "复制按钮 hover 应为 button_bg_hover"
+            );
+            let mut output = ctx.run_ui(
+                input(vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ui| {
+                    let _ = queue_params_button(ui, "复制参数总览", 200.0);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                has_fill(&output, theme.button_bg_pressed),
+                "复制按钮 pressed 应为 button_bg_pressed"
+            );
+        }
+    }
+
+    /// 回归：查看任务参数窗口两个底部复制按钮的标签应水平居中。
+    ///
+    /// 旧实现 `surface_button` 在纵向布局下将标签左对齐；与 v0.11.0 基线视觉不符。
+    #[test]
+    fn queue_params_button_labels_are_centered() {
+        fn text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut rects);
+            }
+            rects
+        }
+        for theme in [Theme::dark(), Theme::light()] {
+            for label in ["复制参数总览", "复制实际命令行"] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, 1.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 300.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut button_rect = egui::Rect::NOTHING;
+                let mut output = ctx.run_ui(input, |ui| {
+                    button_rect = queue_params_button(ui, label, 300.0).rect;
+                });
+                output.textures_delta.clear();
+                let text = text_rects(&output)
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_else(|| panic!("查看参数按钮应绘制标签「{label}」"));
+                assert!(
+                    (text.center().x - button_rect.center().x).abs() <= 1.5,
+                    "查看参数按钮「{label}」标签应居中：label={text:?} button={button_rect:?}"
                 );
             }
         }

@@ -1,6 +1,6 @@
 //! Whisper 字幕生成：用 ffmpeg `whisper` 音频滤镜从视频/音频生成字幕。
 //!
-//! 对照 §Whisper：
+//! 对照：
 //! ```text
 //! ffmpeg -hide_banner -nostdin -y -i "<in>" [-map 0:a:<idx>] -vn -sn -dn \
 //!   -af "whisper=model='<model>':language=<lang>:translate=<true|false>:queue=<n>\

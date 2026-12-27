@@ -6,10 +6,12 @@
 //!   性能采样、队列摘要、通知、确认框…）。后续页面任务只读写这个结构，不再自建全局状态。
 //! - [`NAV`] 等导航表：分组说明项/分隔线/页面项，与 3FUI 主窗口顺序一致。
 
+use crate::time::Duration;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+
+use crate::time::Instant;
 
 use ffmpegfreeui_rs_core::ffmpeg::{
     ALL_FFMPEG_FEATURES, FeaturePrograms, FeatureProgramsTable, FfmpegFeature,
@@ -32,6 +34,7 @@ use crate::pages::queue::{
 use crate::pages::queue_log::LogWindowState;
 use crate::pages::queue_view_params::ParamsViewState;
 use crate::pages::settings_ffmpeg_versions::FfmpegVersionsPageState;
+use crate::remote::ffmpeg::{FfmpegEvent, FfmpegStateData};
 use crate::theme::Theme;
 
 /// 可「不再提示」通知的存活时长（比普通 2s 提示更长，给用户点击按钮的时间）。
@@ -55,9 +58,33 @@ pub const BATCH_ADD_PENDING_TIP_TTL: Duration = Duration::from_millis(1200);
 pub const BATCH_ADD_EMPTY_TIP: &str = "还没有准备文件，请先添加文件";
 /// pending 期间重复触发提示文案。
 pub const BATCH_ADD_PENDING_TIP: &str = "正在添加文件，请稍候";
-/// 队列引擎未接线提示文案。
+/// 队列引擎/适配器未接线提示文案。
+///
+/// Web 端没有本地队列引擎：缺失的是 `QueueBridgeHttp` 适配器，不得显示桌面
+/// 「队列引擎不可用」文案（队列在服务端持续运行）。
+#[cfg(not(target_arch = "wasm32"))]
 pub const BATCH_ADD_ENGINE_UNAVAILABLE_TIP: &str =
     "队列引擎不可用：操作未发送，请检查「设置 → FFmpeg 版本管理」中的 ffmpeg 功能分配后重启";
+/// Web 端桥未安装提示文案。
+#[cfg(target_arch = "wasm32")]
+pub const BATCH_ADD_ENGINE_UNAVAILABLE_TIP: &str = "队列暂不可用：操作未发送，请刷新页面重试";
+/// Web 端无挂载/未配置 FFmpeg 时 FFmpeg 版本页的提示。
+///
+/// 镜像不含 ffmpeg/ffprobe/ffplay，且没有内置回退；`GET /ffmpeg` 的 `resolved` 为空
+/// 或加载失败时，页面/能力相关页面据此显示明确不可用与操作指引，不 panic。
+pub const FFMPEG_NO_BINARY_MESSAGE: &str =
+    "未配置或未检测到 FFmpeg：请在容器内挂载 FFmpeg 目录（如 /opt/ffmpeg）并在本页添加、扫描并分配";
+
+/// `FfmpegEvent` 应用结果（Web 壳据此刷新设置/队列/能力）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FfmpegEventOutcome {
+    /// 服务器状态已应用（`State`/`VersionsSaved`）。
+    pub state_applied: bool,
+    /// 版本设置保存成功（`VersionsSaved`）。
+    pub versions_saved: bool,
+    /// 应重新请求 Primary 能力（保存成功后服务器已清空能力缓存）。
+    pub request_capabilities: bool,
+}
 
 /// 批量添加成功提示文案（独立重写，语义同上游「已添加 N 个任务」）。
 #[must_use]
@@ -75,6 +102,12 @@ pub fn batch_add_missing_tip(path: &str) -> String {
 #[must_use]
 pub fn batch_add_failure_tip(reason: &str) -> String {
     format!("加入编码队列失败：{reason}")
+}
+
+/// 预设 JSON 序列化失败文案（准备页入队与 Web 预设请求共用，避免重复可见字符串）。
+#[must_use]
+pub fn preset_serialization_error(error: impl std::fmt::Display) -> String {
+    format!("预设序列化失败：{error}")
 }
 
 /// 一条等待结果的异步批量添加请求。
@@ -323,7 +356,7 @@ impl ParamPage {
         }
     }
 
-    /// 中文标题（`` §3 顺序与措辞）。
+    /// 中文标题（顺序与措辞）。
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
@@ -713,7 +746,10 @@ impl PreparedFile {
             .extension()
             .map(|ext| ext.to_string_lossy().to_ascii_uppercase())
             .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
         let size_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        #[cfg(target_arch = "wasm32")]
+        let size_bytes = 0;
         Self {
             path,
             name,
@@ -874,6 +910,20 @@ impl FeaturePathsTable {
         Self(paths)
     }
 
+    /// 由服务端解析出的 8 功能 ffmpeg/ffprobe 表构造（Web 端权威路径；无 ffplay）。
+    #[must_use]
+    pub fn from_programs(programs: &FeatureProgramsTable) -> Self {
+        let paths: [FfmpegPaths; 8] = std::array::from_fn(|index| {
+            let programs = programs.get(ALL_FFMPEG_FEATURES[index]);
+            FfmpegPaths {
+                ffmpeg: programs.ffmpeg.clone(),
+                ffprobe: programs.ffprobe.clone(),
+                ffplay: None,
+            }
+        });
+        Self(paths)
+    }
+
     /// 测试用：按任意解析函数构造 8 功能路径表。
     #[cfg(test)]
     #[must_use]
@@ -915,11 +965,34 @@ impl FeaturePathsTable {
 }
 
 /// 当前可执行文件所在目录；失败回退 `.`。
+///
+/// 浏览器端没有本机可执行文件；路径仅用于显示/回退，真实 FFmpeg 路径由服务端
+/// `/api/v1/ffmpeg` 提供。
 fn current_exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from(".")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+/// `AppState::file_picker` 的请求来源：跨页浮窗（流选择器）与页面（准备页）
+/// 各自只消费属于自己的选择器结果，避免壳跨页渲染时被其他页面抢先 take。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilePickerOwner {
+    /// 准备文件页。
+    #[default]
+    Prepare,
+    /// 可视化媒体流选择器浮窗（跨页面保持）。
+    StreamSelector,
+    /// 探针页（媒体信息探测的媒体根文件选择）。
+    Probe,
 }
 
 /// UI 线程持有的全部可变状态。
@@ -982,12 +1055,18 @@ pub struct AppState {
     pub ffmpeg_feature_paths: Option<FeaturePathsTable>,
     /// FFmpeg 版本管理页状态（条目/选中/扫描代次/取消/错误/拖动等）。
     pub ffmpeg_versions: FfmpegVersionsPageState,
+    /// 最近一次从服务器采纳/同步的 FFmpeg 版本设置基线（用于区分本地未保存
+    /// 编辑与服务器基线；重新探测时不覆盖本地未保存编辑）。
+    pub ffmpeg_versions_baseline: FfmpegVersionSettings,
     /// 能力探测失败原因（UI 展示）。
     pub capabilities_error: Option<String>,
     /// 是否正在后台探测。
     pub capabilities_probing: bool,
     /// 最近一次系统采样（标题栏 / 性能监控页）。
     pub sample: Option<SystemSample>,
+    /// 浏览器端监控采样错误状态（由壳从 `HttpMonitorBackend` 同步；原生不使用）。
+    #[cfg(target_arch = "wasm32")]
+    pub monitor_error: Option<String>,
     /// 本进程性能快照（标题栏 CPU/RAM 用；3FUI MainAppUsageCounter 口径）。
     pub process_sample: Option<ProcessSnapshot>,
     /// 视频编码器基准测试状态（只操作克隆预设，不改用户当前数据）。
@@ -1014,8 +1093,10 @@ pub struct AppState {
     batch_add_expired: VecDeque<BatchAddPending>,
     /// 下一个 UI 批量请求编号。
     next_batch_request_id: u64,
-    /// 准备文件页的内置文件/文件夹选择器。
+    /// 共享文件选择器（准备页/流选择器浮窗；由 [`FilePickerOwner`] 标记请求来源，避免跨页误消费）。
     pub file_picker: Option<crate::file_picker::FilePicker>,
+    /// 当前 `file_picker` 所属的页面/浮窗。
+    pub file_picker_owner: FilePickerOwner,
     /// 系统原生文件选择器（rfd → XDG Portal / Windows / macOS；非阻塞轮询结果）。
     pub native_picker: Option<crate::native_picker::NativePicker>,
     /// 拖入窗口的路径（由页面消费，例如准备文件页追加）。
@@ -1066,6 +1147,7 @@ impl AppState {
         let mut theme = Theme::for_mode(settings.ui.theme);
         theme.animations = settings.ui.animations;
         let scale = crate::theme::sanitize_scale(settings.ui.scale);
+        let ffmpeg_versions_baseline = settings.ffmpeg_versions.clone();
         Self {
             data,
             theme,
@@ -1091,9 +1173,12 @@ impl AppState {
             ffmpeg_paths: None,
             ffmpeg_feature_paths: None,
             ffmpeg_versions: FfmpegVersionsPageState::default(),
+            ffmpeg_versions_baseline,
             capabilities_error: None,
             capabilities_probing: false,
             sample: None,
+            #[cfg(target_arch = "wasm32")]
+            monitor_error: None,
             process_sample: None,
             benchmark: BenchmarkState::new(),
             queue: Vec::new(),
@@ -1107,6 +1192,7 @@ impl AppState {
             batch_add_expired: VecDeque::new(),
             next_batch_request_id: UI_BATCH_REQUEST_ID_BASE,
             file_picker: None,
+            file_picker_owner: FilePickerOwner::Prepare,
             native_picker: None,
             dropped_paths: Vec::new(),
             notifications: VecDeque::new(),
@@ -1139,6 +1225,9 @@ impl AppState {
     pub fn feature_paths(&self, feature: FfmpegFeature) -> FfmpegPaths {
         match &self.ffmpeg_feature_paths {
             Some(table) => table.get(feature),
+            #[cfg(target_arch = "wasm32")]
+            None => FfmpegPaths::empty(),
+            #[cfg(not(target_arch = "wasm32"))]
             None => resolve_feature(&self.settings.ffmpeg_versions, &current_exe_dir(), feature),
         }
     }
@@ -1175,6 +1264,172 @@ impl AppState {
             self.capabilities_probing = false;
         }
         primary_changed
+    }
+
+    /// 是否已解析出至少一个 FFmpeg 可执行文件（Web 端以服务端 `resolved` 为准）。
+    #[must_use]
+    pub fn ffmpeg_available(&self) -> bool {
+        let has_paths = |paths: &FfmpegPaths| {
+            !paths.ffmpeg.as_os_str().is_empty() || !paths.ffprobe.as_os_str().is_empty()
+        };
+        self.ffmpeg_paths.as_ref().is_some_and(has_paths)
+            || self
+                .ffmpeg_feature_paths
+                .as_ref()
+                .is_some_and(|table| table.all().iter().any(has_paths))
+    }
+
+    /// 未配置/未挂载 FFmpeg（服务端 `resolved` 无可执行路径）时的提示文案。
+    ///
+    /// 仅在 `resolved` 不存在时返回；已解析出 ffmpeg/ffprobe 但能力探测失败时返回
+    /// `None`（由 `capabilities_error`/`capabilities_disabled_reason` 说明能力失败），
+    /// 避免把“能力探测失败”误报为“未配置/未挂载 FFmpeg”。
+    #[must_use]
+    pub fn ffmpeg_unconfigured_hint(&self) -> Option<&'static str> {
+        (!self.ffmpeg_available()).then_some(FFMPEG_NO_BINARY_MESSAGE)
+    }
+
+    /// 能力不可用时的中文原因（工具/探针/队列等页面据此禁用并显示原因）。
+    ///
+    /// - 能力已加载：`None`（可用）；
+    /// - 探测中：提示正在探测；
+    /// - 探测失败：返回服务端中文错误原因；
+    /// - 未挂载/未配置 FFmpeg：返回 [`FFMPEG_NO_BINARY_MESSAGE`]；
+    /// - 尚未探测：返回可操作提示。
+    #[must_use]
+    pub fn capabilities_disabled_reason(&self) -> Option<String> {
+        if self.capabilities.is_some() {
+            return None;
+        }
+        if self.capabilities_probing {
+            return Some("正在探测 FFmpeg 能力，请稍候".to_owned());
+        }
+        if let Some(error) = &self.capabilities_error {
+            return Some(error.clone());
+        }
+        if !self.ffmpeg_available() {
+            return Some(FFMPEG_NO_BINARY_MESSAGE.to_owned());
+        }
+        Some("FFmpeg 能力尚未探测，请点击「重新探测 ffmpeg」".to_owned())
+    }
+
+    /// 应用 Web FFmpeg 后端事件（壳每帧调用；原生不走该路径）。
+    ///
+    /// - `State`/`VersionsSaved`：把服务器 `custom_dirs`/`feature_assignments` 同步到
+    ///   `settings.ffmpeg_versions`，用 `resolved` 重建 8 功能路径表；`resolved` 全空时清空
+    ///   路径/能力（无挂载/未配置 → 明确不可用，不伪造本机路径）；
+    /// - `ScanFinished`：交给页面状态机按代次应用（过期结果丢弃），失败时中文通知；
+    /// - `Capabilities`：写入能力结果或中文错误并结束探测态；失败时通知原因；
+    /// - `Failed`：显示服务端/适配器的中文错误（不 panic）。
+    pub fn apply_ffmpeg_event(&mut self, event: FfmpegEvent) -> FfmpegEventOutcome {
+        let mut outcome = FfmpegEventOutcome::default();
+        match event {
+            FfmpegEvent::State { data } => {
+                // A re-probe (Recheck/refresh) must not overwrite unsaved local
+                // FFmpeg edits; only adopt server settings when local still
+                // equals the last known server baseline.
+                let preserve_local_edits =
+                    self.settings.ffmpeg_versions != self.ffmpeg_versions_baseline;
+                outcome.request_capabilities = self.apply_ffmpeg_state(data, preserve_local_edits);
+                outcome.state_applied = true;
+            }
+            FfmpegEvent::VersionsSaved { data } => {
+                let _ = self.apply_ffmpeg_state(data, false);
+                outcome.state_applied = true;
+                outcome.versions_saved = true;
+                outcome.request_capabilities = true;
+                self.notify(NotificationLevel::Success, "FFmpeg 版本设置已保存");
+            }
+            FfmpegEvent::ScanFinished { generation, result } => {
+                if let Some(message) = self.ffmpeg_versions.handle_result(generation, result) {
+                    self.notify(NotificationLevel::Error, message);
+                }
+            }
+            FfmpegEvent::Capabilities {
+                generation: _,
+                result,
+            } => {
+                self.capabilities_probing = false;
+                match result {
+                    Ok(capabilities) => {
+                        self.capabilities = Some(capabilities);
+                        self.capabilities_error = None;
+                    }
+                    Err(message) => {
+                        self.capabilities = None;
+                        self.capabilities_error = Some(message.clone());
+                        self.notify(NotificationLevel::Error, message);
+                    }
+                }
+            }
+            FfmpegEvent::Failed { op, message } => {
+                let text = if message.trim().is_empty() {
+                    format!("FFmpeg 操作失败（{op}）")
+                } else {
+                    message
+                };
+                self.notify(NotificationLevel::Error, text);
+            }
+        }
+        outcome
+    }
+
+    /// 将服务器 FFmpeg 状态写入设置/路径/能力缓存。
+    ///
+    /// 返回 `true` 表示 Primary 可执行路径发生变化（已清空旧能力结果，调用方应重新探测）。
+    fn apply_ffmpeg_state(&mut self, data: FfmpegStateData, preserve_local_edits: bool) -> bool {
+        let FfmpegStateData {
+            resolved,
+            custom_dirs,
+            feature_assignments,
+        } = data;
+        self.ffmpeg_versions_baseline.custom_dirs = custom_dirs.clone();
+        self.ffmpeg_versions_baseline.feature_assignments = feature_assignments.clone();
+        if !preserve_local_edits {
+            self.settings.ffmpeg_versions.custom_dirs = custom_dirs;
+            self.settings.ffmpeg_versions.feature_assignments = feature_assignments;
+        }
+        let any_resolved = ALL_FFMPEG_FEATURES.iter().any(|feature| {
+            let programs = resolved.get(*feature);
+            !programs.ffmpeg.as_os_str().is_empty() || !programs.ffprobe.as_os_str().is_empty()
+        });
+        if any_resolved {
+            let table = FeaturePathsTable::from_programs(&resolved);
+            let primary = table.get(FfmpegFeature::PrimaryEncode);
+            let primary_changed = self.ffmpeg_paths.as_ref().is_none_or(|current| {
+                current.ffmpeg != primary.ffmpeg || current.ffprobe != primary.ffprobe
+            });
+            self.set_feature_paths(table);
+            if let Some(host) = crate::pages::tools::host() {
+                host.apply_feature_paths(resolved);
+            }
+            if primary_changed {
+                self.capabilities = None;
+                self.capabilities_error = None;
+            }
+            primary_changed
+        } else {
+            // On the initial load a capability failure may already have
+            // arrived before this state snapshot; keep its Chinese reason so
+            // the UI can explain why FFmpeg is unavailable. If paths existed
+            // before and are gone now, drop the old capability/error state.
+            let had_paths = self.ffmpeg_paths.is_some() || self.ffmpeg_feature_paths.is_some();
+            self.ffmpeg_paths = None;
+            self.ffmpeg_feature_paths = None;
+            clear_runtime_ffmpeg_paths();
+            if let Some(host) = crate::pages::tools::host() {
+                host.apply_feature_paths(FeatureProgramsTable::all_same(
+                    PathBuf::new(),
+                    PathBuf::new(),
+                ));
+            }
+            self.capabilities = None;
+            if had_paths {
+                self.capabilities_error = None;
+                self.capabilities_probing = false;
+            }
+            false
+        }
     }
 
     /// 版本管理页可见性同步：进入时按需启动后台扫描，离开时取消扫描。
@@ -1303,9 +1558,16 @@ impl AppState {
         // 调试用：控件演示页 + 预置通知/确认模态（截图验收浮层外观）。
         if id.eq_ignore_ascii_case("widgets-demo-overlay") {
             self.navigate(Page::WidgetsDemo);
-            // 调试：只看通知、不看确认模态（截图排查通知布局用）。
-            self.demo.modal_demo = !std::env::var("FFMPEGFREEUI_RS_OVERLAY_ONLY_NOTIFICATIONS")
-                .is_ok_and(|value| value.trim() == "1");
+            // 调试：只看通知、不看确认模态（截图排查通知布局用；仅桌面读取环境变量）。
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.demo.modal_demo = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.demo.modal_demo = !std::env::var("FFMPEGFREEUI_RS_OVERLAY_ONLY_NOTIFICATIONS")
+                    .is_ok_and(|value| value.trim() == "1");
+            }
             if !self.demo.overlay_notified {
                 self.demo.overlay_notified = true;
                 self.notify(
@@ -1316,7 +1578,8 @@ impl AppState {
                     NotificationLevel::Info,
                     "这是一条浮动通知：右上角标题栏下方叠放显示，2 秒后自动淡出，点击可立即关闭。",
                 );
-                // 调试页可选注入一条长通知，用于验收长文本换行/限行。
+                // 调试页可选注入一条长通知，用于验收长文本换行/限行（仅桌面环境变量）。
+                #[cfg(not(target_arch = "wasm32"))]
                 if std::env::var("FFMPEGFREEUI_RS_OVERLAY_LONG_NOTIFICATION")
                     .is_ok_and(|value| value.trim() == "1")
                 {
@@ -1327,8 +1590,8 @@ impl AppState {
                 }
                 // 截图/调试时延长通知寿命，避免自动化截图时通知已淡出。
                 for notification in self.notifications.iter_mut().rev().take(3) {
-                    notification.ttl = std::time::Duration::from_secs(60);
-                    notification.fade = std::time::Duration::from_millis(400);
+                    notification.ttl = crate::time::Duration::from_secs(60);
+                    notification.fade = crate::time::Duration::from_millis(400);
                 }
             }
             return true;
@@ -1490,8 +1753,28 @@ impl AppState {
         if paths.is_empty() {
             return Err("没有可添加的文件".to_owned());
         }
-        let preset_json = serde_json::to_string(&self.preset)
-            .map_err(|error| format!("预设序列化失败：{error}"))?;
+        let preset_json =
+            serde_json::to_string(&self.preset).map_err(preset_serialization_error)?;
+        let request = QueueBatchAddRequest::new(paths, preset_json, origin, check_missing);
+        self.start_batch_add_request(bridge, request)
+    }
+
+    /// 用已构造的批量请求发起异步添加（准备页/参数面板使用：可带预设名与
+    /// `allow_auto_start`）。登记 pending、分配 UI 请求编号后交给桥。
+    pub fn start_batch_add_request(
+        &mut self,
+        bridge: &dyn QueueBridge,
+        mut request: QueueBatchAddRequest,
+    ) -> Result<u64, String> {
+        if self.batch_add_pending_for(request.origin) {
+            return Err(BATCH_ADD_PENDING_TIP.to_owned());
+        }
+        if request.paths.is_empty() {
+            return Err("没有可添加的文件".to_owned());
+        }
+        if request.preset_name.is_none() && request.preset_json.trim().is_empty() {
+            return Err("没有可添加的预设".to_owned());
+        }
         let request_id = self.next_batch_request_id;
         self.next_batch_request_id = self
             .next_batch_request_id
@@ -1499,14 +1782,39 @@ impl AppState {
             .max(UI_BATCH_REQUEST_ID_BASE);
         self.batch_add_pending.push_back(BatchAddPending {
             request_id,
-            origin,
+            origin: request.origin,
             started_at: Instant::now(),
         });
-        bridge.add_preset_files(
-            QueueBatchAddRequest::new(paths, preset_json, origin, check_missing)
-                .with_request_id(request_id),
-        );
+        request.request_id = request_id;
+        bridge.add_preset_files(request);
         Ok(request_id)
+    }
+
+    /// 为指定页面/浮窗登记文件选择器（记录来源上下文；其他页面不会误消费）。
+    pub fn set_file_picker(
+        &mut self,
+        owner: FilePickerOwner,
+        picker: crate::file_picker::FilePicker,
+    ) {
+        self.file_picker_owner = owner;
+        self.file_picker = Some(picker);
+    }
+
+    /// 取走属于 `owner` 的文件选择器；属于其他页面/浮窗的请求保持不动。
+    pub fn take_file_picker(
+        &mut self,
+        owner: FilePickerOwner,
+    ) -> Option<crate::file_picker::FilePicker> {
+        if self.file_picker_owner != owner {
+            return None;
+        }
+        self.file_picker.take()
+    }
+
+    /// 指定页面/浮窗是否有等待显示的文件选择器。
+    #[must_use]
+    pub fn has_file_picker(&self, owner: FilePickerOwner) -> bool {
+        self.file_picker.is_some() && self.file_picker_owner == owner
     }
 
     /// 超时解除 pending（兜底）：超过 [`BATCH_ADD_PENDING_TIMEOUT`] 的请求移到
@@ -1656,6 +1964,9 @@ impl AppState {
     }
 
     /// 请求退出程序：有运行/暂停任务时弹 3FUI 逐字确认框（无任务由 app 直接退出）。
+    ///
+    /// 仅桌面：浏览器壳没有退出程序/停止服务动作（`ConfirmAction::Quit*` 不构造）。
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn request_quit(&mut self, running_or_paused: usize) {
         self.confirm(quit_confirm_dialog(
             running_or_paused,
@@ -1757,7 +2068,7 @@ pub fn format_duration_secs(seconds: f64) -> String {
     }
 }
 
-/// 侧栏搜索匹配：按空白拆词 AND、大小写不敏感（`` §1）。
+/// 侧栏搜索匹配：按空白拆词 AND、大小写不敏感。
 #[must_use]
 pub fn nav_filter_matches(filter: &str, title: &str) -> bool {
     let filter = filter.trim();
@@ -1778,6 +2089,9 @@ pub fn nav_filter_matches(filter: &str, title: &str) -> bool {
 ///   但无法重新连接这些进程的输入输出。」
 /// - 关闭：「当前仍有 {n} 个任务正在运行或暂停。确认退出吗？编码队列自恢复已关闭，
 ///   重启后不会恢复队列。」
+///
+/// 仅桌面（wasm 不编译；浏览器壳不构造退出确认）。
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn quit_confirm_dialog(running_or_paused: usize, self_recovery_enabled: bool) -> ConfirmDialog {
     let recovery = if self_recovery_enabled {
@@ -2034,6 +2348,51 @@ mod tests {
         assert_eq!(state.preset_source, PresetSource::User);
         assert!(state.preset_list_dirty, "首帧应重新扫描用户预设目录");
         assert!(state.selected_preset_name.is_none());
+    }
+
+    /// 准备页与流选择器浮窗共用 `file_picker` 时按来源隔离，
+    /// 各自只取走自己的请求，避免壳跨页渲染时被另一页抢先消费结果。
+    #[test]
+    fn file_picker_requests_are_isolated_by_owner() {
+        let mut state = state();
+        let picker = || {
+            crate::file_picker::FilePicker::new(
+                crate::file_picker::FilePickerMode::OpenFiles,
+                crate::file_picker::FilePicker::default_start_dir(),
+            )
+        };
+
+        // 流选择器浮窗的请求：准备页不得消费；取走后状态清空。
+        state.set_file_picker(FilePickerOwner::StreamSelector, picker());
+        assert!(state.has_file_picker(FilePickerOwner::StreamSelector));
+        assert!(!state.has_file_picker(FilePickerOwner::Prepare));
+        assert!(
+            state.take_file_picker(FilePickerOwner::Prepare).is_none(),
+            "准备页不得取走流选择器的 FilePicker"
+        );
+        assert!(
+            state.has_file_picker(FilePickerOwner::StreamSelector),
+            "流选择器请求应保持等待自己的消费方"
+        );
+        assert!(
+            state
+                .take_file_picker(FilePickerOwner::StreamSelector)
+                .is_some(),
+            "流选择器应取走自己的请求"
+        );
+        assert!(state.file_picker.is_none());
+
+        // 反向：准备页的请求不被流选择器消费。
+        state.set_file_picker(FilePickerOwner::Prepare, picker());
+        assert!(
+            state
+                .take_file_picker(FilePickerOwner::StreamSelector)
+                .is_none(),
+            "流选择器不得取走准备页的 FilePicker"
+        );
+        assert!(state.has_file_picker(FilePickerOwner::Prepare));
+        assert!(state.take_file_picker(FilePickerOwner::Prepare).is_some());
+        assert!(state.file_picker.is_none());
     }
 
     #[test]

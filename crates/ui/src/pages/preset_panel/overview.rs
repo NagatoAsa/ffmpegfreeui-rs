@@ -22,6 +22,7 @@ use crate::events::UiCommand;
 use crate::highlight::{HighlightedText, HighlightedTextStyle};
 use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines};
 use crate::state::AppState;
+use crate::widgets;
 
 // ② 回归测试用：最近一帧左侧参数总览滚动区域的 id/矩形（仅 `cfg(test)`）。
 // 线程局部：跨页矩阵会在其他测试线程渲染本页，进程级静态会与页面测试互相覆盖。
@@ -55,8 +56,9 @@ const OVERVIEW_COPY_BUTTON_HEIGHT: f32 = 35.0;
 /// 文本控件内部留白：上下 8/10、右 10；左正文还在槽右另留 `OVERVIEW_LINE_NUMBER_GAP`。
 const OVERVIEW_EDITOR_TOP_PADDING: f32 = 8.0;
 const OVERVIEW_EDITOR_BOTTOM_PADDING: f32 = 10.0;
-/// 右侧不再由编辑器单独留白：文本与滚动条的间距由全局 `bar_inner_margin` 统一提供。
-const OVERVIEW_EDITOR_RIGHT_PADDING: f32 = 0.0;
+/// 右侧内容内边距：滚动条不一定出现（短内容），不能只依赖 `bar_inner_margin`；
+/// 与左侧 10px 对称，命令行模板与参数总览共用同一留白。
+pub(crate) const OVERVIEW_EDITOR_RIGHT_PADDING: f32 = 10.0;
 const OVERVIEW_EDITOR_LEFT_PADDING: f32 = 10.0;
 /// 总览与命令行模板所有视觉行（含 CJK 自动换行续行）统一节距（3FUI LineHeight=20）。
 const OVERVIEW_VISUAL_LINE_HEIGHT: f32 = 20.0;
@@ -217,6 +219,16 @@ fn show_overview_document_editor(
     editor_rect: egui::Rect,
     document: &OverviewDocument,
 ) -> OverviewViewOutput {
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("param.overview", editor_rect);
+    #[cfg(test)]
+    if crate::layout_probe::is_enabled() {
+        crate::layout_probe::record_bounds(
+            "overview_editor",
+            || "参数总览".to_owned(),
+            editor_rect,
+        );
+    }
     let mut editor_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("overview-lines-editor")
@@ -258,6 +270,16 @@ fn show_command_preview_editor(
     command: &str,
     highlight: &CommandHighlightCache,
 ) {
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control("param.command", editor_rect);
+    #[cfg(test)]
+    if crate::layout_probe::is_enabled() {
+        crate::layout_probe::record_bounds(
+            "overview_editor",
+            || "命令行模板".to_owned(),
+            editor_rect,
+        );
+    }
     ui.painter()
         .rect_filled(editor_rect, theme.corner_lg(), theme.list_surface);
     let margin = egui::Margin {
@@ -306,16 +328,31 @@ fn margin_px(value: f32) -> i8 {
 /// 面板底部的同宽复制按钮（高35，文字居中，位于文本控件外、间隔为页底色）。
 fn pane_copy_button(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: &str, width: f32) {
     let theme = state.theme;
-    let button = ui
-        .scope(|ui| {
-            // 原版按钮只叠在页底一次：深色为实色 #363636，不能把 α40 的控件色再叠到面板上。
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = theme.list_surface;
-            ui.add_sized(
-                egui::vec2(width.max(1.0), OVERVIEW_COPY_BUTTON_HEIGHT),
-                egui::Button::new(egui::RichText::new(label).size(theme.font_button)),
-            )
-        })
-        .inner;
+    // 原版按钮只叠在页底一次：常态为实色 list_surface（深色 #363636），不能把 α40 的
+    // 控件色再叠到面板上；hover/pressed 沿用主题控件表面（共享按钮样式统一驱动）。
+    let mut style =
+        widgets::ButtonStyle::themed(&theme, theme.font_button, Some(theme.corner_lg()));
+    style.surface = widgets::ButtonSurface {
+        inactive: theme.list_surface,
+        hovered: theme.control_surface_hover,
+        pressed: theme.control_surface_pressed,
+    };
+    let button = widgets::surface_button_centered(
+        ui,
+        label,
+        width.max(1.0),
+        OVERVIEW_COPY_BUTTON_HEIGHT,
+        style,
+    );
+    #[cfg(feature = "e2e")]
+    {
+        let name = match label {
+            "复制参数总览" => "param.overview.copy",
+            "复制命令行模板" => "param.command.copy",
+            _ => "param.copy",
+        };
+        crate::e2e::record_control(name, button.rect);
+    }
     #[cfg(test)]
     crate::layout_probe::record_response(
         crate::layout_probe::KIND_SECONDARY_BUTTON,
@@ -325,7 +362,10 @@ fn pane_copy_button(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: 
     );
     if button.clicked() {
         ui.ctx().copy_text(text.to_owned());
-        state.info_at(button.rect, format!("已复制{label}到剪贴板"));
+        state.info_at(
+            button.rect,
+            crate::components::notice::copied_to_clipboard(label),
+        );
     }
 }
 
@@ -1742,6 +1782,87 @@ mod tests {
                         text.content_rect
                     );
                 }
+            }
+        }
+    }
+
+    /// 回归：参数总览/命令行模板两个底部复制按钮的标签应水平居中。
+    ///
+    /// 旧实现 `surface_button` 在纵向布局下将标签左对齐；与 v0.11.0 基线视觉不符。
+    #[test]
+    fn overview_copy_button_labels_are_centered() {
+        fn text_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut rects);
+            }
+            rects
+        }
+        fn rect_shapes(output: &egui::FullOutput) -> Vec<egui::Rect> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(rect) => out.push(rect.rect),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut rects);
+            }
+            rects
+        }
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            let mut state = themed_state("copy-centered", theme);
+            for label in ["复制参数总览", "复制命令行模板"] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx, 1.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    pane_copy_button(ui, &mut state, label, "文本", 420.0);
+                });
+                output.textures_delta.clear();
+                let text = text_rects(&output)
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_else(|| panic!("总览复制按钮应绘制标签「{label}」"));
+                let button = rect_shapes(&output)
+                    .into_iter()
+                    .find(|rect| {
+                        (rect.width() - 420.0).abs() <= 2.0
+                            && (rect.height() - OVERVIEW_COPY_BUTTON_HEIGHT).abs() <= 2.0
+                            && rect.contains(text.center())
+                    })
+                    .unwrap_or_else(|| panic!("总览复制按钮缺少外框：「{label}」"));
+                assert!(
+                    (text.center().x - button.center().x).abs() <= 1.5,
+                    "总览复制按钮「{label}」标签应居中：label={text:?} button={button:?}"
+                );
             }
         }
     }

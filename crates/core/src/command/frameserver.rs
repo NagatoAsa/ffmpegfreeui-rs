@@ -288,7 +288,10 @@ fn write_script_atomically(
     let mut attempt = 0;
     loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{file_name}.{}.{counter}.tmp", std::process::id()));
+        let temp_path = parent.join(format!(
+            ".{file_name}.{}.{counter}.tmp",
+            crate::runtime::process_id()
+        ));
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -331,7 +334,7 @@ mod tests {
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "ffmpegfreeui-rs-frameserver-{}-{tag}-{id}",
-            std::process::id()
+            crate::runtime::process_id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

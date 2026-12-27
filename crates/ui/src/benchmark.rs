@@ -13,19 +13,33 @@
 //!
 //! 运行器在专用线程里跑，UI 通过 [`BenchmarkState::poll`] 非阻塞取事件。
 
+use crate::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::Instant;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{self, Sender};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
+#[cfg(target_arch = "wasm32")]
+use ffmpegfreeui_rs_core::preset::PresetV6;
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_platform::monitor::{Monitor, detect_cpu_groups};
+#[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_platform::process::{
     ChildHandle, LineEvent, ProcessRunner, SpawnSpec, SystemProcessRunner,
 };
 
+#[cfg(target_arch = "wasm32")]
+use crate::remote::benchmark::{BenchmarkEvent, BenchmarkRunData, BenchmarkRunState};
 use crate::theme::Theme;
 
 /// 基准测试窗口（秒）：首帧后 10 秒截止。
@@ -387,28 +401,41 @@ impl ConfigDisplay {
 /// 厂商过滤由平台 GPU 枚举负责（已排除软件/远程适配器）。
 #[must_use]
 pub fn load_config_display() -> ConfigDisplay {
-    let cpu = detect_cpu_groups()
-        .into_iter()
-        .next()
-        .map(|group| group.name)
-        .filter(|name| !name.trim().is_empty());
-    let memory_bytes = Monitor::new().sample().mem.total_bytes;
-    let gpus = ffmpegfreeui_rs_platform::gpu::enumerate_adapters()
-        .into_iter()
-        .filter(|adapter| keep_adapter_name(&adapter.name))
-        .map(|adapter| ConfigGpu {
-            name: adapter.name,
-            vendor: adapter.vendor,
-        })
-        .collect();
-    ConfigDisplay {
-        cpu,
-        memory_bytes,
-        gpus,
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 浏览器没有本机 CPU/内存/GPU 数据源（不伪造配置）；监控/基准后端按需填充。
+        ConfigDisplay {
+            cpu: None,
+            memory_bytes: 0,
+            gpus: Vec::new(),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cpu = detect_cpu_groups()
+            .into_iter()
+            .next()
+            .map(|group| group.name)
+            .filter(|name| !name.trim().is_empty());
+        let memory_bytes = Monitor::new().sample().mem.total_bytes;
+        let gpus = ffmpegfreeui_rs_platform::gpu::enumerate_adapters()
+            .into_iter()
+            .filter(|adapter| keep_adapter_name(&adapter.name))
+            .map(|adapter| ConfigGpu {
+                name: adapter.name,
+                vendor: adapter.vendor,
+            })
+            .collect();
+        ConfigDisplay {
+            cpu,
+            memory_bytes,
+            gpus,
+        }
     }
 }
 
 /// GPU 名称过滤（空名/虚拟/远程适配器不展示）。
+#[cfg(not(target_arch = "wasm32"))]
 fn keep_adapter_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -422,10 +449,13 @@ fn keep_adapter_name(name: &str) -> bool {
 #[derive(Debug)]
 pub struct BenchmarkState {
     /// 后台事件接收端（运行中才有）。
+    #[cfg(not(target_arch = "wasm32"))]
     events: Option<Receiver<BenchmarkEvent>>,
-    /// 工作线程句柄（运行中才有；Drop 时 join）。
+    /// 工作线程句柄（运行中才有；Drop 时 join）。浏览器端没有本地基准线程。
+    #[cfg(not(target_arch = "wasm32"))]
     worker: Option<JoinHandle<()>>,
     /// 取消标志（工作线程轮询）。
+    #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<AtomicBool>,
     /// 是否正在测试。
     running: bool,
@@ -450,9 +480,16 @@ pub struct BenchmarkState {
     /// 当前配置显示（异步加载；None = 尚未加载成功）。
     config: Option<ConfigDisplay>,
     /// 配置加载结果接收端。
+    #[cfg(not(target_arch = "wasm32"))]
     config_rx: Option<Receiver<ConfigDisplay>>,
     /// 是否已发起配置加载（一次性）。
     config_requested: bool,
+    /// 服务端基准运行 id（浏览器经 `BenchmarkBackend` 跟踪）。
+    #[cfg(target_arch = "wasm32")]
+    run_id: Option<String>,
+    /// 启动请求尚未返回 run_id 时用户已点击停止：run_id 到达后立即取消。
+    #[cfg(target_arch = "wasm32")]
+    cancel_on_start: bool,
 }
 
 impl Default for BenchmarkState {
@@ -466,8 +503,11 @@ impl BenchmarkState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             events: None,
+            #[cfg(not(target_arch = "wasm32"))]
             worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             progress_seconds: 0.0,
@@ -480,8 +520,13 @@ impl BenchmarkState {
             pending_confirm: false,
             pending_dialog: None,
             config: None,
+            #[cfg(not(target_arch = "wasm32"))]
             config_rx: None,
             config_requested: false,
+            #[cfg(target_arch = "wasm32")]
+            run_id: None,
+            #[cfg(target_arch = "wasm32")]
+            cancel_on_start: false,
         }
     }
 
@@ -499,6 +544,19 @@ impl BenchmarkState {
         if index < RESOLUTIONS.len() {
             self.resolution_index = index;
         }
+    }
+
+    /// 当前分辨率下标（浏览器 `BenchmarkBackend::start` 使用）。
+    #[must_use]
+    pub fn resolution_index(&self) -> usize {
+        self.resolution_index
+    }
+
+    /// 当前服务端基准运行 id（浏览器端；启动请求尚未返回时为 None）。
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub fn active_run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
     }
 
     /// 是否正在测试。
@@ -573,15 +631,23 @@ impl BenchmarkState {
             return;
         }
         self.config_requested = true;
-        let (sender, receiver) = mpsc::channel();
-        self.config_rx = Some(receiver);
-        let spawned = thread::Builder::new()
-            .name("ffmpegfreeui-rs-benchmark-config".to_owned())
-            .spawn(move || {
-                let _ = sender.send(load_config_display());
-            });
-        if spawned.is_err() {
-            self.config_rx = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (sender, receiver) = mpsc::channel();
+            self.config_rx = Some(receiver);
+            let spawned = thread::Builder::new()
+                .name("ffmpegfreeui-rs-benchmark-config".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(load_config_display());
+                });
+            if spawned.is_err() {
+                self.config_rx = None;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // 浏览器端同步取空配置（无本机 CPU/内存/GPU 数据，不启动线程）。
+            self.config = Some(load_config_display());
         }
     }
 
@@ -595,35 +661,76 @@ impl BenchmarkState {
         if argv.is_empty() {
             return Err("基准测试命令为空，无法启动。".to_owned());
         }
-        self.pending_confirm = false;
-        let runner = SystemProcessRunner::new();
-        let spec = SpawnSpec::new(program)
-            .args(argv)
-            .extra_redirect_progress(true);
-        let child = runner
-            .spawn(spec)
-            .map_err(|error| format!("基准测试启动失败：{error}"))?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (sender, receiver) = mpsc::channel();
-        let worker_cancel = Arc::clone(&cancel);
-        let spawned = thread::Builder::new()
-            .name("ffmpegfreeui-rs-benchmark".to_owned())
-            .spawn(move || {
-                let outcome =
-                    run_benchmark(child, &worker_cancel, &sender, BenchmarkLimits::default());
-                let _ = sender.send(BenchmarkEvent::Finished(outcome));
-            });
-        let worker = match spawned {
-            Ok(worker) => worker,
-            Err(error) => {
-                // `child` 已被移入闭包但线程未创建：闭包参数随 spawn 失败被丢弃，
-                // ChildHandle::drop 会终止进程树（在 `std::thread::spawn` 失败路径上）。
-                return Err(format!("无法创建基准测试线程：{error}"));
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (program, argv);
+            self.pending_confirm = false;
+            return Err("基准测试不可用".to_owned());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_confirm = false;
+            let runner = SystemProcessRunner::new();
+            let spec = SpawnSpec::new(program)
+                .args(argv)
+                .extra_redirect_progress(true);
+            let child = runner
+                .spawn(spec)
+                .map_err(|error| format!("基准测试启动失败：{error}"))?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (sender, receiver) = mpsc::channel();
+            let worker_cancel = Arc::clone(&cancel);
+            let spawned = thread::Builder::new()
+                .name("ffmpegfreeui-rs-benchmark".to_owned())
+                .spawn(move || {
+                    let outcome =
+                        run_benchmark(child, &worker_cancel, &sender, BenchmarkLimits::default());
+                    let _ = sender.send(BenchmarkEvent::Finished(outcome));
+                });
+            let worker = match spawned {
+                Ok(worker) => worker,
+                Err(error) => {
+                    // `child` 已被移入闭包但线程未创建：闭包参数随 spawn 失败被丢弃，
+                    // ChildHandle::drop 会终止进程树（在 `std::thread::spawn` 失败路径上）。
+                    return Err(format!("无法创建基准测试线程：{error}"));
+                }
+            };
+            self.events = Some(receiver);
+            self.worker = Some(worker);
+            self.cancel = cancel;
+            self.running = true;
+            self.progress_seconds = 0.0;
+            self.first_frame_seen = false;
+            self.result = None;
+            self.error = None;
+            self.stderr_tail.clear();
+            self.last_cancelled = false;
+            self.pending_dialog = None;
+            Ok(())
+        }
+    }
+
+    /// 浏览器端启动基准测试：经 `BenchmarkBackend` 发起（服务端执行，无本地进程/线程）。
+    ///
+    /// 服务端 run_id 经 `BenchmarkEvent::Started` 异步交付；本地错误（非法分辨率、
+    /// 未登录、后端未安装）立即以中文返回。启动成功后进入运行态，由 [`Self::poll`]
+    /// 消费后端事件并轮询状态。
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_remote(
+        &mut self,
+        preset: PresetV6,
+        resolution_index: usize,
+    ) -> Result<(), String> {
+        if self.running {
+            return Err("基准测试已在进行中。".to_owned());
+        }
+        let Some(backend) = crate::remote::benchmark::benchmark_backend() else {
+            return Err("基准测试不可用".to_owned());
         };
-        self.events = Some(receiver);
-        self.worker = Some(worker);
-        self.cancel = cancel;
+        // 浏览器无法阻塞等待 202：返回值是本地启动请求令牌，服务端 run_id 由
+        // `BenchmarkEvent::Started` 交付（端口签名保持不变）。
+        let _start_token = backend.start(preset, resolution_index)?;
+        self.pending_confirm = false;
         self.running = true;
         self.progress_seconds = 0.0;
         self.first_frame_seen = false;
@@ -632,11 +739,29 @@ impl BenchmarkState {
         self.stderr_tail.clear();
         self.last_cancelled = false;
         self.pending_dialog = None;
+        self.run_id = None;
+        self.cancel_on_start = false;
         Ok(())
     }
 
     /// 请求停止（工作线程察觉后终止进程树；不阻塞 UI）。
     pub fn stop(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if !self.running {
+                return;
+            }
+            if let Some(run_id) = self.run_id.clone() {
+                if let Some(backend) = crate::remote::benchmark::benchmark_backend() {
+                    backend.cancel(&run_id);
+                }
+            } else {
+                // 启动请求仍在途：run_id 到达后立即取消。
+                self.cancel_on_start = true;
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cancel.store(true, Ordering::SeqCst);
     }
 
@@ -661,49 +786,166 @@ impl BenchmarkState {
 
     /// 每帧轮询后台事件（非阻塞）；运行中返回后调用方可请求重绘。
     pub fn poll(&mut self) {
-        // 配置异步加载。
-        if let Some(receiver) = self.config_rx.take() {
-            match receiver.try_recv() {
-                Ok(config) => self.config = Some(config),
-                Err(TryRecvError::Empty) => self.config_rx = Some(receiver),
-                Err(TryRecvError::Disconnected) => {}
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.poll_remote();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // 配置异步加载。
+            if let Some(receiver) = self.config_rx.take() {
+                match receiver.try_recv() {
+                    Ok(config) => self.config = Some(config),
+                    Err(TryRecvError::Empty) => self.config_rx = Some(receiver),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            }
 
-        let Some(receiver) = self.events.take() else {
-            return;
-        };
-        let mut finished: Option<BenchmarkOutcome> = None;
-        loop {
-            match receiver.try_recv() {
-                Ok(BenchmarkEvent::Progress { elapsed_secs }) => {
-                    self.progress_seconds = elapsed_secs;
-                    self.first_frame_seen = true;
-                }
-                Ok(BenchmarkEvent::Finished(outcome)) => {
-                    finished = Some(outcome);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    finished = Some(BenchmarkOutcome::worker_gone());
-                    break;
+            let Some(receiver) = self.events.take() else {
+                return;
+            };
+            let mut finished: Option<BenchmarkOutcome> = None;
+            loop {
+                match receiver.try_recv() {
+                    Ok(BenchmarkEvent::Progress { elapsed_secs }) => {
+                        self.progress_seconds = elapsed_secs;
+                        self.first_frame_seen = true;
+                    }
+                    Ok(BenchmarkEvent::Finished(outcome)) => {
+                        finished = Some(outcome);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(BenchmarkOutcome::worker_gone());
+                        break;
+                    }
                 }
             }
-        }
-        match finished {
-            Some(outcome) => {
-                self.events = None;
-                if let Some(worker) = self.worker.take() {
-                    let _ = worker.join();
+            match finished {
+                Some(outcome) => {
+                    self.events = None;
+                    if let Some(worker) = self.worker.take() {
+                        let _ = worker.join();
+                    }
+                    self.apply_outcome(outcome);
                 }
-                self.apply_outcome(outcome);
+                None => self.events = Some(receiver),
             }
-            None => self.events = Some(receiver),
         }
     }
 
+    /// 浏览器端每帧轮询：消费 `BenchmarkBackend` 事件（Started/Failed/State）并请求状态。
+    #[cfg(target_arch = "wasm32")]
+    fn poll_remote(&mut self) {
+        let Some(backend) = crate::remote::benchmark::benchmark_backend() else {
+            if self.running {
+                self.finish_remote_failure("基准测试不可用".to_owned());
+            }
+            return;
+        };
+        for event in backend.take_events() {
+            match event {
+                BenchmarkEvent::Started { run_id } => {
+                    self.run_id = Some(run_id.clone());
+                    if self.cancel_on_start {
+                        self.cancel_on_start = false;
+                        backend.cancel(&run_id);
+                    }
+                }
+                BenchmarkEvent::State { data } => self.apply_remote_run(data),
+                BenchmarkEvent::Failed { op: _, message } => {
+                    self.finish_remote_failure(message);
+                }
+            }
+        }
+        if !self.running {
+            return;
+        }
+        let Some(run_id) = self.run_id.clone() else {
+            return;
+        };
+        if let Some(result) = backend.poll(&run_id) {
+            match result {
+                Ok(data) => self.apply_remote_run(data),
+                Err(message) => self.finish_remote_failure(message),
+            }
+        }
+    }
+
+    /// 应用一次服务端运行数据（运行中/完成/失败/取消），映射到既有 UI 字段。
+    #[cfg(target_arch = "wasm32")]
+    fn apply_remote_run(&mut self, data: BenchmarkRunData) {
+        match data.state {
+            BenchmarkRunState::Running => {
+                self.running = true;
+                self.progress_seconds = data
+                    .progress
+                    .as_ref()
+                    .map_or(0.0, |progress| progress.seconds);
+                self.first_frame_seen = data
+                    .progress
+                    .as_ref()
+                    .is_some_and(|progress| progress.first_frame_seen);
+                self.result = None;
+                self.error = None;
+                self.stderr_tail.clear();
+                self.last_cancelled = false;
+                self.pending_dialog = None;
+            }
+            BenchmarkRunState::Completed => {
+                self.running = false;
+                self.progress_seconds = 0.0;
+                self.first_frame_seen = false;
+                self.last_cancelled = false;
+                self.stderr_tail.clear();
+                match data.result {
+                    Some(result) => {
+                        self.result = Some(result);
+                        self.error = None;
+                        self.pending_dialog = None;
+                    }
+                    None => {
+                        let message = "基准测试未返回结果。".to_owned();
+                        self.result = None;
+                        self.error = Some(message.clone());
+                        self.pending_dialog = Some(build_failure_message(&message, ""));
+                    }
+                }
+            }
+            BenchmarkRunState::Failed => {
+                let message = data.error.unwrap_or_else(|| "基准测试失败。".to_owned());
+                self.finish_remote_failure(message);
+            }
+            BenchmarkRunState::Cancelled => {
+                self.running = false;
+                self.progress_seconds = 0.0;
+                self.first_frame_seen = false;
+                self.result = None;
+                self.error = None;
+                self.stderr_tail.clear();
+                self.last_cancelled = true;
+                self.pending_dialog = None;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn finish_remote_failure(&mut self, message: String) {
+        self.running = false;
+        self.progress_seconds = 0.0;
+        self.first_frame_seen = false;
+        self.result = None;
+        self.error = Some(message.clone());
+        self.stderr_tail.clear();
+        self.last_cancelled = false;
+        self.pending_dialog = Some(build_failure_message(&message, ""));
+        self.run_id = None;
+        self.cancel_on_start = false;
+    }
+
     /// 应用一次运行结果（UI 状态切换）。
+    #[cfg(not(target_arch = "wasm32"))]
     fn apply_outcome(&mut self, outcome: BenchmarkOutcome) {
         self.running = false;
         self.first_frame_seen = false;
@@ -733,10 +975,13 @@ impl BenchmarkState {
 
 impl Drop for BenchmarkState {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        if let Some(worker) = self.worker.take() {
-            // 工作线程会在 50ms 内察觉取消并终止进程树，避免应用退出后残留 ffmpeg。
-            let _ = worker.join();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cancel.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                // 工作线程会在 50ms 内察觉取消并终止进程树，避免应用退出后残留 ffmpeg。
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -758,6 +1003,7 @@ pub fn build_failure_message(error: &str, stderr_tail: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// 基准测试超时/窗口参数（默认值对齐上游；测试可注入短超时）。
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy)]
 struct BenchmarkLimits {
     test_seconds: f64,
@@ -766,6 +1012,7 @@ struct BenchmarkLimits {
     terminate_grace: Duration,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for BenchmarkLimits {
     fn default() -> Self {
         Self {
@@ -778,6 +1025,7 @@ impl Default for BenchmarkLimits {
 }
 
 /// 工作线程 → UI 事件。
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 enum BenchmarkEvent {
     /// 首帧后的进度（秒数，供 UI 计时）。
@@ -787,6 +1035,7 @@ enum BenchmarkEvent {
 }
 
 /// 一次运行的结果/错误。
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct BenchmarkOutcome {
     /// 成功（或取消但有样本）时的统计；无样本/失败为 None。
@@ -799,6 +1048,7 @@ struct BenchmarkOutcome {
     pub cancelled: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl BenchmarkOutcome {
     /// 工作线程意外退出（事件通道断开但没收到 Finished）。
     fn worker_gone() -> Self {
@@ -812,6 +1062,7 @@ impl BenchmarkOutcome {
 }
 
 /// 资源采样结果。
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct SampledResources {
     cpu: ResourceStats,
@@ -820,6 +1071,7 @@ struct SampledResources {
 }
 
 /// 运行一次基准测试（阻塞直到进程结束/超时/取消）。
+#[cfg(not(target_arch = "wasm32"))]
 fn run_benchmark(
     mut child: ChildHandle,
     cancel: &AtomicBool,
@@ -990,6 +1242,7 @@ fn run_benchmark(
 }
 
 /// 逐行收集 stderr 尾部（非阻塞）。
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_stderr(receiver: &Receiver<LineEvent>, tail: &mut String) {
     while let Ok(event) = receiver.try_recv() {
         match event {
@@ -1000,6 +1253,7 @@ fn drain_stderr(receiver: &Receiver<LineEvent>, tail: &mut String) {
 }
 
 /// 有界等待 stderr 读取线程把收尾行送进通道。
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_stderr_blocking(receiver: &Receiver<LineEvent>, tail: &mut String, max_wait: Duration) {
     let deadline = Instant::now() + max_wait;
     loop {
@@ -1016,6 +1270,7 @@ fn drain_stderr_blocking(receiver: &Receiver<LineEvent>, tail: &mut String, max_
 }
 
 /// 追加一行到尾部缓冲，并按 [`STDERR_TAIL_LIMIT`] 截断（保留最后 N 字节、字符边界安全）。
+#[cfg(not(target_arch = "wasm32"))]
 fn append_tail(tail: &mut String, line: &str) {
     let line = line.trim_end();
     if line.is_empty() {
@@ -1035,6 +1290,7 @@ fn append_tail(tail: &mut String, line: &str) {
 }
 
 /// 每 500ms 采样进程 CPU/RAM/GPU（CPU 首拍只建立差分基线；进程消失即结束）。
+#[cfg(not(target_arch = "wasm32"))]
 fn sample_resources(pid: u32, stop: Arc<AtomicBool>, interval: Duration) -> SampledResources {
     let mut monitor = Monitor::new();
     let core_count = detect_cpu_groups()
@@ -1285,6 +1541,21 @@ mod tests {
         state.cancel_confirm();
         assert!(!state.pending_confirm());
         state.stop();
+    }
+
+    #[test]
+    fn resolution_index_getter_matches_selection_and_ignores_out_of_range() {
+        let mut state = BenchmarkState::new();
+        assert_eq!(state.resolution_index(), DEFAULT_RESOLUTION_INDEX);
+        state.set_resolution_index(4);
+        assert_eq!(state.resolution_index(), 4);
+        assert_eq!(state.resolution().label, "2160P");
+        state.set_resolution_index(RESOLUTIONS.len());
+        assert_eq!(
+            state.resolution_index(),
+            4,
+            "越界下标不得改变浏览器基准请求的分辨率"
+        );
     }
 
     // ---- 进程级测试（fake ffmpeg：用 sh 模拟 -progress pipe:1 输出） ----

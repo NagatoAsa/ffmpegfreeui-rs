@@ -1,0 +1,50 @@
+# 构建上下文只保留 Dockerfile 需要的源码/Cargo 清单/构建脚本/入口脚本。
+# 不复制本地构建产物、版本控制、内部文档/证据、Web 生成物、Node 依赖、工具与测试夹具。
+
+# 根目录下所有点文件/点目录统一排除（版本控制元数据、本地/内部状态、本地
+# Cargo 源配置与缓存等）；Dockerfile 只显式复制公开文件，不依赖任何点文件。
+.*
+target
+*.zip
+*.log
+*.sha256
+
+# 文档、审计/流程工具、公开/内部说明
+*.md
+docs
+tools
+artifacts
+test
+
+# Web 生成物、Node 依赖与浏览器测试（WASM 由构建阶段重新生成；镜像运行时不带 Node）
+web
+scripts/webui-e2e
+scripts/__pycache__
+scripts/verify-container.sh
+
+# 与镜像构建无关的脚本与测试产物
+scripts/e2e.sh
+scripts/web-e2e.sh
+scripts/verify-cli.sh
+scripts/verify-webui-dist.sh
+scripts/verify-screenshots.sh
+scripts/check-webui-constraints.py
+scripts/test_check_webui_constraints.py
+scripts/layout-regression.sh
+scripts/screenshot.sh
+scripts/screenshot-scale-matrix.sh
+scripts/measure-webui-first-paint.js
+scripts/dev-env
+scripts/run.sh
+scripts/test.sh
+scripts/cargo.sh
+scripts/verify-windows-versioninfo.ps1
+
+# 其他本地/测试文件
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/playwright-report
+**/test-results
+**/.vite
+Cargo.lock.bak

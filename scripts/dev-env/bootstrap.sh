@@ -9,7 +9,7 @@
 #        .buildenv/libgcc-root/  libgcc RPM 解包：libgcc_s.so.1
 #        .buildenv/lib/          供 ld -L 使用的 libgcc_s.so 符号链接
 #        .buildenv/bin/cc-glibc-min   自建 cc 链接器替身（转换参数后调用 /usr/bin/ld）
-#        .buildenv/cargo-home/   项目内 CARGO_HOME（rsproxy 稀疏索引镜像，缓存可复用）
+#        .buildenv/cargo-home/   项目内 CARGO_HOME（默认标准 crates.io 源；镜像仅由环境变量注入，缓存可复用）
 #   3. 若相邻工作区 .tools/ 已有本机验证过的参考产物，直接复制复用（快路径），不重复下载/解包。
 #
 # 用法：scripts/dev-env/bootstrap.sh   （scripts/cargo.sh 在需要时会自动调用）
@@ -19,16 +19,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILDENV="$ROOT/.buildenv"
 SHARED_TOOLS="$(cd "$ROOT/.." && pwd)/.tools"
-TOOLCHAIN_BIN="${HOME}/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
+if [ -n "${FFMPEGFREEUI_RS_TOOLCHAIN_BIN:-}" ]; then
+  TOOLCHAIN_BIN="$FFMPEGFREEUI_RS_TOOLCHAIN_BIN"
+else
+  # 主工具链为 HOME stable（由 scripts/dev-env/update-toolchain.sh 维护）；
+  # 仅当 HOME stable 不存在时回退到项目 .buildenv/rustup-home 中已安装的可用工具链。
+  TOOLCHAIN_BIN="${HOME}/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
+  if [ ! -x "$TOOLCHAIN_BIN/cargo" ]; then
+    for candidate in "$BUILDENV/rustup-home/toolchains/stable-x86_64-unknown-linux-gnu/bin" \
+      "$BUILDENV"/rustup-home/toolchains/*/bin; do
+      if [ -x "$candidate/cargo" ]; then
+        TOOLCHAIN_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+fi
 
-# Fedora 44 RPM 源（可用 FFMPEGFREEUI_RS_RPM_MIRROR / FFMPEGFREEUI_RS_RPM_REL 覆盖）
+# Fedora 44 官方 RPM 源（可用 FFMPEGFREEUI_RS_RPM_MIRROR / FFMPEGFREEUI_RS_RPM_REL 注入
+# 用户自己的镜像/版本；本脚本不内置任何第三方镜像主机或 URL）
 RPM_REL="${FFMPEGFREEUI_RS_RPM_REL:-releases/44/Everything/x86_64/os/Packages}"
-RPM_MIRRORS=(
-  "${FFMPEGFREEUI_RS_RPM_MIRROR:-https://dl.fedoraproject.org/pub/fedora/linux}"
-  "https://mirrors.ustc.edu.cn/fedora"
-  "https://mirrors.tuna.tsinghua.edu.cn/fedora"
-  "https://mirrors.aliyun.com/fedora"
-)
+RPM_MIRROR="${FFMPEGFREEUI_RS_RPM_MIRROR:-https://dl.fedoraproject.org/pub/fedora/linux}"
 GLIBC_DEVEL_RPM="glibc-devel-2.43-2.fc44.x86_64.rpm"
 GCC_RPM="gcc-16.0.1-0.10.fc44.x86_64.rpm"
 LIBGCC_RPM="libgcc-16.0.1-0.10.fc44.x86_64.rpm"
@@ -49,7 +60,7 @@ if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
   exit 0
 fi
 
-[ -x "$TOOLCHAIN_BIN/cargo" ] || die "未找到 Rust 工具链：$TOOLCHAIN_BIN/cargo（可用 FFMPEGFREEUI_RS_TOOLCHAIN_BIN 覆盖）"
+[ -x "$TOOLCHAIN_BIN/cargo" ] || die "未找到 Rust 工具链：$TOOLCHAIN_BIN/cargo（先运行 scripts/dev-env/update-toolchain.sh，或用 FFMPEGFREEUI_RS_TOOLCHAIN_BIN 覆盖）"
 
 if [ -x "$BUILDENV/bin/cc-glibc-min" ] && [ -f "$BUILDENV/glibc-root/usr/lib64/Scrt1.o" ] &&
   [ -f "$BUILDENV/cargo-home/config.toml" ]; then
@@ -111,19 +122,39 @@ CC_EOF
 }
 
 # ---------------------------------------------------------------------------
-# 3) Cargo 配置：rsproxy 稀疏镜像（crates.io 直连在目标网络不稳定）
+# 3) Cargo 配置：默认标准 crates.io 源；不写死任何镜像源/凭据。
+#    需要用户自己的镜像时，仅通过环境变量注入（两个变量必须同时设置）：
+#      FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE=<源名称，如 my-mirror>
+#      FFMPEGFREEUI_RS_CARGO_REGISTRY_URL=<用户自建镜像的 registry/sparse URL>
+#    脚本不读取/不打印/不落盘任何凭据；值只写入项目内 .buildenv/cargo-home/config.toml。
 # ---------------------------------------------------------------------------
 generate_cargo_config() {
-  cat >"$BUILDENV/cargo-home/config.toml" <<'CARGO_EOF'
-# 由 scripts/dev-env/bootstrap.sh 生成：crates.io 走 rsproxy 稀疏镜像。
+  {
+    cat <<'CARGO_EOF'
+# 由 scripts/dev-env/bootstrap.sh 生成：默认使用标准 crates.io 源（不写死任何镜像/URL/凭据）。
+CARGO_EOF
+    if [ -n "${FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE:-}" ] ||
+      [ -n "${FFMPEGFREEUI_RS_CARGO_REGISTRY_URL:-}" ]; then
+      [ -n "${FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE:-}" ] &&
+        [ -n "${FFMPEGFREEUI_RS_CARGO_REGISTRY_URL:-}" ] ||
+        die "FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE 与 FFMPEGFREEUI_RS_CARGO_REGISTRY_URL 必须同时设置"
+      case "$FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE" in
+        *[!A-Za-z0-9_-]*) die "FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE 只能包含字母/数字/_/-" ;;
+      esac
+      case "$FFMPEGFREEUI_RS_CARGO_REGISTRY_URL" in
+        *'"'* | *$'\n'* | *$'\r'*) die "FFMPEGFREEUI_RS_CARGO_REGISTRY_URL 含非法字符" ;;
+      esac
+      cat <<CARGO_EOF
+# 以下替换源由环境变量注入（值来自用户环境，不写入仓库/日志）。
 [source.crates-io]
-replace-with = "rsproxy-sparse"
+replace-with = "${FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE}"
 
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
+[source.${FFMPEGFREEUI_RS_CARGO_SOURCE_REPLACE}]
+registry = "${FFMPEGFREEUI_RS_CARGO_REGISTRY_URL}"
 
-[registries.rsproxy]
-index = "sparse+https://rsproxy.cn/index/"
+CARGO_EOF
+    fi
+    cat <<'CARGO_EOF'
 
 [net]
 retry = 5
@@ -131,6 +162,7 @@ retry = 5
 [http]
 timeout = 60
 CARGO_EOF
+  } >"$BUILDENV/cargo-home/config.toml"
 }
 
 # ---------------------------------------------------------------------------
@@ -142,16 +174,16 @@ download_rpm() {
     log "已下载：$(basename "$out")"
     return 0
   fi
-  local base
-  for base in "${RPM_MIRRORS[@]}"; do
-    log "下载 $(basename "$out")（$base）..."
-    if curl -fsSL --retry 3 --connect-timeout 20 -o "$out.part" "$base/$RPM_REL/$relpath"; then
-      mv "$out.part" "$out"
-      return 0
-    fi
-    rm -f "$out.part"
-    warn "镜像不可用：$base"
-  done
+  local rc=0
+  log "下载 $(basename "$out")...（源地址不打印；可用 FFMPEGFREEUI_RS_RPM_MIRROR 注入自有镜像）"
+  # 隐藏 curl 的 stderr，避免把用户注入镜像的主机名/凭据/代理写进日志。
+  curl -fsSL --retry 3 --connect-timeout 20 -o "$out.part" "$RPM_MIRROR/$RPM_REL/$relpath" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out.part" ]; then
+    mv "$out.part" "$out"
+    return 0
+  fi
+  rm -f "$out.part"
+  warn "下载失败（curl exit=$rc；源地址/输出已隐藏）：$(basename "$out")"
   die "无法下载 $relpath；可用 FFMPEGFREEUI_RS_RPM_MIRROR 指定镜像"
 }
 
@@ -213,5 +245,5 @@ patch_libc_script
 patch_libgcc_symlink
 
 log "自建链接器：$BUILDENV/bin/cc-glibc-min"
-log "Cargo 缓存：  $BUILDENV/cargo-home（rsproxy 稀疏镜像）"
+log "Cargo 缓存：  $BUILDENV/cargo-home（默认标准 crates.io 源）"
 log "完成。用 scripts/cargo.sh 构建；重新生成请设置 FFMPEGFREEUI_RS_FORCE_BOOTSTRAP=1。"

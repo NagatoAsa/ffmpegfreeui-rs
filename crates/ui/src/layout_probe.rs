@@ -104,6 +104,50 @@ pub(crate) struct ControlRecord {
     pub(crate) viewport: egui::Rect,
 }
 
+/// 页面/组件登记的布局边界（边距/高亮审查用，仅测试路径记录）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundsRecord {
+    /// 边界种类（见页面记录的 `mux_table`/`version_row_highlight` 等）。
+    pub(crate) kind: &'static str,
+    /// 标识（路径/行名/中文说明）。
+    pub(crate) label: String,
+    /// 边界矩形（逻辑点）。
+    pub(crate) rect: egui::Rect,
+}
+
+/// 渲染输出中的一段绘制文本（用于审查文字右内边距）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextShapeRecord {
+    /// 文本内容。
+    pub(crate) text: String,
+    /// 文本绘制矩形（逻辑点）。
+    pub(crate) rect: egui::Rect,
+}
+
+/// 渲染输出中的一个矩形绘制（用于审查表格高亮圆角与边界）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RectShapeRecord {
+    /// 矩形（逻辑点）。
+    pub(crate) rect: egui::Rect,
+    /// 填充色。
+    pub(crate) fill: egui::Color32,
+    /// 圆角。
+    pub(crate) corner_radius: egui::CornerRadius,
+}
+
+/// 一次审查渲染的完整快照（控件 + 登记边界 + 绘制文本/矩形）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuditSnapshot {
+    /// 探针控件记录。
+    pub(crate) controls: Vec<ControlRecord>,
+    /// 页面/组件登记的边界。
+    pub(crate) bounds: Vec<BoundsRecord>,
+    /// 绘制文本。
+    pub(crate) texts: Vec<TextShapeRecord>,
+    /// 绘制矩形。
+    pub(crate) rects: Vec<RectShapeRecord>,
+}
+
 /// 串行化所有使用探针的测试（含跨页矩阵与各页面布局测试）。
 ///
 /// 探针静态槽位是**进程级**可变状态：页面布局测试在渲染后读取页面静态槽位，而
@@ -115,6 +159,7 @@ thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static PAUSED: Cell<u32> = const { Cell::new(0) };
     static RECORDS: RefCell<Vec<ControlRecord>> = const { RefCell::new(Vec::new()) };
+    static BOUNDS: RefCell<Vec<BoundsRecord>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 探针启用守卫：`Drop` 时自动关闭并释放全局测试锁，测试 panic 也不会把记录器/锁
@@ -144,6 +189,7 @@ pub(crate) fn enable() -> ProbeGuard {
     ENABLED.with(|enabled| enabled.set(true));
     PAUSED.with(|paused| paused.set(0));
     reset();
+    reset_bounds();
     ProbeGuard { _lock: lock }
 }
 
@@ -156,6 +202,30 @@ pub(crate) fn is_enabled() -> bool {
 /// 清空本帧记录。
 pub(crate) fn reset() {
     RECORDS.with(|records| records.borrow_mut().clear());
+}
+
+/// 清空本帧登记的边界。
+pub(crate) fn reset_bounds() {
+    BOUNDS.with(|bounds| bounds.borrow_mut().clear());
+}
+
+/// 登记一个布局边界（仅在探针启用时记录；标签延迟构造）。
+pub(crate) fn record_bounds(kind: &'static str, label: impl FnOnce() -> String, rect: egui::Rect) {
+    if !is_enabled() {
+        return;
+    }
+    BOUNDS.with(|bounds| {
+        bounds.borrow_mut().push(BoundsRecord {
+            kind,
+            label: label(),
+            rect,
+        })
+    });
+}
+
+/// 取走本帧登记的边界（取出后清空）。
+pub(crate) fn take_bounds() -> Vec<BoundsRecord> {
+    BOUNDS.with(|bounds| std::mem::take(&mut *bounds.borrow_mut()))
 }
 
 /// 取走本帧记录（取出后清空）。
@@ -180,6 +250,42 @@ pub(crate) fn record_response(
         viewport: ui.clip_rect(),
     };
     RECORDS.with(|records| records.borrow_mut().push(record));
+}
+
+/// 收集一帧输出中的文本与矩形绘制（审查文字内部留白与高亮卡边界）。
+fn collect_shapes(output: &egui::FullOutput) -> (Vec<TextShapeRecord>, Vec<RectShapeRecord>) {
+    fn walk(
+        shape: &egui::Shape,
+        texts: &mut Vec<TextShapeRecord>,
+        rects: &mut Vec<RectShapeRecord>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(TextShapeRecord {
+                text: text.galley.text().to_owned(),
+                // `pos` 是 galley 的对齐锚点：右对齐/居中文本的字形落在锚点左侧或
+                // 两侧（`galley.rect` 已按 `LayoutJob::halign` 偏移），不能简单用
+                // `pos` 作为左上角，否则右对齐文本的右缘会被高估为一个文本宽度。
+                rect: text.galley.rect.translate(text.pos.to_vec2()),
+            }),
+            egui::Shape::Rect(rect) => rects.push(RectShapeRecord {
+                rect: rect.rect,
+                fill: rect.fill,
+                corner_radius: rect.corner_radius,
+            }),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    walk(shape, texts, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    let mut rects = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut texts, &mut rects);
+    }
+    (texts, rects)
 }
 
 struct PauseGuard;
@@ -386,6 +492,19 @@ impl ProbeSession {
         width: f32,
         height: f32,
     ) -> Vec<ControlRecord> {
+        self.render_audited(state, width, height, &[]).controls
+    }
+
+    /// 渲染当前页面两帧，返回最后一帧的控件/登记边界/绘制文本与矩形完整快照。
+    ///
+    /// `events` 会在两帧中注入（用于 hover 高亮审查等指针场景）。
+    pub(crate) fn render_audited(
+        &self,
+        state: &mut AppState,
+        width: f32,
+        height: f32,
+        events: &[egui::Event],
+    ) -> AuditSnapshot {
         let _guard = enable();
         let ctx = &self.ctx;
         let cmd_tx = &self.cmd_tx;
@@ -399,14 +518,16 @@ impl ProbeSession {
         } else {
             egui::Margin::ZERO
         };
-        let mut records = Vec::new();
+        let mut snapshot = AuditSnapshot::default();
         for _ in 0..2 {
             reset();
+            reset_bounds();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(width, height),
                 )),
+                events: events.to_vec(),
                 ..egui::RawInput::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
@@ -430,9 +551,15 @@ impl ProbeSession {
                     });
             });
             output.textures_delta.clear();
-            records = take();
+            let (texts, rects) = collect_shapes(&output);
+            snapshot = AuditSnapshot {
+                controls: take(),
+                bounds: take_bounds(),
+                texts,
+                rects,
+            };
         }
-        records
+        snapshot
     }
 
     /// 启用 AccessKit 并渲染当前页面两帧，返回最后一帧的节点几何。
@@ -1157,6 +1284,280 @@ mod tests {
         assert!(take().is_empty(), "未调用 enable() 时不应记录任何控件");
     }
 
+    /// 统一边距审查的窗口/缩放矩阵（覆盖最小窗、宽窗与压缩下限）。
+    const INSET_AUDIT_CELLS: &[(f32, f32, f32)] = &[
+        (1184.0, 661.0, 1.0),
+        (1280.0, 800.0, 1.0),
+        (1440.0, 900.0, 1.0),
+        (1920.0, 1080.0, 1.0),
+        (1066.0, 667.0, 1.5),
+        (960.0, 540.0, 2.0),
+    ];
+
+    fn find_bounds<'a>(
+        snapshot: &'a AuditSnapshot,
+        kind: &str,
+        label_contains: &str,
+    ) -> &'a BoundsRecord {
+        snapshot
+            .bounds
+            .iter()
+            .find(|record| record.kind == kind && record.label.contains(label_contains))
+            .unwrap_or_else(|| {
+                panic!(
+                    "未登记边界 {kind}「{label_contains}」，已登记：{:?}",
+                    snapshot.bounds
+                )
+            })
+    }
+
+    /// 页面内容右侧留统一 page/card 内边距（输出文件设置页、混流布置轨道页）。
+    ///
+    /// 既防「贴右缘」（右距 < page padding），也防「宽窗多余空白」（右距远大于 padding，
+    /// 如工具页固定 848px 上限）。两页均应按 `theme.page_padding` 与右边缘对齐。
+    #[test]
+    fn audited_output_and_mux_keep_unified_page_right_inset() {
+        let page_inset = crate::theme::Theme::dark().page_padding;
+        for &(width, height, scale) in INSET_AUDIT_CELLS {
+            let session = ProbeSession::new(scale);
+            let tag = format!("{width}-{height}@{scale}");
+            // 输出文件设置页：可见控件最右缘距窗口右缘 = page padding（±2px 亚像素）。
+            let mut output_state =
+                param_page_state(&format!("audit-output-{tag}"), ParamPage::Output);
+            let output = session.render_audited(&mut output_state, width, height, &[]);
+            let output_max_right = output
+                .controls
+                .iter()
+                .filter(|record| record.kind != KIND_LABELED_ROW)
+                .map(|record| record.rect.right())
+                .fold(0.0_f32, f32::max);
+            assert!(output_max_right > 0.0, "输出页 {tag} 未记录任何可见控件");
+            let output_gap = width - output_max_right;
+            assert!(
+                output_gap >= page_inset - 0.75,
+                "输出页 {tag} 内容右缘 {output_max_right:.1} 贴住右缘（右距 {output_gap:.2}，应 ≥ {page_inset}）"
+            );
+            assert!(
+                output_gap <= page_inset + 8.0,
+                "输出页 {tag} 内容右距 {output_gap:.2} 远大于统一页内边距 {page_inset}（内容未用满可用宽）"
+            );
+
+            // 混流（布置轨道）：列表壳与底栏启动按钮最右缘同样守统一页内边距。
+            let mut mux_state = probe_state(&format!("audit-mux-{tag}"));
+            mux_state.page = Page::Tools;
+            mux_state.tools_page = crate::state::ToolsPage::Mux;
+            let mux = session.render_audited(&mut mux_state, width, height, &[]);
+            let mux_table = find_bounds(&mux, "mux_table", "混流列表");
+            let mux_footer = find_bounds(&mux, "mux_footer", "启动混流");
+            assert!(
+                mux_table.rect.is_positive() && mux_footer.rect.is_positive(),
+                "混流页 {tag} 应登记列表/底栏边界"
+            );
+            let mux_right = mux_table.rect.right().max(mux_footer.rect.right());
+            let mux_gap = width - mux_right;
+            assert!(
+                mux_gap >= page_inset - 0.75,
+                "混流页 {tag} 内容右缘 {mux_right:.1} 贴住右缘（右距 {mux_gap:.2}，应 ≥ {page_inset}）"
+            );
+            assert!(
+                mux_gap <= page_inset + 8.0,
+                "混流页 {tag} 内容右距 {mux_gap:.2} 远大于统一页内边距 {page_inset}（宽窗多余空白/固定上限）"
+            );
+        }
+    }
+
+    /// 参数总览框（左侧总览 + 右侧命令行模板）文字右侧保留框内边距（不贴屏幕/滚轮右缘）。
+    #[test]
+    fn audited_overview_text_keeps_inner_right_padding() {
+        let page_inset = crate::theme::Theme::dark().page_padding;
+        let builtin = ffmpegfreeui_rs_core::preset::builtin::builtin_presets()
+            .into_iter()
+            .find(|(name, _)| name.contains("SVT-AV1"))
+            .map(|(_, preset)| preset)
+            .expect("应有内置 SVT-AV1 预设");
+        for &(width, height, scale) in INSET_AUDIT_CELLS {
+            let session = ProbeSession::new(scale);
+            let tag = format!("{width}-{height}@{scale}");
+            let mut state = param_page_state(&format!("audit-overview-{tag}"), ParamPage::Overview);
+            state.preset = builtin.clone();
+            state.preset.custom_full_command =
+                "ffmpeg -hide_banner -y -i <输入文件> -vf eq=brightness=0.1:contrast=1.1:saturation=1.1:gamma=1.05 -frames:v 999999 -q:v 2 <输出文件>".to_owned();
+            let snapshot = session.render_audited(&mut state, width, height, &[]);
+            let editors: Vec<_> = snapshot
+                .bounds
+                .iter()
+                .filter(|record| record.kind == "overview_editor")
+                .collect();
+            assert_eq!(editors.len(), 2, "总览页 {tag} 应登记左右两个编辑框边界");
+            for editor in editors {
+                let required_padding =
+                    crate::pages::preset_panel::overview::OVERVIEW_EDITOR_RIGHT_PADDING;
+                assert!(
+                    editor.rect.right() <= width - page_inset + 0.75,
+                    "总览页 {tag} 编辑框「{}」右缘 {:.1} 越过页面内边距（上限 {:.1}）",
+                    editor.label,
+                    editor.rect.right(),
+                    width - page_inset
+                );
+                let inside: Vec<_> = snapshot
+                    .texts
+                    .iter()
+                    .filter(|text| {
+                        !text.text.trim().is_empty() && editor.rect.contains(text.rect.center())
+                    })
+                    .collect();
+                assert!(
+                    !inside.is_empty(),
+                    "总览页 {tag} 编辑框「{}」未采集到文本",
+                    editor.label
+                );
+                let max_right = inside
+                    .iter()
+                    .map(|text| text.rect.right())
+                    .fold(0.0_f32, f32::max);
+                let gap = editor.rect.right() - max_right;
+                assert!(
+                    max_right <= editor.rect.right() + 0.75,
+                    "总览页 {tag} 编辑框「{}」文字越过框右缘：{max_right:.1} > {:.1}",
+                    editor.label,
+                    editor.rect.right()
+                );
+                assert!(
+                    gap >= required_padding - 1.0,
+                    "总览页 {tag} 编辑框「{}」文字右距仅 {gap:.2}，应保留约 {required_padding}px 框内边距（{max_right:.1} / {:.1}）",
+                    editor.label,
+                    editor.rect.right()
+                );
+            }
+        }
+    }
+
+    fn audit_version_entry(
+        folder: &str,
+        group: ffmpegfreeui_rs_platform::ffmpeg_versions::VersionGroup,
+    ) -> ffmpegfreeui_rs_platform::ffmpeg_versions::FfmpegVersionEntry {
+        use ffmpegfreeui_rs_core::ffmpeg::FfmpegComponent;
+        ffmpegfreeui_rs_platform::ffmpeg_versions::FfmpegVersionEntry {
+            folder: folder.to_owned(),
+            group,
+            version: Some("9.0.0".to_owned()),
+            components: vec![FfmpegComponent::Ffmpeg, FfmpegComponent::Ffprobe],
+            shared: false,
+            available: true,
+        }
+    }
+
+    fn assert_version_highlight_inside_row(
+        tag: &str,
+        row: egui::Rect,
+        highlight: egui::Rect,
+        body: egui::Rect,
+        theme: &crate::theme::Theme,
+    ) {
+        let side = crate::pages::settings_ffmpeg_versions::VERSION_ROW_HIGHLIGHT_SIDE_INSET;
+        let vertical = crate::pages::settings_ffmpeg_versions::VERSION_ROW_HIGHLIGHT_VERTICAL_INSET;
+        assert!(
+            row.is_positive() && highlight.is_positive(),
+            "{tag}: 行/高亮卡矩形应有效 row={row:?} highlight={highlight:?}"
+        );
+        assert!(
+            highlight.left() >= row.left() + side - 0.75,
+            "{tag}: 高亮卡左缘应相对整行内缩 {side}px：highlight={highlight:?} row={row:?}"
+        );
+        assert!(
+            highlight.right() <= row.right() - side + 0.75,
+            "{tag}: 高亮卡右缘应相对整行内缩 {side}px：highlight={highlight:?} row={row:?}"
+        );
+        assert!(
+            highlight.top() >= row.top() + vertical - 0.75,
+            "{tag}: 高亮卡上缘应相对整行内缩 {vertical}px：highlight={highlight:?} row={row:?}"
+        );
+        assert!(
+            highlight.bottom() <= row.bottom() - vertical + 0.75,
+            "{tag}: 高亮卡下缘应相对整行内缩 {vertical}px：highlight={highlight:?} row={row:?}"
+        );
+        assert!(
+            highlight.left() >= body.left() - 0.75
+                && highlight.right() <= body.right() + 0.75
+                && highlight.top() >= body.top() - 0.75
+                && highlight.bottom() <= body.bottom() + 0.75,
+            "{tag}: 高亮卡不得越出表体视口：highlight={highlight:?} body={body:?}"
+        );
+        let radius = f32::from(theme.table_row_radius);
+        assert!(
+            highlight.width() >= radius * 2.0 && highlight.height() >= radius * 2.0,
+            "{tag}: 高亮卡 {highlight:?} 应能容纳完整圆角 {radius}px（左/右/上下留边后不裁圆角）"
+        );
+        assert!(
+            (highlight.width() - row.width()).abs() >= side,
+            "{tag}: 高亮卡应比整行窄（左右留边）：row={row:?} highlight={highlight:?}"
+        );
+    }
+
+    /// FFmpeg 版本管理表格选中/hover 高亮卡：左/右/上下留边、圆角完整、不越出列表壳表体。
+    #[test]
+    fn audited_version_table_highlight_stays_inside_row_and_viewport() {
+        use crate::state::SettingsPage;
+        let theme = crate::theme::Theme::dark();
+        let session = ProbeSession::new(1.0);
+        let mut state = probe_state("audit-versions");
+        state.page = Page::Settings;
+        state.settings_page = SettingsPage::FfmpegVersions;
+        state.ffmpeg_versions.entries = vec![
+            audit_version_entry(
+                "/opt/current",
+                ffmpegfreeui_rs_platform::ffmpeg_versions::VersionGroup::CurrentDir,
+            ),
+            audit_version_entry(
+                "/opt/custom",
+                ffmpegfreeui_rs_platform::ffmpeg_versions::VersionGroup::Custom,
+            ),
+        ];
+        let (width, height) = (1280.0, 800.0);
+        state.ffmpeg_versions.selected = Some("/opt/current".to_owned());
+        let selected = session.render_audited(&mut state, width, height, &[]);
+        let body = find_bounds(&selected, "version_table_body", "版本表表体").rect;
+        let row = find_bounds(&selected, "version_row", "/opt/current").rect;
+        let highlight = find_bounds(&selected, "version_row_highlight", "/opt/current").rect;
+        assert_version_highlight_inside_row("selected", row, highlight, body, &theme);
+        assert!(
+            selected.rects.iter().any(|rect| {
+                rect.fill == theme.list_surface_row_selected
+                    && rect.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && (rect.rect.center() - highlight.center()).length() <= 0.5
+            }),
+            "选中行应实际绘制内缩圆角高亮卡（fill/radius 与登记边界一致）：{highlight:?}"
+        );
+
+        // hover：指针移到同一行中心，使用同一内缩口径绘制 hover 高亮卡。
+        state.ffmpeg_versions.selected = None;
+        let pointer = row.center();
+        let hovered = session.render_audited(
+            &mut state,
+            width,
+            height,
+            &[egui::Event::PointerMoved(pointer)],
+        );
+        let hover_row = find_bounds(&hovered, "version_row", "/opt/current").rect;
+        let hover_highlight = find_bounds(&hovered, "version_row_highlight", "/opt/current").rect;
+        let hover_body = find_bounds(&hovered, "version_table_body", "版本表表体").rect;
+        assert_version_highlight_inside_row(
+            "hover",
+            hover_row,
+            hover_highlight,
+            hover_body,
+            &theme,
+        );
+        assert!(
+            hovered.rects.iter().any(|rect| {
+                rect.fill == theme.list_surface_row_hover
+                    && rect.corner_radius == egui::CornerRadius::same(theme.table_row_radius)
+                    && (rect.rect.center() - hover_highlight.center()).length() <= 0.5
+            }),
+            "hover 行应实际绘制内缩圆角高亮卡：{hover_highlight:?}"
+        );
+    }
+
     /// 表格内容不记录（任务要求：避免表格/横向滚动列表误报）。
     #[test]
     fn table_cell_controls_are_not_recorded() {
@@ -1185,5 +1586,137 @@ mod tests {
                 .all(|record| !record.label.contains("表内按钮")),
             "表格行内控件不应被记录（会与横向滚动混淆）：{records:?}"
         );
+    }
+
+    /// 文件选择器「修改时间」末列右侧内边距回归（由 `layout-regression.sh` 覆盖）。
+    ///
+    /// 选中行高亮卡右缘与末列单元格内容右缘重合；表头与数据行右对齐文字必须在右侧
+    /// 保留共享 `DYN_TABLE_CELL_PADDING_RIGHT`（8px），不能贴住高亮圆角卡右缘。
+    /// 覆盖深/浅主题 × 窄（760）/宽（1000）窗口宽度 × 短/长文件名；断言使用字面量
+    /// 8px（不引用新常量，常量被改成 0 时本测试必须失败）。
+    #[test]
+    fn file_picker_last_column_keeps_right_padding_in_both_themes_and_widths() {
+        use crate::file_picker::{FilePicker, FilePickerMode, SelectModifiers};
+        use crate::theme::Theme;
+
+        const REQUIRED_PADDING: f32 = 8.0;
+        const TOLERANCE: f32 = 0.75;
+        const SHORT_NAME: &str = "a.mkv";
+        const LONG_NAME: &str = "a_very_long_file_name_that_keeps_going_and_going_so_the_name_column_truncates_gracefully.mkv";
+
+        struct TempTree {
+            root: std::path::PathBuf,
+        }
+
+        impl TempTree {
+            fn new(tag: &str) -> Self {
+                let root = std::env::temp_dir().join(format!(
+                    "ffmpegfreeui-rs-layout-probe-file-picker-{}-{tag}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).expect("创建文件选择器布局测试目录");
+                Self { root }
+            }
+
+            fn file(&self, name: &str) {
+                std::fs::write(self.root.join(name), b"x").expect("写入测试文件");
+            }
+        }
+
+        impl Drop for TempTree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        for (tag, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let tree = TempTree::new(tag);
+            tree.file(SHORT_NAME);
+            tree.file(LONG_NAME);
+            for &(width, height) in &[(760.0_f32, 760.0_f32), (1000.0, 760.0)] {
+                let ctx = egui::Context::default();
+                let mut applied = theme;
+                applied.animations = false;
+                applied.apply(&ctx, 1.0);
+                let mut picker = FilePicker::new(FilePickerMode::OpenFiles, tree.root.clone());
+                for name in [SHORT_NAME, LONG_NAME] {
+                    let index = picker
+                        .entries()
+                        .iter()
+                        .position(|entry| entry.name == name)
+                        .unwrap_or_else(|| panic!("{tag}: 文件列表应包含 {name}"));
+                    picker.select(index, SelectModifiers::NONE);
+                    let mut render = || {
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, height),
+                            )),
+                            ..egui::RawInput::default()
+                        };
+                        let mut output = ctx.run_ui(input, |ui| {
+                            let _ = picker.show(ui.ctx(), &theme);
+                        });
+                        output.textures_delta.clear();
+                        collect_shapes(&output)
+                    };
+                    for _ in 0..5 {
+                        let _ = render();
+                    }
+                    let (texts, rects) = render();
+                    let cards: Vec<_> = rects
+                        .iter()
+                        .filter(|shape| {
+                            shape.fill == theme.list_surface_row_selected
+                                && shape.corner_radius
+                                    == egui::CornerRadius::same(theme.table_row_radius)
+                                && shape.rect.width() > 200.0
+                        })
+                        .map(|shape| shape.rect)
+                        .collect();
+                    assert_eq!(
+                        cards.len(),
+                        1,
+                        "{tag} {width:.0}px {name}: 应只有一张选中行高亮卡：{cards:?}"
+                    );
+                    let card = cards[0];
+                    let time_text = texts
+                        .iter()
+                        .filter(|text| {
+                            !text.text.trim().is_empty() && card.contains(text.rect.center())
+                        })
+                        .max_by(|a, b| a.rect.right().total_cmp(&b.rect.right()))
+                        .unwrap_or_else(|| panic!("{tag} {width:.0}px {name}: 选中行内应有文字"));
+                    let text_padding = card.right() - time_text.rect.right();
+                    assert!(
+                        time_text.rect.right() <= card.right() + TOLERANCE,
+                        "{tag} {width:.0}px {name}: 行内文字不得越过高亮卡右缘：text={:?} card={card:?}",
+                        time_text.rect
+                    );
+                    assert!(
+                        text_padding >= REQUIRED_PADDING - TOLERANCE,
+                        "{tag} {width:.0}px {name}: 末列文字右缘距高亮卡右缘仅 {text_padding:.2}px（应 ≥ {REQUIRED_PADDING}px）：text={:?} card={card:?}",
+                        time_text.rect
+                    );
+                    let header = texts
+                        .iter()
+                        .find(|text| text.text == "修改时间")
+                        .unwrap_or_else(|| panic!("{tag} {width:.0}px: 应渲染「修改时间」表头"));
+                    let header_padding = card.right() - header.rect.right();
+                    assert!(
+                        header_padding >= REQUIRED_PADDING - TOLERANCE,
+                        "{tag} {width:.0}px: 「修改时间」表头右缘距高亮卡右缘仅 {header_padding:.2}px（应 ≥ {REQUIRED_PADDING}px）：header={:?} card={card:?}",
+                        header.rect
+                    );
+                    assert!(
+                        (header.rect.right() - time_text.rect.right()).abs() <= TOLERANCE,
+                        "{tag} {width:.0}px {name}: 表头与数据末列右缘应对齐：header={:?} text={:?}",
+                        header.rect,
+                        time_text.rect
+                    );
+                }
+            }
+        }
     }
 }

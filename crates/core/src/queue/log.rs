@@ -3,7 +3,7 @@
 //! 复刻 3FUI `编码任务_v6` 的日志子系统（`功能/编码任务_v6.vb`：追加日志 / 清空日志 /
 //! 裁剪日志缓存 / 筛选日志条目）与 `FFmpeg输出语法高亮器_v6.vb` 的着色 token 规则。
 //!
-//! 关键语义（§5）：
+//! 关键语义：
 //! - 进度日志 1000ms 节流，错误日志不节流；
 //! - 错误判定委托 `queue::diagnostics` 规则分类器（无状态入口 [`is_error_output`]）；
 //! - 引擎进程输出经 [`LogBuffer::append_process`] 写入权威诊断结论，不再被日志层二次猜测；
@@ -18,9 +18,9 @@
 //! （关闭 / 100 / 200 / 300，默认关闭）；未调用 [`LogBuffer::set_progress_limit`] 时
 //! 保持旧的「仅总软上限」行为，兼容既有调用方与测试。
 
+use crate::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::VecDeque;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -910,7 +910,7 @@ static FORMAT_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::time::Duration;
 
     /// 3FUI `编码任务_v6.vb:324` 用 `DateTime.Now`（本地时间），不能按 UTC 显示。
     #[test]

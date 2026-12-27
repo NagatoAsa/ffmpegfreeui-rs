@@ -1,0 +1,17 @@
+{
+  "name": "ffmpegfreeui-rs-webui-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser end-to-end tests for the ffmpegfreeui-rs WebUI (test-only, not used by builds)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node run.js",
+    "test:self": "node self-test.js"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

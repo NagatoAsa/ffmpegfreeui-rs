@@ -216,12 +216,20 @@ fn legacy_path_symbols_removed() {
     }
     for (name, src) in [
         (
-            "queue_wiring",
-            include_str!("../../app/src/queue_wiring.rs"),
+            "service queue_wiring",
+            include_str!("../../service/src/queue/wiring.rs"),
         ),
         (
-            "queue_bridge",
-            include_str!("../../app/src/queue_bridge.rs"),
+            "service runtime",
+            include_str!("../../service/src/runtime.rs"),
+        ),
+        (
+            "ui_queue_bridge",
+            include_str!("../../app/src/ui_queue_bridge.rs"),
+        ),
+        (
+            "service queue_bridge",
+            include_str!("../../service/src/queue/bridge.rs"),
         ),
     ] {
         assert!(

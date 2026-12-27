@@ -56,7 +56,7 @@ pub fn show(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>)
         .inner_margin(if edge_to_edge_tabs {
             egui::Margin::ZERO
         } else {
-            egui::Margin::same(20)
+            egui::Margin::same(theme.page_padding as i8)
         })
         .show(ui, |ui| {
             render_param_page(state, ui, cmd_tx);
@@ -429,7 +429,10 @@ pub fn copy_line(ui: &mut egui::Ui, state: &mut AppState, label: &str, text: &st
         let copy = widgets::secondary_button(ui, "复制");
         if copy.clicked() {
             ui.ctx().copy_text(text.to_owned());
-            state.info_at(copy.rect, format!("已复制{label}到剪贴板"));
+            state.info_at(
+                copy.rect,
+                crate::components::notice::copied_to_clipboard(label),
+            );
         }
         ui.label(
             egui::RichText::new(format!("复制{label}"))
@@ -552,7 +555,7 @@ mod tests {
     /// 参数面板路由/二级导航：与 3FUI `Form_v6_参数面板.ModernTabListControl1.Items`
     /// 的 20 项（15 页 + 5 分隔符）顺序完全一致；15 个 ParamPage 全部可达且只出现一次。
     ///
-    /// 依据：inventory-3fui.json `Form_v6_参数面板` items(6.5.2)与 6.6.8 §5.0
+    /// 依据：inventory-3fui.json `Form_v6_参数面板` items(6.5.2)与 6.6.8
     /// 「参数面板框架（标签页顺序）」一致（6.6.8 未改标签顺序）。
     #[test]
     fn param_nav_matches_3fui_tab_list_order() {
@@ -725,6 +728,52 @@ mod tests {
             "禁用已选框（带文字）同样应压暗：{:?} vs {:?}",
             disabled_text,
             enabled_text
+        );
+    }
+
+    /// 参数总览/命令行预览在浏览器端也只调用 core 同一函数（无网络、无本机状态），
+    /// 与桌面显示逐字一致；高亮片段也来自 core。
+    #[test]
+    fn overview_and_command_preview_match_core_on_wasm() {
+        use ffmpegfreeui_rs_core::preset::overview::{
+            render_command_template, render_overview_document,
+        };
+
+        let mut preset = PresetV6::default();
+        preset.output_container = "mkv".to_owned();
+        preset.video_encoder_codec = "libx264".to_owned();
+        preset.video_quality_value = "23".to_owned();
+        preset.clip_method = ffmpegfreeui_rs_core::preset::EditMethod::CutBothEnds;
+        preset.clip_start = "10".to_owned();
+        preset.clip_end = "20".to_owned();
+
+        let document = render_overview_document(&preset, true);
+        assert_eq!(
+            preset_overview_lines(&preset),
+            document.lines,
+            "总览行必须与 core render_overview_document 完全一致"
+        );
+        assert!(!document.lines.is_empty(), "样例预设应生成总览行");
+
+        let expected_command =
+            render_command_template(&preset, "<输入文件>", "<输出文件>", "<媒体总时长>");
+        let command = preset_command_preview(&preset);
+        assert_eq!(
+            command, expected_command,
+            "命令行模板必须与 core render_command_template 完全一致"
+        );
+        assert!(command.contains("<输入文件>") && command.contains("<输出文件>"));
+        assert!(!command.is_empty(), "样例预设应生成命令行模板");
+
+        // 高亮只消费 core `highlight_spans` 的片段（本地计算、无网络）。
+        let spans = ffmpegfreeui_rs_core::queue::log::highlight_spans(&command);
+        assert!(
+            spans.iter().all(|span| {
+                span.start + span.len <= command.len()
+                    && command.is_char_boundary(span.start)
+                    && command.is_char_boundary(span.start + span.len)
+            }),
+            "core 高亮片段必须落在命令行文本边界内"
         );
     }
 }

@@ -35,31 +35,19 @@ use ffmpegfreeui_rs_platform::player::{
 };
 
 use crate::events::UiCommand;
+use crate::file_picker::{FilePicker, FilePickerAction, FilePickerMode};
+use crate::native_picker;
 use crate::state::AppState;
 use crate::theme::{self, Theme};
 use crate::widgets;
 
-/// 3FUI 工具行/视频区的结构语义；页面本身横向填满 CentralPanel 可用宽度，不再限宽 849。
-/// 工具行按钮宽 80（3FUI `MB_打开`/`MB_关闭` Size 80×32）。
-const TOOLBAR_BUTTON_WIDTH: f32 = 80.0;
-/// 工具行按钮间距 10(3FUI `JustEmptyControl` Width 10)。
-const TOOLBAR_BUTTON_GAP: f32 = 10.0;
-/// 工具行底部留白 10（3FUI `Panel2.Padding = (0,0,0,10)`；行高合计 42）。
-const TOOLBAR_BOTTOM_PAD: f32 = 10.0;
-/// 进度条高度 32（与按钮同高，3FUI `ExcellentProgressBar1` Height 32）。
-const PROGRESS_HEIGHT: f32 = 32.0;
-/// 视频区黑底（播放画面周边统一黑底，不随深浅主题变化）。
-const VIDEO_BG: egui::Color32 = egui::Color32::BLACK;
-/// 空状态标题颜色（黑底上的浅灰，深浅主题都清晰）。
-const EMPTY_TITLE_COLOR: egui::Color32 = egui::Color32::from_rgb(232, 232, 232);
-/// 空状态提示颜色。
-const EMPTY_HINT_COLOR: egui::Color32 = egui::Color32::from_rgb(154, 154, 154);
-/// 空状态文案（本实现自有措辞；不照抄上游的「Windows 11 绑定窗口」说明）。
-const EMPTY_TITLE: &str = "未打开视频";
-const EMPTY_HINT: &str = "点击「打开」选择媒体文件，或把文件拖到这里";
-/// 已开始播放但首帧未到时的提示。
-const LOADING_TITLE: &str = "正在加载画面…";
-const LOADING_HINT: &str = "首帧解码完成后会显示在这里";
+// 3FUI 工具行/视频区的结构语义；页面本身横向填满 CentralPanel 可用宽度，不再限宽 849。
+// 布局/视觉 token 与 Web 播放器页共用 `super::player_shared`。
+use super::player_shared::{
+    BAR_HEIGHT, CLOSE_BUTTON_TEXT, EMPTY_HINT, EMPTY_HINT_COLOR, EMPTY_TITLE, EMPTY_TITLE_COLOR,
+    LOADING_HINT, LOADING_TITLE, OPEN_BUTTON_TEXT, PLAY_ENDED_TEXT, TOOLBAR_BOTTOM_PAD,
+    TOOLBAR_BUTTON_GAP, TOOLBAR_BUTTON_WIDTH, VIDEO_BG, play_error_message,
+};
 /// 播放中的重绘间隔（约 60fps；帧到达时纹理立即更新）。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 /// 离开本页后多久未再渲染就自动停止播放（看门狗轮询间隔见 [`WATCHDOG_TICK`]）。
@@ -92,6 +80,8 @@ struct PlayerPageState {
     playback_start: f64,
     /// 拖动进度条时的预览位置（绝对秒；释放后从该位置重启解码）。
     seek_preview: Option<f64>,
+    /// 无头/容器/强制自研模式下的内置文件选择器（桌面默认仍用系统原生对话框）。
+    picker: Option<FilePicker>,
 }
 
 impl Default for PlayerPageState {
@@ -102,6 +92,7 @@ impl Default for PlayerPageState {
             status: None,
             playback_start: 0.0,
             seek_preview: None,
+            picker: None,
         }
     }
 }
@@ -191,7 +182,7 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
         }
         page.seek_preview = None;
         if end.success {
-            state.info("播放结束");
+            state.info(PLAY_ENDED_TEXT);
         } else {
             let status = page.status.clone().unwrap_or_default();
             let detail = status
@@ -234,11 +225,11 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
 
     // ---- 顶部工具行（42 高）：打开 / 关闭 / 占满剩余宽度的进度条 ----
     ui.horizontal(|ui| {
-        if widgets::toolbar_button(ui, "打开", TOOLBAR_BUTTON_WIDTH).clicked() {
+        if widgets::toolbar_button(ui, OPEN_BUTTON_TEXT, TOOLBAR_BUTTON_WIDTH).clicked() {
             open_clicked = true;
         }
         ui.add_space(TOOLBAR_BUTTON_GAP);
-        if widgets::toolbar_button(ui, "关闭", TOOLBAR_BUTTON_WIDTH).clicked() {
+        if widgets::toolbar_button(ui, CLOSE_BUTTON_TEXT, TOOLBAR_BUTTON_WIDTH).clicked() {
             close_clicked = true;
         }
         ui.add_space(TOOLBAR_BUTTON_GAP);
@@ -261,11 +252,27 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     // ---- 视频区：占满工具行以下的全部可用空间 ----
     video_area(ui, &theme, page.texture.as_ref(), running, content_width);
 
-    // 3) 响应操作：拖放优先，其次是按钮与进度条。
+    // 内置文件选择器（仅在强制自研策略下打开；桌面默认仍走系统原生对话框）。
+    let mut picked_internal: Option<PathBuf> = None;
+    if let Some(mut picker) = page.picker.take() {
+        match picker.show(ui.ctx(), &theme) {
+            FilePickerAction::Open => page.picker = Some(picker),
+            FilePickerAction::Cancelled => {}
+            FilePickerAction::Confirmed(outcome) => {
+                picked_internal = outcome.paths.into_iter().next();
+            }
+        }
+    }
+
+    // 3) 响应操作：拖放优先，其次是内置选择器结果、按钮与进度条。
     if let Some(path) = dropped_path {
         open_playback(state, page, &path);
+    } else if let Some(path) = picked_internal {
+        open_playback(state, page, &path);
     } else if open_clicked {
-        if let Some(path) = pick_media_file() {
+        if !native_picker::system_picker_available() {
+            open_internal_media_picker(state, page);
+        } else if let Some(path) = native_picker::pick_file("选择媒体文件", &[]) {
             open_playback(state, page, &path);
         }
     } else if close_clicked {
@@ -298,16 +305,22 @@ fn progress_bar_width(content_width: f32) -> f32 {
     (content_width - 2.0 * TOOLBAR_BUTTON_WIDTH - 2.0 * TOOLBAR_BUTTON_GAP).max(1.0)
 }
 
-/// 系统文件对话框选择单个媒体文件（用户取消返回 `None`）。
-fn pick_media_file() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("选择媒体文件").pick_file()
+/// 无头/容器/强制自研模式：打开内置文件选择器选择单个媒体文件。
+fn open_internal_media_picker(state: &AppState, page: &mut PlayerPageState) {
+    if page.picker.is_some() {
+        return;
+    }
+    page.picker = Some(
+        FilePicker::new(FilePickerMode::OpenFiles, FilePicker::default_start_dir())
+            .with_data_dir(state.data.root.clone()),
+    );
 }
 
 /// 选择媒体文件后立即开始播放。
 fn open_playback(state: &mut AppState, page: &mut PlayerPageState, media: &Path) {
     match start_playback(state, page, media, None) {
         Ok(()) => state.info(format!("正在播放：{}", media_name(media))),
-        Err(message) => state.error(format!("无法播放 {}：{message}", media_name(media))),
+        Err(message) => state.error(play_error_message(&media_name(media), &message)),
     }
 }
 
@@ -567,10 +580,8 @@ fn seek_bar(
     active: bool,
 ) -> SeekAction {
     let width = width.max(1.0);
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, PROGRESS_HEIGHT),
-        egui::Sense::click_and_drag(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, BAR_HEIGHT), egui::Sense::click_and_drag());
     let known_total = total.is_finite() && total > 0.0;
     let shown = preview.unwrap_or(position);
     let ratio = if known_total {
@@ -772,6 +783,22 @@ mod tests {
             Some(crate::state::FeaturePathsTable::from_resolver(|_feature| {
                 paths.clone()
             }));
+    }
+
+    #[test]
+    fn internal_media_picker_opens_builtin_picker() {
+        let state = test_state("internal-picker");
+        let mut page = PlayerPageState::default();
+        open_internal_media_picker(&state, &mut page);
+        let picker = page.picker.as_ref().expect("应打开内置文件选择器");
+        assert!(!picker.is_save_mode());
+        // 已打开时不重复创建。
+        let folder_before = picker.current_dir().to_path_buf();
+        open_internal_media_picker(&state, &mut page);
+        assert_eq!(
+            page.picker.as_ref().expect("仍打开").current_dir(),
+            folder_before
+        );
     }
 
     #[test]

@@ -3783,12 +3783,25 @@ fn legacy_persistence_api_removed() {
             include_str!("../src/queue/engine.rs"),
         ),
         (
-            "app queue_wiring.rs",
-            include_str!("../../app/src/queue_wiring.rs"),
+            "service queue/wiring.rs",
+            include_str!("../../service/src/queue/wiring.rs"),
         ),
         (
-            "app queue_bridge.rs",
-            include_str!("../../app/src/queue_bridge.rs"),
+            "service queue/command.rs",
+            include_str!("../../service/src/queue/command.rs"),
+        ),
+        (
+            "service runtime.rs",
+            include_str!("../../service/src/runtime.rs"),
+        ),
+        ("app startup.rs", include_str!("../../app/src/startup.rs")),
+        (
+            "app ui_queue_bridge.rs",
+            include_str!("../../app/src/ui_queue_bridge.rs"),
+        ),
+        (
+            "service queue/bridge.rs",
+            include_str!("../../service/src/queue/bridge.rs"),
         ),
         ("app main.rs", include_str!("../../app/src/main.rs")),
         (

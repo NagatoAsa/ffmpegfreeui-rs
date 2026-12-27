@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ffmpegfreeui-rs WebUI</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #181818; }
+    canvas { display: block; width: 100%; height: 100%; outline: none; }
+    #boot-error {
+      position: fixed; inset: 16px; z-index: 10; overflow: auto; margin: 0; padding: 16px;
+      border: 1px solid #a33; border-radius: 8px; background: #2a1414; color: #ffd7d7;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap;
+    }
+    #noscript-error {
+      position: fixed; inset: 16px; z-index: 11; margin: 0; padding: 16px;
+      border: 1px solid #a33; border-radius: 8px; background: #2a1414; color: #ffd7d7;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap;
+    }
+    #boot-status {
+      position: fixed; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center;
+      color: #d6d6d6; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      pointer-events: none;
+    }
+    #boot-status[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="the_canvas_id"></canvas>
+  <pre id="boot-error" role="alert" aria-live="assertive" hidden></pre>
+  <div id="boot-status" role="status" aria-live="polite">正在加载 WebUI…</div>
+  <noscript><pre id="noscript-error">WebUI 需要启用 JavaScript 与 WebAssembly（WebGL2）才能运行。</pre></noscript>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>
