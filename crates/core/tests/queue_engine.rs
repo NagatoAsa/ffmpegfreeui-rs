@@ -562,6 +562,20 @@ fn assert_empty_checkpoint(path: &std::path::Path) {
     );
 }
 
+/// 主备文件当前均可读且字节完全一致。
+///
+/// Writer 先原子替换主文件、再原子替换备份；只等待主文件就绪时，备份可能仍是旧内容。
+/// 需要在等待后断言主备一致的测试应把本谓词一并纳入等待条件，避免负载下读到旧备份。
+fn main_backup_bytes_match(path: &std::path::Path) -> bool {
+    let Ok(main) = std::fs::read(path) else {
+        return false;
+    };
+    matches!(
+        std::fs::read(queue_backup_path(path)),
+        Ok(backup) if backup == main
+    )
+}
+
 /// 按输入文件映射阶段计划（同一队列中不同任务运行不同脚本）。
 struct ByInputPlanner {
     stages: HashMap<PathBuf, Vec<GeneratedStage>>,
@@ -2835,7 +2849,7 @@ fn empty_queue_save_writes_empty_checkpoint_and_keeps_files() {
             matches!(
                 load_journal(&path),
                 JournalLoad::Loaded(ref loaded) if loaded.file.tasks.is_empty()
-            )
+            ) && main_backup_bytes_match(&path)
         }),
         "移除最后一个任务后应写空检查点"
     );
@@ -3225,9 +3239,9 @@ fn legacy_files_are_overwritten_by_first_v3_save() {
                 JournalLoad::Loaded(ref loaded)
                     if loaded.file.tasks.len() == 1
                         && loaded.file.tasks[0].name == "覆盖旧格式任务"
-            )
+            ) && main_backup_bytes_match(&path)
         }),
-        "首次 v3 保存应覆盖旧主文件"
+        "首次 v3 保存应覆盖旧主文件与旧备份"
     );
     let main_bytes = std::fs::read(&path).expect("读主文件");
     let backup_bytes = std::fs::read(&backup).expect("读备份");
@@ -3506,7 +3520,7 @@ fn startup_corrupt_v3_main_recovers_from_backup_and_rebuilds_without_dialog() {
                 load_journal(&path),
                 JournalLoad::Loaded(ref loaded)
                     if !loaded.needs_repair && loaded.file.tasks.len() == 1
-            )
+            ) && main_backup_bytes_match(&path)
         }),
         "从备份恢复后应自动重建主备（修复）"
     );
@@ -3566,6 +3580,7 @@ fn startup_repairs_truncated_main_tail_and_missing_backup() {
                 .expect("读主文件")
                 .windows(b"partial-tail".len())
                 .any(|window| window == b"partial-tail")
+                && main_backup_bytes_match(&path)
         }),
         "尾截断恢复后应重建检查点并清除未提交尾行"
     );
@@ -3601,7 +3616,7 @@ fn startup_repairs_truncated_main_tail_and_missing_backup() {
                 load_journal(&path),
                 JournalLoad::Loaded(ref loaded)
                     if !loaded.needs_repair && loaded.file.tasks.len() == 1
-            ) && queue_backup_path(&path).is_file()
+            ) && main_backup_bytes_match(&path)
         }),
         "备份缺失属于需修复，应重建主备"
     );
@@ -4579,7 +4594,7 @@ fn self_recovery_reenable_rebuilds_checkpoint() {
                         && loaded.file.tasks[0].name == "任务A（禁用期间改名）"
                         && loaded.file.tasks[1].name == "任务B"
                         && loaded.file.tasks[2].name == "任务C（禁用期间加入）"
-            )
+            ) && main_backup_bytes_match(&path)
         }),
         "重新启用应 0ms 从当前内存队列重建完整检查点"
     );
@@ -4635,7 +4650,9 @@ fn self_recovery_reenable_rebuilds_checkpoint() {
         matches!(event, QueueEvent::SelfRecoveryApplied { enabled: true, .. })
     });
     assert!(
-        wait_until(Duration::from_secs(5), || path.is_file()),
+        wait_until(Duration::from_secs(5), || {
+            path.is_file() && main_backup_bytes_match(&path)
+        }),
         "空队列重新启用也应写空检查点"
     );
     assert_empty_checkpoint(&path);

@@ -200,7 +200,9 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
+          # 独立 desktop- 前缀：release job 用 pattern desktop-* 只取桌面构建产物，
+          # 不下载 digest-amd64/digest-arm64 与 *.dockerbuild 等其它 workflow artifact。
+          name: desktop-${{ matrix.name }}
           path: dist-release/*
           if-no-files-found: error
           retention-days: 7
@@ -212,9 +214,10 @@ jobs:
       - build
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
+      - name: Download desktop build artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: desktop-*
           path: release
           merge-multiple: true
 
