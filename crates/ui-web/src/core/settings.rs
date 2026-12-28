@@ -7,9 +7,11 @@
 //!   `/queue/recovery`) and Web-effective behavior fields are submitted with a
 //!   whitelist-only diff + `If-Match` revision;
 //! - desktop-only behavior fields (`play_finished_sound`,
-//!   `system_state_while_running`, `reset_panel_on_return`,
-//!   `open_standalone_panel_in_preset_manager`) are read-only on the Web and
-//!   never submitted;
+//!   `system_state_while_running`) are read-only on the Web and never
+//!   submitted; removed dead behavior settings are not part of the model;
+//! - the Web has no "delete to recycle bin" option: a legacy
+//!   `failed_output_delete = recycle_bin` (0) is treated as `permanently` (1)
+//!   on load/display/save and a PATCH never submits 0;
 //! - `409` reports the server's current revision and triggers a `GET /settings`
 //!   reload (the local baseline/revision follow the reload; unsaved edits are
 //!   not auto-submitted); `422` maps the field + Chinese message;
@@ -54,12 +56,8 @@ pub const QUEUE_PATCH_FIELDS: [&str; 8] = [
 pub const WEB_BEHAVIOR_PATCH_FIELDS: [&str; 2] = ["failed_output_delete", "task_name_obfuscation"];
 
 /// Desktop-only behavior fields: read-only on the Web, never submitted.
-pub const DESKTOP_ONLY_BEHAVIOR_FIELDS: [&str; 4] = [
-    "play_finished_sound",
-    "system_state_while_running",
-    "reset_panel_on_return",
-    "open_standalone_panel_in_preset_manager",
-];
+pub const DESKTOP_ONLY_BEHAVIOR_FIELDS: [&str; 2] =
+    ["play_finished_sound", "system_state_while_running"];
 
 /// Parsed `GET/PATCH /settings` response (`{settings, revision}`).
 #[derive(Debug, Clone, PartialEq)]
@@ -102,9 +100,17 @@ pub fn parse_settings_response(text: &str) -> Result<SettingsSnapshot, String> {
         return Err("设置响应缺少 revision".to_owned());
     }
     Ok(SettingsSnapshot {
-        settings: dto.settings,
+        settings: web_effective_settings(dto.settings),
         revision: dto.revision,
     })
+}
+
+/// Project server settings to Web-effective semantics: the Web has no
+/// recycle-bin option, so a legacy `recycle_bin` failed-output value is
+/// displayed/handled as `permanently` (does not touch the stored JSON).
+fn web_effective_settings(mut settings: Settings) -> Settings {
+    settings.behavior.failed_output_delete = settings.behavior.failed_output_delete.web_effective();
+    settings
 }
 
 /// Parse a `GET/PUT /queue/recovery` body; missing revision is rejected.
@@ -313,10 +319,14 @@ pub fn diff_patch(baseline: &Settings, next: &Settings) -> Option<Value> {
     }
 
     let mut behavior = Map::new();
-    if baseline.behavior.failed_output_delete != next.behavior.failed_output_delete {
+    // Compare Web-effective values: legacy `recycle_bin` and `permanently`
+    // are the same setting on the Web (never submit 0).
+    let baseline_delete = baseline.behavior.failed_output_delete.web_effective();
+    let next_delete = next.behavior.failed_output_delete.web_effective();
+    if baseline_delete != next_delete {
         behavior.insert(
             "failed_output_delete".to_owned(),
-            json!(next.behavior.failed_output_delete.as_i32()),
+            json!(next_delete.as_i32()),
         );
     }
     if baseline.behavior.task_name_obfuscation != next.behavior.task_name_obfuscation {
@@ -386,7 +396,8 @@ impl SettingsCache {
     }
 
     /// Apply a successful `GET /settings` load (initial load or 409 reload).
-    pub fn apply_loaded(&mut self, snapshot: SettingsSnapshot) -> SettingsEvent {
+    pub fn apply_loaded(&mut self, mut snapshot: SettingsSnapshot) -> SettingsEvent {
+        snapshot.settings = web_effective_settings(snapshot.settings);
         self.baseline = Some(snapshot.settings.clone());
         self.revision = Some(snapshot.revision.clone());
         SettingsEvent::Loaded {
@@ -396,7 +407,8 @@ impl SettingsCache {
     }
 
     /// Apply a successful `PATCH /settings` response as the new baseline.
-    pub fn apply_saved(&mut self, snapshot: SettingsSnapshot) -> SettingsEvent {
+    pub fn apply_saved(&mut self, mut snapshot: SettingsSnapshot) -> SettingsEvent {
+        snapshot.settings = web_effective_settings(snapshot.settings);
         self.baseline = Some(snapshot.settings.clone());
         self.revision = Some(snapshot.revision.clone());
         SettingsEvent::Saved {

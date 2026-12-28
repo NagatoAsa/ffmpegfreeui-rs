@@ -75,6 +75,40 @@ pub const BATCH_ADD_ENGINE_UNAVAILABLE_TIP: &str = "队列暂不可用：操作�
 pub const FFMPEG_NO_BINARY_MESSAGE: &str =
     "未配置或未检测到 FFmpeg：请在容器内挂载 FFmpeg 目录（如 /opt/ffmpeg）并在本页添加、扫描并分配";
 
+/// FFmpeg 组件权限错误（Permission denied / 组件不可执行）的可操作提示。
+pub const FFMPEG_CHMOD_HINT: &str = "组件可能缺少执行权限：请在宿主机对 ffmpeg/ffprobe/ffplay 执行 `chmod +x`\
+     （例如 `chmod +x /path/to/ffmpeg /path/to/ffprobe /path/to/ffplay`）。";
+
+/// 判断一条 FFmpeg 相关错误是否为权限/不可执行错误；是则返回 [`FFMPEG_CHMOD_HINT`]。
+///
+/// 仅当消息同时提到 ffmpeg/ffprobe/ffplay 组件与权限/不可执行语义时命中，
+/// 避免把输出目录/设置文件等无关的 Permission denied 误报为组件权限问题。
+/// 已包含 `chmod +x` 的消息不重复追加（幂等）。
+#[must_use]
+pub fn ffmpeg_permission_error_hint(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    let mentions_component =
+        lower.contains("ffmpeg") || lower.contains("ffprobe") || lower.contains("ffplay");
+    let permission = lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || message.contains("不可执行")
+        || message.contains("没有执行权限")
+        || message.contains("缺少执行权限");
+    (mentions_component && permission && !message.contains("chmod +x")).then_some(FFMPEG_CHMOD_HINT)
+}
+
+/// 为 FFmpeg 权限/不可执行错误追加 `chmod +x` 提示，**保留原错误信息**（作为前缀）。
+///
+/// 非此类错误原样返回；已带提示的消息幂等返回，不重复追加。
+#[must_use]
+pub fn with_ffmpeg_permission_hint(message: impl Into<String>) -> String {
+    let message = message.into();
+    match ffmpeg_permission_error_hint(&message) {
+        Some(hint) => format!("{message}\n{hint}"),
+        None => message,
+    }
+}
+
 /// `FfmpegEvent` 应用结果（Web 壳据此刷新设置/队列/能力）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FfmpegEventOutcome {
@@ -266,6 +300,12 @@ impl Page {
             "widgets-demo" | "widgets" => Some(Page::WidgetsDemo),
             _ => None,
         }
+    }
+
+    /// 浏览器 WebUI 是否提供该主页面（调试播放器仅桌面原生可用）。
+    #[must_use]
+    pub fn available_on_web(self) -> bool {
+        !matches!(self, Page::Player)
     }
 }
 
@@ -1305,7 +1345,7 @@ impl AppState {
             return Some("正在探测 FFmpeg 能力，请稍候".to_owned());
         }
         if let Some(error) = &self.capabilities_error {
-            return Some(error.clone());
+            return Some(with_ffmpeg_permission_hint(error.clone()));
         }
         if !self.ffmpeg_available() {
             return Some(FFMPEG_NO_BINARY_MESSAGE.to_owned());
@@ -1342,6 +1382,8 @@ impl AppState {
             }
             FfmpegEvent::ScanFinished { generation, result } => {
                 if let Some(message) = self.ffmpeg_versions.handle_result(generation, result) {
+                    let message = with_ffmpeg_permission_hint(message);
+                    self.ffmpeg_versions.error = Some(message.clone());
                     self.notify(NotificationLevel::Error, message);
                 }
             }
@@ -1356,6 +1398,7 @@ impl AppState {
                         self.capabilities_error = None;
                     }
                     Err(message) => {
+                        let message = with_ffmpeg_permission_hint(message);
                         self.capabilities = None;
                         self.capabilities_error = Some(message.clone());
                         self.notify(NotificationLevel::Error, message);
@@ -1366,7 +1409,7 @@ impl AppState {
                 let text = if message.trim().is_empty() {
                     format!("FFmpeg 操作失败（{op}）")
                 } else {
-                    message
+                    with_ffmpeg_permission_hint(message)
                 };
                 self.notify(NotificationLevel::Error, text);
             }
@@ -1635,10 +1678,21 @@ impl AppState {
         }
     }
 
+    /// Web 壳应用 `?page=` 深链：Web 不提供的页面（调试播放器）静默回退到默认页
+    /// （不导航、不改 `previous_page`、不产生提示）。原生继续使用 [`Self::apply_page_id`]。
+    #[must_use]
+    pub fn apply_web_page_id(&mut self, id: &str) -> bool {
+        let main = id.trim().split('/').next().unwrap_or("");
+        if Page::from_id(main).is_some_and(|page| !page.available_on_web()) {
+            return false;
+        }
+        self.apply_page_id(id)
+    }
+
     /// 推入一条通知（浮动提示，默认 4 秒后消失）。
     pub fn notify(&mut self, level: NotificationLevel, text: impl Into<String>) {
         self.notifications
-            .push_back(Notification::new(level, text.into()));
+            .push_back(Notification::new(level, with_ffmpeg_permission_hint(text)));
         while self.notifications.len() > 8 {
             self.notifications.pop_front();
         }
@@ -1656,8 +1710,9 @@ impl AppState {
         anchor: egui::Rect,
         text: impl Into<String>,
     ) {
-        self.notifications
-            .push_back(Notification::new(level, text.into()).with_anchor(anchor));
+        self.notifications.push_back(
+            Notification::new(level, with_ffmpeg_permission_hint(text)).with_anchor(anchor),
+        );
         while self.notifications.len() > 8 {
             self.notifications.pop_front();
         }
@@ -1684,7 +1739,7 @@ impl AppState {
             return false;
         }
         self.notifications.push_back(
-            Notification::new(level, text.into())
+            Notification::new(level, with_ffmpeg_permission_hint(text))
                 .with_suppress_key(key.to_owned())
                 .with_ttl(DISMISSIBLE_NOTICE_TTL),
         );
@@ -1707,7 +1762,7 @@ impl AppState {
         text: impl Into<String>,
         ttl: Duration,
     ) {
-        let mut notification = Notification::new(level, text);
+        let mut notification = Notification::new(level, with_ffmpeg_permission_hint(text));
         if let Some(rect) = anchor {
             notification = notification.with_anchor(rect);
         }
@@ -1945,7 +2000,7 @@ impl AppState {
     }
 
     /// 展示报错新手引导（已永久/定时免打扰，或已有一条引导未关闭时忽略）；返回是否展示。
-    pub fn show_error_guide(&mut self, guide: ErrorGuide) -> bool {
+    pub fn show_error_guide(&mut self, mut guide: ErrorGuide) -> bool {
         let key = guide.key.trim();
         if key.is_empty() || self.settings.is_notice_silenced(key) {
             return false;
@@ -1954,6 +2009,7 @@ impl AppState {
             // 同类提示去重：并发任务同时失败/探测再次失败不叠加弹窗。
             return false;
         }
+        guide.message = with_ffmpeg_permission_hint(guide.message);
         self.notice_guide = Some(guide);
         true
     }
@@ -2847,6 +2903,30 @@ mod tests {
     }
 
     #[test]
+    fn apply_web_page_id_falls_back_for_player() {
+        let mut state = state();
+        assert_eq!(state.page, Page::Start);
+        // Web 不提供调试播放器：深链静默回退默认页（保持起始页与上一页不变）。
+        assert!(!state.apply_web_page_id("player"));
+        assert_eq!(state.page, Page::Start);
+        assert_eq!(state.previous_page, Page::Start);
+        assert!(!state.apply_web_page_id("PLAYER"));
+        assert!(!state.apply_web_page_id("player/anything"));
+        assert_eq!(state.page, Page::Start);
+        // 其它页面/子页深链在 Web 仍正常。
+        assert!(state.apply_web_page_id("preset-panel/quality"));
+        assert_eq!(state.page, Page::ParameterPanel);
+        assert_eq!(state.param_page, ParamPage::Quality);
+        assert!(state.apply_web_page_id("queue"));
+        assert_eq!(state.page, Page::Queue);
+        // 原生解析保持桌面行为（仍可进入调试播放器）。
+        assert!(state.apply_page_id("player"));
+        assert_eq!(state.page, Page::Player);
+        assert!(state.apply_page_id("queue"));
+        assert!(!state.apply_page_id("bad-page"));
+    }
+
+    #[test]
     fn navigate_records_previous_page() {
         let mut state = state();
         state.navigate(Page::Queue);
@@ -3146,5 +3226,121 @@ mod tests {
 
         clear_runtime_ffmpeg_paths();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffmpeg_permission_errors_get_chmod_hint_and_keep_original_message() {
+        for message in [
+            "探测 FFmpeg 能力失败（/opt/ffmpeg）：无法启动 ffmpeg（/opt/ffmpeg）：Permission denied (os error 13)",
+            "无法启动 ffmpeg（/usr/bin/ffmpeg）：Permission denied (os error 13)",
+            "无法启动 ffprobe（/opt/ffprobe）：Permission denied (os error 13)",
+            "无法运行 FFmpeg 滤镜查询（ffmpeg 不可执行）",
+        ] {
+            let with_hint = with_ffmpeg_permission_hint(message);
+            assert!(
+                with_hint.starts_with(message),
+                "必须保留原错误信息：{with_hint}"
+            );
+            assert!(
+                with_hint.contains("chmod +x"),
+                "应给出 chmod +x 可操作提示：{with_hint}"
+            );
+            for component in ["ffmpeg", "ffprobe", "ffplay"] {
+                assert!(
+                    with_hint.contains(component),
+                    "提示应列出组件 {component}：{with_hint}"
+                );
+            }
+            assert_eq!(
+                with_ffmpeg_permission_hint(with_hint.clone()),
+                with_hint,
+                "已带提示的消息应幂等，不重复追加"
+            );
+        }
+
+        // 非 FFmpeg 组件权限错误或非权限类 FFmpeg 错误不追加 chmod 提示。
+        for message in [
+            "无法读取设置文件 /data/Settings.json：Permission denied (os error 13)",
+            "未找到可执行文件 ffmpeg",
+            "无法启动 ffmpeg（/usr/bin/ffmpeg）：No such file or directory (os error 2)",
+        ] {
+            assert_eq!(
+                with_ffmpeg_permission_hint(message),
+                message,
+                "不相关错误不应追加 chmod 提示"
+            );
+        }
+    }
+
+    #[test]
+    fn web_capability_permission_error_shows_chmod_hint_in_state_and_notification() {
+        let mut state = state();
+        let original = "探测 FFmpeg 能力失败（/opt/ffmpeg）：无法启动 ffmpeg（/opt/ffmpeg）：\
+                        Permission denied (os error 13)";
+        state.apply_ffmpeg_event(FfmpegEvent::Capabilities {
+            generation: 0,
+            result: Err(original.to_owned()),
+        });
+        let error = state.capabilities_error.clone().expect("能力错误应记录");
+        assert!(error.starts_with(original), "原错误信息应保留：{error}");
+        assert!(error.contains("chmod +x"), "应给出 chmod 提示：{error}");
+        for component in ["ffmpeg", "ffprobe", "ffplay"] {
+            assert!(error.contains(component), "应列出组件 {component}：{error}");
+        }
+        assert!(state.capabilities.is_none());
+        assert!(!state.capabilities_probing);
+
+        let notification = state.notifications.back().expect("能力失败应通知");
+        assert_eq!(notification.level, NotificationLevel::Error);
+        assert!(notification.text.contains("Permission denied"));
+        assert!(notification.text.contains("chmod +x"));
+
+        let reason = state
+            .capabilities_disabled_reason()
+            .expect("能力不可用原因");
+        assert!(reason.contains("Permission denied"), "{reason}");
+        assert!(reason.contains("chmod +x"), "{reason}");
+    }
+
+    #[test]
+    fn web_scan_permission_error_shows_chmod_hint_in_error_and_notification() {
+        let mut state = state();
+        assert!(matches!(
+            state.sync_ffmpeg_versions_visibility(true),
+            Some(UiCommand::ScanFfmpegVersions { generation: 1 })
+        ));
+        state.apply_ffmpeg_event(FfmpegEvent::ScanFinished {
+            generation: state.ffmpeg_versions.generation,
+            result: crate::events::FfmpegVersionScanResult::Failed(
+                "Permission denied (os error 13)".to_owned(),
+            ),
+        });
+        let error = state.ffmpeg_versions.error.clone().expect("扫描错误应记录");
+        assert!(
+            error.starts_with("扫描 FFmpeg 版本失败：Permission denied (os error 13)"),
+            "原错误信息应保留：{error}"
+        );
+        assert!(error.contains("chmod +x"), "应给出 chmod 提示：{error}");
+        let notification = state.notifications.back().expect("扫描失败应通知");
+        assert!(notification.text.contains("Permission denied"));
+        assert!(notification.text.contains("chmod +x"));
+    }
+
+    #[test]
+    fn error_guide_adds_chmod_hint_for_ffmpeg_permission_errors() {
+        let mut state = state();
+        let detail = "无法启动 ffmpeg（/usr/bin/ffmpeg）：Permission denied (os error 13)";
+        let guide = ErrorGuide::ffmpeg_missing(Some(detail));
+        assert!(state.show_error_guide(guide));
+        let shown = state.notice_guide.as_ref().expect("错误引导应显示");
+        assert!(shown.message.contains(detail), "原错误信息应保留");
+        assert!(shown.message.contains("chmod +x"), "应给出 chmod 提示");
+        for component in ["ffmpeg", "ffprobe", "ffplay"] {
+            assert!(
+                shown.message.contains(component),
+                "提示应列出组件 {component}：{}",
+                shown.message
+            );
+        }
     }
 }

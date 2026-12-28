@@ -1,10 +1,11 @@
 //! 运行期设置与 revision 服务（`Settings.json` 单写者语义）。
 //!
 //! - revision 始终为 `Settings.json` 文件字节的 SHA-256 小写十六进制（不带引号）；
-//! - [`SettingsService::load`]：文件缺失→写默认设置并回读文件字节算 revision；损坏→内存
-//!   回退默认、**不覆盖坏文件**、revision 仍为当前坏文件字节哈希（保存成功后覆盖）；
-//!   可读且可解析→revision=读取字节哈希。行为与桌面 `DataPaths::load_or_default` 一致；
-//! - [`SettingsService::apply_patch`]：仅接受 14 个 `queue.*`/`behavior.*` 白名单字段；
+//! - [`SettingsService::load`]：文件缺失→写 Web 默认设置（失败输出默认彻底删除）并回读文件
+//!   字节算 revision；损坏→内存回退默认、**不覆盖坏文件**、revision 仍为当前坏文件字节哈希
+//!   （保存成功后覆盖）；可读且可解析→revision=读取字节哈希，失败输出旧值「回收站」按 Web
+//!   语义收敛为「彻底删除」（不改写文件，保存时落盘为彻底删除/什么都不做）；
+//! - [`SettingsService::apply_patch`]：仅接受 12 个 `queue.*`/`behavior.*` 白名单字段；
 //!   非白名单/未知键→[`SettingsWriteError::FieldNotWritable`]，非法值→
 //!   [`SettingsWriteError::InvalidValue`]，revision 不匹配→[`SettingsWriteError::Conflict`]；
 //!   全部校验通过后才原子写盘（任何失败零部分写、零内存变更、revision 不变）；
@@ -22,9 +23,8 @@ use std::io;
 use std::path::PathBuf;
 
 use ffmpegfreeui_rs_core::settings::{
-    DataPaths, FailedOutputDelete, PanelResetOnReturn, QUEUE_LOG_KEEP_OPTIONS,
-    QUEUE_PROGRESS_LOG_KEEP_OPTIONS, QUEUE_REFRESH_INTERVAL_OPTIONS_MS, Settings,
-    SystemStateWhileRunning, TaskNameObfuscation,
+    DataPaths, FailedOutputDelete, QUEUE_LOG_KEEP_OPTIONS, QUEUE_PROGRESS_LOG_KEEP_OPTIONS,
+    QUEUE_REFRESH_INTERVAL_OPTIONS_MS, Settings, SystemStateWhileRunning, TaskNameObfuscation,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -101,12 +101,11 @@ impl SettingsService {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                data.save_atomic(&Settings::default()).map_err(|error| {
-                    SettingsServiceError::Write {
+                data.save_atomic(&Settings::web_default())
+                    .map_err(|error| SettingsServiceError::Write {
                         path: path.clone(),
                         error: error.to_string(),
-                    }
-                })?;
+                    })?;
                 std::fs::read(path).map_err(|source| SettingsServiceError::Read {
                     path: path.clone(),
                     source,
@@ -122,14 +121,14 @@ impl SettingsService {
         let revision = sha256_hex(&bytes);
         let text = String::from_utf8_lossy(&bytes);
         let settings = match Settings::from_json(&text) {
-            Ok(settings) => settings,
+            Ok(settings) => settings.web_effective(),
             Err(error) => {
                 // 与桌面 `DataPaths::load_or_default` 一致：损坏时警告并回退默认，不覆盖坏文件。
                 eprintln!(
                     "[ffmpegfreeui-rs][警告] 设置文件解析失败，使用默认设置：{}（{error}）",
                     path.display()
                 );
-                Settings::default()
+                Settings::web_default()
             }
         };
         Ok((
@@ -227,13 +226,14 @@ impl SettingsService {
                     "failed_output_delete" => {
                         next.behavior.failed_output_delete = match parse_choice_i32(value, &field)?
                         {
-                            0 => FailedOutputDelete::RecycleBin,
-                            1 => FailedOutputDelete::Permanently,
+                            // Web 端没有回收站：旧客户端/旧配置的 0 按彻底删除处理。
+                            0 | 1 => FailedOutputDelete::Permanently,
                             2 => FailedOutputDelete::DoNothing,
                             _ => {
                                 return Err(invalid_value(
                                     &field,
-                                    "失败输出处理只接受 0（回收站）、1（永久删除）或 2（不处理）",
+                                    "Web 端失败输出处理只接受 1（彻底删除）或 2（什么都不做）；\
+                                     0（回收站）等价于彻底删除",
                                 ));
                             }
                         };
@@ -256,19 +256,6 @@ impl SettingsService {
                             }
                         };
                     }
-                    "reset_panel_on_return" => {
-                        next.behavior.reset_panel_on_return = match parse_choice_i32(value, &field)?
-                        {
-                            0 => PanelResetOnReturn::KeepCurrent,
-                            1 => PanelResetOnReturn::Overview,
-                            _ => {
-                                return Err(invalid_value(
-                                    &field,
-                                    "返回参数面板重置只接受 0（保持当前页）或 1（切到参数总览）",
-                                ));
-                            }
-                        };
-                    }
                     "task_name_obfuscation" => {
                         next.behavior.task_name_obfuscation = match parse_choice_i32(value, &field)?
                         {
@@ -282,10 +269,6 @@ impl SettingsService {
                                 ));
                             }
                         };
-                    }
-                    "open_standalone_panel_in_preset_manager" => {
-                        next.behavior.open_standalone_panel_in_preset_manager =
-                            parse_boolean(value, &field)?;
                     }
                     _ => unreachable!("白名单校验阶段已拒绝未知 behavior 字段"),
                 }
@@ -484,7 +467,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use ffmpegfreeui_rs_core::settings::{
-        FailedOutputDelete, PanelResetOnReturn, SystemStateWhileRunning, TaskNameObfuscation,
+        FailedOutputDelete, SystemStateWhileRunning, TaskNameObfuscation,
     };
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -566,6 +549,8 @@ mod tests {
         let mut expected = Settings::default();
         expected.queue.concurrency = 4;
         expected.behavior.play_finished_sound = false;
+        // 旧文件未写 failed_output_delete（core 默认回收站）→ Web 端按彻底删除处理。
+        expected.behavior.failed_output_delete = FailedOutputDelete::Permanently;
         assert_eq!(loaded, expected);
         assert_eq!(service.settings(), &expected);
         assert_eq!(service.revision(), expected_revision);
@@ -584,14 +569,19 @@ mod tests {
         assert!(!data.settings_file.exists());
 
         let (service, settings) = SettingsService::load(&data).expect("缺失时应写默认设置");
-        assert_eq!(settings, Settings::default());
+        // Web 首次创建的默认设置：失败输出默认彻底删除（没有回收站选项）。
+        assert_eq!(settings, Settings::web_default());
+        assert_eq!(
+            settings.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
         assert!(data.settings_file.is_file(), "缺失时应创建 Settings.json");
         let bytes = fs::read(&data.settings_file).expect("读取设置文件");
         let expected_revision = sha256_hex_of(&bytes);
         assert_revision_matches_file(&service, &data, &expected_revision);
         assert_eq!(
             Settings::from_json(&String::from_utf8_lossy(&bytes)).expect("默认设置应为合法 JSON"),
-            Settings::default()
+            Settings::web_default()
         );
     }
 
@@ -606,9 +596,9 @@ mod tests {
         let corrupt_revision = sha256_hex_of(corrupt);
 
         let (mut service, settings) = SettingsService::load(&data).expect("损坏文件应回退默认");
-        assert_eq!(settings, Settings::default());
+        assert_eq!(settings, Settings::web_default());
         assert_eq!(service.revision(), corrupt_revision);
-        assert_eq!(service.settings(), &Settings::default());
+        assert_eq!(service.settings(), &Settings::web_default());
         assert_eq!(
             fs::read(&data.settings_file).expect("读取设置文件"),
             corrupt,
@@ -619,7 +609,7 @@ mod tests {
             .apply_patch(&json!({"queue": {"concurrency": 3}}), &corrupt_revision)
             .expect("保存应覆盖坏文件");
         assert_eq!(write.settings.queue.concurrency, 3);
-        assert_eq!(write.settings.behavior, Settings::default().behavior);
+        assert_eq!(write.settings.behavior, Settings::web_default().behavior);
         assert_ne!(write.revision, corrupt_revision);
         let replaced_bytes = fs::read(&data.settings_file).expect("读取设置文件");
         assert_revision_matches_file(&service, &data, &write.revision);
@@ -708,9 +698,7 @@ mod tests {
             "failed_output_delete": 1,
             "play_finished_sound": false,
             "system_state_while_running": 2,
-            "reset_panel_on_return": 1,
-            "task_name_obfuscation": 2,
-            "open_standalone_panel_in_preset_manager": true
+            "task_name_obfuscation": 2
         }});
         let write = service
             .apply_patch(&patch, &revision)
@@ -725,18 +713,8 @@ mod tests {
             SystemStateWhileRunning::Default
         );
         assert_eq!(
-            write.settings.behavior.reset_panel_on_return,
-            PanelResetOnReturn::Overview
-        );
-        assert_eq!(
             write.settings.behavior.task_name_obfuscation,
             TaskNameObfuscation::Huaqiang
-        );
-        assert!(
-            write
-                .settings
-                .behavior
-                .open_standalone_panel_in_preset_manager
         );
         assert_eq!(write.settings.queue, before.queue);
         assert_eq!(write.settings.ui, before.ui);
@@ -747,12 +725,10 @@ mod tests {
             response["behavior"]["system_state_while_running"],
             "default"
         );
-        assert_eq!(response["behavior"]["reset_panel_on_return"], "overview");
         assert_eq!(response["behavior"]["task_name_obfuscation"], "huaqiang");
-        assert_eq!(
-            response["behavior"]["open_standalone_panel_in_preset_manager"],
-            true
-        );
+        let response_text = serde_json::to_string(&write.settings).expect("序列化设置响应");
+        assert!(!response_text.contains("reset_panel_on_return"));
+        assert!(!response_text.contains("open_standalone_panel_in_preset_manager"));
         assert_eq!(service.settings(), &write.settings);
         assert_revision_matches_file(&service, &data, &write.revision);
         let persisted = Settings::from_json(&String::from_utf8_lossy(
@@ -778,6 +754,142 @@ mod tests {
         );
         assert_ne!(second.revision, write.revision);
         assert_revision_matches_file(&service, &data, &second.revision);
+    }
+
+    #[test]
+    fn load_legacy_recycle_bin_and_dead_behavior_keys_as_web_effective() {
+        let root = TempRoot::new("legacy-web-effective");
+        let data = root.data();
+        fs::create_dir_all(&data.root).expect("创建数据目录");
+        let file_text = r#"{
+            "queue": { "concurrency": 4 },
+            "behavior": {
+                "failed_output_delete": "recycle_bin",
+                "play_finished_sound": false,
+                "system_state_while_running": "prevent_display_sleep",
+                "reset_panel_on_return": "overview",
+                "task_name_obfuscation": "huaqiang",
+                "open_standalone_panel_in_preset_manager": true
+            }
+        }"#;
+        fs::write(&data.settings_file, file_text.as_bytes()).expect("写旧设置文件");
+        let original_revision = sha256_hex_of(file_text.as_bytes());
+
+        let (mut service, loaded) = SettingsService::load(&data).expect("旧设置应可加载");
+        // 旧配置为回收站 → Web 按彻底删除处理；死设置键被忽略且其它字段不回退默认。
+        assert_eq!(
+            loaded.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        assert!(!loaded.behavior.play_finished_sound);
+        assert_eq!(
+            loaded.behavior.system_state_while_running,
+            SystemStateWhileRunning::PreventDisplaySleep
+        );
+        assert_eq!(
+            loaded.behavior.task_name_obfuscation,
+            TaskNameObfuscation::Huaqiang
+        );
+        assert_eq!(loaded.queue.concurrency, 4);
+        assert_eq!(service.settings(), &loaded);
+        assert_eq!(service.revision(), original_revision);
+        assert_eq!(
+            fs::read(&data.settings_file).expect("读取设置文件"),
+            file_text.as_bytes(),
+            "加载旧设置不得改写文件"
+        );
+
+        // 任意一次保存都会把生效值（彻底删除）写回，且不再写回死设置键。
+        let write = service
+            .apply_patch(&json!({"queue": {"auto_start": false}}), &original_revision)
+            .expect("保存设置");
+        assert_eq!(
+            write.settings.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        assert!(!write.settings.queue.auto_start);
+        let bytes = fs::read(&data.settings_file).expect("读取设置文件");
+        let persisted_text = String::from_utf8_lossy(&bytes);
+        for removed in [
+            "reset_panel_on_return",
+            "open_standalone_panel_in_preset_manager",
+        ] {
+            assert!(
+                !persisted_text.contains(removed),
+                "死设置 {removed} 不得写回：{persisted_text}"
+            );
+        }
+        let persisted = Settings::from_json(&persisted_text).expect("持久化设置可解析");
+        assert_eq!(
+            persisted.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        assert_eq!(persisted, write.settings);
+        assert_ne!(write.revision, original_revision);
+        assert_revision_matches_file(&service, &data, &write.revision);
+    }
+
+    #[test]
+    fn apply_patch_failed_output_delete_web_semantics() {
+        let root = TempRoot::new("failed-output-web");
+        let data = root.data();
+        let (mut service, loaded) = SettingsService::load(&data).expect("加载设置");
+        // Web 默认：彻底删除。
+        assert_eq!(
+            loaded.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        let mut revision = service.revision().to_owned();
+
+        // 旧客户端提交 0（回收站）→ 按彻底删除处理并落盘 1，不写回回收站。
+        let write = service
+            .apply_patch(&json!({"behavior": {"failed_output_delete": 0}}), &revision)
+            .expect("Web PATCH 0 应按彻底删除处理");
+        assert_eq!(
+            write.settings.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        let text = String::from_utf8_lossy(&fs::read(&data.settings_file).expect("读取设置文件"))
+            .into_owned();
+        assert!(
+            text.contains("\"permanently\"") && !text.contains("\"recycle_bin\""),
+            "落盘应为彻底删除而不是回收站：{text}"
+        );
+        revision = write.revision;
+
+        let write = service
+            .apply_patch(&json!({"behavior": {"failed_output_delete": 2}}), &revision)
+            .expect("Web PATCH 2");
+        assert_eq!(
+            write.settings.behavior.failed_output_delete,
+            FailedOutputDelete::DoNothing
+        );
+        revision = write.revision;
+
+        let write = service
+            .apply_patch(&json!({"behavior": {"failed_output_delete": 1}}), &revision)
+            .expect("Web PATCH 1");
+        assert_eq!(
+            write.settings.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        assert_revision_matches_file(&service, &data, &write.revision);
+
+        // 其它值仍拒绝且不写盘。
+        for value in [3, -1, 99] {
+            match service.apply_patch(
+                &json!({"behavior": {"failed_output_delete": value}}),
+                &write.revision,
+            ) {
+                Err(SettingsWriteError::InvalidValue { field, reason }) => {
+                    assert_eq!(field, "behavior.failed_output_delete");
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("value {value} 应返回 InvalidValue，实际 {other:?}"),
+            }
+        }
+        assert_eq!(service.settings(), &write.settings);
+        assert_revision_matches_file(&service, &data, &write.revision);
     }
 
     #[test]
@@ -829,6 +941,16 @@ mod tests {
                 "unknown_behavior",
                 json!({"behavior": {"unknown": true}}),
                 "behavior.unknown",
+            ),
+            (
+                "removed_reset_panel_on_return",
+                json!({"behavior": {"reset_panel_on_return": 0}}),
+                "behavior.reset_panel_on_return",
+            ),
+            (
+                "removed_open_standalone_panel",
+                json!({"behavior": {"open_standalone_panel_in_preset_manager": false}}),
+                "behavior.open_standalone_panel_in_preset_manager",
             ),
             (
                 "mixed_valid_invalid",
@@ -931,11 +1053,6 @@ mod tests {
                 "system_state_while_running_99",
                 json!({"behavior": {"system_state_while_running": 99}}),
                 "behavior.system_state_while_running",
-            ),
-            (
-                "reset_panel_on_return_99",
-                json!({"behavior": {"reset_panel_on_return": 99}}),
-                "behavior.reset_panel_on_return",
             ),
             (
                 "task_name_obfuscation_99",

@@ -138,8 +138,6 @@ pub struct SessionCleanup {
     /// Drop the cached queue snapshot (`QueueBridgeHttp::reset`); the server
     /// queue is untouched.
     pub reset_queue_cache: bool,
-    /// Stop/close the DOM player (`HtmlPlayer::close`).
-    pub close_player: bool,
     /// Clear the password input (both explicit logout and 401 expiry).
     pub clear_password: bool,
     /// Reset `AppState` (page/drafts/dialogs) for a clean login page; 401 keeps
@@ -157,7 +155,6 @@ pub fn session_cleanup(end: SessionEnd) -> SessionCleanup {
             // Explicit logout only ends the session: the client queue cache
             // (and the server-side queue) is kept for the next login.
             reset_queue_cache: false,
-            close_player: true,
             clear_password: true,
             reset_app_state: true,
         },
@@ -165,7 +162,6 @@ pub fn session_cleanup(end: SessionEnd) -> SessionCleanup {
             close_sse: true,
             clear_log_subscriptions: true,
             reset_queue_cache: true,
-            close_player: true,
             clear_password: true,
             reset_app_state: false,
         },
@@ -429,7 +425,7 @@ pub fn request_outcome(
 }
 
 /// Top-level keys of `window.__ffmpegfreeuiE2E.state()` (initial set;
-/// later tasks fill the `tools`/`player`/`probe`/`monitor`/`benchmark` slots).
+/// later tasks fill the `tools`/`probe`/`monitor`/`benchmark` slots).
 pub const E2E_STATE_KEYS: &[&str] = &[
     "page",
     "route",
@@ -442,7 +438,6 @@ pub const E2E_STATE_KEYS: &[&str] = &[
     "queue_summary",
     "settings_revision",
     "tools",
-    "player",
     "probe",
     "monitor",
     "benchmark",
@@ -523,7 +518,6 @@ mod tests {
             !logout.reset_queue_cache,
             "explicit logout keeps the client queue cache (and the server queue)"
         );
-        assert!(logout.close_player);
         assert!(logout.clear_password);
         assert!(
             logout.reset_app_state,
@@ -534,7 +528,6 @@ mod tests {
         assert!(expired.close_sse);
         assert!(expired.clear_log_subscriptions);
         assert!(expired.reset_queue_cache);
-        assert!(expired.close_player);
         assert!(
             expired.clear_password,
             "401 expiry clears the password input"

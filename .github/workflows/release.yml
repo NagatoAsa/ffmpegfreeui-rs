@@ -235,89 +235,38 @@ jobs:
           fail_on_unmatched_files: true
           files: release/*
           body: |
-            # ffmpegfreeui-rs 0.11.1
-
-            ffmpegfreeui-rs 0.11.1 新增**浏览器 WebUI**与**容器镜像**。桌面版继续保留，数据格式与 v0.11.0 相同，无需迁移。
+            # ffmpegfreeui-rs 0.11.2
 
             ## 本次更新
 
-            ### 浏览器 WebUI
-
-            - 在浏览器中运行与桌面版相同的一套界面（Rust/egui 经 WebAssembly），由同源的 `ffmpegfreeui-rs-web` 服务提供。覆盖队列、准备文件、预设三栏、完整参数面板与预览、六工具、监控、基准、播放器、探针、设置、FFmpeg 版本管理与关于等页面。
-            - **VMAF「检查其他 VMAF 模型」**在浏览器版与桌面版一样可用：由服务端 FFmpeg 执行，支持启动、进度、完成、取消、错误与追加其他模型。结果取决于宿主 FFmpeg 是否含 libvmaf 及可用模型；无 FFmpeg 时明确提示不可用，无 libvmaf 时显示服务端扫描/检查错误或空结果。这不是浏览器限制。
-            - 探针页显示服务端 ffprobe 的原始输出，按钮、空态、错误与输出区与桌面版一致。
-            - 单用户密码登录；会话 Cookie 仅 HttpOnly、SameSite=Strict，带 CSRF 与 Origin 校验；登录失败有限速；登出只结束当前浏览器会话，服务与队列继续运行。
-            - 浏览器界面与桌面版共用视觉与文案，不显示额外的平台徽章或说明；窗口、退出、停止服务等桌面专属能力不提供，相关设置项静默隐藏或禁用。
-            - 文件仅在服务端配置的媒体根内浏览/下载；不提供上传、系统级拖放或新建目录；日志与预设导出走浏览器下载，预设导入读取 JSON 文本。
-            - 播放器使用浏览器原生 `<video>`/`<audio>`，支持浏览器可解码的媒体格式；不提供 ffplay、后台音频或自定义解码。
-            - 浏览器本地偏好（主题、缩放、字体、动画）保存在 localStorage；布局与列宽不跨刷新持久化。刷新或关闭标签页会丢失当前未保存的表单（有未保存的预设/参数修改时浏览器会提示离开），但服务与队列继续运行。
-            - 打开「设置 → FFmpeg 版本管理」，在容器/服务器内路径添加 FFmpeg 目录（容器内通常为 `/opt/ffmpeg`）并分配 8 个功能后即可使用；未配置时页面、队列与工具明确不可用，不崩溃。
-
-            ### 容器镜像与部署
-
-            - 提供多阶段构建的容器镜像：运行镜像只包含 Web 服务与浏览器界面资源、CA 证书、`tini` 与 `util-linux`；**不包含 FFmpeg、ffprobe、ffplay、Node.js 或 X11/wgpu 依赖**，需要挂载宿主机 FFmpeg。
-            - 宿主机 UID/GID 非 1000 时，按快速开始使用 `env UID=$(id -u) GID=$(id -g)` 启动 Compose；`PUID`/`PGID` 已由 compose 以空默认值映射，无需修改 compose 文件；修改环境变量密码需 `docker compose up -d --force-recreate`（或 `up -d`）重建容器，仅修改挂载的密码文件时 `docker compose restart` 即可。
-            - 镜像默认以非 root 用户运行；支持显式 root 启动时用 `PUID`/`PGID` 修正数据目录属主后降权；支持只读根文件系统、健康检查、优雅停止与重启恢复设置/预设/队列；队列日志仅保存在服务内存中，重启后为空；原先运行中的任务会判为已停止、不会自动重启，等待中的任务保留为未处理且启动时不自动开始。
-            - 提供 `compose.yaml`、入口脚本与容器验证脚本；`/data`、`/media`、`/opt/ffmpeg` 挂载约定与备份/升级/数据目录互斥说明见 `docs/DOCKER.md`。
-            - 发布工作流会构建并推送 `linux/amd64` 与 `linux/arm64` 多架构镜像到 GitHub Container Registry（GHCR）；镜像地址、可见性与拉取权限以仓库 Packages 页面为准，推送/拉取结果以仓库 Actions 与本 Release 页面为准。也可以按 `docs/DOCKER.md` 从源码构建。
-            - 容器镜像不写具体镜像源、代理或凭据；受限网络请在本机容器运行时配置镜像源，不要把含认证的配置或 token 提交到仓库、compose 或日志。
-
-            ### 桌面版
-
-            - 桌面版功能与数据格式保持兼容；本版继续复用同一套 UI、共享控件与核心/服务逻辑，界面外观与行为保持一致。
-            - 修复共享按钮控件在部分页面纵向布局中的文字对齐回归。
-            - 已知问题与未验证项沿用桌面版既有说明；v0.11.1 的浏览器 WebUI 与容器未在 Windows 实机验证。
+            - **浏览器 WebUI**：移除调试播放器（桌面版保留），FFmpeg 功能表调整为 7 项；准备页加入编码队列后按自动开始设置启动；修复队列指标闪断与比特率图表轴标签重叠；Web 设置不再提供回收站；预设管理预览支持语法高亮。
+            - **设置与 FFmpeg**：FFmpeg 权限不足时提示 `chmod +x`；版本表行内对齐；清理无效桌面设置与快速填写占位。
+            - **性能监控**：CPU 核心格支持点击/拖拽选择（物理核心/SMT 分组）并写回处理器亲和性（只对新任务生效）；桌面与 Web 同步。
+            - **质量评测**：共享解码、多指标分支；默认启用 SSIM/VMAF/XPSNR 抽样（PSNR 默认关闭，可手动开启/全量；可关闭回全量）；结果带 ±2SE、抽样帧数/总帧数/帧间隔；长片掐头去尾/去极值/共同区间为可选（默认关闭）；新增结果时间轴、PSNR 高精度与 5 位有效数字显示。
+            - **容器与文档**：`compose.yaml` 默认发布镜像版（直接编辑 YAML，密码留空必须改）；`compose.build.yaml` 源码构建 overlay（`docker compose -f compose.yaml -f compose.build.yaml up -d --build`）；README 精简，DOCKER 与 KNOWN-LIMITATIONS 拆分。
 
             ## 下载与安装
 
-            - **桌面版**：从本 Release 的资产下载对应平台的压缩包；运行前请自行安装 FFmpeg。发布资产为以下 6 个平台压缩包及各自 `.sha256` 校验文件（共 12 个）：
+            - **桌面版**：本 Release 的 6 平台压缩包及同名 `.sha256`，共 12 个资产；运行前请自行安装 FFmpeg。
 
               | 文件 | 平台 |
               | --- | --- |
-              | `ffmpegfreeui-rs-0.11.1-linux-x86_64.tar.gz` | Linux x86_64 |
-              | `ffmpegfreeui-rs-0.11.1-linux-arm64.tar.gz` | Linux ARM64 |
-              | `ffmpegfreeui-rs-0.11.1-windows-x86_64.zip` | Windows x86_64 |
-              | `ffmpegfreeui-rs-0.11.1-windows-arm64.zip` | Windows ARM64 |
-              | `ffmpegfreeui-rs-0.11.1-macos-arm64.tar.gz` | macOS Apple Silicon |
-              | `ffmpegfreeui-rs-0.11.1-macos-x86_64.tar.gz` | macOS Intel |
+              | `ffmpegfreeui-rs-0.11.2-linux-x86_64.tar.gz` | Linux x86_64 |
+              | `ffmpegfreeui-rs-0.11.2-linux-arm64.tar.gz` | Linux ARM64 |
+              | `ffmpegfreeui-rs-0.11.2-windows-x86_64.zip` | Windows x86_64 |
+              | `ffmpegfreeui-rs-0.11.2-windows-arm64.zip` | Windows ARM64 |
+              | `ffmpegfreeui-rs-0.11.2-macos-arm64.tar.gz` | macOS Apple Silicon |
+              | `ffmpegfreeui-rs-0.11.2-macos-x86_64.tar.gz` | macOS Intel |
 
-              每个压缩包附带同名 `.sha256` 校验文件。macOS 构建未签名/未公证，首次运行如被 Gatekeeper 拦截：
+            - **浏览器 WebUI / 容器**：使用 **`ghcr.io/nagatoasa/ffmpegfreeui-rs:0.11.2`**（或 `:latest`），或按 `docs/DOCKER.md` 从源码构建；首次启动前在 `compose.yaml` 设置强密码并准备数据、媒体与宿主 FFmpeg 目录。
 
-              ```bash
-              xattr -dr com.apple.quarantine ffmpegfreeui-rs
-              ```
+            ## 文档
 
-            - **浏览器 WebUI / 容器**：使用本版本发布的容器镜像，或按 `docs/DOCKER.md` 从源码构建；首次启动需要设置登录密码（环境变量或密码文件），并挂载数据、媒体与宿主机 FFmpeg 目录。没有默认密码。
-            - **GHCR 镜像**：发布工作流会构建并推送 `linux/amd64` 与 `linux/arm64` 多架构镜像到 GitHub Container Registry（GHCR），镜像包名为 `ffmpegfreeui-rs`，标签为 `0.11.1` 与 `latest`；镜像地址、可见性、拉取权限与 arm64 运行结果以仓库 [GHCR Packages](https://github.com/NagatoAsa/ffmpegfreeui-rs/pkgs/container/ffmpegfreeui-rs)、Actions 与本 Release 页面为准。
-            - 浏览器版建议使用现代桌面浏览器（支持 WebAssembly 与 WebGL；Chromium 完整流程与 Firefox 主要流程已验证）。移动窄屏（375px）不可用、768px 仍有局部裁切；暂不支持手机/窄屏。
-
-            使用说明与已知限制见仓库 [README](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/README.md) 与 [docs/DOCKER.md](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/DOCKER.md)。
-
-            ## 升级与兼容性
-
-            - 桌面版：队列、设置与预设格式与 v0.11.0 相同；从 v0.11.0 升级无需迁移。升级前仍建议备份数据目录。
-            - 从 v0.11.0 之前的版本升级：请先按下方要点与 v0.11.0 Releases 说明处理队列与设置。
-            - 浏览器版与桌面版共用数据目录格式，但不能同时使用同一数据目录；切换前先停止另一方。不要把同一 `/data` 同时挂给桌面版与容器。
-            - 队列日志不持久化；服务停止/重启后，原先运行中的任务判为已停止、不自动续跑，等待中的任务保留为未处理且启动时不自动开始；设置、预设与队列会恢复。
-
-            ### 从 v0.11.0 之前的版本升级
-
-            v0.11.0 为破坏性更新，不承诺与更早版本双向兼容。升级前请让队列任务完成或停止，并备份数据目录（队列、设置与预设），记录未完成任务及其预设与输出位置。完整不兼容清单与迁移步骤见 v0.11.0 Releases 说明；要点如下：
-
-            - **队列改用新格式**：不再读取旧队列文件与旧临时缓存，升级后队列为空、需重新添加；旧版本也不能读取新队列。首次保存会覆盖旧队列文件。降级前请备份或清空新队列，降级后旧队列不会自动恢复。「设置 → 编码队列自恢复」默认开启；关闭会立即停止保存并删除队列缓存（当前内存队列保留），重新开启会从当前队列重建。
-            - **FFmpeg 配置重新指定**：`工作目录`、手动 ffmpeg/ffprobe/ffplay 路径与 `--ffmpeg`/`--ffprobe`/`--ffplay` 会话覆盖已移除；旧设置文件中的路径配置不会迁移。请在「设置 → FFmpeg 版本管理」添加自定义目录并为 8 个功能分配版本。任务命令行仍支持 `-ffmpeg <参数...>`。
-            - **时间输入**：纯数字现在按秒解析，支持 `mm:ss` 与 `hh:mm:ss`；旧预设中的 `10`、`1:30` 等值不会被自动改写，请核对剪辑入点/出点、向前解码秒数与进度时间，否则剪辑结果可能变化。
-            - **其他**：AV2 内置条目改为 `avmenc` 与 `libsvtav2`，引用旧 `av2` 的预设请重新选择；启用分段编码前请检查冲突提示；失败弹窗、日志分类与参数总览呈现有变化。
-
-            ## 已知限制与未验证
-
-            - **浏览器支持**：Chromium 完整流程、Firefox 主要流程已验证；Safari/WebKit 未验证。真实中文输入法、真实屏幕阅读器、真实密码管理器、真机触摸/软键盘与 Chromium 真实高 DPI 未验证。WebGL 完全不可用时只能显示启动错误；建议启用 WebGL 或更换浏览器。
-            - **移动/窄屏**：375px 下主内容与顶栏操作不可用；768px 下复制路径与表格右侧列可能被裁切；不支持手机布局。
-            - **浏览器版能力**：不提供本机文件访问、上传、系统级拖放、新建目录、窗口/退出/停服控件、ffplay 播放器或自定义解码；桌面专属能力静默隐藏或禁用。浏览器版不提供队列性能计数器。页面刷新会丢失未保存表单与本地布局/列宽。
-            - **容器**：Linux amd64 上已用 rootless Podman 完成运行验证（v0.11.0 基线镜像，含 SELinux 自动兼容）；v0.11.1 当前容器由发布工作流 container-smoke 构建与验证，发布后以仓库 Actions 与本 Release 页面实际结果为准。真实 Docker 引擎、Compose CLI、arm64 运行、GPU/VAAPI/QSV/NVENC/NVML 透传、反向代理 TLS 与非 1000 宿主 UID/GID 未实机验证。镜像不含 FFmpeg，未挂载时明确不可用；VMAF 检查取决于宿主 libvmaf 与模型。显式 root + `PUID`/`PGID` 模式会清空补充组，GPU 透传请优先使用非 root 模式。
-            - **VMAF**：逐模型检查与质量评测需宿主 FFmpeg 含相应能力；HDR、CUDA、真实模型全集与 arm64 容器内 VMAF 未验证；发行版分体 FFmpeg 下模型列表可能为空，空列表时 AUTO 会准备失败并只将 VMAF 项标失败，需手动指定可用模型或改用包含内置模型/libvmaf 的完整静态构建；无 libvmaf 时 VMAF 与逐模型检查不可用（页面显示服务端能力错误或空结果）。
-            - **安全边界**：单用户、无内置 TLS、无 MFA、读接口不限速；默认仅监听回环地址。对局域网/公网暴露前请放在反向代理 TLS 之后，按 `SECURITY.md` 配置并限制访问。`--web-no-auth` 仅用于本机回环直连调试。
-            - **容器验证范围**：v0.11.0 基线镜像已在 Linux amd64 上用 rootless Podman 验证（含 SELinux 自动兼容）；v0.11.1 当前容器由发布工作流 container-smoke 构建与验证，发布后以仓库 Actions 与本 Release 页面实际结果为准。真实 Docker 引擎、Compose CLI、容器内浏览器级端到端、镜像健康检查调度器、arm64 运行、GPU 透传、反向代理 TLS 与非 1000 宿主 UID/GID 尚未实机验证。
+            - [README](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/README.md)
+            - [docs/DOCKER.md](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/DOCKER.md)
+            - [docs/KNOWN-LIMITATIONS.md](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/KNOWN-LIMITATIONS.md)
+            - [docs/FEATURE-MATRIX.md](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/docs/FEATURE-MATRIX.md)
+            - [SECURITY.md](https://github.com/NagatoAsa/ffmpegfreeui-rs/blob/main/SECURITY.md)
 
   # GHCR 多架构镜像发布（随 v* tag 运行；与 Release 同一版本，推送 :<version> 与 :latest 标签）。
   # 本 workflow 仅由 v* tag 触发；tag 必须与 Cargo.toml 版本一致（version job），镜像 tag

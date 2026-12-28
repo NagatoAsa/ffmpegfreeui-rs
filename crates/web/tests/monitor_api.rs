@@ -17,7 +17,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ffmpegfreeui_rs_platform::data_dir_lock::DataDirLock;
 use ffmpegfreeui_rs_service::api::monitor::{
-    MonitorCpuDto, MonitorDiskDto, MonitorDto, MonitorGpuDto, MonitorMemoryDto,
+    MonitorCpuDto, MonitorCpuTopologyDto, MonitorDiskDto, MonitorDto, MonitorGpuDto,
+    MonitorMemoryDto, MonitorPhysicalCoreDto,
 };
 use ffmpegfreeui_rs_service::monitor::MonitorSource;
 use ffmpegfreeui_rs_web::{AppState, AuthService, build_router};
@@ -139,6 +140,14 @@ fn contract_payload() -> MonitorDto {
         cpu: MonitorCpuDto {
             usage_percent: 37.5,
             cores: vec![12.5, 62.5],
+            topology: MonitorCpuTopologyDto {
+                detected: true,
+                physical_cores: vec![MonitorPhysicalCoreDto {
+                    order: 0,
+                    logical_cores: vec![0, 1],
+                }],
+            },
+            processor_affinity: String::new(),
         },
         memory: MonitorMemoryDto {
             used_bytes: 4096,
@@ -170,7 +179,15 @@ async fn monitor_returns_contract_payload() {
         body,
         json!({
             "timestamp_unix_ms": 1_700_000_000_123u64,
-            "cpu": {"usage_percent": 37.5, "cores": [12.5, 62.5]},
+            "cpu": {
+                "usage_percent": 37.5,
+                "cores": [12.5, 62.5],
+                "topology": {
+                    "physical_cores": [{"order": 0, "logical_cores": [0, 1]}],
+                    "detected": true
+                },
+                "processor_affinity": ""
+            },
             "memory": {"used_bytes": 4096, "total_bytes": 16384},
             "gpus": [{
                 "name": "测试 GPU",
@@ -198,6 +215,7 @@ async fn monitor_without_gpu_device_returns_empty_gpus() {
         cpu: MonitorCpuDto {
             usage_percent: 0.0,
             cores: Vec::new(),
+            ..MonitorCpuDto::default()
         },
         memory: MonitorMemoryDto {
             used_bytes: 0,
@@ -219,6 +237,49 @@ async fn monitor_without_gpu_device_returns_empty_gpus() {
     assert_eq!(
         body["disk"]["path"],
         fixtures.data.to_string_lossy().as_ref()
+    );
+}
+
+#[tokio::test]
+async fn monitor_cpu_reports_current_processor_affinity_from_settings() {
+    let fixtures = Fixtures::new("monitor-affinity", true);
+    let source = FakeMonitorSource::new(contract_payload());
+    let (router, app) = state_router(&fixtures, source);
+    let session = login_anonymous(&router).await;
+
+    // 唯一真实来源是设置服务中的 queue.processor_affinity；直接经 SettingsService 写入。
+    {
+        let mut service = app
+            .state
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let revision = service.revision().to_owned();
+        service
+            .apply_patch(&json!({"queue": {"processor_affinity": "0,2"}}), &revision)
+            .expect("写入 processor_affinity 应成功");
+    }
+
+    let response = authed_get(&router, &session, "/api/v1/monitor").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    assert_eq!(body["cpu"]["processor_affinity"], "0,2");
+    // DTO 的亲和性只是当前设置快照，不改变设置本身。
+    assert_eq!(
+        app.state
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings()
+            .queue
+            .processor_affinity,
+        "0,2"
+    );
+    // 监控 DTO 中拓扑由采样源提供（camel/snake 无重命名，字段名固定）。
+    assert_eq!(body["cpu"]["topology"]["detected"], true);
+    assert_eq!(
+        body["cpu"]["topology"]["physical_cores"][0]["logical_cores"],
+        json!([0, 1])
     );
 }
 

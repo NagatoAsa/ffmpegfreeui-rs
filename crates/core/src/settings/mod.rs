@@ -581,35 +581,6 @@ impl SystemStateWhileRunning {
     }
 }
 
-/// 从主选项卡切回参数面板时是否重置页面（3FUI `自动重置参数面板的页面选择`，默认 0）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelResetOnReturn {
-    /// 0 = 不要自动重置页面（默认，保持上次子页）。
-    #[default]
-    KeepCurrent,
-    /// 1 = 自动切到参数总览。
-    Overview,
-}
-
-impl PanelResetOnReturn {
-    /// 由 3FUI 数值（0/1）恢复；未知值按默认「不重置」处理。
-    pub fn from_i32(value: i32) -> Self {
-        match value {
-            1 => Self::Overview,
-            _ => Self::KeepCurrent,
-        }
-    }
-
-    /// 3FUI 数值。
-    pub fn as_i32(self) -> i32 {
-        match self {
-            Self::KeepCurrent => 0,
-            Self::Overview => 1,
-        }
-    }
-}
-
 /// 任务名称混淆（3FUI `任务名称混淆`，默认 0）。
 ///
 /// 3FUI 在任务入队时套用（`功能/编码队列_v6.vb:76-85,279,307`）：
@@ -679,6 +650,18 @@ impl FailedOutputDelete {
             Self::DoNothing => 2,
         }
     }
+
+    /// Web 端生效值：Web 不提供「删除到回收站」，旧配置里的回收站按彻底删除显示/处理。
+    ///
+    /// 桌面端仍保留三态（默认回收站），不经过本映射。
+    #[must_use]
+    pub fn web_effective(self) -> Self {
+        match self {
+            Self::RecycleBin => Self::Permanently,
+            Self::Permanently => Self::Permanently,
+            Self::DoNothing => Self::DoNothing,
+        }
+    }
 }
 
 /// 行为设置。
@@ -686,7 +669,8 @@ impl FailedOutputDelete {
 /// 反序列化使用自定义实现（见本文件 `impl<'de> Deserialize<'de> for BehaviorSettings`），
 /// 以兼容 v0.3.x 的旧字段 `behavior.delete_failed_output`（bool，已由三态
 /// [`BehaviorSettings::failed_output_delete`] 取代）与已删除的死设置
-/// `behavior.log_to_file`。
+/// `behavior.log_to_file`、`behavior.reset_panel_on_return`、
+/// `behavior.open_standalone_panel_in_preset_manager`（旧 JSON 中的这些键被忽略，不写回）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BehaviorSettings {
     /// 任务失败/停止后已报废输出的处理方式（3FUI `任务失败自动删除输出文件`：默认 0=回收站）。
@@ -695,13 +679,8 @@ pub struct BehaviorSettings {
     pub play_finished_sound: bool,
     /// 有任务时系统保持的状态（3FUI `有任务时系统保持状态选项`，默认 0=阻止系统休眠）。
     pub system_state_while_running: SystemStateWhileRunning,
-    /// 从主选项卡切回参数面板时是否重置页面（3FUI `自动重置参数面板的页面选择`，默认不重置）。
-    pub reset_panel_on_return: PanelResetOnReturn,
     /// 任务名称混淆（3FUI `任务名称混淆`，默认不混淆；入队时套用）。
     pub task_name_obfuscation: TaskNameObfuscation,
-    /// 打开独立参数面板时是否自动切到预设管理（3FUI
-    /// `打开独立参数面板时自动切到预设管理页面`：0=默认第一个页面，1=自动切到预设管理）。
-    pub open_standalone_panel_in_preset_manager: bool,
 }
 
 impl Default for BehaviorSettings {
@@ -712,9 +691,7 @@ impl Default for BehaviorSettings {
             play_finished_sound: true,
             // 3FUI `设置_v6.vb:41-46` 默认均为 0。
             system_state_while_running: SystemStateWhileRunning::default(),
-            reset_panel_on_return: PanelResetOnReturn::default(),
             task_name_obfuscation: TaskNameObfuscation::default(),
-            open_standalone_panel_in_preset_manager: false,
         }
     }
 }
@@ -731,12 +708,8 @@ struct BehaviorSettingsDe {
     play_finished_sound: bool,
     /// 有任务时系统保持的状态（u4 新增；旧 JSON 缺失时用默认值）。
     system_state_while_running: SystemStateWhileRunning,
-    /// 参数面板返回时是否重置页面（新增）。
-    reset_panel_on_return: PanelResetOnReturn,
     /// 任务名称混淆（新增）。
     task_name_obfuscation: TaskNameObfuscation,
-    /// 独立参数面板切预设管理（新增）。
-    open_standalone_panel_in_preset_manager: bool,
 }
 
 impl Default for BehaviorSettingsDe {
@@ -746,9 +719,7 @@ impl Default for BehaviorSettingsDe {
             failed_output_delete: None,
             play_finished_sound: true,
             system_state_while_running: SystemStateWhileRunning::default(),
-            reset_panel_on_return: PanelResetOnReturn::default(),
             task_name_obfuscation: TaskNameObfuscation::default(),
-            open_standalone_panel_in_preset_manager: false,
         }
     }
 }
@@ -779,9 +750,7 @@ impl<'de> Deserialize<'de> for BehaviorSettings {
             failed_output_delete,
             play_finished_sound: raw.play_finished_sound,
             system_state_while_running: raw.system_state_while_running,
-            reset_panel_on_return: raw.reset_panel_on_return,
             task_name_obfuscation: raw.task_name_obfuscation,
-            open_standalone_panel_in_preset_manager: raw.open_standalone_panel_in_preset_manager,
         })
     }
 }
@@ -937,6 +906,33 @@ impl Settings {
         serde_json::to_string_pretty(self)
     }
 
+    /// Web 端默认设置：没有「删除到回收站」选项，失败输出默认「彻底删除」。
+    ///
+    /// 其它字段与 [`Settings::default`]（桌面默认）一致；仅用于 Web 服务首次创建
+    /// `Settings.json` 或显示/保存 Web 生效设置。
+    #[must_use]
+    pub fn web_default() -> Self {
+        Self {
+            behavior: BehaviorSettings {
+                failed_output_delete: FailedOutputDelete::Permanently,
+                ..BehaviorSettings::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Web 端生效设置：把旧配置的三态投影为 Web 语义（回收站 → 彻底删除）。
+    ///
+    /// 不修改磁盘文件；Web 设置服务/客户端读取后以本映射显示与处理，写回时落盘为
+    /// [`FailedOutputDelete::Permanently`] 或 [`FailedOutputDelete::DoNothing`]。
+    #[must_use]
+    pub fn web_effective(&self) -> Self {
+        let mut settings = self.clone();
+        settings.behavior.failed_output_delete =
+            settings.behavior.failed_output_delete.web_effective();
+        settings
+    }
+
     /// 该通知 key 是否已被用户「不再提示」。
     ///
     /// 空 key 视为未抑制；查询时对 key 做 trim（与 [`Settings::suppress_notice`] 一致）。
@@ -1063,9 +1059,7 @@ const F3UI_SETTINGS_IMPORTED_KEYS: &[&str] = &[
     "界面主题",
     "指定处理器核心",
     "有任务时系统保持状态选项",
-    "自动重置参数面板的页面选择",
     "混淆任务名称",
-    "打开独立参数面板时自动切到预设管理页面",
     "自动同时运行任务数量选项",
 ];
 
@@ -1082,10 +1076,7 @@ impl Settings {
     /// - `界面主题` → [`UiSettings::theme`]（3FUI 0=跟随 Windows、1=浅色、2=深色，默认 2）；
     /// - `指定处理器核心` → [`QueueSettings::processor_affinity`]；
     /// - `有任务时系统保持状态选项` → [`BehaviorSettings::system_state_while_running`]；
-    /// - `自动重置参数面板的页面选择` → [`BehaviorSettings::reset_panel_on_return`]；
     /// - `混淆任务名称` → [`BehaviorSettings::task_name_obfuscation`]；
-    /// - `打开独立参数面板时自动切到预设管理页面` →
-    ///   [`BehaviorSettings::open_standalone_panel_in_preset_manager`]；
     /// - `自动同时运行任务数量选项`（0..=9）→ [`QueueSettings::concurrency`]（索引 + 1）。
     ///
     /// 旧字段 `替代进程文件名` 与 `工作目录` 不再导入为旧路径/工作目录：v0.11.0 已移除手动
@@ -1236,18 +1227,6 @@ impl Settings {
             }
         }
 
-        if let Some(value) = import_index("自动重置参数面板的页面选择", &mut warnings)
-        {
-            if (0..=1).contains(&value) {
-                settings.behavior.reset_panel_on_return =
-                    PanelResetOnReturn::from_i32(value as i32);
-            } else {
-                warnings.push(format!(
-                    "旧版设置「自动重置参数面板的页面选择」={value} 超出 0/1，已保持默认"
-                ));
-            }
-        }
-
         if let Some(value) = import_index("混淆任务名称", &mut warnings) {
             if (0..=2).contains(&value) {
                 settings.behavior.task_name_obfuscation =
@@ -1256,17 +1235,6 @@ impl Settings {
                 warnings.push(format!(
                     "旧版设置「混淆任务名称」={value} 超出 0/1/2，已保持默认"
                 ));
-            }
-        }
-
-        if let Some(value) = import_index("打开独立参数面板时自动切到预设管理页面", &mut warnings)
-        {
-            match value {
-                0 => settings.behavior.open_standalone_panel_in_preset_manager = false,
-                1 => settings.behavior.open_standalone_panel_in_preset_manager = true,
-                other => warnings.push(format!(
-                    "旧版设置「打开独立参数面板时自动切到预设管理页面」={other} 超出 0/1，已保持默认"
-                )),
             }
         }
 
@@ -1744,6 +1712,96 @@ mod tests {
                 .failed_output_delete,
             FailedOutputDelete::RecycleBin
         );
+    }
+
+    #[test]
+    fn web_effective_settings_treat_recycle_bin_as_permanently_and_default_to_permanently() {
+        // 桌面端保留三态，默认仍为「删除到回收站」。
+        assert_eq!(
+            FailedOutputDelete::default(),
+            FailedOutputDelete::RecycleBin
+        );
+        assert_eq!(
+            Settings::default().behavior.failed_output_delete,
+            FailedOutputDelete::RecycleBin
+        );
+        // Web 端没有回收站选项：旧值 0（回收站）按彻底删除显示/处理，其余不变。
+        assert_eq!(
+            FailedOutputDelete::RecycleBin.web_effective(),
+            FailedOutputDelete::Permanently
+        );
+        assert_eq!(
+            FailedOutputDelete::Permanently.web_effective(),
+            FailedOutputDelete::Permanently
+        );
+        assert_eq!(
+            FailedOutputDelete::DoNothing.web_effective(),
+            FailedOutputDelete::DoNothing
+        );
+        let mut legacy = Settings::default();
+        legacy.behavior.failed_output_delete = FailedOutputDelete::RecycleBin;
+        legacy.behavior.play_finished_sound = false;
+        legacy.queue.concurrency = 4;
+        let web = legacy.web_effective();
+        assert_eq!(
+            web.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        assert!(!web.behavior.play_finished_sound);
+        assert_eq!(web.queue, legacy.queue);
+        assert_eq!(web.ui, legacy.ui);
+
+        // Web 默认设置：彻底删除；其余字段与桌面默认一致。
+        let default = Settings::web_default();
+        assert_eq!(
+            default.behavior.failed_output_delete,
+            FailedOutputDelete::Permanently
+        );
+        let mut expected = Settings::default();
+        expected.behavior.failed_output_delete = FailedOutputDelete::Permanently;
+        assert_eq!(default, expected);
+    }
+
+    #[test]
+    fn removed_behavior_settings_are_ignored_and_not_written_back() {
+        // 旧 Settings.json 含已删除死设置：解析不报错、其它字段不回退默认、不写回。
+        let old = r#"{
+            "version": 2,
+            "behavior": {
+                "play_finished_sound": false,
+                "system_state_while_running": "prevent_display_sleep",
+                "reset_panel_on_return": "overview",
+                "open_standalone_panel_in_preset_manager": true,
+                "task_name_obfuscation": "huaqiang"
+            }
+        }"#;
+        let settings = Settings::from_json(old).expect("旧设置含死设置键仍应解析成功");
+        assert!(
+            !settings.behavior.play_finished_sound,
+            "其它行为字段不得回退默认"
+        );
+        assert_eq!(
+            settings.behavior.system_state_while_running,
+            SystemStateWhileRunning::PreventDisplaySleep
+        );
+        assert_eq!(
+            settings.behavior.task_name_obfuscation,
+            TaskNameObfuscation::Huaqiang
+        );
+        let json = settings.to_json_pretty().expect("序列化设置");
+        assert!(
+            !json.contains("reset_panel_on_return"),
+            "死设置不得写回：{json}"
+        );
+        assert!(
+            !json.contains("open_standalone_panel_in_preset_manager"),
+            "死设置不得写回：{json}"
+        );
+
+        // 旧值类型异常也只忽略未知键，不影响其它字段（不报错）。
+        let malformed = r#"{"behavior":{"reset_panel_on_return":99,"open_standalone_panel_in_preset_manager":"yes","play_finished_sound":false}}"#;
+        let settings = Settings::from_json(malformed).expect("死设置类型异常也应忽略");
+        assert!(!settings.behavior.play_finished_sound);
     }
 
     #[test]
@@ -2409,7 +2467,7 @@ mod tests {
     #[test]
     fn behavior_and_schedule_defaults_match_3fui_6_5_2() {
         // 3FUI `功能/设置_v6.vb:36-46`：指定处理器核心空、自动开始数量索引 0、
-        // 有任务时系统状态 0、参数面板重置 0、任务名称混淆 0、独立参数面板切预设 0。
+        // 有任务时系统状态 0、任务名称混淆 0。
         let settings = Settings::default();
         assert!(settings.queue.processor_affinity.is_empty());
         assert_eq!(settings.queue.concurrency, 1);
@@ -2418,16 +2476,10 @@ mod tests {
             SystemStateWhileRunning::PreventSleep
         );
         assert_eq!(
-            settings.behavior.reset_panel_on_return,
-            PanelResetOnReturn::KeepCurrent
-        );
-        assert_eq!(
             settings.behavior.task_name_obfuscation,
             TaskNameObfuscation::None
         );
-        assert!(!settings.behavior.open_standalone_panel_in_preset_manager);
         assert_eq!(SystemStateWhileRunning::default().as_i32(), 0);
-        assert_eq!(PanelResetOnReturn::default().as_i32(), 0);
         assert_eq!(TaskNameObfuscation::default().as_i32(), 0);
     }
 
@@ -2438,9 +2490,7 @@ mod tests {
             "queue": {"concurrency": 3, "processor_affinity": "0, 2,4"},
             "behavior": {
                 "system_state_while_running": "prevent_display_sleep",
-                "reset_panel_on_return": "overview",
-                "task_name_obfuscation": "huaqiang",
-                "open_standalone_panel_in_preset_manager": true
+                "task_name_obfuscation": "huaqiang"
             }
         }"#;
         let settings = Settings::from_json(json).expect("新字段 JSON");
@@ -2449,14 +2499,9 @@ mod tests {
             SystemStateWhileRunning::PreventDisplaySleep
         );
         assert_eq!(
-            settings.behavior.reset_panel_on_return,
-            PanelResetOnReturn::Overview
-        );
-        assert_eq!(
             settings.behavior.task_name_obfuscation,
             TaskNameObfuscation::Huaqiang
         );
-        assert!(settings.behavior.open_standalone_panel_in_preset_manager);
         assert_eq!(settings.queue.processor_affinity_cores(), vec![0, 2, 4]);
 
         let serialized = settings.to_json_pretty().expect("序列化");
@@ -2465,12 +2510,7 @@ mod tests {
             value["behavior"]["system_state_while_running"],
             "prevent_display_sleep"
         );
-        assert_eq!(value["behavior"]["reset_panel_on_return"], "overview");
         assert_eq!(value["behavior"]["task_name_obfuscation"], "huaqiang");
-        assert_eq!(
-            value["behavior"]["open_standalone_panel_in_preset_manager"],
-            true
-        );
         assert_eq!(value["queue"]["processor_affinity"], "0, 2,4");
         assert_eq!(Settings::from_json(&serialized).expect("往返"), settings);
 
@@ -2485,14 +2525,9 @@ mod tests {
             SystemStateWhileRunning::PreventSleep
         );
         assert_eq!(
-            old.behavior.reset_panel_on_return,
-            PanelResetOnReturn::KeepCurrent
-        );
-        assert_eq!(
             old.behavior.task_name_obfuscation,
             TaskNameObfuscation::None
         );
-        assert!(!old.behavior.open_standalone_panel_in_preset_manager);
         assert!(old.queue.processor_affinity.is_empty());
     }
 
@@ -2521,9 +2556,7 @@ mod tests {
     fn import_3fui_u4_behavior_and_schedule_settings() {
         let json = r#"{
             "有任务时系统保持状态选项": 1,
-            "自动重置参数面板的页面选择": 1,
             "混淆任务名称": 2,
-            "打开独立参数面板时自动切到预设管理页面": 1,
             "自动同时运行任务数量选项": 4,
             "指定处理器核心": "0,2,4"
         }"#;
@@ -2533,18 +2566,8 @@ mod tests {
             SystemStateWhileRunning::PreventDisplaySleep
         );
         assert_eq!(
-            import.settings.behavior.reset_panel_on_return,
-            PanelResetOnReturn::Overview
-        );
-        assert_eq!(
             import.settings.behavior.task_name_obfuscation,
             TaskNameObfuscation::Huaqiang
-        );
-        assert!(
-            import
-                .settings
-                .behavior
-                .open_standalone_panel_in_preset_manager
         );
         assert_eq!(
             import.settings.queue.concurrency, 5,
@@ -2578,5 +2601,32 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("「有任务时系统保持状态选项」=9"))
         );
+    }
+
+    #[test]
+    fn import_3fui_ignores_removed_behavior_settings() {
+        let json = r#"{
+            "自动重置参数面板的页面选择": 1,
+            "打开独立参数面板时自动切到预设管理页面": 1,
+            "混淆任务名称": 2
+        }"#;
+        let import = Settings::from_3fui_settings_json(json).expect("导入 3FUI 设置");
+        assert_eq!(
+            import.settings.behavior.task_name_obfuscation,
+            TaskNameObfuscation::Huaqiang
+        );
+        for removed in [
+            "自动重置参数面板的页面选择",
+            "打开独立参数面板时自动切到预设管理页面",
+        ] {
+            assert!(
+                import
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(removed) && warning.contains("没有对应项")),
+                "已移除的死设置「{removed}」应按无对应项忽略并给出警告：{:?}",
+                import.warnings
+            );
+        }
     }
 }

@@ -6,8 +6,9 @@
 
 use ffmpegfreeui_rs_core::time::Instant;
 use ffmpegfreeui_rs_ui_web::core::monitor::{
-    MonitorFetchOutcome, MonitorGpu, MonitorModel, MonitorSample, MonitorStatus,
-    classify_monitor_response, map_monitor_sample, parse_monitor_dto, polling_enabled,
+    MonitorFetchOutcome, MonitorGpu, MonitorModel, MonitorPhysicalCore, MonitorSample,
+    MonitorStatus, classify_monitor_response, map_monitor_sample, parse_monitor_dto,
+    polling_enabled,
 };
 use serde_json::{Value, json};
 
@@ -134,6 +135,52 @@ fn monitor_dto_maps_cpu_mem_gpu_and_handles_missing_gpu() {
         outcome,
         MonitorFetchOutcome::Error("监控采样失败".to_owned())
     );
+}
+
+#[test]
+fn monitor_dto_maps_physical_topology_and_affinity_with_logical_fallback() {
+    let payload = json!({
+        "timestamp_unix_ms": 9u64,
+        "cpu": {
+            "usage_percent": 20.0,
+            "cores": [10.0, 20.0, 30.0, 40.0],
+            "topology": {
+                "detected": true,
+                "physical_cores": [
+                    {"order": 1, "logical_cores": [3, 1, 3]},
+                    {"order": 0, "logical_cores": [2, 0]},
+                    {"order": 2, "logical_cores": []}
+                ]
+            },
+            "processor_affinity": "0,2"
+        },
+        "memory": {"used_bytes": 1u64, "total_bytes": 4u64},
+        "gpus": [],
+        "disk": {"path": "/data", "total_bytes": 1u64, "used_bytes": 0u64}
+    });
+    let sample = sample_from(&payload);
+    assert!(sample.cpu_topology.detected);
+    assert_eq!(
+        sample.cpu_topology.physical_cores,
+        vec![
+            MonitorPhysicalCore {
+                order: 0,
+                logical_cores: vec![0, 2],
+            },
+            MonitorPhysicalCore {
+                order: 1,
+                logical_cores: vec![1, 3],
+            },
+        ],
+        "拓扑按 order 排序、组内排序去重并丢弃空组"
+    );
+    assert_eq!(sample.processor_affinity, "0,2");
+
+    // 旧服务端缺省 topology/processor_affinity：降级为空，不伪造兄弟组/选择。
+    let minimal = sample_from(&minimal_payload());
+    assert!(!minimal.cpu_topology.detected);
+    assert!(minimal.cpu_topology.physical_cores.is_empty());
+    assert_eq!(minimal.processor_affinity, "");
 }
 
 #[test]

@@ -7,8 +7,6 @@ pub mod about;
 pub mod monitor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player;
-#[cfg(target_arch = "wasm32")]
-pub mod player_web;
 pub mod prepare;
 pub mod preset_panel;
 pub mod probe_page;
@@ -24,48 +22,6 @@ pub mod tools;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-
-/// 播放器页（原生 `player` / Web `player_web`）共享的布局与视觉 token。
-///
-/// 两页结构一致（顶部 42 高工具行：两个 80×32 按钮 + 32 高进度条/信息条；下方黑底
-/// 视口），共享一份常量与文案避免复制；平台差异（进度条 vs 只读信息条等）保留在各自
-/// 页面内。
-pub(crate) mod player_shared {
-    use eframe::egui;
-
-    /// 工具行按钮宽 80（3FUI `MB_打开`/`MB_关闭` Size 80×32）。
-    pub(crate) const TOOLBAR_BUTTON_WIDTH: f32 = 80.0;
-    /// 工具行按钮/条间距 10（3FUI `JustEmptyControl` Width 10）。
-    pub(crate) const TOOLBAR_BUTTON_GAP: f32 = 10.0;
-    /// 工具行底部留白 10（3FUI `Panel2.Padding = (0,0,0,10)`；行高合计 42）。
-    pub(crate) const TOOLBAR_BOTTOM_PAD: f32 = 10.0;
-    /// 进度条/信息条高度 32（与工具行按钮同高，3FUI `ExcellentProgressBar1` Height 32）。
-    pub(crate) const BAR_HEIGHT: f32 = 32.0;
-    /// 视频区黑底（播放画面周边统一黑底，不随深浅主题变化）。
-    pub(crate) const VIDEO_BG: egui::Color32 = egui::Color32::BLACK;
-    /// 空状态标题颜色（黑底上的浅灰，深浅主题都清晰）。
-    pub(crate) const EMPTY_TITLE_COLOR: egui::Color32 = egui::Color32::from_rgb(232, 232, 232);
-    /// 空状态提示颜色。
-    pub(crate) const EMPTY_HINT_COLOR: egui::Color32 = egui::Color32::from_rgb(154, 154, 154);
-    /// 未打开视频空态标题。
-    pub(crate) const EMPTY_TITLE: &str = "未打开视频";
-    /// 未打开视频空态提示（原生与 Web 共用；Web 不实现拖放，空态文案仍沿用原生）。
-    pub(crate) const EMPTY_HINT: &str = "点击「打开」选择媒体文件，或把文件拖到这里";
-    /// 已开始播放但首帧未到时的提示。
-    pub(crate) const LOADING_TITLE: &str = "正在加载画面…";
-    /// 首帧未到时的说明。
-    pub(crate) const LOADING_HINT: &str = "首帧解码完成后会显示在这里";
-    /// 工具行「打开」按钮文案。
-    pub(crate) const OPEN_BUTTON_TEXT: &str = "打开";
-    /// 工具行「关闭」按钮文案。
-    pub(crate) const CLOSE_BUTTON_TEXT: &str = "关闭";
-    /// 播放结束通知文案。
-    pub(crate) const PLAY_ENDED_TEXT: &str = "播放结束";
-    /// 播放失败的统一中文通知（原生与 Web 共用；`name` 为媒体名，`message` 为原因）。
-    pub(crate) fn play_error_message(name: &str, message: &str) -> String {
-        format!("无法播放 {name}：{message}")
-    }
-}
 
 use crate::events::{ConfirmDialog, UiCommand};
 use crate::state::{AppState, NavEntry, Page};
@@ -100,9 +56,11 @@ pub fn render_page(
         Page::Probe => probe_page::render(state, ui, cmd_tx),
         #[cfg(not(target_arch = "wasm32"))]
         Page::Player => player::render(state, ui, cmd_tx),
-        #[cfg(target_arch = "wasm32")]
-        Page::Player => player_web::render(state, ui, cmd_tx),
         Page::Monitor => monitor::render(state, ui, cmd_tx),
+        // Web 不提供调试播放器：侧栏隐藏、`?page=player` 深链回退，本分支不可达；
+        // 保持空渲染，不显示任何 Web 专属提示。
+        #[cfg(target_arch = "wasm32")]
+        Page::Player => {}
         Page::Tools => tools::show(state, ui, cmd_tx),
         Page::Settings => settings::show(state, ui, cmd_tx),
         Page::About => about::render(state, ui, cmd_tx),
@@ -702,24 +660,5 @@ mod light_render_tests {
         assert!(include_str!("queue.rs").contains("FFmpeg 版本管理"));
         assert!(include_str!("preset_panel/video_encoder.rs").contains("FFmpeg 版本管理"));
         assert!(include_str!("preset_panel/filters_dialogs/crop.rs").contains("FFmpeg 版本管理"));
-    }
-    #[test]
-    fn player_shared_copy_matches_native_player() {
-        use super::player_shared;
-        // 原生与 Web 播放器共用同一份按钮/空态/加载/结束/错误文案，禁止页面另造文案。
-        assert_eq!(player_shared::OPEN_BUTTON_TEXT, "打开");
-        assert_eq!(player_shared::CLOSE_BUTTON_TEXT, "关闭");
-        assert_eq!(player_shared::EMPTY_TITLE, "未打开视频");
-        assert_eq!(
-            player_shared::EMPTY_HINT,
-            "点击「打开」选择媒体文件，或把文件拖到这里"
-        );
-        assert_eq!(player_shared::LOADING_TITLE, "正在加载画面…");
-        assert_eq!(player_shared::LOADING_HINT, "首帧解码完成后会显示在这里");
-        assert_eq!(player_shared::PLAY_ENDED_TEXT, "播放结束");
-        assert_eq!(
-            player_shared::play_error_message("clip.webm", "不支持的媒体格式"),
-            "无法播放 clip.webm：不支持的媒体格式"
-        );
     }
 }

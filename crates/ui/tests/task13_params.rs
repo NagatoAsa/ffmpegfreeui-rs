@@ -306,8 +306,8 @@ fn prepare_rejects_outside_media_path_locally_and_by_server() {
         "未保存/未命名预设以 preset_json 入队"
     );
     assert!(
-        !requests[0].allow_auto_start,
-        "准备页无自动开始控件：默认不自动开始"
+        requests[0].allow_auto_start,
+        "准备页入队应允许自动开始（全局 queue.auto_start 开启时启动队列）"
     );
     assert_eq!(
         serde_json::from_str::<PresetV6>(&requests[0].preset_json).expect("预设 JSON"),
@@ -357,7 +357,10 @@ fn unsaved_preset_enqueue_does_not_call_save() {
             .expect("未保存预设应以 preset_json 入队");
     let request = bridge.requests().remove(0);
     assert_eq!(request.preset_name, None, "未保存修改不得用旧预设名");
-    assert!(!request.allow_auto_start, "无 UI 控件时按默认不自动开始");
+    assert!(
+        request.allow_auto_start,
+        "无 UI 控件时按默认允许自动开始（由全局开关决定）"
+    );
     assert_eq!(
         serde_json::from_str::<PresetV6>(&request.preset_json).expect("预设 JSON"),
         state.preset

@@ -21,12 +21,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 use ffmpegfreeui_rs_platform::monitor::{
-    CpuSnapshot, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, Monitor, SystemSample,
-    detect_gpus, disk_usage,
+    CpuSnapshot, CpuTopology, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, Monitor,
+    SystemSample, detect_gpus, disk_usage,
 };
 
 use crate::api::monitor::{
-    MonitorCpuDto, MonitorDiskDto, MonitorDto, MonitorGpuDto, MonitorMemoryDto,
+    MonitorCpuDto, MonitorCpuTopologyDto, MonitorDiskDto, MonitorDto, MonitorGpuDto,
+    MonitorMemoryDto, MonitorPhysicalCoreDto,
 };
 
 /// 进程级资源采样（基准测试用；字段口径与 `platform::monitor::ProcessSnapshot` 一致）。
@@ -259,8 +260,25 @@ fn clamp_percent(value: f64) -> f64 {
     }
 }
 
+/// CPU 物理核心拓扑 → DTO。
+fn map_topology(topology: &CpuTopology) -> MonitorCpuTopologyDto {
+    MonitorCpuTopologyDto {
+        physical_cores: topology
+            .physical_cores
+            .iter()
+            .map(|core| MonitorPhysicalCoreDto {
+                order: core.order,
+                logical_cores: core.logical_cores.clone(),
+            })
+            .collect(),
+        detected: topology.detected,
+    }
+}
+
 /// CPU 采样 → DTO；没有任何逻辑核心时返回空 DTO（调用方记录一次告警）。
-fn map_cpu(cpu: &CpuSnapshot) -> MonitorCpuDto {
+///
+/// `processor_affinity` 由 Web 路由从当前设置读取后填入（服务层不持有设置）。
+fn map_cpu(cpu: &CpuSnapshot, topology: &CpuTopology) -> MonitorCpuDto {
     if cpu.per_core.is_empty() {
         return MonitorCpuDto::default();
     }
@@ -271,6 +289,8 @@ fn map_cpu(cpu: &CpuSnapshot) -> MonitorCpuDto {
             .iter()
             .map(|core| clamp_percent(core.usage_percent))
             .collect(),
+        topology: map_topology(topology),
+        processor_affinity: String::new(),
     }
 }
 
@@ -407,7 +427,7 @@ fn map_system_sample(
 ) -> MonitorDto {
     MonitorDto {
         timestamp_unix_ms,
-        cpu: map_cpu(&sample.cpu),
+        cpu: map_cpu(&sample.cpu, &sample.cpu_topology),
         memory: map_memory(&sample.mem),
         gpus,
         disk,
@@ -465,6 +485,8 @@ mod tests {
             cpu: MonitorCpuDto {
                 usage_percent: 37.5,
                 cores: vec![12.5, 62.5],
+                topology: MonitorCpuTopologyDto::default(),
+                processor_affinity: String::new(),
             },
             memory: MonitorMemoryDto {
                 used_bytes: 300,
@@ -504,6 +526,7 @@ mod tests {
             gpu,
             gpus,
             gpu_engines: Vec::new(),
+            cpu_topology: CpuTopology::default(),
         }
     }
 
@@ -685,6 +708,41 @@ mod tests {
         assert_eq!(dto.memory.total_bytes, 1000);
         assert_eq!(dto.disk, disk);
         assert_eq!(dto.gpus.len(), 2);
+    }
+
+    #[test]
+    fn platform_mapping_maps_physical_topology_and_leaves_affinity_to_route() {
+        let mut sample = synthetic_sample(Vec::new());
+        sample.cpu_topology = CpuTopology::from_sibling_groups(&[vec![0, 2], vec![1, 3]], 4, true);
+        let dto = map_system_sample(&sample, Vec::new(), MonitorDiskDto::default(), 7);
+        assert!(dto.cpu.topology.detected);
+        assert_eq!(
+            dto.cpu.topology.physical_cores,
+            vec![
+                MonitorPhysicalCoreDto {
+                    order: 0,
+                    logical_cores: vec![0, 2],
+                },
+                MonitorPhysicalCoreDto {
+                    order: 1,
+                    logical_cores: vec![1, 3],
+                },
+            ]
+        );
+        assert_eq!(
+            dto.cpu.processor_affinity, "",
+            "服务层不持有设置；亲和性由 Web 路由从当前设置填入"
+        );
+
+        // 无拓扑/空 CPU 采样时返回空 DTO（不伪造拓扑）。
+        let mut empty = synthetic_sample(Vec::new());
+        empty.cpu = CpuSnapshot {
+            per_core: Vec::new(),
+            total: 0.0,
+            timestamp: Instant::now(),
+        };
+        let empty_dto = map_system_sample(&empty, Vec::new(), MonitorDiskDto::default(), 8);
+        assert_eq!(empty_dto.cpu, MonitorCpuDto::default());
     }
 
     #[test]

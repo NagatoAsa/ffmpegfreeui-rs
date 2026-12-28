@@ -44,6 +44,151 @@ use crate::probe::{MediaInfo, StreamInfo};
 use super::{ToolCommand, ToolError, ToolProgram, file_stem, path_arg};
 
 /// 默认 VMAF 模型（libvmaf 内置版本）。
+pub mod engine;
+pub mod stats;
+pub mod timeline;
+
+pub use engine::{
+    BranchInputParams, GraphFileMode, SharedBranchSpec, SharedInputRoute, SharedWindowPlan,
+    SharedWindowSpec, branch_input_frames, build_shared_window, parse_branch_log,
+    parse_vmaf_json_prefix, select_filter,
+};
+pub use stats::{
+    FrameScore, StatsError, StatsMetric, StratifiedFrameTable, StratifiedTableParams,
+    SummaryResult, format_score_text, format_significant, format_size_text, format_threshold,
+    is_image_extension, normalize_ffmetrics_value, summarize_scores,
+};
+pub use timeline::{
+    QualityTimeline, TimelineError, cut_probe_args, parse_cut_keyframes, video_packets_args,
+};
+
+/// 自适应抽样默认 2SE 上限（与上游默认一致；0 = 该项逐帧全量）。
+pub const DEFAULT_PSNR_2SE: f64 = 0.1;
+/// SSIM 默认 2SE 上限。
+pub const DEFAULT_SSIM_2SE: f64 = 0.001;
+/// VMAF 默认 2SE 上限。
+pub const DEFAULT_VMAF_2SE: f64 = 0.1;
+/// XPSNR 默认 2SE 上限。
+pub const DEFAULT_XPSNR_2SE: f64 = 0.1;
+/// 上游默认抽样指标：SSIM / VMAF / XPSNR（PSNR 默认关闭）。
+pub const DEFAULT_SAMPLING_METRICS: [QualityMetric; 3] = [
+    QualityMetric::Ssim,
+    QualityMetric::Vmaf,
+    QualityMetric::Xpsnr,
+];
+
+/// 每项指标独立的 2SE 上限（`0` 表示该项逐帧全量）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QualitySampling {
+    /// PSNR 2SE 上限。
+    pub psnr: f64,
+    /// SSIM 2SE 上限。
+    pub ssim: f64,
+    /// VMAF 2SE 上限。
+    pub vmaf: f64,
+    /// XPSNR 2SE 上限。
+    pub xpsnr: f64,
+}
+
+impl Default for QualitySampling {
+    fn default() -> Self {
+        Self {
+            psnr: DEFAULT_PSNR_2SE,
+            ssim: DEFAULT_SSIM_2SE,
+            vmaf: DEFAULT_VMAF_2SE,
+            xpsnr: DEFAULT_XPSNR_2SE,
+        }
+    }
+}
+
+impl QualitySampling {
+    /// 全部指标逐帧全量（关闭自适应抽样）。
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            psnr: 0.0,
+            ssim: 0.0,
+            vmaf: 0.0,
+            xpsnr: 0.0,
+        }
+    }
+
+    /// 某项指标的 2SE 上限（0 = 全量）。
+    #[must_use]
+    pub fn threshold(&self, metric: QualityMetric) -> f64 {
+        match metric {
+            QualityMetric::Psnr => self.psnr,
+            QualityMetric::Ssim => self.ssim,
+            QualityMetric::Vmaf => self.vmaf,
+            QualityMetric::Xpsnr => self.xpsnr,
+        }
+    }
+
+    /// 设置某项指标的 2SE 上限。
+    pub fn set(&mut self, metric: QualityMetric, value: f64) {
+        match metric {
+            QualityMetric::Psnr => self.psnr = value,
+            QualityMetric::Ssim => self.ssim = value,
+            QualityMetric::Vmaf => self.vmaf = value,
+            QualityMetric::Xpsnr => self.xpsnr = value,
+        }
+    }
+
+    /// 所给指标集合中是否存在需要抽样（上限 > 0）的项。
+    #[must_use]
+    pub fn any_sampling(&self, metrics: &[QualityMetric]) -> bool {
+        metrics.iter().any(|metric| self.threshold(*metric) > 0.0)
+    }
+}
+
+/// 把阈值规范化为约 2 位有效数字（与上游阈值输入规范一致）；无效/负数返回 `None`。
+#[must_use]
+pub fn normalize_threshold(value: f64) -> Option<f64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let formatted = stats::format_threshold(value);
+    let normalized = formatted.parse::<f64>().ok()?;
+    normalized.is_finite().then_some(normalized)
+}
+
+/// 校验并规范化抽样阈值（非有限/负数报错；每项按 2 位有效数字文本规范化）。
+///
+/// # Errors
+/// 任一阈值非法时返回 [`ToolError::InvalidArgument`]。
+pub fn normalize_sampling(sampling: QualitySampling) -> Result<QualitySampling, ToolError> {
+    let mut normalized = QualitySampling::full();
+    for metric in [
+        QualityMetric::Psnr,
+        QualityMetric::Ssim,
+        QualityMetric::Vmaf,
+        QualityMetric::Xpsnr,
+    ] {
+        let raw = sampling.threshold(metric);
+        let value = normalize_threshold(raw).ok_or_else(|| {
+            ToolError::InvalidArgument(format!(
+                "{} 的 2SE 上限必须是有限非负数（0 表示逐帧全量）",
+                metric.label()
+            ))
+        })?;
+        normalized.set(metric, value);
+    }
+    Ok(normalized)
+}
+
+/// 长片掐头去尾/去极值（默认全部关闭）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct QualityTrim {
+    /// 掐头去尾（原视频时长 ≥ 30 分钟才生效；各跳过 5 分钟，切点按关键帧对齐）。
+    pub edges: bool,
+    /// 手动片头时间（秒；优先于自动切点）。
+    pub head_seconds: Option<f64>,
+    /// 手动片尾时间（秒；优先于自动切点）。
+    pub tail_seconds: Option<f64>,
+    /// 剔除最高、最低各 5% 的帧权重（原视频 ≥ 10 分钟且非图片才生效；只影响统计）。
+    pub outliers: bool,
+}
+
 pub const DEFAULT_VMAF_MODEL: &str = "vmaf_v0.6.1";
 
 /// 非 HDR 源 + HDR 模型（3FUI `Vmaf非Hdr源错误`）。
@@ -814,6 +959,15 @@ pub struct QualityJob {
     pub threads: Option<u32>,
     /// 是否使用 `libvmaf_cuda`（需要 libvmaf_cuda 滤镜；仅影响 VMAF 指标）。
     pub vmaf_cuda: bool,
+    /// 自适应抽样 2SE 上限（每项独立；`0` = 该项逐帧全量）。
+    pub sampling: QualitySampling,
+    /// 长片掐头去尾/去极值（默认关闭）。
+    pub trim: QualityTrim,
+    /// 随机种子（`None` = 运行时随机；显式用于复现/测试）。
+    pub seed: Option<u32>,
+    /// 是否使用统一共享引擎：`true` = 共享解码/抽样/2SE/时间轴；
+    /// `false` = 保留逐指标 `QualityCommand` 兼容路径（回归基准/旧测试）。
+    pub unified: bool,
 }
 
 /// 一条待执行的评测命令。
@@ -949,12 +1103,29 @@ fn quality_command_argv(
 /// 一个指标的结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct QualityResult {
-    /// 汇总值（stderr/汇总池化优先，缺失回退帧平均；全非有限则 `None`）。
+    /// 汇总值（采样时为分层汇总估计值；全量时为误差域/调和/最小值汇总）。
     pub summary: Option<f64>,
-    /// 逐帧数据（帧号 0 基，已按帧号排序，已剔除非有限值）。
+    /// 逐帧数据（帧号相对于有效评测区间、0 基，已按帧号排序；VMAF 子采样/抽样时
+    /// 帧号稀疏；已剔除非有限值）。
     pub frames: Vec<(u32, f64)>,
     /// 模型说明（VMAF JSON `version` → `libvmaf x.y.z`；其他指标 `None`）。
     pub model_note: Option<String>,
+    /// 2 倍标准误（抽样估计时；全量或不可估计时为 `None`）。
+    pub error: Option<f64>,
+    /// 是否为抽样估计值（误差约 2SE；与全量成绩不可直接比较）。
+    pub sampled: bool,
+    /// 参与计分的帧数（抽样时为已评抽样帧数）。
+    pub processed_frames: u32,
+    /// 有效评测区间的总帧数。
+    pub total_frames: u32,
+    /// 帧间隔（VMAF 子采样时 > 1；抽样时固定为 1）。
+    pub frame_step: u32,
+    /// 原始首帧号（有效区间起点在时间轴上的帧号；用于曲线映射回时间戳）。
+    pub first_frame: u32,
+    /// 评测起始秒数（相对源文件开头）。
+    pub start_seconds: f64,
+    /// 实际使用的 VMAF 模型名（AUTO 时区别于页面当前选择）。
+    pub actual_model: Option<String>,
 }
 
 impl QualityResult {
@@ -968,11 +1139,30 @@ impl QualityResult {
         average.is_finite().then_some(average)
     }
 
-    /// 便于 UI 展示的汇总文本（4 位小数）。
+    /// 便于 UI/日志展示的成绩文本（5 位有效数字；有 2SE 时 `分数 ± 误差`；+∞ 显示 `∞`）。
     pub fn summary_text(&self) -> String {
         match self.summary {
-            Some(value) if value.is_finite() => format!("{value:.4}"),
+            Some(value) if !value.is_nan() => format_score_text(value, self.error),
             _ => "（无有效结果）".to_string(),
+        }
+    }
+
+    /// 只含汇总/逐帧/模型说明的旧式结果（兼容旧构造）。
+    #[must_use]
+    pub fn basic(
+        summary: Option<f64>,
+        frames: Vec<(u32, f64)>,
+        model_note: Option<String>,
+    ) -> Self {
+        let count = frames.len() as u32;
+        Self {
+            summary,
+            frames,
+            model_note,
+            processed_frames: count,
+            total_frames: count,
+            frame_step: 1,
+            ..Self::default()
         }
     }
 }
@@ -1802,30 +1992,18 @@ pub fn parse_stats(
         QualityMetric::Psnr => {
             let frames = parse_keyed_frames(stats_text, "psnr_avg:");
             let summary = summary_or_average(stderr_field(stderr, "average:"), &frames);
-            QualityResult {
-                summary,
-                frames,
-                model_note: None,
-            }
+            QualityResult::basic(summary, frames, None)
         }
         QualityMetric::Ssim => {
             let frames = parse_keyed_frames(stats_text, "All:");
             // stderr 中 `SSIM ... All:0.955201 (13.487322)`，取 `All:` 后数值。
             let summary = summary_or_average(stderr_field(stderr, "All:"), &frames);
-            QualityResult {
-                summary,
-                frames,
-                model_note: None,
-            }
+            QualityResult::basic(summary, frames, None)
         }
         QualityMetric::Xpsnr => {
             let frames = parse_xpsnr_frames(stats_text);
             let summary = summary_or_average(xpsnr_summary(stderr, stats_text), &frames);
-            QualityResult {
-                summary,
-                frames,
-                model_note: None,
-            }
+            QualityResult::basic(summary, frames, None)
         }
         QualityMetric::Vmaf => parse_vmaf_json(stats_text, pool),
     }
@@ -1862,11 +2040,7 @@ pub fn parse_partial_stats(metric: QualityMetric, stats_text: &str) -> QualityRe
         QualityMetric::Xpsnr => parse_xpsnr_frames(complete),
         QualityMetric::Vmaf => unreachable!("VMAF 已在上方分支处理"),
     };
-    QualityResult {
-        summary: None,
-        frames,
-        model_note: None,
-    }
+    QualityResult::basic(None, frames, None)
 }
 
 /// 解析 `n:<序号> ... <key>:<值>` 形式的逐帧 stats（PSNR/SSIM）。
@@ -1972,11 +2146,7 @@ fn parse_vmaf_json(stats_text: &str, pool: VmafPool) -> QualityResult {
         .get("version")
         .and_then(|version| version.as_str())
         .map(|version| format!("libvmaf {version}"));
-    QualityResult {
-        summary,
-        frames,
-        model_note,
-    }
+    QualityResult::basic(summary, frames, model_note)
 }
 
 fn vmaf_point_from_entry(entry: &serde_json::Value) -> Option<(u32, f64)> {
@@ -2002,11 +2172,7 @@ fn parse_partial_vmaf_json(stats_text: &str) -> QualityResult {
         .collect();
     frames.sort_by_key(|(index, _)| *index);
     frames.dedup_by_key(|(index, _)| *index);
-    QualityResult {
-        summary: None,
-        frames,
-        model_note,
-    }
+    QualityResult::basic(None, frames, model_note)
 }
 
 fn vmaf_frame_array_prefix(text: &str) -> Option<&str> {
@@ -2245,6 +2411,10 @@ mod tests {
             stats_dir: PathBuf::from("/tmp/quality-stats"),
             threads: Some(4),
             vmaf_cuda: false,
+            sampling: QualitySampling::full(),
+            trim: QualityTrim::default(),
+            seed: None,
+            unified: false,
         }
     }
 

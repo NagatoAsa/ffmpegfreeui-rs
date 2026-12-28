@@ -38,7 +38,7 @@ use super::plan::{
     PlanContext, PlannedTool, check_tool_match, mux_inputs_from_request, plan_dto,
     plan_tool as plan_tool_pure, trim_invalid_argument,
 };
-use super::quality::{run_quality_commands, run_vmaf_model_check};
+use super::quality::{run_quality_commands, run_quality_engine, run_vmaf_model_check};
 use super::runs::{
     BitrateSink, ExtractSink, ProcessSpec, ProcessStdio, QualityBegin, QualitySink, RunRegistry,
     StreamProbeSink, StreamProbeState, ToolProcess, VmafCheckSink, VmafCheckState,
@@ -884,19 +884,34 @@ impl ToolService {
         let events = self.events.clone();
         let process = self.process.clone();
         let (handle, run_id) = start_run(&self.runs, ToolKind::Quality);
+        let unified = job.unified;
         let spawned = std::thread::Builder::new()
             .name("ffmpegfreeui-rs-quality-run".to_owned())
             .spawn(move || {
-                run_quality_commands(
-                    &process,
-                    &paths,
-                    handle,
-                    sink,
-                    begin,
-                    &commands,
-                    &events,
-                    &background_log,
-                );
+                if unified {
+                    run_quality_engine(
+                        &process,
+                        &paths,
+                        handle,
+                        sink,
+                        begin,
+                        &job,
+                        &commands,
+                        &events,
+                        &background_log,
+                    );
+                } else {
+                    run_quality_commands(
+                        &process,
+                        &paths,
+                        handle,
+                        sink,
+                        begin,
+                        &commands,
+                        &events,
+                        &background_log,
+                    );
+                }
             });
         if let Err(error) = spawned {
             let message = format!("无法启动质量评测线程：{error}");
@@ -1368,7 +1383,9 @@ mod tests {
     };
     use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput, build_mux_command};
     use ffmpegfreeui_rs_core::tools::quality::{
-        QualityCandidate, QualityJob, QualityMetric, QualityResult, VMAF_NON_HDR_ERROR, VmafPool,
+        FrameScore, QualityCandidate, QualityJob, QualityMetric, QualityResult, QualitySampling,
+        QualityTrim, StatsMetric, StratifiedFrameTable, StratifiedTableParams, VMAF_NON_HDR_ERROR,
+        VmafPool,
     };
     use ffmpegfreeui_rs_core::tools::whisper::{WhisperFormat, WhisperLanguage, WhisperOptions};
     use ffmpegfreeui_rs_core::tools::{ToolProgram, quality};
@@ -2895,6 +2912,10 @@ esac
             stats_dir: stats_dir.to_path_buf(),
             threads: Some(1),
             vmaf_cuda,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         }
     }
 
@@ -5548,5 +5569,1276 @@ exit 0
             "拒绝后源文件不得被改动"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- 统一质量引擎（Q-01/Q-02/Q-03/Q-05） ---------------------------------
+
+    /// 测试用 36 秒 / 900 帧（25fps）媒体信息。
+    fn engine_media(duration_seconds: f64, rate: &str) -> MediaInfo {
+        let mut media = load_media_fixture("tools_quality_media.json");
+        media.format.duration = Some(duration_seconds);
+        for stream in &mut media.streams {
+            if stream.codec_type == "video" {
+                stream.r_frame_rate = Some(rate.to_owned());
+                stream.avg_frame_rate = Some(rate.to_owned());
+                stream.fps = None;
+                stream.duration = Some(duration_seconds);
+            }
+        }
+        media
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engine_job(
+        dir: &Path,
+        metrics: Vec<QualityMetric>,
+        sampling: QualitySampling,
+        media: &MediaInfo,
+        candidate_media: &MediaInfo,
+    ) -> (QualityJob, Vec<QualityCommand>) {
+        let job = QualityJob {
+            reference: PathBuf::from("/videos/ref.mkv"),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidate::new(
+                "/videos/dist.mkv",
+                Some(candidate_media.clone()),
+            )],
+            metrics,
+            model: None,
+            subsample: 1,
+            pool: VmafPool::Mean,
+            start: 0.0,
+            duration: None,
+            stats_dir: dir.join("tmp").join("quality-stats"),
+            threads: Some(1),
+            vmaf_cuda: false,
+            sampling,
+            trim: QualityTrim::default(),
+            seed: Some(42),
+            unified: true,
+        };
+        std::fs::create_dir_all(&job.stats_dir).expect("创建质量统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划兼容命令");
+        (job, commands)
+    }
+
+    fn shared_graph_extract_script() -> &'static str {
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  i=0
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    case "$i" in
+      0) {metric0} ;;
+      1) {metric1} ;;
+    esac
+    i=$((i+1))
+  done
+fi
+{extra}
+exit 0
+"#
+    }
+
+    fn engine_invocations(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("filter_complex"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn quality_engine_shares_decode_across_metrics_and_sums_in_error_domain() {
+        let dir = test_dir("quality-engine-shared");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = shared_graph_extract_script()
+            .replace("{inv}", &invocations.to_string_lossy())
+            .replace("{graph}", &graph_copy.to_string_lossy())
+            .replace(
+                "{metric0}",
+                r#"printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.123456\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=50.654321\nframe:2 pts:2 pts_time:0.08\nlavfi.psnr.psnr_avg=40.123456\nframe:3 pts:3 pts_time:0.12\nlavfi.psnr.psnr_avg=50.654321\n' > "$path""#,
+            )
+            .replace(
+                "{metric1}",
+                r#"printf 'n:1 Y:0.99 U:0.99 V:0.99 All:0.900000 (dB:0)\nn:2 Y:0.99 U:0.99 V:0.99 All:0.920000 (dB:0)\nn:3 Y:0.99 U:0.99 V:0.99 All:0.940000 (dB:0)\nn:4 Y:0.99 U:0.99 V:0.99 All:0.960000 (dB:0)\n' > "$path""#,
+            )
+            .replace("{extra}", "");
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr, QualityMetric::Ssim],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交统一引擎质量评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2, "{results:?}");
+        let psnr = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Psnr)
+            .map(|(_, _, result)| result.clone())
+            .expect("PSNR 结果");
+        let ssim = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Ssim)
+            .map(|(_, _, result)| result.clone())
+            .expect("SSIM 结果");
+        // Q-05：PSNR 在均方误差域汇总，帧值来自高精度 metadata（非两位小数 stats）。
+        let expected_psnr = -10.0
+            * ((10f64.powf(-40.123456 / 10.0) * 2.0 + 10f64.powf(-50.654321 / 10.0) * 2.0) / 4.0)
+                .log10();
+        assert!(
+            (psnr.summary.expect("PSNR 汇总") - expected_psnr).abs() < 1e-9,
+            "PSNR={:?} expected={expected_psnr}",
+            psnr.summary
+        );
+        assert_eq!(
+            psnr.frames,
+            vec![
+                (0, 40.123456),
+                (1, 50.654321),
+                (2, 40.123456),
+                (3, 50.654321)
+            ]
+        );
+        assert!(!psnr.sampled);
+        assert_eq!(psnr.error, None);
+        assert_eq!(psnr.processed_frames, 4);
+        assert_eq!(psnr.total_frames, 4);
+        assert_eq!(psnr.frame_step, 1);
+        assert_eq!(psnr.first_frame, 0);
+        assert!((psnr.start_seconds - 0.0).abs() < 1e-9);
+        assert!((ssim.summary.expect("SSIM 汇总") - 0.93).abs() < 1e-9);
+        assert_eq!(ssim.frames.len(), 4);
+        assert_eq!(ssim.total_frames, 4);
+        // Q-01：两个指标共享一次 FFmpeg 解码与同一滤镜图。
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "多指标应共享一次 FFmpeg：{calls:?}");
+        assert!(calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        assert!(calls[0].contains("-/filter_complex"), "{}", calls[0]);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("psnr=eof_action=endall"), "{graph}");
+        assert!(graph.contains("ssim=eof_action=endall"), "{graph}");
+        assert_eq!(
+            calls[0].matches("-i ").count(),
+            2,
+            "两路输入只登记一次：{graph}"
+        );
+        assert!(
+            !handle
+                .0
+                .quality_failures
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|_| true)
+        );
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains(&quality::format_score_text(expected_psnr, None)),
+            "日志成绩应为 5 位有效数字：{logs}"
+        );
+        assert!(logs.contains("共享解码"), "{logs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_full_vmaf_uses_selected_pool_and_shared_decode() {
+        let dir = test_dir("quality-engine-vmaf-full");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = shared_graph_extract_script()
+            .replace("{inv}", &invocations.to_string_lossy())
+            .replace("{graph}", &graph_copy.to_string_lossy())
+            .replace(
+                "{metric0}",
+                r#"printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=42.000000\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=42.000000\nframe:2 pts:2 pts_time:0.08\nlavfi.psnr.psnr_avg=42.000000\nframe:3 pts:3 pts_time:0.12\nlavfi.psnr.psnr_avg=42.000000\n' > "$path""#,
+            )
+            .replace(
+                "{metric1}",
+                r#"printf '{"version":"3.0.0","frames":[{"frameNum":0,"metrics":{"vmaf":90.0}},{"frameNum":1,"metrics":{"vmaf":85.0}},{"frameNum":2,"metrics":{"vmaf":95.0}},{"frameNum":3,"metrics":{"vmaf":80.0}}],"pooled_metrics":{"vmaf":{"mean":87.5,"min":80.0}}}' > "$path""#,
+            )
+            .replace("{extra}", "");
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let mut job = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr, QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &media,
+            &media,
+        )
+        .0;
+        job.pool = VmafPool::Min;
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交 VMAF 共享评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        let vmaf = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Vmaf)
+            .map(|(_, _, result)| result.clone())
+            .expect("VMAF 结果");
+        assert_eq!(vmaf.summary, Some(80.0), "VMAF min 池化在误差域/最小值汇总");
+        assert_eq!(vmaf.error, None);
+        assert!(!vmaf.sampled);
+        assert_eq!(vmaf.frames.len(), 4);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("libvmaf="), "{graph}");
+        assert!(graph.contains("pool=min"), "{graph}");
+        assert_eq!(engine_invocations(&invocations).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_sampling_uses_stratified_targets_and_2se() {
+        let dir = test_dir("quality-engine-sampling");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let table = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 900,
+            fps: 25.0,
+            vmaf_goal: 0.1,
+            seed: 42,
+        });
+        assert_eq!(table.width, 3);
+        let targets: Vec<u32> = table.new_targets(0, 2);
+        assert_eq!(targets.len(), 600);
+        let min_input = *targets.first().expect("目标首帧") as i64;
+        let max_input = *targets.last().expect("目标末帧") as i64;
+        let span = max_input - min_input;
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows=600 'BEGIN{{for(i=0;i<rows;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path"
+  done
+fi
+awk -v min={min_input} -v span={span} 'BEGIN{{for(n=0;n<=span;n++){{printf "[Parsed_showinfo_1 @ 0] showinfo@check0 n: %d pts: %d pts_time:0\n", n, (min+n)*40000; printf "[Parsed_showinfo_2 @ 0] showinfo@check1 n: %d pts: %d pts_time:0\n", n, (min+n)*40000}}}}' >&2
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.5;
+        let (job, commands) = engine_job(&dir, vec![QualityMetric::Ssim], sampling, &media, &media);
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交抽样质量评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        let result = &results[0].2;
+        assert!(result.sampled, "应标记为抽样估计值");
+        assert_eq!(result.processed_frames, 600);
+        assert_eq!(result.total_frames, 900);
+        assert_eq!(result.frame_step, 1);
+        let error = result.error.expect("抽样应带 2SE");
+        assert!(error > 0.0 && error < 0.5, "2SE={error}");
+        // 与 core 统计模块对同一批抽样帧的汇总一致。
+        let rows: Vec<FrameScore> = targets
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| FrameScore {
+                frame: *frame,
+                value: format!("{:.4}", 0.8 + 0.0001 * index as f64)
+                    .parse::<f64>()
+                    .expect("解析值"),
+                ..FrameScore::default()
+            })
+            .collect();
+        let expected = ffmpegfreeui_rs_core::tools::quality::summarize_scores(
+            &rows,
+            StatsMetric::Ssim,
+            900,
+            3,
+            2,
+            false,
+            VmafPool::Mean,
+        )
+        .expect("核心汇总");
+        assert!((result.summary.expect("汇总") - expected.score).abs() < 1e-9);
+        assert!((error - expected.error.expect("2SE")).abs() < 1e-9);
+        // 帧号是稀疏的分层目标帧（与分层帧表一致）。
+        let frames: Vec<u32> = result.frames.iter().map(|(frame, _)| *frame).collect();
+        assert_eq!(frames, targets);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("select='"), "{graph}");
+        assert!(graph.contains("showinfo@check0=checksum=0"), "{graph}");
+        assert!(graph.contains("trim=start_pts="), "{graph}");
+        assert_eq!(
+            engine_invocations(&invocations).len(),
+            1,
+            "命中 2SE 后应停止"
+        );
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("随机种子=42"), "{logs}");
+        assert!(logs.contains("第 1 轮"), "{logs}");
+        assert!(logs.contains("抽样 600/900 帧"), "{logs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_sampled_vmaf_locks_pool_and_subsample() {
+        let dir = test_dir("quality-engine-vmaf-sampled");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let table = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 900,
+            fps: 25.0,
+            vmaf_goal: 0.5,
+            seed: 42,
+        });
+        assert_eq!(table.width, 6);
+        let targets: Vec<u32> = table.new_targets(0, 2);
+        let targets_i32: Vec<i32> = targets.iter().map(|frame| *frame as i32).collect();
+        let params = quality::BranchInputParams {
+            metric: QualityMetric::Vmaf,
+            reference_first: 0,
+            candidate_first: 0,
+            reference_count: 900,
+            candidate_count: 900,
+            reference_fps: 25.0,
+            targets: &targets_i32,
+            sampled: true,
+            frame_step: 5,
+        };
+        let (input_frames, step) = quality::branch_input_frames(&params);
+        assert_eq!(step, 1, "抽样 VMAF 锁定 n_subsample=1");
+        let rows_count = input_frames.len();
+        let min_input = *input_frames.first().expect("输入首帧") as i64;
+        let max_input = *input_frames.last().expect("输入末帧") as i64;
+        let span = max_input - min_input;
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows={rows_count} 'BEGIN{{printf "{{\"version\":\"3.0.0\",\"frames\":["; for(r=0;r<rows;r++){{if(r>0)printf ","; printf "{{\"frameNum\":%d,\"metrics\":{{\"vmaf\":%.1f}}}}", r, 80.0+((r%13)*0.5)}} printf "]}}"}}' > "$path"
+  done
+fi
+awk -v min={min_input} -v span={span} 'BEGIN{{for(n=0;n<=span;n++){{printf "[Parsed_showinfo_1 @ 0] showinfo@check0 n: %d pts: %d pts_time:0\n", n, (min+n)*40000; printf "[Parsed_showinfo_2 @ 0] showinfo@check1 n: %d pts: %d pts_time:0\n", n, (min+n)*40000}}}}' >&2
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let mut sampling = QualitySampling::full();
+        sampling.vmaf = 0.5;
+        let (mut job, _) = engine_job(&dir, vec![QualityMetric::Vmaf], sampling, &media, &media);
+        job.pool = VmafPool::Min;
+        job.subsample = 5;
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交抽样 VMAF 评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        let result = results
+            .first()
+            .map(|(_, _, result)| result.clone())
+            .expect("VMAF 抽样结果");
+        assert!(result.sampled);
+        assert_eq!(result.processed_frames, targets.len() as u32);
+        assert_eq!(result.total_frames, 900);
+        assert_eq!(result.frame_step, 1, "抽样 VMAF 帧间隔固定 1");
+        // 邻帧映射：目标帧的值来自其所在行（含时域邻帧）。
+        let mut expected_rows = Vec::new();
+        let mut cursor = 0usize;
+        for (row, input) in input_frames.iter().enumerate() {
+            if cursor < targets_i32.len() && *input == targets_i32[cursor] {
+                let value = format!("{:.1}", 80.0 + (row % 13) as f64 * 0.5)
+                    .parse::<f64>()
+                    .expect("解析值");
+                expected_rows.push(FrameScore {
+                    frame: targets[cursor],
+                    value,
+                    ..FrameScore::default()
+                });
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, targets_i32.len());
+        let expected = ffmpegfreeui_rs_core::tools::quality::summarize_scores(
+            &expected_rows,
+            StatsMetric::Vmaf,
+            900,
+            6,
+            2,
+            false,
+            VmafPool::Mean,
+        )
+        .expect("核心汇总");
+        assert!(
+            (result.summary.expect("汇总") - expected.score).abs() < 1e-9,
+            "VMAF 抽样应按 mean 汇总：{:?} vs {}",
+            result.summary,
+            expected.score
+        );
+        assert!((result.error.expect("2SE") - expected.error.expect("2SE")).abs() < 1e-9);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("pool=mean"), "{graph}");
+        assert!(graph.contains("n_subsample=1"), "{graph}");
+        assert!(!graph.contains("pool=min"), "{graph}");
+        assert!(!graph.contains("n_subsample=5"), "{graph}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_unpairable_sampling_reports_clear_error() {
+        let dir = test_dir("quality-engine-unpairable");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            invocations.display()
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let reference_media = engine_media(36.0, "25/1");
+        // 候选媒体帧率不同（24fps）→ 逐帧时间戳无法配对。
+        let candidate_media = engine_media(36.0, "24/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.5;
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Ssim],
+            sampling,
+            &reference_media,
+            &candidate_media,
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交不可配对抽样");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].1, QualityMetric::Ssim);
+        assert_eq!(
+            failures[0].2,
+            "无法对齐抽样帧，请检查帧率和时间戳，或将 2SE 上限设为 0"
+        );
+        assert!(
+            handle.0.quality_results.lock().unwrap().is_empty(),
+            "不可配对时不得静默退回全量"
+        );
+        assert!(
+            engine_invocations(&invocations).is_empty(),
+            "抽样项在不可配对时不得启动 FFmpeg"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_isolates_prefailed_vmaf_without_ffmpeg_and_runs_other_metrics() {
+        let dir = test_dir("quality-engine-prefail");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = shared_graph_extract_script()
+            .replace("{inv}", &invocations.to_string_lossy())
+            .replace("{graph}", &graph_copy.to_string_lossy())
+            .replace(
+                "{metric0}",
+                r#"printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=41.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\nframe:2 pts:2 pts_time:0.08\nlavfi.psnr.psnr_avg=41.0\nframe:3 pts:3 pts_time:0.12\nlavfi.psnr.psnr_avg=41.0\n' > "$path""#,
+            )
+            .replace("{metric1}", ":")
+            .replace("{extra}", "");
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let mut job = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr, QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &media,
+            &media,
+        )
+        .0;
+        job.model = Some(quality::VmafModel::builtin("hdr_vmaf_v1.1.8_3d0h"));
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.metric == QualityMetric::Vmaf
+                    && command.prefailed.as_deref() == Some(VMAF_NON_HDR_ERROR))
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交预失败隔离评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "PSNR 应照常完成：{results:?}");
+        assert_eq!(results[0].1, QualityMetric::Psnr);
+        assert_eq!(results[0].2.summary, Some(41.0));
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].1, QualityMetric::Vmaf);
+        assert_eq!(failures[0].2, VMAF_NON_HDR_ERROR);
+        assert_eq!(engine_invocations(&invocations).len(), 1);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(
+            !graph.contains("libvmaf"),
+            "预失败 VMAF 不得进入滤镜图：{graph}"
+        );
+        assert!(graph.contains("psnr="), "{graph}");
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("非HDR，HDR模型但是是非HDR源"), "{logs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_applies_start_and_duration_bounds() {
+        let dir = test_dir("quality-engine-bounds");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = shared_graph_extract_script()
+            .replace("{inv}", &invocations.to_string_lossy())
+            .replace("{graph}", &graph_copy.to_string_lossy())
+            .replace(
+                "{metric0}",
+                r#"printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=44.0\n' > "$path""#,
+            )
+            .replace("{metric1}", ":")
+            .replace("{extra}", "");
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let mut job = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        )
+        .0;
+        job.start = 1.0;
+        job.duration = Some(1.0);
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交带起止区间的评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let invocations_text = std::fs::read_to_string(&invocations).expect("读取调用记录");
+        assert!(
+            invocations_text.contains("-ss 1.000000"),
+            "{invocations_text}"
+        );
+        assert!(
+            invocations_text.contains("-t 1.000000"),
+            "{invocations_text}"
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1);
+        let result = &results[0].2;
+        assert!(
+            (result.start_seconds - 1.0).abs() < 1e-9,
+            "{:?}",
+            result.start_seconds
+        );
+        assert_eq!(result.frames, vec![(0, 40.0), (1, 44.0)]);
+        assert_eq!(result.first_frame, 25, "master 25fps 下 1 秒起点为第 25 帧");
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("有效区间 [1.000000, 2.000000) 秒"), "{logs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn quality_engine_real_ffmpeg_shared_sampling_and_vmaf_if_configured() {
+        let Ok(ffmpeg_env) = std::env::var("FFMPEGFREEUI_RS_TEST_QUALITY_FFMPEG") else {
+            return;
+        };
+        let ffmpeg = PathBuf::from(&ffmpeg_env);
+        let ffprobe = ffmpeg.with_file_name("ffprobe");
+        if !ffmpeg.is_file() || !ffprobe.is_file() {
+            return;
+        }
+        let dir = test_dir("quality-engine-real");
+        let make_clip = |path: &Path, extra: &[&str]| {
+            let out = Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=30:duration=25",
+                ])
+                .args(extra)
+                .args(["-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p"])
+                .arg(path)
+                .output()
+                .expect("运行真实 ffmpeg 生成测试素材");
+            assert!(
+                out.status.success(),
+                "生成素材失败：{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let reference_path = dir.join("ref.mp4");
+        let candidate_path = dir.join("dist.mp4");
+        make_clip(&reference_path, &[]);
+        make_clip(
+            &candidate_path,
+            &["-vf", "scale=320:240,eq=brightness=0.01"],
+        );
+        let service = service_with_paths(
+            &FfmpegPaths {
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: ffprobe.clone(),
+                ffplay: None,
+            },
+            &dir.join("tmp"),
+        );
+        let reference_media = service
+            .probe_media(FfmpegFeature::Quality, &reference_path)
+            .expect("探测参考素材");
+        let candidate_media = service
+            .probe_media(FfmpegFeature::Quality, &candidate_path)
+            .expect("探测对比素材");
+        assert_eq!(
+            reference_media
+                .primary_video()
+                .and_then(|video| video.frame_rate()),
+            Some(30.0)
+        );
+
+        // 1) 三指标共享解码 + 默认自适应抽样（2SE 阈值/时间轴/showinfo 对齐/误差域汇总）。
+        let handle = RecordingSink::default();
+        let sink: Arc<dyn QualitySink> = Arc::new(handle.clone());
+        let job = QualityJob {
+            reference: reference_path.clone(),
+            reference_media: Some(reference_media.clone()),
+            candidates: vec![QualityCandidate::new(
+                candidate_path.clone(),
+                Some(candidate_media.clone()),
+            )],
+            metrics: vec![
+                QualityMetric::Psnr,
+                QualityMetric::Ssim,
+                QualityMetric::Xpsnr,
+            ],
+            model: None,
+            subsample: 1,
+            pool: VmafPool::Mean,
+            start: 0.0,
+            duration: None,
+            stats_dir: dir.join("stats-shared"),
+            threads: Some(2),
+            vmaf_cuda: false,
+            sampling: QualitySampling::default(),
+            trim: QualityTrim::default(),
+            seed: Some(7),
+            unified: true,
+        };
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let run_id = service
+            .start_quality(
+                job,
+                commands,
+                "真实 ffmpeg 共享抽样".to_owned(),
+                false,
+                Some(sink),
+            )
+            .expect("提交共享抽样评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert!(
+            failures.is_empty(),
+            "真实 ffmpeg 共享抽样失败：{failures:?}"
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 3, "{results:?}");
+        for (_, metric, result) in &results {
+            let summary = result
+                .summary
+                .unwrap_or_else(|| panic!("{metric:?} 缺少汇总"));
+            assert!(summary.is_finite(), "{metric:?} 汇总非有限");
+            assert!(!result.frames.is_empty(), "{metric:?} 缺少逐帧数据");
+            let frames: Vec<u32> = result.frames.iter().map(|(frame, _)| *frame).collect();
+            assert!(
+                frames.windows(2).all(|pair| pair[0] < pair[1]),
+                "帧号应严格递增"
+            );
+            if result.sampled {
+                assert!(result.error.is_some(), "{metric:?} 抽样应带 2SE");
+                assert!(
+                    result.processed_frames < result.total_frames,
+                    "{metric:?} 抽样帧数应小于总帧数：{result:?}"
+                );
+            }
+            assert!(
+                result.total_frames >= 700,
+                "{metric:?} 总帧数异常：{}",
+                result.total_frames
+            );
+        }
+        let psnr = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Psnr)
+            .map(|(_, _, result)| result.clone())
+            .expect("PSNR 结果");
+        assert!(
+            psnr.frames
+                .iter()
+                .all(|(_, value)| (25.0..60.0).contains(value) || *value == 100.0),
+            "PSNR 帧值范围异常：{:?}",
+            &psnr.frames[..psnr.frames.len().min(5)]
+        );
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("共享解码"), "{logs}");
+
+        // 2) 关闭抽样回全量 + VMAF 全量（真实 libvmaf JSON/模型）。
+        let handle = RecordingSink::default();
+        let sink: Arc<dyn QualitySink> = Arc::new(handle.clone());
+        let job = QualityJob {
+            reference: reference_path.clone(),
+            reference_media: Some(reference_media),
+            candidates: vec![QualityCandidate::new(candidate_path, Some(candidate_media))],
+            metrics: vec![QualityMetric::Psnr, QualityMetric::Vmaf],
+            model: Some(quality::VmafModel::builtin("vmaf_v0.6.1")),
+            subsample: 1,
+            pool: VmafPool::Mean,
+            start: 0.0,
+            duration: None,
+            stats_dir: dir.join("stats-full"),
+            threads: Some(2),
+            vmaf_cuda: false,
+            sampling: QualitySampling::full(),
+            trim: QualityTrim::default(),
+            seed: None,
+            unified: true,
+        };
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划命令");
+        let run_id = service
+            .start_quality(
+                job,
+                commands,
+                "真实 ffmpeg 全量".to_owned(),
+                false,
+                Some(sink),
+            )
+            .expect("提交全量评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert!(failures.is_empty(), "真实 ffmpeg 全量失败：{failures:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        let vmaf = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Vmaf)
+            .map(|(_, _, result)| result.clone())
+            .expect("VMAF 结果");
+        assert!(!vmaf.sampled);
+        assert_eq!(vmaf.error, None);
+        assert!(
+            vmaf.summary
+                .is_some_and(|value| value > 30.0 && value <= 100.0)
+        );
+        assert!(
+            vmaf.frames.len() >= 700,
+            "VMAF 应产出全部帧：{}",
+            vmaf.frames.len()
+        );
+        let psnr = results
+            .iter()
+            .find(|(_, metric, _)| *metric == QualityMetric::Psnr)
+            .map(|(_, _, result)| result.clone())
+            .expect("PSNR 结果");
+        assert!(!psnr.sampled);
+        assert!(psnr.frames.len() >= 700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_sampling_continues_rounds_until_census() {
+        let dir = test_dir("quality-engine-rounds");
+        let invocations = dir.join("invocations.log");
+        let counter = dir.join("round.txt");
+        let table = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 900,
+            fps: 25.0,
+            vmaf_goal: 0.1,
+            seed: 42,
+        });
+        assert_eq!(table.width, 3);
+        let targets1: Vec<u32> = table.new_targets(0, 2);
+        assert_eq!(targets1.len(), 600);
+        let rows1: Vec<FrameScore> = targets1
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| FrameScore {
+                frame: *frame,
+                value: format!("{:.4}", 0.8 + 0.0001 * index as f64)
+                    .parse::<f64>()
+                    .expect("解析"),
+                ..FrameScore::default()
+            })
+            .collect();
+        let first = ffmpegfreeui_rs_core::tools::quality::summarize_scores(
+            &rows1,
+            StatsMetric::Ssim,
+            900,
+            3,
+            2,
+            false,
+            VmafPool::Mean,
+        )
+        .expect("首轮汇总");
+        let first_error = first.error.expect("首轮应有 2SE");
+        assert!(!first.can_stop(0.000_001), "首轮 2SE 应大于极小阈值");
+        let depth2 = table.next_depth(2, Some(first_error), 0.000_001);
+        assert_eq!(depth2, 3, "补样深度应推进到层宽");
+        let targets2: Vec<u32> = table.new_targets(2, depth2);
+        assert_eq!(targets2.len(), 300);
+        let min1 = *targets1.first().expect("首帧") as i64;
+        let span1 = *targets1.last().expect("末帧") as i64 - min1;
+        let min2 = *targets2.first().expect("首帧") as i64;
+        let span2 = *targets2.last().expect("末帧") as i64 - min2;
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+counter='{counter}'
+if [ -n "$graph" ]; then
+  round=$(cat "$counter" 2>/dev/null || echo 0)
+  round=$((round+1))
+  echo "$round" > "$counter"
+  rows=600
+  if [ "$round" != "1" ]; then rows=300; fi
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows="$rows" 'BEGIN{{for(i=0;i<rows;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path"
+  done
+  if [ "$round" = "1" ]; then
+    min={min1}; span={span1}
+  else
+    min={min2}; span={span2}
+  fi
+  awk -v min="$min" -v span="$span" 'BEGIN{{for(n=0;n<=span;n++){{printf "[Parsed_showinfo_1 @ 0] showinfo@check0 n: %d pts: %d pts_time:0\n", n, (min+n)*40000; printf "[Parsed_showinfo_2 @ 0] showinfo@check1 n: %d pts: %d pts_time:0\n", n, (min+n)*40000}}}}' >&2
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            counter = counter.display(),
+            min1 = min1,
+            span1 = span1,
+            min2 = min2,
+            span2 = span2,
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.000_001;
+        let (job, commands) = engine_job(&dir, vec![QualityMetric::Ssim], sampling, &media, &media);
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交多轮抽样");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(
+            results.len(),
+            1,
+            "results={results:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let result = &results[0].2;
+        assert_eq!(result.processed_frames, 900, "两轮补样后应覆盖全部帧");
+        assert_eq!(result.total_frames, 900);
+        assert!(!result.sampled, "普查后不再标记为抽样");
+        assert_eq!(result.error, None);
+        assert_eq!(result.frames.len(), 900);
+        let sum = |count: usize| -> f64 {
+            (0..count)
+                .map(|index| {
+                    format!("{:.4}", 0.8 + 0.0001 * index as f64)
+                        .parse::<f64>()
+                        .expect("解析")
+                })
+                .sum::<f64>()
+        };
+        let expected = (sum(600) + sum(300)) / 900.0;
+        assert!(
+            (result.summary.expect("汇总") - expected).abs() < 1e-9,
+            "普查均值应合并两轮帧值：{:?} vs {expected}",
+            result.summary
+        );
+        assert_eq!(engine_invocations(&invocations).len(), 2, "首轮 + 补样一轮");
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("第 1 轮"), "{logs}");
+        assert!(logs.contains("第 2 轮"), "{logs}");
+        assert!(
+            logs.contains("普查") || logs.contains("抽样 900/900 帧") || logs.contains("0."),
+            "{logs}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_falls_back_when_ffmpeg_lacks_branch_progress() {
+        let dir = test_dir("quality-engine-no-progress");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+case " $* " in
+  *" -stats_mux_pre "*) echo "Unrecognized option 'stats_mux_pre'." >&2; exit 1 ;;
+esac
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.000000\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=42.000000\n' > "$path"
+  done
+fi
+exit 0
+"#,
+            inv = invocations.display()
+        );
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交能力回退评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].2.summary.is_some());
+        let calls = engine_invocations(&invocations);
+        assert_eq!(
+            calls.len(),
+            2,
+            "首次因 stats_mux_pre 失败后应去掉该能力重试：{calls:?}"
+        );
+        assert!(calls[0].contains("-stats_mux_pre"), "{}", calls[0]);
+        assert!(!calls[1].contains("-stats_mux_pre"), "{}", calls[1]);
+        assert!(calls[1].contains("-map"), "{}", calls[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_hardware_failure_retries_software_decode() {
+        let dir = test_dir("quality-engine-hw-fallback");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+case " $* " in
+  *" -hwaccel auto "*) echo "hardware decode failed" >&2; exit 1 ;;
+esac
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=44.000000\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=44.000000\n' > "$path"
+  done
+fi
+exit 0
+"#,
+            inv = invocations.display()
+        );
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交硬解回退评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].2.summary, Some(44.0));
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        assert!(calls[1].contains("-hwaccel none"), "{}", calls[1]);
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("硬件优先执行失败，改用软件解码，保留原评分模型。"),
+            "{logs}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_cancel_marks_cancelled_without_results() {
+        let dir = test_dir("quality-engine-cancel");
+        let script = r#"#!/bin/sh
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=38.000000\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=39.000000\n' > "$path"
+  done
+fi
+exec sleep 10
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, script, "#!/bin/sh\nexit 1\n");
+        let media = load_media_fixture("tools_quality_media.json");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交可取消评测");
+        let got_live = wait_until(
+            || {
+                handle
+                    .0
+                    .live_appends
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, _, frames)| frames.len() >= 2)
+            },
+            Duration::from_secs(4),
+        );
+        assert!(got_live, "取消前应已发布实时帧");
+        assert!(service.cancel_run(&run_id), "运行中取消应返回 true");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Cancelled, "{dto:?}");
+        assert_eq!(*handle.0.quality_finish.lock().unwrap(), Some((true, None)));
+        assert!(
+            handle.0.quality_results.lock().unwrap().is_empty(),
+            "取消不得产生汇总结果"
+        );
+        assert!(
+            !handle
+                .0
+                .quality_cancelled_metrics
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "取消应标记未完成指标"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_quality_maps_sampling_thresholds_and_trim_options() {
+        use crate::tools::plan::PlanContext;
+        let media = load_media_fixture("tools_quality_media.json");
+        let base_request = || QualityRequest {
+            reference: "/videos/ref.mkv".to_owned(),
+            reference_media: Some(media.clone()),
+            candidates: vec![QualityCandidateRequest {
+                path: "/videos/dist.mkv".to_owned(),
+                media: Some(media.clone()),
+            }],
+            ..QualityRequest::default()
+        };
+        let context = PlanContext::default();
+        // 默认：抽样 SSIM/VMAF/XPSNR、PSNR 关闭、默认阈值、trim/outliers 关闭、统一引擎开启。
+        let plan = crate::tools::quality::plan_quality(&context, &base_request());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let job = &plan.job;
+        assert_eq!(
+            job.metrics,
+            vec![
+                QualityMetric::Ssim,
+                QualityMetric::Vmaf,
+                QualityMetric::Xpsnr
+            ]
+        );
+        assert_eq!(job.sampling.ssim, 0.001);
+        assert_eq!(job.sampling.vmaf, 0.1);
+        assert_eq!(job.sampling.xpsnr, 0.1);
+        assert!(!job.trim.edges && !job.trim.outliers);
+        assert!(job.unified);
+        // 阈值按 2 位有效数字规范化；0 = 该项全量；sampling=false 回退全部全量。
+        let mut request = base_request();
+        request.metrics = vec![QualityMetricDto::Psnr, QualityMetricDto::Ssim];
+        request.thresholds.psnr = 0.00125;
+        request.thresholds.ssim = 0.0;
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.job.sampling.psnr, 0.0013, "阈值规范化为 2 位有效数字");
+        assert_eq!(plan.job.sampling.ssim, 0.0, "阈值 0 = 该项逐帧全量");
+        assert!(!plan.job.sampling.any_sampling(&[QualityMetric::Ssim]));
+        let mut request = base_request();
+        request.sampling = false;
+        request.thresholds.psnr = 5.0;
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.job.sampling, QualitySampling::full(), "关闭抽样回全量");
+        // 长片掐头去尾/去极值/手动片头片尾/种子透传。
+        let mut request = base_request();
+        request.trim = true;
+        request.outliers = true;
+        request.head = Some(1.0);
+        request.tail = Some(5.0);
+        request.seed = Some(9);
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.job.trim.edges && plan.job.trim.outliers);
+        assert_eq!(plan.job.trim.head_seconds, Some(1.0));
+        assert_eq!(plan.job.trim.tail_seconds, Some(5.0));
+        assert_eq!(plan.job.seed, Some(9));
+        // 非法阈值/片头片尾明确报错。
+        let mut request = base_request();
+        request.sampling = true;
+        request.thresholds.vmaf = -1.0;
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(
+            plan.errors.iter().any(|error| error.contains("2SE")),
+            "{:?}",
+            plan.errors
+        );
+        let mut request = base_request();
+        request.head = Some(5.0);
+        request.tail = Some(5.0);
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(
+            plan.errors
+                .iter()
+                .any(|error| error.contains("片尾时间必须大于片头时间")),
+            "{:?}",
+            plan.errors
+        );
+        let mut request = base_request();
+        request.head = Some(f64::NAN);
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(
+            plan.errors.iter().any(|error| error.contains("片头时间")),
+            "{:?}",
+            plan.errors
+        );
+        // 显式旧式全量请求（四项指标 + sampling=false）仍完整兼容。
+        let mut request = base_request();
+        request.metrics = QualityMetricDto::ALL.to_vec();
+        request.sampling = false;
+        let plan = crate::tools::quality::plan_quality(&context, &request);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.job.metrics.len(), 4);
+        assert_eq!(plan.commands.len(), 4);
     }
 }

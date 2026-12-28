@@ -29,14 +29,14 @@ use crate::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::settings::CustomVideoEncoder;
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::settings::SystemStateWhileRunning;
 use ffmpegfreeui_rs_core::settings::{
     FailedOutputDelete, QUEUE_LOG_KEEP_OPTIONS, QUEUE_PROGRESS_LOG_KEEP_OPTIONS,
     QUEUE_REFRESH_INTERVAL_OPTIONS_MS, Settings, TaskNameObfuscation, ThemeMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_core::settings::{LinuxBackend, WindowChromeMode};
-#[cfg(not(target_arch = "wasm32"))]
-use ffmpegfreeui_rs_core::settings::{PanelResetOnReturn, SystemStateWhileRunning};
 use ffmpegfreeui_rs_platform::window_env::WindowBackendHost;
 #[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_platform::window_env::window_backend_setting_available;
@@ -46,7 +46,7 @@ use crate::pages::queue::QueueBridge;
 #[cfg(not(feature = "e2e"))]
 use crate::pages::sub_nav;
 use crate::pages::sub_nav_panel;
-use crate::state::{AppState, SETTINGS_NAV, SettingsPage};
+use crate::state::{AppState, SETTINGS_NAV, SettingsPage, with_ffmpeg_permission_hint};
 use crate::theme::{Theme, sanitize_scale};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::widgets::ListAction;
@@ -120,13 +120,48 @@ const SHOW_HIDE_OPTIONS: [(bool, &str); 2] = [(true, "显示"), (false, "隐藏"
 /// 索引 0 = 自动开始任务（默认）。本软件的设置模型是 `queue.auto_start: bool`。
 const AUTO_START_OPTIONS: [(bool, &str); 2] = [(true, "自动开始任务"), (false, "手动开始任务")];
 
-/// 3FUI `任务失败自动删除输出文件` 三态（`Form_v6_设置_功能设定.Designer.vb:175-177`）：
+/// 3FUI `任务失败自动删除输出文件` 桌面三态（`Form_v6_设置_功能设定.Designer.vb:175-177`）：
 /// 0=删除到回收站（默认）/1=彻底删除/2=什么都不做。
 const FAILED_OUTPUT_DELETE_OPTIONS: [(FailedOutputDelete, &str); 3] = [
     (FailedOutputDelete::RecycleBin, "删除到回收站"),
     (FailedOutputDelete::Permanently, "彻底删除"),
     (FailedOutputDelete::DoNothing, "什么都不做"),
 ];
+
+/// Web 端没有「删除到回收站」：只保留彻底删除/什么都不做，默认彻底删除。
+const WEB_FAILED_OUTPUT_DELETE_OPTIONS: [(FailedOutputDelete, &str); 2] = [
+    (FailedOutputDelete::Permanently, "彻底删除"),
+    (FailedOutputDelete::DoNothing, "什么都不做"),
+];
+
+/// 失败输出处理下拉候选：桌面三态，Web 两态（不显示回收站选项）。
+fn failed_output_delete_options(web: bool) -> &'static [(FailedOutputDelete, &'static str)] {
+    if web {
+        &WEB_FAILED_OUTPUT_DELETE_OPTIONS
+    } else {
+        &FAILED_OUTPUT_DELETE_OPTIONS
+    }
+}
+
+/// 失败输出处理行说明（3FUI 数值语义；Web 默认彻底删除）。
+fn failed_output_delete_hint(web: bool) -> &'static str {
+    if web {
+        "1=彻底删除（默认）/2=什么都不做；仅处理本任务本次创建的 .mp4 输出"
+    } else {
+        "0=删除到回收站（默认）/1=彻底删除/2=什么都不做；仅处理本任务本次创建的 .mp4 输出"
+    }
+}
+
+/// Web 端把旧值 0（回收站）按彻底删除显示/处理；返回是否发生归一。
+fn normalize_failed_output_delete_for_web(web: bool, value: &mut FailedOutputDelete) -> bool {
+    if !web {
+        return false;
+    }
+    let effective = value.web_effective();
+    let changed = effective != *value;
+    *value = effective;
+    changed
+}
 
 /// 3FUI `是否启用提示音` 二态（`Form_v6_设置_功能设定.Designer.vb:611-612`），默认启用。
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,26 +181,12 @@ const SYSTEM_STATE_OPTIONS: [(SystemStateWhileRunning, &str); 3] = [
     (SystemStateWhileRunning::Default, "默认状态（不推荐）"),
 ];
 
-/// 3FUI `是否自动重置参数面板到第一个页面` 二态（`Form_v6_设置_功能设定.Designer.vb:503-504`），
-/// 默认索引 0 = 不要自动重置页面。
-#[cfg(not(target_arch = "wasm32"))]
-const PANEL_RESET_OPTIONS: [(PanelResetOnReturn, &str); 2] = [
-    (PanelResetOnReturn::KeepCurrent, "不要自动重置页面"),
-    (PanelResetOnReturn::Overview, "自动切到参数总览"),
-];
-
 /// 3FUI `任务名称混淆` 三态（`Form_v6_设置_功能设定.Designer.vb:448-450`），默认索引 0。
 const TASK_NAME_OPTIONS: [(TaskNameObfuscation, &str); 3] = [
     (TaskNameObfuscation::None, "默认"),
     (TaskNameObfuscation::Neko, "我请来了喵喵星神"),
     (TaskNameObfuscation::Huaqiang, "华强买瓜宇宙"),
 ];
-
-/// 3FUI `独立参数面板自动切预设管理` 二态
-/// （`Form_v6_设置_功能设定.Designer.vb:394-395`），默认索引 0 = 默认第一个页面。
-#[cfg(not(target_arch = "wasm32"))]
-const STANDALONE_PANEL_OPTIONS: [(bool, &str); 2] =
-    [(false, "默认第一个页面"), (true, "自动切到预设管理")];
 
 /// 3FUI `自动开始数量` 10 档（`Form_v6_设置_性能调度.Designer.vb:161-170`）：
 /// 索引 0..=9 对应「同时进行 1..10 个任务」，默认索引 0。
@@ -958,12 +979,13 @@ fn render_interface_for_host(
 fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) -> bool {
     let mut changed = false;
 
-    // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：11 个行为下拉
-    // （y93/135/177/219/261/303/345/387/429/471/513，combo x=0 + HCL 说明 x=200）。
+    // 3FUI `Form_v6_设置_功能设定` 上→下（Designer y 序）：行为下拉
+    // （combo x=0 + HCL 说明 x=200）。v0.11.2 移除两个死设置（参数面板重置/独立参数面板
+    // 自动切预设管理）后不再显示这两行。
     // v0.11.0 已移除“设置工作目录”（子进程继承应用当前目录）与旧手动路径设置；
     // 本软件的 ffmpeg 能力探测/关闭行为为附加分组，放在 3FUI 行之后。
     flat_group(ui, |ui| {
-        // 3FUI 的 11 行是相邻的 42 高 ModernPanel（y 间隔 42），不额外留行间距。
+        // 3FUI 的行为行是相邻的 42 高 ModernPanel（y 间隔 42），不额外留行间距。
         ui.spacing_mut().item_spacing.y = 0.0;
         // 桌面专属行为项：原生可编辑；Web 端静默隐藏（不提交 PATCH，见 ui-web core::settings）。
         #[cfg(not(target_arch = "wasm32"))]
@@ -1000,18 +1022,6 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiC
             state.settings.queue.auto_start = auto_start;
             changed = true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            changed |= row_combo_inline(
-                ui,
-                "从主选项卡切回参数面板是否需要重置到第一个页面",
-                "切回参数面板的页面：不要自动重置页面（默认）/ 自动切到参数总览",
-                &mut state.settings.behavior.reset_panel_on_return,
-                &PANEL_RESET_OPTIONS,
-                SETTINGS_COMBO_WIDTH,
-                "behavior.reset_panel_on_return",
-            );
-        }
         changed |= row_combo_inline(
             ui,
             "你这任务正经吗？",
@@ -1021,27 +1031,18 @@ fn render_behavior(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiC
             SETTINGS_COMBO_WIDTH,
             "behavior.task_name_obfuscation",
         );
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            changed |= row_combo_inline(
-                ui,
-                "打开独立参数面板时要自动切到预设管理吗？",
-                "打开独立参数面板时：默认第一个页面 / 自动切到预设管理",
-                &mut state
-                    .settings
-                    .behavior
-                    .open_standalone_panel_in_preset_manager,
-                &STANDALONE_PANEL_OPTIONS,
-                SETTINGS_COMBO_WIDTH,
-                "behavior.open_standalone_panel_in_preset_manager",
-            );
-        }
+        // Web 端没有「删除到回收站」：两态、默认彻底删除；旧值 0 按彻底删除显示/处理。
+        let web = cfg!(target_arch = "wasm32");
+        changed |= normalize_failed_output_delete_for_web(
+            web,
+            &mut state.settings.behavior.failed_output_delete,
+        );
         changed |= row_combo_inline(
             ui,
             "任务失败或手动停止时是否删除报废 MP4",
-            "0=删除到回收站（默认）/1=彻底删除/2=什么都不做；仅处理本任务本次创建的 .mp4 输出",
+            failed_output_delete_hint(web),
             &mut state.settings.behavior.failed_output_delete,
-            &FAILED_OUTPUT_DELETE_OPTIONS,
+            failed_output_delete_options(web),
             SETTINGS_COMBO_WIDTH,
             "behavior.failed_output_delete",
         );
@@ -1133,9 +1134,10 @@ fn render_capabilities(state: &AppState, ui: &mut egui::Ui) {
         return;
     }
     if let Some(error) = &state.capabilities_error {
+        let error = with_ffmpeg_permission_hint(error.clone());
         ui.horizontal(|ui| {
             widgets::chip(ui, "探测失败", theme.error);
-            widgets::wrapped_label(ui, error.clone(), theme.error, theme.font_small);
+            widgets::wrapped_label(ui, error, theme.error, theme.font_small);
         });
         return;
     }
@@ -1248,18 +1250,12 @@ fn render_schedule(state: &mut AppState, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
 
     // 3FUI `Form_v6_设置_性能调度`（Designer y 序）：
-    // 处理器核心（HCL y20 + Panel2 y45：MTB 200 + 10 + MTB 100 + 行尾提示）
+    // 处理器核心（HCL y20 + Panel2 y45：MTB 200；v0.11.2 移除未接线的快速填写占位）
     // → 自动开始数量(HCL y87 + Panel1 y132 combo 200)
     // → 编码队列刷新速度(HCL y174 + Panel3 y219 combo 200)。
     flat_group(ui, |ui| {
         widgets::section_title(ui, "处理器核心");
         setting_note(ui, "任务处理器里的处理器相关性，仅对新任务生效");
-        // 3FUI 6.5.2 没有任何该文本框的 TextChanged/KeyDown handler（全仓仅 Designer 引用），
-        // 因此这里同样只复刻 UI 占位，不臆造快速填写逻辑（仅 UI）。
-        let quick_fill_id = egui::Id::unique("settings-processor-quick-fill");
-        let mut quick_fill = ui
-            .data_mut(|data| data.get_temp::<String>(quick_fill_id))
-            .unwrap_or_default();
         settings_row(ui, |ui| {
             let affinity_response = widgets::text_field(
                 ui,
@@ -1270,17 +1266,7 @@ fn render_schedule(state: &mut AppState, ui: &mut egui::Ui) -> bool {
             );
             changed = affinity_response.changed();
             record_anchor("schedule.processor_affinity", &affinity_response);
-            ui.add_space(widgets::FORM_LABEL_GAP);
-            let _ = widgets::text_field(ui, "processor-quick-fill", &mut quick_fill, "", 100.0);
-            ui.add_space(widgets::FORM_LABEL_GAP);
-            ui.label(
-                egui::RichText::new("短文本框：输入 ?~? 然后 Enter 来快速填写")
-                    .size(state.theme.font_small)
-                    .color(state.theme.text_secondary),
-            )
-            .on_hover_text("该快速填写功能为界面占位，尚未接入实际逻辑");
         });
-        ui.data_mut(|data| data.insert_temp(quick_fill_id, quick_fill));
     });
 
     flat_group(ui, |ui| {
@@ -1997,59 +1983,105 @@ mod tests {
 
     #[test]
     fn behavior_page_renders_3fui_u4_behavior_settings() {
-        // 3FUI `Form_v6_设置_功能设定.Designer.vb:376,430,485,647`（HtmlColorLabel 文案逐字）
-        // 与 Items(:394-395,448-450,503-504,665-667)；默认均索引 0。
+        // 3FUI `Form_v6_设置_功能设定.Designer.vb:376,430,647`（HtmlColorLabel 文案逐字）
+        // 与 Items(:448-450,665-667)；默认均索引 0。
         let (state, texts) = render_settings_texts(SettingsPage::Behavior, |_| {});
         assert_has_text(&texts, "有任务时系统要保持什么状态");
         assert_has_text(&texts, "阻止系统休眠（默认）");
-        assert_has_text(&texts, "从主选项卡切回参数面板是否需要重置到第一个页面");
-        assert_has_text(&texts, "不要自动重置页面");
         assert_has_text(&texts, "你这任务正经吗？");
         assert_has_text(&texts, "默认");
-        assert_has_text(&texts, "打开独立参数面板时要自动切到预设管理吗？");
-        assert_has_text(&texts, "默认第一个页面");
         assert_eq!(
             state.settings.behavior.system_state_while_running,
             ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::PreventSleep
         );
         assert_eq!(
-            state.settings.behavior.reset_panel_on_return,
-            ffmpegfreeui_rs_core::settings::PanelResetOnReturn::KeepCurrent
-        );
-        assert_eq!(
             state.settings.behavior.task_name_obfuscation,
             ffmpegfreeui_rs_core::settings::TaskNameObfuscation::None
         );
-        assert!(
-            !state
-                .settings
-                .behavior
-                .open_standalone_panel_in_preset_manager
-        );
+        // v0.11.2 移除两个死设置：不再渲染其行标签与候选。
+        for removed in [
+            "从主选项卡切回参数面板是否需要重置到第一个页面",
+            "不要自动重置页面",
+            "自动切到参数总览",
+            "打开独立参数面板时要自动切到预设管理吗？",
+            "默认第一个页面",
+            "自动切到预设管理",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text.contains(removed)),
+                "死设置文案「{removed}」不应再出现：{texts:#?}"
+            );
+        }
 
         // 非默认值应显示 3FUI 候选文案（顺序：默认 → 非默认）。
         let (_, texts) = render_settings_texts(SettingsPage::Behavior, |state| {
             state.settings.behavior.system_state_while_running =
                 ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::PreventDisplaySleep;
-            state.settings.behavior.reset_panel_on_return =
-                ffmpegfreeui_rs_core::settings::PanelResetOnReturn::Overview;
             state.settings.behavior.task_name_obfuscation =
                 ffmpegfreeui_rs_core::settings::TaskNameObfuscation::Huaqiang;
-            state
-                .settings
-                .behavior
-                .open_standalone_panel_in_preset_manager = true;
         });
         assert_has_text(&texts, "阻止显示器超时关闭");
-        assert_has_text(&texts, "自动切到参数总览");
         assert_has_text(&texts, "华强买瓜宇宙");
-        assert_has_text(&texts, "自动切到预设管理");
+    }
+
+    #[test]
+    fn failed_output_delete_options_follow_platform_and_web_never_shows_recycle_bin() {
+        // Web：只显示彻底删除/什么都不做，默认彻底删除，不显示回收站选项。
+        let web = failed_output_delete_options(true);
+        assert_eq!(
+            web,
+            [
+                (FailedOutputDelete::Permanently, "彻底删除"),
+                (FailedOutputDelete::DoNothing, "什么都不做"),
+            ]
+        );
+        assert!(
+            !web.iter()
+                .any(|(value, label)| *value == FailedOutputDelete::RecycleBin
+                    || label.contains("回收站")),
+            "Web 候选不得包含回收站：{web:?}"
+        );
+        assert_eq!(
+            failed_output_delete_hint(true),
+            "1=彻底删除（默认）/2=什么都不做；仅处理本任务本次创建的 .mp4 输出"
+        );
+
+        // 桌面：三态保留，默认回收站。
+        let desktop = failed_output_delete_options(false);
+        assert_eq!(
+            desktop,
+            [
+                (FailedOutputDelete::RecycleBin, "删除到回收站"),
+                (FailedOutputDelete::Permanently, "彻底删除"),
+                (FailedOutputDelete::DoNothing, "什么都不做"),
+            ]
+        );
+        assert!(failed_output_delete_hint(false).contains("0=删除到回收站（默认）"));
+
+        // 旧值 0 在 Web 按彻底删除显示/处理；桌面保持不变。
+        let mut value = FailedOutputDelete::RecycleBin;
+        assert!(normalize_failed_output_delete_for_web(true, &mut value));
+        assert_eq!(value, FailedOutputDelete::Permanently);
+        assert!(!normalize_failed_output_delete_for_web(true, &mut value));
+        let mut do_nothing = FailedOutputDelete::DoNothing;
+        assert!(!normalize_failed_output_delete_for_web(
+            true,
+            &mut do_nothing
+        ));
+        assert_eq!(do_nothing, FailedOutputDelete::DoNothing);
+        let mut desktop_value = FailedOutputDelete::RecycleBin;
+        assert!(!normalize_failed_output_delete_for_web(
+            false,
+            &mut desktop_value
+        ));
+        assert_eq!(desktop_value, FailedOutputDelete::RecycleBin);
     }
 
     #[test]
     fn settings_behavior_layout_matches_new_row_order() {
-        // v0.11.0 移除“设置工作目录”行后，3FUI 行为区从「有任务时系统要保持什么状态」开始：
-        // 系统状态 → 提示音 → 自动开始 → 自动重置 → 名称混淆 → 独立参数面板 → 失败删除
+        // v0.11.0 移除“设置工作目录”行、v0.11.2 移除两个死设置行后，3FUI 行为区从
+        // 「有任务时系统要保持什么状态」开始：
+        // 系统状态 → 提示音 → 自动开始 → 名称混淆 → 失败删除
         // → 最新日志 → 日志保留 → 进度日志（6.6.2 追加）→ 性能计数器 → 能力探测 → 关闭行为。
         let positions = render_settings_positions(SettingsPage::Behavior, |_| {});
         let y = |needle: &str| {
@@ -2062,9 +2094,7 @@ mod tests {
         let system_state = y("有任务时系统要保持什么状态");
         let sound = y("是否启用提示音");
         let auto_start = y("是否自动开始任务");
-        let reset_panel = y("从主选项卡切回参数面板是否需要重置到第一个页面");
         let task_name = y("你这任务正经吗？");
-        let standalone = y("打开独立参数面板时要自动切到预设管理吗？");
         let failed_delete = y("任务失败或手动停止时是否删除报废 MP4");
         let latest_log = y("编码队列项底部显示最新日志");
         let log_keep = y("编码队列任务日志保留行数");
@@ -2075,20 +2105,18 @@ mod tests {
         assert!(
             system_state < sound
                 && sound < auto_start
-                && auto_start < reset_panel
-                && reset_panel < task_name
-                && task_name < standalone
-                && standalone < failed_delete
+                && auto_start < task_name
+                && task_name < failed_delete
                 && failed_delete < latest_log
                 && latest_log < log_keep
                 && log_keep < progress_keep
                 && progress_keep < log_perf
                 && log_perf < capabilities
                 && capabilities < close_note,
-            "行为设置行序应为 系统状态→提示音→自动开始→重置→名称→独立面板→失败删除→\
+            "行为设置行序应为 系统状态→提示音→自动开始→名称→失败删除→\
              日志→进度日志→性能计数器→能力探测→关闭说明：system={system_state}, \
-             sound={sound}, auto={auto_start}, reset={reset_panel}, name={task_name}, \
-             standalone={standalone}, failed={failed_delete}, latest={latest_log}, \
+             sound={sound}, auto={auto_start}, name={task_name}, \
+             failed={failed_delete}, latest={latest_log}, \
              keep={log_keep}, progress={progress_keep}, perf={log_perf}, \
              capabilities={capabilities}, close={close_note}"
         );
@@ -2116,9 +2144,13 @@ mod tests {
         let (state, texts) = render_settings_texts(SettingsPage::Schedule, |_| {});
         assert_has_text(&texts, "处理器核心");
         assert_has_text(&texts, "任务处理器里的处理器相关性，仅对新任务生效");
-        // 3FUI `ModernTextBox2` 100×32 +「短文本框…」提示(Designer:215,242-256)；
-        // 6.5.2 无 handler，ffmpegfreeui-rs 只复刻 UI（仅 UI）。
-        assert_has_text(&texts, "短文本框：输入 ?~? 然后 Enter 来快速填写");
+        // v0.11.2 移除未接线的快速填写占位：不再出现短文本框与提示。
+        for removed in ["短文本框", "快速填写", "?~?"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(removed)),
+                "性能调度页不应再出现占位文案「{removed}」：{texts:#?}"
+            );
+        }
         assert_has_text(&texts, "自动开始数量");
         assert_has_text(&texts, "同时进行 1 个任务");
         assert_has_text(&texts, "视频建议 1，音频或图片可以尝试按照 CPU 核心数量");
@@ -2479,7 +2511,7 @@ mod tests {
     }
 
     /// 4 页关键控件宽度/行序(3FUI Designer)：
-    /// 全局字体 300、界面主题 300、性能调度文本 200/100、功能设定下拉 200、42 高行距。
+    /// 全局字体 300、界面主题 300、性能调度文本 200、功能设定下拉 200、42 高行距。
     #[test]
     fn settings_control_widths_and_row_pitch_match_3fui_designer() {
         use crate::layout_probe::{KIND_LABELED_ROW, KIND_TEXT_FIELD, ProbeSession};
@@ -2517,7 +2549,7 @@ mod tests {
             "3FUI 的全局字体/界面主题行应位于本软件附加缩放行之前"
         );
 
-        // ---- 性能调度：处理器核心 200 + 100 同行，两个下拉 200 ----
+        // ---- 性能调度：处理器核心 200（快速填写占位已移除），两个下拉 200 ----
         state.settings_page = SettingsPage::Schedule;
         let records = session.render(&mut state, 1184.0, 661.0);
         let find = |kind: &str, needle: &str| -> &crate::layout_probe::ControlRecord {
@@ -2527,18 +2559,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少控件 {kind}/{needle}：{records:#?}"))
         };
         let affinity = find(KIND_TEXT_FIELD, "处理器核心").rect;
-        let quick_fill = find(KIND_TEXT_FIELD, "processor-quick-fill").rect;
         assert!(
             (affinity.width() - SETTINGS_COMBO_WIDTH).abs() <= 1.5,
             "处理器核心输入框应为 200：{affinity:?}"
         );
         assert!(
-            (quick_fill.width() - 100.0).abs() <= 1.5,
-            "快速填写短文本框应为 100：{quick_fill:?}"
-        );
-        assert!(
-            affinity.top() == quick_fill.top(),
-            "处理器核心两个输入框应在同一 42 行：{affinity:?} vs {quick_fill:?}"
+            records
+                .iter()
+                .all(|record| !record.label.contains("processor-quick-fill")
+                    && !record.label.contains("快速填写")),
+            "性能调度页不应再记录快速填写占位控件：{records:#?}"
         );
         let auto_count = find(KIND_SETTINGS_COMBO, "自动开始数量").rect;
         let refresh = find(KIND_SETTINGS_COMBO, "编码队列刷新速度").rect;
@@ -2555,7 +2585,7 @@ mod tests {
             "性能调度行序应为 处理器核心 → 自动开始数量 → 刷新速度"
         );
 
-        // ---- 功能设定：11 个下拉 200 宽、行距 42（3FUI y 间隔 42）----
+        // ---- 功能设定：9 个下拉 200 宽、行距 42（3FUI y 间隔 42；v0.11.2 移除 2 个死设置）----
         state.settings_page = SettingsPage::Behavior;
         let records = session.render(&mut state, 1184.0, 661.0);
         let combos: Vec<&crate::layout_probe::ControlRecord> = records
@@ -2563,10 +2593,19 @@ mod tests {
             .filter(|record| record.kind == KIND_SETTINGS_COMBO)
             .collect();
         assert!(
-            combos.len() >= 11,
-            "功能设定应有 11 个 3FUI 行为下拉（含自动开始任务），实际 {}",
+            combos.len() >= 9,
+            "功能设定应有 9 个 3FUI 行为下拉（含自动开始任务），实际 {}",
             combos.len()
         );
+        for dead in [
+            "从主选项卡切回参数面板是否需要重置到第一个页面",
+            "打开独立参数面板时要自动切到预设管理吗？",
+        ] {
+            assert!(
+                combos.iter().all(|combo| !combo.label.contains(dead)),
+                "已移除的死设置下拉「{dead}」不应再出现：{combos:#?}"
+            );
+        }
         for combo in &combos {
             assert!(
                 (combo.rect.width() - SETTINGS_COMBO_WIDTH).abs() <= 12.0,
@@ -2575,8 +2614,8 @@ mod tests {
                 combo.rect.width()
             );
         }
-        // 前 11 个下拉属于 3FUI 行为区，相邻行距应为 42。
-        for pair in combos[..11].windows(2) {
+        // 前 9 个下拉属于 3FUI 行为区，相邻行距应为 42。
+        for pair in combos[..9].windows(2) {
             let pitch = pair[1].rect.top() - pair[0].rect.top();
             assert!(
                 (pitch - SETTINGS_ROW_HEIGHT).abs() <= 1.5,
@@ -2665,7 +2704,6 @@ mod tests {
         for (combo_text, label) in [
             ("阻止系统休眠（默认）", "有任务时系统要保持什么状态"),
             ("自动开始任务", "是否自动开始任务"),
-            ("默认第一个页面", "打开独立参数面板时要自动切到预设管理吗？"),
             ("删除到回收站", "任务失败或手动停止时是否删除报废 MP4"),
         ] {
             let selected = find(&rects, combo_text);
@@ -2679,16 +2717,33 @@ mod tests {
                 "行说明应在 200 宽下拉右侧（label={label:?} combo={selected:?}）"
             );
         }
+        for dead in [
+            "从主选项卡切回参数面板是否需要重置到第一个页面",
+            "不要自动重置页面",
+            "打开独立参数面板时要自动切到预设管理吗？",
+            "默认第一个页面",
+        ] {
+            assert!(
+                rects.iter().all(|(text, _)| !text.contains(dead)),
+                "已移除的死设置文案「{dead}」不应再渲染：{rects:#?}"
+            );
+        }
 
         // 性能调度：处理器核心标题→说明→行；自动开始数量下拉在左，说明在右。
         let rects = render_rects(SettingsPage::Schedule);
         let title = find(&rects, "处理器核心");
         let note = find(&rects, "任务处理器里的处理器相关性，仅对新任务生效");
-        let row_hint = find(&rects, "短文本框：输入 ?~? 然后 Enter 来快速填写");
+        let next_title = find(&rects, "自动开始数量");
         assert!(
-            title.bottom() <= note.top() + 1.0 && note.bottom() < row_hint.top(),
+            title.bottom() <= note.top() + 1.0 && note.bottom() < next_title.top(),
             "3FUI 性能调度：标题/说明在控件行上方（title={title:?} note={note:?}）"
         );
+        for removed in ["短文本框", "快速填写", "?~?"] {
+            assert!(
+                rects.iter().all(|(text, _)| !text.contains(removed)),
+                "性能调度页不应再渲染快速填写占位「{removed}」：{rects:#?}"
+            );
+        }
     }
 
     /// 键盘无障碍：设置 4 页控件可通过 Tab 获得焦点，Esc 不破坏焦点态。
@@ -3166,5 +3221,32 @@ mod tests {
         assert_has_text(&texts, "/opt/primary/ffprobe");
         assert_has_text(&texts, "当前使用「主要编码任务」功能解析的 FFmpeg");
         assert_has_text(&texts, "FFmpeg 版本管理");
+    }
+
+    #[test]
+    fn capability_card_shows_chmod_hint_and_keeps_original_permission_error() {
+        let original = "探测 FFmpeg 能力失败（/opt/ffmpeg）：无法启动 ffmpeg（/opt/ffmpeg）：\
+                        Permission denied (os error 13)";
+        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |state| {
+            state.capabilities_probing = false;
+            state.capabilities_error = Some(original.to_owned());
+        });
+        assert!(
+            texts.iter().any(|text| text.contains(original)
+                && text.contains("chmod +x")
+                && text.contains("ffmpeg")
+                && text.contains("ffprobe")
+                && text.contains("ffplay")),
+            "能力卡片应保留原错误并给出 chmod +x 提示：{texts:#?}"
+        );
+
+        // 非权限/不可执行类探测错误不追加 chmod 提示。
+        let missing = "探测 FFmpeg 能力失败（/opt/ffmpeg）：No such file or directory (os error 2)";
+        let (_, texts) = render_settings_texts(SettingsPage::Behavior, |state| {
+            state.capabilities_probing = false;
+            state.capabilities_error = Some(missing.to_owned());
+        });
+        assert!(texts.iter().any(|text| text == missing));
+        assert!(!texts.iter().any(|text| text.contains("chmod +x")));
     }
 }

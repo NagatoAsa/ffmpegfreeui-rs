@@ -4,8 +4,8 @@
 
 | 版本 | 支持状态 |
 | --- | --- |
-| 0.11.1（最新 Release） | ✅ 接收安全修复 |
-| 0.11.0（旧版） | ✅ 接收安全修复 |
+| 0.11.2（最新 Release） | ✅ 接收安全修复 |
+| 0.11.1（旧版） | ✅ 接收安全修复 |
 | 更早版本 | ❌ 请先升级到最新 Release |
 
 ## 报告安全问题
@@ -52,7 +52,7 @@
 
 ### 认证、密码与审计
 
-- 密码来源优先使用 `FFMPEGFREEUI_RS_WEB_PASSWORD_FILE`，其次 `FFMPEGFREEUI_RS_WEB_PASSWORD`；密码文件只去除末尾换行。来自版本库、镜像、日志或命令历史的密码都应视为已泄露，请改用密码文件或编排系统的 secret 机制；不要把密码写进 `Dockerfile`、`compose.yaml`、仓库或镜像。
+- 密码来源优先使用 `FFMPEGFREEUI_RS_WEB_PASSWORD_FILE`，其次 `FFMPEGFREEUI_RS_WEB_PASSWORD`；密码文件只去除末尾换行。**不要把真实密码提交到版本库、写入 `Dockerfile`/镜像或公开日志**；`compose.yaml` 默认留空，本地填入后不要提交；生产推荐密码文件/secret。来自版本库、镜像、日志或命令历史的密码都应视为已泄露，请改用密码文件或编排系统的 secret 机制。
 - 认证文件位于数据目录的 `web-auth.json`（Unix 权限 0600），仅保存 Argon2id PHC 哈希，不保存明文。密码来源变化或哈希不匹配时会在启动时重哈希并原子覆盖；文件损坏时按固定策略重建并写入审计事件，不会静默跳过认证。新进程的内存会话表为空，旧会话不会恢复。
 - 会话只保存在服务内存中，Cookie 名称为 `ffmpegfreeui_session`，属性为 `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`（7 天）；仅在 `FFMPEGFREEUI_RS_WEB_COOKIE_SECURE=1` 时追加 `Secure`。会话 ID 与 CSRF 令牌均为高熵随机值；服务重启后需要重新登录。
 - 登录/登出只影响当前浏览器会话：登出不停止服务或队列，也不结束其他浏览器的会话；关闭标签页不会停止服务端任务。需要停止服务时，请在容器/宿主机或进程管理器执行（例如 `docker compose down`）。
@@ -83,21 +83,21 @@
 - 下载与媒体播放受会话认证保护；输出与日志/预设导出也只在登录后经同源 API 提供。不要把无关的敏感目录挂载为媒体根。
 - FFmpeg/ffprobe/ffplay 由服务端配置与执行，具备服务进程的权限；用户可提交预设与自定义参数。请只挂载可信的 FFmpeg 构建，并让容器以非 root 用户运行；不要在容器中挂载宿主 SSH 密钥、`docker.sock`、凭据目录或无关敏感路径。
 - 「检查其他 VMAF 模型」与质量评测都在服务端 FFmpeg 上运行；无 FFmpeg 时返回明确不可用错误，无 libvmaf 时显示服务端扫描/检查错误或空结果。这些是宿主能力限制，不是浏览器绕过安全边界。
-- 队列、设置与预设沿用 v0.11.0 的数据格式；升级或降级前请备份整个数据目录。队列日志只保存在服务内存中，重启后为空；原先运行中的任务在重启后判为已停止（不自动重启），等待中的任务保留为未处理且启动时不自动开始。
+- 队列、设置与预设的数据格式兼容性与迁移说明见对应 Release 公告；升级或降级前请备份整个数据目录。队列日志只保存在服务内存中，重启后为空；原先运行中的任务在重启后判为已停止（不自动重启），等待中的任务保留为未处理且启动时不自动开始。
 
 ### 容器镜像
 
 - 运行时只包含 Web 服务、浏览器界面资源、CA 证书、`tini` 与 `util-linux`（`setpriv`）；**不包含 FFmpeg/ffprobe/ffplay、Node.js、X11、wgpu 或桌面依赖**。镜像内没有 FFmpeg 回退路径，必须由宿主机挂载。
-- 默认以非 root 用户（UID/GID 1000）运行；入口在启动时真实写入探测 `/data` 是否可写，失败即非 0 退出。只有显式以 root 启动时才读取 `PUID`/`PGID`、校验后 `chown` 数据目录并降权执行。compose 已以空默认值映射 `PUID`/`PGID`（root 留空回退 1000/1000，非 root 留空不告警；宿主 UID/GID 非 1000 时按 README/DOCKER 用 `env UID=$(id -u) GID=$(id -g)` 启动）；非 root 显式设置 `PUID`/`PGID` 只告警并忽略。修改环境变量密码需重建容器，仅修改挂载的密码文件可重启。`chown` 只作用于 `/data`，不会修改媒体卷或 FFmpeg 挂载的宿主机属主。
+- 默认以非 root 用户（UID/GID 1000）运行；入口在启动时真实写入探测 `/data` 是否可写，失败即非 0 退出。`compose.yaml` 默认 `user: "1000:1000"`；宿主 UID/GID 非 1000 时按 [DOCKER.md](docs/DOCKER.md) 修改 `user` 或目录属主。只有显式以 root 启动时才读取 `PUID`/`PGID`、校验后 `chown` 数据目录并降权执行；先运行 `id -u`/`id -g`，再在 compose 中按需填入 PUID/PGID（默认以注释示例提供）；root 留空回退 1000/1000，非 root 设置只告警并忽略。修改 YAML 密码需重建容器，仅修改挂载的密码文件可重启。`chown` 只作用于 `/data`，不会修改媒体卷或 FFmpeg 挂载的宿主机属主。
 - 支持只读根文件系统：需为 `/data`、`/media` 保留可写卷，并为 `/tmp` 提供可写临时文件系统；`/data` 本身不能只读。
 - 建议将密码放在 compose secret/密码文件中（权限 600），不要写入镜像层或提交到版本库；不要把容器运行时的镜像源配置、registry 认证、代理或 token 复制进 `Dockerfile`、`compose.yaml`、脚本、日志或镜像。镜像构建使用公共基础镜像与公开工具源，**不复制/依赖本地 Cargo 源配置或本地缓存**（依赖从标准 crates.io 解析，由 `Cargo.lock` 锁定）；如需在受限网络构建，请在本机 Docker/Podman 配置镜像源，仓库不硬编码具体镜像源、代理或凭据。CI 使用标准 GitHub 网络与公共源；可选 CI secret 只以名称引用，值不写入仓库、日志或构建产物。
 - GHCR 是发布镜像的分发目标，不是镜像源；不要把本机 registry 登录凭据或私有源配置提供给 CI。镜像可见性、标签与 arm64 支持以仓库 Packages 与本 Release 页面为准。
-- 容器验证范围：Linux amd64 已用 rootless Podman 完成镜像运行验证（v0.11.0 基线镜像，含 SELinux 自动兼容）；v0.11.1 当前容器由发布工作流 container-smoke 构建与验证，发布后以仓库 Actions 与 Release 页面实际结果为准。真实 Docker 引擎、Compose CLI、arm64 运行、GPU 透传、反向代理 TLS、非 1000 宿主 UID/GID 尚未实机验证。显式 root + `PUID`/`PGID` 模式会以 `setpriv --clear-groups` 降权，补充组（如 `render`/`video`）不会保留；需要 GPU 透传时请优先使用非 root 用户模式，或自行保证设备权限。
-- 已知未验证/边界：真实 Docker 引擎、Compose CLI、容器内浏览器级端到端、镜像健康检查调度器、arm64 原生运行、GPU 透传、反向代理 TLS、非 1000 宿主 UID/GID、硬件编码与真实 GPU 监控、真实反向代理的 `Host`/Origin/Cookie 行为；GHCR 推送/拉取与镜像可见性以仓库 Actions、Packages 与 Release 页面实际结果为准。更多说明见 README 与 docs/DOCKER.md 的已知限制与验证范围。
+- 本地自动化已覆盖（workspace 测试、fmt/clippy/wasm check、约束、真实 ffmpeg 共享抽样/VMAF 全量、verify-container self-test 均通过）；**容器由 CI container-smoke 验证**（当前候选未在本地复验 Podman/真实 Compose，不写成已实机验证）。逐项验证状态、平台边界与未实机项见 [功能矩阵](docs/FEATURE-MATRIX.md) 与 [已知限制](docs/KNOWN-LIMITATIONS.md)；显式 root + `PUID`/`PGID` 模式会以 `setpriv --clear-groups` 降权，补充组（如 `render`/`video`）不会保留；需要 GPU 透传时请优先使用非 root 用户模式，或自行保证设备权限。
+- 容器运行时边界与验证状态见 [功能矩阵](docs/FEATURE-MATRIX.md) 与 [已知限制](docs/KNOWN-LIMITATIONS.md)；GHCR 推送/拉取与镜像可见性以仓库 Actions、Packages 与 Release 页面实际结果为准。
 
 ### 浏览器与容器相关的已知限制
 
 - 浏览器版以桌面宽度为主：375px 宽度下主内容与顶栏操作不可用；768px 下复制路径按钮与表格右侧列仍可能被裁切；不支持手机/窄屏布局。
-- Chromium 已覆盖完整端到端流程；Firefox 已验证主要流程。Safari/WebKit、真实操作系统中文输入法、真实屏幕阅读器、真实密码管理器、真机触摸/软键盘与 Chromium 真实高 DPI 尚未验证。
-- 浏览器播放器使用原生 `<video>`/`<audio>`，仅支持浏览器可解码的媒体格式；不提供 ffplay、后台音频或自定义解码；格式不支持时显示错误。
+- Chromium v0.11.2 Web e2e（8 套件）与 prod-smoke 已通过；公开截图 109 张重拍并通过 verify-screenshots；容器由 CI container-smoke 验证（当前候选未在本地复验 Podman/真实 Compose）。Firefox/移动/显示/WebGL/IME/高 DPI 等人工记录的验证状态见 [功能矩阵](docs/FEATURE-MATRIX.md) 与 [已知限制](docs/KNOWN-LIMITATIONS.md)。Safari/WebKit、真实操作系统中文输入法、真实屏幕阅读器、真实密码管理器、真机触摸/软键盘与 Chromium 真实高 DPI 尚未验证。
+- 浏览器 WebUI 不提供调试播放器（已移除；桌面版保留）；不提供上传、系统级拖放、新建目录或回收站（失败输出仅彻底删除/不处理）；媒体文件只通过媒体根与服务端 API 访问。
 - 单用户、无 MFA、无内置 TLS、无读接口限速与无逐操作审计是已知边界；对不可信网络暴露前请通过反向代理限制访问并启用 TLS。

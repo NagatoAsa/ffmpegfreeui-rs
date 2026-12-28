@@ -603,7 +603,7 @@ module.exports = {
       );
       const ffmpegSetup = await ensureFfmpegConfigured(api, ctx.ffmpegDir);
       check(
-        'FFmpeg fixture is assigned to all eight feature slots',
+        'FFmpeg fixture is assigned to all seven Web feature slots',
         ffmpegSetup.configured === true,
         JSON.stringify(ffmpegSetup.state.feature_assignments || {}),
       );
@@ -744,7 +744,7 @@ module.exports = {
         JSON.stringify({ removedPrepareControls, prepareKeys: Object.keys(state.prepare) }),
       );
 
-      step('prepare page: enqueue the current panel preset (default no auto-start), then start manually');
+      step('prepare page: enqueue the current panel preset (allow_auto_start=true; global auto_start controls start)');
       state = await loadPresetViaManager(FAST_PRESET);
       check(
         'parameter panel loads the saved fast user preset (unified preset manager UI)',
@@ -763,35 +763,17 @@ module.exports = {
       const fastTask = fastEnqueue.task;
       const fastRequestBody = JSON.parse(fastEnqueue.request.body || '{}');
       check(
-        'saved prepare enqueue sends the preset name and default allow_auto_start=false',
+        'saved prepare enqueue sends the preset name and default allow_auto_start=true',
         fastRequestBody.preset === FAST_PRESET
-          && fastRequestBody.allow_auto_start === false
+          && fastRequestBody.allow_auto_start === true
           && Array.isArray(fastRequestBody.inputs)
           && fastRequestBody.inputs.includes(path.join(inDir, 'clip.mp4')),
         JSON.stringify(fastRequestBody),
       );
-      const fastPending = await waitApiTask(
-        fastTask.id,
-        (task) => task.state === 'pending',
-        { timeout: 10000, message: 'prepare enqueue did not leave the task pending' },
-      );
-      check(
-        'prepare enqueue does not auto-start the task by default',
-        fastPending.state === 'pending' && fastPending.allow_auto_start === false,
-        JSON.stringify({ state: fastPending.state, allow_auto_start: fastPending.allow_auto_start }),
-      );
-      const manualStart = await api.request('POST', '/api/v1/queue/actions', {
-        body: { action: 'start', ids: [fastTask.id] },
-      });
-      check(
-        'manual start of the prepared task is accepted',
-        manualStart.status === 200,
-        `${manualStart.status} ${String(manualStart.text).slice(0, 120)}`,
-      );
       const fastCompleted = await waitApiTask(
         fastTask.id,
         (task) => task.state === 'completed',
-        { timeout: 30000, message: 'manually started prepare task did not complete' },
+        { timeout: 30000, message: 'prepare enqueue did not auto-start and complete the task with global auto_start=true' },
       );
       await waitUiTask(fastTask.id, (task) => task.state === 'completed', {
         timeout: 30000,
@@ -799,16 +781,30 @@ module.exports = {
       });
       await waitRenderedState(fastTask.id, 'completed', 15000);
       check(
-        'manually started enqueued task runs to real ffmpeg completion',
+        'prepare enqueue auto-starts under global auto_start=true and runs to real ffmpeg completion',
         fastCompleted.state === 'completed'
+          && fastCompleted.allow_auto_start === true
           && fastCompleted.output
           && fs.existsSync(fastCompleted.output)
           && fs.statSync(fastCompleted.output).size > 0,
-        JSON.stringify({ state: fastCompleted.state, output: fastCompleted.output }),
+        JSON.stringify({ state: fastCompleted.state, allow_auto_start: fastCompleted.allow_auto_start, output: fastCompleted.output }),
       );
       await ui.shot('e2e/queue/01-prepare-manual-completed');
 
       step('unsaved parameter edits enqueue via preset_json without writing a preset');
+      const settingsForPending = await api.request('GET', '/api/v1/settings');
+      const disableAutoStart = await api.request('PATCH', '/api/v1/settings', {
+        body: { queue: { auto_start: false } },
+        headers: { 'If-Match': settingsForPending.json.revision },
+      });
+      if (disableAutoStart.status === 200) autoStartChanged = true;
+      check(
+        'global auto-start is disabled before pending prepare/restart scenarios',
+        disableAutoStart.status === 200
+          && disableAutoStart.json
+          && disableAutoStart.json.settings.queue.auto_start === false,
+        `${disableAutoStart.status} ${String(disableAutoStart.text).slice(0, 160)}`,
+      );
       await ui.clickControl('nav.preset-panel');
       await ui.waitForState(
         (current) => Boolean(current && current.route && current.route.startsWith('preset-panel/')),
@@ -859,7 +855,7 @@ module.exports = {
         'unsaved enqueue sends preset_json (no saved preset name) with edited container',
         Boolean(inlinePreset)
           && unsavedRequest.preset === undefined
-          && unsavedRequest.allow_auto_start === false
+          && unsavedRequest.allow_auto_start === true
           && inlinePreset['输出容器'] === editedContainer,
         JSON.stringify({ preset: unsavedRequest.preset, allow_auto_start: unsavedRequest.allow_auto_start, keys: Object.keys(unsavedRequest) }),
       );

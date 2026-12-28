@@ -29,6 +29,24 @@ pub fn detect_cpu_groups() -> Vec<CpuGroup> {
     Vec::new()
 }
 
+/// 一个物理核心及其 SMT 兄弟逻辑核心（与原生 platform 同名同字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalCore {
+    /// 显示顺序（0 起）。
+    pub order: usize,
+    /// 属于同一物理核心的逻辑核心序号。
+    pub logical_cores: Vec<usize>,
+}
+
+/// CPU 物理核心拓扑（浏览器端来自服务端监控 DTO；缺失时为空降级）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpuTopology {
+    /// 物理核心分组。
+    pub physical_cores: Vec<PhysicalCore>,
+    /// 是否来自真实硬件拓扑。
+    pub detected: bool,
+}
+
 /// 单核占用。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CoreUsage {
@@ -349,6 +367,8 @@ pub struct SystemSample {
     pub gpus: Vec<GpuSnapshot>,
     /// 与 `gpus` 一一对应的逐引擎占用。
     pub gpu_engines: Vec<Vec<EngineUsage>>,
+    /// CPU 物理核心拓扑（服务端 DTO 提供；缺省为空，UI 降级为逻辑核心独立组）。
+    pub cpu_topology: CpuTopology,
 }
 
 /// 浏览器监控 shim：所有采样返回空数据/不可用，真实数据从 `/api/v1/monitor` 获取。

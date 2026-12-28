@@ -7,7 +7,6 @@ const SESSION_COOKIE = 'ffmpegfreeui_session';
 const FFMPEG_FEATURES = Object.freeze([
   'primary_encode',
   'media_info',
-  'debug_player',
   'concat',
   'mux',
   'extract',

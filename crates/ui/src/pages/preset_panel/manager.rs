@@ -18,8 +18,8 @@
 //! 移植差异：三栏比例、提示条位置、Linux 永久删除语义（见 合理差异）。
 //! 上游 6.6.8 已移除旧“读取”按钮，加载改为双击列表项；本实现同步移除。
 
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
@@ -30,6 +30,7 @@ use ffmpegfreeui_rs_core::preset::overview::OverviewDocument;
 
 use crate::components::overview::{OverviewSurface, OverviewViewConfig, show_document};
 use crate::events::UiCommand;
+use crate::highlight::{HighlightedText, HighlightedTextStyle};
 use crate::pages::preset_panel::{preset_command_preview, preset_overview_lines};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::remote::presets::LocalPresetBackend;
@@ -1374,6 +1375,33 @@ fn overview_preview_card(
         });
 }
 
+/// 命令行预览高亮缓存：页面唯一实例，按稳定 id 存 egui 临时数据。
+///
+/// 命令行文本复用共享任务日志高亮器（`highlight::HighlightedText`，规则与颜色
+/// 均来自 core `highlight_spans` / `Theme::log_colors`）；超过高亮长度守卫时
+/// `highlight_spans` 返回空片段，自动退回完整纯文本，文本保持可选中复制。
+#[derive(Clone, Default)]
+struct CommandPreviewHighlight(Arc<Mutex<HighlightedText>>);
+
+impl CommandPreviewHighlight {
+    fn for_page(ui: &egui::Ui) -> Self {
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<Self>(egui::Id::unique(
+                "ffmpegfreeui-rs-preset-manager-command-highlight",
+            ))
+            .clone()
+        })
+    }
+
+    fn show(&self, ui: &mut egui::Ui, text: &str, theme: &Theme, style: &HighlightedTextStyle) {
+        let mut highlight = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = highlight.show(ui, "preset-manager-command", text, theme, style);
+    }
+}
+
 /// 命令行预览只读栏。
 fn command_preview_card(
     ui: &mut egui::Ui,
@@ -1412,18 +1440,20 @@ fn command_preview_card(
             let wrap_width = (ui.available_width() - 8.0).max(120.0);
             let preview_line_height =
                 ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(theme.font_mono)));
+            let preview_highlight = CommandPreviewHighlight::for_page(ui);
             let preview_scroll = egui::ScrollArea::vertical()
                 .id_salt("preset-command-preview")
                 .auto_shrink([false, false])
                 .max_height((height - 74.0).max(140.0))
                 .show(ui, |ui| {
-                    let job = widgets::cjk_layout_job(
-                        preview.command.clone(),
-                        egui::FontId::monospace(theme.font_mono),
-                        theme.text,
+                    let style = HighlightedTextStyle {
+                        font: egui::FontId::monospace(theme.font_mono),
+                        base_color: theme.text,
                         wrap_width,
-                    );
-                    ui.add(egui::Label::new(job).selectable(true));
+                        line_height: None,
+                        selectable: true,
+                    };
+                    preview_highlight.show(ui, &preview.command, &theme, &style);
                 });
             crate::wheel::record_scroll_target(
                 ui,
@@ -4235,9 +4265,9 @@ mod tests {
         texts
     }
 
-    /// 预设管理预览：左栏类别着色 + 无行号（surface=None），右栏命令行保持纯文本。
+    /// 预设管理预览：左栏类别着色 + 无行号（surface=None），右栏命令行复用共享语法高亮。
     #[test]
-    fn manager_preview_colors_overview_by_category_and_keeps_command_plain() {
+    fn manager_preview_colors_overview_by_category_and_highlights_command() {
         use ffmpegfreeui_rs_core::preset::overview::OverviewCategory;
 
         let preset = PresetV6 {
@@ -4260,6 +4290,37 @@ mod tests {
         assert!(!expected_command.is_empty(), "预设应生成命令行预览");
 
         for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let command_font = egui::FontId::monospace(theme.font_mono);
+            let mut expected_job = egui::text::LayoutJob::default();
+            crate::highlight::append_spans(
+                &mut expected_job,
+                &expected_command,
+                &ffmpegfreeui_rs_core::queue::log::highlight_spans(&expected_command),
+                &command_font,
+                &theme,
+                theme.text,
+            );
+            let expected_colors: Vec<_> = expected_job
+                .sections
+                .iter()
+                .map(|section| {
+                    (
+                        expected_job
+                            .text
+                            .get(section.byte_range.start.0..section.byte_range.end.0)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        section.format.color,
+                    )
+                })
+                .collect();
+            assert!(
+                expected_colors.len() > 1
+                    && expected_colors
+                        .iter()
+                        .any(|(_, color)| *color != theme.text),
+                "{theme_name} 预设命令行预览应包含可高亮的 token 片段"
+            );
             let output = render_manager_shell(
                 theme,
                 1200.0,
@@ -4362,10 +4423,50 @@ mod tests {
                 "{theme_name} 命令行应位于命令行预览卡片内：{command_rect:?} vs {command_card:?}"
             );
             assert_eq!(
-                command_sections,
-                &vec![(expected_command.clone(), theme.text)],
-                "{theme_name} 管理预览右栏命令行必须保持纯文本（不高亮分段）"
+                command_sections, &expected_colors,
+                "{theme_name} 管理预览右栏命令行应复用共享任务日志语法高亮（原文不变）"
             );
         }
+    }
+
+    #[test]
+    fn manager_command_preview_overlong_text_falls_back_to_plain_without_truncation() {
+        let long = format!("ffmpeg -i {} -c:v libx264", "a".repeat(16 * 1024 + 1));
+        let preview = PresetPreview {
+            name: "超长".to_owned(),
+            overview: OverviewDocument::default(),
+            command: long.clone(),
+            error: None,
+            loading: false,
+        };
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    command_preview_card(ui, Some(&preview), theme, 600.0);
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let texts = collect_text_sections(&output);
+        let (text, sections, _) = texts
+            .iter()
+            .find(|(text, _, _)| text == &long)
+            .unwrap_or_else(|| panic!("超长命令行预览必须完整保留原文"));
+        assert_eq!(text, &long, "超长命令行不得截断");
+        assert_eq!(
+            sections,
+            &vec![(long.clone(), theme.text)],
+            "超过高亮长度守卫时应退回完整纯文本，而不是丢失内容"
+        );
     }
 }

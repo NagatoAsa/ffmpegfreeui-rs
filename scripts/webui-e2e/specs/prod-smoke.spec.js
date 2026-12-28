@@ -70,7 +70,7 @@ module.exports = {
     );
     const ffmpeg = await ensureFfmpegConfigured(api, ctx.ffmpegDir);
     check(
-      'FFmpeg fixture is assigned to all eight feature slots',
+      'FFmpeg fixture is assigned to all seven Web feature slots',
       ffmpeg.configured === true,
       JSON.stringify(ffmpeg.state.feature_assignments || {}),
     );
@@ -145,6 +145,46 @@ module.exports = {
       );
       await ui.shot(`prod/${String(index).padStart(2, '0')}-${routeFileName(entry.route)}`);
     }
+    step('removed player deep link falls back silently to the default page');
+    await page.goto(`${baseUrl}/?page=player`, {
+      waitUntil: 'load',
+      timeout: config.navigationTimeoutMs,
+    });
+    await page.waitForFunction(
+      () => {
+        const title = document.title || '';
+        return (title.startsWith('起始页面 — ') || title.startsWith('编码队列 — '))
+          && title.endsWith(' WebUI');
+      },
+      undefined,
+      { timeout: config.startupTimeoutMs, polling: config.pollIntervalMs },
+    );
+    await ui.waitForFrames(2);
+    const fallbackTitle = await page.title();
+    const fallbackPage = await page.evaluate(() => ({
+      queryPage: new URLSearchParams(location.search).get('page'),
+      domText: document.body ? (document.body.innerText || '') : '',
+    }));
+    const fallbackHealth = await ui.bootHealth();
+    const fallbackExpectedTitle = fallbackPage.queryPage === 'queue' ? '编码队列' : '起始页面';
+    check(
+      'prod ?page=player silently falls back to start/queue without player UI or banned labels',
+      ['start', 'queue'].includes(fallbackPage.queryPage)
+        && fallbackTitle.startsWith(`${fallbackExpectedTitle} — `)
+        && fallbackTitle.endsWith(' WebUI')
+        && fallbackHealth.hasWeb === true
+        && fallbackHealth.e2ePresent === false
+        && fallbackHealth.panicked === false
+        && fallbackHealth.bootError === null
+        && findBanned(fallbackPage.domText).length === 0
+        && findBanned(fallbackTitle).length === 0,
+      JSON.stringify({
+        title: fallbackTitle,
+        queryPage: fallbackPage.queryPage,
+        health: fallbackHealth,
+        banned: findBanned(fallbackPage.domText),
+      }),
+    );
     const finalHealth = await ui.bootHealth();
     check(
       'production boot stays free of the e2e hook after all deep links',

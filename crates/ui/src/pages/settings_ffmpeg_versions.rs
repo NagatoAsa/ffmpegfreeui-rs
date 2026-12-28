@@ -3,7 +3,8 @@
 //! 页面职责：
 //! - 展示后台扫描到的 FFmpeg 目录（当前目录 / 环境变量 / 自定义三组），四列：
 //!   版本来源、包含组件、形式、所用功能；
-//! - 右键菜单按 8 个功能分配/取消分配（不因点击功能项关闭，可连续切换）；
+//! - 右键菜单按可见功能分配/取消分配（原生 8 个；Web 隐藏「调试播放器」后 7 个，不因点击
+//!   功能项关闭，可连续切换）；
 //! - 添加（目录选择器或拖入）、移除（仅自定义）、重置功能、自定义组拖动排序与 F3/F4；
 //! - 扫描状态机（进入/离开/代次/取消/错误）与页面状态由 [`FfmpegVersionsPageState`] 持有。
 //!
@@ -29,7 +30,7 @@ use ffmpegfreeui_rs_platform::ffmpeg_versions::{
 use crate::components::badge::{StatusTone, status_badge};
 use crate::components::menu::{menu_item, menu_item_checked, menu_separator};
 use crate::events::{FfmpegVersionScanResult, NotificationLevel, UiCommand};
-use crate::state::AppState;
+use crate::state::{AppState, with_ffmpeg_permission_hint};
 use crate::theme::Theme;
 use crate::widgets::{self, ColumnWidth, TableColumn};
 
@@ -251,14 +252,39 @@ fn is_registered_custom(settings: &FfmpegVersionSettings, folder: &str) -> bool 
         .any(|dir| dirs_equal(dir, folder))
 }
 
-/// 显式分配到该目录的功能（枚举顺序，不含回退功能）。
+/// Web 端页面可见功能（7 项）：隐藏「调试播放器」（浏览器不提供内嵌调试播放器）。
+fn web_visible_features() -> Vec<FfmpegFeature> {
+    ALL_FFMPEG_FEATURES
+        .iter()
+        .copied()
+        .filter(|feature| *feature != FfmpegFeature::DebugPlayer)
+        .collect()
+}
+
+/// 按平台可见功能：原生 8 项（服务端/枚举语义不变）；Web 7 项（隐藏调试播放器）。
+fn visible_features_for(web: bool) -> Vec<FfmpegFeature> {
+    if web {
+        web_visible_features()
+    } else {
+        ALL_FFMPEG_FEATURES.to_vec()
+    }
+}
+
+/// 显式分配到该目录的可见功能（枚举顺序，不含回退功能；Web 隐藏调试播放器）。
 pub(crate) fn explicit_features(
     settings: &FfmpegVersionSettings,
     folder: &str,
 ) -> Vec<FfmpegFeature> {
-    ALL_FFMPEG_FEATURES
-        .iter()
-        .copied()
+    explicit_features_for(settings, folder, cfg!(target_arch = "wasm32"))
+}
+
+fn explicit_features_for(
+    settings: &FfmpegVersionSettings,
+    folder: &str,
+    web: bool,
+) -> Vec<FfmpegFeature> {
+    visible_features_for(web)
+        .into_iter()
         .filter(|feature| {
             settings
                 .assigned_dir(*feature)
@@ -269,7 +295,15 @@ pub(crate) fn explicit_features(
 
 /// 「所用功能」列文本：显式分配的功能中文名（、连接）；空为「未分配」。
 fn used_features_text(settings: &FfmpegVersionSettings, folder: &str) -> (String, bool) {
-    let features = explicit_features(settings, folder);
+    used_features_text_for(settings, folder, cfg!(target_arch = "wasm32"))
+}
+
+fn used_features_text_for(
+    settings: &FfmpegVersionSettings,
+    folder: &str,
+    web: bool,
+) -> (String, bool) {
+    let features = explicit_features_for(settings, folder, web);
     if features.is_empty() {
         ("未分配".to_owned(), true)
     } else {
@@ -299,16 +333,25 @@ pub(crate) struct FeatureMenuItem {
     pub disabled_reason: Option<String>,
 }
 
-/// 8 个功能菜单项模型：顺序固定、勾选=显式目录等于当前行目录、可用性=条目可用且必需组件齐全。
+/// 功能菜单项模型（原生 8 项；Web 隐藏调试播放器后 7 项）：顺序固定、
+/// 勾选=显式目录等于当前行目录、可用性=条目可用且必需组件齐全。
 pub(crate) fn feature_menu_items(
     settings: &FfmpegVersionSettings,
     entry: &FfmpegVersionEntry,
 ) -> Vec<FeatureMenuItem> {
-    ALL_FFMPEG_FEATURES
-        .iter()
+    feature_menu_items_for(settings, entry, cfg!(target_arch = "wasm32"))
+}
+
+fn feature_menu_items_for(
+    settings: &FfmpegVersionSettings,
+    entry: &FfmpegVersionEntry,
+    web: bool,
+) -> Vec<FeatureMenuItem> {
+    visible_features_for(web)
+        .into_iter()
         .map(|feature| {
             let checked = settings
-                .assigned_dir(*feature)
+                .assigned_dir(feature)
                 .is_some_and(|dir| dirs_equal(dir, &entry.folder));
             let missing: Vec<&'static str> = feature
                 .required_components()
@@ -319,7 +362,7 @@ pub(crate) fn feature_menu_items(
             let available = entry.available && missing.is_empty();
             if checked {
                 FeatureMenuItem {
-                    feature: *feature,
+                    feature,
                     checked: true,
                     enabled: true,
                     label: feature.title().to_owned(),
@@ -327,7 +370,7 @@ pub(crate) fn feature_menu_items(
                 }
             } else if available {
                 FeatureMenuItem {
-                    feature: *feature,
+                    feature,
                     checked: false,
                     enabled: true,
                     label: feature.title().to_owned(),
@@ -340,7 +383,7 @@ pub(crate) fn feature_menu_items(
                     format!("（缺少 {}）", missing.join("、"))
                 };
                 FeatureMenuItem {
-                    feature: *feature,
+                    feature,
                     checked: false,
                     enabled: false,
                     label: format!("{}{}", feature.title(), suffix),
@@ -543,7 +586,12 @@ pub fn render(
 
     if let Some(error) = state.ffmpeg_versions.error.clone() {
         ui.add_space(4.0);
-        widgets::wrapped_label(ui, error, theme.error, theme.font_small);
+        widgets::wrapped_label(
+            ui,
+            with_ffmpeg_permission_hint(error),
+            theme.error,
+            theme.font_small,
+        );
     }
 
     // Web：无挂载/未配置提示（列表/解析表在其后，保持列表在页面上部可操作）。
@@ -553,7 +601,7 @@ pub fn render(
     // 4) 分组列表。
     render_list(state, ui, cmd_tx, &mut outcome);
 
-    // Web：8 功能已解析路径表（每功能目录/ffmpeg/ffprobe/不可用）与保存/分配控件。
+    // Web：可见功能（7 项）已解析路径表（每功能目录/ffmpeg/ffprobe/不可用）与保存/分配控件。
     #[cfg(target_arch = "wasm32")]
     render_web_resolution(state, ui, cmd_tx, &mut outcome);
     outcome
@@ -914,6 +962,13 @@ fn build_display_rows(entries: &[FfmpegVersionEntry]) -> Vec<DisplayRow> {
     rows
 }
 
+/// 能力不可用原因沿用既有「能力不可用：{原错误}」文案；FFmpeg 权限/不可执行错误
+/// 保留原错误并追加 `chmod +x` 提示（不添加 Web 专属标签）。
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_capability_error_text(error: &str) -> String {
+    format!("能力不可用：{}", with_ffmpeg_permission_hint(error))
+}
+
 /// Web 端：无挂载/未配置 FFmpeg 的提示与能力不可用原因（置于列表上方，保证可见）。
 #[cfg(target_arch = "wasm32")]
 fn render_web_unavailable_hint(state: &AppState, ui: &mut egui::Ui) {
@@ -933,14 +988,14 @@ fn render_web_unavailable_hint(state: &AppState, ui: &mut egui::Ui) {
     if let Some(error) = &state.capabilities_error {
         widgets::wrapped_label(
             ui,
-            format!("能力不可用：{error}"),
+            web_capability_error_text(error),
             theme.error,
             theme.font_small,
         );
     }
 }
 
-/// Web 端：8 功能已解析路径表（每功能目录/ffmpeg/ffprobe/不可用标识）+ 容器内保存与
+/// Web 端：可见功能（7 项，隐藏调试播放器）已解析路径表（每功能目录/ffmpeg/ffprobe/不可用标识）+ 容器内保存与
 /// 功能分配控件（全部经 `FfmpegBackend`；原生页面不渲染本区）。
 #[cfg(target_arch = "wasm32")]
 fn render_web_resolution(
@@ -978,7 +1033,7 @@ fn render_web_resolution(
         .selected_entry()
         .map(|entry| entry.folder.clone());
     let mut toggles: Vec<(FfmpegFeature, Option<String>)> = Vec::new();
-    for feature in ALL_FFMPEG_FEATURES {
+    for feature in web_visible_features() {
         let assigned = state
             .settings
             .ffmpeg_versions
@@ -1354,33 +1409,42 @@ fn render_list(
                                 } else {
                                     theme.error
                                 };
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(entry.version_text())
-                                                .size(theme.font_body)
-                                                .color(version_color),
-                                        )
-                                        .selectable(false),
-                                    );
-                                    let path_text = middle_ellipsized(
-                                        ui,
-                                        &entry.folder,
-                                        available,
-                                        theme.font_small,
-                                        theme.text_secondary,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(path_text)
-                                                .size(theme.font_small)
-                                                .color(theme.text_secondary),
-                                        )
-                                        .selectable(false),
-                                    )
+                                let path_text = middle_ellipsized(
+                                    ui,
+                                    &entry.folder,
+                                    available,
+                                    theme.font_small,
+                                    theme.text_secondary,
+                                );
+                                // 版本号与路径合并为一个两行 LayoutJob Label：作为单个控件由
+                                // TableBuilder 的 cell_layout(left_to_right(Align::Center)) 整块
+                                // 垂直居中；此前用 `ui.vertical` 子块会被顶到行顶。
+                                let version_format = egui::TextFormat::simple(
+                                    egui::FontId::proportional(theme.font_body),
+                                    version_color,
+                                );
+                                let path_format = egui::TextFormat::simple(
+                                    egui::FontId::proportional(theme.font_small),
+                                    theme.text_secondary,
+                                );
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = available;
+                                job.wrap.max_rows = 2;
+                                job.wrap.break_anywhere = true;
+                                job.append(entry.version_text(), 0.0, version_format.clone());
+                                job.append("\n", 0.0, version_format);
+                                job.append(&path_text, 0.0, path_format);
+                                let _label_response = ui
+                                    .add(egui::Label::new(job).wrap().selectable(false))
                                     .on_hover_text(entry.folder.clone());
-                                });
+                                #[cfg(test)]
+                                if crate::layout_probe::is_enabled() {
+                                    crate::layout_probe::record_bounds(
+                                        "version_source_text",
+                                        || entry.folder.clone(),
+                                        _label_response.rect,
+                                    );
+                                }
                             });
                             row.col(|ui| {
                                 row_cells = row_cells.union(ui.max_rect());
@@ -1930,7 +1994,7 @@ mod tests {
         let rects = run(Vec::new(), &mut state);
         let row_anchor = rects
             .iter()
-            .find(|(text, _)| text == "9.0.0")
+            .find(|(text, _)| text.lines().next() == Some("9.0.0"))
             .map(|(_, rect)| *rect)
             .expect("应渲染版本行");
         let row_point = egui::pos2(row_anchor.left() + 40.0, row_anchor.center().y + 6.0);
@@ -2021,6 +2085,90 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text.contains("未指定功能的版本时")),
             "Esc 应关闭功能菜单"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_versions_web_hides_debug_player_from_visible_list_menus_and_feature_text() {
+        // 原生 8 项：顺序与 ALL_FFMPEG_FEATURES 一致，含调试播放器。
+        assert_eq!(visible_features_for(false), ALL_FFMPEG_FEATURES.to_vec());
+        // Web 7 项：隐藏调试播放器，其余顺序不变。
+        let web = visible_features_for(true);
+        assert_eq!(
+            web,
+            vec![
+                FfmpegFeature::PrimaryEncode,
+                FfmpegFeature::MediaInfo,
+                FfmpegFeature::Concat,
+                FfmpegFeature::Mux,
+                FfmpegFeature::Extract,
+                FfmpegFeature::Quality,
+                FfmpegFeature::Bitrate,
+            ]
+        );
+        assert_eq!(web_visible_features(), web);
+        let web_titles: Vec<&str> = web.iter().map(|feature| feature.title()).collect();
+        assert_eq!(
+            web_titles,
+            [
+                "主要编码任务",
+                "媒体信息",
+                "合并",
+                "混流",
+                "抽流",
+                "质量评测",
+                "比特率可视化",
+            ]
+        );
+        assert!(!web.contains(&FfmpegFeature::DebugPlayer));
+
+        // 右键/键盘菜单共用模型：原生 8 项含调试播放器；Web 7 项且任何标签都不含它。
+        let settings = FfmpegVersionSettings::default();
+        let custom = entry("/opt/custom/ffmpeg", VersionGroup::Custom);
+        let native_items = feature_menu_items_for(&settings, &custom, false);
+        assert_eq!(native_items.len(), 8);
+        assert_eq!(native_items[2].feature, FfmpegFeature::DebugPlayer);
+        assert_eq!(native_items[2].label, "调试播放器");
+        let web_items = feature_menu_items_for(&settings, &custom, true);
+        assert_eq!(web_items.len(), 7);
+        assert!(
+            web_items
+                .iter()
+                .all(|item| item.feature != FfmpegFeature::DebugPlayer
+                    && !item.label.contains("调试播放器")),
+            "Web 菜单模型不得暴露调试播放器：{web_items:?}"
+        );
+        let web_menu_titles: Vec<&str> =
+            web_items.iter().map(|item| item.feature.title()).collect();
+        assert_eq!(web_menu_titles, web_titles);
+
+        // 旧设置残留 debug_player 分配：Web 不崩溃、不显示；原生仍显示该分配。
+        let mut legacy = FfmpegVersionSettings::default();
+        legacy.set_feature_dir(FfmpegFeature::DebugPlayer, Some("/opt/custom/ffmpeg"));
+        assert_eq!(
+            explicit_features_for(&legacy, "/opt/custom/ffmpeg", false),
+            vec![FfmpegFeature::DebugPlayer]
+        );
+        assert!(
+            explicit_features_for(&legacy, "/opt/custom/ffmpeg", true).is_empty(),
+            "Web 不应列出已隐藏的调试播放器分配"
+        );
+        assert_eq!(
+            used_features_text_for(&legacy, "/opt/custom/ffmpeg", true).0,
+            "未分配"
+        );
+        assert_eq!(
+            used_features_text_for(&legacy, "/opt/custom/ffmpeg", false).0,
+            "调试播放器"
+        );
+        let legacy_web_items = feature_menu_items_for(&legacy, &custom, true);
+        assert_eq!(legacy_web_items.len(), 7);
+        assert!(
+            legacy_web_items
+                .iter()
+                .all(|item| item.feature != FfmpegFeature::DebugPlayer
+                    && !item.label.contains("调试播放器")),
+            "旧分配存在时 Web 菜单仍不得暴露调试播放器：{legacy_web_items:?}"
         );
     }
 
@@ -2215,5 +2363,97 @@ mod tests {
         assert!(drag_outcome.changed && drag_outcome.save_requested);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_scan_error_keeps_original_and_adds_chmod_hint_for_permission_errors() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<UiCommand>();
+        let mut state = AppState::new(
+            DataPaths::from_root(std::env::temp_dir().join(format!(
+                "ffmpegfreeui-rs-versions-scan-error-{}",
+                std::process::id()
+            ))),
+            Settings::default(),
+        );
+        state.settings_page = crate::state::SettingsPage::FfmpegVersions;
+        state.page = crate::state::Page::Settings;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1100.0));
+        let render_texts = |state: &mut AppState| {
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    crate::pages::settings::show(state, ui, &cmd_tx);
+                });
+                texts = collect_text_rects(&output)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect();
+                output.textures_delta.clear();
+            }
+            texts
+        };
+
+        // Permission denied 扫描错误：内联显示保留原错误，并追加 chmod +x 提示。
+        let denied = "扫描 FFmpeg 版本失败：Permission denied (os error 13)";
+        state.ffmpeg_versions.error = Some(denied.to_owned());
+        let texts = render_texts(&mut state);
+        assert!(
+            texts.iter().any(|text| text.contains(denied)
+                && text.contains("chmod +x")
+                && text.contains("ffmpeg")
+                && text.contains("ffprobe")
+                && text.contains("ffplay")),
+            "扫描错误内联应保留原错误并给出 chmod 提示：{texts:#?}"
+        );
+
+        // 组件不可执行（非 Permission denied 字样）同样给出提示。
+        let not_executable = "扫描 FFmpeg 版本失败：无法运行 FFmpeg 滤镜查询（ffmpeg 不可执行）";
+        state.ffmpeg_versions.error = Some(not_executable.to_owned());
+        let texts = render_texts(&mut state);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains(not_executable) && text.contains("chmod +x")),
+            "不可执行错误内联应给出 chmod 提示：{texts:#?}"
+        );
+
+        // 非权限类扫描错误保持原文，不追加提示。
+        let other = "扫描 FFmpeg 版本失败：线程失败";
+        state.ffmpeg_versions.error = Some(other.to_owned());
+        let texts = render_texts(&mut state);
+        assert!(texts.iter().any(|text| text == other));
+        assert!(!texts.iter().any(|text| text.contains("chmod +x")));
+    }
+
+    #[test]
+    fn web_capability_error_text_keeps_original_and_adds_chmod_hint() {
+        let denied = "探测 FFmpeg 能力失败（/opt/ffmpeg）：无法启动 ffmpeg（/opt/ffmpeg）：\
+                      Permission denied (os error 13)";
+        let text = web_capability_error_text(denied);
+        assert!(
+            text.starts_with("能力不可用："),
+            "沿用现有能力不可用文案，不新增 Web 专属标签：{text}"
+        );
+        assert!(text.contains(denied), "必须保留原错误信息：{text}");
+        assert!(text.contains("chmod +x"), "应给出 chmod 提示：{text}");
+        for component in ["ffmpeg", "ffprobe", "ffplay"] {
+            assert!(text.contains(component), "应列出组件 {component}：{text}");
+        }
+
+        let not_executable = "探测 FFmpeg 能力失败（/opt/ffmpeg）：ffmpeg 不可执行";
+        let text = web_capability_error_text(not_executable);
+        assert!(text.contains(not_executable));
+        assert!(text.contains("chmod +x"));
+
+        // 非权限/不可执行错误保持原文，不追加提示。
+        let missing = "探测 FFmpeg 能力失败（/opt/ffmpeg）：No such file or directory (os error 2)";
+        let text = web_capability_error_text(missing);
+        assert_eq!(text, format!("能力不可用：{missing}"));
+        assert!(!text.contains("chmod +x"));
     }
 }

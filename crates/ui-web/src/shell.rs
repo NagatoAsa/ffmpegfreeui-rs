@@ -9,7 +9,7 @@
 //!   `core::session` model to `QueueBridgeHttp`;
 //! - `UiCommand` handling delegates to installed ports and reports an explicit
 //!   error when an adapter is not installed yet (no silent drops);
-//! - `BrowserOps` and the DOM-player cleanup hooks are installed at startup.
+//! - `BrowserOps` is installed at startup.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -23,13 +23,13 @@ use ffmpegfreeui_rs_ui::events::{
     AppUiEvent, FfmpegCommand, MemoryUiEventSink, NotificationLevel, QueueBatchAddOutcome,
     QueueBatchOrigin, UiCommand, UiNoticeLevel, ffmpeg_command, install_ui_event_sink,
 };
+use ffmpegfreeui_rs_ui::pages;
 use ffmpegfreeui_rs_ui::remote;
 use ffmpegfreeui_rs_ui::shell::{nav, overlays, web};
 use ffmpegfreeui_rs_ui::state::{
     AppState, BatchAddCompletion, BatchAddTipAnchor, Page, ParamPage, SettingsPage,
 };
 use ffmpegfreeui_rs_ui::theme::Theme;
-use ffmpegfreeui_rs_ui::{pages, widgets};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -68,7 +68,6 @@ pub struct WebApp {
     /// transition then applies `SessionEnd::Logout` cleanup instead of 401.
     logout_requested: bool,
     last_route: String,
-    last_page: Page,
     last_view: Option<ShellView>,
     last_ui_prefs: String,
     /// Last monitor polling activation passed to `MonitorBackend::set_active`.
@@ -96,14 +95,14 @@ impl WebApp {
         let mut state = AppState::new(DataPaths::from_root("/web-data"), settings);
         // 2. Deep link: `?page=queue`, `?page=settings/ffmpeg-versions`, ...
         if let Some(route) = page_from_search(&js::current_search()) {
-            let _ = state.apply_page_id(&route);
+            let _ = state.apply_web_page_id(&route);
         }
         // 3. Theme/fonts from the (possibly restored) UI prefs.
         ffmpegfreeui_rs_ui::theme::install_fonts(&cc.egui_ctx, &state.settings.ui.font);
         overlays::apply_theme(&cc.egui_ctx, &mut state);
         let last_ui_prefs = ui_prefs_json(&state);
 
-        // 4. Ports: UI event sink, queue bridge, FileSource, BrowserOps, DOM-player cleanup.
+        // 4. Ports: UI event sink, queue bridge, FileSource, BrowserOps.
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let ui_sink = Arc::new(MemoryUiEventSink::new());
         let _ = install_ui_event_sink(ui_sink.clone());
@@ -123,9 +122,6 @@ impl WebApp {
             Arc::new(crate::files::HttpFileSource::new(Arc::clone(&web)));
         let _ = remote::files::install_file_source(files);
         dom::install_browser_ops(Arc::clone(&web));
-        dom::install_player_cleanup();
-        // HTML `<video>`/`<audio>` player over `/api/v1/media`.
-        let _ = crate::player::DomPlayer::install(Arc::clone(&web));
         let presets: Arc<dyn remote::presets::PresetBackend> =
             Arc::new(crate::presets::HttpPresetBackend::new(Arc::clone(&web)));
         let _ = remote::presets::install_preset_backend(presets);
@@ -142,7 +138,6 @@ impl WebApp {
             cc.egui_ctx.clone(),
         ));
 
-        let last_page = state.page;
         Self {
             state,
             cmd_tx,
@@ -158,7 +153,6 @@ impl WebApp {
             was_authenticated: false,
             logout_requested: false,
             last_route: String::new(),
-            last_page,
             last_view: None,
             last_ui_prefs,
             last_monitor_active: false,
@@ -202,9 +196,6 @@ impl WebApp {
         if cleanup.reset_queue_cache {
             // Client cache only: the server queue keeps running.
             self.queue.reset();
-        }
-        if cleanup.close_player {
-            dom::close_player();
         }
         // stop polling/caches for tools; the server queue/tool runs are
         // not stopped by logging out of the browser session.
@@ -782,8 +773,7 @@ impl WebApp {
         }
     }
 
-    /// Keep the tab title and URL (`?page=`) in sync; stop the DOM player when
-    /// leaving the player page.
+    /// Keep the tab title and URL (`?page=`) in sync.
     fn sync_document(&mut self, auth: &AuthState) {
         let view = shell_view(auth);
         let route = current_route(&self.state);
@@ -793,9 +783,6 @@ impl WebApp {
             return;
         }
         if view == ShellView::App {
-            if self.last_page == Page::Player && self.state.page != Page::Player {
-                dom::close_player();
-            }
             // Also rewrite the URL when the view changes (e.g. after re-login
             // following logout, where the reset AppState page differs from the
             // page in the address bar).
@@ -815,9 +802,6 @@ impl WebApp {
         js::set_document_title(&title);
         self.last_route = route;
         self.last_view = Some(view);
-        if view == ShellView::App {
-            self.last_page = self.state.page;
-        }
     }
 
     /// Publish `window.__ffmpegfreeuiE2E.state()` (e2e builds only).
@@ -846,7 +830,6 @@ impl WebApp {
             ShellView::Login => "login",
             ShellView::App => "app",
         };
-        let player = remote::player::html_player();
         let settings_revision =
             remote::settings::settings_backend().and_then(|backend| backend.revision());
         let settings_ui = serde_json::to_value(&self.state.settings.ui).unwrap_or(Value::Null);
@@ -947,10 +930,6 @@ impl WebApp {
             "ffmpeg": ffmpeg_state,
             // tools host state (capabilities/probes/run trackers).
             "tools": crate::tools::state_for_e2e(),
-            "player": {
-                "installed": player.is_some(),
-                "status": player.map(|player| format!("{:?}", player.status().state)),
-            },
             // probe page structured state (loading/error/formatted JSON).
             "probe": crate::probe::state_for_e2e(),
             // monitor polling/mapping/pause state + benchmark run state.
@@ -966,7 +945,6 @@ impl WebApp {
                 "probe": remote::probe::probe_backend().is_some(),
                 "monitor": remote::monitor::monitor_backend().is_some(),
                 "benchmark": remote::benchmark::benchmark_backend().is_some(),
-                "player": remote::player::html_player().is_some(),
             },
             // file-picker remote state (prepare page picker) for e2e assertions.
             "file_picker": self.state.file_picker.as_ref().map(|picker| {
@@ -1462,7 +1440,7 @@ async fn do_login(
 
 /// Session logout: `POST /auth/logout` then clear only the browser session. The
 /// service/queue keep running server-side; the SSE cleanup happens in the shell
-/// transition (close stream + listeners, DOM player, client queue cache).
+/// transition (close stream + listeners, client queue cache).
 async fn do_logout(web: Arc<WebState>, ctx: egui::Context) {
     let _ = api::request(&web, "POST", api::AUTH_LOGOUT, Some("{}")).await;
     web.clear_session(None);

@@ -156,7 +156,7 @@ module.exports = {
     );
     const ffmpegSetup = await ensureFfmpegConfigured(api, ctx.ffmpegDir);
     check(
-      'FFmpeg fixture is assigned to all eight feature slots',
+      'FFmpeg fixture is assigned to all seven Web feature slots',
       ffmpegSetup.configured === true,
       JSON.stringify(ffmpegSetup.state.feature_assignments || {}),
     );

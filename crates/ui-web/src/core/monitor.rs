@@ -28,6 +28,26 @@ pub const MONITOR_PATH: &str = "/api/v1/monitor";
 /// Minimum interval between two monitor samples (1 second; server-side too).
 pub const MONITOR_POLL_INTERVAL_MS: f64 = 1000.0;
 
+/// One physical-core group DTO (`cpu.topology.physical_cores[]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MonitorPhysicalCoreDto {
+    /// Display order (0-based).
+    pub order: usize,
+    /// Logical core indices sharing this physical core (ascending).
+    pub logical_cores: Vec<usize>,
+}
+
+/// CPU physical-core topology DTO (`cpu.topology`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MonitorCpuTopologyDto {
+    /// Physical core groups in display order.
+    pub physical_cores: Vec<MonitorPhysicalCoreDto>,
+    /// Whether the topology came from real hardware (`false` = logical fallback).
+    pub detected: bool,
+}
+
 /// CPU sampling DTO (`cpu`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -36,6 +56,10 @@ pub struct MonitorCpuDto {
     pub usage_percent: f64,
     /// Per-logical-core usage percentages.
     pub cores: Vec<f64>,
+    /// Physical-core topology (empty when the server has no topology data).
+    pub topology: MonitorCpuTopologyDto,
+    /// Current `queue.processor_affinity` snapshot (empty = unrestricted).
+    pub processor_affinity: String,
 }
 
 /// Memory sampling DTO (`memory`).
@@ -140,6 +164,24 @@ pub enum MonitorGpu {
     },
 }
 
+/// One mapped physical-core group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorPhysicalCore {
+    /// Display order (0-based).
+    pub order: usize,
+    /// Logical core indices sharing this physical core (ascending).
+    pub logical_cores: Vec<usize>,
+}
+
+/// Mapped CPU physical-core topology (empty = fall back to logical cores).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MonitorTopology {
+    /// Physical core groups in display order.
+    pub physical_cores: Vec<MonitorPhysicalCore>,
+    /// Whether the topology came from real hardware.
+    pub detected: bool,
+}
+
 /// Target-independent monitor sample (mapped from [`MonitorDto`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorSample {
@@ -151,6 +193,10 @@ pub struct MonitorSample {
     pub cpu_total: f64,
     /// Per-core usage percentages (0..=100).
     pub cores: Vec<f64>,
+    /// CPU physical-core topology (empty when unavailable; UI groups logical cores).
+    pub cpu_topology: MonitorTopology,
+    /// Server-reported current `queue.processor_affinity` (empty = unrestricted).
+    pub processor_affinity: String,
     /// Total memory bytes.
     pub mem_total_bytes: u64,
     /// Used memory bytes (`used - available`口径 from the server).
@@ -256,6 +302,29 @@ fn map_disk(dto: &MonitorDiskDto) -> Option<MonitorDisk> {
     }
 }
 
+/// Map the server topology DTO; empty groups stay empty so the UI degrades to
+/// one logical core per group (never fabricates SMT siblings).
+fn map_topology(dto: &MonitorCpuTopologyDto) -> MonitorTopology {
+    let mut physical_cores: Vec<MonitorPhysicalCore> = dto
+        .physical_cores
+        .iter()
+        .filter_map(|group| {
+            let mut logical_cores = group.logical_cores.clone();
+            logical_cores.sort_unstable();
+            logical_cores.dedup();
+            (!logical_cores.is_empty()).then_some(MonitorPhysicalCore {
+                order: group.order,
+                logical_cores,
+            })
+        })
+        .collect();
+    physical_cores.sort_by_key(|group| (group.order, group.logical_cores[0]));
+    MonitorTopology {
+        physical_cores,
+        detected: dto.detected,
+    }
+}
+
 /// Map the server DTO into the target-independent sample.
 #[must_use]
 pub fn map_monitor_sample(dto: &MonitorDto, sampled_at: Instant) -> MonitorSample {
@@ -264,6 +333,8 @@ pub fn map_monitor_sample(dto: &MonitorDto, sampled_at: Instant) -> MonitorSampl
         sampled_at,
         cpu_total: clamp_percent(dto.cpu.usage_percent),
         cores: dto.cpu.cores.iter().copied().map(clamp_percent).collect(),
+        cpu_topology: map_topology(&dto.cpu.topology),
+        processor_affinity: dto.cpu.processor_affinity.clone(),
         mem_total_bytes: dto.memory.total_bytes,
         mem_used_bytes: dto.memory.used_bytes.min(dto.memory.total_bytes),
         gpus: dto.gpus.iter().filter_map(map_gpu).collect(),
@@ -462,6 +533,7 @@ mod tests {
             cpu: MonitorCpuDto {
                 usage_percent: 150.0,
                 cores: vec![-5.0, 50.0, f64::NAN],
+                ..MonitorCpuDto::default()
             },
             memory: MonitorMemoryDto {
                 used_bytes: 9,

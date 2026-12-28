@@ -21,9 +21,10 @@ use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::settings::DataPaths;
 use ffmpegfreeui_rs_core::tools::quality::{
-    QualityCandidate, QualityCommand, QualityJob, QualityMetric, QualityResult, VmafModel,
-    VmafModelItem, VmafPool, build_vmaf_model_items, is_hdr_transfer, metric_failure_text,
-    parse_time_seconds, parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model,
+    QualityCandidate, QualityCommand, QualityJob, QualityMetric, QualityResult, QualitySampling,
+    QualityTrim, VmafModel, VmafModelItem, VmafPool, build_vmaf_model_items, format_score_text,
+    is_hdr_transfer, metric_failure_text, normalize_threshold, parse_time_seconds,
+    parse_vmaf_model_item, plan_jobs_with_vmaf_error, select_auto_vmaf_model,
 };
 
 use crate::pages::tools::{
@@ -78,15 +79,8 @@ fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
 }
 
 fn refresh_live_progress(cell: &mut QualityCellSnapshot) {
-    let last_frame = cell
-        .frames
-        .last()
-        .map(|(frame, _)| frame.saturating_add(1))
-        .unwrap_or(0);
-    cell.processed_frames = cell
-        .processed_frames
-        .max(cell.frames.len() as u32)
-        .max(last_frame);
+    // 抽样/子采样时帧号是稀疏的，已处理帧数按实际收到的帧数计（不按末帧号+1）。
+    cell.processed_frames = cell.processed_frames.max(cell.frames.len() as u32);
 }
 
 /// 单元格状态。
@@ -140,8 +134,16 @@ pub struct QualityCellSnapshot {
     pub fps: f64,
     /// 本项评测起始秒数。
     pub start_seconds: f64,
-    /// 帧号步进（VMAF 子采样时大于 1）。
+    /// 帧号步进（VMAF 子采样/抽样锁定时为 1 或子采样步长）。
     pub frame_step: u32,
+    /// 2 倍标准误（抽样估计时；全量时为 `None`）。
+    pub error_2se: Option<f64>,
+    /// 是否为抽样估计值。
+    pub sampled: bool,
+    /// 有效评测区间总帧数（抽样时区别于已处理帧数）。
+    pub total_frames: u32,
+    /// 原始首帧号（有效区间起点在时间轴上的帧号）。
+    pub first_frame: u32,
 }
 
 /// 单个对比文件快照。
@@ -650,10 +652,33 @@ impl QualityRunState {
             cell.state = QualityCellState::Done;
             cell.summary = result.summary;
             cell.frames = result.frames.clone();
-            cell.model_note = result.model_note.clone().unwrap_or_default();
+            cell.error_2se = result.error;
+            cell.sampled = result.sampled;
+            cell.total_frames = if result.total_frames > 0 {
+                result.total_frames
+            } else {
+                result.processed_frames.max(cell.frames.len() as u32)
+            };
+            cell.first_frame = result.first_frame;
+            if result.start_seconds.is_finite() && result.start_seconds > 0.0 {
+                cell.start_seconds = result.start_seconds;
+            }
+            if let Some(note) = result.model_note.as_deref().filter(|note| !note.is_empty()) {
+                cell.model_note = note.to_owned();
+            }
             if metric == QualityMetric::Vmaf {
-                cell.actual_model = actual_model;
-                if cell.frame_step == 0 {
+                if result
+                    .actual_model
+                    .as_deref()
+                    .is_some_and(|model| !model.is_empty())
+                {
+                    cell.actual_model = result.actual_model.clone().unwrap_or_default();
+                } else if cell.actual_model.is_empty() {
+                    cell.actual_model = actual_model;
+                }
+                if result.frame_step > 0 {
+                    cell.frame_step = result.frame_step;
+                } else if cell.frame_step == 0 {
                     cell.frame_step = if inferred_step > 0 {
                         inferred_step
                     } else if snapshot_step > 0 {
@@ -662,16 +687,25 @@ impl QualityRunState {
                         1
                     };
                 }
+            } else if result.frame_step > 0 {
+                cell.frame_step = result.frame_step;
             }
-            let last_frame = cell
-                .frames
-                .last()
-                .map(|(frame, _)| frame.saturating_add(1))
-                .unwrap_or(0);
-            cell.processed_frames = cell
-                .processed_frames
-                .max(cell.frames.len() as u32)
-                .max(last_frame);
+            // 抽样结果帧号稀疏，已处理帧数取实际抽样帧数；常规/SubSample 保留旧 UI
+            // 语义（末帧号+1，用于“帧 N”进度显示与历史持久化兼容）。
+            let processed = if result.sampled {
+                result.processed_frames.max(cell.frames.len() as u32)
+            } else {
+                let last_frame = cell
+                    .frames
+                    .last()
+                    .map(|(frame, _)| frame.saturating_add(1))
+                    .unwrap_or(0);
+                result
+                    .processed_frames
+                    .max(cell.frames.len() as u32)
+                    .max(last_frame)
+            };
+            cell.processed_frames = processed.max(cell.processed_frames);
         });
         self.persist_current();
     }
@@ -1030,9 +1064,20 @@ pub struct QualityPageState {
     pub duration: String,
     /// 从指定时间开始（空 = 从头）。
     pub start: String,
-    /// 指标勾选：[PSNR, SSIM, VMAF, XPSNR]（默认全选）。
+    /// 指标启用（抽样或全量）：[PSNR, SSIM, VMAF, XPSNR]。
+    ///
+    /// 默认与上游统一：PSNR 关闭，SSIM/VMAF/XPSNR 启用且处于自适应抽样。
     pub metric_flags: [bool; 4],
-    /// Pooling 下拉下标。
+    /// 指标处于自适应抽样（仅启用项有意义）：三态 = 启用+未抽样 → 全量（对勾），
+    /// 启用+抽样 → 抽样（横线），未启用 → 关闭。
+    pub sampling_flags: [bool; 4],
+    /// 各指标 2SE 上限文本（0 = 该项逐帧全量；仅抽样项可编辑）。
+    pub thresholds: [String; 4],
+    /// 长片掐头去尾（默认关闭）。
+    pub trim_edges: bool,
+    /// 剔除最高、最低各 5% 的帧权重（默认关闭）。
+    pub trim_outliers: bool,
+    /// Pooling 下拉下标（VMAF 抽样时界面锁定 mean，但保留此“上次选择”）。
     pub pool_index: usize,
     /// SubSample 下拉下标。
     pub subsample_index: usize,
@@ -1114,7 +1159,16 @@ impl Default for QualityPageState {
             candidates: Vec::new(),
             duration: String::new(),
             start: String::new(),
-            metric_flags: [true, true, true, true],
+            metric_flags: [false, true, true, true],
+            sampling_flags: [false, true, true, true],
+            thresholds: [
+                DEFAULT_PSNR_THRESHOLD.to_owned(),
+                DEFAULT_SSIM_THRESHOLD.to_owned(),
+                DEFAULT_VMAF_THRESHOLD.to_owned(),
+                DEFAULT_XPSNR_THRESHOLD.to_owned(),
+            ],
+            trim_edges: false,
+            trim_outliers: false,
             pool_index: 0,
             subsample_index: 0,
             model_index: 0,
@@ -1157,10 +1211,105 @@ impl QualityPageState {
         self.selected_rows.iter().next().copied()
     }
 
-    /// 当前勾选指标。
+    /// 当前启用指标。
     #[must_use]
     pub fn selected_metrics(&self) -> Vec<QualityMetric> {
         metrics_from_flags(self.metric_flags)
+    }
+
+    /// 某指标的三态。
+    #[must_use]
+    pub fn metric_mode(&self, index: usize) -> QualityMetricMode {
+        if !self.metric_flags.get(index).copied().unwrap_or(false) {
+            QualityMetricMode::Off
+        } else if self.sampling_flags.get(index).copied().unwrap_or(false) {
+            QualityMetricMode::Sampled
+        } else {
+            QualityMetricMode::Full
+        }
+    }
+
+    /// 切换某指标三态：关闭 → 抽样 → 全量 → 关闭。
+    pub fn cycle_metric_mode(&mut self, index: usize) {
+        if index >= QUALITY_METRICS.len() {
+            return;
+        }
+        let next = match self.metric_mode(index) {
+            QualityMetricMode::Off => QualityMetricMode::Sampled,
+            QualityMetricMode::Sampled => QualityMetricMode::Full,
+            QualityMetricMode::Full => QualityMetricMode::Off,
+        };
+        match next {
+            QualityMetricMode::Off => {
+                self.metric_flags[index] = false;
+                self.sampling_flags[index] = false;
+            }
+            QualityMetricMode::Sampled => {
+                self.metric_flags[index] = true;
+                self.sampling_flags[index] = true;
+            }
+            QualityMetricMode::Full => {
+                self.metric_flags[index] = true;
+                self.sampling_flags[index] = false;
+            }
+        }
+    }
+
+    /// VMAF 是否处于抽样状态（此时 Pooling 锁定 mean、SubSample 锁定 1）。
+    #[must_use]
+    pub fn vmaf_sampled(&self) -> bool {
+        self.metric_flags.get(2).copied().unwrap_or(false)
+            && self.sampling_flags.get(2).copied().unwrap_or(false)
+    }
+
+    /// 实际生效的 VMAF Pooling（抽样锁定 mean）。
+    #[must_use]
+    pub fn effective_pool(&self) -> VmafPool {
+        if self.vmaf_sampled() {
+            VmafPool::Mean
+        } else {
+            POOL_OPTIONS[self.pool_index.min(POOL_OPTIONS.len() - 1)]
+        }
+    }
+
+    /// 实际生效的 VMAF SubSample 步长（抽样锁定 1）。
+    #[must_use]
+    pub fn effective_subsample(&self) -> u32 {
+        if self.vmaf_sampled() {
+            1
+        } else {
+            SUBSAMPLE_OPTIONS[self.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1)]
+                .parse()
+                .unwrap_or(1)
+        }
+    }
+
+    /// 解析并校验当前抽样设置（2SE 上限；0 = 该项逐帧全量）。
+    ///
+    /// # Errors
+    /// 任一抽样项的阈值不是有限非负数时返回中文错误。
+    pub fn sampling_config(&self) -> Result<QualitySampling, String> {
+        let mut sampling = QualitySampling::full();
+        for (index, metric) in QUALITY_METRICS.iter().enumerate() {
+            if !self.metric_flags[index] || !self.sampling_flags[index] {
+                continue;
+            }
+            let text = self.thresholds[index].trim();
+            let raw = text.parse::<f64>().map_err(|_| {
+                format!(
+                    "{} 的 2SE 上限必须是有限非负数（0 表示逐帧全量）",
+                    metric.label()
+                )
+            })?;
+            let value = normalize_threshold(raw).ok_or_else(|| {
+                format!(
+                    "{} 的 2SE 上限必须是有限非负数（0 表示逐帧全量）",
+                    metric.label()
+                )
+            })?;
+            sampling.set(*metric, value);
+        }
+        Ok(sampling)
     }
 }
 
@@ -1175,19 +1324,30 @@ pub fn metrics_from_flags(flags: [bool; 4]) -> Vec<QualityMetric> {
         .collect()
 }
 
-/// 3FUI 分数格式：SSIM 六位小数，其它三位；∞ 保留。
+/// 分数格式：5 位有效数字（与上游 `成绩文本`/`取有效位` 一致）；∞ 保留。
+///
+/// 有 2SE 误差时用 [`format_score_with_error`] 显示 `分数 ± 误差`。
 #[must_use]
-pub fn format_score(metric: QualityMetric, value: f64) -> String {
+pub fn format_score(_metric: QualityMetric, value: f64) -> String {
     if value.is_infinite() && value.is_sign_positive() {
         return "∞".to_owned();
     }
     if !value.is_finite() {
         return "失败".to_owned();
     }
-    match metric {
-        QualityMetric::Ssim => format!("{value:.6}"),
-        _ => format!("{value:.3}"),
+    format_score_text(value, None)
+}
+
+/// 成绩文本：有 2SE 时 `分数 ± 误差`（误差约 2 位有效数字，分数末位对齐误差）。
+#[must_use]
+pub fn format_score_with_error(value: f64, error: Option<f64>) -> String {
+    if value.is_infinite() && value.is_sign_positive() {
+        return "∞".to_owned();
     }
+    if !value.is_finite() {
+        return "失败".to_owned();
+    }
+    format_score_text(value, error)
 }
 
 /// 3FUI 汇总值 → 表格颜色：最高黄绿、最低红、中间渐变；只有一个成绩时黄绿。
@@ -1227,6 +1387,51 @@ pub const SUBSAMPLE_OPTIONS: [&str; 6] = ["1", "2", "3", "5", "10", "15"];
 pub const POOL_OPTIONS: [VmafPool; 3] = [VmafPool::Mean, VmafPool::HarmonicMean, VmafPool::Min];
 /// Pooling 显示文本（3FUI 原版）。
 pub const POOL_LABELS: [&str; 3] = ["mean", "harmonic_mean", "min"];
+/// 各指标默认 2SE 上限文本（与上游 Designer 默认一致）。
+pub const DEFAULT_PSNR_THRESHOLD: &str = "0.1";
+/// SSIM 默认 2SE 上限文本。
+pub const DEFAULT_SSIM_THRESHOLD: &str = "0.001";
+/// VMAF 默认 2SE 上限文本。
+pub const DEFAULT_VMAF_THRESHOLD: &str = "0.1";
+/// XPSNR 默认 2SE 上限文本。
+pub const DEFAULT_XPSNR_THRESHOLD: &str = "0.1";
+
+/// 指标三态：关闭 → 自适应抽样（横线）→ 常规全量（对勾）→ 关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityMetricMode {
+    /// 关闭（不评测该项）。
+    Off,
+    /// 自适应分层抽样 + 2SE（阈值可编辑）。
+    Sampled,
+    /// 常规逐帧/SubSample 全量评测（阈值禁用）。
+    Full,
+}
+
+impl QualityMetricMode {
+    /// 提示文案（3FUI `显示指标说明` 语义）。
+    #[must_use]
+    pub fn tooltip(self, metric: QualityMetric, frame_step: u32) -> String {
+        match self {
+            Self::Sampled => format!(
+                "{}：自适应抽样。2SE 上限填 0 则逐帧计分。点击切换为常规评测。",
+                metric.label()
+            ),
+            Self::Full => {
+                let stride = if metric == QualityMetric::Vmaf {
+                    frame_step.max(1)
+                } else {
+                    1
+                };
+                if stride > 1 {
+                    format!("{}：每 {stride} 帧计 1 帧。点击关闭。", metric.label())
+                } else {
+                    format!("{}：逐帧评测。点击关闭。", metric.label())
+                }
+            }
+            Self::Off => format!("{}：已关闭。点击启用自适应抽样。", metric.label()),
+        }
+    }
+}
 
 /// 3FUI「要评测的项目」信息提示：四项指标经验参考全文（换行分隔），
 /// 原版通过 `HtmlColorLabel4.ToolTipText` 挂在项目标签上。
@@ -1365,7 +1570,7 @@ fn persist_path(app: &AppState) -> PathBuf {
     app.data.root.join("QualityPage.json")
 }
 
-const QUALITY_PERSIST_VERSION: u64 = 2;
+const QUALITY_PERSIST_VERSION: u64 = 3;
 
 static QUALITY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static QUALITY_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1423,6 +1628,30 @@ fn metric_from_key(raw: &str) -> Option<(usize, QualityMetric)> {
         })
 }
 
+/// 持久化浮点值：有限值写数字，±∞ 写字符串（JSON 不支持非有限数字；与上游
+/// `AllowNamedFloatingPointLiterals` 的语义等价，且不改变文件可读性）。
+fn persist_number(value: f64) -> serde_json::Value {
+    if value.is_finite() {
+        serde_json::json!(value)
+    } else if value == f64::INFINITY {
+        serde_json::json!("Infinity")
+    } else if value == f64::NEG_INFINITY {
+        serde_json::json!("-Infinity")
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+/// 读取持久化浮点值（数字或 `Infinity` / `-Infinity` 字符串）。
+fn restore_number(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|value| !value.is_nan()),
+        serde_json::Value::String(text) if text == "Infinity" => Some(f64::INFINITY),
+        serde_json::Value::String(text) if text == "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
 fn finite_nonnegative(value: f64) -> f64 {
     if value.is_finite() && value >= 0.0 {
         value
@@ -1470,12 +1699,18 @@ fn persisted_config_value(page: &QualityPageState) -> serde_json::Value {
         .iter()
         .map(|item| item.model.label.clone())
         .collect();
+    let sampling_flags: [bool; 4] =
+        std::array::from_fn(|index| page.metric_flags[index] && page.sampling_flags[index]);
     serde_json::json!({
         "reference": page.reference,
         "candidates": page.candidates.iter().map(|candidate| candidate.path.clone()).collect::<Vec<_>>(),
         "duration": page.duration,
         "start": page.start,
         "metric_flags": page.metric_flags,
+        "sampling_flags": sampling_flags,
+        "thresholds": page.thresholds,
+        "trim_edges": page.trim_edges,
+        "trim_outliers": page.trim_outliers,
         "pool_index": page.pool_index,
         "subsample_index": page.subsample_index,
         "model": model,
@@ -1492,7 +1727,8 @@ fn cell_persist_json(
     snapshot: &QualityRunSnapshot,
     default_frame_step: u32,
 ) -> serde_json::Value {
-    let success = cell.state == QualityCellState::Done && cell.summary.is_some_and(f64::is_finite);
+    let success =
+        cell.state.eq(&QualityCellState::Done) && cell.summary.is_some_and(|value| !value.is_nan());
     let saved_state = if cell.state == QualityCellState::Done && !success {
         QualityCellState::Failed
     } else {
@@ -1530,7 +1766,7 @@ fn cell_persist_json(
     serde_json::json!({
         "status": state_key(saved_state),
         "success": success,
-        "summary": if success { cell.summary.unwrap_or(0.0) } else { 0.0 },
+        "summary": if success { persist_number(cell.summary.unwrap_or(0.0)) } else { serde_json::json!(0.0) },
         "frames": frame_values,
         "frame_numbers": frame_numbers,
         "fps": finite_nonnegative(fps),
@@ -1540,6 +1776,10 @@ fn cell_persist_json(
         "error": cell.error,
         "actual_model": actual_model,
         "model_note": cell.model_note,
+        "error_2se": cell.error_2se.filter(|value| value.is_finite()),
+        "sampled": cell.sampled,
+        "total_frames": cell.total_frames,
+        "first_frame": cell.first_frame,
     })
 }
 
@@ -1710,8 +1950,8 @@ fn restore_cell(
     let summary = if state == QualityCellState::Done {
         saved
             .and_then(|object| object.get("summary"))
-            .and_then(serde_json::Value::as_f64)
-            .filter(|value| value.is_finite())
+            .and_then(restore_number)
+            .filter(|value| !value.is_nan())
     } else {
         None
     };
@@ -1775,16 +2015,38 @@ fn restore_cell(
             })
             .collect()
     };
+    let sampled = saved
+        .and_then(|object| object.get("sampled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let processed_frames = saved
         .and_then(|object| object.get("processed_frames"))
         .and_then(serde_json::Value::as_u64)
         .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
         .unwrap_or_else(|| {
-            frames
-                .last()
-                .map(|(frame, _)| frame.saturating_add(1))
-                .unwrap_or(frames.len() as u32)
+            if sampled {
+                frames.len() as u32
+            } else {
+                frames
+                    .last()
+                    .map(|(frame, _)| frame.saturating_add(1))
+                    .unwrap_or(frames.len() as u32)
+            }
         });
+    let error_2se = saved
+        .and_then(|object| object.get("error_2se"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite());
+    let total_frames = saved
+        .and_then(|object| object.get("total_frames"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    let first_frame = saved
+        .and_then(|object| object.get("first_frame"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+        .unwrap_or(0);
     let text = |key: &str| -> String {
         saved
             .and_then(|object| object.get(key))
@@ -1804,6 +2066,10 @@ fn restore_cell(
             fps,
             start_seconds,
             frame_step,
+            error_2se,
+            sampled,
+            total_frames,
+            first_frame,
         },
         was_running,
     )
@@ -2210,6 +2476,7 @@ fn load_persisted_page(app: &AppState, page: &mut QualityPageState) -> Option<Qu
                 *target = text.to_owned();
             }
         }
+        let mut has_sampling_config = false;
         if let Some(flags) = value
             .get("metric_flags")
             .and_then(serde_json::Value::as_array)
@@ -2217,6 +2484,49 @@ fn load_persisted_page(app: &AppState, page: &mut QualityPageState) -> Option<Qu
             for (index, flag) in flags.iter().take(4).enumerate() {
                 page.metric_flags[index] = flag.as_bool().unwrap_or(true);
             }
+            // 旧版（v2 及更早）没有抽样字段：启用项一律按常规全量恢复，保持旧口径。
+            if value.get("sampling_flags").is_none() {
+                page.sampling_flags = [false; 4];
+            }
+        }
+        if let Some(flags) = value
+            .get("sampling_flags")
+            .and_then(serde_json::Value::as_array)
+        {
+            has_sampling_config = true;
+            for (index, flag) in flags.iter().take(4).enumerate() {
+                page.sampling_flags[index] = flag.as_bool().unwrap_or(false);
+            }
+        }
+        if let Some(thresholds) = value
+            .get("thresholds")
+            .and_then(serde_json::Value::as_array)
+        {
+            has_sampling_config = true;
+            for (index, threshold) in thresholds.iter().take(4).enumerate() {
+                if let Some(text) = threshold.as_str() {
+                    page.thresholds[index] = text.to_owned();
+                } else if let Some(number) = threshold.as_f64() {
+                    page.thresholds[index] = serde_json::to_string(&number).unwrap_or_default();
+                }
+            }
+        }
+        if has_sampling_config {
+            // 关闭项的抽样标记无意义，统一清零避免持久化噪音。
+            for index in 0..4 {
+                if !page.metric_flags[index] {
+                    page.sampling_flags[index] = false;
+                }
+            }
+        }
+        if let Some(edges) = value.get("trim_edges").and_then(serde_json::Value::as_bool) {
+            page.trim_edges = edges;
+        }
+        if let Some(outliers) = value
+            .get("trim_outliers")
+            .and_then(serde_json::Value::as_bool)
+        {
+            page.trim_outliers = outliers;
         }
         if let Some(pool) = value.get("pool_index").and_then(serde_json::Value::as_u64) {
             page.pool_index = (pool as usize).min(POOL_OPTIONS.len() - 1);
@@ -2398,6 +2708,150 @@ const PAGE_SCROLL_NARROW_WIDTH: f32 = 700.0;
 const PAGE_SCROLL_MIN_FIT_HEIGHT_WIDE: f32 = 577.0;
 const PAGE_SCROLL_MIN_FIT_HEIGHT_NARROW: f32 = 615.0;
 
+/// 指标三态控件：关闭（空框）→ 抽样（横线）→ 常规全量（对勾）→ 关闭。
+///
+/// 视觉沿用主题复选框 token（16px 框体/圆角/OliveDrab 选中色/白勾），以原生 egui
+/// 绘制对勾与横线；悬停提示由调用方附加。
+fn metric_tristate(
+    ui: &mut egui::Ui,
+    label: &str,
+    mode: QualityMetricMode,
+    theme: &theme::Theme,
+    enabled: bool,
+) -> egui::Response {
+    let text: egui::WidgetText = egui::RichText::new(label)
+        .size(theme.font_small)
+        .color(if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        })
+        .into();
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    let size = theme.checkbox_size;
+    let gap = 8.0;
+    let height = galley.size().y.max(theme.checkbox_control_height).max(size);
+    let width = size + gap + galley.size().x;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - size * 0.5),
+        egui::vec2(size, size),
+    );
+    let dim = if enabled { 1.0 } else { 0.55 };
+    let active = mode != QualityMetricMode::Off;
+    let fill = if active {
+        theme.checkbox_bg_checked
+    } else {
+        theme.checkbox_bg
+    };
+    let radius = egui::CornerRadius::same(theme.checkbox_radius);
+    ui.painter()
+        .rect_filled(box_rect, radius, fill.gamma_multiply(dim));
+    if !active {
+        ui.painter().rect_stroke(
+            box_rect,
+            radius,
+            egui::Stroke::new(1.0, theme.checkbox_border.gamma_multiply(dim)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    match mode {
+        QualityMetricMode::Full => {
+            let stroke = egui::Stroke::new(2.2, theme.checkbox_check.gamma_multiply(dim));
+            ui.painter().line_segment(
+                [
+                    egui::pos2(
+                        box_rect.left() + size * 0.20,
+                        box_rect.center().y + size * 0.02,
+                    ),
+                    egui::pos2(
+                        box_rect.left() + size * 0.43,
+                        box_rect.bottom() - size * 0.22,
+                    ),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(
+                        box_rect.left() + size * 0.43,
+                        box_rect.bottom() - size * 0.22,
+                    ),
+                    egui::pos2(box_rect.right() - size * 0.20, box_rect.top() + size * 0.24),
+                ],
+                stroke,
+            );
+        }
+        QualityMetricMode::Sampled => {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(box_rect.left() + size * 0.20, box_rect.center().y),
+                    egui::pos2(box_rect.right() - size * 0.20, box_rect.center().y),
+                ],
+                egui::Stroke::new(2.2, theme.checkbox_check.gamma_multiply(dim)),
+            );
+        }
+        QualityMetricMode::Off => {}
+    }
+    ui.painter().galley(
+        egui::pos2(
+            box_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        },
+    );
+    response
+}
+
+/// 单个指标的三态控件 + 2SE 上限输入框（仅抽样项可编辑）。
+fn render_metric_control(
+    ui: &mut egui::Ui,
+    page: &mut QualityPageState,
+    index: usize,
+    label: &str,
+    enabled: bool,
+    theme: &theme::Theme,
+) {
+    let mode = page.metric_mode(index);
+    ui.add_enabled_ui(enabled, |ui| {
+        let clicked = metric_tristate(ui, label, mode, theme, enabled);
+        let tooltip = mode.tooltip(QUALITY_METRICS[index], page.effective_subsample());
+        let clicked = clicked.on_hover_text(tooltip);
+        record_anchor(clicked.rect, &format!("tools.quality.metric_{index}"));
+        if clicked.clicked() {
+            page.cycle_metric_mode(index);
+        }
+    });
+    ui.add_enabled_ui(enabled && mode == QualityMetricMode::Sampled, |ui| {
+        let field = widgets::text_field(
+            ui,
+            format!("quality-threshold-{index}"),
+            &mut page.thresholds[index],
+            DEFAULT_PSNR_THRESHOLD,
+            64.0,
+        );
+        record_anchor(field.rect, &format!("tools.quality.threshold_{index}"));
+        field.on_hover_text(format!(
+            "{} 的 2SE 上限：严格小于该值即提前停止抽样；填 0 则逐帧全量。",
+            label
+        ));
+    });
+    ui.add_space(6.0);
+}
+
 /// 渲染质量评测页。
 pub fn render(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let viewport_height = ui.available_height();
@@ -2540,7 +2994,6 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         "任何一种评测标准都不是万能的，请以人眼视觉感受为准。",
     );
     ui.add_space(6.0);
-
     // ---- 原视频（3FUI `Panel1`：选择原视频 120 → 路径 Fill → 添加对比视频 120）----
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -2632,7 +3085,6 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             }
         });
     });
-
     // ---- 评测参数（3FUI `Panel2`：标签 130 + 输入 150 + 标签 190 + 输入 150）----
     super::flat_group(ui, |ui| {
         let enabled = !running;
@@ -2665,24 +3117,45 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             });
         });
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let label_response = ui.label(
-                egui::RichText::new("要评测的项目")
-                    .size(theme.font_small)
-                    .color(theme.text_secondary),
-            );
-            label_response.on_hover_text(METRIC_REFERENCE);
-            // 3FUI 的 HtmlColorLabel 带信息图标；用统一 painter 图标（不依赖 U+24D8 字形）。
-            widgets::info_icon(ui, METRIC_REFERENCE);
-            ui.add_space(6.0);
-            for (index, label) in ["PSNR", "SSIM", "VMAF", "XPSNR"].iter().enumerate() {
-                // D：原生 egui::Checkbox 不走 token；统一使用 16px/32 高 ModernCheckBox 实现。
-                ui.add_enabled_ui(enabled, |ui| {
-                    widgets::param_checkbox(ui, *label, &mut page.metric_flags[index]);
-                });
-                ui.add_space(10.0);
-            }
-        });
+        let labels = ["PSNR", "SSIM", "VMAF", "XPSNR"];
+        if ui.available_width() < PAGE_SCROLL_NARROW_WIDTH {
+            // 窄窗口（150%）下两行排布，避免整行超出页宽；宽窗口保持单行。
+            ui.horizontal_wrapped(|ui| {
+                let label_response = ui.label(
+                    egui::RichText::new("要评测的项目")
+                        .size(theme.font_small)
+                        .color(theme.text_secondary),
+                );
+                label_response.on_hover_text(METRIC_REFERENCE);
+                widgets::info_icon(ui, METRIC_REFERENCE);
+                ui.add_space(6.0);
+                for (index, label) in labels.iter().enumerate().take(2) {
+                    render_metric_control(ui, page, index, label, enabled, &theme);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (index, label) in labels.iter().enumerate().skip(2) {
+                    render_metric_control(ui, page, index, label, enabled, &theme);
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let label_response = ui.label(
+                    egui::RichText::new("要评测的项目")
+                        .size(theme.font_small)
+                        .color(theme.text_secondary),
+                );
+                label_response.on_hover_text(METRIC_REFERENCE);
+                // 3FUI 的 HtmlColorLabel 带信息图标；用统一 painter 图标（不依赖 U+24D8 字形）。
+                widgets::info_icon(ui, METRIC_REFERENCE);
+                ui.add_space(6.0);
+                // 三态：关闭 → 自适应抽样（横线）→ 常规全量（对勾）；仅抽样项可编辑 2SE 上限。
+                for (index, label) in labels.iter().enumerate() {
+                    render_metric_control(ui, page, index, label, enabled, &theme);
+                }
+            });
+        }
+
         // 四项指标经验参考与模型简介只保留在标签 ⓘ 的 tooltip 中，主界面不额外展开。
         render_model_selector(ui, page, &theme, enabled, &snapshot);
         show_model_check_tip(ui, page);
@@ -2701,7 +3174,6 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         }
     });
     ui.add_space(2.0);
-
     // ---- 对比文件列表 ----
     super::flat_group(ui, |ui| {
         widgets::inline_title_description(
@@ -2740,6 +3212,7 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
         let mut drag_from = page.drag_from;
         let mut drop_to = None;
 
+        // 默认 100% 首屏（734×579）下方 7 按钮可见；150%/200% 由整页滚动兜底。
         let table_height = if ui.available_height().is_finite() {
             (ui.available_height() - 48.0).clamp(180.0, 315.0)
         } else {
@@ -2800,8 +3273,11 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                                                     theme.text,
                                                 ),
                                                 QualityCellState::Done => match cell.summary {
-                                                    Some(value) if value.is_finite() => (
-                                                        format_score(*metric, value),
+                                                    Some(value) if !value.is_nan() => (
+                                                        format_score_with_error(
+                                                            value,
+                                                            cell.error_2se,
+                                                        ),
                                                         score_color(
                                                             &metric_values[metric_index],
                                                             value,
@@ -2833,10 +3309,39 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                                     );
                                     if let Some(file) = file {
                                         let cell = &file.cells[metric_index];
+                                        let mut tips: Vec<String> = Vec::new();
                                         if !cell.error.is_empty() {
-                                            response.on_hover_text(&cell.error);
-                                        } else if !cell.model_note.is_empty() {
-                                            response.on_hover_text(&cell.model_note);
+                                            tips.push(cell.error.clone());
+                                        }
+                                        if cell.state == QualityCellState::Done {
+                                            if cell.sampled {
+                                                tips.push(format!(
+                                                    "抽样估计：已评 {}/{} 帧{}",
+                                                    cell.processed_frames,
+                                                    cell.total_frames,
+                                                    cell.error_2se
+                                                        .filter(|error| error.is_finite())
+                                                        .map(|error| format!("，±2SE {error:.6}"))
+                                                        .unwrap_or_default()
+                                                ));
+                                            } else if cell.frame_step > 1 {
+                                                tips.push(format!(
+                                                    "SubSample {}，已评 {} 帧",
+                                                    cell.frame_step, cell.processed_frames
+                                                ));
+                                            }
+                                            if cell.first_frame > 0 {
+                                                tips.push(format!(
+                                                    "有效区间首帧：{}（起始 {:.3}s）",
+                                                    cell.first_frame, cell.start_seconds
+                                                ));
+                                            }
+                                        }
+                                        if !cell.model_note.is_empty() {
+                                            tips.push(cell.model_note.clone());
+                                        }
+                                        if !tips.is_empty() {
+                                            response.on_hover_text(tips.join("\n"));
                                         }
                                     }
                                 });
@@ -3484,6 +3989,27 @@ pub(crate) static TEST_LIST_HEIGHT: std::sync::Mutex<Option<f32>> = std::sync::M
 ///
 /// 标签行：选择 VMAF 模型（覆盖刷新 + [取消] + 模型）| SubSample 132 | Pooling 150；
 /// 控件行：刷新 60 | [取消（检查中）] | 模型 Fill | SubSample 132 | Pooling 150。
+/// 长片掐头去尾/去极值复选项（宽屏并入模型标签行，窄屏单独一行）。
+fn render_trim_controls(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    trim_edges: &mut bool,
+    trim_outliers: &mut bool,
+) {
+    ui.add_enabled_ui(enabled, |ui| {
+        let edges = widgets::param_checkbox(ui, "掐头去尾", trim_edges).on_hover_text(
+            "原视频 ≥ 30 分钟时首尾各跳过约 5 分钟，切点对齐关键帧（GOP 短于 6 分钟时跳到相邻关键帧），所有输入取共同有效区间。默认关闭，会改变长片成绩口径。",
+        );
+        record_anchor(edges.rect, "tools.quality.trim_edges");
+        ui.add_space(6.0);
+        let outliers =
+            widgets::param_checkbox(ui, "剔除最高、最低各 5%", trim_outliers).on_hover_text(
+                "原视频 ≥ 10 分钟且非图片时，各指标单独剔除最高、最低各 5% 的帧权重再汇总分数/误差；只影响统计，不删除图表帧、不改变码率。默认关闭。",
+            );
+        record_anchor(outliers.rect, "tools.quality.trim_outliers");
+    });
+}
+
 fn render_model_selector(
     ui: &mut egui::Ui,
     page: &mut QualityPageState,
@@ -3519,6 +4045,9 @@ fn render_model_selector(
             model_tooltip.push_str(&description);
         }
     }
+    let wide_layout = ui.available_width() >= PAGE_SCROLL_NARROW_WIDTH;
+    let mut trim_edges = page.trim_edges;
+    let mut trim_outliers = page.trim_outliers;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.set_min_height(27.0);
@@ -3535,6 +4064,10 @@ fn render_model_selector(
                 )
                 .on_hover_text(&model_tooltip);
                 widgets::info_icon(ui, &model_tooltip);
+                if wide_layout {
+                    ui.add_space(6.0);
+                    render_trim_controls(ui, enabled, &mut trim_edges, &mut trim_outliers);
+                }
             },
         );
         super::cell(ui, SUBSAMPLE_WIDTH, 27.0, |ui| {
@@ -3651,12 +4184,18 @@ fn render_model_selector(
                     });
             });
         });
+        // VMAF 抽样时锁定 Pooling=mean、SubSample=1（保留上次选择，切回常规自动恢复）。
+        let vmaf_locked = page.vmaf_sampled();
         super::cell(ui, SUBSAMPLE_WIDTH, 32.0, |ui| {
             let mut subsample = page.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1);
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(enabled && !vmaf_locked, |ui| {
                 egui::ComboBox::from_id_salt("quality-subsample")
                     .width(SUBSAMPLE_WIDTH)
-                    .selected_text(SUBSAMPLE_OPTIONS[subsample])
+                    .selected_text(if vmaf_locked {
+                        "1".to_owned()
+                    } else {
+                        SUBSAMPLE_OPTIONS[subsample].to_owned()
+                    })
                     .show_ui(ui, |ui| {
                         widgets::apply_popup_item_visuals(ui, theme);
                         for (index, value) in SUBSAMPLE_OPTIONS.iter().enumerate() {
@@ -3664,14 +4203,20 @@ fn render_model_selector(
                         }
                     });
             });
-            page.subsample_index = subsample;
+            if !vmaf_locked {
+                page.subsample_index = subsample;
+            }
         });
         super::cell(ui, POOLING_WIDTH, 32.0, |ui| {
             let mut pool = page.pool_index.min(POOL_OPTIONS.len() - 1);
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(enabled && !vmaf_locked, |ui| {
                 egui::ComboBox::from_id_salt("quality-pool")
                     .width(POOLING_WIDTH)
-                    .selected_text(POOL_LABELS[pool])
+                    .selected_text(if vmaf_locked {
+                        "mean".to_owned()
+                    } else {
+                        POOL_LABELS[pool].to_owned()
+                    })
                     .show_ui(ui, |ui| {
                         widgets::apply_popup_item_visuals(ui, theme);
                         for (index, label) in POOL_LABELS.iter().enumerate() {
@@ -3679,7 +4224,9 @@ fn render_model_selector(
                         }
                     });
             });
-            page.pool_index = pool;
+            if !vmaf_locked {
+                page.pool_index = pool;
+            }
         });
         // 项目扩展：检查其他 VMAF 模型时的取消按钮（3FUI 无此按钮）。
         if let Some(paths) = crate::native_picker::pick_paths(
@@ -3709,6 +4256,13 @@ fn render_model_selector(
             );
         }
     });
+    if !wide_layout {
+        ui.horizontal_wrapped(|ui| {
+            render_trim_controls(ui, enabled, &mut trim_edges, &mut trim_outliers);
+        });
+    }
+    page.trim_edges = trim_edges;
+    page.trim_outliers = trim_outliers;
 }
 
 /// 统计待评测文件/指标中已有成绩的数量（3FUI 覆盖成绩询问用）。
@@ -3954,6 +4508,7 @@ fn start_quality_run(
         if metrics.is_empty() {
             return Err("请至少选择一个评测项目".to_owned());
         }
+        let sampling = page.sampling_config()?;
         let start = match page.start.trim() {
             "" => 0.0,
             text => parse_time_seconds(text)
@@ -4046,15 +4601,22 @@ fn start_quality_run(
             candidates,
             metrics,
             model,
-            subsample: SUBSAMPLE_OPTIONS[page.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1)]
-                .parse()
-                .unwrap_or(1),
-            pool: POOL_OPTIONS[page.pool_index.min(POOL_OPTIONS.len() - 1)],
+            subsample: page.effective_subsample(),
+            pool: page.effective_pool(),
             start,
             duration,
             stats_dir,
             threads: None,
             vmaf_cuda,
+            sampling,
+            trim: QualityTrim {
+                edges: page.trim_edges,
+                head_seconds: None,
+                tail_seconds: None,
+                outliers: page.trim_outliers,
+            },
+            seed: None,
+            unified: true,
         };
         let commands = plan_jobs_with_vmaf_error(&job, model_error.as_deref())
             .map_err(|error| error.to_string())?;
@@ -4161,6 +4723,25 @@ fn export_text(
     text.push_str("ffmpegfreeui-rs 质量评测记录\n");
     text.push_str(&format!("导出时间：{exported_at}\n"));
     text.push_str(&format!("原视频：{}\n", page.reference.trim()));
+    let sampling_items: Vec<String> = QUALITY_METRICS
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| page.metric_mode(*index) == QualityMetricMode::Sampled)
+        .map(|(index, metric)| format!("{}={}", metric.label(), page.thresholds[index].trim()))
+        .collect();
+    text.push_str(&format!(
+        "抽样项目与 2SE 上限：{}\n",
+        if sampling_items.is_empty() {
+            "无（逐帧全量）".to_owned()
+        } else {
+            sampling_items.join(" / ")
+        }
+    ));
+    text.push_str(&format!(
+        "掐头去尾：{}；剔除最高、最低各 5%：{}\n",
+        if page.trim_edges { "是" } else { "否" },
+        if page.trim_outliers { "是" } else { "否" }
+    ));
     text.push_str("当前文件列表：\n");
     let actual_model = page
         .model_items
@@ -4191,6 +4772,17 @@ fn export_text(
             file.map(|file| export_status(file.state))
                 .unwrap_or("未评测")
         ));
+        if let Some(cell) = file.and_then(|file| {
+            file.cells.iter().find(|cell| {
+                cell.state == QualityCellState::Done
+                    && (cell.first_frame > 0 || cell.start_seconds > 0.0)
+            })
+        }) {
+            text.push_str(&format!(
+                "有效区间：起始 {:.3}s（原始首帧 {}）\n",
+                cell.start_seconds, cell.first_frame
+            ));
+        }
         for (index, metric) in QUALITY_METRICS.iter().enumerate() {
             let cell = file.and_then(|file| file.cells.get(index));
             let value = match cell {
@@ -4225,11 +4817,26 @@ fn export_status(state: QualityCellState) -> &'static str {
 
 /// 单项指标导出文本（成功分数 / 失败原因 / 未评测）。
 fn export_metric_value(metric: QualityMetric, cell: &QualityCellSnapshot) -> String {
+    let _ = metric;
     match cell.state {
-        QualityCellState::Done => cell
-            .summary
-            .map(|value| format_score(metric, value))
-            .unwrap_or_else(|| "失败".to_owned()),
+        QualityCellState::Done => {
+            let mut text = cell
+                .summary
+                .map(|value| format_score_with_error(value, cell.error_2se))
+                .unwrap_or_else(|| "失败".to_owned());
+            if cell.sampled {
+                text.push_str(&format!(
+                    "（抽样 {}/{} 帧）",
+                    cell.processed_frames, cell.total_frames
+                ));
+            } else if cell.frame_step > 1 {
+                text.push_str(&format!(
+                    "（SubSample {}，{} 帧）",
+                    cell.frame_step, cell.processed_frames
+                ));
+            }
+            text
+        }
         QualityCellState::Failed => {
             let error = cell.error.trim();
             // 3FUI `格式化指标记录`：状态词 + 完整原因（非 HDR 显示「非HDR」，奇数边记为「失败」）。
@@ -5184,11 +5791,47 @@ mod tests {
         assert!(text.contains("文件：/videos/dist.mkv"));
         assert!(text.contains("状态：完成"));
         assert!(text.contains("  PSNR：42.123"));
-        assert!(text.contains("  SSIM：0.987654"));
+        assert!(text.contains("  SSIM：0.98765"), "{text}");
         assert!(text.contains("  VMAF：失败，libvmaf 失败"));
         assert!(text.contains("  XPSNR：未评测"));
         assert!(text.contains("  模型说明：AUTO 选择：V1 · 3H"));
         assert!(!text.contains("实际模型："));
+
+        // Q-04/Q-05：导出记录抽样项目/2SE 上限/掐头去尾/去极值，以及 ±2SE 与抽样帧数。
+        let mut sampled_page = page.clone();
+        sampled_page.thresholds = [
+            "0.1".to_owned(),
+            "0.001".to_owned(),
+            "0.2".to_owned(),
+            "0.1".to_owned(),
+        ];
+        sampled_page.trim_edges = true;
+        sampled_page.trim_outliers = true;
+        let mut sampled_snapshot = snapshot.clone();
+        sampled_snapshot.files[0].cells[1] = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(0.951_234),
+            error_2se: Some(0.000_8),
+            sampled: true,
+            processed_frames: 600,
+            total_frames: 900,
+            first_frame: 25,
+            frame_step: 1,
+            ..QualityCellSnapshot::default()
+        };
+        let sampled_text = export_text(&sampled_page, &sampled_snapshot, "2026-11-21 16:30:05");
+        assert!(
+            sampled_text.contains("抽样项目与 2SE 上限：SSIM=0.001 / VMAF=0.2 / XPSNR=0.1"),
+            "{sampled_text}"
+        );
+        assert!(
+            sampled_text.contains("掐头去尾：是；剔除最高、最低各 5%：是"),
+            "{sampled_text}"
+        );
+        assert!(
+            sampled_text.contains("  SSIM：0.9512 ± 0.0008（抽样 600/900 帧）"),
+            "{sampled_text}"
+        );
 
         // 手动模型时写实际模型(3FUI ModelValue)，AUTO 时不写。
         page.model_items = vec![
@@ -5404,11 +6047,127 @@ mod tests {
 
     #[test]
     fn format_score_matches_3fui_precision() {
-        assert_eq!(format_score(QualityMetric::Ssim, 0.987_654_3), "0.987654");
+        // Q-05：5 位有效数字（上游 取有效位/成绩文本）；有 2SE 时 `分数 ± 误差`。
+        assert_eq!(format_score(QualityMetric::Ssim, 0.987_654_3), "0.98765");
         assert_eq!(format_score(QualityMetric::Psnr, 42.123_45), "42.123");
-        assert_eq!(format_score(QualityMetric::Vmaf, 100.0), "100.000");
+        assert_eq!(format_score(QualityMetric::Vmaf, 100.0), "100.00");
         assert_eq!(format_score(QualityMetric::Psnr, f64::INFINITY), "∞");
         assert_eq!(format_score(QualityMetric::Psnr, f64::NAN), "失败");
+        assert_eq!(
+            format_score_with_error(93.401_23, Some(0.12)),
+            "93.40 ± 0.12"
+        );
+        assert_eq!(
+            format_score_with_error(0.987_654_3, Some(0.000_083_6)),
+            "0.98765 ± 0.00008"
+        );
+        assert_eq!(format_score_with_error(93.456_78, Some(0.000_12)), "93.457");
+        assert_eq!(format_score_with_error(99.999_6, None), "100.00");
+        assert_eq!(format_score_with_error(f64::INFINITY, Some(0.1)), "∞");
+    }
+
+    #[test]
+    fn infinite_summary_roundtrips_as_infinity_text() {
+        // 完全相同的画面 PSNR/XPSNR 可得 +∞：显示/导出为 ∞，持久化 v3 用字符串保存并在
+        // 恢复后仍为已完成结果（不因 JSON 非有限数字导致写盘失败）。
+        assert_eq!(format_score(QualityMetric::Psnr, f64::INFINITY), "∞");
+        assert_eq!(format_score_with_error(f64::INFINITY, None), "∞");
+        let cell = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(f64::INFINITY),
+            frames: vec![(0, 100.0), (1, 100.0)],
+            processed_frames: 2,
+            fps: 30.0,
+            start_seconds: 0.0,
+            frame_step: 1,
+            ..QualityCellSnapshot::default()
+        };
+        let snapshot = QualityRunSnapshot::default();
+        let saved = cell_persist_json(QualityMetric::Psnr, &cell, 30.0, 0.0, &snapshot, 1);
+        assert_eq!(saved["success"], serde_json::json!(true));
+        assert_eq!(saved["summary"], serde_json::json!("Infinity"));
+        let (restored, was_running) = restore_cell(&saved, QualityMetric::Psnr, 1, 30.0, 0.0);
+        assert!(!was_running);
+        assert_eq!(restored.state, QualityCellState::Done);
+        assert_eq!(restored.summary, Some(f64::INFINITY));
+        assert_eq!(export_metric_value(QualityMetric::Psnr, &restored), "∞");
+        // 有限值保持数字形式（v2 兼容）。
+        let finite = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(42.5),
+            ..QualityCellSnapshot::default()
+        };
+        let saved = cell_persist_json(QualityMetric::Psnr, &finite, 30.0, 0.0, &snapshot, 1);
+        assert_eq!(saved["summary"], serde_json::json!(42.5));
+    }
+
+    #[test]
+    fn metric_modes_default_to_upstream_sampling_policy() {
+        let mut page = QualityPageState::default();
+        assert_eq!(
+            page.metric_flags,
+            [false, true, true, true],
+            "默认与上游统一：PSNR 关闭，SSIM/VMAF/XPSNR 启用"
+        );
+        assert_eq!(page.sampling_flags, [false, true, true, true]);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Off);
+        assert_eq!(page.metric_mode(1), QualityMetricMode::Sampled);
+        assert_eq!(
+            page.selected_metrics(),
+            vec![
+                QualityMetric::Ssim,
+                QualityMetric::Vmaf,
+                QualityMetric::Xpsnr
+            ]
+        );
+        assert!(page.vmaf_sampled());
+        assert_eq!(page.effective_pool(), VmafPool::Mean);
+        assert_eq!(page.effective_subsample(), 1);
+        let sampling = page.sampling_config().expect("默认阈值可解析");
+        assert_eq!(sampling.ssim, 0.001);
+        assert_eq!(sampling.vmaf, 0.1);
+        assert_eq!(sampling.xpsnr, 0.1);
+        assert_eq!(sampling.psnr, 0.0, "关闭项不参与抽样");
+        // 三态循环：关闭 → 抽样 → 全量 → 关闭。
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Sampled);
+        page.thresholds[0] = "0.25".to_owned();
+        assert_eq!(page.sampling_config().expect("PSNR 抽样").psnr, 0.25);
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Full);
+        assert_eq!(
+            page.sampling_config().expect("PSNR 全量").psnr,
+            0.0,
+            "常规项阈值不生效（按全量）"
+        );
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Off);
+        // 阈值 0 = 该项逐帧全量；非法阈值明确报错。
+        page.cycle_metric_mode(0);
+        page.thresholds[0] = "0".to_owned();
+        assert_eq!(page.sampling_config().expect("阈值 0 合法").psnr, 0.0);
+        page.thresholds[0] = "-1".to_owned();
+        assert!(page.sampling_config().is_err());
+        page.thresholds[0] = "abc".to_owned();
+        assert!(page.sampling_config().is_err());
+        // VMAF 锁定 mean/1 但保留上次 Pooling/SubSample，切回常规恢复。
+        let mut page = QualityPageState {
+            pool_index: 2,
+            subsample_index: 5,
+            ..QualityPageState::default()
+        };
+        assert_eq!(page.effective_pool(), VmafPool::Mean);
+        assert_eq!(page.effective_subsample(), 1);
+        page.cycle_metric_mode(2); // VMAF 抽样 → 全量
+        assert!(!page.vmaf_sampled());
+        assert_eq!(page.effective_pool(), VmafPool::Min);
+        assert_eq!(page.effective_subsample(), 15);
+        page.cycle_metric_mode(2); // 全量 → 关闭
+        page.cycle_metric_mode(2); // 关闭 → 抽样
+        assert!(page.vmaf_sampled());
+        page.cycle_metric_mode(2); // 抽样 → 全量（恢复上次值）
+        assert_eq!(page.effective_pool(), VmafPool::Min);
+        assert_eq!(page.effective_subsample(), 15);
     }
 
     #[test]
@@ -5501,6 +6260,7 @@ mod tests {
                 summary: Some(42.0),
                 frames: vec![(0, 42.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.finish(false, None);
@@ -5573,6 +6333,10 @@ mod tests {
                     stats_dir: PathBuf::from("/tmp"),
                     threads: None,
                     vmaf_cuda: false,
+                    sampling: Default::default(),
+                    trim: Default::default(),
+                    seed: None,
+                    unified: false,
                 },
                 commands: Vec::new(),
                 note: "AUTO".to_owned(),
@@ -5955,6 +6719,10 @@ mod tests {
             fps: 30.0,
             start_seconds: 2.5,
             frame_step: 5,
+            error_2se: Some(0.12),
+            sampled: true,
+            total_frames: 900,
+            first_frame: 25,
             ..QualityCellSnapshot::default()
         };
         good_cells[3] = QualityCellSnapshot {
@@ -6030,7 +6798,18 @@ mod tests {
         let saved_text = fs::read_to_string(persist_path(&app)).expect("读取页面状态");
         assert_eq!(saved_text, page.last_persisted);
         let doc: serde_json::Value = serde_json::from_str(&saved_text).expect("解析页面状态");
-        assert_eq!(doc["version"], serde_json::json!(2));
+        assert_eq!(doc["version"], serde_json::json!(3));
+        assert_eq!(
+            doc["sampling_flags"],
+            serde_json::json!([false, false, true, true]),
+            "未启用项的抽样标记不写入配置"
+        );
+        assert_eq!(
+            doc["thresholds"],
+            serde_json::json!(["0.1", "0.001", "0.1", "0.1"])
+        );
+        assert_eq!(doc["trim_edges"], serde_json::json!(false));
+        assert_eq!(doc["trim_outliers"], serde_json::json!(false));
         assert_eq!(doc["evaluation"]["note"], serde_json::json!(note));
         assert_eq!(
             doc["evaluation"]["actual_model"],
@@ -6047,6 +6826,10 @@ mod tests {
         assert_eq!(saved_vmaf["fps"], serde_json::json!(30.0));
         assert_eq!(saved_vmaf["start_seconds"], serde_json::json!(2.5));
         assert_eq!(saved_vmaf["model_note"], serde_json::json!("libvmaf 3.0.0"));
+        assert_eq!(saved_vmaf["error_2se"], serde_json::json!(0.12));
+        assert_eq!(saved_vmaf["sampled"], serde_json::json!(true));
+        assert_eq!(saved_vmaf["total_frames"], serde_json::json!(900));
+        assert_eq!(saved_vmaf["first_frame"], serde_json::json!(25));
         let saved_failed = &doc["evaluation"]["files"][1]["results"]["PSNR"];
         assert_eq!(saved_failed["status"], serde_json::json!("failed"));
         assert_eq!(saved_failed["success"], serde_json::json!(false));
@@ -6060,6 +6843,18 @@ mod tests {
         assert_eq!(reload_page.duration, "00:01:30");
         assert_eq!(reload_page.start, "2");
         assert_eq!(reload_page.metric_flags, [true, false, true, true]);
+        assert_eq!(reload_page.sampling_flags, [false, false, true, true]);
+        assert_eq!(
+            reload_page.thresholds,
+            [
+                "0.1".to_owned(),
+                "0.001".to_owned(),
+                "0.1".to_owned(),
+                "0.1".to_owned()
+            ]
+        );
+        assert!(!reload_page.trim_edges);
+        assert!(!reload_page.trim_outliers);
         assert_eq!(reload_page.pool_index, 1);
         assert_eq!(reload_page.subsample_index, 3);
         assert_eq!(reload_page.chart_metric, 2);
@@ -6110,6 +6905,10 @@ mod tests {
         assert_eq!(good.cells[2].actual_model, "vmaf_v1.0.16_3d0h");
         assert_eq!(good.cells[2].model_note, "libvmaf 3.0.0");
         assert_eq!(good.cells[2].processed_frames, 10);
+        assert_eq!(good.cells[2].error_2se, Some(0.12));
+        assert!(good.cells[2].sampled);
+        assert_eq!(good.cells[2].total_frames, 900);
+        assert_eq!(good.cells[2].first_frame, 25);
         assert_eq!(good.cells[3].state, QualityCellState::Failed);
         assert_eq!(good.cells[3].summary, None);
         assert_eq!(good.cells[3].error, "xpsnr 解码失败");
@@ -6166,6 +6965,11 @@ mod tests {
         assert_eq!(page.duration, "10");
         assert_eq!(page.start, "1");
         assert_eq!(page.metric_flags, [true, false, true, false]);
+        assert_eq!(
+            page.sampling_flags,
+            [false, false, false, false],
+            "旧版无抽样配置：启用项按常规全量恢复"
+        );
         assert_eq!(page.pool_index, 2);
         assert_eq!(page.subsample_index, 4);
         assert_eq!(page.chart_metric, 1);
@@ -6442,6 +7246,7 @@ mod tests {
                 summary: Some(45.5),
                 frames: vec![(0, 45.0), (1, 46.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -6537,6 +7342,7 @@ mod tests {
                 summary: Some(40.0),
                 frames: vec![(0, 40.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.begin_metric(&path_a, QualityMetric::Ssim);
@@ -6552,6 +7358,7 @@ mod tests {
                 summary: Some(0.95),
                 frames: vec![(0, 0.95)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.begin_file(&path_b);
@@ -6563,6 +7370,7 @@ mod tests {
                 summary: Some(30.0),
                 frames: vec![(0, 30.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.finish(false, None);
@@ -6696,6 +7504,7 @@ mod tests {
                             summary: Some(40.0 + f64::from(round)),
                             frames: vec![(0, 40.0), (1, 41.0)],
                             model_note: None,
+                            ..Default::default()
                         },
                     );
                     background_state.begin_metric(&background_a, QualityMetric::Ssim);
@@ -6706,6 +7515,7 @@ mod tests {
                             summary: Some(0.96),
                             frames: vec![(0, 0.96)],
                             model_note: None,
+                            ..Default::default()
                         },
                     );
                     background_state.finish_file(&background_a);
@@ -6718,6 +7528,7 @@ mod tests {
                             summary: Some(30.0 + f64::from(round)),
                             frames: vec![(0, 30.0)],
                             model_note: None,
+                            ..Default::default()
                         },
                     );
                     background_state.finish_file(&background_b);
@@ -6780,6 +7591,7 @@ mod tests {
                 summary: Some(55.0),
                 frames: vec![(0, 54.0), (1, 55.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         let live_before = state.snapshot();
@@ -6868,6 +7680,7 @@ mod tests {
                 summary: Some(96.0),
                 frames: vec![(0, 96.0)],
                 model_note: Some("libvmaf 3.0.0".to_owned()),
+                ..Default::default()
             },
         );
         state.finish(false, None);
@@ -6950,6 +7763,7 @@ mod tests {
                 summary: Some(40.5),
                 frames: vec![(0, 40.0), (1, 41.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         let after_metric = fs::read(persist_path(&app)).expect("读取单项结果保存");
@@ -7015,6 +7829,7 @@ mod tests {
                 summary: Some(41.25),
                 frames: vec![(0, 40.0), (1, 41.0), (4, 42.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.fail_metric(
@@ -7286,6 +8101,7 @@ mod tests {
                 summary: Some(42.0),
                 frames: vec![(0, 42.0), (1, 43.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.begin_metric("dist.mkv", QualityMetric::Vmaf);
@@ -7411,6 +8227,10 @@ mod tests {
                 stats_dir: PathBuf::from("/tmp"),
                 threads: None,
                 vmaf_cuda: false,
+                sampling: Default::default(),
+                trim: Default::default(),
+                seed: None,
+                unified: false,
             },
             commands: vec![QualityCommand::prefailed(
                 QualityMetric::Psnr,
@@ -7671,6 +8491,7 @@ mod tests {
                     (5, 42.3),
                 ],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.finish(false, None);
@@ -7736,6 +8557,7 @@ mod tests {
                 summary: Some(90.5),
                 frames: vec![(0, 88.0), (1, 92.0), (2, 91.5)],
                 model_note: Some("libvmaf 3.0.0".to_owned()),
+                ..Default::default()
             },
         );
         state.finish(false, None);

@@ -1,6 +1,8 @@
 //! pure shell-model tests (native, no wasm): session expiry, logout,
 //! SSE resync refetch, CSRF retry-once, deep-link routes and e2e state keys.
 
+use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+use ffmpegfreeui_rs_ui::state::{AppState, Page};
 use ffmpegfreeui_rs_ui_web::core::route::{page_from_search, page_query, route_for};
 use ffmpegfreeui_rs_ui_web::core::session::{
     AuthState, E2E_STATE_KEYS, LogRefetch, OpenLogState, RequestOutcome, SSE_EVENT_NAMES,
@@ -43,7 +45,6 @@ fn session_401_moves_to_login_and_keeps_state() {
         "401 clears the password input (a secret is not recoverable page state)"
     );
     assert!(cleanup.close_sse, "401 closes the SSE stream");
-    assert!(cleanup.close_player, "401 stops the DOM player");
     assert!(cleanup.clear_log_subscriptions);
     assert!(
         cleanup.reset_queue_cache,
@@ -72,7 +73,6 @@ fn logout_clears_session_keeps_queue() {
     let cleanup = session_cleanup(SessionEnd::Logout);
     assert!(cleanup.close_sse);
     assert!(cleanup.clear_log_subscriptions);
-    assert!(cleanup.close_player);
     assert!(cleanup.clear_password);
     assert!(
         !cleanup.reset_queue_cache,
@@ -261,6 +261,18 @@ fn deep_link_routes_round_trip_param_subpages() {
     assert_eq!(route_for("queue", Some("ignored")), "queue");
     assert_eq!(route_for("settings", None), "settings");
     assert_eq!(route_for("tools", Some("")), "tools");
+    // Web 不提供调试播放器：深链静默回退默认页（不导航、不提示、不报错）。
+    let mut state = AppState::new(DataPaths::from_root("/web-data"), Settings::default());
+    assert!(!state.apply_web_page_id("player"));
+    assert_eq!(state.page, Page::Start, "?page=player 必须回退起始页");
+    assert!(!state.apply_web_page_id("PLAYER"));
+    assert!(!state.apply_web_page_id("player/extra"));
+    assert_eq!(state.page, Page::Start);
+    assert!(state.apply_web_page_id("queue"));
+    assert_eq!(state.page, Page::Queue, "其它深链保持可用");
+    // 桌面原生仍可进入调试播放器（共享解析不改桌面行为）。
+    assert!(state.apply_page_id("player"));
+    assert_eq!(state.page, Page::Player);
 }
 
 #[test]
@@ -274,7 +286,6 @@ fn e2e_state_exposes_required_keys() {
         "queue_summary",
         "settings_revision",
         "tools",
-        "player",
         "probe",
         "monitor",
         "benchmark",
@@ -284,4 +295,8 @@ fn e2e_state_exposes_required_keys() {
             "window.__ffmpegfreeuiE2E.state() must expose `{key}`"
         );
     }
+    assert!(
+        !E2E_STATE_KEYS.contains(&"player"),
+        "WebUI 已移除调试播放器，e2e 状态不得再暴露 player"
+    );
 }

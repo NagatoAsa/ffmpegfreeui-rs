@@ -15,7 +15,7 @@
 //!
 //! 页面状态保存在本模块静态区，不改 `AppState`/`app.rs`；路由 id：`monitor`。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -25,7 +25,8 @@ use eframe::egui;
 use ffmpegfreeui_rs_platform::gpu::GpuVendor;
 use ffmpegfreeui_rs_platform::gpu::{EngineKind, EngineUsage};
 use ffmpegfreeui_rs_platform::monitor::{
-    CpuGroup, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot, SystemSample,
+    CoreUsage, CpuGroup, CpuTopology, GpuBackend, GpuDevice, GpuSnapshot, MemSnapshot,
+    PhysicalCore, SystemSample,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use ffmpegfreeui_rs_platform::monitor::{detect_cpu_groups, detect_gpus};
@@ -65,6 +66,15 @@ const GPU_SOURCE_BUILTIN_TOOLTIP: &str = "内置监控：Windows（DXGI+PDH，NV
 /// 重新探测 CPU 组/GPU 列表的间隔（无 GPU 热插拔时不频繁起子进程）。
 const SOURCE_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
+/// 核心格拖拽状态（仅手势状态；亲和性唯一来源仍是 `state.settings.queue.processor_affinity`）。
+#[derive(Debug, Clone, Copy)]
+struct CoreDragState {
+    /// 本次拖动统一套用的目标状态（true = 选中整组，false = 取消整组）。
+    target: bool,
+    /// 本次拖动期间是否改写过亲和性（决定松手时是否保存）。
+    changed: bool,
+}
+
 /// 页面状态：历史环形缓冲、来源下拉缓存与选择。
 #[derive(Debug, Default)]
 struct MonitorPageState {
@@ -99,6 +109,8 @@ struct MonitorPageState {
     paused: bool,
     /// 暂停时冻结显示的样本（恢复后丢弃）。
     paused_sample: Option<SystemSample>,
+    /// 核心格拖拽选择手势（松手/离开后清空）。
+    drag_select: Option<CoreDragState>,
 }
 
 /// 内存历史点（字节）。
@@ -482,8 +494,18 @@ pub fn is_paused() -> bool {
 
 use crate::components::settings::flat_group;
 
-pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiCommand>) {
+pub fn render(state: &mut AppState, ui: &mut egui::Ui, cmd_tx: &Sender<UiCommand>) {
     let mut page = page_state();
+    render_with_page(state, &mut page, ui, cmd_tx);
+}
+
+/// 渲染实现（页面状态由调用方提供，便于测试隔离；生产路径使用全局 [`page_state`]）。
+fn render_with_page(
+    state: &mut AppState,
+    page: &mut MonitorPageState,
+    ui: &mut egui::Ui,
+    cmd_tx: &Sender<UiCommand>,
+) {
     page.refresh_sources_if_due();
     // 浏览器端经 `MonitorBackend` 1s 节流轮询服务端 /monitor；暂停时既不请求也不同步新样本。
     #[cfg(target_arch = "wasm32")]
@@ -509,7 +531,6 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
     let effective_gpu = sample.as_ref().map(|sample| page.effective_gpu(sample));
     ui.ctx().request_repaint_after(Duration::from_millis(500));
     let mem_history: Vec<MemPoint> = page.mem_history.iter().copied().collect();
-    let page = &mut *page;
     let theme = theme::current(ui.ctx());
     #[cfg(target_arch = "wasm32")]
     let monitor_error = state.monitor_error.clone();
@@ -636,7 +657,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(left_width);
-                        cpu_card(ui, page, &sample);
+                        cpu_card(
+                            ui,
+                            page,
+                            &sample,
+                            &mut state.settings.queue.processor_affinity,
+                            cmd_tx,
+                        );
                     },
                 );
                 ui.add_space(gap);
@@ -658,7 +685,13 @@ pub fn render(state: &mut AppState, ui: &mut egui::Ui, _cmd_tx: &Sender<UiComman
             });
         } else {
             // 窄宽整宽纵排：不留两栏下的空白，滚动查看 GPU/内存。
-            cpu_card(ui, page, &sample);
+            cpu_card(
+                ui,
+                page,
+                &sample,
+                &mut state.settings.queue.processor_affinity,
+                cmd_tx,
+            );
             ui.add_space(10.0);
             gpu_card(
                 ui,
@@ -681,12 +714,283 @@ fn monitor_two_columns(content_width: f32) -> bool {
     content_width >= MONITOR_TWO_COLUMN_MIN_WIDTH
 }
 
+/// 核心格绘制参数。
+struct CoreCellVisual<'a> {
+    core_index: usize,
+    usage_percent: f64,
+    history: Option<&'a VecDeque<f64>>,
+    selected: bool,
+    physical_order: Option<usize>,
+    logical_cores: &'a [usize],
+    width: f32,
+    height: f32,
+}
+
+/// 一个要渲染的逻辑核心格（按物理核心分组排序）。
+#[derive(Debug, Clone, PartialEq)]
+struct CoreCell {
+    core_index: usize,
+    usage_percent: f64,
+    logical_cores: Vec<usize>,
+    physical_order: Option<usize>,
+}
+
+fn core_cell_id(core_index: usize) -> egui::Id {
+    // 固定全局 Id：核心格绘制在嵌套 `ui.horizontal` 中，而焦点请求/键盘导航在外层
+    // `ui` 上执行；用 `Ui::make_persistent_id` 会因父子 Ui 不同而无法对应。
+    egui::Id::unique(("monitor-cpu-core", core_index))
+}
+
+/// 解析亲和性文本为去重集合（分隔符与 core `processor_affinity_cores` 一致）。
+fn parse_affinity_set(affinity: &str) -> BTreeSet<u32> {
+    affinity
+        .split([',', '，', ';', '；', ' ', '\t'])
+        .filter_map(|part| part.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// 格式化亲和性文本（升序、逗号分隔；空集合 = 空串 = 不限制）。
+fn format_affinity_set(cores: &BTreeSet<u32>) -> String {
+    cores
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 物理核心组是否全部逻辑核都已选中。
+fn group_is_fully_selected(affinity: &str, group: &[usize]) -> bool {
+    if group.is_empty() {
+        return false;
+    }
+    let selected = parse_affinity_set(affinity);
+    group
+        .iter()
+        .all(|core| u32::try_from(*core).is_ok_and(|core| selected.contains(&core)))
+}
+
+/// 将物理核心组整体设为选中/取消（不改动其它条目；保留手动文本中的其它序号）。
+fn set_group_selection(affinity: &str, group: &[usize], select: bool) -> String {
+    let mut selected = parse_affinity_set(affinity);
+    for core in group {
+        if let Ok(core) = u32::try_from(*core) {
+            if select {
+                selected.insert(core);
+            } else {
+                selected.remove(&core);
+            }
+        }
+    }
+    format_affinity_set(&selected)
+}
+
+/// 切换物理核心组：未全选（含部分选中）→ 整组选中；已全选 → 整组取消。
+fn toggle_group_selection(affinity: &str, group: &[usize]) -> String {
+    set_group_selection(affinity, group, !group_is_fully_selected(affinity, group))
+}
+
+/// 当前亲和性摘要（逻辑核/物理核心；手动部分选中显式标注）。
+fn affinity_summary(affinity: &str, topology: &CpuTopology, logical_count: usize) -> String {
+    let selected = parse_affinity_set(affinity);
+    if selected.is_empty() {
+        return "亲和性：未限制（空 = 全部逻辑核）".to_owned();
+    }
+    let selected_valid: BTreeSet<u32> = selected
+        .iter()
+        .copied()
+        .filter(|core| (*core as usize) < logical_count)
+        .collect();
+    if selected_valid.is_empty() {
+        return format!("亲和性：已选 {} 核（当前采样未包含）", selected.len());
+    }
+    if !topology.detected || topology.physical_cores.is_empty() {
+        return format!(
+            "亲和性：已选 {} 逻辑核（无物理核心拓扑）",
+            selected_valid.len()
+        );
+    }
+    let mut full = 0usize;
+    let mut partial = 0usize;
+    let mut covered: BTreeSet<u32> = BTreeSet::new();
+    let mut groups: Vec<&[usize]> = topology
+        .physical_cores
+        .iter()
+        .map(|group| group.logical_cores.as_slice())
+        .collect();
+    groups.sort_by_key(|group| group.first().copied().unwrap_or(usize::MAX));
+    for group in groups {
+        let valid: Vec<u32> = group
+            .iter()
+            .copied()
+            .filter(|core| *core < logical_count)
+            .filter_map(|core| u32::try_from(core).ok())
+            .collect();
+        if valid.is_empty() {
+            continue;
+        }
+        for core in &valid {
+            covered.insert(*core);
+        }
+        let chosen = valid
+            .iter()
+            .filter(|core| selected_valid.contains(core))
+            .count();
+        if chosen == 0 {
+            continue;
+        }
+        if chosen == valid.len() {
+            full += 1;
+        } else {
+            partial += 1;
+        }
+    }
+    for core in &selected_valid {
+        if !covered.contains(core) {
+            full += 1;
+        }
+    }
+    let touched = full + partial;
+    if partial == 0 {
+        format!(
+            "亲和性：已选 {} 逻辑核 / {} 物理核心",
+            selected_valid.len(),
+            touched
+        )
+    } else {
+        format!(
+            "亲和性：已选 {} 逻辑核 / {} 物理核心（{} 个部分选中）",
+            selected_valid.len(),
+            touched,
+            partial
+        )
+    }
+}
+
+/// 由采样与物理拓扑构造核心格顺序：同一物理核心的线程相邻显示；
+/// 拓扑缺失/未覆盖的逻辑核心降级为单核组并按原逻辑序号追加。
+fn core_cells_for_grid(
+    sample: &SystemSample,
+    core_start: usize,
+    core_count: usize,
+) -> Vec<CoreCell> {
+    let logical_count = sample.cpu.per_core.len();
+    let visible: Vec<&CoreUsage> = sample
+        .cpu
+        .per_core
+        .iter()
+        .skip(core_start)
+        .take(core_count)
+        .collect();
+    let visible_set: BTreeSet<usize> = visible.iter().map(|core| core.index).collect();
+    let mut usage: HashMap<usize, f64> = sample
+        .cpu
+        .per_core
+        .iter()
+        .map(|core| (core.index, core.usage_percent))
+        .collect();
+    let mut covered: BTreeSet<usize> = BTreeSet::new();
+    let mut cells = Vec::with_capacity(visible.len());
+
+    let mut topology_groups: Vec<&PhysicalCore> =
+        sample.cpu_topology.physical_cores.iter().collect();
+    topology_groups.sort_by_key(|group| {
+        (
+            group.order,
+            group.logical_cores.first().copied().unwrap_or(usize::MAX),
+        )
+    });
+    for group in topology_groups {
+        let mut siblings: Vec<usize> = group
+            .logical_cores
+            .iter()
+            .copied()
+            .filter(|core| *core < logical_count)
+            .collect();
+        siblings.sort_unstable();
+        siblings.dedup();
+        if siblings.is_empty() {
+            continue;
+        }
+        let visible_siblings: Vec<usize> = siblings
+            .iter()
+            .copied()
+            .filter(|core| visible_set.contains(core) && !covered.contains(core))
+            .collect();
+        if visible_siblings.is_empty() {
+            continue;
+        }
+        for core in &visible_siblings {
+            covered.insert(*core);
+        }
+        for core in visible_siblings {
+            let usage_percent = usage.remove(&core).unwrap_or(0.0);
+            cells.push(CoreCell {
+                core_index: core,
+                usage_percent,
+                logical_cores: siblings.clone(),
+                physical_order: Some(group.order),
+            });
+        }
+    }
+    for core in visible {
+        if covered.contains(&core.index) {
+            continue;
+        }
+        cells.push(CoreCell {
+            core_index: core.index,
+            usage_percent: core.usage_percent,
+            logical_cores: vec![core.index],
+            physical_order: None,
+        });
+    }
+    cells
+}
+
+/// 键盘导航事件（仅在核心格聚焦时消费，避免抢走页面滚动）。
+#[derive(Debug, Clone, Copy, Default)]
+struct GridKeys {
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+    toggle: bool,
+    clear: bool,
+}
+
+fn consume_grid_keys(ui: &mut egui::Ui) -> GridKeys {
+    ui.input_mut(|input| {
+        let none = egui::Modifiers::NONE;
+        GridKeys {
+            left: input.consume_key(none, egui::Key::ArrowLeft),
+            right: input.consume_key(none, egui::Key::ArrowRight),
+            up: input.consume_key(none, egui::Key::ArrowUp),
+            down: input.consume_key(none, egui::Key::ArrowDown),
+            toggle: input.consume_key(none, egui::Key::Space)
+                || input.consume_key(none, egui::Key::Enter),
+            clear: input.consume_key(none, egui::Key::Delete)
+                || input.consume_key(none, egui::Key::Backspace),
+        }
+    })
+}
+
 /// CPU 卡片：来源下拉 + 概览 + 总占用曲线 + 每核网格（每格含迷你曲线）。
-fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSample) {
+///
+/// 每核格子可点击/拖拽选择物理核心（SMT 兄弟线程一起联动）；选择写回唯一设置
+/// `queue.processor_affinity` 并通过 `UiCommand::SaveSettings` 触发保存。手动文本只
+/// 选中部分兄弟线程时按原样显示，不静默改写；点击/切换时才规范化为整组。
+fn cpu_card(
+    ui: &mut egui::Ui,
+    page: &mut MonitorPageState,
+    sample: &SystemSample,
+    affinity: &mut String,
+    cmd_tx: &Sender<UiCommand>,
+) {
     // 两栏仪表下防止子控件按整窗宽度测量（约束在列宽内，避免右侧越界）。
     ui.set_max_width(ui.available_width());
     let theme = theme::current(ui.ctx());
     let group_options = cpu_group_options(&page.cpu_groups);
+    let selected_set = parse_affinity_set(affinity);
+    let affinity_text = affinity_summary(affinity, &sample.cpu_topology, sample.cpu.per_core.len());
     flat_group(ui, |ui| {
         widgets::section_title(ui, "CPU（每逻辑核心）");
         // 3FUI `MCB_选择 CPU 组`：Dock Top，宽 305。
@@ -712,7 +1016,25 @@ fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSampl
                 theme.completed,
             );
             widgets::chip(ui, "每秒 1 次采样", theme.text_secondary);
+            widgets::chip(
+                ui,
+                &affinity_text,
+                if selected_set.is_empty() {
+                    theme.text_secondary
+                } else {
+                    theme.accent
+                },
+            );
         });
+        ui.add_space(6.0);
+        // 选择说明与无障碍替代路径（点击/拖拽/右键 + 键盘）；仅对新任务生效。
+        widgets::wrapped_label(
+            ui,
+            "点击或拖动核心格按物理核心选择（同一物理核心的线程一起选中/取消）；右键清空；\
+             核心格聚焦后可用方向键移动、空格切换、Delete 清空。仅对新任务生效；清空后新任务由系统调度。",
+            theme.text_secondary,
+            theme.font_small,
+        );
         ui.add_space(6.0);
         draw_cpu_total_chart(ui, page);
         ui.add_space(8.0);
@@ -722,72 +1044,223 @@ fn cpu_card(ui: &mut egui::Ui, page: &mut MonitorPageState, sample: &SystemSampl
             page.cpu_group_selected,
             sample.cpu.per_core.len(),
         );
-        let visible_cores: Vec<_> = sample
-            .cpu
-            .per_core
-            .iter()
-            .skip(core_start)
-            .take(core_count)
-            .collect();
+        let cells = core_cells_for_grid(sample, core_start, core_count);
         let inner_width = ui.available_width();
         let per_row = ((inner_width / 132.0).floor() as usize).clamp(2, 9);
         let cell_width = (inner_width - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
         let cell_height = 66.0;
-        for chunk in visible_cores.chunks(per_row) {
+        let mut responses: Vec<(usize, egui::Response)> = Vec::with_capacity(cells.len());
+        for chunk in cells.chunks(per_row) {
             ui.horizontal(|ui| {
-                for core in chunk {
-                    let history = page.core_history.get(core.index);
-                    draw_core_cell(
-                        ui,
-                        core.index,
-                        core.usage_percent,
+                for cell in chunk {
+                    let history = page.core_history.get(cell.core_index);
+                    let visual = CoreCellVisual {
+                        core_index: cell.core_index,
+                        usage_percent: cell.usage_percent,
                         history,
-                        cell_width,
-                        cell_height,
-                        &theme,
-                    );
+                        selected: selected_set.contains(&(cell.core_index as u32)),
+                        physical_order: cell.physical_order,
+                        logical_cores: &cell.logical_cores,
+                        width: cell_width,
+                        height: cell_height,
+                    };
+                    let response = draw_core_cell(ui, &visual, &theme);
+                    responses.push((cell.core_index, response));
                 }
             });
             ui.add_space(6.0);
         }
-        if visible_cores.is_empty() {
+        if cells.is_empty() {
             widgets::wrapped_label(ui, "等待 CPU 采样…", theme.text_secondary, theme.font_small);
+            return;
+        }
+
+        // ---- 交互处理：点击/拖拽/右键写回唯一设置 `queue.processor_affinity` ----
+        let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+        let pointer_down = ui.input(|input| input.pointer.primary_down());
+        let mut save_now = false;
+        let mut focus_request: Option<usize> = None;
+
+        for (core_index, response) in &responses {
+            let Some(cell) = cells.iter().find(|cell| cell.core_index == *core_index) else {
+                continue;
+            };
+            if response.clicked_by(egui::PointerButton::Secondary) {
+                // 右键清空亲和性（不限制，新任务由系统调度）。
+                if !affinity.is_empty() {
+                    affinity.clear();
+                    save_now = true;
+                }
+                continue;
+            }
+            if response.clicked_by(egui::PointerButton::Primary) {
+                let next = toggle_group_selection(affinity, &cell.logical_cores);
+                if next != *affinity {
+                    *affinity = next;
+                    save_now = true;
+                }
+                focus_request = Some(*core_index);
+                continue;
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                // 拖动按起始状态连续套用：起始组全选 → 本次拖动清空；否则整组选中。
+                let target = !group_is_fully_selected(affinity, &cell.logical_cores);
+                let next = set_group_selection(affinity, &cell.logical_cores, target);
+                let mut changed = false;
+                if next != *affinity {
+                    *affinity = next;
+                    changed = true;
+                }
+                page.drag_select = Some(CoreDragState { target, changed });
+                focus_request = Some(*core_index);
+            }
+        }
+
+        // 键盘：方向键移动焦点、空格/Enter 切换物理核心组、Delete/Backspace 清空。
+        if let Some((focused_core, _)) = responses.iter().find(|(_, response)| response.has_focus())
+        {
+            let keys = consume_grid_keys(ui);
+            if keys.left || keys.right || keys.up || keys.down {
+                // egui 内置的方向键焦点导航会与本网格的行列导航重复移动焦点；
+                // 网格聚焦时由本页统一处理方向键，取消本次内置空间导航。
+                ui.ctx()
+                    .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+            if let Some(position) = cells
+                .iter()
+                .position(|cell| cell.core_index == *focused_core)
+            {
+                let mut target = None;
+                if keys.left && position > 0 {
+                    target = Some(position - 1);
+                } else if keys.right && position + 1 < cells.len() {
+                    target = Some(position + 1);
+                } else if keys.up && position >= per_row {
+                    target = Some(position - per_row);
+                } else if keys.down && position + per_row < cells.len() {
+                    target = Some(position + per_row);
+                }
+                if let Some(target) = target {
+                    focus_request = Some(cells[target].core_index);
+                }
+            }
+            if keys.toggle
+                && let Some(cell) = cells.iter().find(|cell| cell.core_index == *focused_core)
+            {
+                let next = toggle_group_selection(affinity, &cell.logical_cores);
+                if next != *affinity {
+                    *affinity = next;
+                    save_now = true;
+                }
+            }
+            if keys.clear && !affinity.is_empty() {
+                affinity.clear();
+                save_now = true;
+            }
+        }
+
+        // 拖拽持续：指针经过的物理核心组都套用起始目标状态；松手后统一保存一次。
+        if let Some(drag) = page.drag_select.as_mut() {
+            if pointer_down {
+                if let Some(position) = pointer_pos
+                    && let Some((core_index, _)) = responses
+                        .iter()
+                        .find(|(_, response)| response.rect.contains(position))
+                    && let Some(cell) = cells.iter().find(|cell| cell.core_index == *core_index)
+                {
+                    let next = set_group_selection(affinity, &cell.logical_cores, drag.target);
+                    if next != *affinity {
+                        *affinity = next;
+                        drag.changed = true;
+                    }
+                }
+            } else {
+                save_now |= drag.changed;
+                page.drag_select = None;
+            }
+        }
+
+        if save_now {
+            let _ = cmd_tx.send(UiCommand::SaveSettings);
+        }
+        if let Some(core_index) = focus_request {
+            let id = core_cell_id(core_index);
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
         }
     });
 }
 
-/// 单核格子：序号 + 占用百分比 + 迷你历史曲线。
+/// 单核格子：序号 + 占用百分比 + 迷你历史曲线；可点击/拖拽/键盘聚焦。
 fn draw_core_cell(
     ui: &mut egui::Ui,
-    index: usize,
-    usage: f64,
-    history: Option<&VecDeque<f64>>,
-    width: f32,
-    height: f32,
+    cell: &CoreCellVisual<'_>,
     theme: &theme::Theme,
-) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let color = usage_color(theme, usage);
-    let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(6), theme.faint_bg);
-    painter.rect_stroke(
+) -> egui::Response {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(cell.width, cell.height), egui::Sense::hover());
+    let response = ui.interact(
         rect,
-        egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, theme.chart_grid),
-        egui::StrokeKind::Inside,
+        core_cell_id(cell.core_index),
+        egui::Sense::click_and_drag(),
     );
-    // 顶部：核心序号 + 百分比。
+    let focused = response.has_focus();
+    let hovered = response.hovered();
+    let color = usage_color(theme, cell.usage_percent);
+    let corner = egui::CornerRadius::same(6);
+    let painter = ui.painter();
+    painter.rect_filled(rect, corner, theme.faint_bg);
+    if cell.selected {
+        painter.rect_filled(
+            rect,
+            corner,
+            egui::Color32::from_rgba_unmultiplied(
+                theme.accent.r(),
+                theme.accent.g(),
+                theme.accent.b(),
+                32,
+            ),
+        );
+    }
+    let border = if cell.selected {
+        egui::Stroke::new(1.6, theme.accent)
+    } else {
+        egui::Stroke::new(1.0, theme.chart_grid)
+    };
+    painter.rect_stroke(rect, corner, border, egui::StrokeKind::Inside);
+    if focused {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            egui::CornerRadius::same(7),
+            egui::Stroke::new(1.5, theme.text_strong),
+            egui::StrokeKind::Outside,
+        );
+    }
+    // 顶部：核心序号 + 百分比；选中格用强调色圆点 + 左边条 + 强调边框区分。
+    let label_x = if cell.selected {
+        painter.circle_filled(
+            egui::pos2(rect.min.x + 11.0, rect.min.y + 12.0),
+            3.0,
+            theme.accent,
+        );
+        rect.min.x + 18.0
+    } else {
+        rect.min.x + 8.0
+    };
     painter.text(
-        egui::pos2(rect.min.x + 8.0, rect.min.y + 6.0),
+        egui::pos2(label_x, rect.min.y + 6.0),
         egui::Align2::LEFT_TOP,
-        format!("CPU {index}"),
+        format!("CPU {}", cell.core_index),
         egui::FontId::proportional(11.5),
-        theme.text_secondary,
+        if cell.selected {
+            theme.text_strong
+        } else {
+            theme.text_secondary
+        },
     );
     painter.text(
         egui::pos2(rect.max.x - 8.0, rect.min.y + 6.0),
         egui::Align2::RIGHT_TOP,
-        format!("{usage:.0}%"),
+        format!("{:.0}%", cell.usage_percent),
         egui::FontId::proportional(12.5),
         color,
     );
@@ -797,7 +1270,7 @@ fn draw_core_cell(
         egui::pos2(rect.max.x - 8.0, rect.max.y - 8.0),
     );
     painter.rect_filled(chart, egui::CornerRadius::same(3), theme.chart_bg);
-    if let Some(history) = history
+    if let Some(history) = cell.history
         && history.len() >= 2
     {
         let points: Vec<egui::Pos2> = history
@@ -815,15 +1288,38 @@ fn draw_core_cell(
             egui::Stroke::new(1.2, color.gamma_multiply(0.9)),
         ));
     }
-    if response.hovered() {
+    if hovered {
         painter.text(
             egui::pos2(rect.min.x + 8.0, rect.max.y - 4.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{usage:.1}% · {} 点", history.map_or(0, VecDeque::len)),
+            format!(
+                "{:.1}% · {} 点",
+                cell.usage_percent,
+                cell.history.map_or(0, VecDeque::len)
+            ),
             egui::FontId::proportional(10.0),
             theme.text_weak,
         );
     }
+    #[cfg(feature = "e2e")]
+    crate::e2e::record_control(&format!("monitor.cpu.core.{}", cell.core_index), rect);
+
+    let mut tooltip = match cell.physical_order {
+        Some(order) => format!(
+            "物理核心 P{order}：逻辑核心 {}",
+            cell.logical_cores
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => format!("逻辑核心 {}（未检测到物理拓扑）", cell.core_index),
+    };
+    if cell.selected {
+        tooltip.push_str("（当前已选）");
+    }
+    tooltip.push_str("\n左键切换整组；拖动连续选择；右键清空");
+    response.on_hover_text(tooltip)
 }
 
 /// 总 CPU 占用曲线（带 25/50/75% 网格与百分比标注）。
@@ -1531,7 +2027,9 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpegfreeui_rs_platform::monitor::{CoreUsage, CpuSnapshot, GpuBackend, MemSnapshot};
+    use ffmpegfreeui_rs_platform::monitor::{
+        CoreUsage, CpuSnapshot, CpuTopology, GpuBackend, MemSnapshot,
+    };
 
     fn sample(cores: usize, cpu_total: f64) -> SystemSample {
         SystemSample {
@@ -1555,6 +2053,7 @@ mod tests {
             gpu: GpuSnapshot::Unavailable,
             gpus: vec![GpuSnapshot::Unavailable],
             gpu_engines: vec![Vec::new()],
+            cpu_topology: CpuTopology::default(),
         }
     }
 
@@ -2239,6 +2738,530 @@ mod tests {
         );
         // 暂停期间不摄入历史（render 在暂停时跳过 ingest）。
         assert_eq!(page.sample_count, 0);
+    }
+
+    fn sibling_topology() -> CpuTopology {
+        CpuTopology {
+            physical_cores: vec![
+                PhysicalCore {
+                    order: 0,
+                    logical_cores: vec![0, 2],
+                },
+                PhysicalCore {
+                    order: 1,
+                    logical_cores: vec![1, 3],
+                },
+            ],
+            detected: true,
+        }
+    }
+
+    fn sample_with_topology(cores: usize, topology: CpuTopology) -> SystemSample {
+        let mut sample = sample(cores, 12.5);
+        sample.cpu_topology = topology;
+        sample
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn secondary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn render_page_frame(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        page: &mut MonitorPageState,
+        tx: &Sender<UiCommand>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| render_with_page(state, page, ui, tx));
+        output.textures_delta.clear();
+        output
+    }
+
+    /// 收集所有文本及其绘制位置（用于定位测试中的核心格）。
+    fn collect_text_positions(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.pos));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn monitor_state_for_test(topology: CpuTopology) -> AppState {
+        use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
+        let root = std::env::temp_dir().join(format!(
+            "ffmpegfreeui-rs-monitor-core-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = AppState::new(DataPaths::from_root(root), Settings::default());
+        state.sample = Some(sample_with_topology(4, topology));
+        state
+    }
+
+    fn test_page_state() -> MonitorPageState {
+        MonitorPageState {
+            last_source_scan: Some(Instant::now()),
+            ..MonitorPageState::default()
+        }
+    }
+
+    #[test]
+    fn affinity_toggle_normalizes_whole_physical_group_and_preserves_manual_text() {
+        // 手动只选部分兄弟线程：解析/摘要不改写原字符串，显示“部分选中”。
+        let manual = "0".to_owned();
+        let topology = sibling_topology();
+        assert_eq!(
+            affinity_summary(&manual, &topology, 4),
+            "亲和性：已选 1 逻辑核 / 1 物理核心（1 个部分选中）"
+        );
+        // 点击物理核心（组 0,2）：未全选（部分）→ 整组选中；再次点击 → 整组取消。
+        assert_eq!(toggle_group_selection(&manual, &[0, 2]), "0,2");
+        assert_eq!(toggle_group_selection("0,2", &[0, 2]), "");
+        assert_eq!(
+            toggle_group_selection("0,2", &[0, 2]),
+            "",
+            "全选组再次点击应取消整组而非保留"
+        );
+        // 其它已选条目（含手动文本中的越界序号）不被静默丢弃。
+        assert_eq!(
+            toggle_group_selection("0, 2, 99", &[0, 2]),
+            "99",
+            "点击整组取消只移除组内核心（0/2），其它手动条目（99）保留"
+        );
+        assert_eq!(set_group_selection("0, 2, 99", &[1, 3], true), "0,1,2,3,99");
+        // 空 = 不限制；整组全选用“物理核心”口径统计。
+        assert_eq!(
+            affinity_summary("", &topology, 4),
+            "亲和性：未限制（空 = 全部逻辑核）"
+        );
+        assert_eq!(
+            affinity_summary("0,2", &topology, 4),
+            "亲和性：已选 2 逻辑核 / 1 物理核心"
+        );
+        assert_eq!(
+            affinity_summary("0,2,1,3", &topology, 4),
+            "亲和性：已选 4 逻辑核 / 2 物理核心"
+        );
+        assert_eq!(
+            affinity_summary("99", &topology, 4),
+            "亲和性：已选 1 核（当前采样未包含）"
+        );
+        assert_eq!(
+            affinity_summary("0,2", &CpuTopology::default(), 4),
+            "亲和性：已选 2 逻辑核（无物理核心拓扑）"
+        );
+    }
+
+    #[test]
+    fn core_grid_orders_smt_siblings_adjacent_and_degrades_without_topology() {
+        let topology = sibling_topology();
+        let sample = sample_with_topology(4, topology);
+        let cells = core_cells_for_grid(&sample, 0, 4);
+        assert_eq!(
+            cells.iter().map(|cell| cell.core_index).collect::<Vec<_>>(),
+            vec![0, 2, 1, 3],
+            "同一物理核心的线程应相邻显示（按物理核心顺序）"
+        );
+        assert_eq!(cells[0].logical_cores, vec![0, 2]);
+        assert_eq!(cells[1].logical_cores, vec![0, 2]);
+        assert_eq!(cells[2].logical_cores, vec![1, 3]);
+        assert_eq!(cells[0].physical_order, Some(0));
+        assert_eq!(cells[3].physical_order, Some(1));
+
+        // 仅显示部分核心（CPU 组筛选）：保留完整兄弟组供整组联动。
+        let subset = core_cells_for_grid(&sample, 1, 2);
+        assert_eq!(
+            subset
+                .iter()
+                .map(|cell| cell.core_index)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(subset[0].logical_cores, vec![0, 2]);
+
+        // 无拓扑：降级为逻辑核心独立组、保持原顺序。
+        let fallback_sample = sample_with_topology(4, CpuTopology::default());
+        let fallback = core_cells_for_grid(&fallback_sample, 0, 4);
+        assert_eq!(
+            fallback
+                .iter()
+                .map(|cell| cell.core_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(fallback.iter().all(
+            |cell| cell.logical_cores == vec![cell.core_index] && cell.physical_order.is_none()
+        ));
+
+        // 拓扑未覆盖的核心按逻辑序号追加为单核组。
+        let partial_sample = sample_with_topology(
+            4,
+            CpuTopology {
+                physical_cores: vec![PhysicalCore {
+                    order: 0,
+                    logical_cores: vec![0, 2],
+                }],
+                detected: true,
+            },
+        );
+        let partial = core_cells_for_grid(&partial_sample, 0, 4);
+        assert_eq!(
+            partial
+                .iter()
+                .map(|cell| cell.core_index)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 1, 3]
+        );
+        assert_eq!(partial[2].logical_cores, vec![1]);
+        assert_eq!(partial[2].physical_order, None);
+    }
+
+    #[test]
+    fn core_click_writes_whole_physical_group_to_unique_affinity_and_saves() {
+        let mut state = monitor_state_for_test(sibling_topology());
+        let mut page = test_page_state();
+        let (tx, rx) = crate::events::ui_command_channel();
+        let ctx = egui::Context::default();
+        let first = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        let text_positions = collect_text_positions(&first);
+        let cpu0 = text_positions
+            .iter()
+            .find(|(text, _)| text == "CPU 0")
+            .map(|(_, pos)| *pos)
+            .expect("应绘制 CPU 0 核心格");
+        let click = cpu0 + egui::vec2(30.0, 30.0);
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(click, true)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(click, false)],
+        );
+        let _ = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+
+        assert_eq!(
+            state.settings.queue.processor_affinity, "0,2",
+            "点击任一 SMT 线程应写回整个物理核心组"
+        );
+        let mut saved = 0;
+        while let Ok(command) = rx.try_recv() {
+            if matches!(command, UiCommand::SaveSettings) {
+                saved += 1;
+            }
+        }
+        assert_eq!(saved, 1, "一次点击应触发一次保存");
+
+        // 右键清空：写回空串（不限制）并保存。
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![secondary_button(click, true)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![secondary_button(click, false)],
+        );
+        let _ = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        assert_eq!(state.settings.queue.processor_affinity, "");
+        let mut cleared_saves = 0;
+        while let Ok(command) = rx.try_recv() {
+            if matches!(command, UiCommand::SaveSettings) {
+                cleared_saves += 1;
+            }
+        }
+        assert_eq!(cleared_saves, 1, "右键清空后应保存一次");
+    }
+
+    #[test]
+    fn core_drag_applies_start_state_and_saves_once_on_release() {
+        let mut state = monitor_state_for_test(sibling_topology());
+        let mut page = test_page_state();
+        let (tx, rx) = crate::events::ui_command_channel();
+        let ctx = egui::Context::default();
+        let first = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        let text_positions = collect_text_positions(&first);
+        let text_pos = |label: &str| {
+            text_positions
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, pos)| *pos)
+                .unwrap_or_else(|| panic!("应绘制核心格 {label}"))
+        };
+        let start = text_pos("CPU 0") + egui::vec2(30.0, 30.0);
+        let end = text_pos("CPU 1") + egui::vec2(30.0, 30.0);
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(start, true)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(end, false)],
+        );
+        let _ = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+
+        assert_eq!(
+            state.settings.queue.processor_affinity, "0,1,2,3",
+            "从空选择开始拖动应按起始状态选中经过的物理核心组"
+        );
+        let mut drag_saves = 0;
+        while let Ok(command) = rx.try_recv() {
+            if matches!(command, UiCommand::SaveSettings) {
+                drag_saves += 1;
+            }
+        }
+        assert_eq!(drag_saves, 1, "拖动过程只在松手后保存一次");
+
+        // 从全选状态开始拖动：起始组已全选 → 拖动应连续取消经过的物理核心组。
+        let fresh_texts = collect_text_positions(&render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            Vec::new(),
+        ));
+        let start = fresh_texts
+            .iter()
+            .find(|(text, _)| text == "CPU 0")
+            .map(|(_, pos)| *pos + egui::vec2(30.0, 30.0))
+            .expect("应绘制 CPU 0 核心格");
+        let end = fresh_texts
+            .iter()
+            .find(|(text, _)| text == "CPU 1")
+            .map(|(_, pos)| *pos + egui::vec2(30.0, 30.0))
+            .expect("应绘制 CPU 1 核心格");
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(start, true)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(end, false)],
+        );
+        let _ = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        assert_eq!(
+            state.settings.queue.processor_affinity, "",
+            "从全选组起始拖动应连续取消整组"
+        );
+    }
+
+    #[test]
+    fn core_keyboard_navigates_and_toggles_physical_groups() {
+        let mut state = monitor_state_for_test(sibling_topology());
+        state.settings.queue.processor_affinity = "0,2".to_owned();
+        let mut page = test_page_state();
+        let (tx, _rx) = crate::events::ui_command_channel();
+        let ctx = egui::Context::default();
+        let first = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        let cpu0 = collect_text_positions(&first)
+            .iter()
+            .find(|(text, _)| text == "CPU 0")
+            .map(|(_, pos)| *pos + egui::vec2(30.0, 30.0))
+            .expect("应绘制 CPU 0 核心格");
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![egui::Event::PointerMoved(cpu0)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(cpu0, true)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![primary_button(cpu0, false)],
+        );
+        let _ = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        // 点击已全选的物理核心组 → 取消整组；同时核心格获得键盘焦点。
+        assert_eq!(state.settings.queue.processor_affinity, "");
+
+        let key = |code: egui::Key| egui::Event::Key {
+            key: code,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // 空格：切换聚焦核心所属物理核心组（选中 {0,2}）。
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![key(egui::Key::Space)],
+        );
+        assert_eq!(state.settings.queue.processor_affinity, "0,2");
+        // 方向键右移两次：CPU 0 → CPU 2（同组）→ CPU 1（另一物理核心组）。
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![key(egui::Key::ArrowRight)],
+        );
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![key(egui::Key::ArrowRight)],
+        );
+        // 空格：切换聚焦的 CPU 1 所属物理核心组 {1,3}。
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![key(egui::Key::Space)],
+        );
+        assert_eq!(
+            state.settings.queue.processor_affinity, "0,1,2,3",
+            "方向键应移动焦点，空格切换对应物理核心组"
+        );
+        // Delete：清空全部（不限制）。
+        let _ = render_page_frame(
+            &ctx,
+            &mut state,
+            &mut page,
+            &tx,
+            vec![key(egui::Key::Delete)],
+        );
+        assert_eq!(state.settings.queue.processor_affinity, "");
+    }
+
+    #[test]
+    fn monitor_cpu_card_renders_selection_hint_and_partial_affinity_summary() {
+        let mut state = monitor_state_for_test(sibling_topology());
+        state.settings.queue.processor_affinity = "0".to_owned();
+        let mut page = test_page_state();
+        let (tx, rx) = crate::events::ui_command_channel();
+        let ctx = egui::Context::default();
+        let output = render_page_frame(&ctx, &mut state, &mut page, &tx, Vec::new());
+        let texts = collect_texts(&output);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("亲和性：已选 1 逻辑核 / 1 物理核心（1 个部分选中）")),
+            "应显示部分选中摘要：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("点击或拖动核心格按物理核心选择")),
+            "应显示核心选择说明：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("仅对新任务生效")),
+            "应保留仅对新任务生效说明：{texts:?}"
+        );
+        assert_eq!(
+            state.settings.queue.processor_affinity, "0",
+            "仅渲染读取手动部分选中文本，不得静默改写成整组"
+        );
+        assert!(rx.try_recv().is_err(), "渲染不得触发保存");
     }
 
     #[test]

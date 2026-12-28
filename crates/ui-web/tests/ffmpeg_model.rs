@@ -31,7 +31,9 @@ use ffmpegfreeui_rs_ui::remote::ffmpeg::{
     FfmpegBackend, FfmpegEvent, FfmpegStateData, install_ffmpeg_backend, sync_ffmpeg_settings_event,
 };
 use ffmpegfreeui_rs_ui::remote::settings::SettingsEvent;
-use ffmpegfreeui_rs_ui::state::{AppState, FFMPEG_NO_BINARY_MESSAGE, FfmpegEventOutcome};
+use ffmpegfreeui_rs_ui::state::{
+    AppState, FFMPEG_NO_BINARY_MESSAGE, FfmpegEventOutcome, with_ffmpeg_permission_hint,
+};
 use ffmpegfreeui_rs_ui_web::core::ffmpeg::{
     FfmpegModel, SaveFailure, SavePlan, ScanEntry, ScanGroup, capabilities_request,
     map_save_failure, parse_capabilities_response, parse_scan_response, parse_state_response,
@@ -684,12 +686,16 @@ fn capability_failure_reason_survives_initial_empty_state_arrival() {
     // the snapshot must not wipe the Chinese reason explaining why FFmpeg is
     // unavailable.
     let reason = "探测 FFmpeg 能力失败（ffmpeg）：无法启动 ffmpeg（ffmpeg）：Permission denied";
+    // 权限类 FFmpeg 错误追加 chmod +x 可操作提示，同时保留原错误信息。
+    let expected = with_ffmpeg_permission_hint(reason);
     let mut state = app_state("/tmp/ffmpeg-model-capability-race");
     state.apply_ffmpeg_event(FfmpegEvent::Capabilities {
         generation: 0,
         result: Err(reason.to_owned()),
     });
-    assert_eq!(state.capabilities_error.as_deref(), Some(reason));
+    assert_eq!(state.capabilities_error.as_deref(), Some(expected.as_str()));
+    assert!(expected.starts_with(reason));
+    assert!(expected.contains("chmod +x"));
 
     let rev = revision('a');
     let snapshot = parse_state_response(&state_body(&rev, &[], &[], &[])).expect("empty state");
@@ -705,10 +711,10 @@ fn capability_failure_reason_survives_initial_empty_state_arrival() {
         }
     );
     assert!(!state.ffmpeg_available());
-    assert_eq!(state.capabilities_error.as_deref(), Some(reason));
+    assert_eq!(state.capabilities_error.as_deref(), Some(expected.as_str()));
     assert_eq!(
         state.capabilities_disabled_reason().as_deref(),
-        Some(reason)
+        Some(expected.as_str())
     );
 
     // When paths previously existed and disappear, stale capability state is

@@ -840,6 +840,107 @@ fn parse_task_state(state: &str) -> QueueTaskState {
     }
 }
 
+/// Pick a rate/speed value from stale progress snapshots without blanking the
+/// live value: accept incoming only when it is both nonzero and newer than the
+/// previous elapsed time; otherwise keep the existing live value.
+fn choose_metric(
+    previous: Option<f64>,
+    incoming: Option<f64>,
+    incoming_newer: bool,
+) -> Option<f64> {
+    match (previous, incoming) {
+        (Some(previous), Some(incoming)) => {
+            if incoming_newer {
+                // A newer live value may legitimately drop, but never to blank.
+                Some(if incoming > 0.0 { incoming } else { previous })
+            } else {
+                Some(previous)
+            }
+        }
+        (Some(previous), None) => Some(previous),
+        (None, incoming) => incoming,
+    }
+}
+
+/// Live `progress` events are authoritative while nonzero; a zero/missing
+/// field (e.g. a stage reset or an omitted parser field) must not erase the
+/// last known speed/bitrate.
+fn prefer_nonzero_metric(previous: Option<f64>, incoming: Option<f64>) -> Option<f64> {
+    match (previous, incoming) {
+        (Some(previous), Some(incoming)) => Some(if incoming > 0.0 { incoming } else { previous }),
+        (Some(previous), None) => Some(previous),
+        (None, incoming) => incoming,
+    }
+}
+
+/// Merge stale snapshot/task progress into the live client state.
+///
+/// Web `TaskDto.progress` is derived from the engine's summary snapshot, which
+/// is only refreshed on structure/state events and can lag behind the
+/// throttled SSE `progress` events by seconds (or still be zero right after a
+/// task starts). The native UI reads the service's cached live progress, so
+/// only Web snapshots/task events would regress percent/efficiency/size/
+/// bitrate/time. Keep the live values for running/paused (and terminal
+/// transitions of the same run); a transition back to `pending` starts fresh.
+fn merge_live_progress(existing: &TaskDto, mut incoming: TaskDto) -> TaskDto {
+    let previous_state = parse_task_state(&existing.state);
+    let incoming_state = parse_task_state(&incoming.state);
+    if incoming_state == QueueTaskState::Pending {
+        return incoming;
+    }
+    let merge = matches!(
+        previous_state,
+        QueueTaskState::Running | QueueTaskState::Paused
+    ) || (previous_state == incoming_state
+        && matches!(
+            previous_state,
+            QueueTaskState::Completed | QueueTaskState::Stopped | QueueTaskState::Error
+        ));
+    if !merge {
+        return incoming;
+    }
+    let previous_elapsed = existing
+        .elapsed_ms
+        .max(existing.progress.elapsed_ms.unwrap_or(0));
+    let incoming_elapsed = incoming
+        .elapsed_ms
+        .max(incoming.progress.elapsed_ms.unwrap_or(0));
+    let elapsed = previous_elapsed.max(incoming_elapsed);
+    let incoming_newer = incoming_elapsed > previous_elapsed;
+    incoming.elapsed_ms = elapsed;
+    incoming.progress.elapsed_ms = Some(elapsed);
+
+    let percent = if incoming_state == QueueTaskState::Completed {
+        100.0
+    } else {
+        existing
+            .progress
+            .percent
+            .unwrap_or(0.0)
+            .max(incoming.progress.percent.unwrap_or(0.0))
+    };
+    incoming.progress.percent = Some(percent);
+    incoming.progress.speed = choose_metric(
+        existing.progress.speed,
+        incoming.progress.speed,
+        incoming_newer,
+    );
+    incoming.progress.fps =
+        choose_metric(existing.progress.fps, incoming.progress.fps, incoming_newer);
+    incoming.progress.bitrate = choose_metric(
+        existing.progress.bitrate,
+        incoming.progress.bitrate,
+        incoming_newer,
+    );
+    incoming.progress.size_bytes =
+        match (existing.progress.size_bytes, incoming.progress.size_bytes) {
+            (Some(previous), Some(incoming_size)) => Some(previous.max(incoming_size)),
+            (Some(previous), None) => Some(previous),
+            (None, incoming_size) => incoming_size,
+        };
+    incoming
+}
+
 fn map_failure(failure: &TaskFailureDto) -> QueueFailureUi {
     match failure {
         TaskFailureDto::SpawnFailed => QueueFailureUi::SpawnFailed,
@@ -1406,8 +1507,13 @@ impl QueueCache {
         let mut tasks = HashMap::new();
         let mut order = Vec::with_capacity(snapshot.tasks.len());
         for task in snapshot.tasks {
-            order.push(task.id.clone());
-            tasks.insert(task.id.clone(), task);
+            let id = task.id.clone();
+            let task = match self.tasks.get(&id) {
+                Some(existing) => merge_live_progress(existing, task),
+                None => task,
+            };
+            order.push(id.clone());
+            tasks.insert(id, task);
         }
         self.install_snapshot(
             snapshot.auto_start,
@@ -1447,7 +1553,8 @@ impl QueueCache {
                     existing.clone()
                 }
                 Some(existing) if existing.revision > task.revision => existing.clone(),
-                _ => task,
+                Some(existing) => merge_live_progress(existing, task),
+                None => task,
             };
             present.insert(id.clone());
             tasks.insert(id.clone(), chosen);
@@ -1529,6 +1636,10 @@ impl QueueCache {
             // A stale event/response must not regress a newer task revision.
             return;
         }
+        let task = match self.tasks.get(&task.id) {
+            Some(existing) => merge_live_progress(existing, task),
+            None => task,
+        };
         if !self.tasks.contains_key(&task.id) {
             self.order.push(task.id.clone());
         }
@@ -1543,25 +1654,49 @@ impl QueueCache {
             let Some(task) = self.tasks.get_mut(id) else {
                 return;
             };
-            if let Some(state) = progress.state.as_deref() {
-                task.state = state.to_owned();
-            }
-            if let Some(percent) = progress.percent {
-                task.progress.percent = Some(percent);
-            }
-            if let Some(speed) = progress.speed {
-                task.progress.speed = Some(speed);
-            }
-            if let Some(fps) = progress.fps {
-                task.progress.fps = Some(fps);
-            }
-            if let Some(bitrate) = progress.bitrate {
-                task.progress.bitrate = Some(bitrate);
-            }
-            if let Some(size) = progress.size_bytes {
-                task.progress.size_bytes = Some(size);
-            }
-            if let Some(elapsed) = progress.elapsed_ms {
+            let next_state = progress
+                .state
+                .as_deref()
+                .map(parse_task_state)
+                .unwrap_or_else(|| parse_task_state(&task.state));
+            if next_state == QueueTaskState::Pending {
+                if let Some(state) = progress.state.as_deref() {
+                    task.state = state.to_owned();
+                }
+                task.progress.percent = progress.percent.or(Some(0.0));
+                task.progress.speed = progress.speed.or(Some(0.0));
+                task.progress.fps = progress.fps.or(Some(0.0));
+                task.progress.bitrate = progress.bitrate.or(Some(0.0));
+                task.progress.size_bytes = progress.size_bytes.or(Some(0));
+                let elapsed = progress.elapsed_ms.unwrap_or(0);
+                task.elapsed_ms = elapsed;
+                task.progress.elapsed_ms = Some(elapsed);
+            } else {
+                if let Some(state) = progress.state.as_deref() {
+                    task.state = state.to_owned();
+                }
+                if let Some(percent) = progress.percent {
+                    task.progress.percent = Some(if next_state == QueueTaskState::Completed {
+                        100.0
+                    } else {
+                        task.progress.percent.unwrap_or(0.0).max(percent)
+                    });
+                } else if next_state == QueueTaskState::Completed {
+                    task.progress.percent = Some(100.0);
+                }
+                task.progress.speed = prefer_nonzero_metric(task.progress.speed, progress.speed);
+                task.progress.fps = prefer_nonzero_metric(task.progress.fps, progress.fps);
+                task.progress.bitrate =
+                    prefer_nonzero_metric(task.progress.bitrate, progress.bitrate);
+                task.progress.size_bytes = match (task.progress.size_bytes, progress.size_bytes) {
+                    (Some(previous), Some(incoming)) => Some(previous.max(incoming)),
+                    (Some(previous), None) => Some(previous),
+                    (None, incoming) => incoming,
+                };
+                let elapsed = task
+                    .elapsed_ms
+                    .max(task.progress.elapsed_ms.unwrap_or(0))
+                    .max(progress.elapsed_ms.unwrap_or(0));
                 task.elapsed_ms = elapsed;
                 task.progress.elapsed_ms = Some(elapsed);
             }

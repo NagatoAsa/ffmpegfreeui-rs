@@ -167,9 +167,25 @@ fn web_confirm_quit_actions_are_dropped() {
 
 #[test]
 fn web_shell_nav_pages_match_app_pages() {
-    // The shared sidebar renders exactly the desktop primary page set.
+    // Desktop renders the full primary page set; Web hides the desktop-only
+    // debug player page (and its deep link falls back).
     let pages = nav::sidebar_pages();
     assert_eq!(pages, Page::ALL.to_vec());
+    let web_pages = nav::sidebar_pages_for(true);
+    assert_eq!(
+        web_pages,
+        Page::ALL
+            .iter()
+            .copied()
+            .filter(|page| *page != Page::Player)
+            .collect::<Vec<_>>(),
+        "Web 侧栏不得显示调试播放器"
+    );
+    assert!(web_pages.contains(&Page::About));
+    assert!(!nav::page_available(Page::Player, true));
+    assert!(nav::page_available(Page::Player, false));
+    assert!(!Page::Player.available_on_web());
+    assert!(Page::Queue.available_on_web());
     for page in Page::ALL {
         assert_eq!(nav::page_title(*page), page.title());
         assert!(

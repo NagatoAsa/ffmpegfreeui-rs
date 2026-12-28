@@ -820,6 +820,10 @@ esac
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let host = host_with_paths(FfmpegPaths {
@@ -907,6 +911,10 @@ esac
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let host = host_with_paths(FfmpegPaths {
@@ -986,6 +994,7 @@ esac
                 summary: Some(42.0),
                 frames: vec![(0, 42.0), (1, 43.0)],
                 model_note: None,
+                ..Default::default()
             },
         );
         state.begin_metric("dist.mkv", QualityMetric::Vmaf);
@@ -1012,6 +1021,10 @@ esac
             stats_dir,
             threads: Some(30),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         host.submit_quality_run(job, commands, "AUTO".to_owned(), true)
             .expect("提交质量评测");
@@ -1077,6 +1090,10 @@ esac
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let stats_path = commands[0]
@@ -1226,6 +1243,10 @@ esac
             stats_dir,
             threads: Some(4),
             vmaf_cuda: model_item.use_cuda,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         host.submit_quality_run(job, commands, note, false)
@@ -1310,6 +1331,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -1395,6 +1420,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -1499,6 +1528,10 @@ exec sleep 10
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -1615,6 +1648,10 @@ exit 1
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let mut commands = quality::plan_jobs(&job).expect("规划命令");
         commands[0].fallback = None;
@@ -1715,6 +1752,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -1837,6 +1878,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: true,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -1971,6 +2016,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         let paths = ffmpegfreeui_rs_platform::ffmpeg::FfmpegPaths {
@@ -2057,6 +2106,10 @@ exit 0
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let commands = quality::plan_jobs(&job).expect("规划命令");
         assert_eq!(commands.len(), 2);

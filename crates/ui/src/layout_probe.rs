@@ -1558,6 +1558,51 @@ mod tests {
         );
     }
 
+    /// FFmpeg 版本表第一列「版本来源」两行文字（版本号 + 路径）必须与行/高亮卡上下居中。
+    #[test]
+    fn audited_version_table_source_text_centers_vertically() {
+        use crate::state::SettingsPage;
+        let session = ProbeSession::new(1.0);
+        let mut state = probe_state("audit-versions-source-center");
+        state.page = Page::Settings;
+        state.settings_page = SettingsPage::FfmpegVersions;
+        state.ffmpeg_versions.entries = vec![
+            audit_version_entry(
+                "/opt/current",
+                ffmpegfreeui_rs_platform::ffmpeg_versions::VersionGroup::CurrentDir,
+            ),
+            audit_version_entry(
+                "/opt/custom",
+                ffmpegfreeui_rs_platform::ffmpeg_versions::VersionGroup::Custom,
+            ),
+        ];
+        for selected_folder in ["/opt/current", "/opt/custom"] {
+            state.ffmpeg_versions.selected = Some(selected_folder.to_owned());
+            let snapshot = session.render_audited(&mut state, 1280.0, 800.0, &[]);
+            let highlight = find_bounds(&snapshot, "version_row_highlight", selected_folder).rect;
+            for folder in ["/opt/current", "/opt/custom"] {
+                let row = find_bounds(&snapshot, "version_row", folder).rect;
+                let text = find_bounds(&snapshot, "version_source_text", folder).rect;
+                assert!(
+                    row.is_positive() && text.is_positive(),
+                    "版本来源文字块与行矩形应有效：folder={folder} text={text:?} row={row:?}"
+                );
+                let row_delta = (text.center().y - row.center().y).abs();
+                assert!(
+                    row_delta <= 1.0,
+                    "版本来源两行文字块应与行垂直居中（容差 1px）：selected={selected_folder} folder={folder} text={text:?} row={row:?} delta={row_delta:.2}"
+                );
+                if folder == selected_folder {
+                    let highlight_delta = (text.center().y - highlight.center().y).abs();
+                    assert!(
+                        highlight_delta <= 1.0,
+                        "版本来源两行文字块应与高亮卡垂直居中（容差 1px）：selected={selected_folder} text={text:?} highlight={highlight:?} delta={highlight_delta:.2}"
+                    );
+                }
+            }
+        }
+    }
+
     /// 表格内容不记录（任务要求：避免表格/横向滚动列表误报）。
     #[test]
     fn table_cell_controls_are_not_recorded() {

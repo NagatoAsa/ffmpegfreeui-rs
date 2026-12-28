@@ -903,11 +903,36 @@ impl HttpToolsHost {
                             summary: Some(summary),
                             frames: Vec::new(),
                             model_note: None,
+                            ..Default::default()
                         },
                     );
                     if finished {
                         // Late notice after the run completed: update the file
                         // row state from Failed to Done now that a result exists.
+                        shared.quality_state.finish_file(&path);
+                    }
+                }
+                QualityAction::FinishMetricDetailed { notice } => {
+                    let finished = shared.quality_state.snapshot().finished;
+                    let path = notice.candidate.clone();
+                    shared.quality_state.finish_metric(
+                        &path,
+                        notice.metric,
+                        &QualityResult {
+                            summary: Some(notice.summary),
+                            error: notice.error,
+                            sampled: notice.sampled,
+                            processed_frames: notice.processed_frames,
+                            total_frames: notice.total_frames,
+                            frame_step: notice.frame_step,
+                            first_frame: notice.first_frame,
+                            start_seconds: notice.start_seconds,
+                            actual_model: notice.actual_model,
+                            frames: Vec::new(),
+                            model_note: None,
+                        },
+                    );
+                    if finished {
                         shared.quality_state.finish_file(&path);
                     }
                 }

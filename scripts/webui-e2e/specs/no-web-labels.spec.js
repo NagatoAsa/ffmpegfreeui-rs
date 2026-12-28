@@ -63,7 +63,7 @@ module.exports = {
     );
     const ffmpeg = await ensureFfmpegConfigured(api, ctx.ffmpegDir);
     check(
-      'FFmpeg fixture is assigned to all eight feature slots',
+      'FFmpeg fixture is assigned to all seven Web feature slots',
       ffmpeg.configured === true,
       JSON.stringify(ffmpeg.state.feature_assignments || {}),
     );
@@ -79,7 +79,6 @@ module.exports = {
       'probe',
       'monitor',
       'benchmark',
-      'player',
     ];
     check(
       'all browser-side ports are installed after login',
@@ -214,6 +213,54 @@ module.exports = {
       'notifications observed during the page sweep have no banned Web-only labels',
       findBanned(JSON.stringify(noticeList)).length === 0,
       JSON.stringify({ banned: findBanned(JSON.stringify(noticeList)), notices: noticeList.slice(0, 8) }),
+    );
+
+    step('removed player deep link falls back silently to the default page');
+    const noticesBeforeFallback = (await ui.observedNotices()).length;
+    await page.goto(`${baseUrl}/?page=player`, {
+      waitUntil: 'load',
+      timeout: config.navigationTimeoutMs,
+    });
+    const fallbackState = await ui.waitForState(
+      (value) => Boolean(
+        value
+          && value.view === 'app'
+          && value.auth
+          && value.auth.authenticated === true
+          && ['start', 'queue'].includes(value.route),
+      ),
+      { timeout: 30000, message: '?page=player did not fall back to the default page' },
+    );
+    await ui.waitForFrames(2);
+    const fallbackPage = await page.evaluate(() => ({
+      queryPage: new URLSearchParams(location.search).get('page'),
+      domText: document.body ? (document.body.innerText || '') : '',
+    }));
+    const fallbackTitle = await page.title();
+    const fallbackControls = (await ui.controls()).map((control) => control.name);
+    const fallbackNotices = (await ui.observedNotices()).slice(noticesBeforeFallback);
+    const fallbackExpectedTitle = fallbackState.route === 'start' ? '起始页面' : '编码队列';
+    check(
+      '?page=player silently falls back to the default page without player UI or Web-only labels',
+      ['start', 'queue'].includes(fallbackState.route)
+        && fallbackPage.queryPage === fallbackState.route
+        && fallbackTitle.startsWith(`${fallbackExpectedTitle} — `)
+        && fallbackTitle.endsWith(' WebUI')
+        && !fallbackControls.some((name) => name === 'player.open' || name === 'player.close' || name.startsWith('player.'))
+        && findBannedInJson(fallbackState).length === 0
+        && findBanned(fallbackPage.domText).length === 0
+        && findBanned(fallbackTitle).length === 0
+        && !fallbackNotices.some((notice) => /调试播放器|未知页面|无法.*页面|无效.*页面/.test(
+          String(notice && notice.text ? notice.text : notice),
+        )),
+      JSON.stringify({
+        route: fallbackState.route,
+        queryPage: fallbackPage.queryPage,
+        title: fallbackTitle,
+        playerControls: fallbackControls.filter((name) => name.startsWith('player.')),
+        banned: findBannedInJson(fallbackState),
+        notices: fallbackNotices.slice(-5),
+      }),
     );
 
     step('source and artifact constraint audits');

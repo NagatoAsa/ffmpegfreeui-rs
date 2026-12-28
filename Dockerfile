@@ -2,11 +2,11 @@
 #
 # 运行时镜像明确不包含 ffmpeg/ffprobe/ffplay、Node.js、X11/wgpu 或 Xvfb：
 # 用户把宿主机 FFmpeg 目录挂载到容器内（如 /opt/ffmpeg:ro），再在 Web 的
-# 「FFmpeg 版本管理」里添加该容器内路径、扫描并分配 8 个功能。
+# 「FFmpeg 版本管理」里添加该容器内路径、扫描并分配功能：WebUI 显示 7 项（不含调试播放器）；服务端/内部枚举仍保留 8 项（旧 debug_player 分配不显示）。
 #
 # 基础镜像与 crates.io 的实际来源完全由构建方的 Docker/Podman 网络/代理配置决定；
 # 本文件不写任何 registry/mirror/代理地址或凭据，也不复制/依赖本地 Cargo 源配置
-# 或内部缓存目录（公开树不含这些内部文件）。依赖从标准 crates.io 解析，由
+# 或内部缓存目录（公开仓库不含本地构建缓存）。依赖从标准 crates.io 解析，由
 # Cargo.lock 锁定。需要改用带 registry 前缀的基础镜像名时，可通过
 # --build-arg RUST_IMAGE=... / RUNTIME_IMAGE=... 注入（例如由构建环境提供）。
 
@@ -85,7 +85,7 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/ffmpegfreeui-r
 ENV FFMPEGFREEUI_RS_WEB_STATIC_DIR=/app/web
 EXPOSE 8080
 
-# 默认非 root 运行；/data 必须由宿主卷提供可写权限（compose 用 user: "${UID}:${GID}"）。
+# 默认非 root 运行；/data 必须由宿主卷提供可写权限（compose.yaml 默认 user: "1000:1000"；按宿主 UID/GID 调整）。
 USER 1000:1000
 
 # 健康检查直接执行二进制（不经过入口，不依赖 /data 可写）；200 → 退出码 0。

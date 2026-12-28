@@ -1147,6 +1147,31 @@ pub fn quality_body(job: &QualityJob) -> Value {
         object.insert("threads".to_owned(), json!(threads));
     }
     object.insert("vmaf_cuda".to_owned(), json!(job.vmaf_cuda));
+    // 自适应抽样/2SE 与长片掐头去尾/去极值（默认抽样 SSIM/VMAF/XPSNR、PSNR 关闭）。
+    object.insert(
+        "sampling".to_owned(),
+        json!(job.sampling.any_sampling(&job.metrics)),
+    );
+    object.insert(
+        "thresholds".to_owned(),
+        json!({
+            "psnr": job.sampling.psnr,
+            "ssim": job.sampling.ssim,
+            "vmaf": job.sampling.vmaf,
+            "xpsnr": job.sampling.xpsnr,
+        }),
+    );
+    object.insert("trim".to_owned(), json!(job.trim.edges));
+    if let Some(head) = job.trim.head_seconds {
+        object.insert("head".to_owned(), json!(head));
+    }
+    if let Some(tail) = job.trim.tail_seconds {
+        object.insert("tail".to_owned(), json!(tail));
+    }
+    object.insert("outliers".to_owned(), json!(job.trim.outliers));
+    if let Some(seed) = job.seed {
+        object.insert("seed".to_owned(), json!(seed));
+    }
     Value::Object(object)
 }
 
@@ -1585,7 +1610,7 @@ pub enum QualityAction {
         /// Metric.
         metric: QualityMetric,
     },
-    /// A metric cell finished with a summary value (from a `notice` SSE event).
+    /// A metric cell finished with a summary value (from a legacy `notice` SSE event).
     FinishMetric {
         /// Candidate path.
         path: String,
@@ -1593,6 +1618,11 @@ pub enum QualityAction {
         metric: QualityMetric,
         /// Summary value.
         summary: f64,
+    },
+    /// A metric cell finished with a structured result (2SE/抽样帧数/首帧号/模型等).
+    FinishMetricDetailed {
+        /// Parsed structured notice.
+        notice: QualityNotice,
     },
     /// Cells without any result failed.
     FailCells {
@@ -1610,7 +1640,7 @@ pub enum QualityAction {
     },
 }
 
-/// Parsed quality-completion `notice` SSE text.
+/// Parsed quality result `notice` SSE text (structured or legacy).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualityNotice {
     /// Metric.
@@ -1619,30 +1649,119 @@ pub struct QualityNotice {
     pub candidate: String,
     /// Summary value.
     pub summary: f64,
+    /// 2 倍标准误（抽样估计时；全量时为 `None`）。
+    pub error: Option<f64>,
+    /// 是否为抽样估计值。
+    pub sampled: bool,
+    /// 参与计分帧数。
+    pub processed_frames: u32,
+    /// 有效评测区间总帧数。
+    pub total_frames: u32,
+    /// 帧间隔（VMAF Subsample / 抽样时 1）。
+    pub frame_step: u32,
+    /// 原始首帧号（有效区间起点在时间轴上的帧号）。
+    pub first_frame: u32,
+    /// 评测起始秒数。
+    pub start_seconds: f64,
+    /// 实际使用的 VMAF 模型名（手动模型时）。
+    pub actual_model: Option<String>,
 }
 
-/// Parse the service `notice` text
+fn notice_metric(label: &str) -> Option<QualityMetric> {
+    match label.trim() {
+        "PSNR" => Some(QualityMetric::Psnr),
+        "SSIM" => Some(QualityMetric::Ssim),
+        "VMAF" => Some(QualityMetric::Vmaf),
+        "XPSNR" => Some(QualityMetric::Xpsnr),
+        _ => None,
+    }
+}
+
+/// Parse the legacy service `notice` text
 /// `质量评测完成（<metric>，候选 <path>）：<summary>`.
 #[must_use]
 pub fn parse_quality_notice(text: &str) -> Option<QualityNotice> {
     let rest = text.strip_prefix("质量评测完成（")?;
     let (metric_label, rest) = rest.split_once("，候选 ")?;
     let (candidate, value) = rest.split_once("）：")?;
-    let metric = match metric_label.trim() {
-        "PSNR" => QualityMetric::Psnr,
-        "SSIM" => QualityMetric::Ssim,
-        "VMAF" => QualityMetric::Vmaf,
-        "XPSNR" => QualityMetric::Xpsnr,
-        _ => return None,
-    };
+    let metric = notice_metric(metric_label)?;
     let summary: f64 = value.trim().parse().ok()?;
-    if !summary.is_finite() {
+    if summary.is_nan() {
         return None;
     }
     Some(QualityNotice {
         metric,
         candidate: candidate.trim().to_owned(),
         summary,
+        error: None,
+        sampled: false,
+        processed_frames: 0,
+        total_frames: 0,
+        frame_step: 1,
+        first_frame: 0,
+        start_seconds: 0.0,
+        actual_model: None,
+    })
+}
+
+/// Parse the structured service `notice` text
+/// `质量评测结果（<metric>，候选 <path>）：<json>`（含 ±2SE/抽样帧数/首帧号/模型）。
+#[must_use]
+pub fn parse_quality_result_notice(text: &str) -> Option<QualityNotice> {
+    let rest = text.strip_prefix("质量评测结果（")?;
+    let (metric_label, rest) = rest.split_once("，候选 ")?;
+    let (candidate, payload) = rest.split_once("）：")?;
+    let metric = notice_metric(metric_label)?;
+    let value: Value = serde_json::from_str(payload.trim()).ok()?;
+    let summary = match value.get("summary")? {
+        Value::Number(number) => number.as_f64().filter(|value| !value.is_nan())?,
+        Value::String(text) if text == "Infinity" => f64::INFINITY,
+        Value::String(text) if text == "-Infinity" => f64::NEG_INFINITY,
+        _ => return None,
+    };
+    Some(QualityNotice {
+        metric,
+        candidate: candidate.trim().to_owned(),
+        summary,
+        error: value
+            .get("error")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite()),
+        sampled: value
+            .get("sampled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        processed_frames: value
+            .get("processed_frames")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
+        total_frames: value
+            .get("total_frames")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
+        frame_step: value
+            .get("frame_step")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(1),
+        first_frame: value
+            .get("first_frame")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
+        start_seconds: value
+            .get("start_seconds")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0),
+        actual_model: value
+            .get("actual_model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_owned),
     })
 }
 
@@ -1767,7 +1886,12 @@ impl QualityTracker {
     pub fn on_notice(&mut self, text: &str) -> Option<QualityAction> {
         // Notices may arrive just after the run reached its terminal state
         // (SSE vs. poll race): still map them so summaries are not lost.
-        let notice = parse_quality_notice(text)?;
+        // Structured notice（含 ±2SE/抽样帧数）优先；旧纯数值通知继续兼容。
+        let (notice, structured) = if let Some(notice) = parse_quality_result_notice(text) {
+            (notice, true)
+        } else {
+            (parse_quality_notice(text)?, false)
+        };
         if !self
             .cells
             .iter()
@@ -1784,11 +1908,15 @@ impl QualityTracker {
         }
         self.resolved
             .push((notice.candidate.clone(), notice.metric));
-        Some(QualityAction::FinishMetric {
-            path: notice.candidate,
-            metric: notice.metric,
-            summary: notice.summary,
-        })
+        if structured {
+            Some(QualityAction::FinishMetricDetailed { notice })
+        } else {
+            Some(QualityAction::FinishMetric {
+                path: notice.candidate,
+                metric: notice.metric,
+                summary: notice.summary,
+            })
+        }
     }
 
     /// `DELETE /tools/runs/{id}` accepted: mark the evaluation cancelled.

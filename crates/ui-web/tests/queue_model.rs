@@ -330,6 +330,192 @@ fn sse_progress_updates_without_refetch() {
     assert_eq!(cache.task_count(), 1);
 }
 
+fn live_task_json(percent: f64, elapsed_ms: u64) -> Value {
+    json!({
+        "id": "a",
+        "name": "任务甲",
+        "state": "running",
+        "progress": {
+            "percent": percent,
+            "speed": 2.0,
+            "bitrate": 1200.0,
+            "size_bytes": 1_048_576,
+            "elapsed_ms": elapsed_ms,
+        },
+        "step_display": "编码",
+        "executing": true,
+        "elapsed_ms": elapsed_ms,
+    })
+}
+
+#[test]
+fn stale_snapshots_and_events_do_not_wipe_live_queue_metrics() {
+    let mut cache = QueueCache::new();
+    cache.apply_sse_event(
+        "snapshot",
+        &snapshot_event(&[live_task_json(50.0, 5_000)], 1_000),
+    );
+    let live = |cache: &QueueCache| {
+        let snapshot = cache.snapshot();
+        let task = &snapshot.tasks[0];
+        (
+            task.progress,
+            task.speed_text.clone(),
+            task.bitrate_text.clone(),
+            task.output_size_text.clone(),
+            task.elapsed_text.clone(),
+            task.remaining_text.clone(),
+            task.estimate_size_text.clone(),
+        )
+    };
+    let expected = (
+        0.5_f32,
+        "200%".to_owned(),
+        "1200 kbps".to_owned(),
+        "1 MB".to_owned(),
+        "5s".to_owned(),
+        "5s".to_owned(),
+        "2 MB".to_owned(),
+    );
+    assert_eq!(live(&cache), expected);
+
+    // A periodic REST snapshot started after the last SSE event still carries
+    // the engine summary's stale progress (0%) in its TaskDto. It must not wipe
+    // the live progress already received via SSE.
+    let start_seq = cache.event_seq();
+    let stale_rest = parse_queue_response(&format!(
+        "{{\"snapshot\":{}}}",
+        snapshot_event(&[live_task_json(0.0, 0)], 2_000)
+    ))
+    .expect("late queue snapshot");
+    cache.apply_snapshot_after_events(stale_rest, start_seq);
+    assert_eq!(
+        live(&cache),
+        expected,
+        "stale REST snapshot must keep live percent/效率/大小/码率/时间"
+    );
+
+    // The same stale progress can arrive embedded in an SSE snapshot.
+    cache.apply_sse_event(
+        "snapshot",
+        &snapshot_event(&[live_task_json(0.0, 0)], 3_000),
+    );
+    assert_eq!(
+        live(&cache),
+        expected,
+        "stale SSE snapshot must keep live metrics"
+    );
+
+    // `task` events are built from the same stale DTO summary.
+    cache.apply_sse_event("task", &live_task_json(0.0, 0).to_string());
+    assert_eq!(
+        live(&cache),
+        expected,
+        "stale task event must keep live metrics"
+    );
+
+    // A progress event that resets its fields to zero (e.g. stage boundary)
+    // must not blank the displayed metrics either.
+    cache.apply_sse_event(
+        "progress",
+        &json!({
+            "id": "a",
+            "state": "running",
+            "percent": 0.0,
+            "speed": 0.0,
+            "bitrate": 0.0,
+            "size_bytes": 0,
+            "elapsed_ms": 0,
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        live(&cache),
+        expected,
+        "zeroed progress event must not blank live metrics"
+    );
+
+    // An older task event with nonzero but older values must not replace the
+    // newer live speed/bitrate/size either (elapsed_ms is the freshness guard).
+    cache.apply_sse_event(
+        "task",
+        &json!({
+            "id": "a",
+            "name": "任务甲",
+            "state": "running",
+            "progress": {
+                "percent": 40.0,
+                "speed": 5.0,
+                "bitrate": 9999.0,
+                "size_bytes": 524_288,
+                "elapsed_ms": 3_000,
+            },
+            "step_display": "编码",
+            "executing": true,
+            "elapsed_ms": 3_000,
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        live(&cache),
+        expected,
+        "older nonzero task event must not replace newer live metrics"
+    );
+}
+
+#[test]
+fn queue_progress_resets_only_when_task_returns_to_pending() {
+    let mut cache = QueueCache::new();
+    cache.apply_sse_event(
+        "snapshot",
+        &snapshot_event(&[live_task_json(50.0, 5_000)], 1_000),
+    );
+    cache.apply_sse_event(
+        "task",
+        &json!({
+            "id": "a",
+            "name": "任务甲",
+            "state": "pending",
+            "progress": { "percent": 0.0, "speed": 0.0, "bitrate": 0.0, "size_bytes": 0, "elapsed_ms": 0 },
+            "step_display": "编码",
+            "executing": false,
+            "elapsed_ms": 0,
+        })
+        .to_string(),
+    );
+    let snapshot = cache.snapshot();
+    let task = &snapshot.tasks[0];
+    assert_eq!(task.state, QueueTaskState::Pending);
+    assert_eq!(task.progress, 0.0);
+    assert_eq!(task.speed_text, "");
+    assert_eq!(task.bitrate_text, "");
+    assert_eq!(task.output_size_text, "");
+    assert_eq!(task.elapsed_text, "");
+    assert_eq!(task.remaining_text, "");
+
+    // The next run starts from fresh live values, not the previous run's max.
+    cache.apply_sse_event(
+        "progress",
+        &json!({
+            "id": "a",
+            "state": "running",
+            "percent": 10.0,
+            "speed": 1.0,
+            "bitrate": 100.0,
+            "size_bytes": 102_400,
+            "elapsed_ms": 1_000,
+        })
+        .to_string(),
+    );
+    let snapshot = cache.snapshot();
+    let task = &snapshot.tasks[0];
+    assert_eq!(task.state, QueueTaskState::Running);
+    assert_eq!(task.progress, 0.1);
+    assert_eq!(task.speed_text, "100%");
+    assert_eq!(task.bitrate_text, "100 kbps");
+    assert_eq!(task.elapsed_text, "1s");
+}
+
 #[test]
 fn snapshot_fetch_overlapping_task_events_keeps_newer_event_state() {
     let mut cache = QueueCache::new();

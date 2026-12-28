@@ -29,8 +29,8 @@ module.exports = {
   name: 'tools-monitor-player',
   phase: 'e2e',
   order: 600,
-  // Deliberately exercises unauth login, invalid probe/media responses, and
-  // the no-FFmpeg capability errors (503).
+  // Deliberately exercises unauth login, invalid probe responses, and the
+  // no-FFmpeg capability errors (503).
   allowedConsoleErrors: [
     /status of 401\b/,
     /status of 422\b/,
@@ -39,8 +39,6 @@ module.exports = {
   allowedRequestFailures: [
     EVENTSOURCE_ABORT_PATTERN,
     ...NAVIGATION_ABORT_PATTERNS,
-    // Closing/leaving a playing <video> aborts its range media request.
-    /\bGET\b .*\/api\/v1\/media.* net::ERR_ABORTED/,
     // Full-page navigation in this suite can abort the topbar health probe.
     /\bGET\b .*\/healthz fetch net::ERR_ABORTED/,
   ],
@@ -188,7 +186,7 @@ exit 0
       }
       fs.writeFileSync(whisperModel, 'e2e whisper model\n');
     };
-    // Tools/player/probe keep their picker inside page state; only the prepare
+    // Tools/probe keep their picker inside page state; only the prepare
     // picker is mirrored into `state.file_picker`. These pickers are therefore
     // driven through their shared e2e control anchors.
     const waitPickerReady = async () => {
@@ -281,7 +279,7 @@ exit 0
       );
       const ffmpegSetup = await ensureFfmpegConfigured(api, ffmpegDir);
       check(
-        'host FFmpeg fixture is assigned to all eight features',
+        'host FFmpeg fixture is assigned to all seven Web features',
         ffmpegSetup.configured === true,
         JSON.stringify(ffmpegSetup.state && ffmpegSetup.state.feature_assignments),
       );
@@ -1314,200 +1312,6 @@ exit 0
         String(deletePreset.status),
       );
 
-      step('player page: WebM video element, playback, close, leave cleanup and error');
-      await page.goto(`${baseUrl}/?page=player`, {
-        waitUntil: 'load',
-        timeout: config.navigationTimeoutMs,
-      });
-      await ui.waitForState(
-        (current) => Boolean(
-          current
-          && current.view === 'app'
-          && current.route === 'player'
-          && current.player,
-        ),
-        { timeout: 30000, message: 'player page did not load' },
-      );
-      await ui.waitForControl('player.open');
-      await ui.waitForControl('player.close');
-      const playerEmptyDom = await page.evaluate(() => ({
-        media: document.querySelectorAll('video,audio').length,
-        rawForms: document.querySelectorAll('button,input,select,textarea,a[href]').length,
-        visibleForms: Array.from(document.querySelectorAll('button,input,select,textarea,a[href]'))
-          .filter((el) => {
-            const style = getComputedStyle(el);
-            const rect = el.getBoundingClientRect();
-            return style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && Number(style.opacity) > 0.01
-              && style.pointerEvents !== 'none'
-              && rect.width > 2
-              && rect.height > 2;
-          }).length,
-        hiddenFrameworkInputs: Array.from(document.querySelectorAll('input[type=text]'))
-          .filter((el) => {
-            const style = getComputedStyle(el);
-            const rect = el.getBoundingClientRect();
-            return Number(style.opacity) <= 0.01
-              && style.pointerEvents === 'none'
-              && rect.width <= 16
-              && rect.height <= 16;
-          }).length,
-        canvas: Boolean(document.getElementById('the_canvas_id')),
-      }));
-      check(
-        'player page starts without a media element or visible DOM form controls',
-        playerEmptyDom.media === 0
-          && playerEmptyDom.visibleForms === 0
-          && playerEmptyDom.rawForms === playerEmptyDom.hiddenFrameworkInputs
-          && playerEmptyDom.canvas === true,
-        JSON.stringify(playerEmptyDom),
-      );
-      let playerProbeBefore = pageResponses('/api/v1/tools/probe', 'POST').length;
-      await pickFiles('player.open', ['clip.webm']);
-      await page.waitForFunction(
-        () => {
-          const video = document.querySelector('video#ffmpegfreeui-player');
-          return Boolean(video && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0);
-        },
-        { timeout: 30000 },
-      );
-      await waitFor(
-        () => pageResponses('/api/v1/tools/probe', 'POST').length > playerProbeBefore,
-        { timeout: 15000, message: 'player media-info probe did not settle before closing' },
-      );
-      const videoOpen = await page.evaluate(() => {
-        const video = document.querySelector('video#ffmpegfreeui-player');
-        return {
-          tag: video ? video.tagName : null,
-          controls: Boolean(video && video.controls),
-          src: video ? video.getAttribute('src') : null,
-          readyState: video ? video.readyState : null,
-          duration: video ? video.duration : null,
-          network: video ? video.networkState : null,
-        };
-      });
-      check(
-        'WebM opens as a native <video controls> from /api/v1/media',
-        videoOpen.tag === 'VIDEO'
-          && videoOpen.controls === true
-          && String(videoOpen.src || '').includes('/api/v1/media?path=')
-          && String(videoOpen.src || '').includes('clip.webm')
-          && Number(videoOpen.duration) > 0,
-        JSON.stringify(videoOpen),
-      );
-      const playResult = await page.evaluate(async () => {
-        const video = document.querySelector('video#ffmpegfreeui-player');
-        if (!video) return { error: 'missing video' };
-        try {
-          video.muted = true;
-          await video.play();
-          return { playError: null };
-        } catch (error) {
-          return { playError: String(error && error.message ? error.message : error) };
-        }
-      });
-      await page.waitForFunction(
-        () => {
-          const video = document.querySelector('video#ffmpegfreeui-player');
-          return Boolean(video && !video.paused && video.currentTime > 0.05);
-        },
-        { timeout: 15000 },
-      );
-      const playInfo = await page.evaluate(() => {
-        const video = document.querySelector('video#ffmpegfreeui-player');
-        return {
-          paused: video ? video.paused : null,
-          currentTime: video ? video.currentTime : null,
-          duration: video ? video.duration : null,
-          readyState: video ? video.readyState : null,
-        };
-      });
-      check(
-        'WebM actually plays in the native browser video element',
-        !playResult.playError
-          && playInfo.paused === false
-          && Number(playInfo.currentTime) > 0.05
-          && Number(playInfo.readyState) >= 2,
-        JSON.stringify({ playResult, playInfo }),
-      );
-      await ui.waitForControl('player.close');
-      await ui.clickControl('player.close');
-      await page.waitForFunction(
-        () => !document.querySelector('video#ffmpegfreeui-player,audio#ffmpegfreeui-player'),
-        { timeout: 10000 },
-      );
-      const closedPlayer = await ui.waitForState(
-        (current) => Boolean(current && current.player && String(current.player.status).includes('Closed')),
-        { timeout: 10000, message: 'player close did not reset the status to Closed' },
-      );
-      check(
-        'player close removes the media element and resets state',
-        closedPlayer.player.status === 'Closed',
-        JSON.stringify(closedPlayer.player),
-      );
-      playerProbeBefore = pageResponses('/api/v1/tools/probe', 'POST').length;
-      await pickFiles('player.open', ['clip.webm']);
-      await page.waitForFunction(
-        () => Boolean(document.querySelector('video#ffmpegfreeui-player')),
-        { timeout: 30000 },
-      );
-      await waitFor(
-        () => pageResponses('/api/v1/tools/probe', 'POST').length > playerProbeBefore,
-        { timeout: 15000, message: 'player media-info probe did not settle before leaving' },
-      );
-      await ui.clickControl('nav.start');
-      await ui.waitForState(
-        (current) => Boolean(current && current.route === 'start'),
-        { timeout: 15000, message: 'navigating away from the player did not reach start' },
-      );
-      await page.waitForFunction(
-        () => !document.querySelector('video#ffmpegfreeui-player,audio#ffmpegfreeui-player'),
-        { timeout: 10000 },
-      );
-      const leftPlayer = await ui.waitForState(
-        (current) => Boolean(current && current.player && String(current.player.status).includes('Closed')),
-        { timeout: 10000, message: 'leaving player did not close the media element state' },
-      );
-      check(
-        'leaving the player page cleans up the video element',
-        leftPlayer.player.status === 'Closed'
-          && await page.evaluate(() => !document.querySelector('video#ffmpegfreeui-player,audio#ffmpegfreeui-player')),
-        JSON.stringify(leftPlayer.player),
-      );
-      await page.goto(`${baseUrl}/?page=player`, {
-        waitUntil: 'load',
-        timeout: config.navigationTimeoutMs,
-      });
-      await ui.waitForState(
-        (current) => Boolean(current && current.view === 'app' && current.route === 'player'),
-        { timeout: 30000, message: 'player page did not reopen for the error path' },
-      );
-      await ui.waitForControl('player.open');
-      playerProbeBefore = pageResponses('/api/v1/tools/probe', 'POST').length;
-      await pickFiles('player.open', ['invalid.mp4']);
-      const playerError = await ui.waitForState(
-        (current) => Boolean(
-          current
-          && current.player
-          && String(current.player.status).startsWith('Error('),
-        ),
-        { timeout: 30000, message: 'invalid media did not produce a player error state' },
-      );
-      await hasNotice('无法播放', 15000);
-      await waitFor(
-        () => pageResponses('/api/v1/tools/probe', 'POST').length > playerProbeBefore,
-        { timeout: 15000, message: 'invalid-media player probe did not settle before navigating away' },
-      );
-      check(
-        'invalid media shows a Chinese player error notice without opening parallel UI',
-        String(playerError.player.status).startsWith('Error(')
-          && findBannedInJson(playerError).length === 0
-          && (await imageDomAudit(page)).visibleForms === 0,
-        JSON.stringify({ player: playerError.player, notices: (await ui.observedNotices()).slice(-4) }),
-      );
-      await ui.shot('e2e/tools/player-error');
-
       step('probe page: empty state, raw ffprobe parity, copy-all, [错误] and Web-label checks');
       await page.goto(`${baseUrl}/?page=probe`, {
         waitUntil: 'load',
@@ -1693,13 +1497,13 @@ exit 0
         JSON.stringify(presetsAfter.json && presetsAfter.json.user),
       );
       check(
-        'tools/monitor/benchmark/player/probe state contains no banned Web-only labels',
+        'tools/monitor/benchmark/probe state contains no banned Web-only labels',
         findBannedInJson(await stateNow()).length === 0,
         JSON.stringify(findBannedInJson(await stateNow())),
       );
       const finalHealth = await ui.bootHealth();
       check(
-        'browser remains healthy after tools/monitor/benchmark/player/probe journeys',
+        'browser remains healthy after tools/monitor/benchmark/probe journeys',
         finalHealth.panicked === false
           && finalHealth.bootError === null
           && finalHealth.hasWeb === true,
@@ -1750,29 +1554,3 @@ exit 0
     }
   },
 };
-
-// The prototype above intentionally keeps the DOM audit local to the player
-// scenario; this helper is declared after module.exports because function
-// declarations are hoisted.
-function imageDomAudit(page) {
-  return page.evaluate(() => {
-    const controls = Array.from(document.querySelectorAll('button,input,select,textarea,a[href]'));
-    const visible = controls.filter((el) => {
-      const style = getComputedStyle(el);
-      const rect = el.getBoundingClientRect();
-      return style.display !== 'none'
-        && style.visibility !== 'hidden'
-        && Number(style.opacity) > 0.01
-        && style.pointerEvents !== 'none'
-        && rect.width > 2
-        && rect.height > 2;
-    });
-    return {
-      canvas: Boolean(document.getElementById('the_canvas_id')),
-      rawForms: controls.length,
-      visibleForms: visible.length,
-      react: document.querySelectorAll('#root,#app,#react-root,[data-reactroot]').length,
-      media: document.querySelectorAll('video,audio').length,
-    };
-  });
-}

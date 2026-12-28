@@ -921,9 +921,47 @@ fn bitrate_chart(
     }
 
     let painter = ui.painter_at(rect);
+    let raw_max = series
+        .iter()
+        .flat_map(|(_, points)| points.iter().map(|point| point.1))
+        .filter(|value| value.is_finite())
+        .fold(0.0_f64, f64::max);
+    let y_min = 0.0;
+    let y_max = if raw_max > 0.0 {
+        nice_bounds(0.0, raw_max).1.max(1.2)
+    } else {
+        1.2
+    };
+    let tick_font = egui::FontId::proportional(theme.font_small);
+    // 空图为 0.00…1.20，共六段；有数据时按数据上界统一同一组轴/标题，纵轴始终两位小数。
+    let tick_values: Vec<f64> = (0..=6)
+        .map(|step| y_min + (y_max - y_min) * step as f64 / 6.0)
+        .collect();
+    let tick_labels: Vec<String> = tick_values
+        .iter()
+        .map(|value| format!("{value:.2}"))
+        .collect();
+    // 依赖实际刻度文本宽度动态留出左侧空间：大码率刻度（如 120000.00）或更宽的
+    // 字体不得压到竖排 Y 标题。无数据/常规数值时保持原 66px 左边距。
+    let max_tick_width = tick_labels
+        .iter()
+        .map(|label| {
+            painter
+                .layout_no_wrap(label.clone(), tick_font.clone(), theme.chart_axis_label)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let y_title = y_axis_title(precision).to_owned();
+    let y_galley = painter.layout_no_wrap(y_title, tick_font.clone(), theme.chart_axis_label);
+    let title_center_x = 12.0;
+    let title_visual_width = y_galley.size().y;
+    let left_inset = (title_center_x + title_visual_width * 0.5 + 8.0 + max_tick_width + 6.0)
+        .max(66.0)
+        .min((rect.width() - 80.0).max(66.0));
     // 原版版式：透明画布上直接放置暗色绘图区；左侧留 Y 刻度与竖排标题，绘图区右缘贴控件右界。
     let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 66.0, rect.top() + 8.0),
+        egui::pos2(rect.left() + left_inset, rect.top() + 8.0),
         egui::pos2(rect.right(), rect.bottom() - 36.0),
     );
     let plot_bg = if theme.is_light() {
@@ -942,34 +980,20 @@ fn bitrate_chart(
         egui::Color32::from_rgb(144, 144, 144)
     };
     painter.rect_filled(plot_rect, egui::CornerRadius::ZERO, plot_bg);
-    let raw_max = series
-        .iter()
-        .flat_map(|(_, points)| points.iter().map(|point| point.1))
-        .filter(|value| value.is_finite())
-        .fold(0.0_f64, f64::max);
-    let y_min = 0.0;
-    let y_max = if raw_max > 0.0 {
-        nice_bounds(0.0, raw_max).1.max(1.2)
-    } else {
-        1.2
-    };
     let x_of = |x: f64| plot_rect.left() + ((x - from) / span) as f32 * plot_rect.width();
     let y_of = |value: f64| {
         let ratio = ((value - y_min) / (y_max - y_min)).clamp(0.0, 1.0);
         plot_rect.bottom() - ratio as f32 * plot_rect.height()
     };
-    let tick_font = egui::FontId::proportional(theme.font_small);
-    // 空图为 0.00…1.20，共六段；有数据时按数据上界统一同一组轴/标题，纵轴始终两位小数。
-    for step in 0..=6 {
-        let value = y_min + (y_max - y_min) * step as f64 / 6.0;
-        let y = y_of(value);
+    for (step, (value, label)) in tick_values.iter().zip(&tick_labels).enumerate() {
+        let y = y_of(*value);
         if step > 0 && step < 6 {
             painter.hline(plot_rect.x_range(), y, egui::Stroke::new(1.0, grid_color));
         }
         painter.text(
             egui::pos2(plot_rect.left() - 6.0, y),
             egui::Align2::RIGHT_CENTER,
-            format!("{value:.2}"),
+            label.clone(),
             tick_font.clone(),
             theme.chart_axis_label,
         );
@@ -981,9 +1005,7 @@ fn bitrate_chart(
         egui::StrokeKind::Inside,
     );
     // Y 标题整串逆时针旋转 90° 竖排在绘图区左侧；X 标题居中放在绘图区下方。
-    let y_title = y_axis_title(precision).to_owned();
-    let y_galley = painter.layout_no_wrap(y_title, tick_font.clone(), theme.chart_axis_label);
-    let y_center = egui::pos2(rect.left() + 12.0, plot_rect.center().y);
+    let y_center = egui::pos2(rect.left() + title_center_x, plot_rect.center().y);
     // `with_angle_and_anchor` 以未旋转 galley 的左上角为基准；先减半宽半高，
     // 旋转后才恰好落在目标中心（先前直接把中心当基准会右移半个标题宽度，压住刻度）。
     let y_origin = egui::pos2(
@@ -1124,6 +1146,79 @@ mod tests {
             walk(&clipped.shape, &mut texts);
         }
         texts
+    }
+
+    fn collect_text_bounds(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn bitrate_y_axis_ticks_do_not_overlap_rotated_title() {
+        let theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx, 1.0);
+        let mut page = BitratePageState::default();
+        // Large bitrates widen the tick labels (e.g. "120000.00") enough to
+        // reach the rotated Y-axis title at the old fixed 66px left margin.
+        let analyses = vec![(
+            "high-bitrate.mkv".to_owned(),
+            analysis(vec![(0.0, 120_000.0), (1.0, 130_000.0)]),
+        )];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 420.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                widgets::page_scroll(ui, "bitrate-axis-overlap-test", |ui| {
+                    bitrate_chart(ui, &mut page, &analyses, theme);
+                });
+            });
+            texts = collect_text_bounds(&output);
+            output.textures_delta.clear();
+        }
+        let title = texts
+            .iter()
+            .find(|(text, _)| text == y_axis_title(BitratePrecision::PerSecond))
+            .map(|(_, rect)| *rect)
+            .expect("应绘制纵轴标题");
+        let ticks: Vec<_> = texts
+            .iter()
+            .filter(|(text, _)| text.parse::<f64>().is_ok())
+            .collect();
+        assert_eq!(
+            ticks.len(),
+            7,
+            "纵轴应保留 0.00…y_max 共 7 个刻度：{texts:?}"
+        );
+        for (label, rect) in ticks {
+            assert!(
+                !rect.intersects(title),
+                "纵轴刻度「{label}」({rect:?}) 不得与标题「{}」({title:?}) 重叠",
+                y_axis_title(BitratePrecision::PerSecond)
+            );
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ffmpegfreeui_rs_core::time::Instant;
 use ffmpegfreeui_rs_platform_wasm::monitor::{
-    CoreUsage, CpuSnapshot, GpuSnapshot, MemSnapshot, SystemSample,
+    CoreUsage, CpuSnapshot, CpuTopology, GpuSnapshot, MemSnapshot, PhysicalCore, SystemSample,
 };
 use ffmpegfreeui_rs_ui::remote::monitor::{MonitorBackend, install_monitor_backend};
 use wasm_bindgen_futures::spawn_local;
@@ -131,12 +131,25 @@ fn map_sample(sample: &MonitorSample) -> SystemSample {
         .collect();
     let gpu = gpus.first().cloned().unwrap_or(GpuSnapshot::Unavailable);
     let gpu_engines = vec![Vec::new(); gpus.len()];
+    let cpu_topology = CpuTopology {
+        detected: sample.cpu_topology.detected,
+        physical_cores: sample
+            .cpu_topology
+            .physical_cores
+            .iter()
+            .map(|group| PhysicalCore {
+                order: group.order,
+                logical_cores: group.logical_cores.clone(),
+            })
+            .collect(),
+    };
     SystemSample {
         cpu,
         mem,
         gpu,
         gpus,
         gpu_engines,
+        cpu_topology,
     }
 }
 

@@ -239,6 +239,21 @@ async fn get_settings_returns_etag_matching_revision_and_file_sha256() {
     );
     assert_eq!(body["settings"]["queue"]["auto_start"], true);
     assert_eq!(body["settings"]["queue"]["self_recovery_enabled"], true);
+    // Web 端没有回收站：首次默认设置即彻底删除，且不含已移除的死设置键。
+    assert_eq!(
+        body["settings"]["behavior"]["failed_output_delete"],
+        "permanently"
+    );
+    let body_text = body.to_string();
+    for removed in [
+        "reset_panel_on_return",
+        "open_standalone_panel_in_preset_manager",
+    ] {
+        assert!(
+            !body_text.contains(removed),
+            "GET /settings 不应返回已移除死设置 {removed}：{body_text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -333,9 +348,7 @@ async fn patch_settings_whitelisted_fields_persist_and_return_new_etag() {
             "failed_output_delete": 1,
             "play_finished_sound": false,
             "system_state_while_running": 2,
-            "reset_panel_on_return": 1,
-            "task_name_obfuscation": 2,
-            "open_standalone_panel_in_preset_manager": true
+            "task_name_obfuscation": 2
         }
     });
     let response = authed_json(
@@ -386,12 +399,16 @@ async fn patch_settings_whitelisted_fields_persist_and_return_new_etag() {
         settings["behavior"]["system_state_while_running"],
         "default"
     );
-    assert_eq!(settings["behavior"]["reset_panel_on_return"], "overview");
     assert_eq!(settings["behavior"]["task_name_obfuscation"], "huaqiang");
-    assert_eq!(
-        settings["behavior"]["open_standalone_panel_in_preset_manager"],
-        true
-    );
+    for removed in [
+        "reset_panel_on_return",
+        "open_standalone_panel_in_preset_manager",
+    ] {
+        assert!(
+            !body.to_string().contains(removed),
+            "PATCH 响应不应再包含死设置 {removed}"
+        );
+    }
     let persisted =
         Settings::from_json(&String::from_utf8_lossy(&bytes)).expect("持久化设置可解析");
     assert_eq!(
@@ -404,6 +421,123 @@ async fn patch_settings_whitelisted_fields_persist_and_return_new_etag() {
     let (_, again_revision, again_etag) = current_settings(&router, &session).await;
     assert_eq!(again_revision, new_revision);
     assert_eq!(again_etag, expected_etag);
+}
+
+#[tokio::test]
+async fn legacy_settings_recycle_bin_and_dead_keys_are_web_effective() {
+    let fixtures = Fixtures::new("settings-legacy-web-effective", true);
+    fs::create_dir_all(&fixtures.data).expect("创建设置数据目录");
+    let old_text = r#"{
+        "queue": { "concurrency": 4 },
+        "behavior": {
+            "failed_output_delete": "recycle_bin",
+            "play_finished_sound": false,
+            "system_state_while_running": "prevent_display_sleep",
+            "reset_panel_on_return": "overview",
+            "task_name_obfuscation": "huaqiang",
+            "open_standalone_panel_in_preset_manager": true
+        }
+    }"#;
+    fs::write(settings_path(&fixtures), old_text.as_bytes()).expect("写旧设置文件");
+    let old_bytes = old_text.as_bytes().to_vec();
+    let old_sha = sha256_hex(&old_bytes);
+
+    let (router, _app) = state_router(&fixtures);
+    let session = login_anonymous(&router).await;
+    let (status, etag, body) =
+        take_json(authed_get(&router, &session, "/api/v1/settings").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["revision"].as_str(),
+        Some(old_sha.as_str()),
+        "加载旧文件不得改变 revision"
+    );
+    assert_eq!(
+        fs::read(settings_path(&fixtures)).expect("读取设置文件"),
+        old_bytes,
+        "加载旧设置不得改写文件"
+    );
+    let settings = &body["settings"];
+    // 旧配置为回收站 → Web 按彻底删除显示/处理；死设置键被忽略且其它字段不回退默认。
+    assert_eq!(settings["behavior"]["failed_output_delete"], "permanently");
+    assert_eq!(settings["behavior"]["play_finished_sound"], false);
+    assert_eq!(
+        settings["behavior"]["system_state_while_running"],
+        "prevent_display_sleep"
+    );
+    assert_eq!(settings["behavior"]["task_name_obfuscation"], "huaqiang");
+    assert_eq!(settings["queue"]["concurrency"], 4);
+    for removed in [
+        "reset_panel_on_return",
+        "open_standalone_panel_in_preset_manager",
+    ] {
+        assert!(
+            !body.to_string().contains(removed),
+            "GET /settings 不应返回死设置 {removed}"
+        );
+    }
+
+    // 任意一次 PATCH 都会把生效值（彻底删除）落盘并丢弃死设置键。
+    let response = authed_json(
+        &router,
+        &session,
+        Method::PATCH,
+        "/api/v1/settings",
+        Some(&etag.expect("GET 应返回 ETag")),
+        &json!({"queue": {"auto_start": false}}).to_string(),
+    )
+    .await;
+    let (status, etag, body) = take_json(response).await;
+    assert_eq!(status, StatusCode::OK, "PATCH 应成功：{body}");
+    assert_eq!(
+        body["settings"]["behavior"]["failed_output_delete"],
+        "permanently"
+    );
+    assert_eq!(body["settings"]["queue"]["auto_start"], false);
+    let bytes = fs::read(settings_path(&fixtures)).expect("读取设置文件");
+    let persisted_text = String::from_utf8_lossy(&bytes).into_owned();
+    for removed in [
+        "reset_panel_on_return",
+        "open_standalone_panel_in_preset_manager",
+        "recycle_bin",
+    ] {
+        assert!(
+            !persisted_text.contains(removed),
+            "保存后不应写回 {removed}：{persisted_text}"
+        );
+    }
+    assert!(persisted_text.contains("\"permanently\""));
+    let new_revision = body["revision"].as_str().expect("新 revision").to_owned();
+    assert_eq!(new_revision, sha256_hex(&bytes));
+    assert_eq!(
+        body["settings"],
+        serde_json::to_value(Settings::from_json(&persisted_text).expect("持久化设置可解析"))
+            .expect("序列化设置"),
+        "响应 settings 应与落盘设置一致"
+    );
+    assert_eq!(etag, Some(format!("\"{new_revision}\"")));
+
+    // 旧客户端提交 0（回收站）→ Web 按彻底删除处理并落盘 1，不写回回收站。
+    let etag2 = format!("\"{new_revision}\"");
+    let response = authed_json(
+        &router,
+        &session,
+        Method::PATCH,
+        "/api/v1/settings",
+        Some(&etag2),
+        &json!({"behavior": {"failed_output_delete": 0}}).to_string(),
+    )
+    .await;
+    let (status, _, body) = take_json(response).await;
+    assert_eq!(status, StatusCode::OK, "PATCH 0 应按彻底删除处理：{body}");
+    assert_eq!(
+        body["settings"]["behavior"]["failed_output_delete"],
+        "permanently"
+    );
+    let bytes = fs::read(settings_path(&fixtures)).expect("读取设置文件");
+    let persisted_text = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(persisted_text.contains("\"permanently\""));
+    assert!(!persisted_text.contains("\"recycle_bin\""));
 }
 
 #[tokio::test]
@@ -549,6 +683,16 @@ async fn patch_settings_rejects_non_whitelisted_key_422_without_write() {
             "behavior.unknown",
         ),
         (
+            "removed reset_panel_on_return",
+            json!({"behavior": {"reset_panel_on_return": 0}}),
+            "behavior.reset_panel_on_return",
+        ),
+        (
+            "removed open_standalone_panel_in_preset_manager",
+            json!({"behavior": {"open_standalone_panel_in_preset_manager": false}}),
+            "behavior.open_standalone_panel_in_preset_manager",
+        ),
+        (
             "mixed valid/invalid",
             json!({"queue": {"concurrency": 5}, "ui": {"theme": "light"}}),
             "ui.theme",
@@ -663,11 +807,6 @@ async fn patch_settings_rejects_invalid_values_422_without_write() {
             "system_state_while_running_99",
             json!({"behavior": {"system_state_while_running": 99}}),
             "behavior.system_state_while_running",
-        ),
-        (
-            "reset_panel_on_return_99",
-            json!({"behavior": {"reset_panel_on_return": 99}}),
-            "behavior.reset_panel_on_return",
         ),
         (
             "task_name_obfuscation_99",

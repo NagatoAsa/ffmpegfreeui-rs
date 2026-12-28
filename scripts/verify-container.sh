@@ -30,7 +30,8 @@
 # Dockerfile 的 HEALTHCHECK（脚本会因镜像缺少 Healthcheck 而失败并提示）。
 #
 # 验收覆盖（详见各阶段 [PASS]/[FAIL]/[SKIP] 输出）：
-#   1. 仓库静态断言：compose 无 init 选项、无硬编码镜像源/registry 主机名、Dockerfile
+#   1. 仓库静态断言：compose.yaml 发布镜像版 + compose.build.yaml 源码构建 overlay 的
+#      字段/YAML/负例自测，无 init、无硬编码镜像源/其它 registry 主机名、无凭据；Dockerfile
 #      运行时 apt 仅 ca-certificates/tini/util-linux、.dockerignore 保留公开构建输入并
 #      排除内部 .cargo/缓存；公开树（无 .cargo/内部文件）可构建（Dockerfile 不引用
 #      内部 .cargo/不复制本地 Cargo 源配置；COPY 源均为公开输入且未被忽略）。
@@ -48,8 +49,9 @@
 #   6. PUID/PGID：--user 0:0 + PUID=1234/PGID=1234 → /data/输出属主与进程 uid 1234；
 #      非法 PUID/PGID、只读 /data chown 失败非 0；非 root 设置 PUID/PGID 告警忽略。
 #   7. 只读根（--read-only --tmpfs /tmp）+ 卷：启动/登录/FFmpeg 配置/真实编码通过。
-#   8. compose 形状检查；检测到 compose 插件时运行 `<runtime> compose config` 并断言无
-#      init: true（插件不可用时明确 SKIP，不伪造通过）。
+#   8. compose 形状检查（compose.yaml 发布镜像版 + compose.build.yaml 源码构建 overlay 的
+#      字段/YAML/插值/负例自测）；检测到 compose 插件时运行 `<runtime> compose config`
+#      （base 与叠加 overlay）并断言镜像/build/stop_grace/restart 等（不可用时明确 SKIP）。
 #
 # 说明：本脚本不重复浏览器级 e2e/截图/人工验证；容器内浏览器 smoke 未包含
 # （需要宿主 Node/Playwright，CI container-smoke 不依赖 Node）。UI 的 FFmpeg 版本管理
@@ -106,7 +108,8 @@ USAGE = """\
 用法：scripts/verify-container.sh [IMAGE]
       scripts/verify-container.sh --self-test
   IMAGE                    待验证镜像（默认 ffmpegfreeui-rs-web:test；不 pull/push/tag）
-  --self-test              仅运行仓库静态断言与 SELinux 参数自测（不需要容器运行时/镜像/fixture）
+  --self-test              仅运行仓库静态断言、compose/overlay 自测与 SELinux 参数自测
+                           （不需要容器运行时/镜像/fixture）
   --help                   显示本帮助
 环境变量：
   CONTAINER_RUNTIME        docker 或 podman（默认自动探测）
@@ -637,14 +640,127 @@ def public_build_context_checks(c, dockerfile, dockerignore):
     c.check(not re.search(r"(?im)^\s*(?:COPY|ADD)\s+\.?/?\.cargo\b", dockerfile), "Dockerfile 无 COPY/ADD .cargo 指令")
 
 
+def compose_static_checks(compose, compose_build, version):
+    """compose.yaml（发布镜像版）+ compose.build.yaml（源码构建 overlay）静态断言。
+
+    返回 (ok, name, detail) 列表；check_repo_static 与 --self-test 负例共用同一套规则。
+    """
+    results = []
+
+    def add(cond, name, detail=""):
+        results.append((bool(cond), name, detail))
+
+    active = "\n".join(line for line in compose.splitlines() if not line.lstrip().startswith("#"))
+    active_build = "\n".join(line for line in compose_build.splitlines() if not line.lstrip().startswith("#"))
+    comments = "\n".join(line for line in compose.splitlines() if line.lstrip().startswith("#"))
+    expected_image = f"ghcr.io/nagatoasa/ffmpegfreeui-rs:{version}" if version else "ghcr.io/nagatoasa/ffmpegfreeui-rs:<version>"
+    compose_lines = compose.splitlines()
+    env_start = None
+    env_indent = 0
+    env_block_lines = []
+    for index, line in enumerate(compose_lines):
+        if re.match(r"^\s*environment:\s*$", line):
+            env_start = index
+            env_indent = len(line) - len(line.lstrip())
+            break
+    if env_start is not None:
+        for line in compose_lines[env_start + 1:]:
+            if not line.strip():
+                continue
+            if len(line) - len(line.lstrip()) <= env_indent:
+                break
+            env_block_lines.append(line)
+    env_text = "\n".join(env_block_lines)
+    puid_comments = re.findall(r'(?m)^\s*#\s*PUID:\s*"1000"\s*$', compose)
+    pgid_comments = re.findall(r'(?m)^\s*#\s*PGID:\s*"1000"\s*$', compose)
+
+    add(bool(version), "Cargo.toml 可读取 workspace 版本（compose image 版本断言依据）", version or "missing")
+    add(re.search(r"(?m)^name:\s*ffmpegfreeui-rs\s*$", active) is not None, "compose 顶层 name: ffmpegfreeui-rs")
+    add(
+        f"image: {expected_image}" in active,
+        f"compose 发布镜像 image 为 ghcr.io/nagatoasa/ffmpegfreeui-rs:<version>（{expected_image}）",
+    )
+    add(not re.search(r"(?m)^\s*build\s*:", active), "compose.yaml 发布镜像版无 build 键（源码构建用 compose.build.yaml overlay）")
+    add('user: "1000:1000"' in active, 'compose 默认非 root user: "1000:1000"')
+    add("127.0.0.1:8080:8080" in active, "compose 显式端口 127.0.0.1:8080:8080")
+    add('FFMPEGFREEUI_RS_WEB_PASSWORD: ""' in active, "compose 密码字面为空（无默认密码，必须由用户填写）")
+    add("FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS: /media" in active, "compose 媒体根字面为 /media")
+    add(
+        "- ./data:/data" in active
+        and "- ./media:/media" in active
+        and "- ./ffmpeg:/opt/ffmpeg:ro" in active,
+        "compose 卷 ./data:/data、./media:/media、./ffmpeg:/opt/ffmpeg:ro",
+    )
+    add("stop_grace_period: 20s" in active, "compose stop_grace_period: 20s")
+    add("restart: unless-stopped" in active, "compose restart: unless-stopped")
+    add(not re.search(r"(?m)^\s*init\s*:", compose), "compose.yaml 未设置 init 选项（tini 为唯一 init）")
+    add(
+        env_start is not None
+        and len(puid_comments) == 1
+        and len(pgid_comments) == 1
+        and re.search(r'(?m)^\s*#\s*PUID:\s*"1000"\s*$', env_text) is not None
+        and re.search(r'(?m)^\s*#\s*PGID:\s*"1000"\s*$', env_text) is not None,
+        "compose PUID/PGID 注释示例位于 environment 内（取消注释即生效，非 service 级无效键）",
+    )
+    add("id -u" in comments and "id -g" in comments, "compose 注释提醒先运行 id -u / id -g 获取宿主 UID/GID")
+    add('"<uid>:<gid>"' in comments, "compose 注释保留 <uid>:<gid> 说明")
+    add(not re.search(r"(?m)^\s*(PUID|PGID)\s*:", active), "compose 生效配置不含 PUID/PGID 键（仅在 root 启动时取消注释）")
+    add(
+        not re.search(r"\$\{[^}]*\}", compose) and "$PWD" not in compose,
+        "compose.yaml 不含 ${...} 环境变量插值或 $PWD",
+    )
+    add("$" not in active, "compose 生效配置不含 $ 环境变量引用（直接编辑 YAML）")
+    advanced_tokens = (
+        "gpus:", "devices:", "group_add:", "read_only:", "GPU", "NVIDIA",
+        "ALLOWED_ORIGINS", "COOKIE_SECURE", "PASSWORD_FILE", "secrets:",
+    )
+    advanced_hits = [token for token in advanced_tokens if token in compose]
+    add(
+        not advanced_hits,
+        "compose.yaml 不含 GPU/只读根/密码文件/反向代理等高级配置（已移入 docs）",
+        ", ".join(advanced_hits),
+    )
+    add("privileged" not in compose, "compose 不启用 privileged")
+    add("docker.sock" not in compose, "compose 不挂载 docker.sock")
+    add("pull" not in active and "push" not in active, "compose 不含 pull/push 指令")
+    add(
+        all(
+            token in comments
+            for token in ("image", "镜像源", "ports", "chmod +x", "data", "media", "ffmpeg", "compose.build.yaml", "docs/DOCKER.md")
+        ),
+        "compose 顶部注释包含版本/镜像源/端口/FFmpeg 准备/源码构建/高级配置指引",
+    )
+    add("web:" in active, "compose 定义 services.web 服务")
+
+    add(
+        "build:" in active_build and "context: ." in active_build and "dockerfile: Dockerfile" in active_build,
+        "compose.build.yaml 仅源码构建 overlay（build.context=. / dockerfile=Dockerfile）",
+    )
+    add("image: ffmpegfreeui-rs:local" in active_build, "compose.build.yaml 本地镜像名 ffmpegfreeui-rs:local")
+    add(
+        not re.search(r"\$\{[^}]*\}", compose_build) and "$PWD" not in compose_build,
+        "compose.build.yaml 不含 ${...} 环境变量插值或 $PWD",
+    )
+    add(
+        not re.search(r"(?m)^\s*(ports|environment|volumes|user|restart|stop_grace_period)\s*:", active_build),
+        "compose.build.yaml 仅覆盖构建与镜像名（不含端口/密码/卷/user/重启配置）",
+    )
+    add(
+        not any(token in compose_build for token in ("privileged", "docker.sock", "read_only:", "gpus:", "devices:", "secrets:")),
+        "compose.build.yaml 不含 privileged/docker.sock/GPU/只读根/secrets",
+    )
+    return results
+
+
 def check_repo_static(c):
     c.section("仓库静态断言（Dockerfile/.dockerignore/entrypoint/compose/脚本）")
-    for rel in ("Dockerfile", ".dockerignore", "docker/entrypoint.sh", "compose.yaml", "scripts/verify-container.sh"):
+    for rel in ("Dockerfile", ".dockerignore", "docker/entrypoint.sh", "compose.yaml", "compose.build.yaml", "scripts/verify-container.sh"):
         c.check(os.path.isfile(os.path.join(REPO, rel)), f"存在 {rel}")
     dockerfile = read_text("Dockerfile")
     dockerignore = read_text(".dockerignore")
     entrypoint = read_text("docker/entrypoint.sh")
     compose = read_text("compose.yaml")
+    compose_build = read_text("compose.build.yaml")
 
     # Dockerfile 静态断言
     c.check("rust-builder" in dockerfile and "AS runtime" in dockerfile, "Dockerfile 多阶段 rust-builder/runtime")
@@ -743,36 +859,18 @@ def check_repo_static(c):
     )
     public_build_context_checks(c, dockerfile, dockerignore)
 
-    # compose 静态/结构断言
-    c.check(not re.search(r"(?m)^\s*init\s*:", compose), "compose.yaml 未设置 init 选项（tini 为唯一 init）")
-    c.check("stop_grace_period: 20s" in compose, "compose stop_grace_period: 20s")
-    c.check("restart: unless-stopped" in compose, "compose restart: unless-stopped")
-    c.check('user: "${UID:-1000}:${GID:-1000}"' in compose, "compose 默认非 root user: ${UID}:${GID}（回退 1000）")
-    c.check("./data:/data" in compose, "compose 挂载 ./data:/data")
-    c.check(":/media" in compose, "compose 挂载媒体卷 /media")
-    c.check(":/opt/ffmpeg:ro" in compose, "compose 只读挂载 FFmpeg 到 /opt/ffmpeg")
-    c.check("PUID" in compose and "PGID" in compose, "compose 包含 PUID/PGID 映射与根启动说明")
-    c.check("read_only: true" in compose and "tmpfs:" in compose, "compose 注释包含只读根 read_only: true + tmpfs 示例")
+    # compose 静态/结构断言（发布镜像版 compose.yaml + 源码构建 overlay compose.build.yaml；
+    # 负例由 --self-test 的 compose_self_test 覆盖）
+    version = find_workspace_version()
+    expected_image = f"ghcr.io/nagatoasa/ffmpegfreeui-rs:{version}" if version else ""
+    for ok, name, detail in compose_static_checks(compose, compose_build, version):
+        c.check(ok, name, detail)
+    ignore_lines = parse_dockerignore_lines(dockerignore)
     c.check(
-        "devices:" in compose
-        and "/dev/dri:/dev/dri" in compose
-        and "group_add:" in compose
-        and "gpus: all" in compose,
-        "compose GPU 示例包含 devices/group_add/gpus",
+        not dockerignore_ignored(ignore_lines, "compose.yaml")
+        and not dockerignore_ignored(ignore_lines, "compose.build.yaml"),
+        "compose.yaml/compose.build.yaml 未被 .dockerignore 排除（公开部署文件）",
     )
-    c.check("/sys:/sys:ro" in compose and "/proc" in compose, "compose GPU 监控示例包含 /sys:/sys:ro 与 /proc 说明")
-    c.check(
-        "NVIDIA_DRIVER_CAPABILITIES" in compose and "compute,utility,video" in compose,
-        "compose NVIDIA 示例包含 NVIDIA_DRIVER_CAPABILITIES=compute,utility,video（compute CUDA + utility NVML + video 编码）",
-    )
-    c.check("ALLOWED_ORIGINS" in compose and "COOKIE_SECURE" in compose, "compose 注释包含反代 ALLOWED_ORIGINS/COOKIE_SECURE")
-    c.check("备份" in compose and "互斥" in compose and "升级" in compose, "compose 注释包含升级/备份/互斥说明")
-    c.check("FFMPEGFREEUI_RS_WEB_PASSWORD" in compose, "compose 通过 env/文件注入密码（无硬编码密码）")
-    c.check("FFMPEGFREEUI_RS_WEB_PASSWORD: ${FFMPEGFREEUI_RS_WEB_PASSWORD:-}" in compose, "compose 密码来自外部环境，不写死")
-    c.check("secrets:" in compose and "FFMPEGFREEUI_RS_WEB_PASSWORD_FILE" in compose, "compose 注释提供密码文件 secrets 变体")
-    c.check("privileged" not in compose, "compose 不启用 privileged")
-    c.check("docker.sock" not in compose, "compose 不挂载 docker.sock")
-    c.check("pull" not in re.sub(r"#.*", "", compose) and "push" not in re.sub(r"#.*", "", compose), "compose 不含 pull/push 指令")
 
     # 镜像源/凭据静态扫描：只允许 loopback 与 wasm-bindgen 官方发布包路径
     # （按路径识别，不在脚本内再写第三方主机名）。
@@ -781,9 +879,16 @@ def check_repo_static(c):
             return True
         return "wasm-bindgen/wasm-bindgen/releases/download/" in url
 
+    release_image_repo = "ghcr.io/nagatoasa/ffmpegfreeui-rs"
+    c.check(
+        compose.count(release_image_repo) == 1 and f"image: {release_image_repo}:" in compose,
+        "compose.yaml 仅 image 行引用发布镜像仓库（无额外 registry/镜像源引用）",
+        str(compose.count(release_image_repo)),
+    )
     for rel, text in (
         ("Dockerfile", dockerfile),
         ("compose.yaml", compose),
+        ("compose.build.yaml", compose_build),
         ("docker/entrypoint.sh", entrypoint),
         ("scripts/verify-container.sh", read_text("scripts/verify-container.sh")),
     ):
@@ -797,7 +902,15 @@ def check_repo_static(c):
             offending.append(url)
         c.check(not offending, f"{rel} 无硬编码镜像源/外部 URL（仅允许 wasm-bindgen 官方发布与回环）", ", ".join(offending))
         registry_host = re.search(r"(?i)\b(?:docker\.io|ghcr\.io|quay\.io|gcr\.io|registry\.k8s\.io)\b", text)
-        c.check(registry_host is None, f"{rel} 无硬编码 registry 主机名", registry_host.group(0) if registry_host else "")
+        if registry_host is not None and rel in ("compose.yaml", "scripts/verify-container.sh"):
+            # 仅允许本项目发布镜像仓库引用（compose image / 脚本中的期望值），其它 registry 仍失败。
+            residual = text.replace(release_image_repo, "")
+            registry_host = re.search(r"(?i)\b(?:docker\.io|ghcr\.io|quay\.io|gcr\.io|registry\.k8s\.io)\b", residual)
+        c.check(
+            registry_host is None,
+            f"{rel} 无硬编码镜像源/其它 registry 主机名（仅允许发布镜像 {release_image_repo} 引用）",
+            registry_host.group(0) if registry_host else "",
+        )
     verify_text = read_text("scripts/verify-container.sh")
     c.check(
         re.search(r"(?i)\b(?:docker|podman|buildah|skopeo)\s+login\b", verify_text) is None,
@@ -808,34 +921,67 @@ def check_repo_static(c):
         "verify-container.sh 不执行镜像 push/pull",
     )
 
-    # YAML 结构断言（PyYAML 可选）
+    # YAML 结构断言（PyYAML 可选；base 与 overlay 都解析）
     try:
         import yaml  # type: ignore
 
-        doc = yaml.safe_load(compose)
-        service = (doc or {}).get("services", {}).get("web", {})
-        c.check(isinstance(service, dict) and service.get("build", {}).get("context") == ".", "compose YAML 可解析且 web.build.context=.，image 为可覆盖占位")
-        c.check("init" not in service, "compose 解析结果中 web 服务无 init 键")
-        c.check(not service.get("privileged", False), "compose 解析结果中无 privileged")
+        base_doc = yaml.safe_load(compose) or {}
+        overlay_doc = yaml.safe_load(compose_build) or {}
+        base_services = base_doc.get("services") if isinstance(base_doc, dict) else {}
+        overlay_services = overlay_doc.get("services") if isinstance(overlay_doc, dict) else {}
+        base_service = (base_services or {}).get("web", {}) if isinstance(base_services, dict) else {}
+        overlay_service = (overlay_services or {}).get("web", {}) if isinstance(overlay_services, dict) else {}
         c.check(
-            any(str(item) == "./data:/data" for item in service.get("volumes", [])),
-            "compose 解析结果包含 ./data:/data",
+            isinstance(base_service, dict) and "build" not in base_service,
+            "compose.yaml YAML 解析：base 无 build 键",
         )
-        env = service.get("environment", {}) or {}
+        c.check(base_doc.get("name") == "ffmpegfreeui-rs", "compose.yaml YAML 解析：name=ffmpegfreeui-rs")
+        c.check(
+            base_service.get("image") == expected_image,
+            "compose.yaml YAML 解析：image 为 ghcr.io/nagatoasa/ffmpegfreeui-rs:<version>",
+            str(base_service.get("image")),
+        )
+        c.check(base_service.get("user") == "1000:1000", "compose.yaml YAML 解析：user=1000:1000")
+        c.check(
+            base_service.get("ports") == ["127.0.0.1:8080:8080"],
+            "compose.yaml YAML 解析：ports=[127.0.0.1:8080:8080]",
+            brief(base_service.get("ports")),
+        )
+        env = base_service.get("environment", {}) or {}
         if isinstance(env, list):
             env = dict(item.split("=", 1) for item in env if "=" in item)
-        c.check("FFMPEGFREEUI_RS_WEB_PASSWORD" in env, "compose 解析结果包含密码 env")
         c.check(
-            env.get("PUID") == "${PUID:-}" and env.get("PGID") == "${PGID:-}",
-            "compose 以空默认值映射 PUID/PGID（非 root 留空不告警；root 留空回退 1000）",
+            env == {"FFMPEGFREEUI_RS_WEB_PASSWORD": "", "FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS": "/media"},
+            "compose.yaml YAML 解析：仅空密码与 /media 两个 env（无 PUID/PGID/高级配置）",
+            brief(env),
         )
         c.check(
-            not any(key in service for key in ("devices", "gpus", "group_add", "read_only")),
-            "compose 默认不启用 GPU 透传或只读根（可选示例保持注释）",
+            base_service.get("volumes") == ["./data:/data", "./media:/media", "./ffmpeg:/opt/ffmpeg:ro"],
+            "compose.yaml YAML 解析：卷为 ./data、./media、./ffmpeg:ro",
+            brief(base_service.get("volumes")),
         )
         c.check(
-            "NVIDIA_DRIVER_CAPABILITIES" not in env,
-            "compose 默认不启用 NVIDIA_DRIVER_CAPABILITIES（示例保持注释）",
+            base_service.get("restart") == "unless-stopped" and base_service.get("stop_grace_period") == "20s",
+            "compose.yaml YAML 解析：restart/stop_grace_period 保留",
+        )
+        c.check(
+            not any(
+                key in base_service
+                for key in ("init", "privileged", "devices", "gpus", "group_add", "read_only", "secrets", "build")
+            ),
+            "compose.yaml YAML 解析：无 init/privileged/GPU/只读根/secrets/build",
+        )
+        c.check(
+            overlay_service.get("image") == "ffmpegfreeui-rs:local"
+            and overlay_service.get("build") == {"context": ".", "dockerfile": "Dockerfile"}
+            and set(overlay_service) == {"build", "image"},
+            "compose.build.yaml YAML 解析：仅 build(. / Dockerfile) + image=ffmpegfreeui-rs:local",
+            brief(overlay_service),
+        )
+        c.check(
+            set(overlay_doc) == {"services"},
+            "compose.build.yaml YAML 解析：仅 services overlay（无 name/其它顶层键）",
+            brief(list(overlay_doc)),
         )
     except ImportError:
         c.skip("compose YAML 结构解析（未安装 PyYAML）", "已用文本断言覆盖")
@@ -872,7 +1018,7 @@ def check_repo_static(c):
         and 'if mode == "off":' in verify_text,
         "off 模式保留 SELinux 标签约束（不追加 label=disable）",
     )
-    for rel in ("Dockerfile", "compose.yaml", "docker/entrypoint.sh"):
+    for rel in ("Dockerfile", "compose.yaml", "compose.build.yaml", "docker/entrypoint.sh"):
         production = read_text(rel)
         c.check(
             "label=disable" not in production
@@ -901,13 +1047,48 @@ def check_compose_cli(c, runtime):
     if version.returncode != 0:
         c.skip("compose config", "运行时未提供 compose 插件/提供方；已完成 YAML 与文本断言")
         return
-    result = run([runtime, "compose", "-f", os.path.join(REPO, "compose.yaml"), "config"], timeout=60, cwd=REPO)
-    if not c.check(result.returncode == 0, "compose config 退出 0", sanitize(result.stderr or result.stdout)):
+    expected_image = f"ghcr.io/nagatoasa/ffmpegfreeui-rs:{find_workspace_version()}"
+
+    def has_image(output, image):
+        return re.search(rf"(?m)^\s*image:\s*[\"']?{re.escape(image)}[\"']?\s*$", output) is not None
+
+    def has_build(output):
+        return re.search(r"(?m)^\s*build:\s*$", output) is not None
+
+    compose_file = os.path.join(REPO, "compose.yaml")
+    overlay_file = os.path.join(REPO, "compose.build.yaml")
+    base = run([runtime, "compose", "-f", compose_file, "config"], timeout=60, cwd=REPO)
+    if not c.check(base.returncode == 0, "compose config（base：compose.yaml）退出 0", sanitize(base.stderr or base.stdout)):
         return
-    output = result.stdout
-    c.check(not re.search(r"(?m)^\s*init:\s*true\s*$", output), "compose config 输出无 init: true")
-    c.check("stop_grace_period: 20s" in output, "compose config 输出保留 stop_grace_period: 20s")
-    c.check("restart: unless-stopped" in output, "compose config 输出保留 restart: unless-stopped")
+    overlay = run(
+        [runtime, "compose", "-f", compose_file, "-f", overlay_file, "config"],
+        timeout=60,
+        cwd=REPO,
+    )
+    if not c.check(
+        overlay.returncode == 0,
+        "compose config（compose.yaml + compose.build.yaml）退出 0",
+        sanitize(overlay.stderr or overlay.stdout),
+    ):
+        return
+    base_out = base.stdout
+    overlay_out = overlay.stdout
+    c.check(not re.search(r"(?m)^\s*init:\s*true\s*$", base_out), "compose config base 无 init: true")
+    c.check("stop_grace_period: 20s" in base_out, "compose config base 保留 stop_grace_period: 20s")
+    c.check("restart: unless-stopped" in base_out, "compose config base 保留 restart: unless-stopped")
+    c.check(has_image(base_out, expected_image), "compose config base image 为发布镜像版本", expected_image)
+    c.check(not has_build(base_out), "compose config base 无 build 键")
+    c.check(
+        re.search(r"(?m)^\s*dockerfile:\s*[\"']?(?:.*/)?Dockerfile[\"']?\s*$", overlay_out) is not None,
+        "compose config overlay 保留 dockerfile: Dockerfile",
+    )
+    c.check(has_image(overlay_out, "ffmpegfreeui-rs:local"), "compose config overlay image 为 ffmpegfreeui-rs:local")
+    c.check(has_build(overlay_out), "compose config overlay 包含 build 键")
+    c.check(not re.search(r"(?m)^\s*init:\s*true\s*$", overlay_out), "compose config overlay 无 init: true")
+    c.check(
+        "stop_grace_period: 20s" in overlay_out and "restart: unless-stopped" in overlay_out,
+        "compose config overlay 继承 stop_grace_period/restart",
+    )
 
 
 def resolve_fixture(c):
@@ -1760,9 +1941,9 @@ def selinux_self_test(c):
         c.check(
             inject_selinux_label(other, True) == other,
             f"非 run 子命令不注入 SELinux 参数（{label}）",
-        )
+    )
     production_clean = True
-    for rel in ("Dockerfile", "compose.yaml", "docker/entrypoint.sh"):
+    for rel in ("Dockerfile", "compose.yaml", "compose.build.yaml", "docker/entrypoint.sh"):
         text = read_text(rel)
         if "label=disable" in text or "--security-opt" in text or "VERIFY_CONTAINER_SELINUX" in text:
             production_clean = False
@@ -1772,8 +1953,96 @@ def selinux_self_test(c):
     )
 
 
+def compose_self_test(c):
+    """compose/overlay 静态断言正例/负例自测（无需容器运行时/镜像/fixture）。"""
+    c.section("compose/overlay 静态断言自测（正例/负例，无需容器运行时）")
+    compose = read_text("compose.yaml")
+    compose_build = read_text("compose.build.yaml")
+    version = find_workspace_version()
+    if not version:
+        c.fail("Cargo.toml 可读取 workspace 版本（compose 自测前置）")
+        return
+    results = compose_static_checks(compose, compose_build, version)
+    failed = [name for ok, name, _ in results if not ok]
+    c.check(not failed, "正例：当前 compose.yaml + compose.build.yaml 通过全部 compose 静态断言", ", ".join(failed))
+
+    def rejected(mutated_compose, mutated_build, needle, label):
+        mutated = compose_static_checks(mutated_compose, mutated_build, version)
+        hit = any((not ok) and needle in name for ok, name, _ in mutated)
+        c.check(hit, f"负例：{label} 被拒绝", needle)
+
+    expected_image = f"ghcr.io/nagatoasa/ffmpegfreeui-rs:{version}"
+    rejected(
+        compose.replace(f"image: {expected_image}", "image: example.invalid/other:latest"),
+        compose_build,
+        "image",
+        "compose image 非发布镜像/错误版本",
+    )
+    rejected(compose.replace('user: "1000:1000"', 'user: "0:0"'), compose_build, "user", "compose user 非默认 1000:1000")
+    rejected(
+        compose.replace('FFMPEGFREEUI_RS_WEB_PASSWORD: ""', 'FFMPEGFREEUI_RS_WEB_PASSWORD: "hardcoded-password"'),
+        compose_build,
+        "密码",
+        "compose 密码非空字面（硬编码密码）",
+    )
+    rejected(
+        compose.replace(
+            "FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS: /media",
+            "FFMPEGFREEUI_RS_WEB_MEDIA_ROOTS: ${MEDIA_DIR:-/media}",
+        ),
+        compose_build,
+        "插值",
+        "compose 使用 ${...} 环境变量插值",
+    )
+    rejected(
+        compose.replace("    restart: unless-stopped", "    restart: unless-stopped\n    build:\n      context: ."),
+        compose_build,
+        "build",
+        "compose 发布镜像版包含 build 键",
+    )
+    rejected(
+        compose.replace("    restart: unless-stopped", "    restart: unless-stopped\n    privileged: true"),
+        compose_build,
+        "privileged",
+        "compose 启用 privileged",
+    )
+    rejected(
+        compose.replace("    restart: unless-stopped", "    restart: unless-stopped\n    read_only: true"),
+        compose_build,
+        "高级配置",
+        "compose 包含只读根 read_only",
+    )
+    rejected(
+        compose.replace('      - "127.0.0.1:8080:8080"', '      - "0.0.0.0:8080:8080"'),
+        compose_build,
+        "端口",
+        "compose 端口非 127.0.0.1:8080:8080",
+    )
+    rejected(
+        compose.replace('      # PUID: "1000"\n', ""),
+        compose_build,
+        "PUID",
+        "compose 缺少 PUID 注释示例",
+    )
+    rejected(
+        compose.replace(
+            '      # PUID: "1000"\n      # PGID: "1000"\n',
+            '    # PUID: "1000"\n    # PGID: "1000"\n',
+        ),
+        compose_build,
+        "environment",
+        "compose PUID/PGID 注释位于 service 级（不在 environment 内）",
+    )
+    rejected(
+        compose,
+        compose_build.replace("context: .", "context: /tmp"),
+        "overlay",
+        "compose.build.yaml build context 非 .",
+    )
+
+
 def run_self_test():
-    """--self-test：仓库静态断言 + SELinux 参数自测，不接触容器运行时/镜像/fixture。"""
+    """--self-test：仓库静态断言 + compose/overlay 自测 + SELinux 参数自测，不接触容器运行时/镜像/fixture。"""
     if any(arg in ("-h", "--help") for arg in ARGS):
         print(USAGE)
         return 0
@@ -1784,6 +2053,7 @@ def run_self_test():
         return 2
     c = Checker()
     check_repo_static(c)
+    compose_self_test(c)
     selinux_self_test(c)
     print_summary(c)
     return 1 if c.failures else 0

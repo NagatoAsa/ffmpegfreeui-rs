@@ -1,12 +1,13 @@
 //! 设置、revision 与自恢复 API DTO（接口契约）。
 //!
-//! - 白名单固定为 [`SETTINGS_PATCH_WHITELIST`] 的 14 个 `section.field`；
+//! - 白名单固定为 [`SETTINGS_PATCH_WHITELIST`] 的 12 个 `section.field`；
 //! - `PATCH /settings` 请求体用 [`SettingsWrite`]（只允许 `queue`/`behavior` 两节的
 //!   白名单字段，未知字段与 `queue.self_recovery_enabled` 由 `deny_unknown_fields` 拒绝）；
 //! - 行为枚举在 PATCH 请求中用 **3FUI 数值**（`failed_output_delete` 0/1/2、
-//!   `system_state_while_running` 0/1/2、`reset_panel_on_return` 0/1、
-//!   `task_name_obfuscation` 0/1/2）；合法性与取值范围由
+//!   `system_state_while_running` 0/1/2、`task_name_obfuscation` 0/1/2）；合法性与取值范围由
 //!   `SettingsService::apply_patch` 校验（本文件只冻结 JSON 形状）；
+//! - Web 端没有「删除到回收站」：`failed_output_delete` 只写 1（彻底删除）/2（什么都不做），
+//!   旧客户端/旧配置的 0 按彻底删除显示/处理（请求里 0 等价于 1，响应/落盘不会出现回收站）；
 //! - `GET/PATCH /settings` 响应为 [`SettingsResponse`]（`settings` 保持 core `Settings`
 //!   既有 JSON：行为枚举在响应中按 core serde 为 snake_case 字符串）；
 //! - `/queue/recovery` 的响应/请求为 [`QueueRecoveryDto`] / [`QueueRecoveryUpdate`]。
@@ -19,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use ffmpegfreeui_rs_core::settings::Settings;
 
-/// `PATCH /settings` 白名单（14 个 `section.field`，顺序固定）。
-pub const SETTINGS_PATCH_WHITELIST: [&str; 14] = [
+/// `PATCH /settings` 白名单（12 个 `section.field`，顺序固定）。
+pub const SETTINGS_PATCH_WHITELIST: [&str; 12] = [
     "queue.concurrency",
     "queue.auto_start",
     "queue.refresh_interval_ms",
@@ -32,9 +33,7 @@ pub const SETTINGS_PATCH_WHITELIST: [&str; 14] = [
     "behavior.failed_output_delete",
     "behavior.play_finished_sound",
     "behavior.system_state_while_running",
-    "behavior.reset_panel_on_return",
     "behavior.task_name_obfuscation",
-    "behavior.open_standalone_panel_in_preset_manager",
 ];
 
 /// `PATCH /settings` 的可写队列字段（全部可选，缺省不改）。
@@ -71,7 +70,7 @@ pub struct QueueSettingsWrite {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BehaviorSettingsWrite {
-    /// 失败输出处理：0=回收站、1=永久删除、2=不处理。
+    /// 失败输出处理：1=彻底删除、2=什么都不做；Web 端 0（回收站）等价于 1。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_output_delete: Option<i32>,
     /// 完成提示音。
@@ -80,15 +79,9 @@ pub struct BehaviorSettingsWrite {
     /// 有任务时系统保持：0=阻止休眠、1=阻止显示器休眠、2=默认。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_state_while_running: Option<i32>,
-    /// 返回参数面板时重置：0=保持当前页、1=切到参数总览。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reset_panel_on_return: Option<i32>,
     /// 任务名称混淆：0=不混淆、1=喵化、2=华强买瓜宇宙。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_name_obfuscation: Option<i32>,
-    /// 独立参数面板打开时自动切到预设管理。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_standalone_panel_in_preset_manager: Option<bool>,
 }
 
 /// `PATCH /settings` 请求体（只允许 `queue`/`behavior` 两节的白名单字段）。

@@ -1,5 +1,5 @@
 //! Browser DOM adapter for the `BrowserOps` port (download / clipboard / dirty
-//! guard / file input) plus the shared DOM-player cleanup hook.
+//! guard / file input).
 //!
 //! The Web shell installs [`BrowserBrowserOps`] once at startup so `ui` pages
 //! can trigger browser-native downloads, copies, leave prompts and file inputs
@@ -317,32 +317,4 @@ pub fn install_browser_ops(web: Arc<WebState>) {
     // Re-installing is a no-op; keep the already installed adapter.
     let _ = install_browser_ops_port(ops);
     install_file_input_focus_hook();
-}
-
-/// Close the DOM player if an `HtmlPlayer` port is installed (route leave,
-/// logout/401 and page hide). Safe when the player is not yet implemented.
-pub fn close_player() {
-    if let Some(player) = ffmpegfreeui_rs_ui::remote::player::html_player() {
-        player.close();
-    }
-}
-
-static PAGEHIDE_HOOK: AtomicBool = AtomicBool::new(false);
-
-/// Install the `pagehide` listener that stops the DOM player when the browser
-/// refreshes/closes the tab (P42: refresh cleanup point).
-pub fn install_player_cleanup() {
-    if PAGEHIDE_HOOK.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let Some(window) = js::window() else {
-        return;
-    };
-    let closure = Closure::<dyn FnMut(Event)>::new(move |_event: Event| close_player());
-    if window
-        .add_event_listener_with_callback("pagehide", closure.as_ref().unchecked_ref())
-        .is_ok()
-    {
-        closure.forget();
-    }
 }

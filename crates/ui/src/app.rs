@@ -2424,6 +2424,7 @@ mod tests {
             gpu,
             gpus,
             gpu_engines: vec![Vec::new()],
+            cpu_topology: Default::default(),
         }
     }
 

@@ -232,6 +232,10 @@ fn real_tools_quality_metrics_execute_and_parse() {
         stats_dir: work.path().to_path_buf(),
         threads: Some(2),
         vmaf_cuda: false,
+        sampling: Default::default(),
+        trim: Default::default(),
+        seed: None,
+        unified: false,
     };
     let planned = plan_jobs(&job).expect("规划质量评测命令失败");
     assert_eq!(planned.len(), 4);
@@ -354,6 +358,10 @@ fn real_quality_job(
         stats_dir: stats_dir.to_path_buf(),
         threads: Some(2),
         vmaf_cuda: false,
+        sampling: Default::default(),
+        trim: Default::default(),
+        seed: None,
+        unified: false,
     }
 }
 

@@ -6,7 +6,6 @@ mod remote_ports {
     use ffmpegfreeui_rs_ui::remote::ffmpeg::ffmpeg_backend;
     use ffmpegfreeui_rs_ui::remote::files::file_source;
     use ffmpegfreeui_rs_ui::remote::monitor::monitor_backend;
-    use ffmpegfreeui_rs_ui::remote::player::html_player;
     use ffmpegfreeui_rs_ui::remote::presets::preset_backend;
     use ffmpegfreeui_rs_ui::remote::probe::probe_backend;
     use ffmpegfreeui_rs_ui::remote::settings::settings_backend;
@@ -20,7 +19,6 @@ mod remote_ports {
         assert!(probe_backend().is_none());
         assert!(monitor_backend().is_none());
         assert!(benchmark_backend().is_none());
-        assert!(html_player().is_none());
         assert!(browser_ops().is_none());
         assert!(
             !file_source().is_some_and(|source| source.is_remote()),

@@ -2,6 +2,31 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 一个物理核心分组（`cpu.topology.physical_cores[]`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorPhysicalCoreDto {
+    /// 显示顺序（0 起）。
+    #[serde(default)]
+    pub order: usize,
+    /// 属于同一物理核心的逻辑核心序号（升序）。
+    #[serde(default)]
+    pub logical_cores: Vec<usize>,
+}
+
+/// CPU 物理核心拓扑（`cpu.topology`）。
+///
+/// `detected == false` 表示无真实硬件拓扑：`physical_cores` 为每逻辑核心独立一组的
+/// 降级数据（或为空），客户端应降级为逻辑核心操作。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorCpuTopologyDto {
+    /// 物理核心分组（按显示顺序）。
+    #[serde(default)]
+    pub physical_cores: Vec<MonitorPhysicalCoreDto>,
+    /// 是否来自真实硬件拓扑。
+    #[serde(default)]
+    pub detected: bool,
+}
+
 /// CPU 采样（`cpu`）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MonitorCpuDto {
@@ -10,6 +35,15 @@ pub struct MonitorCpuDto {
     /// 每个逻辑核心的占用百分比（0..=100）。
     #[serde(default)]
     pub cores: Vec<f64>,
+    /// 物理核心拓扑（无拓扑时降级为逻辑核心独立组）。
+    #[serde(default)]
+    pub topology: MonitorCpuTopologyDto,
+    /// 当前处理器亲和性（`queue.processor_affinity` 原始字符串；空 = 不限制）。
+    ///
+    /// Web 路由从当前设置读取并填入；`MonitorSource` 默认留空。UI 的权威来源仍是
+    /// 设置接口的 `queue.processor_affinity`，该字段供 API 客户端/诊断使用。
+    #[serde(default)]
+    pub processor_affinity: String,
 }
 
 /// 内存采样（`memory`）。

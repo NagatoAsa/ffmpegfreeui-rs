@@ -57,10 +57,11 @@ use ffmpegfreeui_rs_ui_web::core::tools::{
     VmafModelCheckEnvelope, api_error_message, bitrate_body, cancel_run_request,
     cancel_vmaf_model_check_request, capabilities_request, concat_body, extract_body,
     extract_request_from_commands, is_queue_tool, map_cancel_response, mux_body,
-    parse_capabilities, parse_plan, parse_probe_response, parse_quality_notice, parse_run_response,
-    parse_run_status, parse_version_numbers, parse_vmaf_model_check_envelope, plan_gate,
-    plan_request, probe_request, quality_body, quality_cell_plans, run_request, run_status_request,
-    start_vmaf_model_check_request, stream_selector_data, vmaf_model_check_request, whisper_body,
+    parse_capabilities, parse_plan, parse_probe_response, parse_quality_notice,
+    parse_quality_result_notice, parse_run_response, parse_run_status, parse_version_numbers,
+    parse_vmaf_model_check_envelope, plan_gate, plan_request, probe_request, quality_body,
+    quality_cell_plans, run_request, run_status_request, start_vmaf_model_check_request,
+    stream_selector_data, vmaf_model_check_request, whisper_body,
 };
 use serde_json::Value;
 use serde_json::json;
@@ -113,6 +114,10 @@ fn quality_job() -> QualityJob {
         stats_dir: PathBuf::from("/server/tmp"),
         threads: Some(4),
         vmaf_cuda: true,
+        sampling: Default::default(),
+        trim: Default::default(),
+        seed: None,
+        unified: false,
     }
 }
 
@@ -245,6 +250,36 @@ fn tool_request_dto_maps_core_fields() {
     assert_eq!(quality["duration"], json!(10.0));
     assert_eq!(quality["threads"], json!(4));
     assert_eq!(quality["vmaf_cuda"], json!(true));
+    // 自适应抽样默认阈值（PSNR 0.1 / SSIM 0.001 / VMAF 0.1 / XPSNR 0.1），trim/outliers 默认关闭。
+    assert_eq!(quality["sampling"], json!(true));
+    assert_eq!(
+        quality["thresholds"],
+        json!({"psnr": 0.1, "ssim": 0.001, "vmaf": 0.1, "xpsnr": 0.1})
+    );
+    assert_eq!(quality["trim"], json!(false));
+    assert_eq!(quality["outliers"], json!(false));
+    assert!(quality.get("head").is_none());
+    assert!(quality.get("tail").is_none());
+    // 关闭抽样时请求 `sampling=false`，阈值保留原值由服务端忽略。
+    let mut full_job = quality_job();
+    full_job.sampling = ffmpegfreeui_rs_core::tools::quality::QualitySampling::full();
+    let full_quality = quality_body(&full_job);
+    assert_eq!(full_quality["sampling"], json!(false));
+    // 掐头去尾/去极值/种子透传。
+    let mut trim_job = quality_job();
+    trim_job.trim = ffmpegfreeui_rs_core::tools::quality::QualityTrim {
+        edges: true,
+        head_seconds: Some(1.25),
+        tail_seconds: Some(300.0),
+        outliers: true,
+    };
+    trim_job.seed = Some(42);
+    let trim_quality = quality_body(&trim_job);
+    assert_eq!(trim_quality["trim"], json!(true));
+    assert_eq!(trim_quality["outliers"], json!(true));
+    assert_eq!(trim_quality["head"], json!(1.25));
+    assert_eq!(trim_quality["tail"], json!(300.0));
+    assert_eq!(trim_quality["seed"], json!(42));
 
     // quality: local model path + no optional duration/threads when absent
     let mut local_job = quality_job();
@@ -863,6 +898,7 @@ fn quality_run_metrics_and_errors_map() {
                     summary: Some(summary),
                     frames: Vec::new(),
                     model_note: None,
+                    ..Default::default()
                 },
             );
         }
@@ -882,6 +918,26 @@ fn quality_run_metrics_and_errors_map() {
                     metric,
                     &QualityResult {
                         summary: Some(summary),
+                        frames: Vec::new(),
+                        model_note: None,
+                        ..Default::default()
+                    },
+                );
+            }
+            QualityAction::FinishMetricDetailed { notice } => {
+                state.finish_metric(
+                    &notice.candidate,
+                    notice.metric,
+                    &QualityResult {
+                        summary: Some(notice.summary),
+                        error: notice.error,
+                        sampled: notice.sampled,
+                        processed_frames: notice.processed_frames,
+                        total_frames: notice.total_frames,
+                        frame_step: notice.frame_step,
+                        first_frame: notice.first_frame,
+                        start_seconds: notice.start_seconds,
+                        actual_model: notice.actual_model,
                         frames: Vec::new(),
                         model_note: None,
                     },
@@ -1734,4 +1790,58 @@ fn plan_blocks_errors_and_reports_warnings() {
         "输出目录不存在"
     );
     assert!(api_error_message(503, "upstream down").contains("503"));
+}
+
+#[test]
+fn structured_quality_notice_maps_2se_and_sampling_fields() {
+    let text = r#"质量评测结果（SSIM，候选 /media/cand.mp4）：{"metric":"ssim","candidate":"/media/cand.mp4","summary":0.951,"error":0.0008,"sampled":true,"processed_frames":600,"total_frames":900,"frame_step":1,"first_frame":25,"start_seconds":1.0,"actual_model":"vmaf_v1.0.16_3d0h"}"#;
+    let notice = parse_quality_result_notice(text).expect("结构化通知可解析");
+    assert_eq!(notice.metric, QualityMetric::Ssim);
+    assert_eq!(notice.candidate, "/media/cand.mp4");
+    assert_eq!(notice.summary, 0.951);
+    assert_eq!(notice.error, Some(0.0008));
+    assert!(notice.sampled);
+    assert_eq!(notice.processed_frames, 600);
+    assert_eq!(notice.total_frames, 900);
+    assert_eq!(notice.frame_step, 1);
+    assert_eq!(notice.first_frame, 25);
+    assert_eq!(notice.start_seconds, 1.0);
+    assert_eq!(notice.actual_model.as_deref(), Some("vmaf_v1.0.16_3d0h"));
+    assert!(
+        parse_quality_notice(text).is_none(),
+        "结构化通知不应被旧的纯数值解析器误读"
+    );
+    let mut tracker = QualityTracker::new(quality_cell_plans(&quality_commands()));
+    let action = tracker.on_notice(text).expect("结构化通知应映射为结果动作");
+    match action {
+        QualityAction::FinishMetricDetailed { notice: parsed } => {
+            assert_eq!(parsed.metric, QualityMetric::Ssim);
+            assert_eq!(parsed.error, Some(0.0008));
+            assert_eq!(parsed.processed_frames, 600);
+            assert_eq!(parsed.total_frames, 900);
+        }
+        other => panic!("结构化通知应产生 FinishMetricDetailed：{other:?}"),
+    }
+    // 旧通知同帧不重复映射（后到的纯数值通知忽略）。
+    assert!(
+        tracker
+            .on_notice("质量评测完成（SSIM，候选 /media/cand.mp4）：0.9500")
+            .is_none()
+    );
+    // +∞ 成绩（完全相同的画面）以字符串传递，解析后仍为无穷大估计值。
+    let infinite = r#"质量评测结果（PSNR，候选 /media/cand.mp4）：{"metric":"psnr","candidate":"/media/cand.mp4","summary":"Infinity","error":null,"sampled":false,"processed_frames":750,"total_frames":750,"frame_step":1,"first_frame":0,"start_seconds":0.0,"actual_model":null}"#;
+    let notice = parse_quality_result_notice(infinite).expect("无穷成绩结构化通知可解析");
+    assert_eq!(notice.summary, f64::INFINITY);
+    assert_eq!(notice.processed_frames, 750);
+    assert!(!notice.sampled);
+    // 旧纯数值通知仍按旧动作映射。
+    let mut legacy = QualityTracker::new(quality_cell_plans(&quality_commands()));
+    assert_eq!(
+        legacy.on_notice("质量评测完成（PSNR，候选 /media/cand.mp4）：41.0000"),
+        Some(QualityAction::FinishMetric {
+            path: "/media/cand.mp4".to_owned(),
+            metric: QualityMetric::Psnr,
+            summary: 41.0,
+        })
+    );
 }

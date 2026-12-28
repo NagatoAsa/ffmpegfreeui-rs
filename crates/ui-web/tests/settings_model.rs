@@ -19,7 +19,10 @@
 //! - local UI prefs round-trip through `UiSettings` JSON without secrets
 //!   (`local_ui_prefs_roundtrip_without_secrets`);
 //! - desktop-only behavior fields are never submitted
-//!   (`desktop_only_behavior_fields_not_submitted`).
+//!   (`desktop_only_behavior_fields_not_submitted`);
+//! - Web treats legacy `failed_output_delete = recycle_bin` as permanently
+//!   (display/handle/save) and never submits 0
+//!   (`web_treats_recycle_bin_as_permanently_and_never_submits_zero`).
 
 use ffmpegfreeui_rs_core::settings::{
     FailedOutputDelete, Settings, TaskNameObfuscation, ThemeMode,
@@ -48,7 +51,8 @@ fn baseline_settings() -> Settings {
     settings.queue.log_performance = false;
     settings.queue.processor_affinity = "0,2".to_owned();
     settings.queue.self_recovery_enabled = true;
-    settings.behavior.failed_output_delete = FailedOutputDelete::RecycleBin;
+    // Web 端加载后的生效基线：没有回收站，已归一为彻底删除。
+    settings.behavior.failed_output_delete = FailedOutputDelete::Permanently;
     settings.behavior.play_finished_sound = true;
     settings.behavior.task_name_obfuscation = TaskNameObfuscation::None;
     settings.ui.theme = ThemeMode::Light;
@@ -124,6 +128,113 @@ fn initial_load_sets_baseline_and_revision() {
 }
 
 #[test]
+fn web_treats_recycle_bin_as_permanently_and_never_submits_zero() {
+    // 旧服务器/旧配置可能返回 recycle_bin 与已移除的死设置键。
+    let server = json!({
+        "settings": {
+            "version": 2,
+            "behavior": {
+                "failed_output_delete": "recycle_bin",
+                "play_finished_sound": false,
+                "system_state_while_running": "prevent_display_sleep",
+                "reset_panel_on_return": "overview",
+                "task_name_obfuscation": "neko",
+                "open_standalone_panel_in_preset_manager": true
+            },
+            "queue": {"concurrency": 2}
+        },
+        "revision": revision('a'),
+    })
+    .to_string();
+    let snapshot = parse_settings_response(&server).expect("解析旧设置响应");
+    assert_eq!(
+        snapshot.settings.behavior.failed_output_delete,
+        FailedOutputDelete::Permanently
+    );
+    assert!(
+        !snapshot.settings.behavior.play_finished_sound,
+        "其它行为字段不得回退默认"
+    );
+    assert_eq!(
+        snapshot.settings.behavior.task_name_obfuscation,
+        TaskNameObfuscation::Neko
+    );
+    assert_eq!(snapshot.settings.queue.concurrency, 2);
+    let serialized = serde_json::to_string(&snapshot.settings).expect("序列化");
+    assert!(!serialized.contains("reset_panel_on_return"));
+    assert!(!serialized.contains("open_standalone_panel_in_preset_manager"));
+
+    let mut cache = SettingsCache::new();
+    let event = cache.apply_loaded(snapshot);
+    let SettingsEvent::Loaded {
+        settings: loaded,
+        revision: loaded_revision,
+    } = &event
+    else {
+        panic!("expected Loaded");
+    };
+    assert_eq!(
+        loaded.behavior.failed_output_delete,
+        FailedOutputDelete::Permanently
+    );
+    assert_eq!(loaded_revision, &revision('a'));
+
+    // 旧配置按彻底删除显示/处理：不因“归一”而发出 0 或多余的 PATCH。
+    let raw_legacy = Settings::from_json(
+        r#"{"behavior":{"failed_output_delete":"recycle_bin","play_finished_sound":false,"task_name_obfuscation":"neko"},"queue":{"concurrency":2}}"#,
+    )
+    .expect("解析旧设置");
+    assert_eq!(
+        diff_patch(&raw_legacy, &raw_legacy),
+        None,
+        "旧值自身不应触发 PATCH"
+    );
+    let mut as_permanently = raw_legacy.clone();
+    as_permanently.behavior.failed_output_delete = FailedOutputDelete::Permanently;
+    assert_eq!(
+        diff_patch(&raw_legacy, &as_permanently),
+        None,
+        "回收站按彻底删除处理，不应产生 1 的差异"
+    );
+    let mut as_do_nothing = raw_legacy.clone();
+    as_do_nothing.behavior.failed_output_delete = FailedOutputDelete::DoNothing;
+    let body = diff_patch(&raw_legacy, &as_do_nothing).expect("选择什么都不做应提交");
+    assert_eq!(body, json!({"behavior": {"failed_output_delete": 2}}));
+
+    // 页面若把旧值（recycle_bin）作为本地状态保存：对已归一基线不发 PATCH；选 2 只发 2。
+    assert_eq!(cache.patch_plan(&raw_legacy), PatchPlan::NoChanges);
+    let body = request_body(&cache.patch_plan(&as_do_nothing));
+    assert_eq!(body, json!({"behavior": {"failed_output_delete": 2}}));
+    assert!(!body.to_string().contains("\"failed_output_delete\":0"));
+
+    // 服务器保存响应里的旧值同样按 Web 生效值归一，作为新基线。
+    let saved = parse_settings_response(
+        &json!({
+            "settings": raw_legacy,
+            "revision": revision('b'),
+        })
+        .to_string(),
+    )
+    .expect("解析保存响应");
+    let event = cache.apply_saved(saved);
+    let SettingsEvent::Saved {
+        settings: saved_settings,
+        ..
+    } = &event
+    else {
+        panic!("expected Saved");
+    };
+    assert_eq!(
+        saved_settings.behavior.failed_output_delete,
+        FailedOutputDelete::Permanently
+    );
+    let mut concurrency_only = raw_legacy.clone();
+    concurrency_only.queue.concurrency = 7;
+    let body = request_body(&cache.patch_plan(&concurrency_only));
+    assert_eq!(body, json!({"queue": {"concurrency": 7}}));
+}
+
+#[test]
 fn patch_only_changed_whitelisted_queue_and_behavior_fields() {
     let settings = baseline_settings();
     let rev = revision('a');
@@ -136,14 +247,11 @@ fn patch_only_changed_whitelisted_queue_and_behavior_fields() {
     // change locally and must never appear in the PATCH body.
     let mut next = settings.clone();
     all_queue_changed(&mut next);
-    next.behavior.failed_output_delete = FailedOutputDelete::Permanently;
+    next.behavior.failed_output_delete = FailedOutputDelete::DoNothing;
     next.behavior.task_name_obfuscation = TaskNameObfuscation::Neko;
     next.behavior.play_finished_sound = false;
     next.behavior.system_state_while_running =
         ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::PreventDisplaySleep;
-    next.behavior.reset_panel_on_return =
-        ffmpegfreeui_rs_core::settings::PanelResetOnReturn::Overview;
-    next.behavior.open_standalone_panel_in_preset_manager = true;
     next.queue.self_recovery_enabled = false;
     next.ui.theme = ThemeMode::Dark;
     next.ui.scale = 2.0;
@@ -187,7 +295,7 @@ fn patch_only_changed_whitelisted_queue_and_behavior_fields() {
     );
     assert_eq!(
         behavior["failed_output_delete"],
-        json!(1),
+        json!(2),
         "3FUI numeric enum"
     );
     assert_eq!(
@@ -657,12 +765,7 @@ fn desktop_only_behavior_fields_not_submitted() {
     load(&mut cache, &settings, &rev);
     assert_eq!(
         DESKTOP_ONLY_BEHAVIOR_FIELDS,
-        [
-            "play_finished_sound",
-            "system_state_while_running",
-            "reset_panel_on_return",
-            "open_standalone_panel_in_preset_manager",
-        ]
+        ["play_finished_sound", "system_state_while_running"]
     );
 
     // Changing only desktop-only behavior fields must not send a request.
@@ -670,18 +773,13 @@ fn desktop_only_behavior_fields_not_submitted() {
     desktop_only.behavior.play_finished_sound = false;
     desktop_only.behavior.system_state_while_running =
         ffmpegfreeui_rs_core::settings::SystemStateWhileRunning::Default;
-    desktop_only.behavior.reset_panel_on_return =
-        ffmpegfreeui_rs_core::settings::PanelResetOnReturn::Overview;
-    desktop_only
-        .behavior
-        .open_standalone_panel_in_preset_manager = true;
     assert_eq!(cache.patch_plan(&desktop_only), PatchPlan::NoChanges);
     assert_eq!(diff_patch(&settings, &desktop_only), None);
 
     // Even alongside a real Web-effective change, desktop-only fields are
     // omitted from the body.
     let mut mixed = desktop_only.clone();
-    mixed.behavior.failed_output_delete = FailedOutputDelete::Permanently;
+    mixed.behavior.failed_output_delete = FailedOutputDelete::DoNothing;
     mixed.queue.concurrency = 6;
     let body = request_body(&cache.patch_plan(&mixed));
     for field in DESKTOP_ONLY_BEHAVIOR_FIELDS {
@@ -694,7 +792,7 @@ fn desktop_only_behavior_fields_not_submitted() {
         body,
         json!({
             "queue": { "concurrency": 6 },
-            "behavior": { "failed_output_delete": 1 }
+            "behavior": { "failed_output_delete": 2 }
         })
     );
 }

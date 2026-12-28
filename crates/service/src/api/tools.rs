@@ -310,14 +310,52 @@ pub struct QualityCandidateRequest {
     pub media: Option<MediaInfo>,
 }
 
+/// 缺省抽样指标：SSIM / VMAF / XPSNR（PSNR 默认关闭，与桌面页默认一致）。
 fn default_quality_metrics() -> Vec<QualityMetricDto> {
-    QualityMetricDto::ALL.to_vec()
+    vec![
+        QualityMetricDto::Ssim,
+        QualityMetricDto::Vmaf,
+        QualityMetricDto::Xpsnr,
+    ]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 各指标独立的 2SE 上限（`0` 表示该项逐帧全量；缺省与桌面页一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QualityThresholdsDto {
+    /// PSNR 2SE 上限（缺省 0.1）。
+    pub psnr: f64,
+    /// SSIM 2SE 上限（缺省 0.001）。
+    pub ssim: f64,
+    /// VMAF 2SE 上限（缺省 0.1）。
+    pub vmaf: f64,
+    /// XPSNR 2SE 上限（缺省 0.1）。
+    pub xpsnr: f64,
+}
+
+impl Default for QualityThresholdsDto {
+    fn default() -> Self {
+        Self {
+            psnr: 0.1,
+            ssim: 0.001,
+            vmaf: 0.1,
+            xpsnr: 0.1,
+        }
+    }
 }
 
 /// 质量评测请求（镜像 core `QualityJob` 的可输入字段）。
 ///
-/// 缺省 = 桌面工具页默认：四项指标全选、SubSample=1、Pooling=mean、start=0、
-/// 模型 AUTO（`model: None`）、不使用 CUDA。`stats_dir` 由服务端临时目录生成，不在请求中。
+/// 缺省 = 桌面工具页默认（与上游统一）：自适应抽样开启、抽样指标 SSIM / VMAF / XPSNR、
+/// PSNR 关闭；各指标 2SE 上限 PSNR 0.1 / SSIM 0.001 / VMAF 0.1 / XPSNR 0.1；
+/// SubSample=1、Pooling=mean、start=0、模型 AUTO（`model: None`）、不使用 CUDA、
+/// 长片掐头去尾与去极值关闭。`sampling: false`（或某指标阈值填 0）回退逐帧全量。
+/// VMAF 处于抽样时 Pooling 固定 mean、SubSample 固定 1。
+/// `stats_dir` 由服务端临时目录生成，不在请求中。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QualityRequest {
     /// 参考视频路径。
@@ -353,6 +391,27 @@ pub struct QualityRequest {
     /// 是否使用 `libvmaf_cuda`（缺省 false）。
     #[serde(default)]
     pub vmaf_cuda: bool,
+    /// 是否启用自适应分层抽样 + 2SE（缺省 true；false = 所选指标全部逐帧全量）。
+    #[serde(default = "default_true")]
+    pub sampling: bool,
+    /// 各指标独立的 2SE 上限（`0` = 该项逐帧全量；缺省见 [`QualityThresholdsDto`]）。
+    #[serde(default)]
+    pub thresholds: QualityThresholdsDto,
+    /// 长片掐头去尾（原视频 ≥ 30 分钟才生效；缺省 false）。
+    #[serde(default)]
+    pub trim: bool,
+    /// 手动片头时间（秒；优先于自动切点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<f64>,
+    /// 手动片尾时间（秒；优先于自动切点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<f64>,
+    /// 剔除最高、最低各 5% 的帧权重（原视频 ≥ 10 分钟且非图片才生效；只影响统计；缺省 false）。
+    #[serde(default)]
+    pub outliers: bool,
+    /// 随机种子（`None` = 运行时随机；显式用于复现/测试）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 fn default_subsample() -> u32 {
@@ -373,6 +432,13 @@ impl Default for QualityRequest {
             duration: None,
             threads: None,
             vmaf_cuda: false,
+            sampling: true,
+            thresholds: QualityThresholdsDto::default(),
+            trim: false,
+            head: None,
+            tail: None,
+            outliers: false,
+            seed: None,
         }
     }
 }
@@ -555,6 +621,10 @@ impl Default for WhisperRequest {
 // ---------------------------------------------------------------------------
 
 /// 六工具统一请求（以 `tool` 标签区分；供 `ToolService::plan(tool, request)` 使用）。
+///
+/// 质量评测请求携带抽样阈值/长片选项后略大于其它变体；保持与公开 JSON schema 一致的
+/// 非装箱结构（API 兼容优先），因此显式允许该枚举的尺寸差。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
 pub enum ToolRequestDto {

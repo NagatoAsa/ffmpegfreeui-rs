@@ -1524,8 +1524,8 @@ fn remove_selected(state: &mut AppState) {
 ///   发送预设名（服务端按内置 → 用户 → 社区解析并只读加载），仍随请求附带当前
 ///   `preset_json` 作为 UI 契约字段，但适配层只发送 `preset`；
 /// - 未保存修改或新建/未命名：只发送当前参数面板的 `preset_json`（仅内存，不写盘）；
-/// - 不创建目录/不写预设；准备页无「允许自动开始」控件，Web 入队默认不自动开始
-///   （`allow_auto_start: false`，与原版准备页无额外设置的结构一致；服务端字段/队列逻辑不变）。
+/// - 不创建目录/不写预设；准备页无「允许自动开始」控件，批次请求默认 `allow_auto_start: true`，
+///   由队列引擎按全局设置 `queue.auto_start` 决定是否自动开始（关闭时不自动开始；与原生桥一致）。
 pub fn build_prepare_batch_request(
     state: &AppState,
     paths: Vec<String>,
@@ -1545,8 +1545,7 @@ pub fn build_prepare_batch_request(
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
     };
-    let request = QueueBatchAddRequest::new(paths, preset_json, QueueBatchOrigin::Prepare, true)
-        .with_allow_auto_start(false);
+    let request = QueueBatchAddRequest::new(paths, preset_json, QueueBatchOrigin::Prepare, true);
     Ok(match saved_name {
         Some(name) => request.with_preset_name(name),
         None => request,
@@ -3526,8 +3525,8 @@ mod tests {
         assert_eq!(request.origin, QueueBatchOrigin::Prepare);
         assert!(request.check_missing);
         assert!(
-            !request.allow_auto_start,
-            "准备页无自动开始控件：默认不自动开始"
+            request.allow_auto_start,
+            "准备页入队应允许自动开始（由全局 queue.auto_start 开关决定是否真正自动开始）"
         );
         let parsed: PresetV6 =
             serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
@@ -3555,7 +3554,7 @@ mod tests {
             request.preset_name, None,
             "未保存修改不得用旧预设名覆盖当前编辑"
         );
-        assert!(!request.allow_auto_start);
+        assert!(request.allow_auto_start);
         let parsed: PresetV6 =
             serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
         assert_eq!(parsed, state.preset);
@@ -3572,7 +3571,7 @@ mod tests {
             .expect("新建预设应可入队");
         let request = bridge.requests().remove(0);
         assert_eq!(request.preset_name, None);
-        assert!(!request.allow_auto_start);
+        assert!(request.allow_auto_start);
         let parsed: PresetV6 =
             serde_json::from_str(&request.preset_json).expect("预设 JSON 可解析");
         assert_eq!(parsed, state.preset);

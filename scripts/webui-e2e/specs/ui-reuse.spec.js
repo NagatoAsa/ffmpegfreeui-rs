@@ -20,7 +20,6 @@ const SCREENSHOT_CASES = [
   { name: 'start', route: 'start', native: 'page-start.png' },
   { name: 'queue', route: 'queue', native: 'page-queue.png', anchor: 'queue.menu' },
   { name: 'probe', route: 'probe', native: 'page-probe.png', anchor: 'probe.open' },
-  { name: 'player', route: 'player', native: 'page-player.png', anchor: 'player.open' },
   { name: 'monitor', route: 'monitor', native: 'page-monitor.png', anchor: 'monitor.pause' },
   { name: 'tools-quality', route: 'tools/quality', native: 'tools-quality.png', anchor: 'tools.quality.start' },
   { name: 'tools-concat', route: 'tools/concat', native: 'tools-concat.png', anchor: 'tools.concat.add_files' },
@@ -160,15 +159,8 @@ module.exports = {
       );
 
       const read = (relative) => fs.readFileSync(path.join(repoRoot, relative), 'utf8');
-      const playerWeb = read('crates/ui/src/pages/player_web.rs');
       const probePage = read('crates/ui/src/pages/probe_page.rs');
       const outputArea = read('crates/ui/src/components/output_area.rs');
-      check(
-        'player Web page reuses the native player shared tokens instead of parallel controls',
-        playerWeb.includes('super::player_shared') && playerWeb.includes('OPEN_BUTTON_TEXT')
-          && playerWeb.includes('EMPTY_HINT') && !playerWeb.includes('WEB_NOTICE'),
-        JSON.stringify({ player_web_len: playerWeb.length }),
-      );
       check(
         'probe raw page reuses the shared output area and native ffprobe wording constants',
         probePage.includes('components::output_area')

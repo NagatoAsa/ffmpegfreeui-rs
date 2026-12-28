@@ -10,7 +10,6 @@ mod remote_ports {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use egui::Rect;
     use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
     use ffmpegfreeui_rs_core::preset::PresetV6;
     use ffmpegfreeui_rs_core::probe::MediaInfo;
@@ -32,9 +31,6 @@ mod remote_ports {
     };
     use ffmpegfreeui_rs_ui::remote::monitor::{
         MonitorBackend, install_monitor_backend, monitor_backend,
-    };
-    use ffmpegfreeui_rs_ui::remote::player::{
-        HtmlPlayer, PlayerState, PlayerStatusView, html_player, install_html_player,
     };
     use ffmpegfreeui_rs_ui::remote::presets::{
         PresetBackend, PresetBackendEvent, install_preset_backend, preset_backend,
@@ -284,34 +280,6 @@ mod remote_ports {
     }
 
     #[derive(Debug, Default)]
-    struct FakeHtmlPlayer {
-        state: PlayerState,
-    }
-
-    impl HtmlPlayer for FakeHtmlPlayer {
-        fn open(&self, _path: &Path) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn close(&self) {}
-
-        fn set_rect(&self, _rect: Rect, _ppp: f32) {}
-
-        fn status(&self) -> PlayerStatusView {
-            PlayerStatusView {
-                state: self.state.clone(),
-                ..PlayerStatusView::default()
-            }
-        }
-
-        fn seek(&self, _position: f64) {}
-
-        fn play(&self) {}
-
-        fn pause(&self) {}
-    }
-
-    #[derive(Debug, Default)]
     struct FakeBrowserOps {
         copy_result: bool,
     }
@@ -471,18 +439,6 @@ mod remote_ports {
         );
 
         let installed = assert_install_once(
-            install_html_player,
-            html_player,
-            Arc::new(FakeHtmlPlayer {
-                state: PlayerState::Ready,
-            }),
-            Arc::new(FakeHtmlPlayer {
-                state: PlayerState::Closed,
-            }),
-        );
-        assert_eq!(installed.status().state, PlayerState::Ready);
-
-        let installed = assert_install_once(
             install_browser_ops,
             browser_ops,
             Arc::new(FakeBrowserOps { copy_result: true }),
@@ -561,11 +517,6 @@ mod remote_ports {
 
     #[test]
     fn port_data_defaults_are_stable() {
-        let view = PlayerStatusView::default();
-        assert_eq!(view.state, PlayerState::Closed);
-        assert_eq!(view.duration, None);
-        assert_eq!(view.position, None);
-
         let progress = BenchmarkProgress::default();
         assert_eq!(progress.seconds, 0.0);
         assert!(!progress.first_frame_seen);

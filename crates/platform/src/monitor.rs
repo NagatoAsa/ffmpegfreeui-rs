@@ -213,6 +213,347 @@ pub fn detect_cpu_groups() -> Vec<CpuGroup> {
 }
 
 // ---------------------------------------------------------------------------
+// CPU 物理核心拓扑（SMT 兄弟线程分组）
+// ---------------------------------------------------------------------------
+
+/// Linux cpulist 允许的最大逻辑核心序号（防止异常输入展开超大范围）。
+const CPU_LIST_MAX_INDEX: usize = 65_535;
+
+/// 一个物理核心及其 SMT 兄弟逻辑核心。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalCore {
+    /// 显示顺序（0 起；与 [`CpuTopology::physical_cores`] 下标一致）。
+    pub order: usize,
+    /// 属于同一物理核心的逻辑核心序号（升序去重）。
+    pub logical_cores: Vec<usize>,
+}
+
+/// CPU 物理核心拓扑。
+///
+/// `detected == false` 表示平台未提供/读取失败，[`Self::physical_cores`] 降级为每个
+/// 逻辑核心独立一组；UI 仍可按逻辑核操作。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpuTopology {
+    /// 物理核心分组（按 [`PhysicalCore::order`] 升序）。
+    pub physical_cores: Vec<PhysicalCore>,
+    /// 是否读取到真实硬件拓扑（`false` = 逻辑核心独立组降级）。
+    pub detected: bool,
+}
+
+impl CpuTopology {
+    /// 每个逻辑核心独立一组的降级拓扑（`detected = false`）。
+    #[must_use]
+    pub fn logical_fallback(logical_count: usize) -> Self {
+        Self {
+            physical_cores: (0..logical_count)
+                .map(|core| PhysicalCore {
+                    order: core,
+                    logical_cores: vec![core],
+                })
+                .collect(),
+            detected: false,
+        }
+    }
+
+    /// 从兄弟线程分组构造规范化拓扑。
+    ///
+    /// - 每组内序号升序去重，只保留 `< logical_count` 的有效逻辑核心；
+    /// - 重叠分组按最小核心序号先到先得，避免同一逻辑核心出现在两个物理核心；
+    /// - 未覆盖的逻辑核心补为独立单核组；
+    /// - 最终按最小逻辑核心序号排序并分配 `order`。
+    ///
+    /// `logical_count` 为 0 时按分组中的最大核心序号推断；没有分组时返回空降级拓扑。
+    /// `detected` 仅在确实有分组被采用时为 `true`。
+    #[must_use]
+    pub fn from_sibling_groups(
+        groups: &[Vec<usize>],
+        logical_count: usize,
+        detected: bool,
+    ) -> Self {
+        let inferred = groups
+            .iter()
+            .flatten()
+            .max()
+            .map_or(0, |max| max.saturating_add(1));
+        let count = logical_count.max(inferred);
+        if groups.is_empty() {
+            return Self::logical_fallback(count);
+        }
+        let mut normalized: Vec<Vec<usize>> = groups
+            .iter()
+            .filter_map(|group| {
+                let mut cores: Vec<usize> =
+                    group.iter().copied().filter(|core| *core < count).collect();
+                cores.sort_unstable();
+                cores.dedup();
+                (!cores.is_empty()).then_some(cores)
+            })
+            .collect();
+        if normalized.is_empty() {
+            return Self::logical_fallback(count);
+        }
+        normalized.sort_by(|left, right| left[0].cmp(&right[0]).then_with(|| left.cmp(right)));
+        let mut assigned = vec![false; count];
+        let mut physical_cores: Vec<Vec<usize>> = Vec::new();
+        for group in normalized {
+            let cores: Vec<usize> = group.into_iter().filter(|core| !assigned[*core]).collect();
+            if cores.is_empty() {
+                continue;
+            }
+            for core in &cores {
+                assigned[*core] = true;
+            }
+            physical_cores.push(cores);
+        }
+        for (core, used) in assigned.iter().enumerate() {
+            if !*used {
+                physical_cores.push(vec![core]);
+            }
+        }
+        physical_cores.sort_by(|left, right| left[0].cmp(&right[0]));
+        let physical_cores = physical_cores
+            .into_iter()
+            .enumerate()
+            .map(|(order, logical_cores)| PhysicalCore {
+                order,
+                logical_cores,
+            })
+            .collect();
+        Self {
+            physical_cores,
+            detected,
+        }
+    }
+
+    /// 逻辑核心所属的物理核心分组（未包含时 `None`）。
+    #[must_use]
+    pub fn group_of(&self, logical_core: usize) -> Option<&PhysicalCore> {
+        self.physical_cores
+            .iter()
+            .find(|group| group.logical_cores.contains(&logical_core))
+    }
+
+    /// 逻辑核心的 SMT 兄弟组（含自身）；不在拓扑中时返回 `None`。
+    #[must_use]
+    pub fn siblings_of(&self, logical_core: usize) -> Option<&[usize]> {
+        self.group_of(logical_core)
+            .map(|group| group.logical_cores.as_slice())
+    }
+
+    /// 该逻辑核心是否与其它逻辑核心共享物理核心（SMT）。
+    #[must_use]
+    pub fn has_smt_sibling(&self, logical_core: usize) -> bool {
+        self.group_of(logical_core)
+            .is_some_and(|group| group.logical_cores.len() > 1)
+    }
+}
+
+/// 解析 Linux cpulist（`0,6` / `0-3,8-9`）为升序去重的逻辑核心列表。
+///
+/// 空串、非法 token、逆序范围或超出 [`CPU_LIST_MAX_INDEX`] 时返回 `None`。
+#[must_use]
+pub fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
+    let mut cores = Vec::new();
+    for token in text.trim().split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let (start, end) = match token.split_once('-') {
+            Some((start, end)) => {
+                let start = start.trim().parse::<usize>().ok()?;
+                let end = end.trim().parse::<usize>().ok()?;
+                if end < start {
+                    return None;
+                }
+                (start, end)
+            }
+            None => {
+                let core = token.parse::<usize>().ok()?;
+                (core, core)
+            }
+        };
+        if end > CPU_LIST_MAX_INDEX {
+            return None;
+        }
+        cores.extend(start..=end);
+    }
+    cores.sort_unstable();
+    cores.dedup();
+    (!cores.is_empty()).then_some(cores)
+}
+
+/// 从给定 sysfs CPU 根目录读取 `thread_siblings_list` 分组（测试可注入）。
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_sibling_groups_in(cpu_root: &Path, logical_count: usize) -> Vec<Vec<usize>> {
+    let Ok(entries) = std::fs::read_dir(cpu_root) else {
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let Some(text) =
+            std::fs::read_to_string(entry.path().join("topology/thread_siblings_list")).ok()
+        else {
+            continue;
+        };
+        let Some(mut siblings) = parse_cpu_list(&text) else {
+            continue;
+        };
+        if logical_count > 0 {
+            siblings.retain(|core| *core < logical_count);
+        }
+        if siblings.is_empty() {
+            continue;
+        }
+        siblings.sort_unstable();
+        siblings.dedup();
+        if seen.insert(siblings.clone()) {
+            groups.push(siblings);
+        }
+    }
+    groups
+}
+
+/// 在给定 sysfs CPU 根目录下探测物理核心拓扑（测试可注入）。
+#[cfg(any(target_os = "linux", test))]
+fn detect_linux_topology_in(cpu_root: &Path, logical_count: usize) -> CpuTopology {
+    let groups = read_linux_sibling_groups_in(cpu_root, logical_count);
+    CpuTopology::from_sibling_groups(&groups, logical_count, !groups.is_empty())
+}
+
+/// `GetLogicalProcessorInformationEx(RelationProcessorCore)` 返回缓冲区的纯解析器。
+///
+/// 记录布局镜像 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` + `PROCESSOR_RELATIONSHIP`
+/// （`GroupMask` 随 `GroupCount` 变长）。逻辑核心按 Windows 处理器组顺序压缩为连续序号
+/// （`(group, bit)` 排序后映射），与监控采样顺序一致。
+#[cfg(any(windows, test))]
+fn parse_windows_processor_core_info(buffer: &[u8]) -> Vec<Vec<usize>> {
+    const RELATION_PROCESSOR_CORE: i32 = 0;
+    /// `GROUP_AFFINITY` 中 `Group: u16` + `Reserved: [u16; 3]` 的字节数。
+    const GROUP_AFFINITY_TAIL_BYTES: usize = 8;
+    let pointer_size = std::mem::size_of::<usize>();
+    let affinity_size = pointer_size + GROUP_AFFINITY_TAIL_BYTES;
+    let mut core_sets: Vec<Vec<(u16, u8)>> = Vec::new();
+    let mut offset = 0usize;
+    while offset.saturating_add(8) <= buffer.len() {
+        let relationship = i32::from_le_bytes([
+            buffer[offset],
+            buffer[offset + 1],
+            buffer[offset + 2],
+            buffer[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            buffer[offset + 4],
+            buffer[offset + 5],
+            buffer[offset + 6],
+            buffer[offset + 7],
+        ]) as usize;
+        let Some(record_end) = offset.checked_add(size) else {
+            break;
+        };
+        if size < 8 || record_end > buffer.len() {
+            break;
+        }
+        if relationship == RELATION_PROCESSOR_CORE && size >= 32 {
+            // 记录头 8 字节 + PROCESSOR_RELATIONSHIP 前 24 字节（Flags/Efficiency/
+            // Reserved/GroupCount）后是变长 GroupMask[]。
+            let group_count =
+                u16::from_le_bytes([buffer[offset + 30], buffer[offset + 31]]) as usize;
+            let masks_start = offset + 32;
+            let masks_end = masks_start.saturating_add(group_count.saturating_mul(affinity_size));
+            if masks_end <= record_end {
+                let mut logicals = Vec::new();
+                for group_index in 0..group_count {
+                    let base = masks_start + group_index * affinity_size;
+                    let mask = if pointer_size == 8 {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(&buffer[base..base + 8]);
+                        u64::from_le_bytes(raw)
+                    } else {
+                        let mut raw = [0u8; 4];
+                        raw.copy_from_slice(&buffer[base..base + 4]);
+                        u64::from(u32::from_le_bytes(raw))
+                    };
+                    let group = u16::from_le_bytes([
+                        buffer[base + pointer_size],
+                        buffer[base + pointer_size + 1],
+                    ]);
+                    for bit in 0..(pointer_size * 8) {
+                        if mask & (1u64 << bit) != 0 {
+                            logicals.push((group, bit as u8));
+                        }
+                    }
+                }
+                if !logicals.is_empty() {
+                    core_sets.push(logicals);
+                }
+            }
+        }
+        offset = record_end;
+    }
+    let mut all_logicals: Vec<(u16, u8)> = core_sets.iter().flatten().copied().collect();
+    all_logicals.sort_unstable();
+    all_logicals.dedup();
+    core_sets
+        .into_iter()
+        .map(|logicals| {
+            let mut cores: Vec<usize> = logicals
+                .iter()
+                .filter_map(|logical| all_logicals.binary_search(logical).ok())
+                .collect();
+            cores.sort_unstable();
+            cores.dedup();
+            cores
+        })
+        .filter(|cores| !cores.is_empty())
+        .collect()
+}
+
+/// 探测本机 CPU 物理核心拓扑（SMT 兄弟线程分组）。
+///
+/// - Linux：`/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`；
+/// - Windows：`GetLogicalProcessorInformationEx(RelationProcessorCore)`；
+/// - 其它平台/读取失败：每逻辑核心独立组降级（`detected = false`）。
+#[must_use]
+pub fn detect_cpu_topology() -> CpuTopology {
+    #[cfg(target_os = "linux")]
+    {
+        let logical_count = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .map(|text| parse_proc_stat(&text).cores.len())
+            .filter(|count| *count > 0)
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(1);
+        detect_linux_topology_in(Path::new("/sys/devices/system/cpu"), logical_count)
+    }
+    #[cfg(windows)]
+    {
+        let logical_count = windows_impl::logical_core_count();
+        let groups = windows_impl::physical_core_groups();
+        CpuTopology::from_sibling_groups(&groups, logical_count, !groups.is_empty())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let logical_count = std::thread::available_parallelism()
+            .ok()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        CpuTopology::logical_fallback(logical_count)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 内存
 // ---------------------------------------------------------------------------
 
@@ -1518,6 +1859,8 @@ pub struct SystemSample {
     pub gpus: Vec<GpuSnapshot>,
     /// 与 `gpus` 一一对应的逐引擎占用；空 = 当前平台/本次采样无逐引擎数据。
     pub gpu_engines: Vec<Vec<crate::gpu::EngineUsage>>,
+    /// CPU 物理核心拓扑（SMT 兄弟线程分组；无拓扑时每逻辑核心独立一组）。
+    pub cpu_topology: CpuTopology,
 }
 
 /// 进程 CPU 差分用的上次状态。
@@ -1536,6 +1879,8 @@ pub struct Monitor {
     previous_process: HashMap<u32, ProcessCpuState>,
     /// 逐进程 GPU 采样器（Windows PDH；其它平台构造返回 `None`）。
     process_gpu: Option<(u32, gpu::ProcessGpuSampler)>,
+    /// 构造时探测并缓存的 CPU 物理核心拓扑（每 tick 只克隆，不重读 sysfs/Win32）。
+    cpu_topology: CpuTopology,
 }
 
 impl Default for Monitor {
@@ -1560,6 +1905,7 @@ impl Monitor {
             gpu_sampler,
             previous_process: HashMap::new(),
             process_gpu: None,
+            cpu_topology: detect_cpu_topology(),
         }
     }
 
@@ -1610,6 +1956,7 @@ impl Monitor {
             gpu,
             gpus,
             gpu_engines,
+            cpu_topology: self.cpu_topology.clone(),
         }
     }
 
@@ -1882,6 +2229,191 @@ model name\t: Intel(R) Core(TM) Ultra 5 125H
         let fallback = cpu_groups_from_parts(None, 0);
         assert_eq!(fallback[0].name, "处理器组 0");
         assert_eq!(fallback[0].core_count, 1);
+    }
+
+    #[test]
+    fn cpulist_parser_handles_single_ranges_and_rejects_garbage() {
+        assert_eq!(parse_cpu_list("0"), Some(vec![0]));
+        assert_eq!(parse_cpu_list("0,6"), Some(vec![0, 6]));
+        assert_eq!(parse_cpu_list("0-3,8-9"), Some(vec![0, 1, 2, 3, 8, 9]));
+        assert_eq!(parse_cpu_list(" 6 , 0, 0-1 "), Some(vec![0, 1, 6]));
+        assert_eq!(parse_cpu_list(""), None);
+        assert_eq!(parse_cpu_list("0,,1"), None);
+        assert_eq!(parse_cpu_list("3-1"), None);
+        assert_eq!(parse_cpu_list("abc"), None);
+        assert_eq!(parse_cpu_list("0-999999"), None);
+    }
+
+    #[test]
+    fn topology_from_sibling_groups_normalizes_overlaps_and_fills_missing_cores() {
+        let topology =
+            CpuTopology::from_sibling_groups(&[vec![6, 0], vec![1, 7], vec![0, 6]], 8, true);
+        assert!(topology.detected);
+        let groups: Vec<Vec<usize>> = topology
+            .physical_cores
+            .iter()
+            .map(|core| core.logical_cores.clone())
+            .collect();
+        assert_eq!(
+            groups,
+            vec![vec![0, 6], vec![1, 7], vec![2], vec![3], vec![4], vec![5]]
+        );
+        for (order, core) in topology.physical_cores.iter().enumerate() {
+            assert_eq!(core.order, order);
+        }
+        assert_eq!(topology.siblings_of(6), Some([0, 6].as_slice()));
+        assert!(topology.has_smt_sibling(0));
+        assert!(!topology.has_smt_sibling(2));
+        assert_eq!(topology.group_of(99), None);
+
+        // 重叠分组：先到先得，同一逻辑核心不会出现在两个物理核心。
+        let overlap = CpuTopology::from_sibling_groups(&[vec![2, 0], vec![1, 2]], 3, true);
+        assert_eq!(
+            overlap
+                .physical_cores
+                .iter()
+                .map(|core| core.logical_cores.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0, 2], vec![1]]
+        );
+
+        // 空分组 → 逻辑核心独立降级拓扑。
+        let fallback = CpuTopology::from_sibling_groups(&[], 4, true);
+        assert!(!fallback.detected);
+        assert_eq!(fallback.physical_cores.len(), 4);
+        assert!(
+            fallback
+                .physical_cores
+                .iter()
+                .all(|core| core.logical_cores.len() == 1)
+        );
+        assert!(!CpuTopology::logical_fallback(2).detected);
+    }
+
+    #[test]
+    fn linux_topology_reads_thread_siblings_from_fake_sysfs() {
+        let root = unique_temp_dir("topology");
+        write_file(&root.join("cpu0/topology/thread_siblings_list"), "0,6\n");
+        write_file(&root.join("cpu6/topology/thread_siblings_list"), "0,6\n");
+        write_file(&root.join("cpu1/topology/thread_siblings_list"), "1,7\n");
+        write_file(&root.join("cpu7/topology/thread_siblings_list"), "1,7\n");
+        write_file(&root.join("cpu2/topology/thread_siblings_list"), "2\n");
+        // 非 CPU 目录与坏内容应被忽略。
+        std::fs::create_dir_all(root.join("cpufreq")).expect("cpufreq 目录");
+        write_file(&root.join("cpu3/topology/thread_siblings_list"), "bad\n");
+
+        let topology = detect_linux_topology_in(&root, 4);
+        assert!(topology.detected);
+        assert_eq!(
+            topology
+                .physical_cores
+                .iter()
+                .map(|core| core.logical_cores.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0], vec![1], vec![2], vec![3]],
+            "超出逻辑核数的兄弟线程被过滤；未覆盖核心补单核组"
+        );
+
+        let full = detect_linux_topology_in(&root, 8);
+        assert!(full.detected);
+        assert_eq!(full.siblings_of(0), Some([0, 6].as_slice()));
+        assert_eq!(full.siblings_of(1), Some([1, 7].as_slice()));
+        assert_eq!(full.siblings_of(2), Some([2].as_slice()));
+        assert_eq!(full.physical_cores.len(), 6);
+
+        // 缺 topology 文件 → 逻辑核独立组降级。
+        let empty = unique_temp_dir("topology-empty");
+        let fallback = detect_linux_topology_in(&empty, 4);
+        assert!(!fallback.detected);
+        assert_eq!(fallback.physical_cores.len(), 4);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(empty);
+    }
+
+    #[cfg(any(windows, test))]
+    fn windows_core_record(masks: &[(u16, u64)]) -> Vec<u8> {
+        let affinity_size = std::mem::size_of::<usize>() + 8;
+        let size = 32 + masks.len() * affinity_size;
+        let mut record = vec![0u8; size];
+        record[0..4].copy_from_slice(&0i32.to_le_bytes());
+        record[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        record[30..32].copy_from_slice(&(masks.len() as u16).to_le_bytes());
+        for (index, (group, mask)) in masks.iter().enumerate() {
+            let base = 32 + index * affinity_size;
+            if std::mem::size_of::<usize>() == 8 {
+                record[base..base + 8].copy_from_slice(&mask.to_le_bytes());
+            } else {
+                record[base..base + 4].copy_from_slice(&(*mask as u32).to_le_bytes());
+            }
+            let group_base = base + std::mem::size_of::<usize>();
+            record[group_base..group_base + 2].copy_from_slice(&group.to_le_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn windows_processor_core_info_parser_groups_smt_siblings() {
+        let mut buffer = windows_core_record(&[(0, 0b101)]);
+        buffer.extend(windows_core_record(&[(0, 0b010)]));
+        assert_eq!(
+            parse_windows_processor_core_info(&buffer),
+            vec![vec![0, 2], vec![1]]
+        );
+
+        // 多处理器组按 (group, bit) 压缩为连续逻辑序号。
+        let mut multi = windows_core_record(&[(0, 0b1), (1, 0b1)]);
+        multi.extend(windows_core_record(&[(0, 0b10)]));
+        assert_eq!(
+            parse_windows_processor_core_info(&multi),
+            vec![vec![0, 2], vec![1]]
+        );
+
+        // 截断/垃圾缓冲区不 panic，返回能解析的部分或空。
+        assert!(parse_windows_processor_core_info(&[]).is_empty());
+        assert!(parse_windows_processor_core_info(&[0u8; 7]).is_empty());
+        assert!(
+            parse_windows_processor_core_info(&[0u8; 32])
+                .iter()
+                .all(Vec::is_empty)
+        );
+        let mut truncated = windows_core_record(&[(0, 0b1)]);
+        truncated.truncate(40);
+        assert!(parse_windows_processor_core_info(&truncated).is_empty());
+    }
+
+    #[test]
+    fn monitor_sample_includes_topology_covering_every_logical_core() {
+        let mut monitor = Monitor::new();
+        let sample = monitor.sample();
+        let core_count = sample.cpu.per_core.len();
+        if sample.cpu_topology.detected {
+            assert!(
+                sample
+                    .cpu_topology
+                    .physical_cores
+                    .iter()
+                    .any(|core| core.logical_cores.len() > 1)
+                    || core_count <= 1
+                    || sample.cpu_topology.physical_cores.len() == core_count,
+                "真实拓扑应规范化：{sample:?}"
+            );
+        } else {
+            assert_eq!(sample.cpu_topology.physical_cores.len(), core_count);
+        }
+        let mut seen = vec![false; core_count];
+        for group in &sample.cpu_topology.physical_cores {
+            assert!(!group.logical_cores.is_empty());
+            for logical in &group.logical_cores {
+                if let Some(slot) = seen.get_mut(*logical) {
+                    assert!(!*slot, "逻辑核心 {logical} 不应出现在多个物理核心组");
+                    *slot = true;
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|covered| *covered),
+            "topology 应覆盖全部逻辑核心: {sample:?}"
+        );
     }
 
     #[test]

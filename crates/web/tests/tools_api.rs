@@ -1189,6 +1189,10 @@ async fn plan_quality_returns_core_commands() {
         stats_dir,
         threads: None,
         vmaf_cuda: false,
+        sampling: Default::default(),
+        trim: Default::default(),
+        seed: None,
+        unified: false,
     };
     let expected = plan_jobs(&job).expect("core 质量规划");
     assert_eq!(argv, expected[0].command.argv);

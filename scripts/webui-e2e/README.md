@@ -71,10 +71,15 @@ console error、无未预期的 `requestfailed` 网络失败、通知/最终 sta
 并给出浏览器标签页标题（二级页面使用父页面标题）。页面扫描（`no-web-labels`）与
 生产深链检查（`prod-smoke`）都遍历该列表。
 
+WebUI 已移除调试播放器：`player` 不在 `ROUTES` 中；`?page=player` 会静默回退到
+默认页（起始/队列），并由 `no-web-labels` 与 `prod-smoke` 分别断言无播放器 UI、
+无 Web 专属提示。
+
 测试媒体位于运行时的 `$MEDIA_DIR/in/`：`clip.mp4`（mpeg4 + aac，2 秒）、
 `clip.webm`（VP8 + Opus，2 秒）、`audio.ogg`（Opus，2 秒）与 `invalid.mp4`
 （非媒体文本）；`$MEDIA_DIR/out/` 用于输出。`helpers/api.js` 的
-`ensureFfmpegConfigured` 将 `FFMPEG_DIR` 分配到 8 个功能，`enqueuePendingTask`
+`ensureFfmpegConfigured` 将 `FFMPEG_DIR` 分配到 7 个 Web 功能（不含已移除的
+调试播放器），`enqueuePendingTask`
 用内置预设（改成宿主通用的 mpeg4/.mp4）与 `clip.mp4` 入队一个不自动开始的任务。
 
 ## 常用辅助

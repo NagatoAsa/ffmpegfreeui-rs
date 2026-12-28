@@ -1,0 +1,9 @@
+# 源码构建 overlay：与 compose.yaml 叠加使用：
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+# 仅覆盖 build 与本地镜像名；端口、密码、卷、user 等仍来自 compose.yaml。
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ffmpegfreeui-rs:local

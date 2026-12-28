@@ -1757,13 +1757,11 @@ fn settings_patch_whitelist_exact() {
         "behavior.failed_output_delete",
         "behavior.play_finished_sound",
         "behavior.system_state_while_running",
-        "behavior.reset_panel_on_return",
         "behavior.task_name_obfuscation",
-        "behavior.open_standalone_panel_in_preset_manager",
     ];
     assert_eq!(SETTINGS_PATCH_WHITELIST, expected);
     let unique: BTreeSet<&str> = SETTINGS_PATCH_WHITELIST.into_iter().collect();
-    assert_eq!(unique.len(), 14);
+    assert_eq!(unique.len(), 12);
 
     // SettingsWrite 序列化出的键必须与白名单逐项一致。
     let write = SettingsWrite {
@@ -1778,12 +1776,10 @@ fn settings_patch_whitelist_exact() {
             processor_affinity: Some("0,2".to_owned()),
         }),
         behavior: Some(BehaviorSettingsWrite {
-            failed_output_delete: Some(0),
+            failed_output_delete: Some(1),
             play_finished_sound: Some(true),
             system_state_while_running: Some(1),
-            reset_panel_on_return: Some(0),
             task_name_obfuscation: Some(2),
-            open_standalone_panel_in_preset_manager: Some(false),
         }),
     };
     let value = serde_json::to_value(&write).expect("序列化 SettingsWrite");
@@ -1864,11 +1860,15 @@ fn tool_request_defaults_roundtrip() {
     let quality_expected = json!({
         "reference": "",
         "candidates": [],
-        "metrics": ["psnr", "ssim", "vmaf", "xpsnr"],
+        "metrics": ["ssim", "vmaf", "xpsnr"],
         "subsample": 1,
         "pool": "mean",
         "start": 0.0,
-        "vmaf_cuda": false
+        "vmaf_cuda": false,
+        "sampling": true,
+        "thresholds": {"psnr": 0.1, "ssim": 0.001, "vmaf": 0.1, "xpsnr": 0.1},
+        "trim": false,
+        "outliers": false
     });
     assert_eq!(
         serde_json::to_value(QualityRequest::default()).unwrap(),
@@ -1930,19 +1930,29 @@ fn tool_request_defaults_roundtrip() {
     assert_eq!(
         quality.metrics,
         vec![
-            QualityMetricDto::Psnr,
             QualityMetricDto::Ssim,
             QualityMetricDto::Vmaf,
             QualityMetricDto::Xpsnr
-        ]
+        ],
+        "默认与上游统一：抽样 SSIM/VMAF/XPSNR，PSNR 默认关闭"
     );
     assert_eq!(quality.subsample, 1);
     assert_eq!(quality.pool, VmafPoolDto::Mean);
     assert_eq!(quality.start, 0.0);
     assert_eq!(quality.model, None);
     assert!(!quality.vmaf_cuda);
+    assert!(quality.sampling);
+    assert_eq!(quality.thresholds.psnr, 0.1);
+    assert_eq!(quality.thresholds.ssim, 0.001);
+    assert_eq!(quality.thresholds.vmaf, 0.1);
+    assert_eq!(quality.thresholds.xpsnr, 0.1);
+    assert!(!quality.trim);
+    assert_eq!(quality.head, None);
+    assert_eq!(quality.tail, None);
+    assert!(!quality.outliers);
+    assert_eq!(quality.seed, None);
     let metrics_value = serde_json::to_value(&quality.metrics).unwrap();
-    assert_eq!(metrics_value, json!(["psnr", "ssim", "vmaf", "xpsnr"]));
+    assert_eq!(metrics_value, json!(["ssim", "vmaf", "xpsnr"]));
 
     let whisper = WhisperRequest::default();
     assert_eq!(whisper.language, WhisperLanguageDto::Auto);
@@ -1964,9 +1974,21 @@ fn tool_request_defaults_roundtrip() {
     // 缺省 JSON 字段也使用工具页默认（显式只给必填输入）。
     let minimal: QualityRequest =
         serde_json::from_value(json!({"reference": "/media/a.mp4"})).unwrap();
-    assert_eq!(minimal.metrics.len(), 4);
+    assert_eq!(minimal.metrics.len(), 3);
     assert_eq!(minimal.subsample, 1);
     assert_eq!(minimal.pool, VmafPoolDto::Mean);
+    assert!(minimal.sampling);
+    assert!(!minimal.trim);
+    assert_eq!(minimal.thresholds.ssim, 0.001);
+    // 显式传旧字段（四项指标 + 关闭抽样）仍兼容并可回退全量。
+    let legacy: QualityRequest = serde_json::from_value(json!({
+        "reference": "/media/a.mp4",
+        "metrics": ["psnr", "ssim", "vmaf", "xpsnr"],
+        "sampling": false
+    }))
+    .unwrap();
+    assert_eq!(legacy.metrics.len(), 4);
+    assert!(!legacy.sampling);
     let minimal_whisper: WhisperRequest =
         serde_json::from_value(json!({"input": "/media/a.mp4"})).unwrap();
     assert_eq!(minimal_whisper.queue, 20);

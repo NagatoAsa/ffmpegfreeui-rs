@@ -115,18 +115,22 @@ pub struct SidebarIds {
     pub panel: &'static str,
     /// 导航滚动区 id salt。
     pub scroll: &'static str,
+    /// 浏览器 Web 壳侧栏（不显示桌面专属的调试播放器）。
+    pub is_web: bool,
 }
 
 /// 原生桌面侧栏 ID（与抽取前完全一致）。
 pub const NATIVE_SIDEBAR_IDS: SidebarIds = SidebarIds {
     panel: "ffmpegfreeui-rs-sidebar",
     scroll: "ffmpegfreeui-rs-main-nav",
+    is_web: false,
 };
 
 /// 浏览器 Web 壳侧栏 ID。
 pub const WEB_SIDEBAR_IDS: SidebarIds = SidebarIds {
     panel: "ffmpegfreeui-rs-web-sidebar",
     scroll: "ffmpegfreeui-rs-web-main-nav",
+    is_web: true,
 };
 
 /// 共享一级导航包含的页面（`NAV` 顺序；与桌面主页面集合一致）。
@@ -138,6 +142,21 @@ pub fn sidebar_pages() -> Vec<Page> {
             NavEntry::Page(page) => Some(*page),
             NavEntry::Section(_) | NavEntry::Separator => None,
         })
+        .collect()
+}
+
+/// 页面是否出现在给定壳的一级侧栏/导航中（Web 不显示调试播放器）。
+#[must_use]
+pub fn page_available(page: Page, is_web: bool) -> bool {
+    !is_web || page.available_on_web()
+}
+
+/// 给定壳的一级侧栏页面集合（`is_web = true` 时排除调试播放器）。
+#[must_use]
+pub fn sidebar_pages_for(is_web: bool) -> Vec<Page> {
+    sidebar_pages()
+        .into_iter()
+        .filter(|page| page_available(*page, is_web))
         .collect()
 }
 
@@ -234,6 +253,9 @@ pub fn sidebar(ui: &mut egui::Ui, state: &mut AppState, running_or_paused: usize
                             NavEntry::Section(text) => widgets::nav_section(ui, text),
                             NavEntry::Separator => widgets::nav_separator(ui),
                             NavEntry::Page(page) => {
+                                if !page_available(page, ids.is_web) {
+                                    continue;
+                                }
                                 if crate::state::nav_filter_matches(&filter, page.title()) {
                                     let title = nav_label(page, running_or_paused);
                                     let response =

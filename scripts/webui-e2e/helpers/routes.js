@@ -23,7 +23,6 @@ const ROUTES = [
   { route: 'preset-panel/extras', title: '参数面板' },
   { route: 'preset-panel/frame-server', title: '参数面板' },
   { route: 'probe', title: 'ffprobe 媒体信息' },
-  { route: 'player', title: '调试播放器' },
   { route: 'monitor', title: '性能监控' },
   { route: 'tools/concat', title: '集成工具' },
   { route: 'tools/mux', title: '集成工具' },

@@ -12,7 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetLogicalProcessorInformationEx, GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    RelationProcessorCore, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows_sys::Win32::System::Threading::{
     GetActiveProcessorCount, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -166,6 +167,41 @@ pub(super) fn logical_core_count() -> usize {
     // SAFETY: 纯查询调用。
     let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
     if count == 0 { 1 } else { count }
+}
+
+/// 物理核心分组（逻辑处理器序号；`GetLogicalProcessorInformationEx`）。
+///
+/// 返回每个物理核心包含的逻辑处理器序号（按处理器组顺序压缩为连续序号）；查询失败
+/// 返回空列表，调用方降级为每逻辑核心独立组。
+pub(super) fn physical_core_groups() -> Vec<Vec<usize>> {
+    let mut required = 0u32;
+    // SAFETY: 空缓冲区查询只写入所需字节数（返回 false + ERROR_INSUFFICIENT_BUFFER）。
+    unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            std::ptr::null_mut(),
+            &mut required,
+        );
+    }
+    if required == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; required as usize];
+    let mut returned = 0u32;
+    // SAFETY: buffer 可写且长度至少为 required（API 要求）；API 最多写入 required 字节。
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            buffer
+                .as_mut_ptr()
+                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            &mut returned,
+        )
+    };
+    if ok == 0 || returned == 0 || returned as usize > buffer.len() {
+        return Vec::new();
+    }
+    super::parse_windows_processor_core_info(&buffer[..returned as usize])
 }
 
 /// 指定路径所在卷的容量（`GetDiskFreeSpaceExW`）。

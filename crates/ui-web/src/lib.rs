@@ -45,8 +45,6 @@ mod js;
 #[cfg(target_arch = "wasm32")]
 mod monitor;
 #[cfg(target_arch = "wasm32")]
-mod player;
-#[cfg(target_arch = "wasm32")]
 mod presets;
 #[cfg(target_arch = "wasm32")]
 mod probe;

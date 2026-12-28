@@ -8,7 +8,6 @@ const { NAVIGATION_ABORT_PATTERNS } = require('../helpers/network');
 const FEATURES = [
   'primary_encode',
   'media_info',
-  'debug_player',
   'concat',
   'mux',
   'extract',
@@ -172,7 +171,7 @@ module.exports = {
     await ui.waitForControl('ffmpeg.scan');
     await ui.shot('e2e/settings-ffmpeg/01-ffmpeg-no-mount');
 
-    step('FFmpeg page: container path validation, scan, eight assignments and capabilities');
+    step('FFmpeg page: container path validation, scan, seven Web assignments and capabilities');
     const putsBeforeInvalid = ffmpegPuts().length;
     await ui.typeIntoControl('ffmpeg.add_dir', 'opt/ffmpeg');
     await ui.clickControl('ffmpeg.scan');
@@ -223,6 +222,16 @@ module.exports = {
       'newly added fixture directory is selected',
       state.ffmpeg.selected === ctx.ffmpegDir,
       String(state.ffmpeg.selected),
+    );
+    await ui.waitForControl('ffmpeg.assign.primary_encode', { timeout: 10000 });
+    const assignmentControls = (await ui.controls())
+      .map((control) => control.name)
+      .filter((name) => name.startsWith('ffmpeg.assign.'));
+    check(
+      'FFmpeg page exposes exactly the seven Web feature assignments',
+      assignmentControls.length === FEATURES.length
+        && FEATURES.every((feature) => assignmentControls.includes(`ffmpeg.assign.${feature}`)),
+      JSON.stringify(assignmentControls),
     );
     await waitFor(
       async () => {
@@ -320,7 +329,7 @@ module.exports = {
     }
     check(
       'FFmpeg If-Match chain follows each saved revision',
-      chainOk && allFfmpegPuts.length >= 9,
+      chainOk && allFfmpegPuts.length >= 8,
       chainDetail || `puts=${allFfmpegPuts.length}`,
     );
     state = await ui.waitForState(
@@ -347,7 +356,7 @@ module.exports = {
       { timeout: 30000, message: 'FFmpeg did not become available with resolved paths and loaded capabilities' },
     );
     check(
-      'UI: all eight features resolve to the fixture and capabilities are loaded',
+      'UI: all seven Web features resolve to the fixture and capabilities are loaded',
       state.ffmpeg.available === true
         && state.ffmpeg.unavailable_message === null
         && state.ffmpeg.capabilities
@@ -377,14 +386,14 @@ module.exports = {
     );
     const serverFfmpeg = await api.request('GET', '/api/v1/ffmpeg');
     check(
-      'server: all eight feature assignments persist',
+      'server: all seven Web feature assignments persist',
       FEATURES.every(
         (feature) => serverFfmpeg.json.feature_assignments[feature] === ctx.ffmpegDir,
       ),
       JSON.stringify(serverFfmpeg.json.feature_assignments),
     );
     check(
-      'server: all eight resolved paths point to the fixture ffmpeg/ffprobe',
+      'server: all seven Web resolved paths point to the fixture ffmpeg/ffprobe',
       serverFfmpeg.json.resolved.every(
         (row) => row.ffmpeg === HINT_PATH && row.ffprobe === HINT_PROBE_PATH,
       ),

@@ -17,7 +17,6 @@ pub mod browser;
 pub mod ffmpeg;
 pub mod files;
 pub mod monitor;
-pub mod player;
 pub mod presets;
 pub mod probe;
 pub mod settings;

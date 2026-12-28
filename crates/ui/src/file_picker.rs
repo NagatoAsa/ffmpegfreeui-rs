@@ -35,23 +35,11 @@ const VIDEO_EXTS: &[&str] = &[
     "mpeg", "vob", "3gp", "ogv", "mxf", "rmvb", "rm", "divx", "asf", "f4v",
 ];
 
-/// 音频扩展名（小写、不含点）；`FilePicker` 音频筛选与 Web 播放器 `<audio>` 元素选择共用
-/// 这一份列表（单一事实来源）。
-const AUDIO_EXTENSIONS: &[&str] = &[
+/// 音频扩展名。
+const AUDIO_EXTS: &[&str] = &[
     "mp3", "aac", "flac", "wav", "m4a", "opus", "ogg", "oga", "wma", "ape", "alac", "aiff", "aif",
     "ac3", "dts", "mka", "amr", "mid", "midi",
 ];
-
-/// 扩展名（不含点；大小写不敏感）是否为音频。
-///
-/// `FilePicker` 的音频/常用媒体筛选与 Web 播放器的 `<audio>`/`<video>` 选择共用，避免
-/// 在多处维护重复后缀表。
-#[must_use]
-pub fn is_audio_extension(extension: &str) -> bool {
-    AUDIO_EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-}
 
 /// 字幕扩展名。
 const SUBTITLE_EXTS: &[&str] = &[
@@ -138,12 +126,12 @@ impl FileFilter {
         match self {
             FileFilter::All => true,
             FileFilter::Video => VIDEO_EXTS.contains(&extension.as_str()),
-            FileFilter::Audio => is_audio_extension(&extension),
+            FileFilter::Audio => AUDIO_EXTS.contains(&extension.as_str()),
             FileFilter::Subtitle => SUBTITLE_EXTS.contains(&extension.as_str()),
             FileFilter::Image => IMAGE_EXTS.contains(&extension.as_str()),
             FileFilter::CommonMedia => {
                 VIDEO_EXTS.contains(&extension.as_str())
-                    || is_audio_extension(&extension)
+                    || AUDIO_EXTS.contains(&extension.as_str())
                     || SUBTITLE_EXTS.contains(&extension.as_str())
                     || IMAGE_EXTS.contains(&extension.as_str())
             }
@@ -2071,26 +2059,6 @@ mod tests {
         assert_eq!(picker.entries()[2].size_bytes, 10);
         assert_eq!(picker.entries()[3].size_bytes, 5);
         assert!(!picker.entries()[0].modified.is_none());
-    }
-
-    #[test]
-    fn audio_extension_helper_is_shared_with_player_audio_selection() {
-        for extension in ["mp3", "MP3", "opus", "m4a", "MKA", "flac", "ogg", "wav"] {
-            assert!(
-                is_audio_extension(extension),
-                "应识别为音频扩展名：{extension}"
-            );
-        }
-        for extension in ["webm", "mp4", "mkv", "srt", "jpg", "txt", ""] {
-            assert!(
-                !is_audio_extension(extension),
-                "不应识别为音频扩展名：{extension}"
-            );
-        }
-        // FilePicker 的筛选行为与共享助手一致（不依赖重复表）。
-        assert!(FileFilter::Audio.matches_path(Path::new("sound.OPUS")));
-        assert!(FileFilter::CommonMedia.matches_path(Path::new("sound.m4a")));
-        assert!(!FileFilter::Audio.matches_path(Path::new("clip.webm")));
     }
 
     #[test]

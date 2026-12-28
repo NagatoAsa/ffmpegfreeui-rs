@@ -974,6 +974,10 @@ impl SelfTest {
             stats_dir,
             threads: Some(1),
             vmaf_cuda: false,
+            sampling: Default::default(),
+            trim: Default::default(),
+            seed: None,
+            unified: false,
         };
         let planned =
             quality::plan_jobs(&job).map_err(|error| format!("生成质量评测命令失败：{error}"))?;
