@@ -18,8 +18,12 @@
 //!   `Cache-Control: no-cache`（`api_no_store` 保留显式值）与 `X-Accel-Buffering: no`；
 //!   并入工具（`GET /tools/capabilities`、`POST /tools/probe`、
 //!   `POST /tools/probe/raw`（补遗 raw ffprobe，受保护层统一要求 CSRF+Origin）、六工具
-//!   `POST /tools/{tool}/plan|run`、`GET/DELETE /tools/runs/{run_id}`；工具写路由的
-//!   CSRF+Origin 由本层统一强制）；
+//!   `POST /tools/{tool}/plan|run`、`GET/DELETE /tools/runs/{run_id}`、
+//!   `GET /tools/runs/{run_id}/bitrate/files/{index}/points`（终态比特率采样点分页）；
+//!   工具写路由的 CSRF+Origin 由本层统一强制）；
+//!   并入质量评测页持久化（`GET /quality/page`、`PUT /quality/page/config`、
+//!   `POST /quality/page/clear`、`POST /quality/page/remove`；服务端 `<data>/QualityPage.json`
+//!   规范化视图/配置保存/清除记录/移除文件，写路由 CSRF+Origin 由本层统一强制）；
 //!   并入监控（`GET /monitor`）、基准（`POST /benchmark/runs`、
 //!   `GET/DELETE /benchmark/runs/{id}`；写路由 CSRF+Origin 由本层统一强制）与关于
 //!   （`GET /about`）；

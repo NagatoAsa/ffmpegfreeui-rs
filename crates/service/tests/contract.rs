@@ -1868,7 +1868,8 @@ fn tool_request_defaults_roundtrip() {
         "sampling": true,
         "thresholds": {"psnr": 0.1, "ssim": 0.001, "vmaf": 0.1, "xpsnr": 0.1},
         "trim": false,
-        "outliers": false
+        "outliers": false,
+        "preserve_existing": false
     });
     assert_eq!(
         serde_json::to_value(QualityRequest::default()).unwrap(),
@@ -1950,6 +1951,10 @@ fn tool_request_defaults_roundtrip() {
     assert_eq!(quality.head, None);
     assert_eq!(quality.tail, None);
     assert!(!quality.outliers);
+    assert!(
+        !quality.preserve_existing,
+        "preserve_existing 缺省 false（plan 忽略、run 使用）"
+    );
     assert_eq!(quality.seed, None);
     let metrics_value = serde_json::to_value(&quality.metrics).unwrap();
     assert_eq!(metrics_value, json!(["ssim", "vmaf", "xpsnr"]));
@@ -2133,6 +2138,7 @@ fn tool_request_defaults_roundtrip() {
         },
         outputs: vec![],
         error: None,
+        bitrate: None,
     })
     .expect("序列化 ToolRunDto");
     assert_eq!(
@@ -2145,6 +2151,10 @@ fn tool_request_defaults_roundtrip() {
             "outputs": [],
         })
     );
+    // 运行中/非比特率运行不带 bitrate 字段（字段省略）；不承诺与旧服务端版本偏斜兼容。
+    let minimal: ToolRunDto =
+        serde_json::from_value(status.clone()).expect("缺少 bitrate 的运行状态应可反序列化");
+    assert!(minimal.bitrate.is_none());
     for (state, expected) in [
         (ToolRunState::Running, "running"),
         (ToolRunState::Completed, "completed"),
@@ -2236,6 +2246,14 @@ fn route_constants_match_frozen_table() {
         (routes::TOOLS_TOOL_PLAN, "/api/v1/tools/{tool}/plan"),
         (routes::TOOLS_TOOL_RUN, "/api/v1/tools/{tool}/run"),
         (routes::TOOLS_RUN_ITEM, "/api/v1/tools/runs/{run_id}"),
+        (
+            routes::TOOLS_RUN_BITRATE_POINTS,
+            "/api/v1/tools/runs/{run_id}/bitrate/files/{index}/points",
+        ),
+        (routes::QUALITY_PAGE, "/api/v1/quality/page"),
+        (routes::QUALITY_PAGE_CONFIG, "/api/v1/quality/page/config"),
+        (routes::QUALITY_PAGE_CLEAR, "/api/v1/quality/page/clear"),
+        (routes::QUALITY_PAGE_REMOVE, "/api/v1/quality/page/remove"),
         (routes::MONITOR, "/api/v1/monitor"),
         (routes::BENCHMARK_RUNS, "/api/v1/benchmark/runs"),
         (routes::BENCHMARK_RUN_ITEM, "/api/v1/benchmark/runs/{id}"),
@@ -2284,6 +2302,122 @@ fn route_constants_match_frozen_table() {
             json!(action.as_str())
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 质量评测页持久化 API 契约（B 阶段）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quality_page_dto_contract() {
+    // GET 视图：四个字段恒出现（缺省为 null）。
+    let view = QualityPageViewDto {
+        document: None,
+        active_run_id: None,
+        evaluation_run_id: None,
+        blocked: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        json!({
+            "document": null,
+            "active_run_id": null,
+            "evaluation_run_id": null,
+            "blocked": null
+        })
+    );
+    let view = QualityPageViewDto {
+        document: Some(json!({"version": 4})),
+        active_run_id: Some("quality-1".to_owned()),
+        evaluation_run_id: Some("quality-2".to_owned()),
+        blocked: Some(QualityPageBlockedDto {
+            reason: QualityPageBlockedReason::VersionNewer,
+            message: "质量评测页面状态版本较新".to_owned(),
+        }),
+    };
+    let value = serde_json::to_value(&view).unwrap();
+    assert_eq!(value["blocked"]["reason"], json!("version_newer"));
+    assert_eq!(value["active_run_id"], json!("quality-1"));
+    assert_eq!(value["evaluation_run_id"], json!("quality-2"));
+    assert_eq!(value["document"], json!({"version": 4}));
+    assert_eq!(
+        serde_json::from_value::<QualityPageViewDto>(value).unwrap(),
+        view
+    );
+    for (reason, expected) in [
+        (QualityPageBlockedReason::Corrupt, "corrupt"),
+        (QualityPageBlockedReason::Invalid, "invalid"),
+        (QualityPageBlockedReason::VersionNewer, "version_newer"),
+    ] {
+        assert_eq!(reason.as_str(), expected);
+        assert_eq!(serde_json::to_value(reason).unwrap(), json!(expected));
+        assert_eq!(QualityPageBlockedReason::from_core_reason(expected), reason);
+    }
+    assert_eq!(
+        QualityPageBlockedReason::from_core_reason("unknown"),
+        QualityPageBlockedReason::Invalid
+    );
+
+    // clear 请求：省略/null = 清除全部；path 仅接受字符串；未知字段拒绝。
+    assert_eq!(
+        serde_json::from_value::<QualityPageClearRequest>(json!({})).unwrap(),
+        QualityPageClearRequest::default()
+    );
+    assert_eq!(
+        serde_json::from_value::<QualityPageClearRequest>(json!({"path": null})).unwrap(),
+        QualityPageClearRequest::default()
+    );
+    assert_eq!(
+        serde_json::from_value::<QualityPageClearRequest>(json!({"path": "/media/a.mkv"}))
+            .unwrap()
+            .path,
+        Some("/media/a.mkv".to_owned())
+    );
+    for invalid in [
+        json!({"path": 5}),
+        json!({"path": ["/media/a.mkv"]}),
+        json!({"path": "/media/a.mkv", "action": "clear"}),
+        json!([]),
+    ] {
+        assert!(
+            serde_json::from_value::<QualityPageClearRequest>(invalid.clone()).is_err(),
+            "非法 clear 请求应拒绝：{invalid}"
+        );
+    }
+
+    // remove 请求：all=true 可省略 paths；paths 必须是字符串数组；未知字段拒绝。
+    let all = serde_json::from_value::<QualityPageRemoveRequest>(json!({"all": true})).unwrap();
+    assert!(all.all && all.paths.is_none());
+    let paths = serde_json::from_value::<QualityPageRemoveRequest>(
+        json!({"all": false, "paths": ["/media/a.mkv", "/media/b.mkv"]}),
+    )
+    .unwrap();
+    assert!(!paths.all);
+    assert_eq!(
+        paths.paths,
+        Some(vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()])
+    );
+    let empty_paths =
+        serde_json::from_value::<QualityPageRemoveRequest>(json!({"paths": []})).unwrap();
+    assert_eq!(empty_paths.paths, Some(Vec::new()));
+    for invalid in [
+        json!({"all": "true"}),
+        json!({"paths": "a.mkv"}),
+        json!({"paths": [1]}),
+        json!({"all": true, "paths": [], "extra": 1}),
+        json!(null),
+    ] {
+        assert!(
+            serde_json::from_value::<QualityPageRemoveRequest>(invalid.clone()).is_err(),
+            "非法 remove 请求应拒绝：{invalid}"
+        );
+    }
+
+    // run 请求的 preserve_existing 显式 true/false 均可反序列化。
+    let preserved: QualityRequest =
+        serde_json::from_value(json!({"reference": "/media/a.mp4", "preserve_existing": true}))
+            .unwrap();
+    assert!(preserved.preserve_existing);
 }
 
 // ---------------------------------------------------------------------------
@@ -2458,4 +2592,179 @@ fn queue_snapshot_sample_golden() {
     assert!(value["tasks"][0].get("preset").is_none());
     assert!(value["tasks"][0]["progress"].get("id").is_none());
     assert!(value["tasks"][0]["progress"].get("state").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 比特率终态摘要 / 分页协议
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tool_bitrate_terminal_summary_and_points_page_contract() {
+    use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePoint};
+
+    // 终态 `analysis` 只输出摘要字段（含 point_count，不含 points）。
+    let summary = ToolBitrateAnalysisSummary {
+        avg_kbps: 123.5,
+        min_kbps: 0.0,
+        max_kbps: 456.0,
+        duration: 3.0,
+        has_video: true,
+        has_audio: true,
+        point_count: 3,
+    };
+    let run = ToolRunDto {
+        id: "bitrate-1".to_owned(),
+        tool: ToolKind::Bitrate,
+        state: ToolRunState::Completed,
+        progress: ToolRunProgressDto::default(),
+        outputs: vec![],
+        error: None,
+        bitrate: Some(ToolBitrateResultDto {
+            files: vec![ToolBitrateFileDto {
+                index: 0,
+                selected: "v:0, a:0".to_owned(),
+                available: "v:0, a:0".to_owned(),
+                duration: 3.0,
+                analysis: Some(summary.clone()),
+                error: None,
+                error_kind: None,
+            }],
+        }),
+    };
+    let value = serde_json::to_value(&run).expect("序列化终态运行");
+    let analysis = &value["bitrate"]["files"][0]["analysis"];
+    assert_eq!(
+        *analysis,
+        json!({
+            "avg_kbps": 123.5,
+            "min_kbps": 0.0,
+            "max_kbps": 456.0,
+            "duration": 3.0,
+            "has_video": true,
+            "has_audio": true,
+            "point_count": 3,
+        }),
+        "终态 analysis 字段形状"
+    );
+    assert!(analysis.get("points").is_none(), "终态 DTO 不得输出 points");
+    let roundtrip: ToolRunDto = serde_json::from_value(value).expect("终态运行可反序列化");
+    assert_eq!(roundtrip, run);
+
+    // 运行中/非 bitrate 仍省略 bitrate。
+    let running = ToolRunDto {
+        id: "bitrate-2".to_owned(),
+        tool: ToolKind::Bitrate,
+        state: ToolRunState::Running,
+        progress: ToolRunProgressDto::default(),
+        outputs: vec![],
+        error: None,
+        bitrate: None,
+    };
+    assert!(
+        serde_json::to_value(&running)
+            .expect("序列化运行中")
+            .get("bitrate")
+            .is_none()
+    );
+
+    // 摘要派生自完整分析；point_count 与 points 长度一致。
+    let core_analysis = BitrateAnalysis {
+        points: vec![BitratePoint {
+            time: 0.0,
+            kbps: 1.0,
+            kilobits: 1.0,
+            duration: 1.0,
+            video_frames: 1,
+            audio_packets: 0,
+            keyframes: 0,
+        }],
+        avg_kbps: 1.0,
+        min_kbps: 1.0,
+        max_kbps: 1.0,
+        duration: 1.0,
+        has_video: true,
+        has_audio: false,
+    };
+    let derived = ToolBitrateAnalysisSummary::from_analysis(&core_analysis);
+    assert_eq!(derived.point_count, 1);
+    assert_eq!(derived.avg_kbps, 1.0);
+    assert!(derived.has_video && !derived.has_audio);
+
+    // 分页页 DTO 字段形状。
+    let page = ToolBitratePointsPageDto {
+        offset: 2,
+        limit: BITRATE_POINTS_PAGE_SIZE,
+        total: 3,
+        points: vec![BitratePoint {
+            time: 2.0,
+            kbps: 3.0,
+            kilobits: 3.0,
+            duration: 1.0,
+            video_frames: 25,
+            audio_packets: 48,
+            keyframes: 1,
+        }],
+    };
+    let value = serde_json::to_value(&page).expect("序列化点数页");
+    assert_eq!(
+        value,
+        json!({
+            "offset": 2,
+            "limit": 8192,
+            "total": 3,
+            "points": [{
+                "time": 2.0,
+                "kbps": 3.0,
+                "kilobits": 3.0,
+                "duration": 1.0,
+                "video_frames": 25,
+                "audio_packets": 48,
+                "keyframes": 1,
+            }],
+        })
+    );
+    let roundtrip: ToolBitratePointsPageDto =
+        serde_json::from_value(value).expect("点数页可反序列化");
+    assert_eq!(roundtrip, page);
+    assert_eq!(BITRATE_POINTS_PAGE_SIZE, 8_192);
+    assert_eq!(BITRATE_POINTS_PAGE_LIMIT_MAX, 8_192);
+
+    // 满页 JSON 预算 < 2 MiB。
+    let points: Vec<BitratePoint> = (0..BITRATE_POINTS_PAGE_SIZE)
+        .map(|index| BitratePoint {
+            time: index as f64,
+            kbps: 1234.5678,
+            kilobits: 1234.5,
+            duration: 1.0,
+            video_frames: 25,
+            audio_packets: 48,
+            keyframes: 1,
+        })
+        .collect();
+    let full_page = ToolBitratePointsPageDto {
+        offset: 0,
+        limit: BITRATE_POINTS_PAGE_SIZE,
+        total: BITRATE_POINTS_PAGE_SIZE,
+        points,
+    };
+    let serialized = serde_json::to_string(&full_page).expect("序列化满页");
+    assert!(
+        serialized.len() < 2 * 1024 * 1024,
+        "8192 点页 JSON 应小于 2 MiB（实际 {} 字节）",
+        serialized.len()
+    );
+
+    // 新端点路由常量；错误码沿用既有集合（404/409/422）。
+    assert_eq!(
+        routes::TOOLS_RUN_BITRATE_POINTS,
+        "/api/v1/tools/runs/{run_id}/bitrate/files/{index}/points"
+    );
+    for (code, status) in [
+        (ErrorCode::RunNotFound, 404),
+        (ErrorCode::NotFound, 404),
+        (ErrorCode::Conflict, 409),
+        (ErrorCode::InvalidRequest, 422),
+    ] {
+        assert_eq!(code.http_status(), status, "{code:?}");
+    }
 }

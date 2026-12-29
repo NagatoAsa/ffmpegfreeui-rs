@@ -4,7 +4,7 @@
 //!   core `Settings` 既有 JSON；`revision` 为 `Settings.json` 文件字节 SHA-256（小写 hex、
 //!   不带引号）；ETag 固定为带引号的强 ETag（[`crate::error::etag_header_value`]）；
 //! - `PATCH /api/v1/settings`：局部 `{queue?, behavior?}`；白名单为
-//!   `service::api::SETTINGS_PATCH_WHITELIST` 的 14 键（`queue.self_recovery_enabled` 走
+//!   `service::api::SETTINGS_PATCH_WHITELIST` 的 12 键（`queue.self_recovery_enabled` 走
 //!   `/queue/recovery`，其余所有键 422 `settings_field_not_writable`）：
 //!   - 缺 `If-Match` → 428 `precondition_required`；格式错 → 400 `bad_request`；
 //!   - 不匹配 → 409 `settings_revision_conflict`（`details.current_revision`）；

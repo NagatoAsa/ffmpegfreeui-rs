@@ -465,6 +465,22 @@ pub fn task_dto(summary: &TaskSummary) -> TaskDto {
     }
 }
 
+/// 运行视图用列表 DTO：进度/已用时间取服务侧实时缓存，而非可能滞后的引擎摘要。
+///
+/// `summary` 提供状态、步骤、预设修订、失败摘要等结构字段；`progress` 与
+/// `elapsed_ms` 由 `QueueState` 的实时进度/计时器提供（与 `TaskView` 展示字段同源）。
+#[must_use]
+pub fn task_dto_with_progress(
+    summary: &TaskSummary,
+    progress: &Progress,
+    elapsed_ms: u64,
+) -> TaskDto {
+    let mut dto = task_dto(summary);
+    dto.progress = progress_dto(progress, elapsed_ms);
+    dto.elapsed_ms = elapsed_ms;
+    dto
+}
+
 /// `core::queue::TaskSummary` → [`TaskDetailDto`]（详情包含 `preset` 全文；列表 DTO 不含）。
 ///
 /// 步骤列表由已生成步骤的命令行（`step_commands`）与当前步骤展示组装：

@@ -286,6 +286,7 @@ pub(super) fn process_status(pid: u32) -> Option<ProcStatus> {
         rss_bytes: counters.WorkingSetSize as u64,
         vm_size_bytes: counters.PagefileUsage as u64,
         threads: 0,
+        peak_rss_bytes: Some(counters.PeakWorkingSetSize as u64),
     })
 }
 

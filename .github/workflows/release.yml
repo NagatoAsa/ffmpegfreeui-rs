@@ -235,15 +235,14 @@ jobs:
           fail_on_unmatched_files: true
           files: release/*
           body: |
-            # ffmpegfreeui-rs 0.11.2
+            # ffmpegfreeui-rs 0.11.3
 
             ## 本次更新
 
-            - **浏览器 WebUI**：移除调试播放器（桌面版保留），FFmpeg 功能表调整为 7 项；准备页加入编码队列后按自动开始设置启动；修复队列指标闪断与比特率图表轴标签重叠；Web 设置不再提供回收站；预设管理预览支持语法高亮。
-            - **设置与 FFmpeg**：FFmpeg 权限不足时提示 `chmod +x`；版本表行内对齐；清理无效桌面设置与快速填写占位。
-            - **性能监控**：CPU 核心格支持点击/拖拽选择（物理核心/SMT 分组）并写回处理器亲和性（只对新任务生效）；桌面与 Web 同步。
-            - **质量评测**：共享解码、多指标分支；默认启用 SSIM/VMAF/XPSNR 抽样（PSNR 默认关闭，可手动开启/全量；可关闭回全量）；结果带 ±2SE、抽样帧数/总帧数/帧间隔；长片掐头去尾/去极值/共同区间为可选（默认关闭）；新增结果时间轴、PSNR 高精度与 5 位有效数字显示。
-            - **容器与文档**：`compose.yaml` 默认发布镜像版（直接编辑 YAML，密码留空必须改）；`compose.build.yaml` 源码构建 overlay（`docker compose -f compose.yaml -f compose.build.yaml up -d --build`）；README 精简，DOCKER 与 KNOWN-LIMITATIONS 拆分。
+            - **浏览器 WebUI**：比特率可视化在浏览器中显示每个文件的完整分析结果与曲线；取消分析后尽快回到终态，停止当前文件并保留已完成结果；结果过大时按页读取，超过单文件/单次分析上限或包输出上限时明确报错；质量评测页配置、结果与逐帧曲线保存在服务端数据目录，刷新或重启后可恢复（与桌面共用 v4 格式）；队列运行指标按服务端实时进度显示，阶段进度可真实归零、已用时间不回退；不再兼容旧版服务端响应格式，请将界面与服务端一并升级。
+            - **质量评测**：评测页布局与参数对齐 FFmpegFreeUI：原视频 → 要评测的项目 → 2SE 上限独立行 → 片头/片尾时间戳 → VMAF 行 → 对比文件；2SE 阈值仅抽样项可编辑，保留“剔除最高、最低各 5%”；片头/片尾时间戳替代评测长度/起始时间，VMAF 行移除重复的掐头去尾选项；质量页配置/结果格式升为 v4（旧版自动迁移）。多候选评测共享参考解码，并按可用内存/显存预算分批运行；可用资源不足时降级或停止当前评测项、保留已完成结果。质量评测抽样与上游对齐，显式随机种子下的抽样结果可能与旧版不同。
+            - **设置**：FFmpeg 目录中未识别到 `ffmpeg`/`ffprobe`/`ffplay` 时也会提示 `chmod +x`（保留原提示）。
+            - **容器与文档**：`compose.yaml` 默认镜像更新到 `0.11.3`；功能矩阵、已知限制与部署文档同步更新。
 
             ## 下载与安装
 
@@ -251,14 +250,14 @@ jobs:
 
               | 文件 | 平台 |
               | --- | --- |
-              | `ffmpegfreeui-rs-0.11.2-linux-x86_64.tar.gz` | Linux x86_64 |
-              | `ffmpegfreeui-rs-0.11.2-linux-arm64.tar.gz` | Linux ARM64 |
-              | `ffmpegfreeui-rs-0.11.2-windows-x86_64.zip` | Windows x86_64 |
-              | `ffmpegfreeui-rs-0.11.2-windows-arm64.zip` | Windows ARM64 |
-              | `ffmpegfreeui-rs-0.11.2-macos-arm64.tar.gz` | macOS Apple Silicon |
-              | `ffmpegfreeui-rs-0.11.2-macos-x86_64.tar.gz` | macOS Intel |
+              | `ffmpegfreeui-rs-0.11.3-linux-x86_64.tar.gz` | Linux x86_64 |
+              | `ffmpegfreeui-rs-0.11.3-linux-arm64.tar.gz` | Linux ARM64 |
+              | `ffmpegfreeui-rs-0.11.3-windows-x86_64.zip` | Windows x86_64 |
+              | `ffmpegfreeui-rs-0.11.3-windows-arm64.zip` | Windows ARM64 |
+              | `ffmpegfreeui-rs-0.11.3-macos-arm64.tar.gz` | macOS Apple Silicon |
+              | `ffmpegfreeui-rs-0.11.3-macos-x86_64.tar.gz` | macOS Intel |
 
-            - **浏览器 WebUI / 容器**：使用 **`ghcr.io/nagatoasa/ffmpegfreeui-rs:0.11.2`**（或 `:latest`），或按 `docs/DOCKER.md` 从源码构建；首次启动前在 `compose.yaml` 设置强密码并准备数据、媒体与宿主 FFmpeg 目录。
+            - **浏览器 WebUI / 容器**：使用 **`ghcr.io/nagatoasa/ffmpegfreeui-rs:0.11.3`**（或 `:latest`），或按 `docs/DOCKER.md` 从源码构建；首次启动前在 `compose.yaml` 设置强密码并准备数据、媒体与宿主 FFmpeg 目录。
 
             ## 文档
 

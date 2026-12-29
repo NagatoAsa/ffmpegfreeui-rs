@@ -42,7 +42,7 @@ use ffmpegfreeui_rs_core::queue::{
 use ffmpegfreeui_rs_core::settings::Settings;
 use ffmpegfreeui_rs_platform::monitor::Monitor;
 
-use crate::api::queue::{task_dto, task_failed_dto};
+use crate::api::queue::{task_dto_with_progress, task_failed_dto};
 use crate::events::{
     BatchFailure, BatchOrigin, BatchOutcome, BatchOutcomeKind, NoticeLevel, ServiceEvent,
     ServiceEventBus,
@@ -1517,7 +1517,7 @@ impl QueueService {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| summary.progress.clone());
-        let elapsed_text = elapsed_text_for(state, summary, &id);
+        let (elapsed_text, elapsed_ms) = elapsed_for(state, summary, &id);
         let (latest_log, log_is_error) = latest_log_for(summary, state.logs.get(&id));
         let completed_size = if summary.state == TaskState::Completed {
             completed_values
@@ -1533,6 +1533,7 @@ impl QueueService {
             latest_log,
             log_is_error,
             &progress,
+            elapsed_ms,
             elapsed_text,
             completed_size,
             estimate_size_over_input,
@@ -1590,7 +1591,7 @@ impl QueueService {
             if !progress_text.is_empty() {
                 progress_texts.insert(id.clone(), progress_text);
             }
-            let elapsed_text = elapsed_text_for(state, summary, &id);
+            let (elapsed_text, elapsed_ms) = elapsed_for(state, summary, &id);
             let (latest_log, log_is_error) = latest_log_for(summary, state.logs.get(&id));
             // 完成大小只来自大小缓存；未就绪/输出缺失时回退进度大小（无百分比）。
             let completed_size = if summary.state == TaskState::Completed {
@@ -1607,6 +1608,7 @@ impl QueueService {
                 latest_log,
                 log_is_error,
                 &progress,
+                elapsed_ms,
                 elapsed_text,
                 completed_size,
                 &mut estimate_size_over_input,
@@ -1811,17 +1813,24 @@ fn progress_text_for(summary: &TaskSummary, progress: &Progress) -> String {
     }
 }
 
-/// 3FUI `默认时间文本` + `格式化旧版耗时`（完成时）。
-fn elapsed_text_for(state: &mut QueueState, summary: &TaskSummary, id: &str) -> String {
+/// 3FUI `默认时间文本` + `格式化旧版耗时`（完成时）；同时返回与文本同源的毫秒值。
+fn elapsed_for(state: &mut QueueState, summary: &TaskSummary, id: &str) -> (String, u64) {
+    let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     // 断开任务（3FUI `恢复进程仍在运行`）无法读取实时输出：总耗时用「已保存耗时 + 计时器」
     // 的冻结值（`TaskSummary::elapsed`，引擎恢复时含 saved_elapsed），不再本地累加。
     if summary.disconnected {
         state.timers.remove(id);
-        return format_compact_time(summary.elapsed.as_secs_f64());
+        return (
+            format_compact_time(summary.elapsed.as_secs_f64()),
+            millis(summary.elapsed),
+        );
     }
     match summary.state {
-        TaskState::Pending => String::new(),
-        TaskState::Completed => format!("耗时 {}", format_old_elapsed(summary.elapsed)),
+        TaskState::Pending => (String::new(), millis(summary.elapsed)),
+        TaskState::Completed => (
+            format!("耗时 {}", format_old_elapsed(summary.elapsed)),
+            millis(summary.elapsed),
+        ),
         TaskState::Running => {
             let tracker = state
                 .timers
@@ -1830,7 +1839,8 @@ fn elapsed_text_for(state: &mut QueueState, summary: &TaskSummary, id: &str) -> 
             if tracker.since.is_none() {
                 *tracker = ElapsedTracker::running(summary.elapsed);
             }
-            format_compact_time(tracker.elapsed().as_secs_f64())
+            let elapsed = tracker.elapsed();
+            (format_compact_time(elapsed.as_secs_f64()), millis(elapsed))
         }
         TaskState::Paused => {
             let tracker = state
@@ -1838,11 +1848,15 @@ fn elapsed_text_for(state: &mut QueueState, summary: &TaskSummary, id: &str) -> 
                 .entry(id.to_owned())
                 .or_insert_with(|| ElapsedTracker::paused(summary.elapsed));
             tracker.freeze();
-            format_compact_time(tracker.elapsed().as_secs_f64())
+            let elapsed = tracker.elapsed();
+            (format_compact_time(elapsed.as_secs_f64()), millis(elapsed))
         }
         TaskState::Stopped | TaskState::Error => {
             state.timers.remove(id);
-            format_compact_time(summary.elapsed.as_secs_f64())
+            (
+                format_compact_time(summary.elapsed.as_secs_f64()),
+                millis(summary.elapsed),
+            )
         }
     }
 }
@@ -1922,6 +1936,7 @@ fn task_view(
     latest_log: Option<String>,
     log_is_error: bool,
     progress: &Progress,
+    elapsed_ms: u64,
     elapsed_text: String,
     completed_size: Option<SizeValue>,
     estimate_size_over_input: &mut HashSet<String>,
@@ -2009,7 +2024,7 @@ fn task_view(
         command_line: command_line.to_owned(),
         parameter_overview: parameter_overview.clone(),
         failure: summary.failure.clone(),
-        dto: task_dto(summary),
+        dto: task_dto_with_progress(summary, progress, elapsed_ms),
     }
 }
 
@@ -2814,6 +2829,7 @@ mod tests {
             None,
             false,
             &summary.progress,
+            0,
             "耗时 1 分 2 秒".to_owned(),
             Some(SizeValue {
                 output: Some(2048),
@@ -2854,6 +2870,7 @@ mod tests {
             None,
             false,
             &running.progress,
+            0,
             "1s".to_owned(),
             None,
             &mut estimate,
@@ -2869,6 +2886,7 @@ mod tests {
             None,
             false,
             &running.progress,
+            0,
             "1s".to_owned(),
             None,
             &mut estimate,
@@ -2884,6 +2902,7 @@ mod tests {
             None,
             true,
             &error.progress,
+            0,
             String::new(),
             None,
             &mut HashSet::new(),
@@ -2898,6 +2917,7 @@ mod tests {
             None,
             false,
             &paused.progress,
+            0,
             "3s".to_owned(),
             None,
             &mut HashSet::new(),
@@ -2923,6 +2943,7 @@ mod tests {
             None,
             false,
             &paused.progress,
+            0,
             "2s".to_owned(),
             None,
             &mut HashSet::new(),
@@ -2942,6 +2963,7 @@ mod tests {
             None,
             false,
             &running.progress,
+            0,
             "10s".to_owned(),
             None,
             &mut HashSet::new(),
@@ -2962,6 +2984,7 @@ mod tests {
                 None,
                 false,
                 &summary.progress,
+                0,
                 elapsed.to_owned(),
                 None,
                 &mut HashSet::new(),
@@ -2981,6 +3004,7 @@ mod tests {
             None,
             false,
             &no_eta.progress,
+            0,
             "2s".to_owned(),
             None,
             &mut HashSet::new(),
@@ -5732,6 +5756,87 @@ mod tests {
         })
         .expect("notice 应发布 Notice");
         assert_eq!(notice, (NoticeLevel::Info, "派生通知".to_owned(), None));
+        service.shutdown_workers();
+    }
+
+    /// 运行视图的 `TaskView.dto`/任务详情 DTO 必须取实时 progress 与计时器 elapsed；
+    /// 引擎摘要里旧的 `summary.progress`/`summary.elapsed` 不得泄漏进 Web DTO。
+    #[test]
+    fn task_view_dto_uses_live_progress_and_elapsed() {
+        let (service, _events) = bare_service();
+        let mut summary = summary_for(TaskState::Running);
+        summary.executing = true;
+        summary.current_step = 1;
+        summary.step_count = 2;
+        summary.step_display = "二次编码".to_owned();
+        summary.step_state = StepState::Running;
+        summary.elapsed = Duration::from_millis(1_000);
+        summary.progress = Progress {
+            percent: 0.1,
+            speed_text: "0.2x".to_owned(),
+            bitrate_text: "100 kbps".to_owned(),
+            size_kb: 10,
+            ..Progress::default()
+        };
+        let task_id = summary.id.clone();
+        service.apply_event(&QueueEvent::Snapshot(vec![summary.clone()]));
+        // 第一次构建视图会建立运行计时器；随后注入实时 Progress 缓存（与引擎摘要不同）。
+        let before = service.snapshot_shared();
+        assert_eq!(before.tasks[0].dto.progress.percent, Some(10.0));
+        std::thread::sleep(Duration::from_millis(80));
+        let live = Progress {
+            percent: 0.6,
+            percent_text: "60%".to_owned(),
+            speed: 2.5,
+            speed_text: "250%".to_owned(),
+            bitrate: 1_500.0,
+            bitrate_text: "1500 kbps".to_owned(),
+            size_kb: 2_048,
+            size_text: "2 MB".to_owned(),
+            estimate_text: "4 MB".to_owned(),
+            eta_text: "30s".to_owned(),
+            ..Progress::default()
+        };
+        service.apply_event(&QueueEvent::TaskProgress {
+            id: task_id.clone(),
+            progress: Box::new(live.clone()),
+        });
+        let snapshot = service.snapshot_shared();
+        let view = &snapshot.tasks[0];
+        assert_eq!(view.progress, 0.6, "TaskView 本身取实时进度");
+        let dto = &view.dto;
+        assert_eq!(
+            dto.progress.percent,
+            Some(60.0),
+            "TaskView.dto 必须取实时 progress，不能取滞后的 summary.progress"
+        );
+        assert_eq!(dto.progress.speed, Some(2.5));
+        assert_eq!(dto.progress.bitrate, Some(1_500.0));
+        assert_eq!(dto.progress.size_bytes, Some(2_048 * 1024));
+        assert_eq!(
+            dto.current_step, summary.current_step,
+            "current_step 保持与任务视图摘要一致"
+        );
+        assert_eq!(dto.step_display, "二次编码");
+        assert_eq!(dto.step_state, "running");
+        assert!(
+            dto.elapsed_ms > 1_000,
+            "TaskView.dto.elapsed_ms 必须取运行计时器实时值（> summary 的 1000ms），实际 {}",
+            dto.elapsed_ms
+        );
+        assert_eq!(dto.progress.elapsed_ms, Some(dto.elapsed_ms));
+        assert_eq!(
+            summary.progress.percent, 0.1,
+            "测试前提：引擎摘要旧进度与实时缓存不同"
+        );
+        assert_eq!(summary.elapsed, Duration::from_millis(1_000));
+        let detail = service.task_detail("task-1").expect("任务详情应存在");
+        assert_eq!(detail.task.progress.percent, Some(60.0));
+        assert_eq!(detail.task.current_step, 1);
+        assert!(
+            detail.task.elapsed_ms > 1_000,
+            "TaskDetailDto 的 task 也必须使用实时 elapsed"
+        );
         service.shutdown_workers();
     }
 

@@ -21,7 +21,7 @@ pub mod whisper;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
@@ -31,6 +31,7 @@ use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
 use ffmpegfreeui_rs_core::tools::extract::ExtractTarget;
 use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput};
+use ffmpegfreeui_rs_core::tools::quality::page::{QualityPageConfig, QualityRunSnapshot};
 use ffmpegfreeui_rs_core::tools::quality::{QualityCommand, QualityJob};
 use ffmpegfreeui_rs_core::tools::whisper::WhisperOptions;
 use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
@@ -143,6 +144,9 @@ pub enum ServerToolRequest {
         note: String,
         /// 是否保留已有成绩（只跑缺失项）。
         preserve_existing: bool,
+        /// 当前页面配置（Web 持久化：随质量 run 请求携带 `page_config`，路由级写入
+        /// 页面存储；桌面宿主忽略，仍走本地文件桥）。
+        page_config: Option<Box<QualityPageConfig>>,
     },
     /// 比特率分析（`/tools/bitrate/run`）。
     Bitrate {
@@ -224,6 +228,183 @@ pub fn whisper_filter_disabled_reason(available: Option<bool>) -> Option<&'stati
         let _ = available;
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// 质量评测页持久化宿主（Web 宿主提供；桌面不提供 → 继续本地 `QualityPage.json` 文件桥）
+// ---------------------------------------------------------------------------
+
+/// 服务端质量页 blocked 原因 + 中文消息（页面文件损坏/字段非法/版本较新）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityPageBlockedView {
+    /// `corrupt` / `invalid` / `version_newer`。
+    pub reason: String,
+    /// 面向用户的简体中文提示（服务端返回，沿用桌面加载文案）。
+    pub message: String,
+}
+
+/// 质量页 GET 视图（`GET /api/v1/quality/page` 的客户端映射）。
+#[derive(Debug, Clone, Default)]
+pub struct QualityPageHostView {
+    /// 规范化 v4 文档（缺失/blocked 时为 `None`）。
+    pub document: Option<serde_json::Value>,
+    /// 当前活动中质量运行 id（刷新后据此附着轮询）。
+    pub active_run_id: Option<String>,
+    /// 产生当前 evaluation 的最近 Web 运行 id（终态回读校验用）。
+    pub evaluation_run_id: Option<String>,
+    /// blocked 状态（正常/缺失为 `None`）。
+    pub blocked: Option<QualityPageBlockedView>,
+    /// 宿主按 core 共享还原逻辑恢复的运行快照（含 frames；blocked 时为 `None`）。
+    ///
+    /// 共享页面在应用 Ready 视图时把该快照写回 [`quality::QualityRunState`]（若当前
+    /// 未运行），用于刷新/首次进入恢复表格与图表曲线；活动运行由宿主重建跟踪并轮询。
+    pub snapshot: Option<QualityRunSnapshot>,
+}
+
+/// 质量页宿主加载状态。
+#[derive(Debug, Clone)]
+pub enum QualityPageHostLoad {
+    /// 已发起 GET，等待结果（首次加载门控开始评测/配置写）。
+    Loading,
+    /// 已取得服务端视图（含空页面/blocked）。
+    Ready(Box<QualityPageHostView>),
+    /// 读取失败（404/405/网络/500 等；不静默回退本地文件路径）。
+    Failed(String),
+}
+
+/// 质量页持久化宿主共享状态快照（页面每帧读取）。
+#[derive(Debug, Clone, Default)]
+pub struct QualityPageHostSnapshot {
+    /// 当前加载状态（`None` = 尚未请求）。
+    pub load: Option<QualityPageHostLoad>,
+    /// 每次加载状态变化自增（页面据此应用一次配置/错误）。
+    pub load_revision: u64,
+    /// 最近一次待展示的宿主错误（读取/保存/动作），`error_revision` 自增表示新事件。
+    pub error: Option<String>,
+    /// 错误事件序号。
+    pub error_revision: u64,
+    /// 是否有配置保存在途。
+    pub saving: bool,
+    /// 是否有待保存/重试的配置（运行中冻结或失败积压）。
+    pub save_pending: bool,
+    /// 会话代次：登出/401/重置时自增，页面据此清理本地持久化状态并重新 GET。
+    pub epoch: u64,
+}
+
+/// 质量页持久化宿主共享状态（ui-web 异步更新；共享页面每帧读取）。
+#[derive(Debug, Default)]
+pub struct QualityPageHostState {
+    inner: Mutex<QualityPageHostSnapshot>,
+}
+
+impl QualityPageHostState {
+    /// 新建空状态。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QualityPageHostSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 当前快照。
+    #[must_use]
+    pub fn snapshot(&self) -> QualityPageHostSnapshot {
+        self.lock().clone()
+    }
+
+    /// 首次请求开始：仅当尚未有加载结果时进入 `Loading`。
+    pub fn begin_load(&self) {
+        let mut snapshot = self.lock();
+        if snapshot.load.is_none() {
+            snapshot.load = Some(QualityPageHostLoad::Loading);
+            snapshot.load_revision = snapshot.load_revision.wrapping_add(1);
+        }
+    }
+
+    /// 应用成功读取的服务端视图。
+    pub fn apply_load(&self, view: QualityPageHostView) {
+        let mut snapshot = self.lock();
+        snapshot.load = Some(QualityPageHostLoad::Ready(Box::new(view)));
+        snapshot.load_revision = snapshot.load_revision.wrapping_add(1);
+        if snapshot.error.take().is_some() {
+            snapshot.error_revision = snapshot.error_revision.wrapping_add(1);
+        }
+    }
+
+    /// 应用首次读取失败（明确报错；不进入无持久化回退路径）。
+    pub fn apply_load_error(&self, message: String) {
+        let mut snapshot = self.lock();
+        snapshot.load = Some(QualityPageHostLoad::Failed(message.clone()));
+        snapshot.load_revision = snapshot.load_revision.wrapping_add(1);
+        snapshot.error = Some(message);
+        snapshot.error_revision = snapshot.error_revision.wrapping_add(1);
+    }
+
+    /// 记录一条宿主错误（保存/动作/终态回读失败）。
+    pub fn set_error(&self, message: String) {
+        let mut snapshot = self.lock();
+        snapshot.error = Some(message);
+        snapshot.error_revision = snapshot.error_revision.wrapping_add(1);
+    }
+
+    /// 清除当前宿主错误。
+    pub fn clear_error(&self) {
+        let mut snapshot = self.lock();
+        if snapshot.error.take().is_some() {
+            snapshot.error_revision = snapshot.error_revision.wrapping_add(1);
+        }
+    }
+
+    /// 更新配置保存单飞/积压状态。
+    pub fn set_saving(&self, saving: bool, save_pending: bool) {
+        let mut snapshot = self.lock();
+        snapshot.saving = saving;
+        snapshot.save_pending = save_pending;
+    }
+
+    /// 更新 Ready 视图中的活动/评估运行 id（运行开始/终态；不触发配置重放）。
+    pub fn update_run_ids(&self, active_run_id: Option<String>, evaluation_run_id: Option<String>) {
+        let mut snapshot = self.lock();
+        if let Some(QualityPageHostLoad::Ready(view)) = snapshot.load.as_mut() {
+            view.active_run_id = active_run_id;
+            view.evaluation_run_id = evaluation_run_id;
+        }
+    }
+
+    /// 会话结束/重置：清空加载、错误与待保存状态并自增代次。
+    pub fn reset_session(&self) {
+        let mut snapshot = self.lock();
+        snapshot.epoch = snapshot.epoch.wrapping_add(1);
+        snapshot.load = None;
+        snapshot.load_revision = snapshot.load_revision.wrapping_add(1);
+        snapshot.error = None;
+        snapshot.error_revision = snapshot.error_revision.wrapping_add(1);
+        snapshot.saving = false;
+        snapshot.save_pending = false;
+    }
+}
+
+/// 质量页持久化宿主能力（Web/`HttpToolsHost` 实现；桌面宿主不提供）。
+pub trait QualityPagePersistence: Send + Sync {
+    /// 当前共享状态快照（UI 每帧轮询）。
+    fn snapshot(&self) -> QualityPageHostSnapshot;
+    /// 启动/重试首次页面读取（幂等；宿主负责单飞、失败退避与会话判断）。
+    fn ensure_loaded(&self);
+    /// 以服务端为准重新读取页面（动作/保存失败后对齐；可选实现）。
+    fn reload(&self) {}
+    /// 保存当前页面配置（宿主负责单飞/合并/失败重试；运行中冻结）。
+    fn save_config(&self, _config: QualityPageConfig);
+    /// 清除记录（`path=None` 清除全部）；本地 UI 语义已先行。
+    fn clear_records(&self, _path: Option<String>);
+    /// 移除文件（`all=true` 移除全部候选与记录）；本地 UI 语义已先行。
+    ///
+    /// `config` 为本地移除后的当前页面配置：宿主据此在 remove 成功后对齐保存基线、
+    /// 串行化/失效移除前的在途配置保存，并补发与 UI 一致的最新配置。
+    fn remove_files(&self, _paths: Vec<String>, _all: bool, _config: QualityPageConfig);
 }
 
 /// 工具页数据/执行宿主（app 侧实现）。
@@ -356,6 +537,26 @@ pub trait ToolsHost: Send + Sync {
         _preserve_existing: bool,
     ) -> Result<(), String> {
         Err("当前工具运行器不支持质量评测".to_owned())
+    }
+
+    /// 提交一轮质量评测并附带当前页面配置（Web 持久化：随 run 请求发送 `page_config`）。
+    ///
+    /// 桌面宿主未实现质量页持久化，默认忽略 `page_config` 并转发到
+    /// [`ToolsHost::submit_quality_run`]，保持既有本地文件桥行为不变。
+    fn submit_quality_run_with_page_config(
+        &self,
+        job: ffmpegfreeui_rs_core::tools::quality::QualityJob,
+        commands: Vec<ffmpegfreeui_rs_core::tools::quality::QualityCommand>,
+        note: String,
+        preserve_existing: bool,
+        _page_config: Option<QualityPageConfig>,
+    ) -> Result<(), String> {
+        self.submit_quality_run(job, commands, note, preserve_existing)
+    }
+
+    /// 质量页持久化宿主（默认 `None` = 桌面本地 `QualityPage.json` 文件桥）。
+    fn quality_page_persistence(&self) -> Option<Arc<dyn QualityPagePersistence>> {
+        None
     }
 }
 

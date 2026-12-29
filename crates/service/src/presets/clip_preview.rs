@@ -7,6 +7,8 @@
 //! - 截帧参数与 UI 一致：`-nostdin -hide_banner -loglevel error [-ss <ts>] -i <input>
 //!   -frames:v 1 -q:v 1 <唯一临时 PNG> -y`（等价于 image2pipe 输出；临时 PNG 读回后
 //!   由守卫在成功/失败/超时路径清理，超时 20 秒）；
+//! - 启动 ffmpeg 命中 `ETXTBSY`（可执行文件正被写入/并行测试 fork 继承写入 fd）时，
+//!   在 2 秒预算内每 10 ms 重试；其它启动错误立即失败；
 //! - 输入必须先经 [`MediaRoots::resolve_media_file`]：仅媒体根内存在的普通文件，根外/符号
 //!   链接逃逸/缺失/目录一律在校验阶段拒绝，不会启动 ffmpeg。
 
@@ -31,6 +33,10 @@ const PREVIEW_IMAGE_EXTENSIONS: &[&str] = &[
 const TEMP_PREFIX: &str = "ffmpegfreeui-rs-crop-preview-";
 /// ffmpeg 截帧超时（与 UI 一致）。
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
+/// 启动 ffmpeg 命中 `ETXTBSY` 时的有限重试预算。
+const SPAWN_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// 启动重试间隔（与平台版本检测一致的小间隔）。
+const SPAWN_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -142,10 +148,24 @@ impl ClipPreviewer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|source| ClipPreviewError::Spawn {
-            ffmpeg: self.ffmpeg.clone(),
-            source,
-        })?;
+        let spawn_deadline = Instant::now() + SPAWN_BUSY_RETRY_BUDGET;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(source) => {
+                    if ffmpegfreeui_rs_platform::command::spawn_is_transiently_busy(&source)
+                        && Instant::now() < spawn_deadline
+                    {
+                        std::thread::sleep(SPAWN_BUSY_RETRY_INTERVAL);
+                        continue;
+                    }
+                    return Err(ClipPreviewError::Spawn {
+                        ffmpeg: self.ffmpeg.clone(),
+                        source,
+                    });
+                }
+            }
+        };
 
         let deadline = Instant::now() + FFMPEG_TIMEOUT;
         let status = loop {
@@ -257,7 +277,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -549,6 +569,42 @@ mod tests {
                 "符号链接逃逸不得留下临时文件"
             );
         }
+    }
+
+    /// 回归：假 ffmpeg 仍被写入（持有可写句柄，等价于并行测试 fork 时继承写入 fd，
+    /// 或外部安装器正在替换二进制）时 exec 会得到 `ETXTBSY`；截帧应在有限预算内
+    /// 小间隔重试，而不是把该次启动直接判为失败。
+    #[cfg(unix)]
+    #[test]
+    fn clip_preview_retries_while_fake_ffmpeg_is_being_written() {
+        let tree = TempTree::new("busy");
+        let args_file = tree.path().join("args-busy.txt");
+        let script = write_fake_ffmpeg(&tree, "fake-ffmpeg-busy", &args_file, 0);
+        let (previewer, _media, tmp) = clip_previewer(&tree, &script);
+        let video = tree.file("media/clip.mp4", b"x");
+
+        // 持有可写句柄：此时 exec 该脚本会返回 ETXTBSY；稍后释放，模拟并行测试
+        // fork 时继承写入 fd / 外部安装器正在替换二进制。
+        let busy = fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .expect("打开夹具写句柄");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(busy);
+        });
+
+        let bytes = previewer
+            .render(&video, "第一帧")
+            .expect("短暂 ETXTBSY 应在预算内重试成功");
+        release.join().expect("释放写句柄线程不应 panic");
+        assert_eq!(bytes, b"FAKE-PNG-BYTES");
+        assert_eq!(read_args(&args_file)[0], "-nostdin");
+        assert!(
+            temp_entries(&tmp).is_empty(),
+            "重试成功后不得残留临时文件：{:?}",
+            temp_entries(&tmp)
+        );
     }
 
     #[cfg(unix)]

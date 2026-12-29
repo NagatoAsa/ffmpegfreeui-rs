@@ -30,7 +30,7 @@ use ffmpegfreeui_rs_platform::ffmpeg_versions::{
 use crate::components::badge::{StatusTone, status_badge};
 use crate::components::menu::{menu_item, menu_item_checked, menu_separator};
 use crate::events::{FfmpegVersionScanResult, NotificationLevel, UiCommand};
-use crate::state::{AppState, with_ffmpeg_permission_hint};
+use crate::state::{AppState, FFMPEG_CHMOD_HINT, with_ffmpeg_permission_hint};
 use crate::theme::Theme;
 use crate::widgets::{self, ColumnWidth, TableColumn};
 
@@ -640,6 +640,18 @@ fn handle_dropped_paths(
     add_ffmpeg_folders(state, &paths, outcome, cmd_tx);
 }
 
+/// 未识别到组件时保留原提示并追加与权限错误一致的 `chmod +x` 提示
+/// （`identify_custom_dirs` 只识别可执行组件；文件存在但无执行权限也会落到该提示）。
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn with_no_component_hint(message: impl Into<String>) -> String {
+    let message = message.into();
+    if message.contains("chmod +x") {
+        message
+    } else {
+        format!("{message}\n{FFMPEG_CHMOD_HINT}")
+    }
+}
+
 /// 从目录/文件路径识别并登记自定义 FFmpeg 目录（文件取父目录；目录检查自身与 `bin`）。
 #[cfg(not(target_arch = "wasm32"))]
 fn add_ffmpeg_folders(
@@ -656,7 +668,7 @@ fn add_ffmpeg_folders(
     if identified.is_empty() {
         state.notify(
             NotificationLevel::Warning,
-            "这个文件夹中没有 ffmpeg、ffprobe 或 ffplay",
+            with_no_component_hint("这个文件夹中没有 ffmpeg、ffprobe 或 ffplay"),
         );
         return;
     }
@@ -2228,12 +2240,14 @@ mod tests {
         );
         assert!(!no_component.changed && !no_component.save_requested);
         assert_eq!(state.settings.ffmpeg_versions.custom_dirs.len(), 2);
+        let no_component_text =
+            with_no_component_hint("这个文件夹中没有 ffmpeg、ffprobe 或 ffplay");
         assert_eq!(
             state
                 .notifications
                 .back()
                 .map(|notice| notice.text.as_str()),
-            Some("这个文件夹中没有 ffmpeg、ffprobe 或 ffplay")
+            Some(no_component_text.as_str())
         );
         assert!(cmd_rx.try_recv().is_err(), "未识别到目录不触发扫描/保存");
 
@@ -2455,5 +2469,25 @@ mod tests {
         let text = web_capability_error_text(missing);
         assert_eq!(text, format!("能力不可用：{missing}"));
         assert!(!text.contains("chmod +x"));
+    }
+
+    #[test]
+    fn no_component_warning_keeps_original_and_adds_chmod_hint() {
+        let original = "这个文件夹中没有 ffmpeg、ffprobe 或 ffplay";
+        let text = with_no_component_hint(original);
+        assert!(text.starts_with(original), "必须保留原提示信息：{text}");
+        assert!(text.contains("chmod +x"), "应给出 chmod 提示：{text}");
+        for component in ["ffmpeg", "ffprobe", "ffplay"] {
+            assert!(text.contains(component), "应列出组件 {component}：{text}");
+        }
+        assert!(
+            text.contains("缺少执行权限"),
+            "应与已有权限提示使用同一说明：{text}"
+        );
+        assert_eq!(
+            with_no_component_hint(text.clone()),
+            text,
+            "已带提示的消息应幂等，不重复追加"
+        );
     }
 }

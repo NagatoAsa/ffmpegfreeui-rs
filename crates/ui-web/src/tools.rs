@@ -14,17 +14,19 @@
 //!   /tools/{tool}/run`; queue tools notify + refresh the queue, run tools
 //!   store the `run_id` and poll `GET /tools/runs/{id}` every
 //!   [`model::RUN_POLL_INTERVAL_MS`];
-//! - cancellation sends `DELETE /tools/runs/{id}` and marks the shared UI run
-//!   state cancelled on `204` (polling stops);
+//! - cancellation sends `DELETE /tools/runs/{id}`; bitrate keeps polling to its
+//!   terminal status so partial per-file results and the current file's
+//!   `Stopped` error are applied (other run tools stop tracking on `204`);
 //! - `start_vmaf_model_check` (`POST /tools/vmaf-model-check`), polling
 //!   (`GET`, every [`model::VMAF_CHECK_POLL_INTERVAL_MS`]) and cancellation
 //!   (`DELETE`) mirror the service `VmafCheckState` into the UI
 //!   `VmafModelCheckState` (VMAF per-model check); generation/last-check
 //!   epoch and session end drop stale results;
 //! - quality metric summaries are mapped from `notice` SSE events
-//!   ([`handle_sse_notice`]) because the frozen run DTO carries no results;
-//!   bitrate per-file numeric results are marked unavailable rather than
-//!   fabricated;
+//!   ([`handle_sse_notice`]); terminal bitrate runs carry per-file summaries in
+//!   `/tools/runs/{id}` and the Web fetches the points pages before handing the
+//!   run to the tracker (a terminal Completed/Cancelled run without results
+//!   surfaces an explicit protocol error instead of an unavailable marker);
 //! - no local process/thread/filesystem/ffmpeg is used; all work is fetch +
 //!   `spawn_local` driven by the browser.
 
@@ -35,9 +37,12 @@ use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
 use ffmpegfreeui_rs_core::probe::MediaInfo;
 use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
-#[cfg(feature = "e2e")]
-use ffmpegfreeui_rs_core::tools::quality::QualityMetric;
-use ffmpegfreeui_rs_core::tools::quality::{QualityCommand, QualityJob, QualityResult};
+use ffmpegfreeui_rs_core::tools::quality::page::{
+    QualityCellState, QualityPageConfig, metric_index,
+};
+use ffmpegfreeui_rs_core::tools::quality::{
+    QualityCommand, QualityJob, QualityMetric, QualityResult,
+};
 use ffmpegfreeui_rs_platform_wasm::ffmpeg::{FfmpegCapabilities, FfmpegVersion};
 use ffmpegfreeui_rs_ui::events::{AppUiEvent, UiNoticeLevel};
 use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::StreamProbeState;
@@ -45,11 +50,10 @@ use ffmpegfreeui_rs_ui::pages::tools::bitrate::{
     BitrateFileStatus, BitrateRequestFile, BitrateRunState,
 };
 use ffmpegfreeui_rs_ui::pages::tools::extract::ExtractRunState;
-#[cfg(feature = "e2e")]
-use ffmpegfreeui_rs_ui::pages::tools::quality::QualityCellState;
 use ffmpegfreeui_rs_ui::pages::tools::quality::{QualityRunState, VmafModelCheckState};
 use ffmpegfreeui_rs_ui::pages::tools::{
-    ServerToolRequest, ToolNotifyLevel, ToolRunRequest, ToolsHost,
+    QualityPageBlockedView, QualityPageHostLoad, QualityPageHostState, QualityPageHostView,
+    QualityPagePersistence, ServerToolRequest, ToolNotifyLevel, ToolRunRequest, ToolsHost,
 };
 use serde_json::Value;
 #[cfg(feature = "e2e")]
@@ -59,9 +63,10 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{self, WebState};
 use crate::core::tools as model;
 use crate::core::tools::{
-    BitrateAction, CAPABILITIES_RETRY_INTERVAL_MS, CancelOutcome, ExtractAction,
-    PROBE_PENDING_MESSAGE, PlanGate, ProbeLookup, QualityAction, QualityTracker, RunStart,
-    ToolCapabilities, ToolKind, ToolRunStatus,
+    BitrateAction, BitrateFileErrorKind, BitrateResultAssembler, BitrateRetrievalOutcome,
+    CAPABILITIES_RETRY_INTERVAL_MS, CancelOutcome, ExtractAction, PROBE_PENDING_MESSAGE,
+    ParsedToolRunStatus, PlanGate, ProbeLookup, QualityAction, QualityTracker,
+    RUN_NOT_FOUND_MESSAGE, RunStart, RunState, ToolCapabilities, ToolKind, ToolRunStatus,
 };
 use crate::queue_bridge::QueueBridgeHttp;
 
@@ -77,6 +82,8 @@ struct Shared {
     extract_state: Arc<ExtractRunState>,
     bitrate_state: Arc<BitrateRunState>,
     quality_state: Arc<QualityRunState>,
+    quality_page_state: Arc<QualityPageHostState>,
+    quality_page_persistence: OnceLock<Arc<dyn QualityPagePersistence>>,
 }
 
 /// Tools-host inner state (caches/trackers; all guarded by one mutex).
@@ -97,6 +104,16 @@ struct Inner {
     quality_run_id: Option<String>,
     quality_generation: u64,
     quality_cancel_sent: bool,
+    /// 服务端质量运行仍在活动（运行开始到终态轮询/附着）。配置保存期间冻结。
+    quality_run_active: bool,
+    /// 质量页配置保存单飞/合并/失败重试状态机。
+    quality_page: model::QualityConfigSaver,
+    /// 页面首次读取/重新读取在途。
+    quality_page_load_in_flight: bool,
+    /// 首次读取失败后的自动重试时间（`Date.now()` 毫秒）。
+    quality_page_load_retry_at: Option<f64>,
+    /// 页面读取尝试代次（会话重置/新请求后丢弃迟到响应）。
+    quality_page_load_attempt: u64,
     stream_probe: Option<Arc<StreamProbeState>>,
     /// Current VMAF per-model check state (Web polling mirror of the service
     /// `VmafCheckState`; `None` = no check started in this browser session).
@@ -132,6 +149,11 @@ impl Inner {
             quality_run_id: None,
             quality_generation: 0,
             quality_cancel_sent: false,
+            quality_run_active: false,
+            quality_page: model::QualityConfigSaver::new(),
+            quality_page_load_in_flight: false,
+            quality_page_load_retry_at: None,
+            quality_page_load_attempt: 0,
             stream_probe: None,
             vmaf_check: None,
             vmaf_check_generation: 0,
@@ -169,6 +191,63 @@ impl Inner {
     }
 }
 
+/// [`QualityPagePersistence`] adapter over the shared HTTP tools host state.
+struct HttpQualityPagePersistence {
+    shared: Arc<Shared>,
+}
+
+impl QualityPagePersistence for HttpQualityPagePersistence {
+    fn snapshot(&self) -> ffmpegfreeui_rs_ui::pages::tools::QualityPageHostSnapshot {
+        self.shared.quality_page_state.snapshot()
+    }
+
+    fn ensure_loaded(&self) {
+        HttpToolsHost::ensure_quality_page_loaded(&self.shared);
+    }
+
+    fn reload(&self) {
+        HttpToolsHost::spawn_quality_page_reload(&self.shared);
+    }
+
+    fn save_config(&self, config: QualityPageConfig) {
+        HttpToolsHost::save_quality_page_config(&self.shared, config);
+    }
+
+    fn clear_records(&self, path: Option<String>) {
+        HttpToolsHost::spawn_quality_page_clear(&self.shared, path);
+    }
+
+    fn remove_files(&self, paths: Vec<String>, all: bool, config: QualityPageConfig) {
+        HttpToolsHost::spawn_quality_page_remove(&self.shared, paths, all, config);
+    }
+}
+
+/// Purpose of a `GET /api/v1/quality/page` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityPageLoadPurpose {
+    /// First load of the page (gates start/config writes; failures retried with backoff).
+    Initial,
+    /// Server-authoritative refresh after an action/save rejection.
+    Reload,
+}
+
+/// Failure of a quality page GET (session expiry handled by the API client).
+enum QualityPageFetchError {
+    /// The session ended while the request was in flight.
+    Unauthenticated,
+    /// Non-2xx response with server error envelope/text.
+    Http { status: u16, text: String },
+    /// Transport failure.
+    Transport(String),
+    /// Malformed success body.
+    Parse(String),
+}
+
+/// Fixed prefix for clear action failures (matches the service message).
+const QUALITY_PAGE_CLEAR_FAILED_MESSAGE: &str = "清除质量评测页面记录失败";
+/// Fixed prefix for remove action failures (matches the service message).
+const QUALITY_PAGE_REMOVE_FAILED_MESSAGE: &str = "移除质量评测页面文件失败";
+
 /// Browser-side tools host installed by the WebUI shell.
 pub struct HttpToolsHost {
     shared: Arc<Shared>,
@@ -186,7 +265,14 @@ impl HttpToolsHost {
             extract_state: ExtractRunState::new(),
             bitrate_state: BitrateRunState::new(),
             quality_state: QualityRunState::new(),
+            quality_page_state: Arc::new(QualityPageHostState::new()),
+            quality_page_persistence: OnceLock::new(),
         });
+        let _ = shared
+            .quality_page_persistence
+            .set(Arc::new(HttpQualityPagePersistence {
+                shared: Arc::clone(&shared),
+            }));
         let _ = ACTIVE.set(Arc::clone(&shared));
         Arc::new(Self { shared })
     }
@@ -397,7 +483,12 @@ impl HttpToolsHost {
                 output_dir,
                 targets,
             } => model::extract_body(source, output_dir, targets),
-            ServerToolRequest::Quality { job, .. } => model::quality_body(job),
+            ServerToolRequest::Quality {
+                job,
+                preserve_existing,
+                page_config,
+                ..
+            } => model::quality_body(job, *preserve_existing, page_config.as_deref()),
             ServerToolRequest::Bitrate {
                 files,
                 precision,
@@ -435,10 +526,12 @@ impl HttpToolsHost {
                     commands,
                     note,
                     preserve_existing,
+                    ..
                 } => {
                     inner.quality_generation = inner.quality_generation.wrapping_add(1);
                     inner.quality_run_id = None;
                     inner.quality_cancel_sent = false;
+                    inner.quality_run_active = true;
                     inner.quality = QualityTracker::new(model::quality_cell_plans(commands));
                     let candidates: Vec<String> = job
                         .candidates
@@ -645,11 +738,19 @@ impl HttpToolsHost {
                         false
                     } else {
                         inner.set_run_id(tool, Some(run_id.clone()));
+                        if tool == ToolKind::Quality {
+                            inner.quality_run_active = true;
+                        }
                         true
                     }
                 };
                 if !accepted {
                     return;
+                }
+                if tool == ToolKind::Quality {
+                    shared
+                        .quality_page_state
+                        .update_run_ids(Some(run_id.clone()), Some(run_id.clone()));
                 }
                 Self::push_notice(
                     &shared.web,
@@ -690,11 +791,130 @@ impl HttpToolsHost {
                 ToolKind::Quality => {
                     shared.quality_state.finish(false, Some(&message));
                     inner.quality_generation = inner.quality_generation.wrapping_add(1);
+                    inner.quality_run_active = false;
                 }
                 ToolKind::Concat | ToolKind::Mux | ToolKind::Whisper => {}
             }
         }
+        if tool == ToolKind::Quality {
+            shared.quality_page_state.update_run_ids(None, None);
+        }
         Self::push_notice(&shared.web, ToolNotifyLevel::Error, message);
+    }
+
+    /// Assemble one terminal bitrate status: fetch the paged points after the
+    /// summary and rebuild the complete per-file analyses before the tracker
+    /// sees the status.
+    ///
+    /// Returns `None` when the session or run generation became stale; the
+    /// caller stops polling without applying anything. Page failures are
+    /// recorded per file and the returned status is a client-side `Failed`
+    /// preserving the files that did succeed. An over-budget summary is a
+    /// protocol error: no page is requested and the whole run fails.
+    async fn complete_bitrate_status(
+        shared: &Arc<Shared>,
+        generation: u64,
+        status: &ParsedToolRunStatus,
+        run_id: &str,
+    ) -> Option<ToolRunStatus> {
+        let Some(result) = status.bitrate.as_ref() else {
+            return Some(status.assemble_bitrate_results(BitrateRetrievalOutcome::default()));
+        };
+        if !status.state.is_terminal() {
+            return Some(status.assemble_bitrate_results(BitrateRetrievalOutcome::default()));
+        }
+        if let Some(error) = model::bitrate_run_budget_error(&result.files) {
+            let mut failed = status.clone();
+            failed.state = RunState::Failed;
+            failed.error = Some(error);
+            failed.bitrate = None;
+            return Some(failed.assemble_bitrate_results(BitrateRetrievalOutcome::default()));
+        }
+        let mut outcome = BitrateRetrievalOutcome::default();
+        for file in &result.files {
+            let Some(summary) = file.analysis.as_ref() else {
+                continue;
+            };
+            if summary.point_count == 0 {
+                outcome
+                    .analyses
+                    .insert(file.index, summary.clone().into_analysis(Vec::new()));
+                continue;
+            }
+            let mut assembler = match BitrateResultAssembler::new(summary.clone()) {
+                Ok(assembler) => assembler,
+                Err(error) => {
+                    outcome.errors.insert(file.index, error);
+                    continue;
+                }
+            };
+            let mut error = None;
+            while !assembler.is_complete() {
+                if !model::bitrate_fetch_allowed(
+                    shared.web.is_authenticated(),
+                    Self::lock_shared(shared).is_current(ToolKind::Bitrate, generation),
+                ) {
+                    return None;
+                }
+                let request = model::bitrate_points_request(
+                    run_id,
+                    file.index,
+                    assembler.next_offset(),
+                    model::BITRATE_POINTS_PAGE_SIZE,
+                );
+                let result = api::request(&shared.web, request.method, &request.path, None).await;
+                if !model::bitrate_fetch_allowed(
+                    shared.web.is_authenticated(),
+                    Self::lock_shared(shared).is_current(ToolKind::Bitrate, generation),
+                ) {
+                    return None;
+                }
+                match result {
+                    Ok(response) if response.is_success() => {
+                        match model::parse_bitrate_points_page(&response.text) {
+                            Ok(page) => {
+                                if let Err(message) = assembler.push_page(page) {
+                                    error = Some(message);
+                                    break;
+                                }
+                            }
+                            Err(message) => {
+                                error = Some(message);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(response) => {
+                        error = Some(model::api_error_message(response.status, &response.text));
+                        break;
+                    }
+                    Err(message) => {
+                        error = Some(format!("读取响应失败：{message}"));
+                        break;
+                    }
+                }
+            }
+            match error {
+                Some(message) => {
+                    outcome.errors.insert(file.index, message);
+                }
+                None => match assembler.finish() {
+                    Ok(analysis) => {
+                        outcome.analyses.insert(file.index, analysis);
+                    }
+                    Err(message) => {
+                        outcome.errors.insert(file.index, message);
+                    }
+                },
+            }
+        }
+        if !model::bitrate_fetch_allowed(
+            shared.web.is_authenticated(),
+            Self::lock_shared(shared).is_current(ToolKind::Bitrate, generation),
+        ) {
+            return None;
+        }
+        Some(status.assemble_bitrate_results(outcome))
     }
 
     fn spawn_poll(shared: Arc<Shared>, tool: ToolKind, run_id: String, generation: u64) {
@@ -732,7 +952,36 @@ impl HttpToolsHost {
                     Ok(response) if response.is_success() => {
                         match model::parse_run_status(&response.text) {
                             Ok(status) => {
-                                Self::apply_run_status(&shared, tool, generation, &status)
+                                let status = if tool == ToolKind::Bitrate {
+                                    match Self::complete_bitrate_status(
+                                        &shared, generation, &status, &run_id,
+                                    )
+                                    .await
+                                    {
+                                        Some(status) => status,
+                                        None => break,
+                                    }
+                                } else {
+                                    status.assemble_bitrate_results(
+                                        BitrateRetrievalOutcome::default(),
+                                    )
+                                };
+                                let quality_terminal =
+                                    tool == ToolKind::Quality && status.state.is_terminal();
+                                let terminal =
+                                    Self::apply_run_status(&shared, tool, generation, &status);
+                                if quality_terminal && terminal {
+                                    // 终态后回读服务端页面快照（含 frames/曲线）；代次与
+                                    // evaluation_run_id 校验保证新运行丢弃旧回读。
+                                    // 同时补存运行期间积压的最新配置（不依赖回读成功）。
+                                    Self::flush_quality_page_pending_save(&shared);
+                                    Self::spawn_quality_terminal_readback(
+                                        Arc::clone(&shared),
+                                        run_id.clone(),
+                                        generation,
+                                    );
+                                }
+                                terminal
                             }
                             Err(message) => {
                                 Self::fail_tool(
@@ -750,7 +999,7 @@ impl HttpToolsHost {
                             &shared,
                             tool,
                             generation,
-                            "运行记录不存在（服务重启后运行状态丢失）".to_owned(),
+                            RUN_NOT_FOUND_MESSAGE.to_owned(),
                         );
                         true
                     }
@@ -833,12 +1082,25 @@ impl HttpToolsHost {
                             BitrateAction::BeginFile(index) => {
                                 shared.bitrate_state.begin_file(index);
                             }
-                            BitrateAction::MarkUnavailable { index, message } => {
-                                shared.bitrate_state.set_error(
-                                    index,
-                                    BitrateFileStatus::Ready,
-                                    message,
-                                );
+                            BitrateAction::SetStreams {
+                                index,
+                                selected,
+                                available,
+                                duration,
+                            } => {
+                                shared
+                                    .bitrate_state
+                                    .set_streams(index, selected, available, duration);
+                            }
+                            BitrateAction::SetResult { index, analysis } => {
+                                shared.bitrate_state.set_result(index, analysis);
+                            }
+                            BitrateAction::SetError { index, kind, error } => {
+                                let status = match kind {
+                                    BitrateFileErrorKind::Failed => BitrateFileStatus::Failed,
+                                    BitrateFileErrorKind::Stopped => BitrateFileStatus::Stopped,
+                                };
+                                shared.bitrate_state.set_error(index, status, error);
                             }
                             BitrateAction::FailAll(error) => {
                                 notifications.push((
@@ -854,10 +1116,8 @@ impl HttpToolsHost {
                                         "比特率分析已停止".to_owned(),
                                     ));
                                 } else {
-                                    notifications.push((
-                                        ToolNotifyLevel::Info,
-                                        "比特率分析完成（未获取到逐文件数值）".to_owned(),
-                                    ));
+                                    notifications
+                                        .push((ToolNotifyLevel::Info, "比特率分析完成".to_owned()));
                                 }
                                 shared.bitrate_state.finish(cancelled);
                             }
@@ -867,8 +1127,14 @@ impl HttpToolsHost {
                 }
                 ToolKind::Quality => {
                     let actions = inner.quality.on_status(status);
+                    let terminal = status.state.is_terminal();
                     Self::apply_quality_actions(shared, actions, &mut notifications);
-                    inner.quality.is_terminal()
+                    if terminal {
+                        inner.quality_run_active = false;
+                        let run_id = inner.quality_run_id.clone();
+                        shared.quality_page_state.update_run_ids(None, run_id);
+                    }
+                    terminal
                 }
                 ToolKind::Concat | ToolKind::Mux | ToolKind::Whisper => true,
             }
@@ -879,6 +1145,26 @@ impl HttpToolsHost {
         terminal
     }
 
+    /// Frames already restored/recorded for a Done cell (late SSE notices carry no frames
+    /// and must not clear the frames restored by the terminal page read-back).
+    fn existing_done_frames(shared: &Shared, path: &str, metric: QualityMetric) -> Vec<(u32, f64)> {
+        shared
+            .quality_state
+            .snapshot()
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| {
+                let cell = &file.cells[metric_index(metric)];
+                if cell.state == QualityCellState::Done {
+                    cell.frames.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default()
+    }
+
     fn apply_quality_actions(
         shared: &Shared,
         actions: Vec<QualityAction>,
@@ -887,8 +1173,21 @@ impl HttpToolsHost {
         for action in actions {
             match action {
                 QualityAction::BeginMetric { path, metric } => {
-                    shared.quality_state.begin_file(&path);
-                    shared.quality_state.begin_metric(&path, metric);
+                    // Refreshed/attached runs may already hold live frames for a Running
+                    // cell: do not reset it when the poll repeats the current metric.
+                    let already_running = shared
+                        .quality_state
+                        .snapshot()
+                        .files
+                        .iter()
+                        .find(|file| file.path == path)
+                        .is_some_and(|file| {
+                            file.cells[metric_index(metric)].state == QualityCellState::Running
+                        });
+                    if !already_running {
+                        shared.quality_state.begin_file(&path);
+                        shared.quality_state.begin_metric(&path, metric);
+                    }
                 }
                 QualityAction::FinishMetric {
                     path,
@@ -896,12 +1195,13 @@ impl HttpToolsHost {
                     summary,
                 } => {
                     let finished = shared.quality_state.snapshot().finished;
+                    let frames = Self::existing_done_frames(shared, &path, metric);
                     shared.quality_state.finish_metric(
                         &path,
                         metric,
                         &QualityResult {
                             summary: Some(summary),
-                            frames: Vec::new(),
+                            frames,
                             model_note: None,
                             ..Default::default()
                         },
@@ -915,6 +1215,7 @@ impl HttpToolsHost {
                 QualityAction::FinishMetricDetailed { notice } => {
                     let finished = shared.quality_state.snapshot().finished;
                     let path = notice.candidate.clone();
+                    let frames = Self::existing_done_frames(shared, &path, notice.metric);
                     shared.quality_state.finish_metric(
                         &path,
                         notice.metric,
@@ -928,7 +1229,7 @@ impl HttpToolsHost {
                             first_frame: notice.first_frame,
                             start_seconds: notice.start_seconds,
                             actual_model: notice.actual_model,
-                            frames: Vec::new(),
+                            frames,
                             model_note: None,
                         },
                     );
@@ -994,20 +1295,20 @@ impl HttpToolsHost {
                                 inner.extract_generation = inner.extract_generation.wrapping_add(1);
                             }
                             ToolKind::Bitrate => {
-                                let actions = inner.bitrate.on_cancel_accepted();
-                                for action in actions {
-                                    if let BitrateAction::Finish { cancelled } = action {
-                                        shared.bitrate_state.finish(cancelled);
-                                    }
-                                }
-                                notifications
-                                    .push((ToolNotifyLevel::Info, "已停止比特率分析".to_owned()));
-                                inner.bitrate_generation = inner.bitrate_generation.wrapping_add(1);
+                                // Keep polling until the server reports the terminal
+                                // `cancelled` status: that response carries the partial
+                                // per-file results and the current file's `Stopped`.
+                                notifications.push((
+                                    ToolNotifyLevel::Info,
+                                    "已请求停止比特率分析".to_owned(),
+                                ));
                             }
                             ToolKind::Quality => {
                                 let actions = inner.quality.on_cancel_accepted();
                                 Self::apply_quality_actions(&shared, actions, &mut notifications);
-                                inner.quality_generation = inner.quality_generation.wrapping_add(1);
+                                // Keep polling until the server reports the terminal
+                                // cancelled status so the terminal page read-back can
+                                // restore frames/snapshot (generation stays current).
                             }
                             ToolKind::Concat | ToolKind::Mux | ToolKind::Whisper => {}
                         }
@@ -1165,6 +1466,689 @@ impl HttpToolsHost {
             sleep_ms(model::VMAF_CHECK_POLL_INTERVAL_MS as i32).await;
         }
     }
+
+    // -- quality page persistence -----------------------------------------
+
+    /// Shared quality run submission; `page_config` is sent as the route-level sibling
+    /// field so the server writes the current page config before starting the run.
+    fn submit_quality_run_request(
+        &self,
+        job: QualityJob,
+        commands: Vec<QualityCommand>,
+        note: String,
+        preserve_existing: bool,
+        page_config: Option<QualityPageConfig>,
+    ) -> Result<(), String> {
+        if !self.shared.web.is_authenticated() {
+            return Err("请先登录后再运行工具".to_owned());
+        }
+        {
+            let inner = self.lock();
+            if inner.quality_run_active || self.shared.quality_state.snapshot().running {
+                return Err("已有质量评测正在运行".to_owned());
+            }
+        }
+        if commands.is_empty() {
+            return Err("没有可执行的质量评测命令".to_owned());
+        }
+        self.start_server_tool(ServerToolRequest::Quality {
+            job: Box::new(job),
+            commands,
+            note,
+            preserve_existing,
+            page_config: page_config.map(Box::new),
+        });
+        Ok(())
+    }
+
+    /// Map a page GET failure to the Chinese message shown in the quality page.
+    fn quality_page_fetch_error_message(error: &QualityPageFetchError) -> String {
+        match error {
+            QualityPageFetchError::Unauthenticated => "登录已过期，请重新登录".to_owned(),
+            QualityPageFetchError::Http { status, text } => model::quality_page_http_error(
+                model::QUALITY_PAGE_LOAD_FAILED_MESSAGE,
+                *status,
+                text,
+            ),
+            QualityPageFetchError::Transport(error) | QualityPageFetchError::Parse(error) => {
+                model::quality_page_transport_error(model::QUALITY_PAGE_LOAD_FAILED_MESSAGE, error)
+            }
+        }
+    }
+
+    /// Mirror the config saver's in-flight/pending flags into the shared page state.
+    fn update_quality_page_saving(shared: &Shared) {
+        let (saving, pending) = {
+            let inner = Self::lock_shared(shared);
+            (
+                inner.quality_page.in_flight().is_some(),
+                inner.quality_page.pending().is_some(),
+            )
+        };
+        shared.quality_page_state.set_saving(saving, pending);
+    }
+
+    /// Whether the loaded page view is blocked (writes paused).
+    fn quality_page_load_blocked(shared: &Shared) -> bool {
+        match shared.quality_page_state.snapshot().load {
+            Some(QualityPageHostLoad::Ready(view)) => view.blocked.is_some(),
+            _ => false,
+        }
+    }
+
+    /// `GET /api/v1/quality/page` mapped to a parsed view or a categorized error.
+    async fn fetch_quality_page(
+        shared: &Arc<Shared>,
+    ) -> Result<model::QualityPageView, QualityPageFetchError> {
+        if !shared.web.is_authenticated() {
+            return Err(QualityPageFetchError::Unauthenticated);
+        }
+        let request = model::quality_page_get_request();
+        let result = api::request(&shared.web, request.method, &request.path, None).await;
+        if !shared.web.is_authenticated() {
+            return Err(QualityPageFetchError::Unauthenticated);
+        }
+        match result {
+            Ok(response) if response.is_success() => {
+                model::parse_quality_page_view(&response.text).map_err(QualityPageFetchError::Parse)
+            }
+            Ok(response) => Err(QualityPageFetchError::Http {
+                status: response.status,
+                text: response.text,
+            }),
+            Err(error) => Err(QualityPageFetchError::Transport(error)),
+        }
+    }
+
+    /// Ensure the quality page GET is requested once (including a backoff retry after a
+    /// failed first load). Never falls back to a local/no-persistence path.
+    fn ensure_quality_page_loaded(shared: &Arc<Shared>) {
+        if !shared.web.is_authenticated() {
+            return;
+        }
+        let now = js_sys::Date::now();
+        let epoch = shared.quality_page_state.snapshot().epoch;
+        let attempt = {
+            let mut inner = Self::lock_shared(shared);
+            let load = shared.quality_page_state.snapshot().load;
+            if matches!(load, Some(QualityPageHostLoad::Ready(_)))
+                || inner.quality_page_load_in_flight
+            {
+                return;
+            }
+            if load.is_none() {
+                shared.quality_page_state.begin_load();
+            }
+            if let Some(retry_at) = inner.quality_page_load_retry_at
+                && now < retry_at
+            {
+                return;
+            }
+            inner.quality_page_load_retry_at = None;
+            inner.quality_page_load_in_flight = true;
+            inner.quality_page_load_attempt = inner.quality_page_load_attempt.wrapping_add(1);
+            inner.quality_page_load_attempt
+        };
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            Self::load_quality_page(shared, QualityPageLoadPurpose::Initial, attempt, epoch).await;
+        });
+    }
+
+    /// Re-GET the page so the server is authoritative after an action/save rejection.
+    fn spawn_quality_page_reload(shared: &Arc<Shared>) {
+        if !shared.web.is_authenticated() {
+            return;
+        }
+        let epoch = shared.quality_page_state.snapshot().epoch;
+        let attempt = {
+            let mut inner = Self::lock_shared(shared);
+            if inner.quality_page_load_in_flight {
+                return;
+            }
+            inner.quality_page_load_in_flight = true;
+            inner.quality_page_load_retry_at = None;
+            inner.quality_page_load_attempt = inner.quality_page_load_attempt.wrapping_add(1);
+            inner.quality_page_load_attempt
+        };
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            Self::load_quality_page(shared, QualityPageLoadPurpose::Reload, attempt, epoch).await;
+        });
+    }
+
+    /// Re-GET the page once pending remove barriers are finished (a failed remove while
+    /// another barrier is still settling must not apply the server view mid-barrier).
+    fn spawn_quality_page_reload_when_idle(shared: &Arc<Shared>) {
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            loop {
+                if !shared.web.is_authenticated() {
+                    return;
+                }
+                let removing = {
+                    let inner = Self::lock_shared(&shared);
+                    inner.quality_page.removing()
+                };
+                if !removing {
+                    break;
+                }
+                sleep_ms(model::REMOVE_SAVE_SETTLE_POLL_INTERVAL_MS as i32).await;
+            }
+            Self::spawn_quality_page_reload(&shared);
+        });
+    }
+
+    /// Execute one page GET and apply its result (or explicit error).
+    async fn load_quality_page(
+        shared: Arc<Shared>,
+        purpose: QualityPageLoadPurpose,
+        attempt: u64,
+        epoch: u64,
+    ) {
+        let result = Self::fetch_quality_page(&shared).await;
+        let current = {
+            let inner = Self::lock_shared(&shared);
+            shared.quality_page_state.snapshot().epoch == epoch
+                && inner.quality_page_load_attempt == attempt
+        };
+        if !current {
+            return;
+        }
+        match result {
+            Ok(view) => Self::apply_loaded_quality_view(&shared, &view),
+            Err(QualityPageFetchError::Unauthenticated) => {
+                let mut inner = Self::lock_shared(&shared);
+                inner.quality_page_load_in_flight = false;
+            }
+            Err(error) => {
+                let message = Self::quality_page_fetch_error_message(&error);
+                let mut inner = Self::lock_shared(&shared);
+                inner.quality_page_load_in_flight = false;
+                if purpose == QualityPageLoadPurpose::Initial {
+                    inner.quality_page_load_retry_at = Some(
+                        js_sys::Date::now() + model::QUALITY_PAGE_LOAD_RETRY_INTERVAL_MS as f64,
+                    );
+                }
+                drop(inner);
+                match purpose {
+                    QualityPageLoadPurpose::Initial => {
+                        shared.quality_page_state.apply_load_error(message);
+                    }
+                    QualityPageLoadPurpose::Reload => {
+                        shared.quality_page_state.set_error(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply a successfully loaded page view: restore the shared run snapshot, attach/poll
+    /// an active run, sync the config saver baseline and publish the UI view.
+    fn apply_loaded_quality_view(shared: &Arc<Shared>, view: &model::QualityPageView) {
+        let applied = model::apply_quality_page_view(view);
+        let host_view = QualityPageHostView {
+            document: view.document.clone(),
+            active_run_id: view.active_run_id.clone(),
+            evaluation_run_id: view.evaluation_run_id.clone(),
+            blocked: view.blocked.as_ref().map(|blocked| QualityPageBlockedView {
+                reason: blocked.reason.clone(),
+                message: blocked.message.clone(),
+            }),
+            snapshot: applied.snapshot.clone(),
+        };
+        let mut attach: Option<(String, u64)> = None;
+        {
+            let mut inner = Self::lock_shared(shared);
+            inner.quality_page_load_in_flight = false;
+            inner.quality_page_load_retry_at = None;
+            if inner.quality_run_active
+                || shared.quality_state.snapshot().running
+                || inner.quality_page.removing()
+            {
+                // 本地已跟踪活动运行：迟到的页面视图不覆盖运行/配置状态。
+                return;
+            }
+            match (&applied.snapshot, applied.active_run_id.as_deref()) {
+                (Some(snapshot), Some(run_id)) => {
+                    let _ = shared.quality_state.restore_snapshot(snapshot.clone());
+                    inner.quality = QualityTracker::attach(snapshot);
+                    inner.quality_run_id = Some(run_id.to_owned());
+                    inner.quality_cancel_sent = false;
+                    inner.quality_run_active = true;
+                    inner.quality_generation = inner.quality_generation.wrapping_add(1);
+                    attach = Some((run_id.to_owned(), inner.quality_generation));
+                }
+                _ => {
+                    let _ = shared
+                        .quality_state
+                        .restore_snapshot(applied.snapshot.clone().unwrap_or_default());
+                    inner.quality = QualityTracker::default();
+                    inner.quality_run_id = None;
+                    inner.quality_cancel_sent = false;
+                    inner.quality_run_active = false;
+                }
+            }
+            let saved_config = applied
+                .config
+                .as_ref()
+                .map(QualityPageConfig::to_json_value);
+            inner.quality_page.sync_loaded(saved_config);
+            // 重新加载以服务端配置为准：丢弃重载前未提交的本地配置积压，避免旧编辑
+            // 在页面回到服务端配置后被延迟写回；在途 PUT 仍按其响应收敛。
+            inner.quality_page.discard_pending();
+            let saving = inner.quality_page.in_flight().is_some();
+            let pending = inner.quality_page.pending().is_some();
+            drop(inner);
+            shared.quality_page_state.apply_load(host_view);
+            if let Some(blocked) = &view.blocked {
+                shared.quality_page_state.set_error(blocked.message.clone());
+            }
+            shared.quality_page_state.set_saving(saving, pending);
+        }
+        if let Some((run_id, generation)) = attach {
+            Self::spawn_poll(Arc::clone(shared), ToolKind::Quality, run_id, generation);
+        }
+        Self::flush_quality_page_pending_save(shared);
+    }
+
+    /// Save the current page config through the single-flight saver (frozen while a run is
+    /// active; pending configs are retried after a cooldown or after the terminal read-back).
+    fn save_quality_page_config(shared: &Arc<Shared>, config: QualityPageConfig) {
+        if !shared.web.is_authenticated() || Self::quality_page_load_blocked(shared) {
+            return;
+        }
+        let value = config.to_json_value();
+        let to_send = {
+            let mut inner = Self::lock_shared(shared);
+            if inner.quality_run_active || shared.quality_state.snapshot().running {
+                inner.quality_page.defer(value);
+                None
+            } else {
+                inner.quality_page.request(value)
+            }
+        };
+        Self::update_quality_page_saving(shared);
+        if let Some(config) = to_send {
+            let shared = Arc::clone(shared);
+            spawn_local(async move {
+                Self::put_quality_config(shared, config).await;
+            });
+        }
+    }
+
+    /// Send one `PUT /quality/page/config` and apply its outcome to the saver/host state.
+    async fn put_quality_config(shared: Arc<Shared>, config: Value) {
+        let request = model::quality_page_config_request_value(&config);
+        let result = api::request(
+            &shared.web,
+            request.method,
+            &request.path,
+            request.body.as_deref(),
+        )
+        .await;
+        if !shared.web.is_authenticated() {
+            let mut inner = Self::lock_shared(&shared);
+            let _ = inner
+                .quality_page
+                .on_failure(model::QualityConfigSaveKind::Fatal);
+            drop(inner);
+            Self::update_quality_page_saving(&shared);
+            return;
+        }
+        let outcome = match result {
+            Ok(response) if response.is_success() => Ok(()),
+            Ok(response) => Err((
+                model::quality_config_save_kind(response.status, &response.text),
+                if response.status == 409 {
+                    model::api_error_message(response.status, &response.text)
+                } else {
+                    model::quality_page_http_error(
+                        model::QUALITY_PAGE_SAVE_FAILED_MESSAGE,
+                        response.status,
+                        &response.text,
+                    )
+                },
+            )),
+            Err(error) => Err((
+                model::QualityConfigSaveKind::Retry,
+                model::quality_page_transport_error(
+                    model::QUALITY_PAGE_SAVE_FAILED_MESSAGE,
+                    &error,
+                ),
+            )),
+        };
+        let next;
+        let mut retry = false;
+        let mut reload = false;
+        let mut error = None;
+        {
+            let mut inner = Self::lock_shared(&shared);
+            // 移除屏障期间：在途 PUT 的完成只更新基线/合并待保存，不链式重发、不重试、
+            // 不触发 reload（由 remove 任务在 PUT 收敛后串行发送请求并收敛配置）。
+            let removing = inner.quality_page.removing();
+            match outcome {
+                Ok(()) => {
+                    next = inner.quality_page.on_success();
+                }
+                Err((kind, message)) => {
+                    next = inner.quality_page.on_failure(kind);
+                    error = Some(message);
+                    retry = !removing && kind == model::QualityConfigSaveKind::Retry;
+                    reload = !removing
+                        && matches!(
+                            kind,
+                            model::QualityConfigSaveKind::Blocked
+                                | model::QualityConfigSaveKind::RunActive
+                        );
+                }
+            }
+        }
+        Self::update_quality_page_saving(&shared);
+        if let Some(message) = error {
+            shared.quality_page_state.set_error(message);
+        } else {
+            shared.quality_page_state.clear_error();
+        }
+        if reload {
+            Self::spawn_quality_page_reload(&shared);
+        }
+        if let Some(config) = next {
+            let shared = Arc::clone(&shared);
+            spawn_local(async move {
+                Self::put_quality_config(shared, config).await;
+            });
+        }
+        if retry {
+            let shared_retry = Arc::clone(&shared);
+            spawn_local(async move {
+                sleep_ms(model::QUALITY_PAGE_SAVE_RETRY_INTERVAL_MS as i32).await;
+                Self::flush_quality_page_pending_save(&shared_retry);
+            });
+        }
+    }
+
+    /// Send the pending config when idle and no run is active (retry/terminal backlog).
+    fn flush_quality_page_pending_save(shared: &Arc<Shared>) {
+        if !shared.web.is_authenticated() || Self::quality_page_load_blocked(shared) {
+            return;
+        }
+        let next = {
+            let mut inner = Self::lock_shared(shared);
+            if inner.quality_run_active || shared.quality_state.snapshot().running {
+                None
+            } else {
+                inner.quality_page.retry()
+            }
+        };
+        Self::update_quality_page_saving(shared);
+        if let Some(config) = next {
+            let shared = Arc::clone(shared);
+            spawn_local(async move {
+                Self::put_quality_config(shared, config).await;
+            });
+        }
+    }
+
+    /// Terminal read-back: GET the page after the run became terminal, restore the snapshot
+    /// (with frames) when it still belongs to this run, and drop stale/discarded results.
+    fn spawn_quality_terminal_readback(shared: Arc<Shared>, run_id: String, generation: u64) {
+        spawn_local(async move {
+            let epoch = shared.quality_page_state.snapshot().epoch;
+            let allowed = {
+                let inner = Self::lock_shared(&shared);
+                model::quality_readback_allowed(
+                    shared.web.is_authenticated(),
+                    generation,
+                    inner.quality_generation,
+                ) && inner.is_current(ToolKind::Quality, generation)
+            };
+            if !allowed {
+                return;
+            }
+            let result = Self::fetch_quality_page(&shared).await;
+            let current = {
+                let inner = Self::lock_shared(&shared);
+                let inner_ok = model::quality_readback_allowed(
+                    shared.web.is_authenticated(),
+                    generation,
+                    inner.quality_generation,
+                ) && inner.is_current(ToolKind::Quality, generation)
+                    && !inner.quality_run_active;
+                inner_ok && shared.quality_page_state.snapshot().epoch == epoch
+            };
+            if !current {
+                return;
+            }
+            match result {
+                Ok(view) => Self::apply_quality_terminal_readback(&shared, &view, &run_id),
+                Err(QualityPageFetchError::Unauthenticated) => {}
+                Err(error) => {
+                    // 失败保留 SSE/轮询摘要（不清空已有结果），仅显示错误。
+                    shared
+                        .quality_page_state
+                        .set_error(Self::quality_page_fetch_error_message(&error));
+                }
+            }
+        });
+    }
+
+    /// Apply the terminal page read-back decision (Apply/Blocked/Empty/Stale).
+    fn apply_quality_terminal_readback(
+        shared: &Arc<Shared>,
+        view: &model::QualityPageView,
+        run_id: &str,
+    ) {
+        match model::decide_terminal_readback(view, run_id) {
+            model::QualityTerminalReadback::Apply(snapshot) => {
+                {
+                    let inner = Self::lock_shared(shared);
+                    if inner.quality_run_active {
+                        return;
+                    }
+                }
+                if shared.quality_state.restore_snapshot(*snapshot) {
+                    shared.quality_page_state.clear_error();
+                    shared
+                        .quality_page_state
+                        .update_run_ids(None, Some(run_id.to_owned()));
+                }
+                Self::flush_quality_page_pending_save(shared);
+            }
+            model::QualityTerminalReadback::Blocked(blocked) => {
+                let host_view = QualityPageHostView {
+                    document: None,
+                    active_run_id: None,
+                    evaluation_run_id: view.evaluation_run_id.clone(),
+                    blocked: Some(QualityPageBlockedView {
+                        reason: blocked.reason.clone(),
+                        message: blocked.message.clone(),
+                    }),
+                    snapshot: None,
+                };
+                shared.quality_page_state.apply_load(host_view);
+                shared.quality_page_state.set_error(blocked.message);
+            }
+            model::QualityTerminalReadback::Empty => {
+                shared.quality_page_state.set_error(format!(
+                    "{}：页面中没有本轮评测结果",
+                    model::QUALITY_PAGE_LOAD_FAILED_MESSAGE
+                ));
+            }
+            model::QualityTerminalReadback::Stale { .. } => {}
+        }
+    }
+
+    /// `POST /quality/page/clear` (local UI semantics already applied); failure shows the
+    /// error and re-reads the page so the server stays authoritative.
+    fn spawn_quality_page_clear(shared: &Arc<Shared>, path: Option<String>) {
+        if !shared.web.is_authenticated() {
+            return;
+        }
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            let request = model::quality_page_clear_request(path.as_deref());
+            let result = api::request(
+                &shared.web,
+                request.method,
+                &request.path,
+                request.body.as_deref(),
+            )
+            .await;
+            if !shared.web.is_authenticated() {
+                return;
+            }
+            match result {
+                Ok(response) if response.is_success() => {
+                    shared.quality_page_state.clear_error();
+                }
+                Ok(response) => {
+                    let message = if response.status == 409 {
+                        model::api_error_message(response.status, &response.text)
+                    } else {
+                        model::quality_page_http_error(
+                            QUALITY_PAGE_CLEAR_FAILED_MESSAGE,
+                            response.status,
+                            &response.text,
+                        )
+                    };
+                    shared.quality_page_state.set_error(message);
+                    Self::spawn_quality_page_reload(&shared);
+                }
+                Err(error) => {
+                    shared
+                        .quality_page_state
+                        .set_error(model::quality_page_transport_error(
+                            QUALITY_PAGE_CLEAR_FAILED_MESSAGE,
+                            &error,
+                        ));
+                }
+            }
+        });
+    }
+
+    /// `POST /quality/page/remove` (local UI semantics already applied).
+    ///
+    /// The remove route mutates `config.candidates` server-side, so the config-save flow is
+    /// serialized around it:
+    /// 1. a remove barrier freezes config PUTs (new saves only replace the latest pending
+    ///    post-removal config; the current in-flight PUT settles with its baseline update
+    ///    but never chains another PUT);
+    /// 2. the remove request is only sent after any in-flight PUT has completed, so an old
+    ///    PUT body containing the removed candidates can never be written after the remove;
+    /// 3. on success the saved baseline is aligned with the server-side removal and any
+    ///    remaining post-removal UI config (edits/re-added candidates) is PUT afterwards;
+    /// 4. on failure the barrier/pending body is dropped and the page is re-read so the
+    ///    server stays authoritative.
+    fn spawn_quality_page_remove(
+        shared: &Arc<Shared>,
+        paths: Vec<String>,
+        all: bool,
+        config: QualityPageConfig,
+    ) {
+        if !shared.web.is_authenticated() {
+            return;
+        }
+        {
+            let mut inner = Self::lock_shared(shared);
+            inner.quality_page.begin_removal(config.to_json_value());
+            // 使移除前已发出的页面 GET（reload）迟到响应失效，避免旧视图回滚本地移除。
+            inner.quality_page_load_attempt = inner.quality_page_load_attempt.wrapping_add(1);
+            inner.quality_page_load_in_flight = false;
+        }
+        Self::update_quality_page_saving(shared);
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            // 1) 等待在途配置 PUT 收敛（屏障期间不会启动新 PUT）。
+            loop {
+                if !shared.web.is_authenticated() {
+                    let mut inner = Self::lock_shared(&shared);
+                    inner.quality_page.finish_removal_failure();
+                    drop(inner);
+                    Self::update_quality_page_saving(&shared);
+                    return;
+                }
+                let busy = {
+                    let inner = Self::lock_shared(&shared);
+                    inner.quality_page.in_flight().is_some()
+                };
+                if !busy {
+                    break;
+                }
+                sleep_ms(model::REMOVE_SAVE_SETTLE_POLL_INTERVAL_MS as i32).await;
+            }
+            if !shared.web.is_authenticated() {
+                let mut inner = Self::lock_shared(&shared);
+                inner.quality_page.finish_removal_failure();
+                drop(inner);
+                Self::update_quality_page_saving(&shared);
+                return;
+            }
+            // 2) 发送 remove（此时无在途 PUT）。
+            let request = model::quality_page_remove_request(&paths, all);
+            let result = api::request(
+                &shared.web,
+                request.method,
+                &request.path,
+                request.body.as_deref(),
+            )
+            .await;
+            if !shared.web.is_authenticated() {
+                let mut inner = Self::lock_shared(&shared);
+                inner.quality_page.finish_removal_failure();
+                drop(inner);
+                Self::update_quality_page_saving(&shared);
+                return;
+            }
+            match result {
+                Ok(response) if response.is_success() => {
+                    // 3) 对齐服务端移除后的保存基线；若最新 UI 配置不同（其他编辑/加回
+                    //    候选）则立即 PUT，使服务端最终与 UI 一致。
+                    let next = {
+                        let mut inner = Self::lock_shared(&shared);
+                        inner.quality_page.finish_removal_success(&paths, all)
+                    };
+                    Self::update_quality_page_saving(&shared);
+                    shared.quality_page_state.clear_error();
+                    if let Some(config) = next {
+                        let shared = Arc::clone(&shared);
+                        spawn_local(async move {
+                            Self::put_quality_config(shared, config).await;
+                        });
+                    }
+                }
+                Ok(response) => {
+                    let message = if response.status == 409 {
+                        model::api_error_message(response.status, &response.text)
+                    } else {
+                        model::quality_page_http_error(
+                            QUALITY_PAGE_REMOVE_FAILED_MESSAGE,
+                            response.status,
+                            &response.text,
+                        )
+                    };
+                    let mut inner = Self::lock_shared(&shared);
+                    inner.quality_page.finish_removal_failure();
+                    drop(inner);
+                    Self::update_quality_page_saving(&shared);
+                    shared.quality_page_state.set_error(message);
+                    Self::spawn_quality_page_reload_when_idle(&shared);
+                }
+                Err(error) => {
+                    let mut inner = Self::lock_shared(&shared);
+                    inner.quality_page.finish_removal_failure();
+                    drop(inner);
+                    Self::update_quality_page_saving(&shared);
+                    shared
+                        .quality_page_state
+                        .set_error(model::quality_page_transport_error(
+                            QUALITY_PAGE_REMOVE_FAILED_MESSAGE,
+                            &error,
+                        ));
+                }
+            }
+        });
+    }
 }
 
 /// Map a `notice` SSE payload (`{"level":..,"text":..}`) to quality results.
@@ -1205,19 +2189,17 @@ pub fn on_session_end() {
             .fail("登录已过期，已停止跟踪抽流运行（任务可能仍在运行）");
         inner.extract = model::ExtractTracker::default();
     }
-    if !inner.bitrate.is_terminal() && shared.bitrate_state.snapshot().running {
-        shared
-            .bitrate_state
-            .fail_all("登录已过期，已停止跟踪比特率分析（任务可能仍在运行）");
-        inner.bitrate = model::BitrateTracker::default();
-    }
-    if !inner.quality.is_terminal() && shared.quality_state.snapshot().running {
-        shared.quality_state.finish(
-            false,
-            Some("登录已过期，已停止跟踪质量评测（任务可能仍在运行）"),
-        );
-        inner.quality = QualityTracker::default();
-    }
+    model::abort_bitrate_tracking(&mut inner.bitrate, &shared.bitrate_state);
+    // 质量页/运行本地状态清理：跟踪、快照、待保存配置与页面加载/错误状态全部丢弃；
+    // 服务端页面文件与活动任务保留，新会话重新 GET / 按 active_run_id 附着。
+    inner.quality = QualityTracker::default();
+    inner.quality_run_active = false;
+    inner.quality_page.on_session_end();
+    inner.quality_page_load_in_flight = false;
+    inner.quality_page_load_retry_at = None;
+    inner.quality_page_load_attempt = inner.quality_page_load_attempt.wrapping_add(1);
+    shared.quality_state.reset();
+    shared.quality_page_state.reset_session();
     inner.extract_generation = inner.extract_generation.wrapping_add(1);
     inner.bitrate_generation = inner.bitrate_generation.wrapping_add(1);
     inner.quality_generation = inner.quality_generation.wrapping_add(1);
@@ -1280,6 +2262,14 @@ pub fn state_for_e2e() -> Value {
                         "state": cell_state(cell.state),
                         "summary": cell.summary,
                         "error": cell.error,
+                        // Read-only frame assertions for the persistence e2e (terminal
+                        // read-back/refresh curves): count + first/last frame number.
+                        "frames": cell.frames.len(),
+                        "first_frame": cell.first_frame,
+                        "frames_first": cell.frames.first().map(|(frame, _)| *frame),
+                        "frames_last": cell.frames.last().map(|(frame, _)| *frame),
+                        "processed_frames": cell.processed_frames,
+                        "sampled": cell.sampled,
                     })
                 })
         })
@@ -1288,11 +2278,26 @@ pub fn state_for_e2e() -> Value {
         .files
         .iter()
         .map(|file| {
+            let analysis = file.analysis.as_ref();
             json!({
                 "path": file.path,
                 "status": format!("{:?}", file.status),
                 "error": file.error,
-                "has_analysis": file.analysis.is_some(),
+                "selected": file.selected,
+                "available": file.available,
+                "duration": file.duration,
+                "has_analysis": analysis.is_some(),
+                "avg_kbps": analysis.map(|analysis| analysis.avg_kbps),
+                "min_kbps": analysis.map(|analysis| analysis.min_kbps),
+                "max_kbps": analysis.map(|analysis| analysis.max_kbps),
+                "point_count": analysis.map_or(0, |analysis| analysis.points.len()),
+                "summary": analysis.map(|analysis| {
+                    format!(
+                        "平均 {:.2} kbit/s（{} 个采样点）",
+                        analysis.avg_kbps,
+                        analysis.points.len()
+                    )
+                }),
             })
         })
         .collect();
@@ -1302,6 +2307,34 @@ pub fn state_for_e2e() -> Value {
         .into_iter()
         .map(|(feature, path)| json!({"feature": feature, "path": path}))
         .collect();
+    let page_snapshot = shared.quality_page_state.snapshot();
+    let quality_page = match page_snapshot.load.as_ref() {
+        None => json!({"state": "none"}),
+        Some(QualityPageHostLoad::Loading) => json!({"state": "loading"}),
+        Some(QualityPageHostLoad::Ready(view)) => json!({
+            "state": "ready",
+            "document": view.document.is_some(),
+            "active_run_id": view.active_run_id,
+            "evaluation_run_id": view.evaluation_run_id,
+            "blocked": view.blocked.as_ref().map(|blocked| json!({
+                "reason": blocked.reason,
+                "message": blocked.message,
+            })),
+            "snapshot": view.snapshot.is_some(),
+        }),
+        Some(QualityPageHostLoad::Failed(message)) => {
+            json!({"state": "failed", "error": message})
+        }
+    };
+    let quality_page = json!({
+        "load": quality_page,
+        "error": page_snapshot.error,
+        "saving": page_snapshot.saving,
+        "save_pending": page_snapshot.save_pending,
+        "epoch": page_snapshot.epoch,
+        // Last server-aligned config (baseline after load/save) for refresh assertions.
+        "config": inner.quality_page.last_saved().cloned(),
+    });
     json!({
         "capabilities": {
             "loaded": inner.capabilities.is_loaded(),
@@ -1345,6 +2378,7 @@ pub fn state_for_e2e() -> Value {
             "error": quality.error,
             "cells": quality_cells,
         },
+        "quality_page": quality_page,
         "stream_probe": inner.stream_probe.as_ref().map(|state| {
             let snapshot = state.snapshot();
             let (kind, streams) = match snapshot {
@@ -1910,25 +2944,22 @@ impl ToolsHost for HttpToolsHost {
         note: String,
         preserve_existing: bool,
     ) -> Result<(), String> {
-        if !self.shared.web.is_authenticated() {
-            return Err("请先登录后再运行工具".to_owned());
-        }
-        {
-            let inner = self.lock();
-            if !inner.quality.is_terminal() && self.shared.quality_state.snapshot().running {
-                return Err("已有质量评测正在运行".to_owned());
-            }
-        }
-        if commands.is_empty() {
-            return Err("没有可执行的质量评测命令".to_owned());
-        }
-        self.start_server_tool(ServerToolRequest::Quality {
-            job: Box::new(job),
-            commands,
-            note,
-            preserve_existing,
-        });
-        Ok(())
+        self.submit_quality_run_request(job, commands, note, preserve_existing, None)
+    }
+
+    fn submit_quality_run_with_page_config(
+        &self,
+        job: QualityJob,
+        commands: Vec<QualityCommand>,
+        note: String,
+        preserve_existing: bool,
+        page_config: Option<QualityPageConfig>,
+    ) -> Result<(), String> {
+        self.submit_quality_run_request(job, commands, note, preserve_existing, page_config)
+    }
+
+    fn quality_page_persistence(&self) -> Option<Arc<dyn QualityPagePersistence>> {
+        self.shared.quality_page_persistence.get().cloned()
     }
 
     fn cancel_quality_run(&self) -> bool {

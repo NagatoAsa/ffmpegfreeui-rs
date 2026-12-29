@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_core::ffmpeg::{FeatureProgramsTable, FfmpegFeature};
@@ -19,16 +19,21 @@ use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
 use ffmpegfreeui_rs_core::tools::concat::validate_concat_request;
 use ffmpegfreeui_rs_core::tools::mux::validate_mux_inputs;
-use ffmpegfreeui_rs_core::tools::quality::{QualityCommand, QualityJob};
+use ffmpegfreeui_rs_core::tools::quality::{
+    QualityCommand, QualityJob, QualityMetric, QualityResult,
+};
 use ffmpegfreeui_rs_core::tools::whisper::validate_whisper_options;
 use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegCapabilities, FfmpegPaths};
+use ffmpegfreeui_rs_platform::resources::{QualityResourceFactory, SystemQualityResources};
 
+use crate::api::error::ApiError;
 use crate::api::tools::{
-    BitrateRequest, ExtractRequest, QualityMetricDto, QualityRequest, ToolKind, ToolPlanDto,
-    ToolRequestDto, ToolRunDto, ToolRunId, ToolRunResponse,
+    BitrateRequest, ExtractRequest, QualityMetricDto, QualityRequest, ToolBitratePointsPageDto,
+    ToolKind, ToolPlanDto, ToolRequestDto, ToolRunDto, ToolRunId, ToolRunResponse,
 };
 use crate::events::{NoticeLevel, ServiceEvent, ServiceEventBus};
 use crate::ffmpeg::FfmpegService;
+use crate::quality_page::QualityPageStore;
 use crate::queue::wiring::QueueWiring;
 
 use super::ToolExtraFile;
@@ -38,11 +43,15 @@ use super::plan::{
     PlanContext, PlannedTool, check_tool_match, mux_inputs_from_request, plan_dto,
     plan_tool as plan_tool_pure, trim_invalid_argument,
 };
-use super::quality::{run_quality_commands, run_quality_engine, run_vmaf_model_check};
+use super::quality::{
+    QUALITY_BUDGET_REFRESH, QUALITY_RESOURCE_POLL, QualityEngineRuntime, run_quality_commands,
+    run_quality_engine, run_vmaf_model_check,
+};
 use super::runs::{
     BitrateSink, ExtractSink, ProcessSpec, ProcessStdio, QualityBegin, QualitySink, RunRegistry,
     StreamProbeSink, StreamProbeState, ToolProcess, VmafCheckSink, VmafCheckState,
-    cancel_active_run, cancel_run, fail_run, run_status, start_run,
+    bitrate_points_page as query_bitrate_points_page, cancel_active_run, cancel_run, fail_run,
+    run_status, start_run,
 };
 
 /// 3FUI `Form_v6_媒体流选择器` 读取超时（`CancellationTokenSource(30s)`）。
@@ -148,6 +157,17 @@ pub struct ToolService {
     submit_lock: Mutex<()>,
     /// 子进程启动/控制注入端口（生产 `ToolProcess::platform()`；测试注入 fake/脚本）。
     process: ToolProcess,
+    /// 质量引擎资源探针工厂（默认系统探针；测试注入假探针）。
+    quality_resources: Arc<dyn QualityResourceFactory>,
+    /// 质量引擎预算重算间隔（测试可缩短）。
+    quality_budget_refresh: Duration,
+    /// 质量引擎运行中资源采样间隔（测试可缩短）。
+    quality_resource_poll: Duration,
+    /// 质量评测页持久化存储（Web 装配注入；桌面不注入，UI sink 路径不变）。
+    quality_page: OnceLock<Arc<QualityPageStore>>,
+    /// 工具启动互斥锁：把 `active_running` 检查与 `start_run` 注册合并为原子操作
+    /// （避免并发 start 的 check-then-act 竞态；覆盖 extract/bitrate/quality）。
+    run_start_lock: Mutex<()>,
 }
 
 impl ToolService {
@@ -164,6 +184,32 @@ impl ToolService {
         events: Arc<ServiceEventBus>,
         tmp_dir: PathBuf,
         process: ToolProcess,
+    ) -> Arc<Self> {
+        Self::new_with_quality_runtime(
+            queue,
+            ffmpeg,
+            programs,
+            events,
+            tmp_dir,
+            process,
+            Arc::new(SystemQualityResources),
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        )
+    }
+
+    /// 内部构造：注入质量资源工厂与预算/资源采样间隔（不改变 app/Web 公共构造）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_quality_runtime(
+        queue: Option<QueueWiring>,
+        ffmpeg: Arc<Mutex<FfmpegService>>,
+        programs: FeatureProgramsTable,
+        events: Arc<ServiceEventBus>,
+        tmp_dir: PathBuf,
+        process: ToolProcess,
+        quality_resources: Arc<dyn QualityResourceFactory>,
+        quality_budget_refresh: Duration,
+        quality_resource_poll: Duration,
     ) -> Arc<Self> {
         // 功能路径表由调用方下发（与 FfmpegService 共享同一实例；不另建缓存）。
         {
@@ -183,6 +229,11 @@ impl ToolService {
             background_log: Arc::new(Mutex::new(VecDeque::new())),
             submit_lock: Mutex::new(()),
             process,
+            quality_resources,
+            quality_budget_refresh,
+            quality_resource_poll,
+            quality_page: OnceLock::new(),
+            run_start_lock: Mutex::new(()),
         });
         // VMAF 模型名需要扫描 ffmpeg 二进制/运行库（可能数百 MB），放到后台线程；
         // 扫描完成前 `vmaf_model_names()` 返回空，UI 会在后续帧自动刷新模型列表。
@@ -658,9 +709,38 @@ impl ToolService {
         Ok(found)
     }
 
+    /// 注入质量评测页持久化存储（Web 装配调用；桌面不注入）。
+    ///
+    /// 注入后：质量 `run` 安装页面 sink（状态迁移写盘、终态实时写入）；启动前 best-effort
+    /// 写入请求的 `page_config`；`preserve_existing` 交由页面 sink 的 begin 保留已有成绩。
+    /// 重复注入忽略（首次生效）；不改变桌面 UI sink 路径。
+    pub fn install_quality_page_store(&self, store: Arc<QualityPageStore>) {
+        if self.quality_page.set(store).is_err() {
+            eprintln!("[ffmpegfreeui-rs] [警告] 质量评测页面存储已注入，忽略重复注入");
+        }
+    }
+
     /// 依据六工具请求执行：concat/mux/whisper 入队（`Task`），extract/bitrate/quality 后台运行
     /// （`Run`）。规划错误返回中文错误（调用方映射 400/422）。
     pub fn run(&self, tool: ToolKind, request: ToolRequestDto) -> Result<ToolRunResponse, String> {
+        self.run_with_page_config(tool, request, None)
+    }
+
+    /// 同 [`Self::run`]，并携带质量 run 的 `page_config`（已由路由校验形状的页面配置对象）。
+    ///
+    /// `page_config` 仅用于质量 run：在质量单活动守卫原子 claim 成功后、运行开始前以
+    /// best-effort 写入页面存储（失败/blocked/运行中均不阻断运行，也不会写坏文件）；
+    /// 其它工具忽略该参数；不作为 `QualityRequest`/`QualityJob` 字段。
+    pub fn run_with_page_config(
+        &self,
+        tool: ToolKind,
+        request: ToolRequestDto,
+        page_config: Option<serde_json::Value>,
+    ) -> Result<ToolRunResponse, String> {
+        let preserve_existing = match &request {
+            ToolRequestDto::Quality(quality) => quality.preserve_existing,
+            _ => false,
+        };
         // 运行路径必须先经 prepare（探测媒体/能力/路径与输出存在性校验），再调用纯规划；
         // 不得直接调用纯 `plan_tool`（否则跳过启动前校验）。
         let planned = self.plan_tool_prepared(tool, request)?;
@@ -707,8 +787,15 @@ impl ToolService {
                 let quality = planned
                     .quality
                     .ok_or_else(|| "质量评测规划缺少计划".to_owned())?;
-                self.start_quality(quality.job, quality.commands, quality.note, false, None)
-                    .map(|run_id| ToolRunResponse::Run { run_id })
+                self.start_quality_with_page_config(
+                    quality.job,
+                    quality.commands,
+                    quality.note,
+                    preserve_existing,
+                    None,
+                    page_config,
+                )
+                .map(|run_id| ToolRunResponse::Run { run_id })
             }
         }
     }
@@ -739,6 +826,11 @@ impl ToolService {
         {
             return Err("输出文件不能覆盖源文件".to_owned());
         }
+        // 启动互斥：active 检查与运行注册必须原子（并发 start 不允许同时通过）。
+        let _start_guard = self
+            .run_start_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.active_running(ToolKind::Extract) {
             return Err("已有抽流任务正在运行".to_owned());
         }
@@ -795,6 +887,11 @@ impl ToolService {
             return Err("请先添加媒体文件".to_owned());
         }
         bitrate::validate_view(precision, view)?;
+        // 启动互斥：active 检查与运行注册必须原子（并发 start 不允许同时通过）。
+        let _start_guard = self
+            .run_start_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.active_running(ToolKind::Bitrate) {
             return Err("已有比特率分析正在运行".to_owned());
         }
@@ -839,6 +936,10 @@ impl ToolService {
     }
 
     /// 启动质量评测后台运行（桌面已规划 `QualityJob`/命令；Web 可经 [`Self::run_quality`]）。
+    ///
+    /// 单活动质量运行守卫在启动互斥锁内原子完成「检查 + 运行注册」；注入页面存储时自动
+    /// 安装页面 sink，并在线程启动前同步投递 `quality_begin`（配置冻结/运行中文档立即可见）；
+    /// 线程启动失败时回滚页面状态。
     #[allow(clippy::too_many_arguments)]
     pub fn start_quality(
         &self,
@@ -848,11 +949,41 @@ impl ToolService {
         preserve_existing: bool,
         sink: Option<Arc<dyn QualitySink>>,
     ) -> Result<ToolRunId, String> {
+        self.start_quality_with_page_config(job, commands, note, preserve_existing, sink, None)
+    }
+
+    /// 启动质量评测（可携带已校验的 `page_config`；仅质量 run 路径使用）。
+    #[allow(clippy::too_many_arguments)]
+    fn start_quality_with_page_config(
+        &self,
+        job: QualityJob,
+        commands: Vec<QualityCommand>,
+        note: String,
+        preserve_existing: bool,
+        sink: Option<Arc<dyn QualitySink>>,
+        page_config: Option<serde_json::Value>,
+    ) -> Result<ToolRunId, String> {
         if commands.is_empty() {
             return Err("没有可执行的质量评测命令".to_owned());
         }
+        // 启动互斥：单活动质量守卫（active 检查 + start_run 注册）必须原子，且运行前
+        // page_config 写入与 begin 预置需与并发 start 串行化。
+        let _start_guard = self
+            .run_start_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.active_running(ToolKind::Quality) {
+            return Err("已有质量评测正在运行".to_owned());
+        }
         if let Err(error) = std::fs::create_dir_all(&job.stats_dir) {
             return Err(format!("无法创建质量评测临时目录：{error}"));
+        }
+        let page_store = self.quality_page.get().cloned();
+        if let (Some(store), Some(config)) = (&page_store, &page_config)
+            && let Err(error) = store.set_run_config(config)
+        {
+            // best-effort：blocked/IO 失败只记录，不阻断运行，也不会写坏原文件。
+            eprintln!("[ffmpegfreeui-rs] [警告] 写入质量评测页面配置失败（继续运行）：{error}");
         }
         let paths = self.feature_paths(FfmpegFeature::Quality);
         let begin = QualityBegin {
@@ -883,12 +1014,34 @@ impl ToolService {
         let background_log = Arc::clone(&self.background_log);
         let events = self.events.clone();
         let process = self.process.clone();
+        let quality_resources = Arc::clone(&self.quality_resources);
+        let quality_budget_refresh = self.quality_budget_refresh;
+        let quality_resource_poll = self.quality_resource_poll;
         let (handle, run_id) = start_run(&self.runs, ToolKind::Quality);
+        let page_sink: Option<Arc<dyn QualitySink>> =
+            page_store.as_ref().map(|store| store.sink(run_id.clone()));
+        // 启动前同步投递页面 sink 的 begin：active_run_id/配置冻结/运行中文档立即可见；
+        // 引擎线程随后会再次投递 quality_begin（页面 sink 对同一 run 幂等跳过）。
+        if let Some(page_sink) = &page_sink {
+            page_sink.quality_begin(begin.clone());
+        }
+        let sink = match (sink, page_sink) {
+            (Some(ui), Some(page)) => Some(Arc::new(CompositeQualitySink {
+                sinks: vec![ui, page],
+            }) as Arc<dyn QualitySink>),
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        };
         let unified = job.unified;
         let spawned = std::thread::Builder::new()
             .name("ffmpegfreeui-rs-quality-run".to_owned())
             .spawn(move || {
                 if unified {
+                    let mut runtime = QualityEngineRuntime::new(
+                        quality_resources.create(),
+                        quality_budget_refresh,
+                        quality_resource_poll,
+                    );
                     run_quality_engine(
                         &process,
                         &paths,
@@ -899,6 +1052,7 @@ impl ToolService {
                         &commands,
                         &events,
                         &background_log,
+                        &mut runtime,
                     );
                 } else {
                     run_quality_commands(
@@ -916,6 +1070,9 @@ impl ToolService {
         if let Err(error) = spawned {
             let message = format!("无法启动质量评测线程：{error}");
             fail_run(&self.runs, &run_id, message.clone());
+            if let Some(store) = &page_store {
+                store.abort_run(&run_id);
+            }
             return Err(message);
         }
         Ok(run_id)
@@ -938,6 +1095,18 @@ impl ToolService {
     /// 取消后台运行（运行中 → 置取消并返回 `true`；已完成/已取消/不存在 → `false`）。
     pub fn cancel_run(&self, run_id: &ToolRunId) -> bool {
         cancel_run(&self.runs, run_id)
+    }
+
+    /// 读取终态比特率运行某文件的采样点分页（`offset`/`limit` 由调用方校验默认值；
+    /// 错误码 404/409/422 见 [`crate::api::error::ErrorCode`]）。
+    pub fn bitrate_points_page(
+        &self,
+        run_id: &ToolRunId,
+        file_index: usize,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ToolBitratePointsPageDto, ApiError> {
+        query_bitrate_points_page(&self.runs, run_id, file_index, offset, limit)
     }
 
     /// 取消某工具最新活动运行（桌面适配器取消入口）。
@@ -1354,6 +1523,102 @@ fn run_stream_probe(
     }
 }
 
+/// 组合多个质量状态镜像（桌面 UI sink 与页面持久化 sink 可同时安装；按顺序转发）。
+struct CompositeQualitySink {
+    sinks: Vec<Arc<dyn QualitySink>>,
+}
+
+impl QualitySink for CompositeQualitySink {
+    fn quality_begin(&self, begin: QualityBegin) {
+        for sink in &self.sinks {
+            sink.quality_begin(begin.clone());
+        }
+    }
+
+    fn quality_begin_file(&self, path: &str) {
+        for sink in &self.sinks {
+            sink.quality_begin_file(path);
+        }
+    }
+
+    fn quality_begin_metric(&self, path: &str, metric: QualityMetric) {
+        for sink in &self.sinks {
+            sink.quality_begin_metric(path, metric);
+        }
+    }
+
+    fn quality_reset_live_metric(&self, path: &str, metric: QualityMetric) {
+        for sink in &self.sinks {
+            sink.quality_reset_live_metric(path, metric);
+        }
+    }
+
+    fn quality_log(&self, line: &str) {
+        for sink in &self.sinks {
+            sink.quality_log(line);
+        }
+    }
+
+    fn quality_finish_metric(&self, path: &str, metric: QualityMetric, result: &QualityResult) {
+        for sink in &self.sinks {
+            sink.quality_finish_metric(path, metric, result);
+        }
+    }
+
+    fn quality_fail_metric(&self, path: &str, metric: QualityMetric, error: &str) {
+        for sink in &self.sinks {
+            sink.quality_fail_metric(path, metric, error);
+        }
+    }
+
+    fn quality_cancel_metric(&self, path: &str, metric: QualityMetric) {
+        for sink in &self.sinks {
+            sink.quality_cancel_metric(path, metric);
+        }
+    }
+
+    fn quality_finish_file(&self, path: &str) {
+        for sink in &self.sinks {
+            sink.quality_finish_file(path);
+        }
+    }
+
+    fn quality_set_processed_frames(&self, path: &str, metric: QualityMetric, frames: u32) {
+        for sink in &self.sinks {
+            sink.quality_set_processed_frames(path, metric, frames);
+        }
+    }
+
+    fn quality_append_live_frames(&self, path: &str, metric: QualityMetric, frames: &[(u32, f64)]) {
+        for sink in &self.sinks {
+            sink.quality_append_live_frames(path, metric, frames);
+        }
+    }
+
+    fn quality_replace_live_frames(
+        &self,
+        path: &str,
+        metric: QualityMetric,
+        frames: &[(u32, f64)],
+    ) {
+        for sink in &self.sinks {
+            sink.quality_replace_live_frames(path, metric, frames);
+        }
+    }
+
+    fn quality_finish(&self, cancelled: bool, error: Option<&str>) {
+        for sink in &self.sinks {
+            sink.quality_finish(cancelled, error);
+        }
+    }
+
+    fn quality_cancel_requested(&self) -> bool {
+        self.sinks
+            .iter()
+            .any(|sink| sink.quality_cancel_requested())
+    }
+}
+
 impl Drop for ToolService {
     fn drop(&mut self) {
         // 与旧 `AppToolsHost::drop` 一致：应用退出/宿主销毁时中止 VMAF 模型检查与媒体流探测
@@ -1390,6 +1655,7 @@ mod tests {
     use ffmpegfreeui_rs_core::tools::whisper::{WhisperFormat, WhisperLanguage, WhisperOptions};
     use ffmpegfreeui_rs_core::tools::{ToolProgram, quality};
     use ffmpegfreeui_rs_platform::ffmpeg::{FfmpegPaths, FfmpegVersion};
+    use ffmpegfreeui_rs_platform::resources::{QualityResourceFactory, QualityResourceProbe};
 
     use crate::api::tools::{
         BitratePrecisionDto, BitrateRequest, BitrateRequestFile, BitrateViewDto, ConcatRequest,
@@ -1468,6 +1734,205 @@ esac
             Arc::new(ServiceEventBus::default()),
             tmp_dir.to_path_buf(),
             ToolProcess::platform(),
+        )
+    }
+
+    struct FakeResourcesState {
+        memory: Mutex<Option<u64>>,
+        vram: Mutex<Option<u64>>,
+        vram_cuda: Mutex<Option<u64>>,
+        peak: Mutex<Option<u64>>,
+        spawned: std::sync::atomic::AtomicBool,
+        vram_calls_before_spawn: AtomicU64,
+        vram_calls_after_spawn: AtomicU64,
+    }
+
+    #[derive(Clone)]
+    struct FakeResources(Arc<FakeResourcesState>);
+
+    impl FakeResources {
+        fn ample() -> Self {
+            let ample = 64 * 1024 * 1024 * 1024u64;
+            Self(Arc::new(FakeResourcesState {
+                memory: Mutex::new(Some(ample)),
+                vram: Mutex::new(Some(ample)),
+                vram_cuda: Mutex::new(Some(ample)),
+                peak: Mutex::new(None),
+                spawned: std::sync::atomic::AtomicBool::new(false),
+                vram_calls_before_spawn: AtomicU64::new(0),
+                vram_calls_after_spawn: AtomicU64::new(0),
+            }))
+        }
+
+        fn set_memory(&self, value: Option<u64>) {
+            *self
+                .0
+                .memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+        }
+
+        fn set_vram(&self, value: Option<u64>) {
+            *self
+                .0
+                .vram
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+        }
+
+        fn set_vram_cuda(&self, value: Option<u64>) {
+            *self
+                .0
+                .vram_cuda
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+        }
+
+        fn set_peak(&self, value: Option<u64>) {
+            *self
+                .0
+                .peak
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+        }
+
+        fn mark_spawned(&self) {
+            self.0
+                .spawned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn vram_calls_before_spawn(&self) -> u64 {
+            self.0
+                .vram_calls_before_spawn
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn vram_calls_after_spawn(&self) -> u64 {
+            self.0
+                .vram_calls_after_spawn
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct FakeResourceFactory(FakeResources);
+
+    impl QualityResourceFactory for FakeResourceFactory {
+        fn create(&self) -> Box<dyn QualityResourceProbe> {
+            Box::new(FakeResourceProbe(self.0.clone()))
+        }
+    }
+
+    struct FakeResourceProbe(FakeResources);
+
+    impl QualityResourceProbe for FakeResourceProbe {
+        fn memory_available(&mut self) -> Option<u64> {
+            *self
+                .0
+                .0
+                .memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn vram_available(&mut self, cuda_only: bool) -> Option<u64> {
+            let field = if cuda_only {
+                &self.0.0.vram_cuda
+            } else {
+                &self.0.0.vram
+            };
+            let value = *field
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.0.0.spawned.load(std::sync::atomic::Ordering::SeqCst) {
+                self.0
+                    .0
+                    .vram_calls_after_spawn
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                self.0
+                    .0
+                    .vram_calls_before_spawn
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            value
+        }
+
+        fn process_peak_memory(&mut self, _pid: u32) -> Option<u64> {
+            *self
+                .0
+                .0
+                .peak
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    struct SpawnFlagRunner {
+        inner: crate::tools::runs::SystemProcessRunner,
+        resources: FakeResources,
+    }
+
+    impl ProcessRunner for SpawnFlagRunner {
+        fn spawn(
+            &self,
+            spec: &crate::tools::runs::ProcessSpec,
+            control: &dyn ProcessControl,
+        ) -> std::io::Result<Child> {
+            if spec.args.iter().any(|arg| arg.contains("filter_complex")) {
+                self.resources.mark_spawned();
+            }
+            self.inner.spawn(spec, control)
+        }
+
+        fn output(
+            &self,
+            spec: &crate::tools::runs::ProcessSpec,
+            control: &dyn ProcessControl,
+        ) -> std::io::Result<Output> {
+            self.inner.output(spec, control)
+        }
+    }
+
+    fn service_with_quality_resources(
+        paths: &FfmpegPaths,
+        tmp_dir: &Path,
+        resources: FakeResources,
+        budget_refresh: Duration,
+        resource_poll: Duration,
+    ) -> Arc<ToolService> {
+        service_with_quality_resources_and_process(
+            paths,
+            tmp_dir,
+            resources,
+            ToolProcess::platform(),
+            budget_refresh,
+            resource_poll,
+        )
+    }
+
+    fn service_with_quality_resources_and_process(
+        paths: &FfmpegPaths,
+        tmp_dir: &Path,
+        resources: FakeResources,
+        process: ToolProcess,
+        budget_refresh: Duration,
+        resource_poll: Duration,
+    ) -> Arc<ToolService> {
+        let ffmpeg = FfmpegService::new(
+            &FfmpegVersionSettings::default(),
+            Path::new("/nonexistent-exe-dir"),
+        );
+        ToolService::new_with_quality_runtime(
+            None,
+            Arc::new(Mutex::new(ffmpeg)),
+            FeatureProgramsTable::all_same(paths.ffmpeg.clone(), paths.ffprobe.clone()),
+            Arc::new(ServiceEventBus::default()),
+            tmp_dir.to_path_buf(),
+            process,
+            Arc::new(FakeResourceFactory(resources)),
+            budget_refresh,
+            resource_poll,
         )
     }
 
@@ -2924,17 +3389,38 @@ esac
         ffmpeg_body: &str,
         ffprobe_body: &str,
     ) -> (Arc<ToolService>, RecordingSink) {
+        service_with_fake_ffmpeg_and_resources(
+            dir,
+            ffmpeg_body,
+            ffprobe_body,
+            FakeResources::ample(),
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        )
+    }
+
+    fn service_with_fake_ffmpeg_and_resources(
+        dir: &Path,
+        ffmpeg_body: &str,
+        ffprobe_body: &str,
+        resources: FakeResources,
+        budget_refresh: Duration,
+        resource_poll: Duration,
+    ) -> (Arc<ToolService>, RecordingSink) {
         let ffmpeg = dir.join("ffmpeg");
         let ffprobe = dir.join("ffprobe");
         write_executable(&ffmpeg, ffmpeg_body.as_bytes());
         write_executable(&ffprobe, ffprobe_body.as_bytes());
-        let service = service_with_paths(
+        let service = service_with_quality_resources(
             &FfmpegPaths {
                 ffmpeg,
                 ffprobe,
                 ffplay: None,
             },
             &dir.join("tmp"),
+            resources,
+            budget_refresh,
+            resource_poll,
         );
         (service, RecordingSink::default())
     }
@@ -3132,6 +3618,17 @@ fi
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 0);
         assert!(!results[0].1.points.is_empty());
+        // 终态 DTO 仅摘要；完整点经 ToolService 分页接口读取（供 Web 路由接线）。
+        let summary = dto.bitrate.as_ref().expect("终态应带逐文件摘要").files[0]
+            .analysis
+            .as_ref()
+            .expect("成功文件应带分析摘要");
+        assert!(summary.point_count > 0);
+        let page = service
+            .bitrate_points_page(&run_id, 0, 0, 8_192)
+            .expect("终态点数分页");
+        assert_eq!(page.total, summary.point_count);
+        assert_eq!(page.points.len(), summary.point_count);
         assert_eq!(
             *recorder_handle.0.bitrate_finished.lock().unwrap(),
             Some(false)
@@ -5595,13 +6092,34 @@ exit 0
         media: &MediaInfo,
         candidate_media: &MediaInfo,
     ) -> (QualityJob, Vec<QualityCommand>) {
+        engine_job_with(
+            dir,
+            "/videos/ref.mkv",
+            media,
+            metrics,
+            sampling,
+            &[("/videos/dist.mkv", candidate_media)],
+            Some(1),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engine_job_with(
+        dir: &Path,
+        reference: &str,
+        reference_media: &MediaInfo,
+        metrics: Vec<QualityMetric>,
+        sampling: QualitySampling,
+        candidates: &[(&str, &MediaInfo)],
+        threads: Option<u32>,
+    ) -> (QualityJob, Vec<QualityCommand>) {
         let job = QualityJob {
-            reference: PathBuf::from("/videos/ref.mkv"),
-            reference_media: Some(media.clone()),
-            candidates: vec![QualityCandidate::new(
-                "/videos/dist.mkv",
-                Some(candidate_media.clone()),
-            )],
+            reference: PathBuf::from(reference),
+            reference_media: Some(reference_media.clone()),
+            candidates: candidates
+                .iter()
+                .map(|(path, media)| QualityCandidate::new(*path, Some((*media).clone())))
+                .collect(),
             metrics,
             model: None,
             subsample: 1,
@@ -5609,7 +6127,7 @@ exit 0
             start: 0.0,
             duration: None,
             stats_dir: dir.join("tmp").join("quality-stats"),
-            threads: Some(1),
+            threads,
             vmaf_cuda: false,
             sampling,
             trim: QualityTrim::default(),
@@ -5619,6 +6137,22 @@ exit 0
         std::fs::create_dir_all(&job.stats_dir).expect("创建质量统计目录");
         let commands = quality::plan_jobs(&job).expect("规划兼容命令");
         (job, commands)
+    }
+
+    /// 从滤镜图的 `trim=start_pts/end_pts` 与 `showinfo@checkN` 生成对齐校验行。
+    fn showinfo_from_graph_snippet(frame_us: i64) -> String {
+        format!(
+            r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | grep -oE 'showinfo@check[0-9]+' | grep -oE '[0-9]+' | head -n1)
+  [ -n "$id" ] || continue
+  range=$(printf '%s\n' "$line" | grep -oE 'trim=start_pts=[0-9]+:end_pts=[0-9]+' | head -n1)
+  start=$(printf '%s\n' "$range" | sed -E 's/.*start_pts=([0-9]+).*/\1/')
+  end=$(printf '%s\n' "$range" | sed -E 's/.*end_pts=([0-9]+).*/\1/')
+  awk -v id="$id" -v start="$start" -v end="$end" -v step={frame_us} 'BEGIN{{n=int((end-start)/step); for(i=0;i<n;i++) printf "[Parsed_showinfo @ 0] showinfo@check%d n: %d pts: %d pts_time:0\n", id, i, start+i*step}}' >&2
+done < "$graph"
+"#
+        )
     }
 
     fn shared_graph_extract_script() -> &'static str {
@@ -6253,13 +6787,16 @@ awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts
             &candidate_path,
             &["-vf", "scale=320:240,eq=brightness=0.01"],
         );
-        let service = service_with_paths(
+        let service = service_with_quality_resources(
             &FfmpegPaths {
                 ffmpeg: ffmpeg.clone(),
                 ffprobe: ffprobe.clone(),
                 ffplay: None,
             },
             &dir.join("tmp"),
+            FakeResources::ample(),
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
         );
         let reference_media = service
             .probe_media(FfmpegFeature::Quality, &reference_path)
@@ -6421,6 +6958,187 @@ awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts
             .expect("PSNR 结果");
         assert!(!psnr.sampled);
         assert!(psnr.frames.len() >= 700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_real_ffmpeg_multi_candidate_shared_if_configured() {
+        let Ok(ffmpeg_env) = std::env::var("FFMPEGFREEUI_RS_TEST_QUALITY_FFMPEG") else {
+            return;
+        };
+        let ffmpeg = PathBuf::from(&ffmpeg_env);
+        let ffprobe = ffmpeg.with_file_name("ffprobe");
+        if !ffmpeg.is_file() || !ffprobe.is_file() {
+            return;
+        }
+        let dir = test_dir("quality-engine-real-multi");
+        let make_clip = |path: &Path, extra: &[&str]| {
+            let out = Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=30:duration=8",
+                ])
+                .args(extra)
+                .args(["-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p"])
+                .arg(path)
+                .output()
+                .expect("运行真实 ffmpeg 生成测试素材");
+            assert!(
+                out.status.success(),
+                "生成素材失败：{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let reference_path = dir.join("ref.mp4");
+        let candidate_a = dir.join("cand-a.mp4");
+        let candidate_b = dir.join("cand-b.mp4");
+        make_clip(&reference_path, &[]);
+        make_clip(&candidate_a, &["-vf", "scale=320:240,eq=brightness=0.01"]);
+        make_clip(&candidate_b, &["-vf", "scale=320:240,eq=brightness=0.03"]);
+        // 用真实 ffmpeg/ffprobe，资源探针仍为充足容量的假探针。
+        let service = service_with_quality_resources(
+            &FfmpegPaths {
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: ffprobe.clone(),
+                ffplay: None,
+            },
+            &dir.join("tmp"),
+            FakeResources::ample(),
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let reference_media = service
+            .probe_media(FfmpegFeature::Quality, &reference_path)
+            .expect("探测参考素材");
+        let media_a = service
+            .probe_media(FfmpegFeature::Quality, &candidate_a)
+            .expect("探测候选 A");
+        let media_b = service
+            .probe_media(FfmpegFeature::Quality, &candidate_b)
+            .expect("探测候选 B");
+        let reference_text = reference_path.to_string_lossy().into_owned();
+        let candidate_a_text = candidate_a.to_string_lossy().into_owned();
+        let candidate_b_text = candidate_b.to_string_lossy().into_owned();
+        let sampling = QualitySampling {
+            psnr: 1.0e9,
+            ssim: 1.0e9,
+            vmaf: 0.0,
+            xpsnr: 0.0,
+        };
+        let run_job = |job: QualityJob, commands: Vec<QualityCommand>, label: &str| {
+            let handle = RecordingSink::default();
+            let sink: Arc<dyn QualitySink> = Arc::new(handle.clone());
+            let run_id = service
+                .start_quality(job, commands, label.to_owned(), false, Some(sink))
+                .unwrap_or_else(|error| panic!("{label} 启动失败：{error}"));
+            let dto = wait_run_done(&service, &run_id);
+            assert_eq!(dto.state, ApiRunState::Completed, "{label}: {dto:?}");
+            let failures = handle.0.quality_failures.lock().unwrap().clone();
+            assert!(failures.is_empty(), "{label} 失败：{failures:?}");
+            handle
+        };
+        let (job, commands) = engine_job_with(
+            &dir.join("shared"),
+            &reference_text,
+            &reference_media,
+            vec![QualityMetric::Psnr, QualityMetric::Ssim],
+            sampling,
+            &[(&candidate_a_text, &media_a), (&candidate_b_text, &media_b)],
+            Some(16),
+        );
+        let shared = run_job(job, commands, "shared");
+        let shared_logs = shared.0.quality_logs.lock().unwrap().join("\n");
+        let window_lines: Vec<&str> = shared_logs
+            .lines()
+            .filter(|line| line.starts_with("共享解码："))
+            .collect();
+        assert_eq!(
+            window_lines.len(),
+            1,
+            "两个同步候选应只执行一个共享窗口：{shared_logs}"
+        );
+        assert!(
+            window_lines[0].contains("3 路输入"),
+            "共享窗口应含参考 + 两候选：{shared_logs}"
+        );
+        assert!(
+            window_lines[0].contains("4 个分支"),
+            "共享窗口应含两候选各两个指标分支：{shared_logs}"
+        );
+        assert!(
+            shared_logs.lines().any(|line| {
+                line.starts_with("文件：")
+                    && line.contains(&candidate_a_text)
+                    && line.contains(&candidate_b_text)
+            }),
+            "窗口日志应列出两个候选：{shared_logs}"
+        );
+        let shared_results = shared.0.quality_results.lock().unwrap().clone();
+        assert_eq!(shared_results.len(), 4, "{shared_results:?}");
+        for (candidate_text, candidate_media) in
+            [(&candidate_a_text, &media_a), (&candidate_b_text, &media_b)]
+        {
+            let (job, commands) = engine_job_with(
+                &dir.join(format!(
+                    "base-{}",
+                    Path::new(candidate_text)
+                        .file_stem()
+                        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
+                )),
+                &reference_text,
+                &reference_media,
+                vec![QualityMetric::Psnr, QualityMetric::Ssim],
+                sampling,
+                &[(candidate_text, candidate_media)],
+                Some(16),
+            );
+            let baseline = run_job(job, commands, "baseline");
+            let baseline_results = baseline.0.quality_results.lock().unwrap().clone();
+            assert_eq!(baseline_results.len(), 2, "{baseline_results:?}");
+            for metric in [QualityMetric::Psnr, QualityMetric::Ssim] {
+                let shared_result = shared_results
+                    .iter()
+                    .find(|(path, item, _)| path == candidate_text && *item == metric)
+                    .map(|(_, _, result)| result)
+                    .unwrap_or_else(|| panic!("缺少共享结果 {candidate_text} {metric:?}"));
+                let baseline_result = baseline_results
+                    .iter()
+                    .find(|(_, item, _)| *item == metric)
+                    .map(|(_, _, result)| result)
+                    .unwrap_or_else(|| panic!("缺少单候选基线 {candidate_text} {metric:?}"));
+                assert_eq!(
+                    shared_result.frames, baseline_result.frames,
+                    "{candidate_text} {metric:?} 逐帧结果应与单候选一致"
+                );
+                assert_eq!(
+                    shared_result.processed_frames,
+                    baseline_result.processed_frames
+                );
+                assert_eq!(shared_result.total_frames, baseline_result.total_frames);
+                assert_eq!(shared_result.sampled, baseline_result.sampled);
+                let shared_summary = shared_result.summary.expect("共享汇总");
+                let baseline_summary = baseline_result.summary.expect("基线汇总");
+                assert!(
+                    (shared_summary - baseline_summary).abs() < 1e-9,
+                    "{candidate_text} {metric:?} 汇总不一致：{shared_summary} vs {baseline_summary}"
+                );
+                if let (Some(shared_error), Some(baseline_error)) =
+                    (shared_result.error, baseline_result.error)
+                {
+                    assert!(
+                        (shared_error - baseline_error).abs() < 1e-9,
+                        "{candidate_text} {metric:?} 2SE 不一致：{shared_error} vs {baseline_error}"
+                    );
+                } else {
+                    assert_eq!(shared_result.error, baseline_result.error);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6744,6 +7462,2444 @@ exec sleep 10
     }
 
     #[test]
+    fn quality_engine_shares_one_reference_across_sync_candidates() {
+        let dir = test_dir("quality-engine-sync-candidates");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let table = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 900,
+            fps: 25.0,
+            vmaf_goal: 0.1,
+            seed: 42,
+        });
+        let targets = table.new_targets(0, 2);
+        assert_eq!(targets.len(), 600);
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows=600 'BEGIN{{for(i=0;i<rows;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path"
+  done
+fi
+{showinfo}
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+            showinfo = showinfo_from_graph_snippet(40_000),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.5;
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim],
+            sampling,
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交多候选共享评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} logs={:?}",
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2, "{results:?}");
+        for (_, metric, result) in &results {
+            assert_eq!(*metric, QualityMetric::Ssim);
+            let frames: Vec<u32> = result.frames.iter().map(|(frame, _)| *frame).collect();
+            assert_eq!(frames, targets, "两候选应共用同一分层目标");
+            assert_eq!(result.total_frames, 900);
+            assert_eq!(result.processed_frames, 600);
+        }
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "两个同步候选应共享一次 FFmpeg：{calls:?}");
+        assert_eq!(
+            calls[0].matches("-i ").count(),
+            3,
+            "参考 + 两个候选：{}",
+            calls[0]
+        );
+        assert_eq!(
+            calls[0].matches("/videos/ref.mkv").count(),
+            1,
+            "参考输入只登记一次：{}",
+            calls[0]
+        );
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("split=2"), "{graph}");
+        assert_eq!(
+            graph.matches("ssim=eof_action=endall").count(),
+            2,
+            "{graph}"
+        );
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(logs.contains("共享解码：3 路输入"), "{logs}");
+        let round_line = logs
+            .lines()
+            .find(|line| line.starts_with("第 1 轮"))
+            .expect("应有一轮日志");
+        assert!(
+            round_line.contains("a.mkv") && round_line.contains("b.mkv"),
+            "轮日志应同时列出两个候选：{round_line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_multi_candidate_multi_metric_branch_mapping() {
+        let dir = test_dir("quality-engine-branch-map");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  i=0
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    case "$i" in
+      0) printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=41.0\n' > "$path" ;;
+      1) printf 'n:1 Y:0.99 U:0.99 V:0.99 All:0.81 (dB:0)\n' > "$path" ;;
+      2) printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=42.0\n' > "$path" ;;
+      3) printf 'n:1 Y:0.99 U:0.99 V:0.99 All:0.82 (dB:0)\n' > "$path" ;;
+    esac
+    i=$((i+1))
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr, QualityMetric::Ssim],
+            QualitySampling::full(),
+            &[("/videos/a.png", &media), ("/videos/b.png", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交多候选多分支评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 4, "{results:?}");
+        let summary = |path: &str, metric: QualityMetric| {
+            results
+                .iter()
+                .find(|(candidate, item, _)| candidate == path && *item == metric)
+                .and_then(|(_, _, result)| result.summary)
+                .unwrap_or_else(|| panic!("缺少结果 {path} {metric:?}"))
+        };
+        assert!((summary("/videos/a.png", QualityMetric::Psnr) - 41.0).abs() < 1e-9);
+        assert!((summary("/videos/a.png", QualityMetric::Ssim) - 0.81).abs() < 1e-9);
+        assert!((summary("/videos/b.png", QualityMetric::Psnr) - 42.0).abs() < 1e-9);
+        assert!((summary("/videos/b.png", QualityMetric::Ssim) - 0.82).abs() < 1e-9);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].matches("-i ").count(), 3, "{}", calls[0]);
+        assert_eq!(calls[0].matches("-map ").count(), 4, "{}", calls[0]);
+        assert!(
+            calls[0].contains("-hwaccel none"),
+            "图片路由永不硬解：{}",
+            calls[0]
+        );
+        assert!(!calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert_eq!(
+            graph.matches("psnr=eof_action=endall").count(),
+            2,
+            "{graph}"
+        );
+        assert_eq!(
+            graph.matches("ssim=eof_action=endall").count(),
+            2,
+            "{graph}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_second_round_continues_only_unmet_candidates() {
+        let dir = test_dir("quality-engine-second-round");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let counter = dir.join("round.txt");
+        let table = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 900,
+            fps: 25.0,
+            vmaf_goal: 0.1,
+            seed: 42,
+        });
+        let targets = table.new_targets(0, 2);
+        assert_eq!(targets.len(), 600);
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  round=$(cat '{counter}' 2>/dev/null || echo 0)
+  round=$((round+1))
+  echo "$round" > '{counter}'
+  i=0
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    if [ "$round" = "1" ]; then
+      if [ "$i" = "0" ]; then
+        awk 'BEGIN{{for(i=0;i<600;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path"
+      else
+        awk 'BEGIN{{for(i=0;i<600;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.4+(i%2)*0.5}}}}' > "$path"
+      fi
+    else
+      awk 'BEGIN{{for(i=0;i<300;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.6+0.0001*i}}}}' > "$path"
+    fi
+    i=$((i+1))
+  done
+fi
+{showinfo}
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+            counter = counter.display(),
+            showinfo = showinfo_from_graph_snippet(40_000),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let rows = |values: &dyn Fn(usize) -> f64| -> Vec<FrameScore> {
+            targets
+                .iter()
+                .enumerate()
+                .map(|(index, frame)| FrameScore {
+                    frame: *frame,
+                    value: values(index),
+                    ..FrameScore::default()
+                })
+                .collect()
+        };
+        let a_error = ffmpegfreeui_rs_core::tools::quality::summarize_scores(
+            &rows(&|index| 0.8 + 0.0001 * index as f64),
+            StatsMetric::Ssim,
+            900,
+            3,
+            2,
+            false,
+            VmafPool::Mean,
+        )
+        .expect("a 汇总")
+        .error
+        .expect("a 2SE");
+        let b_error = ffmpegfreeui_rs_core::tools::quality::summarize_scores(
+            &rows(&|index| 0.4 + (index % 2) as f64 * 0.5),
+            StatsMetric::Ssim,
+            900,
+            3,
+            2,
+            false,
+            VmafPool::Mean,
+        )
+        .expect("b 汇总")
+        .error
+        .expect("b 2SE");
+        assert!(a_error < b_error, "a={a_error} b={b_error}");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = (a_error + b_error) / 2.0;
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim],
+            sampling,
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交多轮抽样");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2, "{results:?}");
+        let a = results
+            .iter()
+            .find(|(path, _, _)| path == "/videos/a.mkv")
+            .map(|(_, _, result)| result.clone())
+            .expect("a 结果");
+        let b = results
+            .iter()
+            .find(|(path, _, _)| path == "/videos/b.mkv")
+            .map(|(_, _, result)| result.clone())
+            .expect("b 结果");
+        assert!(a.sampled, "a 首轮满足 2SE 应直接提交：{a:?}");
+        assert_eq!(a.processed_frames, 600);
+        assert_eq!(b.processed_frames, 900, "b 应继续第二轮补样：{b:?}");
+        assert!(!b.sampled);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        let round1 = logs
+            .lines()
+            .find(|line| line.starts_with("第 1 轮"))
+            .expect("首轮日志");
+        let round2 = logs
+            .lines()
+            .find(|line| line.starts_with("第 2 轮"))
+            .expect("次轮日志");
+        assert!(
+            round1.contains("a.mkv") && round1.contains("b.mkv"),
+            "{round1}"
+        );
+        assert!(
+            round2.contains("b.mkv") && !round2.contains("a.mkv"),
+            "已完成候选不应进入后续轮次：{round2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_sync_group_capacity_ramps_across_candidates() {
+        let dir = test_dir("quality-engine-ramp");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=43.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[
+                ("/videos/a.png", &media),
+                ("/videos/b.png", &media),
+                ("/videos/c.png", &media),
+                ("/videos/d.png", &media),
+                ("/videos/e.png", &media),
+                ("/videos/f.png", &media),
+                ("/videos/g.png", &media),
+                ("/videos/h.png", &media),
+                ("/videos/i.png", &media),
+            ],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交容量爬坡评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 9);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let inputs: Vec<usize> = calls
+            .iter()
+            .map(|call| call.matches("-i ").count())
+            .collect();
+        assert_eq!(
+            inputs,
+            vec![3, 4, 5],
+            "同步组应按 2→3→4 爬坡并封顶 4：{calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_sync_candidates_precede_isolated_non_sync_candidate() {
+        let dir = test_dir("quality-engine-sync-first");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cat "$graph" >> '{graph}'
+  if grep -q "select='" "$graph"; then
+    i=0
+    for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+      case "$i" in
+        0) awk 'BEGIN{{for(i=0;i<600;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path" ;;
+        1) awk 'BEGIN{{for(i=0;i<900;i++){{printf "frame:%d pts:%d pts_time:0\nlavfi.psnr.psnr_avg=40.0\n", i, i}}}}' > "$path" ;;
+      esac
+      i=$((i+1))
+    done
+  else
+    for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+      printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=39.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+    done
+  fi
+fi
+{showinfo}
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+            showinfo = showinfo_from_graph_snippet(40_000),
+        );
+        let ffprobe = r#"#!/bin/sh
+case "$*" in
+  *"/videos/b.mkv"*)
+    awk 'BEGIN{for(i=0;i<864;i++){pts=i/24; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.041667|size=1000|flags=%s\n", pts, pts, (i%48==0?"K__":"___")}}'
+    ;;
+  *)
+    awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+    ;;
+esac
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let slow = engine_media(36.0, "24/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.5;
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim, QualityMetric::Psnr],
+            sampling,
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &slow)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交同步/非同步混合评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .any(|(path, metric, _)| path == "/videos/a.mkv" && *metric == QualityMetric::Ssim)
+        );
+        assert!(
+            results
+                .iter()
+                .any(|(path, metric, _)| path == "/videos/a.mkv" && *metric == QualityMetric::Psnr)
+        );
+        assert!(
+            results
+                .iter()
+                .any(|(path, metric, _)| path == "/videos/b.mkv" && *metric == QualityMetric::Psnr)
+        );
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "/videos/b.mkv");
+        assert_eq!(failures[0].1, QualityMetric::Ssim);
+        assert_eq!(
+            failures[0].2,
+            "无法对齐抽样帧，请检查帧率和时间戳，或将 2SE 上限设为 0"
+        );
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[0].contains("/videos/a.mkv") && !calls[0].contains("/videos/b.mkv"),
+            "同步候选应先执行：{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains("/videos/b.mkv") && !calls[1].contains("/videos/a.mkv"),
+            "非同步候选应单独执行：{}",
+            calls[1]
+        );
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("select='"), "{graph}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_budget_excludes_vmaf_then_retries_cpu_metric() {
+        use ffmpegfreeui_rs_core::tools::quality::{QualityBudgetEnv, QualityBudgetPair, budget};
+        let dir = test_dir("quality-engine-vmaf-exclude");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let env = QualityBudgetEnv {
+            cpu: 16,
+            ram_available: Some(64 * 1024 * 1024 * 1024),
+            vram_available: None,
+            vram_available_cuda: None,
+            measured_ram: 0,
+            measured_vram: 0,
+            cuda_model: false,
+            shared_candidate_limit: 4,
+            filter_frame_limit_supported: true,
+        };
+        let pair = |pending_jobs, pending_vmaf| QualityBudgetPair {
+            pixels: 320 * 240,
+            frames: 900,
+            pending_jobs,
+            pending_vmaf,
+            high_bit_depth: false,
+            reference_is_image: false,
+        };
+        let host_both = budget(&[pair(2, true)], &env).host_cost;
+        let host_cpu = budget(&[pair(1, false)], &env).host_cost;
+        assert!(host_both > host_cpu);
+        let ram = 384 * 1024 * 1024 + host_cpu + 1;
+        assert!(ram < 4 * 384 * 1024 * 1024);
+        let resources = FakeResources::ample();
+        resources.set_memory(Some(ram));
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr, QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/dist.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交预算排除评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "VMAF 排除后 CPU 指标应继续：{results:?}");
+        assert_eq!(results[0].1, QualityMetric::Psnr);
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].1, QualityMetric::Vmaf);
+        assert_eq!(failures[0].2, "内存或显存可用量不足，无法启动该评测项");
+        assert_eq!(engine_invocations(&invocations).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_zero_ram_excludes_all_without_ffmpeg() {
+        let dir = test_dir("quality-engine-zero-ram");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            invocations.display()
+        );
+        let resources = FakeResources::ample();
+        resources.set_memory(Some(0));
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交零内存评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures
+                .iter()
+                .all(|(_, _, error)| error == "内存或显存可用量不足，无法启动该评测项"),
+            "{failures:?}"
+        );
+        assert!(
+            engine_invocations(&invocations).is_empty(),
+            "预算为 0 时不得启动 FFmpeg 质量窗口：{}",
+            std::fs::read_to_string(&invocations).unwrap_or_default()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_missing_probe_falls_back_to_single_software_candidate() {
+        let dir = test_dir("quality-engine-probe-missing");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let resources = FakeResources::ample();
+        resources.set_memory(None);
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交探针缺失评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?}",
+            handle.0.quality_failures.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 2);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 2, "回退容量为 1，应逐候选执行：{calls:?}");
+        for call in &calls {
+            assert!(call.contains("-hwaccel none"), "{call}");
+            assert!(!call.contains("-hwaccel auto"), "{call}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_cuda_model_keeps_cuda_scoring_when_vram_probe_missing() {
+        let dir = test_dir("quality-engine-cuda-no-vram");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf '{{"version":"3.0.0","frames":[{{"frameNum":0,"metrics":{{"vmaf":90.0}}}},{{"frameNum":1,"metrics":{{"vmaf":80.0}}}}],"pooled_metrics":{{"vmaf":{{"mean":85.0,"min":80.0}}}}}}' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let resources = FakeResources::ample();
+        resources.set_vram(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(36.0, "25/1");
+        let (mut job, _) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        job.vmaf_cuda = true;
+        job.model = Some(quality::VmafModel::builtin("vmaf_v0.6.1"));
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划 CUDA VMAF 命令");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交 CUDA 模型评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?}",
+            handle.0.quality_failures.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 1);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("-hwaccel none"), "{}", calls[0]);
+        assert!(!calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        assert!(calls[0].contains("-init_hw_device"), "{}", calls[0]);
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert!(graph.contains("libvmaf_cuda"), "{graph}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_runtime_low_memory_stops_window_and_cleans_up() {
+        let dir = test_dir("quality-engine-low-memory");
+        let invocations = dir.join("invocations.log");
+        let pid_file = dir.join("ffmpeg.pid");
+        let child_file = dir.join("child.pid");
+        let marker = dir.join("started");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -z "$graph" ]; then exit 0; fi
+echo $$ > '{pid}'
+sleep 10 &
+echo $! > '{child}'
+touch '{marker}'
+wait
+"##,
+            inv = invocations.display(),
+            pid = pid_file.display(),
+            child = child_file.display(),
+            marker = marker.display(),
+        );
+        let resources = FakeResources::ample();
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources.clone(),
+            QUALITY_BUDGET_REFRESH,
+            Duration::from_millis(20),
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        let stats_dir = job.stats_dir.clone();
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交低内存终止评测");
+        assert!(
+            wait_until(|| marker.is_file(), Duration::from_secs(5)),
+            "窗口进程应已启动"
+        );
+        let pid = wait_pid_file(&pid_file);
+        let child = wait_pid_file(&child_file);
+        resources.set_memory(Some(64 * 1024 * 1024));
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].2, "可用内存不足，已停止该项");
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        wait_proc_gone(pid);
+        wait_proc_gone(child);
+        if let Ok(entries) = std::fs::read_dir(&stats_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with("window-"), "临时窗口目录未清理：{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_runtime_low_vram_stops_cuda_window() {
+        let dir = test_dir("quality-engine-low-vram");
+        let invocations = dir.join("invocations.log");
+        let pid_file = dir.join("ffmpeg.pid");
+        let child_file = dir.join("child.pid");
+        let marker = dir.join("started");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -z "$graph" ]; then exit 0; fi
+echo $$ > '{pid}'
+sleep 10 &
+echo $! > '{child}'
+touch '{marker}'
+wait
+"##,
+            inv = invocations.display(),
+            pid = pid_file.display(),
+            child = child_file.display(),
+            marker = marker.display(),
+        );
+        let resources = FakeResources::ample();
+        resources.set_vram(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources.clone(),
+            QUALITY_BUDGET_REFRESH,
+            Duration::from_millis(20),
+        );
+        let media = engine_media(36.0, "25/1");
+        let (mut job, _) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        job.vmaf_cuda = true;
+        job.model = Some(quality::VmafModel::builtin("vmaf_v0.6.1"));
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划 CUDA VMAF 命令");
+        let stats_dir = job.stats_dir.clone();
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交低显存终止评测");
+        assert!(
+            wait_until(|| marker.is_file(), Duration::from_secs(5)),
+            "窗口进程应已启动"
+        );
+        let pid = wait_pid_file(&pid_file);
+        let child = wait_pid_file(&child_file);
+        resources.set_vram_cuda(Some(64 * 1024 * 1024));
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].2, "可用显存不足，已停止该项");
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("-init_hw_device"), "{}", calls[0]);
+        assert!(calls[0].contains("-hwaccel none"), "{}", calls[0]);
+        wait_proc_gone(pid);
+        wait_proc_gone(child);
+        if let Ok(entries) = std::fs::read_dir(&stats_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with("window-"), "临时窗口目录未清理：{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_hardware_failure_keeps_cuda_model_and_retries_auto_later() {
+        let dir = test_dir("quality-engine-hw-cuda-retry");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cat "$graph" >> '{graph}'
+  case " $* " in
+    *" -hwaccel auto "*) echo "hardware decode failed" >&2; exit 1 ;;
+  esac
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf '{{"version":"3.0.0","frames":[{{"frameNum":0,"metrics":{{"vmaf":90.0}}}},{{"frameNum":1,"metrics":{{"vmaf":80.0}}}}],"pooled_metrics":{{"vmaf":{{"mean":85.0,"min":80.0}}}}}}' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = engine_media(36.0, "25/1");
+        let (mut job, _) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        job.vmaf_cuda = true;
+        job.model = Some(quality::VmafModel::builtin("vmaf_v0.6.1"));
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划 CUDA VMAF 命令");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交硬解失败保留 CUDA 评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 2);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        assert!(calls[1].contains("-hwaccel none"), "{}", calls[1]);
+        assert!(calls[2].contains("-hwaccel auto"), "{}", calls[2]);
+        assert!(calls[3].contains("-hwaccel none"), "{}", calls[3]);
+        assert!(calls[1].contains("-init_hw_device"), "{}", calls[1]);
+        assert!(calls[3].contains("-init_hw_device"), "{}", calls[3]);
+        let logs = handle.0.quality_logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("硬件优先执行失败，改用软件解码，保留原评分模型。"),
+            "{logs}"
+        );
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取滤镜图");
+        assert_eq!(graph.matches("libvmaf_cuda").count(), 4, "{graph}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_candidate_failure_is_isolated() {
+        let dir = test_dir("quality-engine-candidate-isolation");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  case " $* " in
+    *"/videos/bad.png"*) echo "bad candidate failed" >&2; exit 1 ;;
+  esac
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=44.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/good.png", &media), ("/videos/bad.png", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交候选隔离评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].0, "/videos/good.png");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "/videos/bad.png");
+        assert_eq!(failures[0].2, "bad candidate failed");
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 3, "同窗失败后应按候选拆分：{calls:?}");
+        assert!(calls[0].contains("good.png") && calls[0].contains("bad.png"));
+        assert!(calls[1].contains("good.png") && !calls[1].contains("bad.png"));
+        assert!(calls[2].contains("bad.png") && !calls[2].contains("good.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_branch_failure_splits_metrics_and_halves_thread_budget() {
+        let dir = test_dir("quality-engine-branch-isolation");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  if grep -q 'psnr=eof_action=endall' "$graph" && grep -q 'ssim=eof_action=endall' "$graph"; then
+    echo "both branches failed" >&2
+    exit 1
+  fi
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    if grep -q 'psnr=eof_action=endall' "$graph"; then
+      printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=44.0\n' > "$path"
+    else
+      printf 'n:1 Y:0.99 U:0.99 V:0.99 All:0.91 (dB:0)\n' > "$path"
+    fi
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr, QualityMetric::Ssim],
+            QualitySampling::full(),
+            &[("/videos/a.png", &media)],
+            Some(4),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交指标隔离评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 2);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(
+            calls[0].contains("-filter_complex_threads 4"),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains("-filter_complex_threads 2"),
+            "拆分后线程预算应减半：{}",
+            calls[1]
+        );
+        assert!(
+            calls[2].contains("-filter_complex_threads 2"),
+            "拆分后线程预算应减半：{}",
+            calls[2]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_prefailed_pairs_emit_lifecycle_events() {
+        let dir = test_dir("quality-engine-prefail-lifecycle");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            invocations.display()
+        );
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = engine_media(36.0, "25/1");
+        let (mut job, _) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        job.model = Some(quality::VmafModel::builtin("hdr_vmaf_v1.1.8_3d0h"));
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划预失败命令");
+        assert!(
+            commands
+                .iter()
+                .all(|command| command.metric == QualityMetric::Vmaf
+                    && command.prefailed.as_deref() == Some(VMAF_NON_HDR_ERROR))
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交全预失败评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let events = handle.0.events.lock().unwrap().clone();
+        for path in ["/videos/a.mkv", "/videos/b.mkv"] {
+            let begin_file = format!("quality_begin_file:{path}");
+            let begin_metric = format!("quality_begin_metric:{path}:Vmaf");
+            let fail_metric = format!("quality_fail_metric:{path}:Vmaf");
+            let finish_file = format!("quality_finish_file:{path}");
+            assert_eq!(
+                events.iter().filter(|event| **event == begin_file).count(),
+                1,
+                "{begin_file}: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| **event == begin_metric)
+                    .count(),
+                1,
+                "{begin_metric}: {events:?}"
+            );
+            assert_eq!(
+                events.iter().filter(|event| **event == fail_metric).count(),
+                1,
+                "{fail_metric}: {events:?}"
+            );
+            assert_eq!(
+                events.iter().filter(|event| **event == finish_file).count(),
+                1,
+                "{finish_file}: {events:?}"
+            );
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.starts_with("quality_cancel_metric")),
+            "预失败项应按失败而不是取消：{events:?}"
+        );
+        assert!(engine_invocations(&invocations).is_empty());
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_measured_peak_memory_reduces_next_group_budget() {
+        let dir = test_dir("quality-engine-measured-peak");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  sleep 0.2
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let resources = FakeResources::ample();
+        resources.set_memory(Some(8 * 1024 * 1024 * 1024));
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        resources.set_peak(Some(10 * 1024 * 1024 * 1024));
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            Duration::from_millis(10),
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交已测峰值反馈评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].0, "/videos/a.mkv");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "/videos/b.mkv");
+        assert_eq!(failures[0].2, "内存或显存可用量不足，无法启动该评测项");
+        assert_eq!(engine_invocations(&invocations).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_pressure_split_persists_single_candidate_limit() {
+        let dir = test_dir("quality-engine-pressure-limit");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  if [ "$(grep -o 'psnr=eof_action=endall' "$graph" | wc -l)" -gt 1 ]; then
+    echo "CUDA_ERROR_OUT_OF_MEMORY" >&2
+    exit 1
+  fi
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=44.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[
+                ("/videos/a.png", &media),
+                ("/videos/b.png", &media),
+                ("/videos/c.png", &media),
+                ("/videos/d.png", &media),
+            ],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交压力拆分评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 4);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0].matches("-map ").count(), 2, "{}", calls[0]);
+        for call in calls.iter().skip(1) {
+            assert_eq!(
+                call.matches("-map ").count(),
+                1,
+                "压力后应只允许单候选窗口：{call}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_cancel_shared_window_cancels_all_pending_items() {
+        let dir = test_dir("quality-engine-cancel-shared");
+        let invocations = dir.join("invocations.log");
+        let pid_file = dir.join("ffmpeg.pid");
+        let child_file = dir.join("child.pid");
+        let marker = dir.join("started");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -z "$graph" ]; then exit 0; fi
+echo $$ > '{pid}'
+sleep 10 &
+echo $! > '{child}'
+touch '{marker}'
+wait
+"##,
+            inv = invocations.display(),
+            pid = pid_file.display(),
+            child = child_file.display(),
+            marker = marker.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+printf 'stream_index=0|pts_time=0.000000|dts_time=0.000000|duration_time=1.000000|size=1000|flags=K__\n'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(1.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[
+                ("/videos/a.png", &media),
+                ("/videos/b.png", &media),
+                ("/videos/c.png", &media),
+            ],
+            Some(16),
+        );
+        let stats_dir = job.stats_dir.clone();
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交共享窗口取消评测");
+        assert!(
+            wait_until(|| marker.is_file(), Duration::from_secs(5)),
+            "共享窗口应已启动"
+        );
+        let pid = wait_pid_file(&pid_file);
+        let child = wait_pid_file(&child_file);
+        assert!(service.cancel_run(&run_id), "运行中取消应返回 true");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Cancelled, "{dto:?}");
+        assert_eq!(*handle.0.quality_finish.lock().unwrap(), Some((true, None)));
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        let cancelled = handle.0.quality_cancelled_metrics.lock().unwrap().clone();
+        assert_eq!(cancelled.len(), 3, "{cancelled:?}");
+        for path in ["/videos/a.png", "/videos/b.png", "/videos/c.png"] {
+            assert!(
+                cancelled
+                    .iter()
+                    .any(|(candidate, metric)| candidate == path && *metric == QualityMetric::Psnr),
+                "未完成项应收到 cancel：{path} {cancelled:?}"
+            );
+        }
+        let events = handle.0.events.lock().unwrap().clone();
+        for path in ["/videos/a.png", "/videos/b.png", "/videos/c.png"] {
+            let begin_file = format!("quality_begin_file:{path}");
+            let finish_file = format!("quality_finish_file:{path}");
+            assert_eq!(
+                events.iter().filter(|event| **event == begin_file).count(),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                events.iter().filter(|event| **event == finish_file).count(),
+                1,
+                "{events:?}"
+            );
+        }
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "取消后不得继续调度：{calls:?}");
+        wait_proc_gone(pid);
+        wait_proc_gone(child);
+        if let Ok(entries) = std::fs::read_dir(&stats_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with("window-"), "临时窗口目录未清理：{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_low_memory_refresh_lowers_window_capacity() {
+        let dir = test_dir("quality-engine-budget-refresh");
+        let invocations = dir.join("invocations.log");
+        let marker = dir.join("started");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  touch '{marker}'
+  sleep 0.2
+  line=$(grep -m1 'trim=start_pts=' "$graph")
+  range=$(printf '%s\n' "$line" | grep -oE 'trim=start_pts=[0-9]+:end_pts=[0-9]+')
+  start=$(printf '%s\n' "$range" | sed -E 's/.*start_pts=([0-9]+).*/\1/')
+  end=$(printf '%s\n' "$range" | sed -E 's/.*end_pts=([0-9]+).*/\1/')
+  rows=$(( (end - start) / 40000 ))
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows="$rows" 'BEGIN{{for(i=0;i<rows;i++){{printf "frame:%d pts:%d pts_time:0\nlavfi.psnr.psnr_avg=40.0\n", i, i}}}}' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            marker = marker.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<6000;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let resources = FakeResources::ample();
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            ffprobe,
+            resources.clone(),
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+        );
+        let media = engine_media(240.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交预算刷新评测");
+        assert!(
+            wait_until(|| marker.is_file(), Duration::from_secs(5)),
+            "首窗口应已启动"
+        );
+        resources.set_memory(Some(500 * 1024 * 1024));
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2, "{results:?}");
+        for (_, _, result) in &results {
+            assert_eq!(result.total_frames, 6000);
+            assert_eq!(result.processed_frames, 6000);
+        }
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 3, "低内存刷新后窗口应拆为单候选：{calls:?}");
+        assert_eq!(calls[0].matches("-map ").count(), 2, "{}", calls[0]);
+        assert_eq!(calls[1].matches("-map ").count(), 1, "{}", calls[1]);
+        assert_eq!(calls[2].matches("-map ").count(), 1, "{}", calls[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_alignment_fault_only_fails_affected_sampled_branch() {
+        let dir = test_dir("quality-engine-alignment-isolation");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let showinfo = showinfo_from_graph_snippet(40_000).replace(
+            "[ -n \"$id\" ] || continue",
+            "[ \"$id\" = \"2\" ] && continue\n  [ -n \"$id\" ] || continue",
+        );
+        let script = shared_graph_extract_script()
+            .replace("{inv}", &invocations.to_string_lossy())
+            .replace("{graph}", &graph_copy.to_string_lossy())
+            .replace(
+                "{metric0}",
+                r#"awk 'BEGIN{for(i=0;i<600;i++){printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}' > "$path""#,
+            )
+            .replace(
+                "{metric1}",
+                r#"awk 'BEGIN{for(i=0;i<600;i++){printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}' > "$path""#,
+            )
+            .replace("{extra}", &showinfo);
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let mut sampling = QualitySampling::full();
+        sampling.ssim = 0.5;
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim],
+            sampling,
+            &[("/videos/a.mkv", &media), ("/videos/b.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交对齐隔离评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].0, "/videos/a.mkv");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "/videos/b.mkv");
+        assert_eq!(
+            failures[0].2,
+            "抽样帧无法可靠对齐，请检查时间戳，或将 2SE 上限设为 0"
+        );
+        assert_eq!(engine_invocations(&invocations).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_falls_back_through_all_optional_capabilities() {
+        let dir = test_dir("quality-engine-capability-fallback");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+case " $* " in
+  *" -stats_mux_pre "*) echo "Unrecognized option 'stats_mux_pre'." >&2; exit 1 ;;
+  *" -filter_buffered_frames "*) echo "Unrecognized option 'filter_buffered_frames'." >&2; exit 1 ;;
+  *" -/filter_complex "*) echo "Unrecognized option '/filter_complex'." >&2; exit 1 ;;
+esac
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, "#!/bin/sh\nexit 1\n");
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交能力回退评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?}",
+            handle.0.quality_failures.lock().unwrap()
+        );
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 1);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls[0].contains("-stats_mux_pre"), "{}", calls[0]);
+        assert!(calls[0].contains("-filter_buffered_frames"), "{}", calls[0]);
+        assert!(!calls[1].contains("-stats_mux_pre"), "{}", calls[1]);
+        assert!(calls[1].contains("-filter_buffered_frames"), "{}", calls[1]);
+        assert!(!calls[2].contains("-stats_mux_pre"), "{}", calls[2]);
+        assert!(
+            !calls[2].contains("-filter_buffered_frames"),
+            "{}",
+            calls[2]
+        );
+        assert!(calls[2].contains("-/filter_complex"), "{}", calls[2]);
+        assert!(calls[3].contains("-filter_complex_script"), "{}", calls[3]);
+        assert!(!calls[3].contains("-stats_mux_pre"), "{}", calls[3]);
+        assert!(
+            !calls[3].contains("-filter_buffered_frames"),
+            "{}",
+            calls[3]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_capability_fallback_caps_future_window_frames() {
+        let dir = test_dir("quality-engine-capability-frames");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+case " $* " in
+  *" -stats_mux_pre "*) echo "Unrecognized option 'stats_mux_pre'." >&2; exit 1 ;;
+  *" -filter_buffered_frames "*) echo "Unrecognized option 'filter_buffered_frames'." >&2; exit 1 ;;
+  *" -/filter_complex "*) echo "Unrecognized option '/filter_complex'." >&2; exit 1 ;;
+esac
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  line=$(grep -m1 'trim=start_pts=' "$graph")
+  range=$(printf '%s\n' "$line" | grep -oE 'trim=start_pts=[0-9]+:end_pts=[0-9]+')
+  start=$(printf '%s\n' "$range" | sed -E 's/.*start_pts=([0-9]+).*/\1/')
+  end=$(printf '%s\n' "$range" | sed -E 's/.*end_pts=([0-9]+).*/\1/')
+  rows=$(( (end - start) / 40000 ))
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows="$rows" 'BEGIN{{for(i=0;i<rows;i++){{printf "frame:%d pts:%d pts_time:0\nlavfi.psnr.psnr_avg=40.0\n", i, i}}}}' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<6000;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(240.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[
+                ("/videos/a.mkv", &media),
+                ("/videos/b.mkv", &media),
+                ("/videos/c.mkv", &media),
+            ],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交能力降级后帧窗口上限评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 3, "{results:?}");
+        for (_, _, result) in &results {
+            assert_eq!(result.processed_frames, 6000);
+        }
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 17, "降级后后续组应改用 512 帧窗口：{calls:?}");
+        assert!(calls[0].contains("-stats_mux_pre"), "{}", calls[0]);
+        assert!(
+            !calls[1].contains("-stats_mux_pre") && calls[1].contains("-filter_buffered_frames"),
+            "{}",
+            calls[1]
+        );
+        assert!(
+            !calls[2].contains("-stats_mux_pre")
+                && !calls[2].contains("-filter_buffered_frames")
+                && calls[2].contains("-/filter_complex"),
+            "{}",
+            calls[2]
+        );
+        assert!(calls[3].contains("-filter_complex_script"), "{}", calls[3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_vram_baseline_is_sampled_before_spawn() {
+        let dir = test_dir("quality-engine-vram-baseline-order");
+        let script = r##"#!/bin/sh
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  sleep 0.1
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=40.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+  done
+fi
+exit 0
+"##;
+        let ffmpeg = dir.join("ffmpeg");
+        let ffprobe = dir.join("ffprobe");
+        write_executable(&ffmpeg, script.as_bytes());
+        write_executable(&ffprobe, b"#!/bin/sh\nexit 1\n");
+        let resources = FakeResources::ample();
+        let process = ToolProcess::new(
+            Arc::new(SpawnFlagRunner {
+                inner: crate::tools::runs::SystemProcessRunner,
+                resources: resources.clone(),
+            }),
+            Arc::new(crate::tools::runs::SystemProcessControl),
+        );
+        let service = service_with_quality_resources_and_process(
+            &FfmpegPaths {
+                ffmpeg,
+                ffprobe,
+                ffplay: None,
+            },
+            &dir.join("tmp"),
+            resources.clone(),
+            process,
+            QUALITY_BUDGET_REFRESH,
+            Duration::from_millis(20),
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        let handle = RecordingSink::default();
+        let sink: Arc<dyn QualitySink> = Arc::new(handle.clone());
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交显存基线顺序评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        assert!(handle.0.quality_failures.lock().unwrap().is_empty());
+        assert_eq!(handle.0.quality_results.lock().unwrap().len(), 1);
+        assert!(
+            resources.vram_calls_before_spawn() >= 2,
+            "组入口预算 + spawn 前显存基线应至少两次 spawn 前显存查询，实际 {}",
+            resources.vram_calls_before_spawn()
+        );
+        assert!(
+            resources.vram_calls_after_spawn() >= 1,
+            "运行中资源轮询应在 spawn 后采样显存，实际 {}",
+            resources.vram_calls_after_spawn()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_budget_refresh_never_increases_frames_or_hardware() {
+        use ffmpegfreeui_rs_core::tools::quality::{QualityBudgetEnv, QualityBudgetPair, budget};
+        let dir = test_dir("quality-engine-budget-refresh-monotonic");
+        let invocations = dir.join("invocations.log");
+        let marker = dir.join("windows.log");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  echo x >> '{marker}'
+  sleep 0.2
+  line=$(grep -m1 'trim=start_pts=' "$graph")
+  range=$(printf '%s\n' "$line" | grep -oE 'trim=start_pts=[0-9]+:end_pts=[0-9]+')
+  start=$(printf '%s\n' "$range" | sed -E 's/.*start_pts=([0-9]+).*/\1/')
+  end=$(printf '%s\n' "$range" | sed -E 's/.*end_pts=([0-9]+).*/\1/')
+  rows=$(( (end - start) / 40000 ))
+  for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+    awk -v rows="$rows" 'BEGIN{{for(i=0;i<rows;i++){{printf "frame:%d pts:%d pts_time:0\nlavfi.psnr.psnr_avg=40.0\n", i, i}}}}' > "$path"
+  done
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            marker = marker.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<16000;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        let resources = FakeResources::ample();
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            ffprobe,
+            resources.clone(),
+            Duration::from_millis(1),
+            Duration::from_millis(20),
+        );
+        let mut media = engine_media(640.0, "25/1");
+        for stream in &mut media.streams {
+            if stream.codec_type == "video" {
+                stream.width = Some(3840);
+                stream.height = Some(2160);
+            }
+        }
+        let env = QualityBudgetEnv {
+            cpu: 16,
+            ram_available: Some(1024 * 1024 * 1024 * 1024),
+            vram_available: None,
+            vram_available_cuda: None,
+            measured_ram: 0,
+            measured_vram: 0,
+            cuda_model: false,
+            shared_candidate_limit: 4,
+            filter_frame_limit_supported: true,
+        };
+        let pair = QualityBudgetPair {
+            pixels: 3840 * 2160,
+            frames: 16000,
+            pending_jobs: 1,
+            pending_vmaf: false,
+            high_bit_depth: false,
+            reference_is_image: false,
+        };
+        let host_cost = budget(&[pair], &env).host_cost;
+        let low_memory = host_cost.saturating_mul(3);
+        assert!(low_memory > host_cost.saturating_mul(2));
+        assert!(low_memory < host_cost.saturating_mul(4));
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.png",
+            &media,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交预算刷新单调性评测");
+        let marker_lines = || {
+            std::fs::read_to_string(&marker)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        assert!(
+            wait_until(|| marker_lines() >= 1, Duration::from_secs(5)),
+            "首窗口应已启动"
+        );
+        resources.set_memory(Some(low_memory));
+        resources.set_vram(None);
+        assert!(
+            wait_until(|| marker_lines() >= 2, Duration::from_secs(5)),
+            "第二轮窗口应已启动"
+        );
+        resources.set_memory(Some(64 * 1024 * 1024 * 1024));
+        resources.set_vram(Some(64 * 1024 * 1024 * 1024));
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?}",
+            handle.0.quality_failures.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].2.processed_frames, 16000);
+        let calls = engine_invocations(&invocations);
+        assert_eq!(
+            calls.len(),
+            6,
+            "预算刷新后 frames 不得回升（后续窗口应保持 2048 帧）：{calls:?}"
+        );
+        assert!(calls[0].contains("-hwaccel auto"), "{}", calls[0]);
+        for call in calls.iter().skip(1) {
+            assert!(
+                call.contains("-hwaccel none"),
+                "预算刷新后 hardware 不得回升：{call}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_budget_exclusion_emits_complete_lifecycle() {
+        let dir = test_dir("quality-engine-exclusion-lifecycle");
+        let invocations = dir.join("invocations.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            invocations.display()
+        );
+        let resources = FakeResources::ample();
+        resources.set_memory(Some(0));
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            "#!/bin/sh\nexit 1\n",
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(36.0, "25/1");
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Psnr, QualityMetric::Vmaf],
+            QualitySampling::full(),
+            &[("/videos/dist.mkv", &media)],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交预算排除生命周期评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let events = handle.0.events.lock().unwrap().clone();
+        let count = |expected: &str| events.iter().filter(|event| *event == expected).count();
+        assert_eq!(
+            count("quality_begin_file:/videos/dist.mkv"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count("quality_begin_metric:/videos/dist.mkv:Psnr"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count("quality_begin_metric:/videos/dist.mkv:Vmaf"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count("quality_fail_metric:/videos/dist.mkv:Psnr"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count("quality_fail_metric:/videos/dist.mkv:Vmaf"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count("quality_finish_file:/videos/dist.mkv"),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.starts_with("quality_cancel_metric")),
+            "{events:?}"
+        );
+        let vmaf_fail = events
+            .iter()
+            .position(|event| event == "quality_fail_metric:/videos/dist.mkv:Vmaf")
+            .expect("VMAF 失败事件");
+        let psnr_fail = events
+            .iter()
+            .position(|event| event == "quality_fail_metric:/videos/dist.mkv:Psnr")
+            .expect("PSNR 失败事件");
+        assert!(
+            vmaf_fail < psnr_fail,
+            "预算排除应先 VMAF 后其余：{events:?}"
+        );
+        assert!(handle.0.quality_results.lock().unwrap().is_empty());
+        assert_eq!(handle.0.quality_failures.lock().unwrap().len(), 2);
+        assert!(engine_invocations(&invocations).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_shared_reference_alignment_fault_isolated() {
+        let dir = test_dir("quality-engine-shared-ref-alignment");
+        let invocations = dir.join("invocations.log");
+        let showinfo = showinfo_from_graph_snippet(40_000).replace(
+            "[ -n \"$id\" ] || continue",
+            "[ \"$id\" = \"0\" ] && continue\n  [ -n \"$id\" ] || continue",
+        );
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  if grep -q "select='" "$graph"; then
+    i=0
+    for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+      case "$i" in
+        0|2) awk 'BEGIN{{for(i=0;i<600;i++){{printf "n:%d Y:0.99 U:0.99 V:0.99 All:%.4f (dB:0)\n", i+1, 0.8+0.0001*i}}}}' > "$path" ;;
+        1|3) awk 'BEGIN{{for(i=0;i<900;i++){{printf "frame:%d pts:%d pts_time:0\nlavfi.psnr.psnr_avg=40.0\n", i, i}}}}' > "$path" ;;
+      esac
+      i=$((i+1))
+    done
+  else
+    for path in $(grep -oE '(stats_file|log_path|file)=[^:;"]+' "$graph" | sed -E 's/^[^=]+=//; s/\[.*$//'); do
+      printf 'frame:0 pts:0 pts_time:0\nlavfi.psnr.psnr_avg=39.0\nframe:1 pts:1 pts_time:0.04\nlavfi.psnr.psnr_avg=41.0\n' > "$path"
+    done
+  fi
+fi
+{showinfo}
+exit 0
+"##,
+            inv = invocations.display(),
+            showinfo = showinfo,
+        );
+        let ffprobe = r#"#!/bin/sh
+case "$*" in
+  *"/videos/c.mkv"*)
+    awk 'BEGIN{for(i=0;i<864;i++){pts=i/24; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.041667|size=1000|flags=%s\n", pts, pts, (i%48==0?"K__":"___")}}'
+    ;;
+  *)
+    awk 'BEGIN{for(i=0;i<900;i++){pts=i/25; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.040000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+    ;;
+esac
+"#;
+        let (service, recorder) = service_with_fake_ffmpeg(&dir, &script, ffprobe);
+        let media = engine_media(36.0, "25/1");
+        let slow = engine_media(36.0, "24/1");
+        let sampling = QualitySampling {
+            psnr: 0.0,
+            ssim: 0.5,
+            vmaf: 0.0,
+            xpsnr: 0.0,
+        };
+        let (job, commands) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim, QualityMetric::Psnr],
+            sampling,
+            &[
+                ("/videos/a.mkv", &media),
+                ("/videos/b.mkv", &media),
+                ("/videos/c.mkv", &slow),
+            ],
+            Some(16),
+        );
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交共享参考对齐隔离评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(
+            dto.state,
+            ApiRunState::Completed,
+            "{dto:?} failures={:?} logs={:?}",
+            handle.0.quality_failures.lock().unwrap(),
+            handle.0.quality_logs.lock().unwrap()
+        );
+        let results = handle.0.quality_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 3, "仅非抽样 PSNR 应成功：{results:?}");
+        for path in ["/videos/a.mkv", "/videos/b.mkv", "/videos/c.mkv"] {
+            assert!(
+                results
+                    .iter()
+                    .any(|(candidate, metric, _)| candidate == path
+                        && *metric == QualityMetric::Psnr),
+                "非抽样 PSNR 不应被对齐异常误伤：{path} {results:?}"
+            );
+        }
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        for path in ["/videos/a.mkv", "/videos/b.mkv"] {
+            assert!(
+                failures.iter().any(|(candidate, metric, error)| {
+                    candidate == path
+                        && *metric == QualityMetric::Ssim
+                        && error == "抽样帧无法可靠对齐，请检查时间戳，或将 2SE 上限设为 0"
+                }),
+                "共享参考路由异常应使抽样 pair 失败：{path} {failures:?}"
+            );
+        }
+        assert!(
+            failures.iter().any(|(candidate, metric, error)| {
+                candidate == "/videos/c.mkv"
+                    && *metric == QualityMetric::Ssim
+                    && error == "无法对齐抽样帧，请检查帧率和时间戳，或将 2SE 上限设为 0"
+            }),
+            "非同步候选只应保留自身抽样预失败：{failures:?}"
+        );
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[0].contains("/videos/a.mkv")
+                && calls[0].contains("/videos/b.mkv")
+                && !calls[0].contains("/videos/c.mkv"),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains("/videos/c.mkv")
+                && !calls[1].contains("/videos/a.mkv")
+                && !calls[1].contains("/videos/b.mkv"),
+            "{}",
+            calls[1]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_engine_skip_holes_truncates_window_before_gap() {
+        let dir = test_dir("quality-engine-skip-holes");
+        let invocations = dir.join("invocations.log");
+        let graph_copy = dir.join("graph.txt");
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$*" >> '{inv}'
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ -n "$graph" ]; then
+  cp "$graph" '{graph}'
+  echo "hole-skip-probe" >&2
+  exit 1
+fi
+exit 0
+"##,
+            inv = invocations.display(),
+            graph = graph_copy.display(),
+        );
+        let ffprobe = r#"#!/bin/sh
+awk 'BEGIN{for(i=0;i<6400;i++){pts=i/8; printf "stream_index=0|pts_time=%.6f|dts_time=%.6f|duration_time=0.125000|size=1000|flags=%s\n", pts, pts, (i%50==0?"K__":"___")}}'
+"#;
+        const COUNT: u32 = 6400;
+        const FPS: f64 = 8.0;
+        const GOAL: f64 = 1.0;
+        const TIME_US: i64 = 125_000;
+        let keyframe_gap = 50i64;
+        let mut selected = None;
+        for seed in 0..512u32 {
+            let table = StratifiedFrameTable::new(StratifiedTableParams {
+                count: COUNT,
+                fps: FPS,
+                vmaf_goal: GOAL,
+                seed,
+            });
+            let targets: Vec<i32> = table
+                .new_targets(0, 2)
+                .into_iter()
+                .map(|frame| frame as i32)
+                .collect();
+            let Some(&start) = targets.first() else {
+                continue;
+            };
+            let initial_finish = (start + 4096).min(COUNT as i32);
+            let mut last = start;
+            let mut skip = None;
+            for &index in targets.iter().filter(|&&frame| frame < initial_finish) {
+                if index.saturating_sub(last) > 8 {
+                    let before_frame = i64::from(index).saturating_sub(2).max(0);
+                    let kf_frame = (before_frame / keyframe_gap) * keyframe_gap;
+                    let after_time = i64::from(last + 1).min(i64::from(COUNT)) * TIME_US;
+                    if kf_frame * TIME_US > after_time {
+                        skip = Some(index);
+                        break;
+                    }
+                }
+                last = index;
+            }
+            if let Some(skip) = skip {
+                let expected_last = targets
+                    .iter()
+                    .copied()
+                    .filter(|&frame| frame < skip)
+                    .max()
+                    .expect("跳过点前应有目标");
+                selected = Some((seed, skip, expected_last));
+                break;
+            }
+        }
+        let (seed, skip_index, expected_last) = selected.expect("应能找到触发空洞跳过的种子");
+        let expected_end =
+            (i64::from(expected_last + 1).min(i64::from(COUNT)) * TIME_US).to_string();
+        let resources = FakeResources::ample();
+        resources.set_vram(None);
+        resources.set_vram_cuda(None);
+        let (service, recorder) = service_with_fake_ffmpeg_and_resources(
+            &dir,
+            &script,
+            ffprobe,
+            resources,
+            QUALITY_BUDGET_REFRESH,
+            QUALITY_RESOURCE_POLL,
+        );
+        let media = engine_media(800.0, "8/1");
+        let sampling = QualitySampling {
+            psnr: 0.0,
+            ssim: 1.0,
+            vmaf: 1.0,
+            xpsnr: 0.0,
+        };
+        let (mut job, _) = engine_job_with(
+            &dir,
+            "/videos/ref.mkv",
+            &media,
+            vec![QualityMetric::Ssim, QualityMetric::Vmaf],
+            sampling,
+            &[("/videos/a.mkv", &media)],
+            Some(16),
+        );
+        job.model = Some(quality::VmafModel::builtin("hdr_vmaf_v1.1.8_3d0h"));
+        job.seed = Some(seed);
+        std::fs::create_dir_all(&job.stats_dir).expect("创建统计目录");
+        let commands = quality::plan_jobs(&job).expect("规划空洞跳过评测");
+        let handle = recorder.clone();
+        let sink: Arc<dyn QualitySink> = Arc::new(recorder);
+        let run_id = service
+            .start_quality(job, commands, "test".to_owned(), false, Some(sink))
+            .expect("提交空洞跳过评测");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let failures = handle.0.quality_failures.lock().unwrap().clone();
+        assert!(
+            failures
+                .iter()
+                .any(|(_, metric, error)| *metric == QualityMetric::Ssim
+                    && error.contains("hole-skip-probe")),
+            "首个窗口应按设计探针失败：{failures:?}"
+        );
+        let calls = engine_invocations(&invocations);
+        assert_eq!(calls.len(), 1, "设计探针应在首个窗口失败：{calls:?}");
+        let graph = std::fs::read_to_string(&graph_copy).expect("读取窗口滤镜图");
+        assert!(
+            graph.contains(&format!("end_pts={expected_end}")),
+            "窗口应在空洞处提前截断（skip={skip_index}, last={expected_last}）：{graph}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn plan_quality_maps_sampling_thresholds_and_trim_options() {
         use crate::tools::plan::PlanContext;
         let media = load_media_fixture("tools_quality_media.json");
@@ -6840,5 +9996,494 @@ exec sleep 10
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!(plan.job.metrics.len(), 4);
         assert_eq!(plan.commands.len(), 4);
+    }
+
+    // ---- 质量评测页持久化（B 阶段：store 注入/页面 sink/page_config/preserve/原子守卫） ----
+
+    fn quality_page_fixture(
+        dir: &Path,
+    ) -> (
+        Arc<crate::quality_page::QualityPageStore>,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        let media_dir = dir.join("media");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&media_dir).expect("创建媒体根");
+        std::fs::create_dir_all(&data_dir).expect("创建数据目录");
+        let reference = media_dir.join("ref.mkv");
+        let candidate = media_dir.join("dist.mkv");
+        std::fs::write(&reference, b"ref").expect("写参考文件");
+        std::fs::write(&candidate, b"dist").expect("写对比文件");
+        let media = Arc::new(
+            crate::media::MediaRoots::from_roots(&[media_dir], &data_dir).expect("媒体根"),
+        );
+        let store = crate::quality_page::QualityPageStore::load(&data_dir, media);
+        (store, data_dir, reference, candidate)
+    }
+
+    fn quality_page_request(
+        reference: &Path,
+        candidate: &Path,
+        media: &MediaInfo,
+        metrics: &[&str],
+        preserve_existing: bool,
+    ) -> QualityRequest {
+        let media_value = serde_json::to_value(media).expect("序列化媒体信息");
+        serde_json::from_value(serde_json::json!({
+            "reference": reference.to_string_lossy(),
+            "reference_media": media_value,
+            "candidates": [{"path": candidate.to_string_lossy(), "media": media_value}],
+            "metrics": metrics,
+            "sampling": false,
+            "thresholds": {"psnr": 0.0, "ssim": 0.0, "vmaf": 0.0, "xpsnr": 0.0},
+            "preserve_existing": preserve_existing
+        }))
+        .expect("构造质量页请求")
+    }
+
+    fn quality_page_config(
+        reference: &Path,
+        candidate: &Path,
+        metric_flags: [bool; 4],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "reference": reference.to_string_lossy(),
+            "candidates": [candidate.to_string_lossy()],
+            "metric_flags": metric_flags,
+            "sampling_flags": [false, false, false, false],
+            "thresholds": ["0.1", "0.001", "0.1", "0.1"],
+            "model": {"label": "AUTO", "cuda": false, "local": false},
+            "local_models": [],
+            "chart_metric": 0
+        })
+    }
+
+    /// 统一引擎假 ffmpeg：按滤镜图里的 `stats_file=` 写 2 帧 SSIM stats 并成功退出。
+    fn quality_ssim_script() -> String {
+        format!(
+            r#"#!/bin/sh
+{probe}
+graph=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    -/filter_complex|-filter_complex_script) graph="$arg" ;;
+  esac
+  prev="$arg"
+done
+[ -n "$graph" ] || exit 0
+for path in $(grep -oE 'stats_file=[^:;"]+' "$graph" | sed -E 's/^stats_file=//; s/\[.*$//'); do
+  printf 'n:1 Y:0.99 U:0.99 V:0.99 All:0.900000 (dB:0)\nn:2 Y:0.99 U:0.99 V:0.99 All:0.920000 (dB:0)\n' > "$path"
+done
+exit 0
+"#,
+            probe = probe_skip_prelude()
+        )
+    }
+
+    /// 统一引擎慢速失败假 ffmpeg（运行保持约 1 秒后失败）：用于并发守卫与活动窗口。
+    fn quality_slow_failing_script() -> String {
+        format!("#!/bin/sh\n{}\nsleep 1\nexit 1\n", probe_skip_prelude())
+    }
+
+    #[test]
+    fn quality_run_installs_page_sink_writes_page_config_and_preserves_done_cells() {
+        use ffmpegfreeui_rs_core::tools::quality::page::{
+            QualityCellSnapshot, QualityCellState, QualityFileSnapshot, QualityPageConfig,
+            QualityRunSnapshot, page_document_json,
+        };
+        let dir = test_dir("quality-page-run");
+        let (_, data_dir, reference, candidate) = quality_page_fixture(&dir);
+        let candidate_text = candidate.to_string_lossy().into_owned();
+        // 预置页面：旧配置 + 已完成的 PSNR 成绩（frames 必须被 preserve 保留）。
+        let config = QualityPageConfig {
+            reference: "/videos/old.mkv".to_owned(),
+            candidates: vec![candidate_text.clone()],
+            ..QualityPageConfig::default()
+        };
+        let mut cells: [QualityCellSnapshot; 4] = Default::default();
+        cells[0] = QualityCellSnapshot {
+            state: QualityCellState::Done,
+            summary: Some(41.0),
+            frames: vec![(0, 41.0), (1, 42.0)],
+            processed_frames: 2,
+            frame_step: 1,
+            ..QualityCellSnapshot::default()
+        };
+        let snapshot = QualityRunSnapshot {
+            finished: true,
+            reference: "/videos/old.mkv".to_owned(),
+            metrics: vec![QualityMetric::Psnr],
+            files: vec![QualityFileSnapshot {
+                path: candidate_text.clone(),
+                state: QualityCellState::Done,
+                fps: 25.0,
+                cells,
+                ..QualityFileSnapshot::default()
+            }],
+            ..QualityRunSnapshot::default()
+        };
+        std::fs::write(
+            data_dir.join("QualityPage.json"),
+            page_document_json(&config, &snapshot),
+        )
+        .expect("预置页面");
+        // 重新加载以读取预置文档。
+        let media = Arc::new(
+            crate::media::MediaRoots::from_roots(&[dir.join("media")], &data_dir).expect("媒体根"),
+        );
+        let store = crate::quality_page::QualityPageStore::load(&data_dir, media);
+
+        let (service, _recorder) =
+            service_with_fake_ffmpeg(&dir, &quality_ssim_script(), "#!/bin/sh\nexit 1\n");
+        service.install_quality_page_store(Arc::clone(&store));
+        let media_info = engine_media(0.08, "25/1");
+        let request = quality_page_request(&reference, &candidate, &media_info, &["ssim"], true);
+        let page_config = quality_page_config(&reference, &candidate, [false, true, false, false]);
+        let response = service
+            .run_with_page_config(
+                ToolKind::Quality,
+                ToolRequestDto::Quality(request),
+                Some(page_config),
+            )
+            .expect("启动质量运行");
+        let ToolRunResponse::Run { run_id } = response else {
+            panic!("质量运行应返回 run：{response:?}");
+        };
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+
+        let view = store.view().expect("终态视图");
+        assert_eq!(view.active_run_id, None, "终态后活动 run id 清空");
+        assert_eq!(view.evaluation_run_id.as_deref(), Some(run_id.as_str()));
+        let doc = view.document.expect("页面文档");
+        assert_eq!(
+            doc["reference"],
+            serde_json::json!(reference.to_string_lossy()),
+            "page_config 已在运行前写入页面配置"
+        );
+        assert_eq!(
+            doc["candidates"],
+            serde_json::json!([candidate_text]),
+            "page_config 覆盖候选列表"
+        );
+        assert_eq!(doc["evaluation"]["finished"], serde_json::json!(true));
+        assert_eq!(doc["evaluation"]["running"], serde_json::json!(false));
+        let files = doc["evaluation"]["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1);
+        let results = &files[0]["results"];
+        assert_eq!(
+            results["PSNR"]["status"],
+            serde_json::json!("done"),
+            "preserve_existing 保留已有 Done 成绩：{results}"
+        );
+        assert_eq!(
+            results["PSNR"]["frames"],
+            serde_json::json!([41.0, 42.0]),
+            "preserve_existing 保留已有帧曲线：{results}"
+        );
+        assert_eq!(
+            results["SSIM"]["status"],
+            serde_json::json!("done"),
+            "新指标 SSIM 已评测：{results}"
+        );
+        assert_eq!(
+            results["SSIM"]["frames"].as_array().map(Vec::len),
+            Some(2),
+            "SSIM 应写入 2 帧：{results}"
+        );
+        // 落盘与视图一致。
+        let disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("QualityPage.json")).expect("读页面"),
+        )
+        .expect("页面 JSON");
+        assert_eq!(disk, doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_start_guard_is_atomic_under_concurrency() {
+        let dir = test_dir("quality-atomic-guard");
+        let (service, _recorder) =
+            service_with_fake_ffmpeg(&dir, &quality_slow_failing_script(), "#!/bin/sh\nexit 1\n");
+        let media = engine_media(0.08, "25/1");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let service = Arc::clone(&service);
+            let job = job.clone();
+            let commands = commands.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                service.start_quality(job, commands, "并发".to_owned(), false, None)
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("并发线程"))
+            .collect();
+        let accepted: Vec<ToolRunId> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok().cloned())
+            .collect();
+        let rejected: Vec<String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err().cloned())
+            .collect();
+        assert_eq!(accepted.len(), 1, "并发 start 只允许一个成功：{results:?}");
+        assert_eq!(rejected.len(), 7);
+        assert!(
+            rejected.iter().all(|error| error == "已有质量评测正在运行"),
+            "{rejected:?}"
+        );
+        let dto = wait_run_done(&service, &accepted[0]);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        // 终态后可再次启动（守卫释放）。
+        let next = service
+            .start_quality(
+                job.clone(),
+                commands.clone(),
+                "再次".to_owned(),
+                false,
+                None,
+            )
+            .expect("终态后允许新运行");
+        let dto = wait_run_done(&service, &next);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_and_bitrate_start_guards_are_atomic_under_concurrency() {
+        let dir = test_dir("extract-bitrate-atomic-guard");
+        let extract_script = format!(
+            r#"#!/bin/sh
+{probe}
+for arg in "$@"; do out="$arg"; done
+case "$out" in -*) exit 0 ;; esac
+sleep 1
+: > "$out"
+exit 0
+"#,
+            probe = probe_skip_prelude()
+        );
+        let bitrate_probe_script = "#!/bin/sh\nsleep 1\nexit 1\n";
+        let (service, _recorder) =
+            service_with_fake_ffmpeg(&dir, &extract_script, bitrate_probe_script);
+        // 抽流：8 线程并发 start_extract 仅一个成功。
+        let source = dir.join("source.mkv");
+        std::fs::write(&source, b"src").expect("写源文件");
+        let output = dir.join("out.aac");
+        let command = ToolCommand::new(
+            ToolProgram::Ffmpeg,
+            vec![output.to_string_lossy().into_owned()],
+            "并发抽流",
+            Some(output.clone()),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let service = Arc::clone(&service);
+            let source = source.clone();
+            let command = command.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                service.start_extract(source, vec![command], 1.0, None)
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("抽流并发线程"))
+            .collect();
+        let accepted: Vec<ToolRunId> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok().cloned())
+            .collect();
+        let rejected: Vec<String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err().cloned())
+            .collect();
+        assert_eq!(accepted.len(), 1, "并发抽流只允许一个成功：{results:?}");
+        assert!(
+            rejected.iter().all(|error| error == "已有抽流任务正在运行"),
+            "{rejected:?}"
+        );
+        let dto = wait_run_done(&service, &accepted[0]);
+        assert_ne!(dto.state, ApiRunState::Running, "{dto:?}");
+
+        // 比特率：8 线程并发 start_bitrate 仅一个成功。
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let service = Arc::clone(&service);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                service.start_bitrate(
+                    vec![BitrateInput {
+                        path: PathBuf::from("/videos/missing.mkv"),
+                        selection: String::new(),
+                    }],
+                    BitratePrecision::PerSecond,
+                    BitrateView::Both,
+                    None,
+                )
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("比特率并发线程"))
+            .collect();
+        let accepted: Vec<ToolRunId> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok().cloned())
+            .collect();
+        let rejected: Vec<String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err().cloned())
+            .collect();
+        assert_eq!(accepted.len(), 1, "并发比特率只允许一个成功：{results:?}");
+        assert!(
+            rejected
+                .iter()
+                .all(|error| error == "已有比特率分析正在运行"),
+            "{rejected:?}"
+        );
+        let dto = wait_run_done(&service, &accepted[0]);
+        assert_ne!(dto.state, ApiRunState::Running, "{dto:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_run_with_blocked_page_store_still_runs_without_overwriting() {
+        let dir = test_dir("quality-page-blocked-run");
+        let (_, data_dir, _, _) = quality_page_fixture(&dir);
+        let corrupt = b"{broken".to_vec();
+        std::fs::write(data_dir.join("QualityPage.json"), &corrupt).expect("写损坏页面");
+        let media_roots = Arc::new(
+            crate::media::MediaRoots::from_roots(&[dir.join("media")], &data_dir).expect("媒体根"),
+        );
+        let store = crate::quality_page::QualityPageStore::load(&data_dir, media_roots);
+        let (service, _recorder) =
+            service_with_fake_ffmpeg(&dir, &quality_slow_failing_script(), "#!/bin/sh\nexit 1\n");
+        service.install_quality_page_store(Arc::clone(&store));
+        let media = engine_media(0.08, "25/1");
+        let (job, commands) = engine_job(
+            &dir,
+            vec![QualityMetric::Psnr],
+            QualitySampling::full(),
+            &media,
+            &media,
+        );
+        let run_id = service
+            .start_quality(job, commands, "blocked".to_owned(), false, None)
+            .expect("blocked 页面不阻断质量运行");
+        let dto = wait_run_done(&service, &run_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        assert_eq!(
+            std::fs::read(data_dir.join("QualityPage.json")).expect("读页面"),
+            corrupt,
+            "运行不得覆盖损坏原文件"
+        );
+        let view = store.view().expect("视图");
+        assert_eq!(view.document, None);
+        assert_eq!(
+            view.blocked.as_ref().map(|blocked| blocked.reason),
+            Some(crate::api::tools::QualityPageBlockedReason::Corrupt)
+        );
+        assert_eq!(view.active_run_id, None);
+        assert_eq!(view.evaluation_run_id.as_deref(), Some(run_id.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_second_quality_run_does_not_write_page_config() {
+        let dir = test_dir("quality-page-config-guard");
+        let (store, _data_dir, reference, candidate) = quality_page_fixture(&dir);
+        let (service, _recorder) =
+            service_with_fake_ffmpeg(&dir, &quality_slow_failing_script(), "#!/bin/sh\nexit 1\n");
+        service.install_quality_page_store(Arc::clone(&store));
+        let media = engine_media(0.08, "25/1");
+        let request = quality_page_request(&reference, &candidate, &media, &["psnr"], false);
+        let first_config = quality_page_config(&reference, &candidate, [true, false, false, false]);
+        let first = service
+            .run_with_page_config(
+                ToolKind::Quality,
+                ToolRequestDto::Quality(request.clone()),
+                Some(first_config),
+            )
+            .expect("首轮质量运行");
+        let ToolRunResponse::Run { run_id: first_id } = first else {
+            panic!("应返回 run");
+        };
+        // 运行中：第二次质量 run 被守卫拒绝，且其 page_config 不得写入/覆盖页面。
+        let second_config = serde_json::json!({
+            "reference": "/videos/second.mkv",
+            "candidates": [candidate.to_string_lossy()],
+            "metric_flags": [true, false, false, false],
+            "sampling_flags": [false, false, false, false],
+            "thresholds": ["0.1", "0.001", "0.1", "0.1"],
+            "model": {"label": "AUTO", "cuda": false, "local": false},
+            "local_models": [],
+            "chart_metric": 0
+        });
+        let error = service
+            .run_with_page_config(
+                ToolKind::Quality,
+                ToolRequestDto::Quality(request.clone()),
+                Some(second_config),
+            )
+            .expect_err("活动质量运行期间必须拒绝第二个质量 run");
+        assert!(error.contains("已有质量评测正在运行"), "{error}");
+        let view = store.view().expect("运行中视图");
+        assert_eq!(view.active_run_id.as_deref(), Some(first_id.as_str()));
+        let doc = view.document.expect("运行中文档");
+        assert_eq!(
+            doc["reference"],
+            serde_json::json!(reference.to_string_lossy()),
+            "被拒绝的第二次请求不得覆盖页面配置"
+        );
+        assert_eq!(doc["evaluation"]["running"], serde_json::json!(true));
+        let dto = wait_run_done(&service, &first_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+
+        // 终态后允许新运行（守卫释放），新 page_config 生效。
+        let third_config = serde_json::json!({
+            "reference": reference.to_string_lossy(),
+            "candidates": [candidate.to_string_lossy()],
+            "metric_flags": [true, false, false, false],
+            "sampling_flags": [false, false, false, false],
+            "thresholds": ["0.1", "0.001", "0.1", "0.1"],
+            "model": {"label": "AUTO", "cuda": false, "local": false},
+            "local_models": [],
+            "chart_metric": 0
+        });
+        let third = service
+            .run_with_page_config(
+                ToolKind::Quality,
+                ToolRequestDto::Quality(request),
+                Some(third_config),
+            )
+            .expect("终态后允许新质量运行");
+        let ToolRunResponse::Run { run_id: third_id } = third else {
+            panic!("应返回 run");
+        };
+        let dto = wait_run_done(&service, &third_id);
+        assert_eq!(dto.state, ApiRunState::Completed, "{dto:?}");
+        let view = store.view().expect("终态视图");
+        assert_eq!(view.active_run_id, None);
+        assert_eq!(view.evaluation_run_id.as_deref(), Some(third_id.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

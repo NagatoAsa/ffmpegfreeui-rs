@@ -272,7 +272,7 @@ pub fn normalize_ffmetrics_value(metric: QualityMetric, value: f64) -> f64 {
 
 /// 分层帧表（`分层帧表`）：各项共享固定层与层内随机顺序，仅推进各自抽样深度。
 ///
-/// 层宽 = max(2, round(min(2*fps, sqrt(帧数) * 0.1 * min(2, VMAF 上限 / 0.1))))；
+/// 层宽 = max(2, 银行家舍入(min(2*fps, sqrt(帧数) * 0.1 * min(2, VMAF 上限 / 0.1))))；
 /// 每层内用本次运行种子洗牌；第一轮每层抽 2 帧，后续按补样深度继续抽未评帧。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StratifiedFrameTable {
@@ -295,7 +295,7 @@ pub struct StratifiedTableParams {
     pub fps: f64,
     /// 层宽公式使用的 VMAF 2SE 上限（没有 VMAF 抽样时按 0.1）。
     pub vmaf_goal: f64,
-    /// 随机种子。
+    /// 随机种子；交给 PRNG 时按补码解释为 `i32`（`>= 2^31` 时为负种子）。
     pub seed: u32,
 }
 
@@ -315,16 +315,15 @@ impl StratifiedFrameTable {
             0.0
         };
         let raw = (2.0 * fps).min((f64::from(count)).sqrt() * 0.1 * (2.0f64).min(goal / 0.1));
-        let width = (raw.round() as u32).max(2).min(count.max(1));
+        let width = (raw.round_ties_even() as u32).max(2);
         let mut order: Vec<u32> = (0..count).collect();
-        let mut rng = SplitMix64::new(u64::from(params.seed));
+        let mut rng = CompatPrng::new(params.seed as i32);
         let mut offset = 0u32;
         while offset < count {
             let layer_end = (offset + width).min(count);
             let mut i = layer_end.saturating_sub(1);
             while i > offset {
-                let span = u64::from(i - offset + 1);
-                let j = offset + (rng.next() % span) as u32;
+                let j = rng.next_bounded(offset as i32, (i + 1) as i32) as u32;
                 order.swap(i as usize, j as usize);
                 i -= 1;
             }
@@ -384,24 +383,94 @@ impl StratifiedFrameTable {
     }
 }
 
-/// 简单的确定性 PRNG（SplitMix64），仅用于分层随机顺序，不用于安全场景。
-struct SplitMix64 {
-    state: u64,
+/// .NET `Random(seed)` 兼容的确定性随机数生成器（Knuth subtractive，56 项种子数组）。
+///
+/// 与 .NET Framework 4.x 及 .NET 6+ 的 seeded `Random(int)` 序列一致：初始化与采样中的
+/// `i32` 运算按未检查回绕，种子 `i32::MIN` 视作 `i32::MAX` 的绝对值，种子大于
+/// `161803398` 时初始化会回绕。仅用于分层随机顺序，不用于安全场景。
+struct CompatPrng {
+    seed_array: [i32; 56],
+    inext: usize,
+    inextp: usize,
 }
 
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+const PRNG_MAX: i32 = i32::MAX;
+const PRNG_SEED: i32 = 161_803_398;
+
+impl CompatPrng {
+    fn new(seed: i32) -> Self {
+        let mut seed_array = [0i32; 56];
+        let subtraction = if seed == i32::MIN {
+            i32::MAX
+        } else {
+            seed.abs()
+        };
+        let mut mj = PRNG_SEED.wrapping_sub(subtraction);
+        seed_array[55] = mj;
+        let mut mk = 1i32;
+        let mut i = 1i32;
+        while i < 55 {
+            let ii = (21 * i) % 55;
+            seed_array[ii as usize] = mk;
+            mk = mj.wrapping_sub(mk);
+            if mk < 0 {
+                mk = mk.wrapping_add(PRNG_MAX);
+            }
+            mj = seed_array[ii as usize];
+            i += 1;
+        }
+        for _ in 0..4 {
+            let mut i = 1i32;
+            while i < 56 {
+                let n = (i + 30) % 55;
+                let value = seed_array[i as usize].wrapping_sub(seed_array[(1 + n) as usize]);
+                seed_array[i as usize] = if value < 0 {
+                    value.wrapping_add(PRNG_MAX)
+                } else {
+                    value
+                };
+                i += 1;
+            }
+        }
         Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+            seed_array,
+            inext: 0,
+            inextp: 21,
         }
     }
 
-    fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    /// `Random.Next()`：一个 `[0, i32::MAX]` 内的样本。
+    fn next(&mut self) -> i32 {
+        let mut inext = self.inext + 1;
+        if inext >= 56 {
+            inext = 1;
+        }
+        let mut inextp = self.inextp + 1;
+        if inextp >= 56 {
+            inextp = 1;
+        }
+        let mut sample = self.seed_array[inext].wrapping_sub(self.seed_array[inextp]);
+        if sample == PRNG_MAX {
+            sample = sample.wrapping_sub(1);
+        }
+        if sample < 0 {
+            sample = sample.wrapping_add(PRNG_MAX);
+        }
+        self.seed_array[inext] = sample;
+        self.inext = inext;
+        self.inextp = inextp;
+        sample
+    }
+
+    /// `Random.NextDouble()` 所用的 `Sample()`：`InternalSample() * (1.0 / int.MaxValue)`。
+    fn sample(&mut self) -> f64 {
+        f64::from(self.next()) * (1.0 / f64::from(PRNG_MAX))
+    }
+
+    /// `Random.Next(min, max)`（跨度不超过 `i32::MAX`）：先按 double 缩放，再向零截断。
+    fn next_bounded(&mut self, min: i32, max: i32) -> i32 {
+        let range = max.wrapping_sub(min);
+        ((self.sample() * f64::from(range)) as i32).wrapping_add(min)
     }
 }
 
@@ -575,7 +644,7 @@ pub fn summarize_scores(
         } else {
             let layer_index = row.frame / width;
             let length = i64::from(width.min(population.saturating_sub(layer_index * width)));
-            let denominator = i64::from(width.min(depth));
+            let denominator = length.min(i64::from(depth));
             if denominator <= 0 {
                 return Err(StatsError::WeightMismatch);
             }
@@ -973,5 +1042,189 @@ mod tests {
             .map(|offset| (1000 - offset).min(2) as usize)
             .sum();
         assert_eq!(targets.len(), expected);
+    }
+
+    #[test]
+    fn stratified_width_rounds_half_to_even_without_capping_at_count() {
+        let width = |count: u32| {
+            StratifiedFrameTable::new(StratifiedTableParams {
+                count,
+                fps: 30.0,
+                vmaf_goal: 0.1,
+                seed: 0,
+            })
+            .width
+        };
+        // sqrt(count) * 0.1：625 → 2.5、2025 → 4.5，中点取偶。
+        assert_eq!(width(625), 2);
+        assert_eq!(width(2025), 4);
+        // 层宽不再截断到 count：单帧视频仍为 2。
+        assert_eq!(width(1), 2);
+        let single = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 1,
+            fps: 30.0,
+            vmaf_goal: 0.1,
+            seed: 0,
+        });
+        assert_eq!(single.new_targets(0, 2), vec![0]);
+    }
+
+    #[test]
+    fn compat_prng_next_sequence_matches_dotnet_for_seeded_random() {
+        let expected: &[(i32, [i32; 6])] = &[
+            (
+                0,
+                [
+                    1_559_595_546,
+                    1_755_192_844,
+                    1_649_316_166,
+                    1_198_642_031,
+                    442_452_829,
+                    1_200_195_957,
+                ],
+            ),
+            (
+                1,
+                [
+                    534_011_718,
+                    237_820_880,
+                    1_002_897_798,
+                    1_657_007_234,
+                    1_412_011_072,
+                    929_393_559,
+                ],
+            ),
+            (
+                -1,
+                [
+                    534_011_718,
+                    237_820_880,
+                    1_002_897_798,
+                    1_657_007_234,
+                    1_412_011_072,
+                    929_393_559,
+                ],
+            ),
+            (
+                42,
+                [
+                    1_434_747_710,
+                    302_596_119,
+                    269_548_474,
+                    1_122_627_734,
+                    361_709_742,
+                    563_913_476,
+                ],
+            ),
+            (
+                i32::MAX,
+                [
+                    1_559_595_546,
+                    1_755_192_844,
+                    1_649_316_172,
+                    1_198_642_031,
+                    442_452_829,
+                    1_200_195_955,
+                ],
+            ),
+            (
+                i32::MIN,
+                [
+                    1_559_595_546,
+                    1_755_192_844,
+                    1_649_316_172,
+                    1_198_642_031,
+                    442_452_829,
+                    1_200_195_955,
+                ],
+            ),
+        ];
+        for (seed, values) in expected {
+            let mut rng = CompatPrng::new(*seed);
+            let actual: Vec<i32> = (0..6).map(|_| rng.next()).collect();
+            assert_eq!(actual.as_slice(), &values[..], "seed={seed}");
+        }
+        // 种子超过 161803398 时初始化必须按 i32 未检查回绕（第 3 项与种子 0 不同）。
+        let mut max = CompatPrng::new(i32::MAX);
+        max.next();
+        max.next();
+        assert_eq!(max.next(), 1_649_316_172);
+    }
+
+    #[test]
+    fn compat_prng_next_bounded_matches_dotnet_for_one_hundred() {
+        let expected: &[(i32, [i32; 10])] = &[
+            (0, [72, 81, 76, 55, 20, 55, 90, 44, 97, 27]),
+            (42, [66, 14, 12, 52, 16, 26, 72, 51, 17, 76]),
+            (i32::MIN, [72, 81, 76, 55, 20, 55, 90, 44, 97, 27]),
+        ];
+        for (seed, values) in expected {
+            let mut rng = CompatPrng::new(*seed);
+            let actual: Vec<i32> = (0..10).map(|_| rng.next_bounded(0, 100)).collect();
+            assert_eq!(actual.as_slice(), &values[..], "seed={seed}");
+        }
+    }
+
+    #[test]
+    fn stratified_shuffle_matches_dotnet_random_for_seed_zero() {
+        let plan = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 10,
+            fps: 30.0,
+            vmaf_goal: 0.1,
+            seed: 0,
+        });
+        assert_eq!(plan.width, 2);
+        assert_eq!(plan.order, vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 8]);
+        assert_eq!(plan.new_targets(0, 1), vec![0, 2, 4, 6, 9]);
+        assert_eq!(plan.new_targets(0, 2), (0..10).collect::<Vec<_>>());
+        // u32 种子按补码进入 PRNG：0x8000_0000 = i32::MIN，与 i32::MAX 的序列相同。
+        let min_seed = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 10,
+            fps: 30.0,
+            vmaf_goal: 0.1,
+            seed: 0x8000_0000,
+        });
+        let max_seed = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 10,
+            fps: 30.0,
+            vmaf_goal: 0.1,
+            seed: 0x7fff_ffff,
+        });
+        assert_eq!(min_seed.order, max_seed.order);
+    }
+
+    #[test]
+    fn tail_layer_weight_uses_layer_length_denominator() {
+        let plan = StratifiedFrameTable::new(StratifiedTableParams {
+            count: 1000,
+            fps: 30.0,
+            vmaf_goal: 0.1,
+            seed: 42,
+        });
+        assert_eq!(plan.width, 3);
+        let targets = plan.new_targets(0, 2);
+        assert_eq!(targets.len(), 667);
+        let rows: Vec<FrameScore> = targets
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| FrameScore {
+                frame: *frame,
+                value: 0.8 + 0.0001 * index as f64,
+                ..FrameScore::default()
+            })
+            .collect();
+        // 末层只有 1 帧：分母必须是 min(length, depth)=1，权重合计才等于 1000。
+        let result = summarize_scores(&rows, StatsMetric::Vmaf, 1000, 3, 2, false, VmafPool::Mean)
+            .expect("末层长度 1 时权重合计应为 1000");
+        assert_eq!(
+            &targets[..10],
+            &[0, 1, 4, 5, 7, 8, 9, 10, 13, 14],
+            "首轮目标应与 .NET Random(42) 洗牌一致"
+        );
+        assert_eq!(&targets[targets.len() - 5..], &[993, 994, 997, 998, 999]);
+        assert!(!result.full);
+        assert!(close(result.score, 0.833_283_35), "score={}", result.score);
+        let error = result.error.expect("应可估计 2SE");
+        assert!(close(error, 3.160_696_125_855_77e-6), "2SE={error}");
     }
 }

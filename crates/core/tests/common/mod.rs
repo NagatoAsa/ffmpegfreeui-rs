@@ -14,7 +14,7 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,15 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ffmpegfreeui_rs_core::queue::{
     ChildHandle, ExitInfo, LineEvent, ProcessError, ProcessRunner, SpawnSpec,
 };
+
+/// 启动失败属于「可执行文件正被写入」的短暂状态（Unix `ETXTBSY`）时的重试预算。
+///
+/// 并行测试写假可执行夹具（`fs::write` 短暂持有写 fd）时，其它测试 fork 出的子进程会
+/// 继承该 fd 直到 exec；此时本测试 exec 自己的脚本会得到 `ETXTBSY`。在预算内小间隔
+/// 重试即可，其它启动错误仍立即失败。
+const SPAWN_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// `ETXTBSY` 重试间隔。
+const SPAWN_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 测试临时目录守卫（Drop 时递归删除）。
 pub struct TempDir {
@@ -66,12 +75,25 @@ pub struct StdRunner {
     suspend_count: Arc<AtomicUsize>,
     resume_count: Arc<AtomicUsize>,
     terminate_count: Arc<AtomicUsize>,
+    /// 读取线程启动前的延迟（正常测试为 0；回归测试用来确定性暴露 `try_wait` 竞态）。
+    reader_delay: Duration,
 }
 
 impl StdRunner {
     /// 新建运行器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构造一个让 stdout/stderr 读取线程延迟启动的测试运行器。
+    ///
+    /// 仅用于回归 `try_wait` 必须等待读取线程排空输出后才报告退出；生产测试默认用
+    /// [`StdRunner::new`]（延迟 0）。
+    pub fn with_reader_delay(delay: Duration) -> Self {
+        Self {
+            reader_delay: delay,
+            ..Self::default()
+        }
     }
 
     /// 每次 spawn 的 argv 序列（按调用顺序）。
@@ -118,9 +140,21 @@ impl ProcessRunner for StdRunner {
             .stderr(Stdio::piped());
         // 独立进程组：便于暂停/恢复/终止整棵进程树。
         command.process_group(0);
-        let mut child = command
-            .spawn()
-            .map_err(|error| ProcessError::Spawn(format!("{:?}：{error}", spec.program)))?;
+        let spawn_deadline = Instant::now() + SPAWN_BUSY_RETRY_BUDGET;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY)
+                        && Instant::now() < spawn_deadline =>
+                {
+                    thread::sleep(SPAWN_BUSY_RETRY_INTERVAL);
+                }
+                Err(error) => {
+                    return Err(ProcessError::Spawn(format!("{:?}：{error}", spec.program)));
+                }
+            }
+        };
         let pid = i32::try_from(child.id()).map_err(|_| ProcessError::Spawn("pid 溢出".into()))?;
         self.spawn_argv
             .lock()
@@ -142,13 +176,28 @@ impl ProcessRunner for StdRunner {
             .ok_or_else(|| ProcessError::Spawn("stderr 未重定向".into()))?;
         let (stdout_tx, stdout_rx) = unbounded();
         let (stderr_tx, stderr_rx) = unbounded();
-        spawn_line_reader(stdout, stdout_tx);
-        spawn_line_reader(stderr, stderr_tx);
+        let stdout_reader_done = Arc::new(AtomicBool::new(false));
+        let stderr_reader_done = Arc::new(AtomicBool::new(false));
+        let reader_delay = self.reader_delay;
+        spawn_line_reader(
+            stdout,
+            stdout_tx,
+            Arc::clone(&stdout_reader_done),
+            reader_delay,
+        );
+        spawn_line_reader(
+            stderr,
+            stderr_tx,
+            Arc::clone(&stderr_reader_done),
+            reader_delay,
+        );
         Ok(Box::new(StdChild {
             child,
             pid,
             stdout_rx,
             stderr_rx,
+            stdout_reader_done,
+            stderr_reader_done,
             current: self.current.clone(),
             suspend_count: self.suspend_count.clone(),
             resume_count: self.resume_count.clone(),
@@ -165,6 +214,13 @@ struct StdChild {
     pid: i32,
     stdout_rx: Receiver<LineEvent>,
     stderr_rx: Receiver<LineEvent>,
+    /// stdout/stderr 读取线程是否已读到 EOF 并把全部行送入通道。
+    ///
+    /// 引擎以 `try_wait` 判定阶段结束，随后只用 `try_recv` 排空输出；若此时读取线程
+    /// 尚未送达管道里的最后几行，校验/扫描累加器会拿到空输出（高并行负载下偶发）。
+    /// 因此 `try_wait` 必须在两条读取线程都结束后才报告退出。
+    stdout_reader_done: Arc<AtomicBool>,
+    stderr_reader_done: Arc<AtomicBool>,
     current: Arc<AtomicUsize>,
     suspend_count: Arc<AtomicUsize>,
     resume_count: Arc<AtomicUsize>,
@@ -209,6 +265,12 @@ impl ChildHandle for StdChild {
             .map_err(|error| ProcessError::Wait(error.to_string()))?
         {
             Some(status) => {
+                // 子进程退出不等于输出已送达：等待读取线程排空管道，避免丢失末尾行。
+                if !self.stdout_reader_done.load(Ordering::SeqCst)
+                    || !self.stderr_reader_done.load(Ordering::SeqCst)
+                {
+                    return Ok(None);
+                }
                 self.mark_exit(status);
                 Ok(self.exited)
             }
@@ -291,8 +353,23 @@ fn signal_group(pid: i32, signal: i32) -> Result<(), ProcessError> {
 }
 
 /// 后台读线程：按 `\r` / `\n`（CRLF 视为一个分隔符）切行并投递事件。
-fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, tx: Sender<LineEvent>) {
+fn spawn_line_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: Sender<LineEvent>,
+    done: Arc<AtomicBool>,
+    start_delay: Duration,
+) {
     thread::spawn(move || {
+        struct DoneFlag(Arc<AtomicBool>);
+        impl Drop for DoneFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _done = DoneFlag(done);
+        if !start_delay.is_zero() {
+            thread::sleep(start_delay);
+        }
         let mut chunk = [0u8; 4096];
         let mut pending: Vec<u8> = Vec::new();
         loop {

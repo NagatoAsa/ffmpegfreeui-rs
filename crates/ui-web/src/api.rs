@@ -22,6 +22,9 @@ use crate::core::queue::{
     TASKS_PATH,
 };
 use crate::core::session::{AuthState, RequestOutcome, SseStatus, request_outcome};
+use crate::core::tools::{
+    QUALITY_PAGE_CLEAR_PATH, QUALITY_PAGE_CONFIG_PATH, QUALITY_PAGE_PATH, QUALITY_PAGE_REMOVE_PATH,
+};
 
 // ---- API paths (mirror of service::api::routes; kept local so ui-web stays lean) ----
 
@@ -57,6 +60,18 @@ pub const EVENTS: &str = "/api/v1/events";
 pub const FS_ROOTS: &str = "/api/v1/fs/roots";
 /// About info.
 pub const ABOUT: &str = "/api/v1/about";
+/// Quality page persistence view (`GET`; mirror of service `routes::QUALITY_PAGE`).
+#[allow(dead_code)] // built from `core::tools` request helpers; kept for the shell/adapters
+pub const QUALITY_PAGE: &str = QUALITY_PAGE_PATH;
+/// Quality page config (`PUT`).
+#[allow(dead_code)]
+pub const QUALITY_PAGE_CONFIG: &str = QUALITY_PAGE_CONFIG_PATH;
+/// Quality page clear action (`POST`).
+#[allow(dead_code)]
+pub const QUALITY_PAGE_CLEAR: &str = QUALITY_PAGE_CLEAR_PATH;
+/// Quality page remove action (`POST`).
+#[allow(dead_code)]
+pub const QUALITY_PAGE_REMOVE: &str = QUALITY_PAGE_REMOVE_PATH;
 
 /// Session response (`POST /auth/login` and `GET /auth/session`).
 #[derive(Debug, Clone, Default, Deserialize)]

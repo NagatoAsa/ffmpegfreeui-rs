@@ -7,6 +7,8 @@
 //! - `ffmpeg`：共享 `FfmpegService`（与 `ToolService` 同一实例；单一能力/VMAF 缓存）；
 //! - `media`：canonical 媒体根（输出根 = 媒体根）；
 //! - `tools`：`ToolService`（供工具页使用）；
+//! - `quality_page`：`QualityPageStore`（质量评测页 `<data>/QualityPage.json` 唯一写入者；
+//!   与 `ToolService` 共享同一实例，供 `/api/v1/quality/page*` 与质量页面 sink 使用）；
 //! - `monitor`：`MonitorService`（`GET /monitor` 采样与基准进程资源采样共用）；
 //! - `benchmark`：`BenchmarkService`（基准运行生命周期/取消；关闭时 `shutdown`）；
 //! - `presets`：`PresetService`（供预设/准备页使用）；
@@ -25,7 +27,9 @@
 //! 尽力追加 `lock_failed` 审计）→ 可写探测（失败 exit 2）→ 设置载入/默认写入与 revision →
 //! 认证校验（`AuthService::new`：缺密码/非回环 `--web-no-auth`/认证文件 IO 失败 → exit 2；
 //! 密码变化/损坏重建会重哈希并审计）→ 媒体根解析 → 共享 FFmpeg/工具宿主/预设服务 →
-//! `ServiceRuntime`（引擎/恢复；`output_roots=Some(媒体根)`）。绑定监听由
+//! `ServiceRuntime`（引擎/恢复；`output_roots=Some(媒体根)`）；质量评测页存储随媒体根
+//! 创建并注入工具宿主（页面文件损坏/版本 >4 不阻止服务启动，仅在页面 API 上 blocked）。
+//! 绑定监听由
 //! [`crate::shutdown::run`] 在启动装配后执行（失败 exit 3）。
 
 use std::io::Write as _;
@@ -45,6 +49,7 @@ use ffmpegfreeui_rs_service::ffmpeg::FfmpegService;
 use ffmpegfreeui_rs_service::media::MediaRoots;
 use ffmpegfreeui_rs_service::monitor::{MonitorService, MonitorSource, PlatformMonitorSource};
 use ffmpegfreeui_rs_service::presets::PresetService;
+use ffmpegfreeui_rs_service::quality_page::QualityPageStore;
 use ffmpegfreeui_rs_service::queue::{QueueService, ShutdownSummary};
 use ffmpegfreeui_rs_service::runtime::{ServiceConfig, ServiceError, ServiceRuntime};
 use ffmpegfreeui_rs_service::settings::SettingsService;
@@ -86,6 +91,8 @@ pub struct AppState {
     pub ffmpeg: Arc<Mutex<FfmpegService>>,
     /// 媒体根（canonical；输出根 = 媒体根）。
     pub media: Arc<MediaRoots>,
+    /// 质量评测页存储（`<data>/QualityPage.json` 唯一写入者；与 `ToolService` 共享同一实例）。
+    pub quality_page: Arc<QualityPageStore>,
     /// 集成工具宿主（供工具页使用）。
     pub tools: Arc<ToolService>,
     /// VMAF 逐模型检查 start/cancel 串行锁：避免并发启动两轮检查或与取消交错；
@@ -248,6 +255,7 @@ impl AppState {
             None => MediaRoots::from_env(&paths.root),
         }
         .map_err(|error| StartupError::MediaRoots(error.to_string()))?;
+        let media = Arc::new(media);
         eprintln!(
             "{LOG_PREFIX} 媒体根：{}",
             media
@@ -257,6 +265,9 @@ impl AppState {
                 .collect::<Vec<_>>()
                 .join("、")
         );
+        // 6.5) 质量评测页存储：加载 `<data>/QualityPage.json`（损坏/高版本仅 blocked，
+        //      保留原文件且不阻止启动；读取 IO 失败只在页面 API 上返回 500）。
+        let quality_page = QualityPageStore::load(&paths.root, Arc::clone(&media));
 
         // 7) 共享 FFmpeg 服务 + 功能路径表（工具宿主与能力/VMAF 探测共用同一实例）。
         let exe_dir = std::env::current_exe()
@@ -291,6 +302,8 @@ impl AppState {
             paths.tmp_dir.join("tools"),
             ToolProcess::platform(),
         );
+        // 质量运行安装页面 sink：状态迁移/终态写入页面存储（Web 为质量页唯一写入者）。
+        tools.install_quality_page_store(Arc::clone(&quality_page));
         // 10) 预设服务。
         let presets = PresetService::new(PresetStore::new(paths.preset_dir.clone()));
         // 10.5) 监控/基准服务：监控采样源可注入（默认平台实现，无 GPU 时 gpus 为空）；
@@ -364,7 +377,8 @@ impl AppState {
             runtime: Mutex::new(Some(runtime)),
             settings,
             ffmpeg,
-            media: Arc::new(media),
+            media,
+            quality_page,
             tools,
             vmaf_check_guard: tokio::sync::Mutex::new(()),
             monitor,

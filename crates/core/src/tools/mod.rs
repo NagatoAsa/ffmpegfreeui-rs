@@ -128,6 +128,16 @@ pub enum ToolError {
     /// 参数无效。
     #[error("参数无效：{0}")]
     InvalidArgument(String),
+    /// 比特率采样点数超过上限（不静默截断）。
+    #[error("比特率采样点超过{scope}上限 {limit}（需要 {points} 点）")]
+    BitratePointLimitExceeded {
+        /// 上限范围描述（如“单文件”“本轮”）。
+        scope: &'static str,
+        /// 允许的最大点数。
+        limit: usize,
+        /// 达到/需要的点数。
+        points: usize,
+    },
     /// 解析工具输出失败。
     #[error("解析工具输出失败：{0}")]
     Parse(String),

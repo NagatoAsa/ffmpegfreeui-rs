@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ffmpegfreeui_rs_core::command::{
     GeneratedStage as CommandGeneratedStage, ProcessProgram, generate_plan, probe_duration_command,
@@ -52,6 +52,12 @@ use crate::process::{
 
 /// 默认帧服务器脚本后缀（与 3FUI 生成脚本文件名的后缀语义一致）。
 pub const DEFAULT_SCRIPT_SUFFIX: &str = "3fui-v6";
+
+/// 子进程已退出后等待 stdout/stderr 转发线程排空的宽限。
+///
+/// 引擎以 `try_wait` 判定阶段结束，随后只用 `try_recv` 排空输出；必须等转发线程把
+/// 最后几行送完再报告退出。宽限避免后代进程仍持有管道时永远等不到 EOF 而挂死。
+const EXIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// 启动队列引擎线程所需的进程端口（生产实现）。
 pub fn platform_runner() -> Arc<dyn QueueProcessRunner> {
@@ -103,13 +109,22 @@ pub struct AdapterChildHandle {
     pid: u32,
     /// 已 detach：不再终止/收尸子进程，不再转发事件。
     detached: bool,
+    /// 观察到平台子进程退出、但转发线程尚未排空时的等待截止时间。
+    exit_drain_deadline: Option<Instant>,
 }
 
 impl AdapterChildHandle {
-    fn new(mut child: PlatformChildHandle) -> Self {
+    fn new(child: PlatformChildHandle) -> Self {
+        Self::new_with_forward_delay(child, Duration::ZERO)
+    }
+
+    /// 构造适配器句柄；`forward_delay` 为测试注入的转发线程启动延迟（生产恒为 0）。
+    fn new_with_forward_delay(mut child: PlatformChildHandle, forward_delay: Duration) -> Self {
         let pid = child.pid();
-        let (stdout_events, stdout_thread) = forward_events(child.take_stdout_events(), "stdout");
-        let (stderr_events, stderr_thread) = forward_events(child.take_stderr_events(), "stderr");
+        let (stdout_events, stdout_thread) =
+            forward_events(child.take_stdout_events(), "stdout", forward_delay);
+        let (stderr_events, stderr_thread) =
+            forward_events(child.take_stderr_events(), "stderr", forward_delay);
         Self {
             child,
             stdout_events,
@@ -118,7 +133,19 @@ impl AdapterChildHandle {
             stderr_thread,
             pid,
             detached: false,
+            exit_drain_deadline: None,
         }
+    }
+
+    /// 两条转发线程是否都已结束（此后通道不会再出现新行）。
+    fn forwarders_finished(&self) -> bool {
+        self.stdout_thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+            && self
+                .stderr_thread
+                .as_ref()
+                .is_none_or(|thread| thread.is_finished())
     }
 
     /// detach 后不再终止进程；供测试/调试查询。
@@ -141,10 +168,20 @@ impl QueueChildHandle for AdapterChildHandle {
     }
 
     fn try_wait(&mut self) -> Result<Option<QueueExitInfo>, QueueProcessError> {
-        self.child
-            .try_wait()
-            .map(|status| status.map(|status| QueueExitInfo::from_code(status.code())))
-            .map_err(map_process_error)
+        let Some(status) = self.child.try_wait().map_err(map_process_error)? else {
+            return Ok(None);
+        };
+        if !self.forwarders_finished() {
+            // 平台子进程退出不等于行已送达：读取线程/转发线程可能还在送最后几行。
+            // 等转发线程结束再报告退出；超过宽限则保留旧的“进程退出即可判定”语义。
+            let deadline = *self
+                .exit_drain_deadline
+                .get_or_insert_with(|| Instant::now() + EXIT_DRAIN_GRACE);
+            if Instant::now() < deadline {
+                return Ok(None);
+            }
+        }
+        Ok(Some(QueueExitInfo::from_code(status.code())))
     }
 
     fn wait(&mut self) -> Result<QueueExitInfo, QueueProcessError> {
@@ -235,6 +272,7 @@ fn map_process_error(error: PlatformProcessError) -> QueueProcessError {
 fn forward_events(
     source: Option<std::sync::mpsc::Receiver<PlatformLineEvent>>,
     stream: &'static str,
+    start_delay: Duration,
 ) -> (
     crossbeam_channel::Receiver<QueueLineEvent>,
     Option<JoinHandle<()>>,
@@ -246,6 +284,9 @@ fn forward_events(
     let spawned = std::thread::Builder::new()
         .name(format!("ffmpegfreeui-rs-adapter-{stream}"))
         .spawn(move || {
+            if !start_delay.is_zero() {
+                std::thread::sleep(start_delay);
+            }
             while let Ok(event) = source.recv() {
                 let converted = match event {
                     PlatformLineEvent::Line(text) => QueueLineEvent::Line(text),
@@ -550,6 +591,51 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adapter_waits_for_forwarded_output_before_reporting_exit() {
+        let runner = SystemProcessRunner;
+        let spec = PlatformSpawnSpec {
+            program: "sh".into(),
+            argv: vec![
+                "-c".to_owned(),
+                "printf 'out1\\nout2\\n'; printf 'err1\\n' 1>&2".to_owned(),
+            ],
+            cwd: None,
+            extra_redirect_progress: false,
+        };
+        let child = <SystemProcessRunner as PlatformProcessRunner>::spawn(&runner, spec)
+            .expect("应能启动 sh");
+        // 转发线程延迟 500ms 启动（< 1s 收尾宽限）：子进程先退出，旧 try_wait 会立即报告退出。
+        let mut adapter =
+            AdapterChildHandle::new_with_forward_delay(child, Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            match adapter.try_wait().expect("try_wait 失败") {
+                Some(exit) => break exit,
+                None => {
+                    assert!(Instant::now() < deadline, "应在宽限内报告退出");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert!(exit.success, "sh 应成功退出");
+        let mut stdout = Vec::new();
+        while let Ok(event) = adapter.stdout_lines().try_recv() {
+            stdout.push(event.text().to_owned());
+        }
+        assert_eq!(
+            stdout,
+            ["out1", "out2"],
+            "try_wait 报告退出时 stdout 必须已送完"
+        );
+        let mut stderr = Vec::new();
+        while let Ok(event) = adapter.stderr_lines().try_recv() {
+            stderr.push(event.text().to_owned());
+        }
+        assert_eq!(stderr, ["err1"], "try_wait 报告退出时 stderr 必须已送完");
     }
 
     #[cfg(unix)]

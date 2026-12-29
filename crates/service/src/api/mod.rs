@@ -139,8 +139,20 @@ pub mod routes {
     pub const TOOLS_TOOL_RUN: &str = "/api/v1/tools/{tool}/run";
     /// `GET/DELETE /tools/runs/{run_id}`。
     pub const TOOLS_RUN_ITEM: &str = "/api/v1/tools/runs/{run_id}";
+    /// `GET /tools/runs/{run_id}/bitrate/files/{index}/points`（终态比特率采样点分页）。
+    pub const TOOLS_RUN_BITRATE_POINTS: &str =
+        "/api/v1/tools/runs/{run_id}/bitrate/files/{index}/points";
     /// `GET/POST/DELETE /tools/vmaf-model-check`。
     pub const TOOLS_VMAF_MODEL_CHECK: &str = "/api/v1/tools/vmaf-model-check";
+
+    /// `GET /quality/page`（规范化页面视图：document/active_run_id/evaluation_run_id/blocked）。
+    pub const QUALITY_PAGE: &str = "/api/v1/quality/page";
+    /// `PUT /quality/page/config`（保存页面配置，保留 evaluation；204）。
+    pub const QUALITY_PAGE_CONFIG: &str = "/api/v1/quality/page/config";
+    /// `POST /quality/page/clear`（清除记录，保留候选/配置；204）。
+    pub const QUALITY_PAGE_CLEAR: &str = "/api/v1/quality/page/clear";
+    /// `POST /quality/page/remove`（移除文件/全部：候选与记录同时移除；204）。
+    pub const QUALITY_PAGE_REMOVE: &str = "/api/v1/quality/page/remove";
 
     /// `GET /monitor`。
     pub const MONITOR: &str = "/api/v1/monitor";

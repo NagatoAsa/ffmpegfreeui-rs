@@ -19,6 +19,7 @@ pub mod paths;
 pub mod player;
 pub mod power;
 pub mod process;
+pub mod resources;
 pub mod self_test;
 pub mod sound;
 pub mod window_area;

@@ -17,16 +17,20 @@
 //! - `POST /tools/{tool}/run` -> [`RunStart`] (`{kind:"task"}` for
 //!   concat/mux/whisper, `{kind:"run"}` for extract/bitrate/quality);
 //! - `GET /tools/runs/{id}` -> [`ToolRunStatus`];
+//! - `GET /tools/runs/{id}/bitrate/files/{index}/points` -> one
+//!   [`BitratePointsPage`] (terminal bitrate summaries are paged separately
+//!   and reassembled by [`BitrateResultAssembler`]);
 //! - `DELETE /tools/runs/{id}` -> [`CancelOutcome`] (`204` accepted, `409`
 //!   already finished, `404` unknown).
 //!
-//! The browser cannot observe local filesystems, so per-file bitrate analysis
-//! results (`BitrateAnalysis`) and per-frame quality data are not part of the
-//! frozen `/tools/runs/{id}` DTO (no API change). Quality metric
-//! summaries arrive through the service `notice` SSE events
-//! ([`QualityTracker::on_notice`]); bitrate runs are mapped to progress +
-//! completion and their per-file numeric results are explicitly marked
-//! unavailable instead of being fabricated.
+//! The browser cannot observe local filesystems. Terminal `/tools/runs/{id}`
+//! responses carry per-file bitrate summaries (`BitrateAnalysisSummary`, no
+//! points); the client fetches the points page by page and rebuilds the full
+//! [`BitrateAnalysis`] before the tracker sees the run. Running responses omit
+//! `bitrate` to keep polling small. Quality metric summaries arrive through
+//! the service `notice` SSE events ([`QualityTracker::on_notice`]). A terminal
+//! (Completed/Cancelled) bitrate run without the `bitrate` result is a
+//! protocol error (explicit `FailAll`), never a silent unavailable marker.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,15 +40,22 @@ use ffmpegfreeui_rs_core::probe::streams::{
     StreamInfo as SelectorStreamInfo, StreamKind, StreamSelectorData,
 };
 use ffmpegfreeui_rs_core::probe::{MediaInfo, StreamInfo};
-use ffmpegfreeui_rs_core::tools::ToolCommand;
-use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::bitrate::{
+    BitrateAnalysis, BitratePoint, BitratePrecision, BitrateView, MAX_POINTS_PER_FILE,
+    MAX_POINTS_PER_RUN,
+};
 use ffmpegfreeui_rs_core::tools::extract::ExtractTarget;
 use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput, MuxStreamRef};
+use ffmpegfreeui_rs_core::tools::quality::page::{
+    QualityCellState, QualityPageConfig, QualityRunSnapshot, metric_from_key, metric_index,
+    restore_page_document,
+};
 use ffmpegfreeui_rs_core::tools::quality::{
     QualityCommand, QualityJob, QualityMetric, VmafModelSource,
 };
 use ffmpegfreeui_rs_core::tools::whisper::{WhisperGpu, WhisperOptions};
-use ffmpegfreeui_rs_ui::pages::tools::bitrate::BitrateRequestFile;
+use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolError};
+use ffmpegfreeui_rs_ui::pages::tools::bitrate::{BitrateRequestFile, BitrateRunState};
 use ffmpegfreeui_rs_ui::pages::tools::quality::VmafModelCheckSnapshot;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -58,8 +69,43 @@ pub const TOOLS_CAPABILITIES_PATH: &str = "/api/v1/tools/capabilities";
 pub const TOOLS_PROBE_PATH: &str = "/api/v1/tools/probe";
 /// `/api/v1/tools/runs/{run_id}` prefix.
 pub const TOOLS_RUNS_PREFIX: &str = "/api/v1/tools/runs/";
+/// 比特率分页默认/请求页大小（镜像 service `BITRATE_POINTS_PAGE_SIZE`）。
+pub const BITRATE_POINTS_PAGE_SIZE: usize = 8_192;
+/// 分页响应允许的最大 `limit`（镜像 service `BITRATE_POINTS_PAGE_LIMIT_MAX`）。
+pub const BITRATE_POINTS_PAGE_LIMIT_MAX: usize = 8_192;
 /// `GET/POST/DELETE /api/v1/tools/vmaf-model-check`。
 pub const VMAF_MODEL_CHECK_PATH: &str = "/api/v1/tools/vmaf-model-check";
+/// `GET /api/v1/quality/page`（镜像 service 路由；本地常量不依赖 service crate）。
+pub const QUALITY_PAGE_PATH: &str = "/api/v1/quality/page";
+/// `PUT /api/v1/quality/page/config`.
+pub const QUALITY_PAGE_CONFIG_PATH: &str = "/api/v1/quality/page/config";
+/// `POST /api/v1/quality/page/clear`.
+pub const QUALITY_PAGE_CLEAR_PATH: &str = "/api/v1/quality/page/clear";
+/// `POST /api/v1/quality/page/remove`.
+pub const QUALITY_PAGE_REMOVE_PATH: &str = "/api/v1/quality/page/remove";
+/// 质量页读取失败的统一前缀。
+pub const QUALITY_PAGE_LOAD_FAILED_MESSAGE: &str = "读取质量评测页面状态失败";
+/// 质量页保存失败的统一前缀。
+pub const QUALITY_PAGE_SAVE_FAILED_MESSAGE: &str = "保存质量评测页面状态失败";
+/// 服务端 blocked 的兜底提示（与桌面加载文案一致）。
+pub const QUALITY_PAGE_BLOCKED_MESSAGE: &str =
+    "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。";
+/// 首次页面读取失败后的自动重试间隔。
+pub const QUALITY_PAGE_LOAD_RETRY_INTERVAL_MS: u64 = 2000;
+/// 配置保存瞬时失败后的重试间隔。
+pub const QUALITY_PAGE_SAVE_RETRY_INTERVAL_MS: u64 = 1500;
+/// 移除操作等待在途配置 PUT 收敛的轮询间隔。
+pub const REMOVE_SAVE_SETTLE_POLL_INTERVAL_MS: u64 = 25;
+
+/// 终态轮询 404 文案（运行记录被淘汰或服务重启，所有 run 工具共用）。
+pub const RUN_NOT_FOUND_MESSAGE: &str = "运行记录不存在（可能已过期，或服务已重启）";
+
+/// 客户端取页/协议错误的统一前缀。
+pub const BITRATE_RESULT_FETCH_ERROR_PREFIX: &str = "获取比特率结果失败：";
+
+/// 会话结束时仍在跟踪的比特率运行的错误文案。
+pub const BITRATE_SESSION_END_MESSAGE: &str =
+    "登录已过期，已停止跟踪比特率分析（任务可能仍在运行）";
 
 /// Fixed Chinese error while an async probe is in flight (the sync
 /// `ToolsHost::probe_media` contract cannot block; the UI retries next frame).
@@ -227,6 +273,19 @@ pub fn cancel_run_request(run_id: &str) -> HttpRequest {
         csrf: true,
         if_match: None,
     }
+}
+
+/// `GET /api/v1/tools/runs/{run_id}/bitrate/files/{index}/points?offset&limit`.
+#[must_use]
+pub fn bitrate_points_request(
+    run_id: &str,
+    file_index: usize,
+    offset: usize,
+    limit: usize,
+) -> HttpRequest {
+    get_request(format!(
+        "{TOOLS_RUNS_PREFIX}{run_id}/bitrate/files/{file_index}/points?offset={offset}&limit={limit}"
+    ))
 }
 
 /// `GET /api/v1/tools/vmaf-model-check`: current VMAF per-model check snapshot.
@@ -882,8 +941,12 @@ impl RunState {
 }
 
 /// Parsed `GET /tools/runs/{id}` response.
+///
+/// `A` is [`BitrateAnalysis`] for the complete status handed to
+/// [`BitrateTracker`], and [`BitrateAnalysisSummary`] for the summary-only
+/// response returned by [`parse_run_status`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct ToolRunStatus {
+pub struct ToolRunStatus<A = BitrateAnalysis> {
     /// Run id.
     pub id: String,
     /// Tool kind (`concat`/...).
@@ -898,7 +961,14 @@ pub struct ToolRunStatus {
     pub outputs: Vec<String>,
     /// Failure text (failed runs).
     pub error: Option<String>,
+    /// Bitrate per-file results (terminal bitrate runs; `None` on other/running runs).
+    pub bitrate: Option<BitrateRunResult<A>>,
 }
+
+/// Run status as parsed from `GET /tools/runs/{id}` (bitrate files carry only
+/// the terminal summary; points are fetched separately through
+/// [`BitrateResultAssembler`]).
+pub type ParsedToolRunStatus = ToolRunStatus<BitrateAnalysisSummary>;
 
 #[derive(Debug, Deserialize, Default)]
 struct RunProgressDto {
@@ -922,13 +992,39 @@ struct RunDto {
     outputs: Vec<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    bitrate: Option<RunBitrateDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunBitrateFileDto {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    selected: String,
+    #[serde(default)]
+    available: String,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    analysis: Option<BitrateAnalysisSummary>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RunBitrateDto {
+    #[serde(default)]
+    files: Vec<RunBitrateFileDto>,
 }
 
 /// Parse a `GET /tools/runs/{id}` body.
 ///
 /// # Errors
 /// Returns a Chinese message when the body is malformed or the state unknown.
-pub fn parse_run_status(text: &str) -> Result<ToolRunStatus, String> {
+pub fn parse_run_status(text: &str) -> Result<ParsedToolRunStatus, String> {
     let dto: RunDto =
         serde_json::from_str(text).map_err(|error| format!("工具运行状态解析失败：{error}"))?;
     let state = match dto.state.as_str() {
@@ -940,6 +1036,29 @@ pub fn parse_run_status(text: &str) -> Result<ToolRunStatus, String> {
             return Err(format!("工具运行状态未知：{other}"));
         }
     };
+    let bitrate = dto.bitrate.map(|result| BitrateRunResult {
+        files: result
+            .files
+            .into_iter()
+            .map(|file| BitrateFileResult {
+                index: file.index,
+                selected: file.selected,
+                available: file.available,
+                duration: if file.duration.is_finite() {
+                    file.duration.max(0.0)
+                } else {
+                    0.0
+                },
+                analysis: file.analysis,
+                error: file.error.filter(|error| !error.trim().is_empty()),
+                error_kind: match file.error_kind.as_deref() {
+                    Some("failed") => Some(BitrateFileErrorKind::Failed),
+                    Some("stopped") => Some(BitrateFileErrorKind::Stopped),
+                    _ => None,
+                },
+            })
+            .collect(),
+    });
     Ok(ToolRunStatus {
         id: dto.id,
         tool: ToolKind::from_id(&dto.tool),
@@ -952,6 +1071,7 @@ pub fn parse_run_status(text: &str) -> Result<ToolRunStatus, String> {
         message: dto.progress.message.filter(|message| !message.is_empty()),
         outputs: dto.outputs,
         error: dto.error.filter(|error| !error.trim().is_empty()),
+        bitrate,
     })
 }
 
@@ -1091,8 +1211,16 @@ pub fn extract_body(source: &Path, output_dir: &str, targets: &[ExtractTarget]) 
 }
 
 /// Build the `QualityRequest` body from a core [`QualityJob`].
+///
+/// `preserve_existing` is the desktop/shared "不覆盖" flag (the run route passes it to the
+/// page sink begin); `page_config` is the current page config sent as the route-level
+/// sibling field `page_config` (plan ignores it; run writes it best-effort before starting).
 #[must_use]
-pub fn quality_body(job: &QualityJob) -> Value {
+pub fn quality_body(
+    job: &QualityJob,
+    preserve_existing: bool,
+    page_config: Option<&QualityPageConfig>,
+) -> Value {
     let mut object = Map::new();
     object.insert(
         "reference".to_owned(),
@@ -1172,7 +1300,80 @@ pub fn quality_body(job: &QualityJob) -> Value {
     if let Some(seed) = job.seed {
         object.insert("seed".to_owned(), json!(seed));
     }
+    object.insert("preserve_existing".to_owned(), json!(preserve_existing));
+    if let Some(config) = page_config {
+        object.insert("page_config".to_owned(), config.to_json_value());
+    }
     Value::Object(object)
+}
+
+/// `GET /api/v1/quality/page`（免 CSRF）。
+#[must_use]
+pub fn quality_page_get_request() -> HttpRequest {
+    get_request(QUALITY_PAGE_PATH)
+}
+
+/// `PUT /api/v1/quality/page/config` with the current page config object.
+#[must_use]
+pub fn quality_page_config_request(config: &QualityPageConfig) -> HttpRequest {
+    quality_page_config_request_value(&config.to_json_value())
+}
+
+/// `PUT /api/v1/quality/page/config` from an owned config JSON object (host saver).
+#[must_use]
+pub fn quality_page_config_request_value(config: &Value) -> HttpRequest {
+    json_request("PUT", QUALITY_PAGE_CONFIG_PATH, config.clone())
+}
+
+/// `POST /api/v1/quality/page/clear`: `{}` (all) or `{"path": "..."}` (single file).
+#[must_use]
+pub fn quality_page_clear_request(path: Option<&str>) -> HttpRequest {
+    let body = match path {
+        Some(path) => json!({ "path": path }),
+        None => json!({}),
+    };
+    json_request("POST", QUALITY_PAGE_CLEAR_PATH, body)
+}
+
+/// `POST /api/v1/quality/page/remove`: `{"all":true}` or `{"paths":[...]}`.
+#[must_use]
+pub fn quality_page_remove_request(paths: &[String], all: bool) -> HttpRequest {
+    let body = if all {
+        json!({ "all": true })
+    } else {
+        json!({ "paths": paths })
+    };
+    json_request("POST", QUALITY_PAGE_REMOVE_PATH, body)
+}
+
+/// Apply a successful server remove action to the saved-config baseline.
+///
+/// The server remove route mutates `config.candidates` (and evaluation files) without a
+/// config PUT; the client's saved baseline must apply the same removal so a later config
+/// identical to a pre-remove baseline is still sent instead of being skipped.
+#[must_use]
+pub fn remove_candidates_from_config(
+    baseline: Option<&Value>,
+    paths: &[String],
+    all: bool,
+) -> Option<Value> {
+    let mut baseline = baseline?.clone();
+    let Value::Object(object) = &mut baseline else {
+        return Some(baseline);
+    };
+    let Some(Value::Array(candidates)) = object.get_mut("candidates") else {
+        return Some(baseline);
+    };
+    if all {
+        candidates.clear();
+    } else {
+        candidates.retain(|candidate| {
+            candidate
+                .as_str()
+                .is_none_or(|path| !paths.iter().any(|removed| removed == path))
+        });
+    }
+    Some(baseline)
 }
 
 /// Build the `BitrateRequest` body.
@@ -1385,7 +1586,7 @@ impl ExtractTracker {
     }
 
     /// Apply one run status; returns the UI state actions.
-    pub fn on_status(&mut self, status: &ToolRunStatus) -> Vec<ExtractAction> {
+    pub fn on_status<A>(&mut self, status: &ToolRunStatus<A>) -> Vec<ExtractAction> {
         let mut actions = Vec::new();
         if self.finished || !self.started {
             return actions;
@@ -1463,17 +1664,424 @@ impl ExtractTracker {
     }
 }
 
+/// Server error/stop category for one bitrate file (`error_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitrateFileErrorKind {
+    /// File analysis failed.
+    Failed,
+    /// User stopped the run.
+    Stopped,
+}
+
+/// Terminal per-file bitrate summary returned by `GET /tools/runs/{id}`
+/// (mirrors the service `ToolBitrateAnalysisSummary`; points are not included).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BitrateAnalysisSummary {
+    /// Average bitrate (kbit/s).
+    pub avg_kbps: f64,
+    /// Minimum bitrate (kbit/s).
+    pub min_kbps: f64,
+    /// Maximum bitrate (kbit/s).
+    pub max_kbps: f64,
+    /// Analyzed duration (seconds).
+    pub duration: f64,
+    /// Whether the media has a video stream.
+    pub has_video: bool,
+    /// Whether the media has an audio stream.
+    pub has_audio: bool,
+    /// Total number of sampling points (pages hold the actual points).
+    pub point_count: usize,
+}
+
+impl BitrateAnalysisSummary {
+    /// Rebuild the complete analysis with the fetched points.
+    #[must_use]
+    pub fn into_analysis(self, points: Vec<BitratePoint>) -> BitrateAnalysis {
+        BitrateAnalysis {
+            points,
+            avg_kbps: self.avg_kbps,
+            min_kbps: self.min_kbps,
+            max_kbps: self.max_kbps,
+            duration: self.duration,
+            has_video: self.has_video,
+            has_audio: self.has_audio,
+        }
+    }
+}
+
+/// One per-file bitrate result from the terminal `/tools/runs/{id}` DTO.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitrateFileResult<A = BitrateAnalysis> {
+    /// Index in the requested file list.
+    pub index: usize,
+    /// Selected streams text.
+    pub selected: String,
+    /// Available streams text.
+    pub available: String,
+    /// Media duration (seconds).
+    pub duration: f64,
+    /// Per-file numeric result (summary when parsed; complete analysis when
+    /// assembled for the tracker).
+    pub analysis: Option<A>,
+    /// Per-file error/stop text.
+    pub error: Option<String>,
+    /// Per-file error/stop category.
+    pub error_kind: Option<BitrateFileErrorKind>,
+}
+
+/// Bitrate per-file result set (`ToolRunStatus.bitrate`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BitrateRunResult<A = BitrateAnalysis> {
+    /// Per-file results (same order as the requested files).
+    pub files: Vec<BitrateFileResult<A>>,
+}
+
+/// One page of bitrate points from
+/// `GET /api/v1/tools/runs/{run_id}/bitrate/files/{index}/points`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BitratePointsPage {
+    /// Page starting offset (in points).
+    pub offset: usize,
+    /// Effective page size returned by the server.
+    pub limit: usize,
+    /// Complete point count for this file.
+    pub total: usize,
+    /// Points in this page.
+    pub points: Vec<BitratePoint>,
+}
+
+/// Parse a bitrate points page response body.
+///
+/// # Errors
+/// Returns a Chinese message when the body is malformed.
+pub fn parse_bitrate_points_page(text: &str) -> Result<BitratePointsPage, String> {
+    serde_json::from_str(text).map_err(|error| format!("比特率分页解析失败：{error}"))
+}
+
+/// Pure assembler for one file's terminal summary and its paged points.
+///
+/// The caller requests the next offset with [`Self::next_offset`], feeds each
+/// response to [`Self::push_page`], and stops once [`Self::is_complete`] is
+/// true. Validation covers the response offset/total/limit/length, short and
+/// empty pages, and an upper bound on the number of pages (loop protection).
+#[derive(Debug, Clone)]
+pub struct BitrateResultAssembler {
+    summary: BitrateAnalysisSummary,
+    points: Vec<BitratePoint>,
+    next_offset: usize,
+    pages: usize,
+    min_limit: usize,
+    complete: bool,
+}
+
+impl BitrateResultAssembler {
+    /// Start assembling the points for `summary`.
+    ///
+    /// # Errors
+    /// Returns the shared single-file limit error when the summary's
+    /// `point_count` exceeds [`MAX_POINTS_PER_FILE`]; no page should be
+    /// requested in that case.
+    pub fn new(summary: BitrateAnalysisSummary) -> Result<Self, String> {
+        if summary.point_count > MAX_POINTS_PER_FILE {
+            return Err(ToolError::BitratePointLimitExceeded {
+                scope: "单文件",
+                limit: MAX_POINTS_PER_FILE,
+                points: summary.point_count,
+            }
+            .to_string());
+        }
+        let complete = summary.point_count == 0;
+        Ok(Self {
+            summary,
+            points: Vec::new(),
+            next_offset: 0,
+            pages: 0,
+            min_limit: usize::MAX,
+            complete,
+        })
+    }
+
+    /// Whether all points have been collected (0-point files are immediately
+    /// complete and need no request).
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Offset to request for the next page.
+    #[must_use]
+    pub fn next_offset(&self) -> usize {
+        self.next_offset
+    }
+
+    /// Apply one page response after validating it against the summary.
+    ///
+    /// # Errors
+    /// Returns a Chinese protocol/validation error for mismatched offsets or
+    /// totals, invalid limits, pages longer than the limit, empty pages before
+    /// `total`, or too many pages.
+    pub fn push_page(&mut self, page: BitratePointsPage) -> Result<(), String> {
+        if page.total != self.summary.point_count {
+            return Err(format!(
+                "比特率分页 total（{}）与摘要 point_count（{}）不一致",
+                page.total, self.summary.point_count
+            ));
+        }
+        if page.limit == 0 || page.limit > BITRATE_POINTS_PAGE_LIMIT_MAX {
+            return Err(format!(
+                "比特率分页 limit 非法（{}，允许 1..={BITRATE_POINTS_PAGE_LIMIT_MAX}）",
+                page.limit
+            ));
+        }
+        if page.points.len() > page.limit {
+            return Err(format!(
+                "比特率分页点数超过 limit（{} > {}）",
+                page.points.len(),
+                page.limit
+            ));
+        }
+        if page.offset != self.next_offset {
+            return Err(format!(
+                "比特率分页 offset 不连续（期望 {}，收到 {}）",
+                self.next_offset, page.offset
+            ));
+        }
+        if page.offset > self.summary.point_count {
+            return Err(format!(
+                "比特率分页 offset 越界（{} > {}）",
+                page.offset, self.summary.point_count
+            ));
+        }
+        if page.points.is_empty() {
+            if page.offset != self.summary.point_count {
+                return Err(format!(
+                    "比特率分页返回空页但尚未到达 total（offset {}，total {}）",
+                    page.offset, self.summary.point_count
+                ));
+            }
+            self.complete = true;
+            return Ok(());
+        }
+        if page.offset.saturating_add(page.points.len()) > self.summary.point_count {
+            return Err(format!(
+                "比特率分页返回点数超过 total（{}+{} > {}）",
+                page.offset,
+                page.points.len(),
+                self.summary.point_count
+            ));
+        }
+        self.pages = self.pages.saturating_add(1);
+        self.min_limit = self.min_limit.min(page.limit);
+        let allowed_pages = self
+            .summary
+            .point_count
+            .div_ceil(self.min_limit)
+            .saturating_add(1);
+        if self.pages > allowed_pages {
+            return Err(format!(
+                "比特率分页页数超过上限（{} > {}），疑似循环响应",
+                self.pages, allowed_pages
+            ));
+        }
+        self.next_offset = self.next_offset.saturating_add(page.points.len());
+        self.points.extend(page.points);
+        if self.next_offset == self.summary.point_count {
+            self.complete = true;
+        }
+        Ok(())
+    }
+
+    /// Finish assembly and rebuild the complete [`BitrateAnalysis`].
+    ///
+    /// # Errors
+    /// Returns a Chinese error when not all points were collected.
+    pub fn finish(self) -> Result<BitrateAnalysis, String> {
+        if !self.complete || self.points.len() != self.summary.point_count {
+            return Err(format!(
+                "比特率分页未取完（已取 {} / {}）",
+                self.points.len(),
+                self.summary.point_count
+            ));
+        }
+        Ok(self.summary.into_analysis(self.points))
+    }
+}
+
+/// Per-file point budgets (client-side defense against an over-budget
+/// summary): returns the shared limit error text without requesting points.
+#[must_use]
+pub fn bitrate_run_budget_error(
+    files: &[BitrateFileResult<BitrateAnalysisSummary>],
+) -> Option<String> {
+    let mut total = 0usize;
+    for file in files {
+        let Some(summary) = file.analysis.as_ref() else {
+            continue;
+        };
+        if summary.point_count > MAX_POINTS_PER_FILE {
+            return Some(
+                ToolError::BitratePointLimitExceeded {
+                    scope: "单文件",
+                    limit: MAX_POINTS_PER_FILE,
+                    points: summary.point_count,
+                }
+                .to_string(),
+            );
+        }
+        total = total.saturating_add(summary.point_count);
+        if total > MAX_POINTS_PER_RUN {
+            return Some(
+                ToolError::BitratePointLimitExceeded {
+                    scope: "本轮",
+                    limit: MAX_POINTS_PER_RUN,
+                    points: total,
+                }
+                .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Whether a paged bitrate result fetch may continue (session still active
+/// and the run generation still current).
+#[must_use]
+pub fn bitrate_fetch_allowed(is_authenticated: bool, generation_current: bool) -> bool {
+    is_authenticated && generation_current
+}
+
+/// Fetch outcome for one terminal bitrate status: successfully assembled full
+/// analyses and per-file retrieval errors, keyed by file index.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BitrateRetrievalOutcome {
+    /// Complete analyses for successfully assembled files.
+    pub analyses: BTreeMap<usize, BitrateAnalysis>,
+    /// Per-file retrieval/protocol errors (without the global prefix).
+    pub errors: BTreeMap<usize, String>,
+}
+
+impl BitrateRetrievalOutcome {
+    /// Global client-side error when at least one file failed to retrieve.
+    #[must_use]
+    pub fn failure_message(&self) -> Option<String> {
+        if self.errors.is_empty() {
+            return None;
+        }
+        let mut messages: Vec<&str> = Vec::new();
+        for message in self.errors.values() {
+            if !messages.contains(&message.as_str()) {
+                messages.push(message);
+            }
+        }
+        Some(format!(
+            "{BITRATE_RESULT_FETCH_ERROR_PREFIX}{}",
+            messages.join("；")
+        ))
+    }
+}
+
+impl ToolRunStatus<BitrateAnalysisSummary> {
+    /// Build the complete tracker status from the parsed summary status and
+    /// the fetched point pages.
+    ///
+    /// Files with an assembled analysis keep it; files whose pages failed get
+    /// their per-file error and the whole run is synthesized as `Failed` with
+    /// the global `获取比特率结果失败：…` message. Running responses never
+    /// carry bitrate data, so a non-terminal status drops a stray `bitrate`.
+    #[must_use]
+    pub fn assemble_bitrate_results(&self, outcome: BitrateRetrievalOutcome) -> ToolRunStatus {
+        let bitrate = if self.state.is_terminal() {
+            self.bitrate.as_ref().map(|result| BitrateRunResult {
+                files: result
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let analysis = match file.analysis.as_ref() {
+                            None => None,
+                            Some(_) => {
+                                if let Some(full) = outcome.analyses.get(&file.index) {
+                                    Some(full.clone())
+                                } else {
+                                    let message =
+                                        outcome.errors.get(&file.index).cloned().unwrap_or_else(
+                                            || format!("未取回文件 {} 的采样点", file.index),
+                                        );
+                                    return BitrateFileResult {
+                                        index: file.index,
+                                        selected: file.selected.clone(),
+                                        available: file.available.clone(),
+                                        duration: file.duration,
+                                        analysis: None,
+                                        error: Some(message),
+                                        error_kind: Some(BitrateFileErrorKind::Failed),
+                                    };
+                                }
+                            }
+                        };
+                        BitrateFileResult {
+                            index: file.index,
+                            selected: file.selected.clone(),
+                            available: file.available.clone(),
+                            duration: file.duration,
+                            analysis,
+                            error: file.error.clone(),
+                            error_kind: file.error_kind,
+                        }
+                    })
+                    .collect(),
+            })
+        } else {
+            None
+        };
+        let failure = outcome.failure_message();
+        ToolRunStatus {
+            id: self.id.clone(),
+            tool: self.tool,
+            state: if failure.is_some() {
+                RunState::Failed
+            } else {
+                self.state
+            },
+            percent: self.percent,
+            message: self.message.clone(),
+            outputs: self.outputs.clone(),
+            error: failure.or_else(|| self.error.clone()),
+            bitrate,
+        }
+    }
+}
+
 /// UI mutation actions for the bitrate run state.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BitrateAction {
     /// A file started being analyzed.
     BeginFile(usize),
-    /// A file finished without client-visible numeric results (frozen DTO).
-    MarkUnavailable {
+    /// Selected/available streams and media duration for a file.
+    SetStreams {
         /// File index.
         index: usize,
-        /// Chinese explanation.
-        message: String,
+        /// Selected streams text.
+        selected: String,
+        /// Available streams text.
+        available: String,
+        /// Media duration (seconds).
+        duration: f64,
+    },
+    /// A file finished with real numeric analysis.
+    SetResult {
+        /// File index.
+        index: usize,
+        /// Parsed analysis result.
+        analysis: BitrateAnalysis,
+    },
+    /// A file failed or was stopped.
+    SetError {
+        /// File index.
+        index: usize,
+        /// Failure/stop category.
+        kind: BitrateFileErrorKind,
+        /// Chinese error/stop text.
+        error: String,
     },
     /// The whole run failed.
     FailAll(String),
@@ -1484,10 +2092,9 @@ pub enum BitrateAction {
     },
 }
 
-/// Chinese note for files whose numeric bitrate analysis is not exposed by the
-/// frozen `/tools/runs/{id}` DTO.
-pub const BITRATE_RESULTS_UNAVAILABLE_MESSAGE: &str =
-    "未获取到逐文件比特率分析结果（仅运行状态/进度）";
+/// Error for a terminal bitrate run whose DTO has no per-file result
+/// (Completed/Cancelled are treated identically).
+pub const BITRATE_RESULT_MISSING_ERROR: &str = "服务端未返回比特率结果";
 
 /// Tracks one bitrate run from `GET /tools/runs/{id}`.
 #[derive(Debug, Default)]
@@ -1515,6 +2122,9 @@ impl BitrateTracker {
         if self.finished || !self.started {
             return actions;
         }
+        if let Some(result) = status.bitrate.as_ref() {
+            actions.extend(self.result_actions(result));
+        }
         match status.state {
             RunState::Running => {
                 if let Some(message) = status.message.as_deref()
@@ -1527,11 +2137,15 @@ impl BitrateTracker {
             }
             RunState::Completed => {
                 self.finished = true;
-                for index in 0..self.files.len() {
-                    actions.push(BitrateAction::MarkUnavailable {
-                        index,
-                        message: BITRATE_RESULTS_UNAVAILABLE_MESSAGE.to_owned(),
-                    });
+                if !status
+                    .bitrate
+                    .as_ref()
+                    .is_some_and(|result| !result.files.is_empty())
+                {
+                    actions.push(BitrateAction::FailAll(
+                        BITRATE_RESULT_MISSING_ERROR.to_owned(),
+                    ));
+                    return actions;
                 }
                 actions.push(BitrateAction::Finish { cancelled: false });
             }
@@ -1546,8 +2160,49 @@ impl BitrateTracker {
             }
             RunState::Cancelled => {
                 self.finished = true;
+                if !status
+                    .bitrate
+                    .as_ref()
+                    .is_some_and(|result| !result.files.is_empty())
+                {
+                    actions.push(BitrateAction::FailAll(
+                        BITRATE_RESULT_MISSING_ERROR.to_owned(),
+                    ));
+                    return actions;
+                }
                 self.cancelled = true;
                 actions.push(BitrateAction::Finish { cancelled: true });
+            }
+        }
+        actions
+    }
+
+    fn result_actions(&self, result: &BitrateRunResult) -> Vec<BitrateAction> {
+        let mut actions = Vec::new();
+        for file in &result.files {
+            if file.index >= self.files.len() {
+                continue;
+            }
+            if !file.selected.is_empty() || !file.available.is_empty() || file.duration > 0.0 {
+                actions.push(BitrateAction::SetStreams {
+                    index: file.index,
+                    selected: file.selected.clone(),
+                    available: file.available.clone(),
+                    duration: file.duration,
+                });
+            }
+            if let Some(analysis) = &file.analysis {
+                actions.push(BitrateAction::SetResult {
+                    index: file.index,
+                    analysis: analysis.clone(),
+                });
+            }
+            if let Some(error) = &file.error {
+                actions.push(BitrateAction::SetError {
+                    index: file.index,
+                    kind: file.error_kind.unwrap_or(BitrateFileErrorKind::Failed),
+                    error: error.clone(),
+                });
             }
         }
         actions
@@ -1573,6 +2228,22 @@ impl BitrateTracker {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+}
+
+/// Session end (logout/401): stop tracking an in-flight bitrate run.
+///
+/// Waiting/Reading files are marked Failed with [`BITRATE_SESSION_END_MESSAGE`]
+/// and the tracker is reset so late poll responses are ignored. Returns
+/// whether an active run was dropped. The caller bumps the generation and
+/// clears the run id.
+pub fn abort_bitrate_tracking(tracker: &mut BitrateTracker, state: &BitrateRunState) -> bool {
+    if !tracker.is_terminal() && state.snapshot().running {
+        state.fail_all(BITRATE_SESSION_END_MESSAGE);
+        *tracker = BitrateTracker::default();
+        true
+    } else {
+        false
     }
 }
 
@@ -1785,6 +2456,41 @@ impl QualityTracker {
         }
     }
 
+    /// Attach to a run restored from the persisted page view (refresh with an active run).
+    ///
+    /// The cell plans are reconstructed from the restored snapshot (`files × metrics`);
+    /// cells that already hold a terminal result (`Done`/`Failed`/`Cancelled`) are marked
+    /// resolved so late notices/failure handling never overwrite restored results, and the
+    /// tracker keeps polling the existing run instead of treating it as stale/cancelled.
+    #[must_use]
+    pub fn attach(snapshot: &QualityRunSnapshot) -> Self {
+        let mut cells = Vec::new();
+        let mut resolved = Vec::new();
+        for file in &snapshot.files {
+            for metric in &snapshot.metrics {
+                cells.push(QualityCellPlan {
+                    path: file.path.clone(),
+                    metric: *metric,
+                    prefailed: None,
+                });
+                let cell = &file.cells[metric_index(*metric)];
+                if !matches!(
+                    cell.state,
+                    QualityCellState::Waiting | QualityCellState::Running
+                ) {
+                    resolved.push((file.path.clone(), *metric));
+                }
+            }
+        }
+        Self {
+            cells,
+            resolved,
+            current: None,
+            finished: snapshot.finished,
+            cancelled: snapshot.cancelled,
+        }
+    }
+
     /// Planned cells.
     #[must_use]
     pub fn cells(&self) -> &[QualityCellPlan] {
@@ -1802,7 +2508,7 @@ impl QualityTracker {
     }
 
     /// Apply one run status; returns the UI state actions.
-    pub fn on_status(&mut self, status: &ToolRunStatus) -> Vec<QualityAction> {
+    pub fn on_status<A>(&mut self, status: &ToolRunStatus<A>) -> Vec<QualityAction> {
         let mut actions = Vec::new();
         if self.finished {
             return actions;
@@ -1942,6 +2648,590 @@ impl QualityTracker {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quality page persistence (`GET/PUT/POST /api/v1/quality/page*`)
+// ---------------------------------------------------------------------------
+
+/// Parsed `blocked` state from `GET /api/v1/quality/page`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityPageBlockedInfo {
+    /// `corrupt` / `invalid` / `version_newer`.
+    pub reason: String,
+    /// Chinese message shown to the user.
+    pub message: String,
+}
+
+/// Parsed `GET /api/v1/quality/page` view (normalized server document + run metadata).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QualityPageView {
+    /// Normalized v4 document (or `None` when empty/blocked).
+    pub document: Option<Value>,
+    /// Currently active quality run id (used to attach polling after a refresh).
+    pub active_run_id: Option<String>,
+    /// Run id that produced the current evaluation (terminal read-back validation).
+    pub evaluation_run_id: Option<String>,
+    /// Blocked state (corrupt/invalid/version newer).
+    pub blocked: Option<QualityPageBlockedInfo>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QualityPageViewDto {
+    #[serde(default)]
+    document: Option<Value>,
+    #[serde(default)]
+    active_run_id: Option<String>,
+    #[serde(default)]
+    evaluation_run_id: Option<String>,
+    #[serde(default)]
+    blocked: Option<QualityPageBlockedDto>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QualityPageBlockedDto {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// Parse a `GET /api/v1/quality/page` body.
+///
+/// # Errors
+/// Returns a Chinese message when the body is malformed or `document` is not an object.
+pub fn parse_quality_page_view(text: &str) -> Result<QualityPageView, String> {
+    let dto: QualityPageViewDto =
+        serde_json::from_str(text).map_err(|error| format!("质量评测页面响应解析失败：{error}"))?;
+    let blocked = dto.blocked.map(|blocked| {
+        let reason = if blocked.reason.trim().is_empty() {
+            "invalid".to_owned()
+        } else {
+            blocked.reason
+        };
+        let message = if blocked.message.trim().is_empty() {
+            QUALITY_PAGE_BLOCKED_MESSAGE.to_owned()
+        } else {
+            blocked.message
+        };
+        QualityPageBlockedInfo { reason, message }
+    });
+    let document = if blocked.is_some() {
+        None
+    } else {
+        match dto.document {
+            Some(Value::Object(object)) => Some(Value::Object(object)),
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err("质量评测页面响应格式无效：document 不是对象".to_owned());
+            }
+        }
+    };
+    Ok(QualityPageView {
+        document,
+        active_run_id: dto.active_run_id.filter(|id| !id.is_empty()),
+        evaluation_run_id: dto.evaluation_run_id.filter(|id| !id.is_empty()),
+        blocked,
+    })
+}
+
+/// Restored view applied to the client state.
+#[derive(Debug, Clone, Default)]
+pub struct QualityPageApplied {
+    /// Migrated/normalized page config (when a document is present and not blocked).
+    pub config: Option<QualityPageConfig>,
+    /// Restored run snapshot (with frames; live/running preserved when attaching an active run).
+    pub snapshot: Option<QualityRunSnapshot>,
+    /// Active run id to attach/poll (only when the document still marks the run running).
+    pub active_run_id: Option<String>,
+    /// Blocked state (document is `None`).
+    pub blocked: Option<QualityPageBlockedInfo>,
+}
+
+fn document_evaluation_running(document: &Value) -> bool {
+    document
+        .get("evaluation")
+        .and_then(Value::as_object)
+        .and_then(|evaluation| evaluation.get("running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn document_evaluation_finished(document: &Value) -> bool {
+    document
+        .get("evaluation")
+        .and_then(Value::as_object)
+        .is_some_and(|evaluation| {
+            evaluation
+                .get("finished")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !evaluation
+                    .get("running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        })
+}
+
+/// Whether the view attaches to an active run after a refresh.
+///
+/// Requires `active_run_id` **and** the document's `evaluation.running == true`; an idle
+/// view (or a stale running document without an active run) is normalized by the shared
+/// restore rules instead of being attached.
+#[must_use]
+pub fn quality_page_active_run_id(view: &QualityPageView) -> Option<String> {
+    if view.blocked.is_some() {
+        return None;
+    }
+    let run_id = view.active_run_id.as_deref()?;
+    let document = view.document.as_ref()?;
+    document_evaluation_running(document).then(|| run_id.to_owned())
+}
+
+/// Re-apply the raw `running` markers after the shared restore normalized them to
+/// `cancelled` (the service view preserves live state while `active_run_id` is set).
+fn restore_live_page_snapshot(document: &Value, snapshot: &mut QualityRunSnapshot) {
+    snapshot.running = true;
+    snapshot.finished = false;
+    snapshot.cancelled = false;
+    snapshot.error.clear();
+    let Some(files) = document
+        .get("evaluation")
+        .and_then(|evaluation| evaluation.get("files"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for saved in files {
+        let path = saved
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
+            continue;
+        };
+        if saved.get("status").and_then(Value::as_str) == Some("running") {
+            file.state = QualityCellState::Running;
+        }
+        let Some(results) = saved.get("results").and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, cell) in results {
+            let Some((index, _)) = metric_from_key(key) else {
+                continue;
+            };
+            if cell.get("status").and_then(Value::as_str) == Some("running") {
+                file.cells[index].state = QualityCellState::Running;
+            }
+        }
+    }
+}
+
+/// Apply a parsed page view using the shared core restore rules.
+///
+/// - blocked → no document/config/snapshot (writes are paused on the page);
+/// - active run (`active_run_id` + `evaluation.running`) → snapshot keeps `running` and
+///   running cells/files (attach to polling; never normalized to `cancelled`);
+/// - otherwise → shared restore rules (stale `running` normalized to `cancelled`, frames
+///   and results restored).
+#[must_use]
+pub fn apply_quality_page_view(view: &QualityPageView) -> QualityPageApplied {
+    if let Some(blocked) = &view.blocked {
+        return QualityPageApplied {
+            blocked: Some(blocked.clone()),
+            ..QualityPageApplied::default()
+        };
+    }
+    let Some(document) = &view.document else {
+        return QualityPageApplied::default();
+    };
+    let restored = restore_page_document(document, &|_| true);
+    let active_run_id = quality_page_active_run_id(view);
+    let mut snapshot = restored.snapshot;
+    if active_run_id.is_some()
+        && let Some(snapshot) = snapshot.as_mut()
+    {
+        restore_live_page_snapshot(document, snapshot);
+    }
+    QualityPageApplied {
+        config: Some(restored.config),
+        snapshot,
+        active_run_id,
+        blocked: None,
+    }
+}
+
+/// Decision for the terminal post-run page read-back.
+#[derive(Debug, Clone)]
+pub enum QualityTerminalReadback {
+    /// Apply the normalized finished snapshot (with frames) to `QualityRunState`.
+    Apply(Box<QualityRunSnapshot>),
+    /// The page file is blocked: show the message and keep the existing SSE/poll summary.
+    Blocked(QualityPageBlockedInfo),
+    /// No finished evaluation belongs to the run (keep the local summary and report an error).
+    Empty,
+    /// A newer run started / the evaluation belongs to another run: discard the stale read.
+    Stale {
+        /// Active run id reported by the page (if any).
+        active_run_id: Option<String>,
+        /// Evaluation owner reported by the page (if any).
+        evaluation_run_id: Option<String>,
+    },
+}
+
+/// Decide whether a terminal read-back belongs to `run_id`.
+///
+/// Requires `active_run_id == None`, `evaluation_run_id == Some(run_id)` and a finished
+/// evaluation; a blocked page is surfaced separately.
+#[must_use]
+pub fn decide_terminal_readback(view: &QualityPageView, run_id: &str) -> QualityTerminalReadback {
+    if let Some(blocked) = &view.blocked {
+        return QualityTerminalReadback::Blocked(blocked.clone());
+    }
+    if view.active_run_id.is_some() || view.evaluation_run_id.as_deref() != Some(run_id) {
+        return QualityTerminalReadback::Stale {
+            active_run_id: view.active_run_id.clone(),
+            evaluation_run_id: view.evaluation_run_id.clone(),
+        };
+    }
+    let Some(document) = &view.document else {
+        return QualityTerminalReadback::Empty;
+    };
+    if !document_evaluation_finished(document) {
+        return QualityTerminalReadback::Empty;
+    }
+    let restored = restore_page_document(document, &|_| true);
+    match restored.snapshot {
+        Some(snapshot) => QualityTerminalReadback::Apply(Box::new(snapshot)),
+        None => QualityTerminalReadback::Empty,
+    }
+}
+
+/// Whether a terminal read-back may be applied: session valid and quality generation
+/// still current (a new run started in the meantime bumps the generation).
+#[must_use]
+pub fn quality_readback_allowed(
+    is_authenticated: bool,
+    expected_generation: u64,
+    current_generation: u64,
+) -> bool {
+    is_authenticated && expected_generation == current_generation
+}
+
+/// Format an HTTP error for the quality page (avoids duplicating the fixed server message).
+#[must_use]
+pub fn quality_page_http_error(prefix: &str, status: u16, text: &str) -> String {
+    let message = api_error_message(status, text);
+    if message.contains(prefix) {
+        message
+    } else {
+        format!("{prefix}：{message}")
+    }
+}
+
+/// Format a transport error for the quality page.
+#[must_use]
+pub fn quality_page_transport_error(prefix: &str, error: &str) -> String {
+    format!("{prefix}：{error}")
+}
+
+/// Classification of a `PUT /quality/page/config` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityConfigSaveKind {
+    /// 2xx: saved.
+    Saved,
+    /// 5xx / 408 / 429 / transport: retry the (latest) pending config after a cooldown.
+    Retry,
+    /// 409 `quality_run_active`: keep pending until the run terminal read-back.
+    RunActive,
+    /// 409 `quality_page_blocked`: page file blocked; pause writes and reload blocked state.
+    Blocked,
+    /// Other 4xx (422/413/...): invalid config; do not retry the same body.
+    Fatal,
+}
+
+/// Extract `error.details.reason` from an API error envelope.
+#[must_use]
+pub fn quality_conflict_reason(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    value
+        .get("error")?
+        .get("details")?
+        .get("reason")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Classify a config save HTTP response.
+#[must_use]
+pub fn quality_config_save_kind(status: u16, text: &str) -> QualityConfigSaveKind {
+    if (200..300).contains(&status) {
+        return QualityConfigSaveKind::Saved;
+    }
+    if status == 409 {
+        return match quality_conflict_reason(text).as_deref() {
+            Some("quality_run_active") => QualityConfigSaveKind::RunActive,
+            Some("quality_page_blocked") => QualityConfigSaveKind::Blocked,
+            _ => QualityConfigSaveKind::Fatal,
+        };
+    }
+    if status == 408 || status == 429 || status >= 500 {
+        QualityConfigSaveKind::Retry
+    } else {
+        QualityConfigSaveKind::Fatal
+    }
+}
+
+/// Single-flight config saver with latest-value merge and retry state (pure model).
+///
+/// At most one `PUT /quality/page/config` is in flight; config edits arriving meanwhile
+/// are merged to the newest value and sent after the current request finishes. Failures
+/// keep the config pending for a cooldown retry (`Retry`), until the run terminal
+/// (`RunActive`), or drop it when the server rejects the body (`Fatal`/`Blocked`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct QualityConfigSaver {
+    in_flight: Option<Value>,
+    pending: Option<Value>,
+    last_saved: Option<Value>,
+    /// Active server remove barriers (config PUT chaining/sending is frozen while > 0).
+    removing: u64,
+}
+
+impl QualityConfigSaver {
+    /// New empty saver.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Config currently in flight.
+    #[must_use]
+    pub fn in_flight(&self) -> Option<&Value> {
+        self.in_flight.as_ref()
+    }
+
+    /// Latest pending config (merged while a save is in flight/frozen).
+    #[must_use]
+    pub fn pending(&self) -> Option<&Value> {
+        self.pending.as_ref()
+    }
+
+    /// Last config acknowledged by the server (or loaded from a page view).
+    #[must_use]
+    pub fn last_saved(&self) -> Option<&Value> {
+        self.last_saved.as_ref()
+    }
+
+    /// Whether any save is in flight or pending.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.in_flight.is_some() || self.pending.is_some()
+    }
+
+    /// Request saving `config`; returns the body to send immediately when idle.
+    ///
+    /// While a save is in flight the newest config is merged into `pending` (and a body
+    /// identical to the in-flight one clears a redundant pending entry). While a remove
+    /// barrier is active the config is only recorded as pending (no PUT may start).
+    pub fn request(&mut self, config: Value) -> Option<Value> {
+        if self.removing > 0 {
+            self.pending = Some(config);
+            return None;
+        }
+        if self.in_flight.is_some() {
+            if self.in_flight.as_ref() == Some(&config) {
+                self.pending = None;
+            } else {
+                self.pending = Some(config);
+            }
+            return None;
+        }
+        if self.last_saved.as_ref() == Some(&config) {
+            self.pending = None;
+            return None;
+        }
+        self.pending = None;
+        self.in_flight = Some(config.clone());
+        Some(config)
+    }
+
+    /// Defer `config` while config writes are frozen (run active); sends nothing.
+    pub fn defer(&mut self, config: Value) {
+        if self.removing > 0 {
+            self.pending = Some(config);
+            return;
+        }
+        if self.in_flight.as_ref() == Some(&config) || self.last_saved.as_ref() == Some(&config) {
+            return;
+        }
+        if self.pending.as_ref() != Some(&config) {
+            self.pending = Some(config);
+        }
+    }
+
+    /// Start sending the pending config when idle (cooldown/terminal retry); returns it.
+    pub fn retry(&mut self) -> Option<Value> {
+        if self.removing > 0 || self.in_flight.is_some() {
+            return None;
+        }
+        let pending = self.pending.clone()?;
+        if self.last_saved.as_ref() == Some(&pending) {
+            self.pending = None;
+            return None;
+        }
+        self.pending = None;
+        self.in_flight = Some(pending.clone());
+        Some(pending)
+    }
+
+    /// Current in-flight config was saved; returns the next merged config to send, if any.
+    pub fn on_success(&mut self) -> Option<Value> {
+        if self.removing > 0 {
+            let _ = self.on_success_hold();
+            return None;
+        }
+        let saved = self.in_flight.take()?;
+        self.last_saved = Some(saved);
+        if self.pending.as_ref() == self.last_saved.as_ref() {
+            self.pending = None;
+        }
+        self.retry()
+    }
+
+    /// Record a successful in-flight save while a remove barrier is active: update the
+    /// saved baseline but never start/chase another PUT (the remove task waits for
+    /// `in_flight` to clear before sending its request).
+    fn on_success_hold(&mut self) -> Option<Value> {
+        let saved = self.in_flight.take()?;
+        self.last_saved = Some(saved.clone());
+        if self.pending.as_ref() == self.last_saved.as_ref() {
+            self.pending = None;
+        }
+        Some(saved)
+    }
+
+    /// Current in-flight config failed; returns a newer pending config to send immediately
+    /// (only for `Fatal`, where a newer merged value may still be valid).
+    pub fn on_failure(&mut self, kind: QualityConfigSaveKind) -> Option<Value> {
+        if self.removing > 0 {
+            let _ = self.on_failure_hold(kind);
+            return None;
+        }
+        let failed = self.in_flight.take();
+        match kind {
+            QualityConfigSaveKind::Retry | QualityConfigSaveKind::RunActive => {
+                if self.pending.is_none() {
+                    self.pending = failed;
+                }
+                None
+            }
+            QualityConfigSaveKind::Fatal => {
+                if self.pending.as_ref() == failed.as_ref() {
+                    self.pending = None;
+                }
+                if self.pending.is_some() {
+                    self.retry()
+                } else {
+                    None
+                }
+            }
+            QualityConfigSaveKind::Blocked | QualityConfigSaveKind::Saved => {
+                self.pending = None;
+                None
+            }
+        }
+    }
+
+    /// Record a failed in-flight save while a remove barrier is active: never start a
+    /// retry/next PUT (the remove task owns the subsequent convergence) and never drop a
+    /// newer post-removal pending config because of an older failed body.
+    fn on_failure_hold(&mut self, kind: QualityConfigSaveKind) -> Option<Value> {
+        let failed = self.in_flight.take();
+        match kind {
+            QualityConfigSaveKind::Retry | QualityConfigSaveKind::RunActive => {
+                if self.pending.is_none() {
+                    self.pending = failed;
+                }
+            }
+            QualityConfigSaveKind::Fatal => {
+                if self.pending.as_ref() == failed.as_ref() {
+                    self.pending = None;
+                }
+            }
+            QualityConfigSaveKind::Blocked | QualityConfigSaveKind::Saved => {
+                self.pending = None;
+            }
+        }
+        None
+    }
+
+    /// Whether a server remove barrier is active.
+    #[must_use]
+    pub fn removing(&self) -> bool {
+        self.removing > 0
+    }
+
+    /// Start a server remove barrier with the post-removal UI config.
+    ///
+    /// Replaces any stale pending body (which may still contain the removed candidates);
+    /// config saves requested while the barrier is active replace this pending value and
+    /// never start a PUT. The host waits for the current in-flight PUT to settle before
+    /// sending the remove request.
+    pub fn begin_removal(&mut self, config: Value) {
+        self.removing = self.removing.saturating_add(1);
+        self.pending = Some(config);
+    }
+
+    /// Finish a successful server remove: align the saved baseline with the server-side
+    /// removal and send/park the latest post-removal UI config.
+    ///
+    /// The baseline is derived from the last acknowledged server config (after any
+    /// in-flight PUT settled) with the removed candidates applied; a config equal to that
+    /// baseline needs no PUT, while a config re-adding/editing candidates is sent.
+    pub fn finish_removal_success(&mut self, paths: &[String], all: bool) -> Option<Value> {
+        let baseline = remove_candidates_from_config(self.last_saved.as_ref(), paths, all);
+        self.sync_loaded(baseline.clone());
+        self.removing = self.removing.saturating_sub(1);
+        let desired = self.take_pending();
+        let default_config = QualityPageConfig::default().to_json_value();
+        match desired {
+            Some(desired) if !(baseline.is_none() && desired == default_config) => {
+                self.request(desired)
+            }
+            _ => None,
+        }
+    }
+
+    /// Finish a failed server remove: drop the barrier and the post-removal pending config
+    /// (the host re-reads the server-authoritative page instead).
+    pub fn finish_removal_failure(&mut self) {
+        self.removing = self.removing.saturating_sub(1);
+        self.discard_pending();
+    }
+
+    /// Take the latest pending config (used by the remove completion to decide the PUT).
+    pub fn take_pending(&mut self) -> Option<Value> {
+        self.pending.take()
+    }
+
+    /// Align with a freshly loaded page view (server config becomes the saved baseline).
+    pub fn sync_loaded(&mut self, config: Option<Value>) {
+        self.last_saved = config;
+        if self.in_flight.is_none() && self.pending.as_ref() == self.last_saved.as_ref() {
+            self.pending = None;
+        }
+    }
+
+    /// Drop a pending config after the page re-applied the authoritative server config
+    /// (a reload replaced the local edit; the in-flight PUT is left to finish).
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// Session end/logout/401/reset: drop in-flight, pending and baseline state.
+    pub fn on_session_end(&mut self) {
+        *self = Self::default();
     }
 }
 

@@ -9,16 +9,27 @@
 //! - `POST /tools/{tool}/run` → [`ToolRunResponse`]（`kind` 标签枚举：
 //!   `{kind:"task", task_id}` 或 `{kind:"run", run_id}`）；
 //! - `GET /tools/runs/{run_id}` → [`ToolRunDto`]；运行状态/输出仅内存保存（重启丢失）；
+//!   比特率运行终态附带 `bitrate` 逐文件摘要结果（运行中省略；完成/取消但缺失由客户端报协议错误）；
+//! - `GET /tools/runs/{run_id}/bitrate/files/{index}/points` → [`ToolBitratePointsPageDto`]
+//!   （终态后按 offset/limit 分页读取完整采样点；运行中/非比特率/无分析/已清理为 409）；
 //! - `GET/POST/DELETE /tools/vmaf-model-check` → [`VmafModelCheckEnvelope`]
 //!   （additive；`check` 镜像 `VmafCheckSnapshot`，`check=null` 表示本进程未启动/
 //!   重启丢失；`scan_error` 为最近一次 VMAF 扫描/滤镜查询错误；`vmaf_models` 为当前扫描列表）；
+//! - 质量评测页面持久化（Web 质量页唯一写入者为服务端）：`GET /quality/page` →
+//!   [`QualityPageViewDto`]（规范化 v4 文档 + `active_run_id`/`evaluation_run_id`/`blocked`）；
+//!   `PUT /quality/page/config` 请求体为配置对象（v4 顶层配置字段，不含 `version`/
+//!   `evaluation`）；`POST /quality/page/clear` → [`QualityPageClearRequest`]；
+//!   `POST /quality/page/remove` → [`QualityPageRemoveRequest`]；质量 run 请求体可带
+//!   兄弟字段 `page_config`（对象；运行前 best-effort 写入页面存储，不进入 core `QualityJob`）。
 //! - 统一请求枚举 [`ToolRequestDto`] 以 `tool` 标签区分六工具，供 `ToolService::plan`
 //!   与纯函数规划共用；Web 路由按 `/tools/{tool}/...` 路径选择对应请求结构体
 //!   （[`ConcatRequest`] 等），不会把 `tool` 标签作为必填字段。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use ffmpegfreeui_rs_core::probe::{MediaInfo, StreamInfo};
+use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePoint};
 
 /// 工具种类（`concat`/`mux`/`extract`/`quality`/`bitrate`/`whisper`，与路由 `{tool}` 一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -412,6 +423,11 @@ pub struct QualityRequest {
     /// 随机种子（`None` = 运行时随机；显式用于复现/测试）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u32>,
+    /// 是否保留已有成绩（「不覆盖」；缺省 false；plan 忽略，run 使用）。
+    ///
+    /// 运行开始时由页面 sink 传入共享运行状态机：已有 `Done` 单元保留，其余重置。
+    #[serde(default)]
+    pub preserve_existing: bool,
 }
 
 fn default_subsample() -> u32 {
@@ -439,7 +455,154 @@ impl Default for QualityRequest {
             tail: None,
             outliers: false,
             seed: None,
+            preserve_existing: false,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 质量评测页面持久化（quality page）
+// ---------------------------------------------------------------------------
+
+/// 质量评测页面文件 blocked 原因（`GET /quality/page` 的 `blocked.reason`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPageBlockedReason {
+    /// JSON 无法解析或顶层不是对象。
+    Corrupt,
+    /// 版本字段无效或 `evaluation` 不是对象。
+    Invalid,
+    /// 文件版本高于当前支持的 v4（旧服务端保留原文件并暂停写）。
+    VersionNewer,
+}
+
+impl QualityPageBlockedReason {
+    /// 由 core `QualityPageDocumentError::reason()` 文本转换（未知回退 `Invalid`）。
+    #[must_use]
+    pub fn from_core_reason(reason: &str) -> Self {
+        match reason {
+            "corrupt" => Self::Corrupt,
+            "version_newer" => Self::VersionNewer,
+            _ => Self::Invalid,
+        }
+    }
+
+    /// 稳定文本（与 serde snake_case 表示一致）。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Corrupt => "corrupt",
+            Self::Invalid => "invalid",
+            Self::VersionNewer => "version_newer",
+        }
+    }
+}
+
+/// 质量评测页面 blocked 状态（损坏/字段非法/版本 >4 时给出原因与中文消息）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityPageBlockedDto {
+    /// blocked 原因。
+    pub reason: QualityPageBlockedReason,
+    /// 面向用户的简体中文提示（沿用桌面加载文案）。
+    pub message: String,
+}
+
+/// `GET /api/v1/quality/page` 响应：规范化页面视图 + 内存运行元数据 + blocked。
+///
+/// `document` 为共享还原规则生成的 v4 文档（不是原始文件字节保证）：旧 v1–v3 配置迁移到
+/// v4；无活动运行时历史 `running` 归一为 `cancelled`；候选/结果文件仅在媒体根内做存在性
+/// 过滤（根外保留、不探测）；读取不写盘。缺失文件是正常空态（`document=null`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityPageViewDto {
+    /// 规范化 v4 文档（缺失/blocked 时为 `None` → JSON `null`）。
+    pub document: Option<Value>,
+    /// 当前活动中质量运行 id（服务端内存；无则 `None`）。
+    pub active_run_id: Option<String>,
+    /// 产生当前 evaluation 的最近 Web 运行 id（服务端内存；重启后 `None`）。
+    pub evaluation_run_id: Option<String>,
+    /// 页面文件 blocked 状态（正常/缺失为 `None`）。
+    pub blocked: Option<QualityPageBlockedDto>,
+}
+
+/// `POST /api/v1/quality/page/clear` 请求：`path` 省略或 `null` = 清除全部记录。
+///
+/// 反序列化严格要求顶层为 JSON 对象（数组/标量/null 均拒绝），仅允许 `path` 字段：
+/// 字符串或 `null`（省略/null = 清除全部记录）；未知字段拒绝。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QualityPageClearRequest {
+    /// 目标文件路径；`None` 清除全部记录（保留候选列表/配置）。
+    pub path: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for QualityPageClearRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Err(serde::de::Error::custom("请求体必须是 JSON 对象"));
+        };
+        if let Some(unknown) = object.keys().find(|key| key.as_str() != "path") {
+            return Err(serde::de::Error::custom(format!("未知字段：{unknown}")));
+        }
+        let path = match object.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(path.clone()),
+            Some(_) => return Err(serde::de::Error::custom("path 必须是字符串或 null")),
+        };
+        Ok(Self { path })
+    }
+}
+
+/// `POST /api/v1/quality/page/remove` 请求：`all:true` 忽略 `paths` 移除全部候选与文件；
+/// 否则按 `paths` 精确字符串删除（去重；`all=false` 时必须提供 `paths`）。
+///
+/// 反序列化严格要求顶层为 JSON 对象：`all` 缺省 false（必须为布尔值）；`paths` 出现时
+/// 必须为字符串数组（`all=false` 时由路由/存储再校验必须提供）；未知字段拒绝。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QualityPageRemoveRequest {
+    /// 是否移除全部候选与文件。
+    pub all: bool,
+    /// 要移除的文件路径（`all=false` 时必须提供，允许空数组表示 no-op）。
+    pub paths: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for QualityPageRemoveRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Err(serde::de::Error::custom("请求体必须是 JSON 对象"));
+        };
+        if let Some(unknown) = object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "all" | "paths"))
+        {
+            return Err(serde::de::Error::custom(format!("未知字段：{unknown}")));
+        }
+        let all = match object.get("all") {
+            None => false,
+            Some(Value::Bool(all)) => *all,
+            Some(_) => return Err(serde::de::Error::custom("all 必须是布尔值")),
+        };
+        let paths = match object.get("paths") {
+            None => None,
+            Some(Value::Array(items)) => {
+                let mut paths = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(path) = item.as_str() else {
+                        return Err(serde::de::Error::custom("paths 必须是字符串数组"));
+                    };
+                    paths.push(path.to_owned());
+                }
+                Some(paths)
+            }
+            Some(_) => return Err(serde::de::Error::custom("paths 必须是字符串数组")),
+        };
+        Ok(Self { all, paths })
     }
 }
 
@@ -704,7 +867,127 @@ pub enum ToolRunResponse {
     },
 }
 
-/// `GET /tools/runs/{run_id}` 响应：`{id, tool, state, progress, outputs, error?}`。
+/// 比特率单文件结果的错误/停止类别（与桌面 `BitrateErrorKind` 对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolBitrateFileErrorKind {
+    /// 文件分析失败。
+    Failed,
+    /// 用户停止。
+    Stopped,
+}
+
+/// 比特率分析摘要（终态 DTO；不含采样点，含总点数 [`Self::point_count`]）。
+///
+/// 终态 `ToolRunDto.bitrate.files[].analysis` 使用本 DTO；完整采样点通过分页端点
+/// （[`ToolBitratePointsPageDto`]）读取，`point_count` 与分页响应 `total` 相等。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolBitrateAnalysisSummary {
+    /// 平均码率（kbit/s）。
+    #[serde(default)]
+    pub avg_kbps: f64,
+    /// 最低码率（kbit/s）。
+    #[serde(default)]
+    pub min_kbps: f64,
+    /// 最高码率（kbit/s）。
+    #[serde(default)]
+    pub max_kbps: f64,
+    /// 分析用的总时长（秒）。
+    #[serde(default)]
+    pub duration: f64,
+    /// 媒体是否包含视频流。
+    #[serde(default)]
+    pub has_video: bool,
+    /// 媒体是否包含音频流。
+    #[serde(default)]
+    pub has_audio: bool,
+    /// 完整采样点总数（points 被清理后仍保留）。
+    #[serde(default)]
+    pub point_count: usize,
+}
+
+impl ToolBitrateAnalysisSummary {
+    /// 由完整分析派生摘要（`point_count = points.len()`）。
+    #[must_use]
+    pub fn from_analysis(analysis: &BitrateAnalysis) -> Self {
+        Self {
+            avg_kbps: analysis.avg_kbps,
+            min_kbps: analysis.min_kbps,
+            max_kbps: analysis.max_kbps,
+            duration: analysis.duration,
+            has_video: analysis.has_video,
+            has_audio: analysis.has_audio,
+            point_count: analysis.points.len(),
+        }
+    }
+}
+
+/// 比特率采样点分页默认页大小。
+pub const BITRATE_POINTS_PAGE_SIZE: usize = 8_192;
+
+/// 比特率采样点分页单页最大点数（客户端 `limit` 上限）。
+pub const BITRATE_POINTS_PAGE_LIMIT_MAX: usize = 8_192;
+
+/// 比特率采样点分页响应（`GET /tools/runs/{run_id}/bitrate/files/{index}/points`）。
+///
+/// `offset` 默认 0；`limit` 默认/上限见 [`BITRATE_POINTS_PAGE_SIZE`]/
+/// [`BITRATE_POINTS_PAGE_LIMIT_MAX`]；`total` 与终态摘要 `point_count` 相等。
+/// `offset == total` 返回空 `points`；`offset > total` 为 422。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolBitratePointsPageDto {
+    /// 本页起始偏移（点数）。
+    #[serde(default)]
+    pub offset: usize,
+    /// 每页最大点数（回显请求生效的 limit）。
+    #[serde(default)]
+    pub limit: usize,
+    /// 该文件完整采样点总数。
+    #[serde(default)]
+    pub total: usize,
+    /// 本页采样点（按时间升序）。
+    #[serde(default)]
+    pub points: Vec<BitratePoint>,
+}
+
+/// 比特率运行的一个文件结果（`ToolRunDto.bitrate.files[]`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolBitrateFileDto {
+    /// 请求内文件序号（0 起）。
+    #[serde(default)]
+    pub index: usize,
+    /// 实际参与分析的流选择符（读取流后提供）。
+    #[serde(default)]
+    pub selected: String,
+    /// 文件内全部可选流（读取流后提供）。
+    #[serde(default)]
+    pub available: String,
+    /// 媒体时长（秒）。
+    #[serde(default)]
+    pub duration: f64,
+    /// 逐文件分析摘要（成功时提供；完整采样点走分页端点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<ToolBitrateAnalysisSummary>,
+    /// 单文件错误/停止原因（失败或停止时提供）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 单文件错误/停止类别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ToolBitrateFileErrorKind>,
+}
+
+/// 比特率逐文件摘要集合（终态随 `ToolRunDto.bitrate` 返回；运行中省略）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolBitrateResultDto {
+    /// 与请求文件顺序一致的逐文件结果。
+    #[serde(default)]
+    pub files: Vec<ToolBitrateFileDto>,
+}
+
+/// `GET /tools/runs/{run_id}` 响应：`{id, tool, state, progress, outputs, error?, bitrate?}`。
+///
+/// `bitrate` 仅比特率运行在终态（completed/cancelled/failed）返回逐文件摘要
+/// （`analysis` 不含 points）；运行中及其他工具省略，避免轮询放大。完成（completed）/
+/// 取消（cancelled）但缺少该字段由 Web 客户端视为协议错误；不承诺与旧服务端的版本偏斜兼容。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolRunDto {
     /// 运行 id。
@@ -722,6 +1005,9 @@ pub struct ToolRunDto {
     /// 失败原因（仅失败时提供，简体中文）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 比特率逐文件摘要（仅比特率运行终态且已记录时提供；完整采样点走分页端点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<ToolBitrateResultDto>,
 }
 
 /// VMAF 逐模型检查快照（镜像 service `VmafCheckSnapshot`；`check=None` 见信封）。

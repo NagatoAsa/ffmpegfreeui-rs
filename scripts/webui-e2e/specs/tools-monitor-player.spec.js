@@ -53,6 +53,14 @@ module.exports = {
     const fixtureRoot = path.join(mediaDir, '.e2e-c-fixtures');
     const fakeWhisperDir = path.join(fixtureRoot, 'whisper');
     const fakeSlowDir = path.join(fixtureRoot, 'slow');
+    const slowBitrateDir = path.join(fixtureRoot, 'bitrate-slow');
+    const slowBitrateFile = path.join(inDir, 'slow-bitrate.mp4');
+    const largeBitrateFile = path.join(inDir, 'large-bitrate.mp4');
+    const capBitrateFile = path.join(inDir, 'cap-bitrate.mp4');
+    // Keep the media `in/` directory small: the shared file picker only
+    // renders its first eight rows, so at most two extra fixtures fit next to
+    // slow-bitrate.mp4 and the four harness files.
+    const extraBitrateFiles = [largeBitrateFile, capBitrateFile];
     const whisperModel = path.join(mediaDir, WHISPER_MODEL_NAME);
     const clipMp4 = path.join(inDir, 'clip.mp4');
     const clipWebm = path.join(inDir, 'clip.webm');
@@ -78,6 +86,7 @@ module.exports = {
           kind: 'request',
           method: request.method(),
           path: url.pathname,
+          query: url.search,
           body: request.postData() || '',
         });
       } catch (error) { /* ignore */ }
@@ -90,6 +99,7 @@ module.exports = {
           kind: 'response',
           method: response.request().method(),
           path: url.pathname,
+          query: url.search,
           status: response.status(),
         });
       } catch (error) { /* ignore */ }
@@ -135,6 +145,19 @@ module.exports = {
       },
       { timeout, message },
     );
+    const bitratePointsPath = (runId, index) => (
+      `/api/v1/tools/runs/${encodeURIComponent(runId)}/bitrate/files/${index}/points`
+    );
+    const fetchBitratePoints = (runId, index, offset = 0, limit = 8192) => api.request(
+      'GET',
+      `${bitratePointsPath(runId, index)}?offset=${offset}&limit=${limit}`,
+    );
+    const bitratePointRequestsForRun = (runId) => pageApi.filter((entry) => (
+      entry.kind === 'request'
+      && entry.method === 'GET'
+      && entry.path.startsWith(`/api/v1/tools/runs/${encodeURIComponent(runId)}/bitrate/files/`)
+      && entry.path.endsWith('/points')
+    ));
     const putFfmpeg = async (dirs, assignments) => {
       const current = await api.request('GET', '/api/v1/ffmpeg');
       if (current.status !== 200 || !current.json) {
@@ -184,6 +207,33 @@ exit 0
         writeExecutable(path.join(dir, 'ffmpeg'), capabilityScript);
         writeExecutable(path.join(dir, 'ffprobe'), ffprobeDelegate);
       }
+      // Bitrate fixtures: real ffprobe/probe commands stay fast, while packet
+      // sampling for the slow files sleeps long enough for the UI stop button
+      // or a terminal protocol injection to observe the running window.
+      // `large-bitrate.mp4` emits one packet at 8999s (9000 per-second points,
+      // requires paging: offset 0 + 8192) and `cap-bitrate.mp4` emits one packet
+      // at 600000s (600001 points > the 600000 single-file limit).
+      fs.copyFileSync(clipMp4, slowBitrateFile);
+      for (const file of extraBitrateFiles) fs.copyFileSync(clipMp4, file);
+      fs.mkdirSync(slowBitrateDir, { recursive: true });
+      writeExecutable(
+        path.join(slowBitrateDir, 'ffmpeg'),
+        `#!/bin/sh\nexec ${JSON.stringify(path.join(ffmpegDir, 'ffmpeg'))} "$@"\n`,
+      );
+      writeExecutable(
+        path.join(slowBitrateDir, 'ffprobe'),
+        `#!/bin/sh
+case " $* " in
+  *" -show_packets "*)
+    case " $* " in
+      *slow-bitrate.mp4*) sleep 10 ;;
+      *large-bitrate.mp4*) printf 'stream_index=0|pts_time=8999.000000|dts_time=8999.000000|duration_time=1.000000|size=125000|flags=K__\\n'; exit 0 ;;
+      *cap-bitrate.mp4*) printf 'stream_index=0|pts_time=600000.000000|dts_time=600000.000000|duration_time=1.000000|size=125000|flags=K__\\n'; exit 0 ;;
+    esac ;;
+esac
+exec ${JSON.stringify(path.join(ffmpegDir, 'ffprobe'))} "$@"
+`,
+      );
       fs.writeFileSync(whisperModel, 'e2e whisper model\n');
     };
     // Tools/probe keep their picker inside page state; only the prepare
@@ -241,10 +291,17 @@ exit 0
         if (index === 0) {
           await ui.clickControl(`file_picker.row.${row}`);
         } else {
-          const point = await ui.controlPoint(`file_picker.row.${row}`);
+          // Selecting the first row changes the picker footer height and
+          // re-centers the dialog; read the next row anchor only after it has
+          // settled (and hovered) so a stale center cannot fall into the gap
+          // between rows after the reflow.
+          const point = await ui.settledControlPoint(`file_picker.row.${row}`);
           await page.keyboard.down('Control');
-          await page.mouse.click(point.x, point.y);
-          await page.keyboard.up('Control');
+          try {
+            await page.mouse.click(point.x, point.y);
+          } finally {
+            await page.keyboard.up('Control');
+          }
         }
         await ui.waitForFrames(2);
       }
@@ -268,6 +325,136 @@ exit 0
       },
       { timeout, message: `notice "${fragment}" was not observed` },
     );
+    // Drive one real bitrate UI run (slow fixture keeps it in `running`), then
+    // rewrite its first running `GET /tools/runs/{id}` response in the browser
+    // into a terminal failure and assert the client-side handling. The real
+    // run is cancelled and awaited before returning so no active run leaks.
+    const runBitrateTerminalFailureInjection = async ({ files, mutate }) => {
+      await page.goto(`${baseUrl}/?page=tools/bitrate`, {
+        waitUntil: 'load',
+        timeout: config.navigationTimeoutMs,
+      });
+      await ui.waitForState(
+        (current) => Boolean(current && current.view === 'app' && current.route === 'tools/bitrate'),
+        { timeout: 30000, message: 'bitrate page did not load for a terminal protocol injection' },
+      );
+      await ui.waitForControl('tools.bitrate.add_files');
+      await ui.waitForControl('tools.bitrate.start');
+      await pickFiles('tools.bitrate.add_files', files);
+      const runPattern = /\/api\/v1\/tools\/runs\/[^/]+(?:\?|$)/;
+      let injected = null;
+      const handler = async (route) => {
+        if (route.request().method() !== 'GET' || injected) {
+          await route.continue();
+          return;
+        }
+        const response = await route.fetch();
+        let body = null;
+        try {
+          body = await response.json();
+        } catch (error) {
+          body = null;
+        }
+        if (!body || body.tool !== 'bitrate' || body.state !== 'running') {
+          await route.fulfill({ response });
+          return;
+        }
+        const fromState = body.state;
+        mutate(body);
+        injected = { runId: body.id, fromState, toState: body.state };
+        await route.fulfill({ response, json: body });
+      };
+      let finalState = null;
+      let noticeTexts = [];
+      let realRun = null;
+      let realRunFinal = null;
+      let pointRequests = [];
+      let cleanupId = null;
+      try {
+        await page.route(runPattern, handler);
+        try {
+          await ui.clickControl('tools.bitrate.start');
+          finalState = await ui.waitForState(
+            (current) => Boolean(
+              current
+              && current.tools
+              && current.tools.bitrate
+              && current.tools.bitrate.finished === true
+              && current.tools.bitrate.running === false
+              && Array.isArray(current.notices)
+              && current.notices.some((entry) => String(
+                entry && typeof entry === 'object' ? entry.text : entry || '',
+              ).includes('比特率分析失败：')),
+            ),
+            {
+              timeout: 30000,
+              message: 'injected bitrate terminal status did not finish the UI run with an explicit failure notice',
+            },
+          );
+        } finally {
+          await page.unroute(runPattern, handler).catch(() => {});
+        }
+        cleanupId = (injected && injected.runId) || (finalState && finalState.tools.bitrate.run_id);
+        noticeTexts = (Array.isArray(finalState.notices) ? finalState.notices : [])
+          .map((entry) => String(entry && typeof entry === 'object' ? entry.text : entry || ''));
+      } finally {
+        if (!cleanupId && injected && injected.runId) cleanupId = injected.runId;
+        if (cleanupId) {
+          const encoded = encodeURIComponent(cleanupId);
+          try {
+            const current = await api.request('GET', `/api/v1/tools/runs/${encoded}`);
+            if (current.status === 200 && current.json && current.json.state === 'running') {
+              await api.request('DELETE', `/api/v1/tools/runs/${encoded}`);
+            }
+            realRun = current.status === 200 ? current.json : null;
+            realRunFinal = await waitToolRun(
+              cleanupId,
+              (run) => run.state !== 'running',
+              { timeout: 15000, message: 'injected real bitrate run did not reach a terminal state during cleanup' },
+            );
+          } catch (error) {
+            realRunFinal = { cleanupError: String(error && error.message ? error.message : error) };
+          }
+        }
+      }
+      pointRequests = cleanupId ? bitratePointRequestsForRun(cleanupId) : [];
+      return {
+        injected, finalState, noticeTexts, pointRequests, realRun, realRunFinal,
+      };
+    };
+    const missingResultCaseOk = (outcome, expectedState) => {
+      const state = outcome && outcome.finalState;
+      const bitrate = state && state.tools ? state.tools.bitrate : null;
+      const files = bitrate && Array.isArray(bitrate.files) ? bitrate.files : null;
+      return Boolean(
+        outcome
+        && outcome.injected
+        && outcome.injected.fromState === 'running'
+        && outcome.injected.toState === expectedState
+        && bitrate
+        && bitrate.running === false
+        && bitrate.finished === true
+        && bitrate.cancelled === false
+        && files
+        && files.length === 1
+        && files.every((file) => (
+          file
+          && file.status === 'Failed'
+          && file.has_analysis === false
+          && file.error === '服务端未返回比特率结果'
+          && file.point_count === 0
+          && file.avg_kbps === null
+          && file.min_kbps === null
+          && file.max_kbps === null
+          && file.summary === null
+        ))
+        && outcome.noticeTexts.some((text) => text.includes('比特率分析失败：服务端未返回比特率结果'))
+        && !outcome.noticeTexts.some((text) => /未获取到.*比特率|比特率分析已停止|比特率分析完成/.test(text))
+        && outcome.pointRequests.length === 0
+        && outcome.realRunFinal
+        && ['cancelled', 'completed', 'failed'].includes(outcome.realRunFinal.state)
+      );
+    };
 
     try {
       step('setup: FFmpeg fixture, auto-start off, benchmark preset, fake tool fixtures and login');
@@ -516,15 +703,79 @@ exit 0
         `${bitrateRunRes.status} ${String(bitrateRunRes.text).slice(0, 160)}`,
       );
       if (bitrateRunRes.json && bitrateRunRes.json.run_id) {
+        const bitrateApiRunId = bitrateRunRes.json.run_id;
         const finished = await waitToolRun(
-          bitrateRunRes.json.run_id,
+          bitrateApiRunId,
           (run) => run.state !== 'running',
           { timeout: 30000, message: 'bitrate background run did not finish' },
         );
+        const finishedBitrateFiles = finished.bitrate && Array.isArray(finished.bitrate.files)
+          ? finished.bitrate.files
+          : [];
+        const apiPointsPage = finishedBitrateFiles.length === 1
+          ? await fetchBitratePoints(bitrateApiRunId, finishedBitrateFiles[0].index)
+          : null;
+        const apiPoints = apiPointsPage && apiPointsPage.status === 200 && apiPointsPage.json
+          && Array.isArray(apiPointsPage.json.points)
+          ? apiPointsPage.json.points
+          : [];
         check(
-          'bitrate background run completes with no error',
-          finished.state === 'completed' && !finished.error && finished.tool === 'bitrate',
-          JSON.stringify(finished),
+          'bitrate background run completes with a terminal summary and paged chart points',
+          finished.state === 'completed'
+            && !finished.error
+            && finished.tool === 'bitrate'
+            && finishedBitrateFiles.length === 1
+            && finishedBitrateFiles.every((file) => (
+              file
+              && Number.isInteger(file.index)
+              && file.error === undefined
+              && file.error_kind === undefined
+              && Number.isFinite(file.duration)
+              && file.duration > 0
+              && file.analysis
+              && !Object.prototype.hasOwnProperty.call(file.analysis, 'points')
+              && file.analysis.points === undefined
+              && Number.isInteger(file.analysis.point_count)
+              && file.analysis.point_count > 0
+              && Number.isFinite(file.analysis.duration)
+              && file.analysis.duration > 0
+              && file.analysis.has_video === true
+              && typeof file.analysis.has_audio === 'boolean'
+              && Number.isFinite(file.analysis.avg_kbps)
+              && file.analysis.avg_kbps > 0
+              && Number.isFinite(file.analysis.min_kbps)
+              && file.analysis.min_kbps >= 0
+              && Number.isFinite(file.analysis.max_kbps)
+              && file.analysis.min_kbps <= file.analysis.avg_kbps + 1e-6
+              && file.analysis.avg_kbps <= file.analysis.max_kbps + 1e-6
+              && file.analysis.max_kbps > 0
+            ))
+            && apiPointsPage
+            && apiPointsPage.status === 200
+            && apiPointsPage.json
+            && apiPointsPage.json.offset === 0
+            && apiPointsPage.json.limit === 8192
+            && Number.isInteger(apiPointsPage.json.total)
+            && apiPointsPage.json.total === finishedBitrateFiles[0].analysis.point_count
+            && apiPoints.length === apiPointsPage.json.total
+            && apiPoints.length > 0
+            && apiPoints.every((point) => (
+              point
+              && Number.isFinite(point.time)
+              && point.time >= 0
+              && Number.isFinite(point.kbps)
+              && point.kbps >= 0
+              && Number.isFinite(point.kilobits)
+              && point.kilobits >= 0
+              && Number.isFinite(point.duration)
+              && point.duration > 0
+            )),
+          JSON.stringify({
+            finished,
+            pointsPage: apiPointsPage && apiPointsPage.json
+              ? { ...apiPointsPage.json, points: apiPoints.length }
+              : apiPointsPage,
+          }),
         );
       }
 
@@ -771,13 +1022,658 @@ exit 0
         (run) => run.state !== 'running',
         { timeout: 15000, message: 'bitrate run state did not finalize' },
       );
+      await hasNotice('比特率分析完成', 10000);
+      const bitrateFiles = bitrateState.tools.bitrate.files;
+      const bitrateNotices = await ui.observedNotices();
+      const bitrateUiPointsPath = bitratePointsPath(bitrateState.tools.bitrate.run_id, 0);
+      await waitFor(
+        () => pageRequests(bitrateUiPointsPath, 'GET').length >= 1
+          && pageResponses(bitrateUiPointsPath, 'GET').some((entry) => entry.status === 200),
+        { timeout: 5000, message: 'bitrate UI run did not fetch its paged points before finishing' },
+      );
+      const bitrateUiPointRequests = pageRequests(bitrateUiPointsPath, 'GET');
+      const bitrateUiPointResponses = pageResponses(bitrateUiPointsPath, 'GET');
       check(
-        'bitrate UI run completes and exposes analyzed files',
+        'bitrate UI run completes with numeric per-file results after paged points, chart state and no unavailable/protocol-error notice',
         bitrateRun.state === 'completed'
           && !bitrateRun.error
-          && Array.isArray(bitrateState.tools.bitrate.files)
-          && bitrateState.tools.bitrate.files.length >= 1,
-        JSON.stringify({ run: bitrateRun, files: bitrateState.tools.bitrate.files }),
+          && bitrateRun.tool === 'bitrate'
+          && bitrateState.tools.bitrate.cancelled === false
+          && bitrateState.tools.bitrate.running === false
+          && Array.isArray(bitrateFiles)
+          && bitrateFiles.length === 1
+          && bitrateFiles.every((file) => (
+            file
+            && file.status === 'Done'
+            && file.has_analysis === true
+            && file.error === ''
+            && String(file.path || '').endsWith('clip.mp4')
+            && Number.isFinite(file.duration)
+            && file.duration > 0
+            && Number.isInteger(file.point_count)
+            && file.point_count > 0
+            && Number.isFinite(file.avg_kbps)
+            && file.avg_kbps > 0
+            && Number.isFinite(file.min_kbps)
+            && file.min_kbps >= 0
+            && Number.isFinite(file.max_kbps)
+            && file.min_kbps <= file.avg_kbps + 1e-6
+            && file.avg_kbps <= file.max_kbps + 1e-6
+            && file.max_kbps > 0
+            && typeof file.summary === 'string'
+            && file.summary.includes('平均')
+            && file.summary.includes('kbit/s')
+            && file.summary.includes(String(file.point_count))
+            && file.summary.includes('采样点')
+          ))
+          && bitrateUiPointRequests.length >= 1
+          && bitrateUiPointRequests.every((entry) => {
+            const params = new URLSearchParams(entry.query || '');
+            return params.get('offset') === '0' && params.get('limit') === '8192';
+          })
+          && bitrateUiPointResponses.some((entry) => entry.status === 200)
+          && ![...bitrateNotices, ...((bitrateState.notices && Array.isArray(bitrateState.notices)) ? bitrateState.notices : [])]
+            .some((entry) => /未获取到.*比特率|比特率分析失败|服务端未返回比特率结果/.test(
+              String(entry && typeof entry === 'object' ? entry.text : entry || ''),
+            )),
+        JSON.stringify({
+          run: bitrateRun,
+          files: bitrateFiles,
+          pointRequests: bitrateUiPointRequests.map((entry) => entry.query || ''),
+          pointStatuses: bitrateUiPointResponses.map((entry) => entry.status),
+          notices: bitrateNotices.slice(-4),
+        }),
+      );
+
+      step('tools UI: bitrate stop cancels a slow multi-file run and keeps partial results');
+      const switchBitrate = await switchFeature('bitrate', slowBitrateDir);
+      check(
+        'Bitrate feature is switched to the slow fixture for cancellation',
+        [200, 204].includes(switchBitrate.status),
+        `${switchBitrate.status} ${String(switchBitrate.text).slice(0, 160)}`,
+      );
+      await page.goto(`${baseUrl}/?page=tools/bitrate`, {
+        waitUntil: 'load',
+        timeout: config.navigationTimeoutMs,
+      });
+      await ui.waitForState(
+        (current) => Boolean(current && current.view === 'app' && current.route === 'tools/bitrate'),
+        { timeout: 30000, message: 'bitrate page did not load with the slow fixture' },
+      );
+      await ui.waitForControl('tools.bitrate.add_files');
+      await pickFiles('tools.bitrate.add_files', ['clip.mp4', 'slow-bitrate.mp4']);
+      await ui.waitForControl('tools.bitrate.start');
+      await ui.clickControl('tools.bitrate.start');
+      await ui.waitForControl('tools.bitrate.stop', { timeout: 10000 });
+      const cancelActive = await ui.waitForState(
+        (current) => Boolean(
+          current
+          && current.tools
+          && current.tools.bitrate
+          && current.tools.bitrate.running === true
+          && current.tools.bitrate.run_id
+          && Array.isArray(current.tools.bitrate.files)
+          && current.tools.bitrate.files.length === 2
+          && String(current.tools.bitrate.files[0].path || '').endsWith('clip.mp4')
+          && String(current.tools.bitrate.files[1].path || '').endsWith('slow-bitrate.mp4')
+          && current.tools.bitrate.files[1].status === 'Reading',
+        ),
+        { timeout: 15000, message: 'bitrate stop test did not reach the slow second file (expected fast clip.mp4 then slow-bitrate.mp4)' },
+      );
+      const cancelRunId = cancelActive.tools.bitrate.run_id;
+      await ui.shot('e2e/tools/bitrate-cancelling');
+      await ui.clickControl('tools.bitrate.stop');
+      const cancelUi = await ui.waitForState(
+        (current) => Boolean(
+          current
+          && current.tools
+          && current.tools.bitrate
+          && current.tools.bitrate.run_id === cancelRunId
+          && current.tools.bitrate.finished === true
+          && current.tools.bitrate.cancelled === true
+          && Array.isArray(current.tools.bitrate.files)
+          && current.tools.bitrate.files.length === 2
+          && current.tools.bitrate.files[0].status === 'Done'
+          && current.tools.bitrate.files[1].status === 'Stopped',
+        ),
+        { timeout: 30000, message: 'bitrate stop did not reach cancelled terminal state with Done/Stopped files' },
+      );
+      await hasNotice('比特率分析已停止', 10000);
+      const cancelRun = await waitToolRun(
+        cancelRunId,
+        (run) => run.state !== 'running',
+        { timeout: 15000, message: 'cancelled bitrate run did not reach a terminal state' },
+      );
+      check(
+        'bitrate stop button cancels the real slow run through the UI and reaches terminal Stopped state',
+        cancelUi.tools.bitrate.cancelled === true
+          && cancelUi.tools.bitrate.finished === true
+          && cancelUi.tools.bitrate.running === false
+          && cancelRun.state === 'cancelled'
+          && cancelRun.tool === 'bitrate'
+          && !cancelRun.error
+          && pageRequests(`/api/v1/tools/runs/${cancelRunId}`, 'DELETE').length >= 1
+          && pageRequests(bitratePointsPath(cancelRunId, 0), 'GET').length >= 1,
+        JSON.stringify({
+          beforeStop: {
+            run_id: cancelRunId,
+            files: cancelActive.tools.bitrate.files.map((file) => ({ path: file.path, status: file.status })),
+          },
+          ui: cancelUi.tools.bitrate,
+          run: { id: cancelRun.id, tool: cancelRun.tool, state: cancelRun.state },
+          deletes: pageRequests(`/api/v1/tools/runs/${cancelRunId}`, 'DELETE').length,
+          pointRequests: pageRequests(bitratePointsPath(cancelRunId, 0), 'GET').length,
+        }),
+      );
+      const cancelFiles = cancelUi.tools.bitrate.files;
+      const cancelApiFiles = cancelRun.bitrate && Array.isArray(cancelRun.bitrate.files) ? cancelRun.bitrate.files : [];
+      const cancelNotices = await ui.observedNotices();
+      const cancelNoticeTexts = [...cancelNotices, ...((cancelUi.notices && Array.isArray(cancelUi.notices)) ? cancelUi.notices : [])]
+        .map((entry) => String(entry && typeof entry === 'object' ? entry.text : entry || ''));
+      const cancelFirstPointsRes = cancelApiFiles.length === 2 && cancelApiFiles[0]
+        ? await fetchBitratePoints(cancelRunId, cancelApiFiles[0].index)
+        : null;
+      const cancelFirstPoints = cancelFirstPointsRes && cancelFirstPointsRes.status === 200 && cancelFirstPointsRes.json
+        && Array.isArray(cancelFirstPointsRes.json.points)
+        ? cancelFirstPointsRes.json.points
+        : [];
+      check(
+        'bitrate cancel preserves the first Done numeric result through paged points, marks the current file Stopped as 已停止 and never fabricates or uses old unavailable values',
+        cancelApiFiles.length === 2
+          && cancelApiFiles[0]
+          && cancelApiFiles[0].error === undefined
+          && cancelApiFiles[0].error_kind === undefined
+          && cancelApiFiles[0].analysis
+          && !Object.prototype.hasOwnProperty.call(cancelApiFiles[0].analysis, 'points')
+          && cancelApiFiles[0].analysis.points === undefined
+          && Number.isInteger(cancelApiFiles[0].analysis.point_count)
+          && cancelApiFiles[0].analysis.point_count > 0
+          && Number.isFinite(cancelApiFiles[0].analysis.avg_kbps)
+          && cancelApiFiles[0].analysis.avg_kbps > 0
+          && cancelFirstPointsRes
+          && cancelFirstPointsRes.status === 200
+          && cancelFirstPointsRes.json
+          && cancelFirstPointsRes.json.offset === 0
+          && cancelFirstPointsRes.json.limit === 8192
+          && cancelFirstPointsRes.json.total === cancelApiFiles[0].analysis.point_count
+          && cancelFirstPoints.length === cancelFirstPointsRes.json.total
+          && cancelFirstPoints.length > 0
+          && cancelFirstPoints.every((point) => (
+            point
+            && Number.isFinite(point.time)
+            && point.time >= 0
+            && Number.isFinite(point.kbps)
+            && point.kbps >= 0
+            && Number.isFinite(point.kilobits)
+            && point.kilobits >= 0
+            && Number.isFinite(point.duration)
+            && point.duration > 0
+          ))
+          && cancelApiFiles[1]
+          && cancelApiFiles[1].error_kind === 'stopped'
+          && cancelApiFiles[1].error === '已停止'
+          && cancelApiFiles[1].analysis === undefined
+          && String(cancelApiFiles[1].selected || '').length > 0
+          && Number.isFinite(cancelApiFiles[1].duration)
+          && cancelApiFiles[1].duration > 0
+          && Array.isArray(cancelFiles)
+          && cancelFiles.length === 2
+          && cancelFiles[0].status === 'Done'
+          && cancelFiles[0].has_analysis === true
+          && cancelFiles[0].error === ''
+          && Number.isFinite(cancelFiles[0].avg_kbps)
+          && cancelFiles[0].avg_kbps > 0
+          && cancelFiles[0].point_count > 0
+          && cancelFiles[1].status === 'Stopped'
+          && cancelFiles[1].has_analysis === false
+          && cancelFiles[1].error === '已停止'
+          && cancelFiles[1].avg_kbps === null
+          && cancelFiles[1].min_kbps === null
+          && cancelFiles[1].max_kbps === null
+          && cancelFiles[1].point_count === 0
+          && cancelFiles[1].summary === null
+          && String(cancelFiles[1].selected || '').length > 0
+          && Number.isFinite(cancelFiles[1].duration)
+          && cancelFiles[1].duration > 0
+          && !cancelNoticeTexts.some((text) => /未获取到.*比特率|比特率分析失败|服务端未返回比特率结果/.test(text)),
+        JSON.stringify({
+          apiFiles: cancelApiFiles.map((file) => ({
+            index: file.index,
+            selected: file.selected,
+            duration: file.duration,
+            error: file.error,
+            error_kind: file.error_kind,
+            has_analysis: Boolean(file.analysis),
+            avg_kbps: file.analysis && file.analysis.avg_kbps,
+            point_count: file.analysis && file.analysis.point_count,
+          })),
+          pointsPage: cancelFirstPointsRes && cancelFirstPointsRes.json
+            ? { ...cancelFirstPointsRes.json, points: cancelFirstPoints.length }
+            : cancelFirstPointsRes,
+          uiFiles: cancelFiles,
+          notices: cancelNoticeTexts.slice(-6),
+        }),
+      );
+      const restoreBitrate = await restoreFfmpeg();
+      check(
+        'Bitrate feature is restored to the host fixture after cancellation',
+        restoreBitrate && [200, 204].includes(restoreBitrate.status)
+          && (await api.request('GET', '/api/v1/ffmpeg')).json.feature_assignments.bitrate === ffmpegBaseline.feature_assignments.bitrate,
+        restoreBitrate ? String(restoreBitrate.status) : 'no restore response',
+      );
+
+      step('tools UI: bitrate large result pagination, point limits and missing-result protocol errors');
+      const switchBitrateFixtures = await switchFeature('bitrate', slowBitrateDir);
+      const bitrateFixturesSwitched = [200, 204].includes(switchBitrateFixtures.status);
+
+      // Large result: one packet at 8999s yields 9000 per-second points, so the
+      // terminal summary needs two pages (offset 0 and 8192). Holding the first
+      // points request in the browser proves the UI stays running between the
+      // terminal summary and the assembled result.
+      await page.goto(`${baseUrl}/?page=tools/bitrate`, {
+        waitUntil: 'load',
+        timeout: config.navigationTimeoutMs,
+      });
+      await ui.waitForState(
+        (current) => Boolean(current && current.view === 'app' && current.route === 'tools/bitrate'),
+        { timeout: 30000, message: 'bitrate page did not load with the slow/large fixture' },
+      );
+      await ui.waitForControl('tools.bitrate.add_files');
+      await ui.waitForControl('tools.bitrate.start');
+      await pickFiles('tools.bitrate.add_files', ['large-bitrate.mp4']);
+      const largePointsPattern = /\/api\/v1\/tools\/runs\/[^/]+\/bitrate\/files\/\d+\/points(?:\?|$)/;
+      let releaseLargePoints;
+      const largePointsGate = new Promise((resolve) => { releaseLargePoints = resolve; });
+      let largePointsUrl = null;
+      const largePointsHandler = async (route) => {
+        if (route.request().method() !== 'GET') {
+          await route.continue();
+          return;
+        }
+        if (!largePointsUrl) {
+          largePointsUrl = route.request().url();
+          await largePointsGate;
+        }
+        await route.continue();
+      };
+      await page.route(largePointsPattern, largePointsHandler);
+      let largeStateBeforePoints = null;
+      let largeState = null;
+      let largeRun = null;
+      let largeRunTerminal = null;
+      let largeRunId = null;
+      try {
+        await ui.clickControl('tools.bitrate.start');
+        await waitFor(
+          () => largePointsUrl,
+          { timeout: 30000, message: 'large bitrate run did not request the first points page' },
+        );
+        largeStateBeforePoints = await stateNow();
+        largeRunId = largeStateBeforePoints.tools.bitrate.run_id;
+        largeRunTerminal = await waitToolRun(
+          largeRunId,
+          (run) => run.state !== 'running',
+          { timeout: 15000, message: 'large bitrate run terminal summary was not available while points were held' },
+        );
+        releaseLargePoints();
+        largeState = await ui.waitForState(
+          (current) => Boolean(
+            current
+            && current.tools
+            && current.tools.bitrate
+            && current.tools.bitrate.run_id === largeRunId
+            && current.tools.bitrate.finished === true,
+          ),
+          { timeout: 30000, message: 'large bitrate run did not finish after the paged points' },
+        );
+        largeRun = await waitToolRun(
+          largeRunId,
+          (run) => run.state !== 'running',
+          { timeout: 15000, message: 'large bitrate run did not finalize' },
+        );
+      } finally {
+        releaseLargePoints();
+        await page.unroute(largePointsPattern, largePointsHandler).catch(() => {});
+      }
+      const largePointRequests = largeRunId ? pageRequests(bitratePointsPath(largeRunId, 0), 'GET') : [];
+      const largePointResponses = largeRunId ? pageResponses(bitratePointsPath(largeRunId, 0), 'GET') : [];
+      const largePointOffsets = largePointRequests.map(
+        (entry) => new URLSearchParams(entry.query || '').get('offset'),
+      );
+      const largePointLimits = largePointRequests.map(
+        (entry) => new URLSearchParams(entry.query || '').get('limit'),
+      );
+      const largeFiles = largeState && largeState.tools && largeState.tools.bitrate
+        ? largeState.tools.bitrate.files
+        : null;
+      const largeTerminalFiles = largeRun && largeRun.bitrate && Array.isArray(largeRun.bitrate.files)
+        ? largeRun.bitrate.files
+        : [];
+      const largeHealth = await ui.bootHealth();
+      check(
+        'bitrate large result (9000 points) pages offsets 0 and 8192 and finishes only after the pages are assembled',
+        bitrateFixturesSwitched
+          && largeRunTerminal
+          && largeRunTerminal.state === 'completed'
+          && largeRunTerminal.tool === 'bitrate'
+          && largeTerminalFiles.length === 1
+          && largeTerminalFiles[0]
+          && largeTerminalFiles[0].analysis
+          && largeTerminalFiles[0].analysis.point_count === 9000
+          && !Object.prototype.hasOwnProperty.call(largeTerminalFiles[0].analysis, 'points')
+          && largeStateBeforePoints
+          && largeStateBeforePoints.tools
+          && largeStateBeforePoints.tools.bitrate
+          && largeStateBeforePoints.tools.bitrate.run_id === largeRunId
+          && largeStateBeforePoints.tools.bitrate.running === true
+          && largeStateBeforePoints.tools.bitrate.finished === false
+          && largeState
+          && largeState.tools
+          && largeState.tools.bitrate
+          && largeState.tools.bitrate.run_id === largeRunId
+          && largeState.tools.bitrate.running === false
+          && largeState.tools.bitrate.finished === true
+          && largeState.tools.bitrate.cancelled === false
+          && largeRun
+          && largeRun.state === 'completed'
+          && !largeRun.error
+          && largeRun.tool === 'bitrate'
+          && Array.isArray(largeFiles)
+          && largeFiles.length === 1
+          && largeFiles.every((file) => (
+            file
+            && file.status === 'Done'
+            && file.has_analysis === true
+            && file.error === ''
+            && String(file.path || '').endsWith('large-bitrate.mp4')
+            && file.point_count === 9000
+            && Number.isFinite(file.duration)
+            && file.duration > 0
+            && Number.isFinite(file.avg_kbps)
+            && file.avg_kbps > 0
+            && Number.isFinite(file.min_kbps)
+            && file.min_kbps >= 0
+            && Number.isFinite(file.max_kbps)
+            && file.max_kbps > 0
+            && file.min_kbps <= file.avg_kbps + 1e-6
+            && file.avg_kbps <= file.max_kbps + 1e-6
+            && typeof file.summary === 'string'
+            && file.summary.includes('9000')
+            && file.summary.includes('采样点')
+          ))
+          && largePointRequests.length === 2
+          && largePointOffsets[0] === '0'
+          && largePointOffsets[1] === '8192'
+          && largePointLimits.every((limit) => limit === '8192')
+          && largePointResponses.length === 2
+          && largePointResponses.every((entry) => entry.status === 200)
+          && largeHealth.panicked === false
+          && largeHealth.bootError === null,
+        JSON.stringify({
+          switched: bitrateFixturesSwitched,
+          beforePoints: largeStateBeforePoints
+            && largeStateBeforePoints.tools
+            && largeStateBeforePoints.tools.bitrate
+            ? {
+              run_id: largeStateBeforePoints.tools.bitrate.run_id,
+              running: largeStateBeforePoints.tools.bitrate.running,
+              finished: largeStateBeforePoints.tools.bitrate.finished,
+              files: (largeStateBeforePoints.tools.bitrate.files || []).map((file) => ({ status: file.status })),
+            }
+            : null,
+          offsets: largePointOffsets,
+          limits: largePointLimits,
+          pointStatuses: largePointResponses.map((entry) => entry.status),
+          terminalSummary: largeTerminalFiles[0] && largeTerminalFiles[0].analysis
+            ? largeTerminalFiles[0].analysis
+            : null,
+          files: largeFiles,
+          health: largeHealth,
+        }),
+      );
+
+      // Single-file point limit: one packet at 600000s needs 600001
+      // per-second points (> 600000). The run still completes and the file
+      // carries the explicit limit error; no analysis/points are fabricated.
+      await page.goto(`${baseUrl}/?page=tools/bitrate`, {
+        waitUntil: 'load',
+        timeout: config.navigationTimeoutMs,
+      });
+      await ui.waitForState(
+        (current) => Boolean(current && current.view === 'app' && current.route === 'tools/bitrate'),
+        { timeout: 30000, message: 'bitrate page did not load for the point limit fixture' },
+      );
+      await ui.waitForControl('tools.bitrate.add_files');
+      await ui.waitForControl('tools.bitrate.start');
+      await pickFiles('tools.bitrate.add_files', ['cap-bitrate.mp4']);
+      await ui.clickControl('tools.bitrate.start');
+      const capUiState = await ui.waitForState(
+        (current) => Boolean(
+          current
+          && current.tools
+          && current.tools.bitrate
+          && current.tools.bitrate.run_id
+          && current.tools.bitrate.finished === true,
+        ),
+        { timeout: 30000, message: 'bitrate single-file limit run did not finish' },
+      );
+      const capRunId = capUiState.tools.bitrate.run_id;
+      const capRun = await waitToolRun(
+        capRunId,
+        (run) => run.state !== 'running',
+        { timeout: 15000, message: 'bitrate single-file limit run did not finalize' },
+      );
+      const capUiFiles = capUiState.tools.bitrate.files;
+      const capApiFiles = capRun.bitrate && Array.isArray(capRun.bitrate.files)
+        ? capRun.bitrate.files
+        : [];
+      const capPointRequests = bitratePointRequestsForRun(capRunId);
+
+      // Run-wide point limit: a terminal summary whose three files each stay
+      // within the single-file limit but exceed the 1200000 run budget is the
+      // only shape that reaches the client-side run-budget check; the real
+      // service cannot produce it (it fails the over-budget file instead), so
+      // the running poll response is rewritten in the browser.
+      const runLimitSummary = {
+        avg_kbps: 1.0,
+        min_kbps: 0.0,
+        max_kbps: 2.0,
+        duration: 2.0,
+        has_video: true,
+        has_audio: true,
+        point_count: 600000,
+      };
+      const runLimitInjection = await runBitrateTerminalFailureInjection({
+        files: ['clip.mp4', 'clip.webm', 'slow-bitrate.mp4'],
+        mutate: (body) => {
+          body.state = 'completed';
+          body.bitrate = {
+            files: [0, 1, 2].map((index) => ({
+              index,
+              selected: 'v:0, a:0',
+              available: 'v:0, a:0',
+              duration: 2.0,
+              analysis: runLimitSummary,
+            })),
+          };
+        },
+      });
+      check(
+        'bitrate point limits are shown explicitly for one file (600000) and the run budget (1200000) without fabricating results',
+        bitrateFixturesSwitched
+          && capRun.state === 'completed'
+          && !capRun.error
+          && capRun.tool === 'bitrate'
+          && capApiFiles.length === 1
+          && capApiFiles[0]
+          && capApiFiles[0].error_kind === 'failed'
+          && typeof capApiFiles[0].error === 'string'
+          && capApiFiles[0].error.includes('比特率采样点超过单文件上限 600000')
+          && capApiFiles[0].analysis === undefined
+          && Array.isArray(capUiFiles)
+          && capUiFiles.length === 1
+          && capUiFiles.every((file) => (
+            file
+            && file.status === 'Failed'
+            && file.has_analysis === false
+            && typeof file.error === 'string'
+            && file.error.includes('比特率采样点超过单文件上限 600000')
+            && file.point_count === 0
+            && file.avg_kbps === null
+            && file.min_kbps === null
+            && file.max_kbps === null
+            && file.summary === null
+          ))
+          && capUiState.tools.bitrate.running === false
+          && capUiState.tools.bitrate.cancelled === false
+          && capPointRequests.length === 0
+          && runLimitInjection.injected
+          && runLimitInjection.injected.fromState === 'running'
+          && runLimitInjection.injected.toState === 'completed'
+          && runLimitInjection.finalState
+          && runLimitInjection.finalState.tools
+          && runLimitInjection.finalState.tools.bitrate
+          && runLimitInjection.finalState.tools.bitrate.running === false
+          && runLimitInjection.finalState.tools.bitrate.finished === true
+          && runLimitInjection.finalState.tools.bitrate.cancelled === false
+          && Array.isArray(runLimitInjection.finalState.tools.bitrate.files)
+          && runLimitInjection.finalState.tools.bitrate.files.length === 3
+          && runLimitInjection.finalState.tools.bitrate.files.every((file) => (
+            file
+            && file.status === 'Failed'
+            && file.has_analysis === false
+            && typeof file.error === 'string'
+            && file.error.includes('比特率采样点超过本轮上限 1200000')
+            && file.point_count === 0
+            && file.summary === null
+          ))
+          && runLimitInjection.noticeTexts.some(
+            (text) => text.includes('比特率分析失败：比特率采样点超过本轮上限 1200000'),
+          )
+          && !runLimitInjection.noticeTexts.some(
+            (text) => /未获取到.*比特率|比特率分析已停止|比特率分析完成/.test(text),
+          )
+          && runLimitInjection.pointRequests.length === 0
+          && runLimitInjection.realRunFinal
+          && ['cancelled', 'completed', 'failed'].includes(runLimitInjection.realRunFinal.state),
+        JSON.stringify({
+          switched: bitrateFixturesSwitched,
+          singleFile: {
+            run: { id: capRun.id, state: capRun.state, error: capRun.error },
+            apiFiles: capApiFiles,
+            uiFiles: capUiFiles,
+            pointRequests: capPointRequests.length,
+          },
+          runBudget: {
+            injected: runLimitInjection.injected,
+            uiBitrate: runLimitInjection.finalState && runLimitInjection.finalState.tools
+              ? runLimitInjection.finalState.tools.bitrate
+              : null,
+            notices: runLimitInjection.noticeTexts,
+            pointRequests: runLimitInjection.pointRequests.length,
+            cleanupRun: runLimitInjection.realRunFinal && runLimitInjection.realRunFinal.state,
+          },
+        }),
+      );
+
+      // Completed without a usable bitrate result (missing `bitrate` and empty
+      // `bitrate.files`) is a protocol error: the UI fails all files, shows the
+      // explicit missing-result error and never falls back to old unavailable
+      // wording or a completed notice.
+      const completedMissing = await runBitrateTerminalFailureInjection({
+        files: ['slow-bitrate.mp4'],
+        mutate: (body) => {
+          body.state = 'completed';
+          delete body.bitrate;
+        },
+      });
+      const completedEmpty = await runBitrateTerminalFailureInjection({
+        files: ['slow-bitrate.mp4'],
+        mutate: (body) => {
+          body.state = 'completed';
+          body.bitrate = { files: [] };
+        },
+      });
+      check(
+        'bitrate Completed without bitrate results (missing or empty files) fails all files with the explicit missing-result error',
+        bitrateFixturesSwitched
+          && missingResultCaseOk(completedMissing, 'completed')
+          && missingResultCaseOk(completedEmpty, 'completed'),
+        JSON.stringify({
+          missing: {
+            injected: completedMissing.injected,
+            bitrate: completedMissing.finalState && completedMissing.finalState.tools
+              ? completedMissing.finalState.tools.bitrate
+              : null,
+            notices: completedMissing.noticeTexts,
+            pointRequests: completedMissing.pointRequests.length,
+            cleanupRun: completedMissing.realRunFinal && completedMissing.realRunFinal.state,
+          },
+          empty: {
+            injected: completedEmpty.injected,
+            bitrate: completedEmpty.finalState && completedEmpty.finalState.tools
+              ? completedEmpty.finalState.tools.bitrate
+              : null,
+            notices: completedEmpty.noticeTexts,
+            pointRequests: completedEmpty.pointRequests.length,
+            cleanupRun: completedEmpty.realRunFinal && completedEmpty.realRunFinal.state,
+          },
+        }),
+      );
+
+      // Cancelled without a usable bitrate result follows the same explicit
+      // FailAll path instead of silently finishing as a normal cancellation.
+      const cancelledMissing = await runBitrateTerminalFailureInjection({
+        files: ['slow-bitrate.mp4'],
+        mutate: (body) => {
+          body.state = 'cancelled';
+          delete body.bitrate;
+        },
+      });
+      const cancelledEmpty = await runBitrateTerminalFailureInjection({
+        files: ['slow-bitrate.mp4'],
+        mutate: (body) => {
+          body.state = 'cancelled';
+          body.bitrate = { files: [] };
+        },
+      });
+      const restoreBitrateFixtures = await restoreFfmpeg();
+      const restoredFfmpeg = await api.request('GET', '/api/v1/ffmpeg');
+      const bitrateFixturesRestored = Boolean(
+        restoreBitrateFixtures
+        && [200, 204].includes(restoreBitrateFixtures.status)
+        && restoredFfmpeg.status === 200
+        && restoredFfmpeg.json
+        && restoredFfmpeg.json.feature_assignments
+        && restoredFfmpeg.json.feature_assignments.bitrate === ffmpegBaseline.feature_assignments.bitrate,
+      );
+      check(
+        'bitrate Cancelled without bitrate results (missing or empty files) fails all files with cancelled=false, the missing-result error and no stopped/completed notice',
+        bitrateFixturesSwitched
+          && bitrateFixturesRestored
+          && missingResultCaseOk(cancelledMissing, 'cancelled')
+          && missingResultCaseOk(cancelledEmpty, 'cancelled'),
+        JSON.stringify({
+          restored: bitrateFixturesRestored,
+          missing: {
+            injected: cancelledMissing.injected,
+            bitrate: cancelledMissing.finalState && cancelledMissing.finalState.tools
+              ? cancelledMissing.finalState.tools.bitrate
+              : null,
+            notices: cancelledMissing.noticeTexts,
+            pointRequests: cancelledMissing.pointRequests.length,
+            cleanupRun: cancelledMissing.realRunFinal && cancelledMissing.realRunFinal.state,
+          },
+          empty: {
+            injected: cancelledEmpty.injected,
+            bitrate: cancelledEmpty.finalState && cancelledEmpty.finalState.tools
+              ? cancelledEmpty.finalState.tools.bitrate
+              : null,
+            notices: cancelledEmpty.noticeTexts,
+            pointRequests: cancelledEmpty.pointRequests.length,
+            cleanupRun: cancelledEmpty.realRunFinal && cancelledEmpty.realRunFinal.state,
+          },
+        }),
       );
 
       step('tools UI: quality page anchors and whisper enqueue with the fake whisper-capable Primary FFmpeg');
@@ -789,16 +1685,36 @@ exit 0
         (current) => Boolean(current && current.view === 'app' && current.route === 'tools/quality'),
         { timeout: 30000, message: 'quality page did not load' },
       );
-      await ui.waitForControl('tools.quality.reference_pick');
-      await ui.waitForControl('tools.quality.candidates_pick');
-      await ui.waitForControl('tools.quality.start');
-      await ui.waitForControl('tools.quality.model_refresh');
+      const qualityRequiredAnchors = [
+        'tools.quality.reference_pick',
+        'tools.quality.reference',
+        'tools.quality.candidates_pick',
+        'tools.quality.start',
+        'tools.quality.model_refresh',
+        'tools.quality.model_selector',
+        'tools.quality.metric_0',
+        'tools.quality.metric_1',
+        'tools.quality.metric_2',
+        'tools.quality.metric_3',
+        'tools.quality.threshold_0',
+        'tools.quality.threshold_1',
+        'tools.quality.threshold_2',
+        'tools.quality.threshold_3',
+        'tools.quality.trim_edges',
+        'tools.quality.trim_outliers',
+        'tools.quality.options_info',
+        'tools.quality.extremes_info',
+        'tools.quality.head',
+        'tools.quality.tail',
+      ];
+      for (const anchor of qualityRequiredAnchors) {
+        await ui.waitForControl(anchor);
+      }
+      const qualityControls = (await ui.controls()).map((control) => control.name);
       check(
-        'quality page exposes the reference/candidate/start/model controls shared with VMAF coverage',
-        (await ui.controls()).some((control) => control.name === 'tools.quality.reference_pick')
-          && (await ui.controls()).some((control) => control.name === 'tools.quality.candidates_pick')
-          && (await ui.controls()).some((control) => control.name === 'tools.quality.start'),
-        JSON.stringify((await ui.controls()).map((control) => control.name).filter((name) => name.startsWith('tools.quality.'))),
+        'quality page exposes retained anchors plus aligned metrics/2SE/trim/head/tail/VMAF controls',
+        qualityRequiredAnchors.every((anchor) => qualityControls.includes(anchor)),
+        JSON.stringify(qualityControls.filter((name) => name.startsWith('tools.quality.'))),
       );
 
       await page.goto(`${baseUrl}/?page=tools/whisper`, {
@@ -1393,7 +2309,7 @@ exit 0
           && (await ui.controls()).some((control) => control.name === 'probe.output'),
         JSON.stringify((await ui.observedNotices()).slice(-4)),
       );
-      const outputPoint = await ui.controlPoint('probe.output');
+      const outputPoint = await ui.settledControlPoint('probe.output');
       await page.mouse.click(outputPoint.x, outputPoint.y, { button: 'right' });
       await ui.waitForControl('probe.copy_all', { timeout: 5000 });
       await ui.clickControl('probe.copy_all');
@@ -1550,6 +2466,8 @@ exit 0
         fs.rmSync(fixtureRoot, { recursive: true, force: true });
         fs.rmSync(toolOut, { recursive: true, force: true });
         fs.rmSync(whisperModel, { force: true });
+        fs.rmSync(slowBitrateFile, { force: true });
+        for (const file of extraBitrateFiles) fs.rmSync(file, { force: true });
       } catch (error) { /* best effort */ }
     }
   },

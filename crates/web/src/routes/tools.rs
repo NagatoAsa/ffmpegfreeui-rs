@@ -33,8 +33,25 @@
 //!     task_id}`（经 `AddCommandLineTask` 入队）；`extract/bitrate/quality` →
 //!     `{kind:"run", run_id}`（后台运行）；规划/能力错误 422 `invalid_request`（含缺失
 //!     whisper 滤镜/模型等明确中文消息）；队列不可用/入队等待超时 503 `service_unavailable`；
-//! - `GET /api/v1/tools/runs/{run_id}`：`ToolRunDto`（状态/进度/输出/error；仅内存，
-//!   重启丢失）；不存在 404 `run_not_found`；
+//!   - 质量 run 增量：请求体可带与 `QualityRequest` 字段同级的兄弟字段 `page_config`
+//!     （可选 JSON 对象；在 DTO 解析前从原始 JSON 提取，不进入 core `QualityJob`；`null`
+//!     视为未提供）。形状非法（非对象/含保留键 `version`/`evaluation`）在启动前 422
+//!     `invalid_request`；合法时运行前 best-effort 写入页面存储（失败不阻断运行，不写坏
+//!     文件）；plan 路由忽略 `page_config`。`QualityRequest.preserve_existing`（缺省
+//!     false）由 run 传给页面 sink（plan 忽略）。已有活动质量运行时拒绝启动第二个质量
+//!     run：409 `conflict`「已有质量评测正在运行」（单活动守卫在 `ToolService` 内原子
+//!     claim，含并发 start）；
+//! - `GET /api/v1/tools/runs/{run_id}`：`ToolRunDto`（状态/进度/输出/error；比特率
+//!   运行终态附带可选 `bitrate` 逐文件结果，运行中省略；仅内存，重启丢失）；
+//!   不存在 404 `run_not_found`；
+//! - `GET /api/v1/tools/runs/{run_id}/bitrate/files/{index}/points?offset=&limit=`：
+//!   终态比特率运行的单文件采样点分页（`offset` 缺省 0，`limit` 缺省
+//!   `BITRATE_POINTS_PAGE_SIZE`/上限 `BITRATE_POINTS_PAGE_LIMIT_MAX`）；响应
+//!   `{offset,limit,total,points}`，`total` 与该文件终态摘要 `point_count` 相等；
+//!   `offset==total` / `point_count==0` 返回 200 空页。查询非法（负数/非整数/重复字段）、
+//!   `limit` 为 0 或超上限、`offset > total` → 422 `invalid_request`（路径 `index` 非整数
+//!   同样 422）；未知 run 404 `run_not_found`、越界文件序号 404 `not_found`；非比特率
+//!   运行/运行中/该文件无结果/结果已清理 → 409 `conflict`；未认证 401 沿用受保护层。
 //! - `DELETE /api/v1/tools/runs/{run_id}`：运行中 → `ToolService::cancel_run` 成功
 //!   204；已完成/已取消/失败等终态（或取消竞态失败）→ 409 `conflict`；不存在 404
 //!   `run_not_found`。
@@ -65,11 +82,13 @@ use ffmpegfreeui_rs_core::queue::OutputRoots;
 use ffmpegfreeui_rs_core::queue::output_roots::{OUTPUT_OUT_OF_ROOT_MESSAGE, OutputRootError};
 use ffmpegfreeui_rs_service::api::error::ErrorCode;
 use ffmpegfreeui_rs_service::api::{
-    BitrateRequest, ConcatRequest, ExtractRequest, MuxRequest, ProbeRawDto, QualityRequest,
-    ToolCapabilitiesDto, ToolKind, ToolPlanDto, ToolProbeRequest, ToolRequestDto, ToolRunResponse,
-    ToolRunState, VmafModelCheckDto, VmafModelCheckEnvelope, WhisperRequest,
+    BITRATE_POINTS_PAGE_SIZE, BitrateRequest, ConcatRequest, ExtractRequest, MuxRequest,
+    ProbeRawDto, QualityRequest, ToolCapabilitiesDto, ToolKind, ToolPlanDto, ToolProbeRequest,
+    ToolRequestDto, ToolRunResponse, ToolRunState, VmafModelCheckDto, VmafModelCheckEnvelope,
+    WhisperRequest,
 };
 use ffmpegfreeui_rs_service::media::{MediaRoots, PathError};
+use ffmpegfreeui_rs_service::quality_page::{QualityPageError, validate_page_config_value};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -83,6 +102,18 @@ pub struct ToolsCapabilitiesQuery {
     /// 功能稳定 id（`primary_encode`/`media_info`/...）。
     #[serde(default)]
     pub feature: Option<String>,
+}
+
+/// `GET /tools/runs/{run_id}/bitrate/files/{index}/points` 查询参数
+/// （`offset` 缺省 0；`limit` 缺省 [`BITRATE_POINTS_PAGE_SIZE`]，上限由 service 校验）。
+#[derive(Debug, Default, Deserialize)]
+pub struct BitratePointsQuery {
+    /// 本页起始点数偏移。
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// 本页最大点数。
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// 工具路径名 → `ToolKind`（未知工具 404 `not_found`，消息含工具名）。
@@ -142,6 +173,47 @@ fn parse_tool_request(tool: ToolKind, value: Value) -> Result<ToolRequestDto, We
         ToolKind::Whisper => serde_json::from_value::<WhisperRequest>(value)
             .map(ToolRequestDto::Whisper)
             .map_err(invalid),
+    }
+}
+
+/// 从质量 run 原始 JSON 提取 `page_config`（DTO 解析前；非质量工具忽略）。
+///
+/// - 缺省或 `null` 视为未提供；
+/// - 必须为 JSON 对象且不含保留键 `version`/`evaluation`（共享配置模型校验）；
+/// - 非法形状返回 422 `invalid_request`，不启动运行/不写页面存储。
+fn take_quality_page_config(tool: ToolKind, value: &mut Value) -> Result<Option<Value>, WebError> {
+    if tool != ToolKind::Quality {
+        return Ok(None);
+    }
+    let Some(object) = value.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = object.remove("page_config") else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::Object(_) => {
+            validate_page_config_value(&raw).map_err(page_config_error)?;
+            Ok(Some(raw))
+        }
+        _ => Err(WebError::new(
+            ErrorCode::InvalidRequest,
+            "page_config 必须是 JSON 对象",
+        )),
+    }
+}
+
+/// `page_config` 校验错误 → 422 `invalid_request`（保留共享模型/存储的中文消息）。
+fn page_config_error(error: QualityPageError) -> WebError {
+    match error {
+        QualityPageError::InvalidRequest(message) => {
+            WebError::new(ErrorCode::InvalidRequest, message)
+        }
+        other => {
+            eprintln!("{LOG_PREFIX} [错误] 校验质量评测页面配置失败：{other}");
+            WebError::new(ErrorCode::InvalidRequest, "质量评测页面配置无效")
+        }
     }
 }
 
@@ -301,7 +373,10 @@ fn output_roots(state: &AppState) -> Result<OutputRoots, WebError> {
 /// `ToolService::run` 错误 → HTTP 错误：队列不可用/入队等待超时 → 503；其余（规划/能力/
 /// 参数校验，消息为简体中文）→ 422 `invalid_request`。
 fn map_run_error(message: String) -> WebError {
-    if message.contains("队列引擎未启动")
+    if message.contains("已有质量评测正在运行") {
+        // 单活动质量运行守卫（质量页唯一写入者；并发 start 也只允许一个）。
+        WebError::new(ErrorCode::Conflict, message)
+    } else if message.contains("队列引擎未启动")
         || message.contains("等待队列任务创建超时")
         || message.contains("已提交工具命令")
         || message.contains("无法把工具命令加入队列")
@@ -498,10 +573,15 @@ pub async fn plan(
 pub async fn run(
     State(state): State<Arc<AppState>>,
     AxumPath(tool): AxumPath<String>,
-    JsonBody(value): JsonBody<Value>,
+    JsonBody(mut value): JsonBody<Value>,
 ) -> Response {
     let tool = match parse_tool(&tool) {
         Ok(tool) => tool,
+        Err(error) => return error.into_response(),
+    };
+    // 在 DTO 解析前提取质量页 `page_config`（不得污染 core QualityJob；plan 忽略）。
+    let page_config = match take_quality_page_config(tool, &mut value) {
+        Ok(config) => config,
         Err(error) => return error.into_response(),
     };
     let request = match parse_tool_request(tool, value) {
@@ -513,7 +593,7 @@ pub async fn run(
         validate_tool_request(&blocking_state, &request)?;
         blocking_state
             .tools
-            .run(tool, request)
+            .run_with_page_config(tool, request, page_config)
             .map_err(map_run_error)
     })
     .await;
@@ -535,6 +615,47 @@ pub async fn run_status(
     match state.tools.run_status(&run_id) {
         Some(status) => Json(status).into_response(),
         None => run_not_found(&run_id).into_response(),
+    }
+}
+
+/// `GET /api/v1/tools/runs/{run_id}/bitrate/files/{index}/points`：终态比特率运行
+/// 单文件采样点分页。
+///
+/// 查询参数 `offset`（缺省 0）与 `limit`（缺省 [`BITRATE_POINTS_PAGE_SIZE`]）必须为
+/// 非负整数；解析失败 → 422 `invalid_request`。路径 `index` 必须为非负整数（否则 422）。
+/// 读取与错误映射委托 `ToolService::bitrate_points_page`（404 `run_not_found`/越界
+/// `not_found`；409 `conflict`；422 `invalid_request`）。GET 走受保护层统一会话认证，
+/// 不要求 CSRF。
+pub async fn bitrate_points(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, index)): AxumPath<(String, String)>,
+    query: Result<Query<BitratePointsQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(_) => {
+            return WebError::new(
+                ErrorCode::InvalidRequest,
+                "查询参数无效：offset/limit 必须为非负整数",
+            )
+            .into_response();
+        }
+    };
+    let file_index = match index.parse::<usize>() {
+        Ok(index) => index,
+        Err(_) => {
+            return WebError::new(ErrorCode::InvalidRequest, format!("文件序号无效：{index}"))
+                .into_response();
+        }
+    };
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(BITRATE_POINTS_PAGE_SIZE);
+    match state
+        .tools
+        .bitrate_points_page(&run_id, file_index, offset, limit)
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => WebError::from(error).into_response(),
     }
 }
 

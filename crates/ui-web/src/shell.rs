@@ -184,7 +184,7 @@ impl WebApp {
     /// Apply the browser-local side effects of a session end (logout or 401).
     /// Every flag of the plan is applied; the service/queue are never stopped
     /// from the browser (the plan has no stop action).
-    fn apply_session_cleanup(&mut self, cleanup: SessionCleanup) {
+    fn apply_session_cleanup(&mut self, cleanup: SessionCleanup, ctx: &egui::Context) {
         if cleanup.close_sse {
             self.close_sse();
         }
@@ -200,6 +200,9 @@ impl WebApp {
         // stop polling/caches for tools; the server queue/tool runs are
         // not stopped by logging out of the browser session.
         crate::tools::on_session_end();
+        // 质量页本地持久化状态（配置/结果/待保存/错误，存 egui 临时数据）随会话清理；
+        // 服务端 QualityPage.json 保留，新会话重新 GET。
+        pages::tools::quality::reset_page_state(ctx);
         // drop cached monitor samples/error and reset the monitor page;
         // the server-side benchmark run is not stopped by logging out.
         crate::monitor::on_session_end();
@@ -1219,7 +1222,7 @@ impl eframe::App for WebApp {
             };
             self.logout_requested = false;
             let cleanup = session_cleanup(end);
-            self.apply_session_cleanup(cleanup);
+            self.apply_session_cleanup(cleanup, &ctx);
         } else if self.logout_requested && !auth.authenticated {
             self.logout_requested = false;
         }

@@ -5317,6 +5317,92 @@ fn wait_task_state(
 }
 
 #[test]
+fn runner_reports_exit_only_after_reader_threads_drain_output() {
+    let dir = TempDir::new("runner-reader-drain");
+    let script = dir.path().join("emit");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'time_base=1/1\\nextradata_hash=sha256:abc\\npts=0\\n'\nprintf 'stderr-line\\n' >&2\n",
+    )
+    .expect("写入输出脚本");
+    let mut perms = fs::metadata(&script).expect("脚本元数据").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).expect("设置脚本可执行");
+
+    // 读取线程延迟 500ms 启动：子进程会先退出，旧实现会立即报告退出并丢失输出。
+    let runner = StdRunner::with_reader_delay(Duration::from_millis(500));
+    let mut child = runner.spawn(SpawnSpec::new(&script)).expect("启动输出脚本");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(exit) => break exit,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "读取线程完成后 try_wait 应报告退出"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    assert!(exit.success, "脚本应成功退出");
+    let mut stdout = Vec::new();
+    while let Ok(event) = child.stdout_lines().try_recv() {
+        stdout.push(event.text().to_owned());
+    }
+    assert_eq!(
+        stdout,
+        ["time_base=1/1", "extradata_hash=sha256:abc", "pts=0"],
+        "try_wait 报告退出时 stdout 必须已全部送达"
+    );
+    let mut stderr = Vec::new();
+    while let Ok(event) = child.stderr_lines().try_recv() {
+        stderr.push(event.text().to_owned());
+    }
+    assert_eq!(
+        stderr,
+        ["stderr-line"],
+        "try_wait 报告退出时 stderr 必须已全部送达"
+    );
+}
+
+#[test]
+fn runner_retries_while_fake_executable_is_being_written() {
+    let dir = TempDir::new("runner-etxtbsy");
+    let script = dir.path().join("emit");
+    fs::write(&script, "#!/bin/sh\nprintf 'ok\\n'\n").expect("写入输出脚本");
+    let mut perms = fs::metadata(&script).expect("脚本元数据").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).expect("设置脚本可执行");
+
+    // 持有可写句柄：此时 exec 该脚本会返回 ETXTBSY；稍后释放，模拟并行测试 fork
+    // 时继承假夹具写入 fd。
+    let busy = fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("打开脚本写句柄");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(busy);
+    });
+
+    let runner = StdRunner::new();
+    let mut child = runner
+        .spawn(SpawnSpec::new(&script))
+        .expect("短暂 ETXTBSY 应在预算内重试成功");
+    release.join().expect("释放写句柄线程不应 panic");
+    let exit = child.wait().expect("等待输出脚本");
+    assert!(exit.success, "脚本应成功退出");
+    let lines: Vec<String> = child
+        .stdout_lines()
+        .try_recv()
+        .into_iter()
+        .map(|event| event.text().to_owned())
+        .collect();
+    assert_eq!(lines, ["ok"], "重试成功后应拿到脚本输出");
+}
+
+#[test]
 fn segment_engine_prepares_and_merges() {
     let dir = TempDir::new("segment-engine-basic");
     let data = DataPaths::from_root(dir.path());

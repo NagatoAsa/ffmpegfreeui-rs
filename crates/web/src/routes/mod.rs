@@ -11,7 +11,11 @@
 //!   `POST/DELETE /tasks/{id}/log`（日志订阅/退订）见 `task_log`；
 //! - `events`（`GET /events` SSE）与 `task_log`（`POST/DELETE /tasks/{id}/log`）；
 //! - `tools`（`GET /tools/capabilities`、`POST /tools/probe`、六工具
-//!   `POST /tools/{tool}/plan|run`、`GET/DELETE /tools/runs/{run_id}`）；
+//!   `POST /tools/{tool}/plan|run`、`GET/DELETE /tools/runs/{run_id}`、
+//!   `GET /tools/runs/{run_id}/bitrate/files/{index}/points`）；
+//! - `quality_page`（`GET /quality/page`、`PUT /quality/page/config`、
+//!   `POST /quality/page/clear`、`POST /quality/page/remove`：服务端 `<data>/QualityPage.json`
+//!   规范化视图/配置保存/清除记录/移除文件；写方法 CSRF+Origin 由受保护层统一强制）；
 //! - `monitor`（`GET /monitor`）、`benchmark`（`POST /benchmark/runs`、
 //!   `GET/DELETE /benchmark/runs/{id}`）与 `about`（`GET /about`）；
 //! - 在 [`public_api_routes`]（仅登录端点）或 [`protected_api_routes`]
@@ -41,6 +45,7 @@ pub mod health;
 pub mod media;
 pub mod monitor;
 pub mod presets;
+pub mod quality_page;
 pub mod queue;
 pub mod queue_files;
 pub mod queue_recovery;
@@ -134,6 +139,10 @@ pub fn protected_api_routes() -> Router<Arc<AppState>> {
             api_routes::TOOLS_RUN_ITEM,
             get(tools::run_status).delete(tools::cancel_run),
         )
+        .route(
+            api_routes::TOOLS_RUN_BITRATE_POINTS,
+            get(tools::bitrate_points),
+        )
         // ---- VMAF 逐模型检查（POST 启动/GET 快照/DELETE 取消） ----
         .route(
             api_routes::TOOLS_VMAF_MODEL_CHECK,
@@ -141,6 +150,14 @@ pub fn protected_api_routes() -> Router<Arc<AppState>> {
                 .post(tools::start_vmaf_model_check)
                 .delete(tools::cancel_vmaf_model_check),
         )
+        // ---- 质量评测页持久化（服务端唯一写入；GET/PUT 配置/POST 清除/移除） ----
+        .route(api_routes::QUALITY_PAGE, get(quality_page::get_page))
+        .route(
+            api_routes::QUALITY_PAGE_CONFIG,
+            put(quality_page::put_config),
+        )
+        .route(api_routes::QUALITY_PAGE_CLEAR, post(quality_page::clear))
+        .route(api_routes::QUALITY_PAGE_REMOVE, post(quality_page::remove))
         // ---- 监控、基准测试与关于 ----
         .route(api_routes::MONITOR, get(monitor::get_monitor))
         .route(api_routes::BENCHMARK_RUNS, post(benchmark::start))

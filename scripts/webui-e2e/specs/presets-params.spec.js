@@ -294,14 +294,27 @@ module.exports = {
     state = await ui.waitForState(
       (current) => {
         const currentPicker = current && current.file_picker;
-        return Boolean(currentPicker && currentPicker.selected.includes(path.join(inDir, 'clip.mp4')));
+        return Boolean(
+          currentPicker
+          && currentPicker.selected.length === 1
+          && currentPicker.selected.includes(path.join(inDir, 'clip.mp4')),
+        );
       },
       { message: 'first picker row was not selected' },
     );
-    const webmPoint = await ui.controlPoint(`file_picker.row.${await pickerRowIndex('clip.webm')}`);
+    // Selecting the first row switches the footer to the taller one-selected
+    // detail (path/size/extension), so the centered dialog grows and re-centers
+    // on the following frames, moving every row up. Read the row anchor only
+    // after it has settled (and hovered); a stale center can fall into the gap
+    // between rows after the recenter and be treated as a blank-body click,
+    // which clears the selection.
+    const webmPoint = await ui.settledControlPoint(`file_picker.row.${await pickerRowIndex('clip.webm')}`);
     await page.keyboard.down('Control');
-    await page.mouse.click(webmPoint.x, webmPoint.y);
-    await page.keyboard.up('Control');
+    try {
+      await page.mouse.click(webmPoint.x, webmPoint.y);
+    } finally {
+      await page.keyboard.up('Control');
+    }
     state = await ui.waitForState(
       (current) => {
         const currentPicker = current && current.file_picker;

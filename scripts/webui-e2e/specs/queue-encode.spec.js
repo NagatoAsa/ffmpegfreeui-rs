@@ -78,6 +78,11 @@ module.exports = {
     const downloadsDir = path.join(logsRoot, 'downloads');
     const inDir = path.join(mediaDir, 'in');
     const longInput = path.join(inDir, 'queue-long.mp4');
+    // Completed test encodes write their default output next to the input
+    // (`$MEDIA_DIR/in/clip_<timestamp>.mp4`). Remember the initial entries so
+    // the suite can remove only files it created and later suites still see the
+    // original shared media root (the shared picker renders at most 8 rows).
+    const initialInFiles = new Set(fs.readdirSync(inDir));
     const apiLog = [];
     const createdTaskIds = new Set();
     let settingsBaseline = null;
@@ -1217,7 +1222,7 @@ module.exports = {
       );
 
       step('view task parameters from the row context menu');
-      const rowPoint = await ui.controlPoint(`queue.rendered.${fastTask.id}`);
+      const rowPoint = await ui.settledControlPoint(`queue.rendered.${fastTask.id}`);
       await page.mouse.click(rowPoint.x, rowPoint.y, { button: 'right' });
       await ui.waitForControl('queue.view_params', { timeout: 5000 });
       await ui.clickControl('queue.view_params');
@@ -2109,6 +2114,13 @@ module.exports = {
         if (api2) await api2.logout();
       } catch (error) { /* best effort */ }
       try { fs.rmSync(longInput, { force: true }); } catch (error) { /* best effort */ }
+      try {
+        for (const entry of fs.readdirSync(inDir, { withFileTypes: true })) {
+          if (entry.isFile() && !initialInFiles.has(entry.name)) {
+            fs.rmSync(path.join(inDir, entry.name), { force: true });
+          }
+        }
+      } catch (error) { /* best effort */ }
     }
   },
 };

@@ -1332,6 +1332,54 @@ mod tests {
     }
 
     #[test]
+    fn shared_run_state_applies_streams_result_error_and_chart_series() {
+        let state = BitrateRunState::new();
+        state.begin(
+            &[
+                BitrateRequestFile {
+                    path: PathBuf::from("/videos/a.mkv"),
+                    selection: String::new(),
+                },
+                BitrateRequestFile {
+                    path: PathBuf::from("/videos/b.mkv"),
+                    selection: "v:0".to_owned(),
+                },
+            ],
+            BitratePrecision::PerSecond,
+            BitrateView::Both,
+        );
+        state.begin_file(0);
+        state.set_streams(0, "v:0, a:0".into(), "v:0, a:0".into(), 12.0);
+        let analysis = analysis(vec![(0.0, 100.0), (1.0, 200.0)]);
+        state.set_result(0, analysis.clone());
+        state.begin_file(1);
+        state.set_error(1, BitrateFileStatus::Failed, "读取失败");
+        state.finish(false);
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.finished && !snapshot.running && !snapshot.cancelled);
+        assert_eq!(snapshot.files.len(), 2);
+        let first = &snapshot.files[0];
+        assert_eq!(first.status, BitrateFileStatus::Done);
+        assert_eq!(first.selected, "v:0, a:0");
+        assert_eq!(first.available, "v:0, a:0");
+        assert_eq!(
+            first.duration, 60.0,
+            "set_result 以分析结果时长覆盖读取流时长"
+        );
+        assert_eq!(first.analysis.as_ref(), Some(&analysis));
+        assert_eq!(first.error, "");
+        assert_eq!(
+            chart_series(BitratePrecision::PerSecond, &analysis),
+            vec![(0.0, 100.0), (1.0, 200.0)]
+        );
+        let second = &snapshot.files[1];
+        assert_eq!(second.status, BitrateFileStatus::Failed);
+        assert_eq!(second.error, "读取失败");
+        assert!(second.analysis.is_none());
+    }
+
+    #[test]
     fn audio_only_requires_per_second() {
         assert!(validate_view(BitratePrecision::PerSecond, BitrateView::AudioOnly).is_ok());
         assert!(validate_view(BitratePrecision::PerFrame, BitrateView::AudioOnly).is_err());

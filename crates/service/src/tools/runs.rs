@@ -17,12 +17,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ffmpegfreeui_rs_core::probe::streams::StreamSelectorData;
-use ffmpegfreeui_rs_core::tools::bitrate::{BitrateAnalysis, BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::bitrate::{
+    BitrateAnalysis, BitratePoint, BitratePrecision, BitrateView,
+};
 use ffmpegfreeui_rs_core::tools::quality::{QualityMetric, QualityResult};
 
+use crate::api::error::{ApiError, ErrorCode};
 use crate::api::tools::{
-    ToolKind, ToolRunDto, ToolRunId, ToolRunProgressDto, ToolRunState as ApiToolRunState,
+    BITRATE_POINTS_PAGE_LIMIT_MAX, ToolBitrateAnalysisSummary, ToolBitrateFileDto,
+    ToolBitrateFileErrorKind, ToolBitratePointsPageDto, ToolBitrateResultDto, ToolKind, ToolRunDto,
+    ToolRunId, ToolRunProgressDto, ToolRunState as ApiToolRunState,
 };
+
+/// 每个工具保留的终态运行记录上限（active 记录不计入且永不淘汰）。
+pub const MAX_TERMINAL_RUNS_PER_TOOL: usize = 8;
 
 // ---------------------------------------------------------------------------
 // 运行状态与注册表
@@ -67,6 +75,11 @@ struct RunRecord {
     tool: ToolKind,
     state: ToolRunState,
     cancel: Arc<AtomicBool>,
+    /// 比特率逐文件结果（运行中累积；仅在终态随 DTO 返回）。
+    bitrate: Option<ToolBitrateResultDto>,
+    /// 比特率每文件完整采样点（与 `bitrate.files` 同序；`None` = 无结果或已清理）。
+    /// 不随终态 DTO 输出；分页访问器在注册表锁内拷贝请求页。
+    bitrate_points: Option<Vec<Option<Vec<BitratePoint>>>>,
     /// 同一工具只保留最新活动运行（桌面取消/测试用；历史运行仍可按 id 查询）。
     active: bool,
 }
@@ -80,7 +93,7 @@ pub(crate) struct RunRegistry {
 }
 
 /// 一次后台运行的句柄（运行线程用它更新状态并轮询取消）。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RunHandle {
     id: ToolRunId,
     registry: Arc<Mutex<RunRegistry>>,
@@ -110,8 +123,13 @@ impl RunRegistry {
 
     fn finish(&mut self, id: &str, state: ToolRunState) {
         let mut tool = None;
+        let mut finished_tool = None;
         if let Some(record) = self.find_mut(id) {
+            let was_running = record.state.is_running();
             record.state = state;
+            if was_running {
+                finished_tool = Some(record.tool);
+            }
             if record.active {
                 record.active = false;
                 tool = Some(record.tool);
@@ -121,6 +139,13 @@ impl RunRegistry {
             && self.active.get(&tool).is_some_and(|active| active == id)
         {
             self.active.remove(&tool);
+        }
+        if let Some(tool) = finished_tool {
+            if tool == ToolKind::Bitrate {
+                // 新比特率终态清空其他终态记录的点数（摘要保留）。
+                self.clear_other_bitrate_points(id);
+            }
+            self.evict_terminal_records(tool);
         }
     }
 
@@ -158,6 +183,127 @@ impl RunRegistry {
             .find(|record| record.id == id)
             .map(run_dto)
     }
+
+    /// 淘汰某工具最旧的终态记录，保持终态记录数 ≤ [`MAX_TERMINAL_RUNS_PER_TOOL`]。
+    /// active 记录永不淘汰。
+    fn evict_terminal_records(&mut self, tool: ToolKind) {
+        loop {
+            let terminal = self
+                .records
+                .iter()
+                .filter(|record| record.tool == tool && !record.state.is_running())
+                .count();
+            if terminal <= MAX_TERMINAL_RUNS_PER_TOOL {
+                break;
+            }
+            let Some(position) = self.records.iter().position(|record| {
+                record.tool == tool && !record.state.is_running() && !record.active
+            }) else {
+                break;
+            };
+            self.records.remove(position);
+        }
+    }
+
+    /// 新比特率运行进入终态时清空其他终态比特率记录的 points（摘要保留）。
+    fn clear_other_bitrate_points(&mut self, keep_id: &str) {
+        for record in &mut self.records {
+            if record.id != keep_id
+                && record.tool == ToolKind::Bitrate
+                && !record.state.is_running()
+                && let Some(points) = record.bitrate_points.as_mut()
+            {
+                points.fill(None);
+            }
+        }
+    }
+
+    /// 读取某终态比特率文件的分页采样点。
+    ///
+    /// 在锁内只拷贝请求页，不在持锁期间做 JSON 序列化/网络。
+    fn bitrate_points_page(
+        &self,
+        run_id: &str,
+        file_index: usize,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ToolBitratePointsPageDto, ApiError> {
+        if limit == 0 || limit > BITRATE_POINTS_PAGE_LIMIT_MAX {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("limit 必须在 1 到 {BITRATE_POINTS_PAGE_LIMIT_MAX} 之间"),
+            ));
+        }
+        let record = self
+            .records
+            .iter()
+            .find(|record| record.id == run_id)
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::RunNotFound, format!("运行记录不存在：{run_id}"))
+            })?;
+        if record.tool != ToolKind::Bitrate {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "不是比特率运行".to_owned(),
+            ));
+        }
+        if record.state.is_running() {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "运行尚未结束，无法读取比特率结果".to_owned(),
+            ));
+        }
+        let file = record
+            .bitrate
+            .as_ref()
+            .and_then(|bitrate| bitrate.files.get(file_index))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("比特率文件不存在：{file_index}"),
+                )
+            })?;
+        let Some(summary) = file.analysis.as_ref() else {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "该文件没有可用的比特率结果".to_owned(),
+            ));
+        };
+        let total = summary.point_count;
+        if offset > total {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("offset 超出范围：{offset}（总点数 {total}）"),
+            ));
+        }
+        if total == 0 {
+            return Ok(ToolBitratePointsPageDto {
+                offset,
+                limit,
+                total: 0,
+                points: Vec::new(),
+            });
+        }
+        let Some(points) = record
+            .bitrate_points
+            .as_ref()
+            .and_then(|slots| slots.get(file_index))
+            .and_then(|slot| slot.as_ref())
+        else {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "比特率结果已清理".to_owned(),
+            ));
+        };
+        let end = offset.saturating_add(limit).min(total);
+        let page = points.get(offset..end).unwrap_or_default().to_vec();
+        Ok(ToolBitratePointsPageDto {
+            offset,
+            limit,
+            total,
+            points: page,
+        })
+    }
 }
 
 /// 运行记录 → API DTO。
@@ -169,6 +315,7 @@ fn run_dto(record: &RunRecord) -> ToolRunDto {
         progress: ToolRunProgressDto::default(),
         outputs: Vec::new(),
         error: None,
+        bitrate: None,
     };
     match &record.state {
         ToolRunState::Running { percent, message } => {
@@ -193,6 +340,10 @@ fn run_dto(record: &RunRecord) -> ToolRunDto {
             dto.state = ApiToolRunState::Cancelled;
         }
     }
+    // 运行中只返回进度，不放大轮询体积；终态才附带逐文件结果。
+    if !record.state.is_running() {
+        dto.bitrate = record.bitrate.clone();
+    }
     dto
 }
 
@@ -203,12 +354,104 @@ impl RunHandle {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    /// 共享取消标志（可取消探测/读取线程轮询）。
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     /// 更新运行中状态（仅在仍为 `Running` 时生效）。
     pub fn set_running(&self, percent: Option<f64>, message: Option<String>) {
         if let Ok(mut registry) = self.registry.lock() {
             let id = self.id.clone();
             registry.update_running(&id, percent, message);
         }
+    }
+
+    fn with_record(&self, update: impl FnOnce(&mut RunRecord)) {
+        if let Ok(mut registry) = self.registry.lock() {
+            let id = self.id.clone();
+            if let Some(record) = registry.find_mut(&id) {
+                update(record);
+            }
+        }
+    }
+
+    /// 比特率运行开始：初始化逐文件结果槽（与桌面 sink 独立）。
+    pub fn bitrate_begin(&self, files: usize) {
+        self.with_record(|record| {
+            record.bitrate = Some(ToolBitrateResultDto {
+                files: (0..files)
+                    .map(|index| ToolBitrateFileDto {
+                        index,
+                        ..ToolBitrateFileDto::default()
+                    })
+                    .collect(),
+            });
+            record.bitrate_points = Some(vec![None; files]);
+        });
+    }
+
+    /// 记录某文件的流选择/可用流/时长。
+    pub fn bitrate_set_streams(
+        &self,
+        index: usize,
+        selected: String,
+        available: String,
+        duration: f64,
+    ) {
+        self.with_record(|record| {
+            if let Some(file) = record
+                .bitrate
+                .as_mut()
+                .and_then(|bitrate| bitrate.files.get_mut(index))
+            {
+                file.selected = selected;
+                file.available = available;
+                file.duration = duration;
+            }
+        });
+    }
+
+    /// 记录某文件的逐帧码率分析结果。
+    pub fn bitrate_set_result(&self, index: usize, analysis: BitrateAnalysis) {
+        let summary = ToolBitrateAnalysisSummary::from_analysis(&analysis);
+        let points = analysis.points;
+        self.with_record(|record| {
+            if let Some(file) = record
+                .bitrate
+                .as_mut()
+                .and_then(|bitrate| bitrate.files.get_mut(index))
+            {
+                file.analysis = Some(summary);
+                file.error = None;
+                file.error_kind = None;
+            }
+            if let Some(slot) = record
+                .bitrate_points
+                .as_mut()
+                .and_then(|slots| slots.get_mut(index))
+            {
+                *slot = Some(points);
+            }
+        });
+    }
+
+    /// 记录某文件的失败/停止状态（与桌面 sink 的 `BitrateErrorKind` 对应）。
+    pub fn bitrate_set_error(&self, index: usize, status: BitrateErrorKind, error: String) {
+        let kind = match status {
+            BitrateErrorKind::Failed => ToolBitrateFileErrorKind::Failed,
+            BitrateErrorKind::Stopped => ToolBitrateFileErrorKind::Stopped,
+        };
+        self.with_record(|record| {
+            if let Some(file) = record
+                .bitrate
+                .as_mut()
+                .and_then(|bitrate| bitrate.files.get_mut(index))
+            {
+                file.error = Some(error);
+                file.error_kind = Some(kind);
+            }
+        });
     }
 
     /// 正常完成。
@@ -263,9 +506,13 @@ pub(crate) fn start_run(
             message: None,
         },
         cancel: Arc::clone(&cancel),
+        bitrate: None,
+        bitrate_points: None,
         active: true,
     });
     guard.active.insert(tool, id.clone());
+    // 新运行创建时也执行淘汰（新记录为 active，不计入 terminal 上限）。
+    guard.evict_terminal_records(tool);
     drop(guard);
     let handle = RunHandle {
         id: id.clone(),
@@ -305,6 +552,25 @@ pub(crate) fn run_status(registry: &Arc<Mutex<RunRegistry>>, id: &str) -> Option
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.status(id)
+}
+
+/// 读取比特率运行某文件的采样点分页（锁内拷贝请求页，锁外由调用方序列化）。
+///
+/// 错误语义（`ApiError`，沿用既有错误码）：
+/// - 未知 run → 404 `run_not_found`；越界文件序号 → 404 `not_found`；
+/// - 非比特率运行 / 运行中 / 文件无分析 / points 已清理 → 409 `conflict`；
+/// - limit 非法（0 或 > [`BITRATE_POINTS_PAGE_LIMIT_MAX`]）/ offset > total → 422 `invalid_request`。
+pub(crate) fn bitrate_points_page(
+    registry: &Arc<Mutex<RunRegistry>>,
+    id: &str,
+    file_index: usize,
+    offset: usize,
+    limit: usize,
+) -> Result<ToolBitratePointsPageDto, ApiError> {
+    let guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.bitrate_points_page(id, file_index, offset, limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -919,5 +1185,354 @@ impl ToolProcess {
         self.control.terminate_process_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    use ffmpegfreeui_rs_core::tools::bitrate::BitratePoint;
+
+    use crate::api::error::ErrorCode;
+    use crate::api::tools::BITRATE_POINTS_PAGE_LIMIT_MAX;
+
+    fn test_analysis(points: usize) -> BitrateAnalysis {
+        BitrateAnalysis {
+            points: (0..points)
+                .map(|index| BitratePoint {
+                    time: index as f64,
+                    kbps: 100.0 + index as f64,
+                    kilobits: 100.0 + index as f64,
+                    duration: 1.0,
+                    video_frames: 1,
+                    audio_packets: 0,
+                    keyframes: 0,
+                })
+                .collect(),
+            avg_kbps: 100.0,
+            min_kbps: 50.0,
+            max_kbps: 150.0,
+            duration: points as f64,
+            has_video: true,
+            has_audio: false,
+        }
+    }
+
+    fn registry() -> Arc<Mutex<RunRegistry>> {
+        Arc::new(Mutex::new(RunRegistry::default()))
+    }
+
+    fn start_bitrate_run(registry: &Arc<Mutex<RunRegistry>>, files: usize) -> (RunHandle, String) {
+        let (handle, id) = start_run(registry, ToolKind::Bitrate);
+        handle.bitrate_begin(files);
+        (handle, id)
+    }
+
+    fn finish_bitrate_run(registry: &Arc<Mutex<RunRegistry>>, points: usize) -> String {
+        let (handle, id) = start_bitrate_run(registry, 1);
+        handle.bitrate_set_result(0, test_analysis(points));
+        handle.complete(Vec::new());
+        id
+    }
+
+    fn finish_extract_run(registry: &Arc<Mutex<RunRegistry>>) -> String {
+        let (handle, id) = start_run(registry, ToolKind::Extract);
+        handle.complete(Vec::new());
+        id
+    }
+
+    fn finish_quality_run(registry: &Arc<Mutex<RunRegistry>>) -> String {
+        let (handle, id) = start_run(registry, ToolKind::Quality);
+        handle.complete(Vec::new());
+        id
+    }
+
+    fn page_error(
+        registry: &Arc<Mutex<RunRegistry>>,
+        id: &str,
+        index: usize,
+        offset: usize,
+        limit: usize,
+    ) -> ApiError {
+        bitrate_points_page(registry, id, index, offset, limit).expect_err("应返回明确错误")
+    }
+
+    #[test]
+    fn summary_and_points_are_stored_separately_and_page_accessor_validates() {
+        let registry = registry();
+        let (handle, id) = start_bitrate_run(&registry, 1);
+        handle.bitrate_set_streams(0, "v:0, a:0".to_owned(), "v:0, a:0".to_owned(), 3.0);
+        handle.bitrate_set_result(0, test_analysis(5));
+        // 运行中省略 bitrate；points 仅终态可读。
+        let running = run_status(&registry, &id).expect("运行中状态");
+        assert!(
+            running.bitrate.is_none(),
+            "运行中应省略 bitrate：{running:?}"
+        );
+        let error = page_error(&registry, &id, 0, 0, 8_192);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("运行尚未结束"), "{}", error.message);
+
+        handle.complete(Vec::new());
+        let done = run_status(&registry, &id).expect("终态状态");
+        let bitrate = done.bitrate.as_ref().expect("终态 bitrate");
+        let file = &bitrate.files[0];
+        let summary = file.analysis.as_ref().expect("摘要");
+        assert_eq!(summary.point_count, 5);
+        assert_eq!(summary.avg_kbps, 100.0);
+        assert_eq!(summary.min_kbps, 50.0);
+        assert_eq!(summary.max_kbps, 150.0);
+        assert_eq!(summary.duration, 5.0);
+        assert!(summary.has_video);
+        assert!(!summary.has_audio);
+        let value = serde_json::to_value(&done).expect("序列化终态");
+        assert!(
+            value["bitrate"]["files"][0]["analysis"]
+                .get("points")
+                .is_none(),
+            "终态 DTO 不得含 points：{value}"
+        );
+        assert_eq!(value["bitrate"]["files"][0]["analysis"]["point_count"], 5);
+
+        let page = bitrate_points_page(&registry, &id, 0, 0, 2).expect("第一页");
+        assert_eq!((page.offset, page.limit, page.total), (0, 2, 5));
+        assert_eq!(page.points.len(), 2);
+        assert_eq!(page.points[0].time, 0.0);
+        assert_eq!(page.points[1].time, 1.0);
+        let page = bitrate_points_page(&registry, &id, 0, 4, 10).expect("末页");
+        assert_eq!(page.points.len(), 1);
+        assert_eq!(page.points[0].time, 4.0);
+        let page = bitrate_points_page(&registry, &id, 0, 5, 10).expect("offset==total 空页");
+        assert_eq!(page.total, 5);
+        assert!(page.points.is_empty());
+        let error = page_error(&registry, &id, 0, 6, 10);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        let error = page_error(&registry, &id, 0, 0, 0);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        let error = page_error(&registry, &id, 0, 0, BITRATE_POINTS_PAGE_LIMIT_MAX + 1);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        let error = page_error(&registry, &id, 1, 0, 10);
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = page_error(&registry, "missing-run", 0, 0, 10);
+        assert_eq!(error.code, ErrorCode::RunNotFound);
+
+        let extract = finish_extract_run(&registry);
+        let error = page_error(&registry, &extract, 0, 0, 10);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("不是比特率运行"),
+            "{}",
+            error.message
+        );
+
+        let (handle, id) = start_bitrate_run(&registry, 1);
+        handle.complete(Vec::new());
+        let error = page_error(&registry, &id, 0, 0, 10);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("该文件没有可用的比特率结果"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn new_bitrate_terminal_clears_other_terminal_points_but_keeps_summaries() {
+        let registry = registry();
+        let old = finish_bitrate_run(&registry, 4);
+        let extract = finish_extract_run(&registry);
+        let quality = finish_quality_run(&registry);
+        let (active, active_id) = start_bitrate_run(&registry, 1);
+        active.bitrate_set_result(0, test_analysis(2));
+        // 新运行 active 期间，旧 terminal 的 points 仍可读。
+        let page = bitrate_points_page(&registry, &old, 0, 0, 10).expect("active 时旧点仍可读");
+        assert_eq!(page.total, 4);
+
+        active.complete(Vec::new());
+        let old_dto = run_status(&registry, &old).expect("旧记录仍在");
+        let old_summary = old_dto.bitrate.as_ref().unwrap().files[0]
+            .analysis
+            .as_ref()
+            .expect("旧摘要保留");
+        assert_eq!(
+            old_summary.point_count, 4,
+            "清理 points 后 point_count 仍保留"
+        );
+        let error = page_error(&registry, &old, 0, 0, 10);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("比特率结果已清理"),
+            "{}",
+            error.message
+        );
+        let page = bitrate_points_page(&registry, &active_id, 0, 0, 10).expect("当前终态点数");
+        assert_eq!(page.total, 2);
+        // 其他工具记录不受 bitrate points 清理影响。
+        assert!(run_status(&registry, &extract).is_some());
+        assert!(run_status(&registry, &quality).is_some());
+        // 其他工具终态淘汰也不影响 bitrate 记录点数。
+        for _ in 0..(MAX_TERMINAL_RUNS_PER_TOOL + 2) {
+            let _ = finish_extract_run(&registry);
+            let _ = finish_quality_run(&registry);
+        }
+        assert!(run_status(&registry, &active_id).is_some());
+        let page = bitrate_points_page(&registry, &active_id, 0, 0, 10).expect("其他工具不影响点");
+        assert_eq!(page.total, 2);
+    }
+
+    #[test]
+    fn terminal_records_are_capped_per_tool_and_active_records_are_never_evicted() {
+        let registry = registry();
+        let ids: Vec<String> = (0..=MAX_TERMINAL_RUNS_PER_TOOL)
+            .map(|_| finish_extract_run(&registry))
+            .collect();
+        assert!(
+            run_status(&registry, &ids[0]).is_none(),
+            "超过上限后最旧的 terminal 记录应被淘汰"
+        );
+        for id in &ids[1..] {
+            assert!(run_status(&registry, id).is_some(), "其余记录应保留：{id}");
+        }
+        assert_eq!(ids.len(), MAX_TERMINAL_RUNS_PER_TOOL + 1);
+
+        // active 记录永不淘汰（直接构造注册表以覆盖“存在超限 terminal 且同工具仍有 active”场景）。
+        let mut guard = RunRegistry::default();
+        for index in 0..MAX_TERMINAL_RUNS_PER_TOOL {
+            guard.records.push(RunRecord {
+                id: format!("extract-old-{index}"),
+                tool: ToolKind::Extract,
+                state: ToolRunState::Completed {
+                    outputs: Vec::new(),
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+                bitrate: None,
+                bitrate_points: None,
+                active: false,
+            });
+        }
+        guard.records.push(RunRecord {
+            id: "extract-active".to_owned(),
+            tool: ToolKind::Extract,
+            state: ToolRunState::Running {
+                percent: Some(0.0),
+                message: None,
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+            bitrate: None,
+            bitrate_points: None,
+            active: true,
+        });
+        guard.records.push(RunRecord {
+            id: "extract-new".to_owned(),
+            tool: ToolKind::Extract,
+            state: ToolRunState::Completed {
+                outputs: Vec::new(),
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+            bitrate: None,
+            bitrate_points: None,
+            active: false,
+        });
+        guard.evict_terminal_records(ToolKind::Extract);
+        assert!(
+            guard
+                .records
+                .iter()
+                .any(|record| record.id == "extract-active"),
+            "active 记录不得被淘汰"
+        );
+        assert!(
+            guard
+                .records
+                .iter()
+                .all(|record| record.id != "extract-old-0"),
+            "应淘汰最旧 terminal 记录"
+        );
+        let terminal = guard
+            .records
+            .iter()
+            .filter(|record| record.tool == ToolKind::Extract && !record.state.is_running())
+            .count();
+        assert_eq!(terminal, MAX_TERMINAL_RUNS_PER_TOOL);
+    }
+
+    #[test]
+    fn bitrate_terminal_records_are_capped_and_evicted_ids_are_not_found() {
+        let registry = registry();
+        let ids: Vec<String> = (0..=MAX_TERMINAL_RUNS_PER_TOOL)
+            .map(|_| finish_bitrate_run(&registry, 1))
+            .collect();
+        assert!(run_status(&registry, &ids[0]).is_none());
+        let error = page_error(&registry, &ids[0], 0, 0, 10);
+        assert_eq!(error.code, ErrorCode::RunNotFound);
+        for id in &ids[1..] {
+            assert!(run_status(&registry, id).is_some());
+        }
+        // 最新终态带点；旧终态摘要仍在但 points 被清理。
+        let newest =
+            bitrate_points_page(&registry, ids.last().unwrap(), 0, 0, 10).expect("最新终态点数");
+        assert_eq!(newest.total, 1);
+        let previous = bitrate_points_page(&registry, &ids[ids.len() - 2], 0, 0, 10)
+            .expect_err("旧终态点数已清理");
+        assert_eq!(previous.code, ErrorCode::Conflict);
+        assert!(previous.message.contains("比特率结果已清理"));
+    }
+
+    #[test]
+    fn points_pages_and_status_queries_are_safe_under_concurrent_starts() {
+        let registry = registry();
+        let (handle, id) = start_bitrate_run(&registry, 1);
+        handle.bitrate_set_result(0, test_analysis(200));
+        handle.complete(Vec::new());
+        let barrier = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..3 {
+            let registry = Arc::clone(&registry);
+            let id = id.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    let _ = run_status(&registry, &id);
+                    match bitrate_points_page(&registry, &id, 0, 0, 64) {
+                        Ok(page) => assert_eq!(page.points.len(), 64.min(page.total)),
+                        Err(error) => assert!(
+                            matches!(error.code, ErrorCode::Conflict | ErrorCode::RunNotFound),
+                            "并发读取不应出现其他错误：{error:?}"
+                        ),
+                    }
+                }
+            }));
+        }
+        {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..20 {
+                    let _ = finish_extract_run(&registry);
+                    let _ = finish_quality_run(&registry);
+                    let (handle, _id) = start_run(&registry, ToolKind::Bitrate);
+                    handle.bitrate_begin(1);
+                    handle.bitrate_set_result(0, test_analysis(10));
+                    handle.complete(Vec::new());
+                }
+            }));
+        }
+        {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..20 {
+                    let _ = finish_bitrate_run(&registry, 1);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("并发线程不应 panic");
+        }
     }
 }

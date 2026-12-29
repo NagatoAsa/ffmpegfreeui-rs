@@ -592,17 +592,7 @@ fn terminate_and_cleanup(child: &mut ChildHandle, pid: u32) {
 /// 写入 fd；在超时预算内重试即可，不改变组件不可用/超时的既有语义。
 fn spawn_is_transiently_busy(error: &ProcessError) -> bool {
     match error {
-        ProcessError::Spawn { source, .. } => {
-            #[cfg(unix)]
-            {
-                source.raw_os_error() == Some(libc::ETXTBSY)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = source;
-                false
-            }
-        }
+        ProcessError::Spawn { source, .. } => crate::command::spawn_is_transiently_busy(source),
         _ => false,
     }
 }

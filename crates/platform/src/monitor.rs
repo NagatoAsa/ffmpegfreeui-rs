@@ -696,6 +696,9 @@ pub struct ProcStatus {
     pub vm_size_bytes: u64,
     /// 线程数。
     pub threads: u64,
+    /// VmHWM / 峰值常驻内存（字节；字段缺失时为 `None`，Windows 为
+    /// `GetProcessMemoryInfo` 的 `PeakWorkingSetSize`）。
+    pub peak_rss_bytes: Option<u64>,
 }
 
 /// 进程性能快照（队列任务日志/性能监控窗口使用）。
@@ -766,6 +769,7 @@ pub fn parse_proc_status(text: &str) -> ProcStatus {
         match key.trim() {
             "VmRSS" => status.rss_bytes = bytes,
             "VmSize" => status.vm_size_bytes = bytes,
+            "VmHWM" => status.peak_rss_bytes = Some(bytes),
             "Threads" => status.threads = number,
             _ => {}
         }
@@ -2042,7 +2046,7 @@ fn read_proc_stat() -> CpuTimes {
     }
 }
 
-fn read_meminfo() -> MemSnapshot {
+pub(crate) fn read_meminfo() -> MemSnapshot {
     #[cfg(windows)]
     {
         windows_impl::mem_snapshot()
@@ -2068,7 +2072,7 @@ fn read_proc_pid_stat(pid: u32) -> Option<ProcPidStat> {
     }
 }
 
-fn read_proc_status(pid: u32) -> Option<ProcStatus> {
+pub(crate) fn read_proc_status(pid: u32) -> Option<ProcStatus> {
     #[cfg(windows)]
     {
         windows_impl::process_status(pid)
@@ -2437,6 +2441,25 @@ SReclaimable: 100 kB
         let mem = parse_meminfo(text);
         assert_eq!(mem.total_bytes, 1000 * 1024);
         assert_eq!(mem.available_bytes, (200 + 50 + 250 + 100) * 1024);
+    }
+
+    #[test]
+    fn proc_status_parses_vm_hwm_and_missing_field_is_none() {
+        let status = parse_proc_status("VmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n");
+        assert_eq!(status.peak_rss_bytes, Some(2048 * 1024));
+        assert_eq!(status.rss_bytes, 1024 * 1024);
+        // 字段缺失时不把 0 当作已知峰值。
+        assert_eq!(parse_proc_status("VmRSS:\t100 kB\n").peak_rss_bytes, None);
+        // 畸形行跳过，不 panic 也不产生伪值。
+        assert_eq!(
+            parse_proc_status("VmHWM: not-a-number kB\n").peak_rss_bytes,
+            None
+        );
+        // 极大值按 saturating_mul 饱和，不溢出。
+        assert_eq!(
+            parse_proc_status("VmHWM: 18446744073709551615 kB\n").peak_rss_bytes,
+            Some(u64::MAX)
+        );
     }
 
     #[test]

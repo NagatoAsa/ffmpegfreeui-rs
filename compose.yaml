@@ -9,7 +9,7 @@ name: ffmpegfreeui-rs
 
 services:
   web:
-    image: ghcr.io/nagatoasa/ffmpegfreeui-rs:0.11.2
+    image: ghcr.io/nagatoasa/ffmpegfreeui-rs:0.11.3
     # 先运行 `id -u`、`id -g` 获取宿主 UID/GID。
     # 默认非 root：不是 1000 就把 user 改成 "<uid>:<gid>"。
     # 显式 root 启动见 environment 内的 PUID/PGID 注释（同时把 user 改成 "0:0"）。

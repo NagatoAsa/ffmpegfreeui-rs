@@ -14,6 +14,8 @@
 //!   检查/媒体流探测；能力与 VMAF 委托共享 `FfmpegService`）。
 //! - `media`：媒体根校验/数据目录保护/路径解析与目录列举（`MediaRoots`；`FsEntryDto` 在此
 //!   re-export，供 `web` 直接 `use service::media::FsEntryDto`）。
+//! - `quality_page`：质量评测页持久化存储（`QualityPageStore`：`<data>/QualityPage.json` v4
+//!   唯一写入者、页面 sink、最近/活动 run id；Web 质量页 API/运行持久化共用）。
 //! - `presets`：预设服务（`PresetService`：列表/读写/导入导出/复制改名删除/排序）、参数预览
 //!   （`preview_from_preset`：总览/命令行高亮/警告，只调用 core）与裁剪预览
 //!   （`ClipPreviewer`/`parse_preview_timestamp`）；
@@ -35,6 +37,7 @@ pub mod media;
 pub mod monitor;
 pub mod preset_schema;
 pub mod presets;
+pub mod quality_page;
 pub mod queue;
 pub mod runtime;
 pub mod settings;

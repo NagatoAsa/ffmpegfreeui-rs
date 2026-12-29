@@ -44,13 +44,18 @@ use crate::probe::{MediaInfo, StreamInfo};
 use super::{ToolCommand, ToolError, ToolProgram, file_stem, path_arg};
 
 /// 默认 VMAF 模型（libvmaf 内置版本）。
+pub mod budget;
 pub mod engine;
+pub mod page;
 pub mod stats;
 pub mod timeline;
 
+pub use budget::{
+    QualityBudget, QualityBudgetEnv, QualityBudgetPair, budget, is_high_bit_depth_pix_fmt,
+};
 pub use engine::{
-    BranchInputParams, GraphFileMode, SharedBranchSpec, SharedInputRoute, SharedWindowPlan,
-    SharedWindowSpec, branch_input_frames, build_shared_window, parse_branch_log,
+    BranchInputParams, GraphFileMode, SharedBranchSpec, SharedInputRoute, SharedWindowPair,
+    SharedWindowPlan, SharedWindowSpec, branch_input_frames, build_shared_window, parse_branch_log,
     parse_vmaf_json_prefix, select_filter,
 };
 pub use stats::{

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! tools-host model tests (native, no wasm):
 //!
 //! - core tool parameters map to the `/tools/{tool}/run` DTO bodies for all six
@@ -6,8 +8,11 @@
 //!   (`run_kind_maps_to_task_or_run_state`);
 //! - extract progress/completed/failed/cancelled map to `ExtractRunState`
 //!   actions (`extract_run_progress_completed_failed_cancelled`);
-//! - bitrate progress/completed/failed map to `BitrateRunState` without
-//!   fabricating analysis values (`bitrate_run_results_map_to_ui`);
+//! - bitrate terminal numeric results map to `BitrateRunState`; a completed
+//!   run without results is an explicit protocol error (no unavailable
+//!   fallback): `bitrate_missing_result_is_explicit_error`,
+//!   `bitrate_terminal_numeric_results_feed_chart_state`,
+//!   `bitrate_cancelled_terminal_applies_stopped_file`;
 //! - quality request metrics, SSE notice summaries and failures map to
 //!   `QualityRunState` (`quality_run_metrics_and_errors_map`);
 //! - cancelling sends `DELETE /tools/runs/{id}` and marks the UI cancelled
@@ -29,9 +34,11 @@ use std::path::PathBuf;
 
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::probe::streams::StreamKind;
-use ffmpegfreeui_rs_core::tools::ToolCommand;
 use ffmpegfreeui_rs_core::tools::ToolProgram;
-use ffmpegfreeui_rs_core::tools::bitrate::{BitratePrecision, BitrateView};
+use ffmpegfreeui_rs_core::tools::bitrate::{
+    BitrateAnalysis, BitratePoint, BitratePrecision, BitrateView, MAX_POINTS_PER_FILE,
+    MAX_POINTS_PER_RUN,
+};
 use ffmpegfreeui_rs_core::tools::extract::{ExtractTarget, build_extract_command};
 use ffmpegfreeui_rs_core::tools::mux::{MuxDefaults, MuxInput, MuxStreamRef};
 use ffmpegfreeui_rs_core::tools::quality::{
@@ -40,6 +47,7 @@ use ffmpegfreeui_rs_core::tools::quality::{
 use ffmpegfreeui_rs_core::tools::whisper::{
     WhisperFormat, WhisperGpu, WhisperLanguage, WhisperOptions,
 };
+use ffmpegfreeui_rs_core::tools::{ToolCommand, ToolError};
 use ffmpegfreeui_rs_ui::pages::preset_panel::stream_selector::{
     StreamProbeSnapshot, StreamProbeState,
 };
@@ -47,20 +55,34 @@ use ffmpegfreeui_rs_ui::pages::tools::bitrate::{
     BitrateFileStatus, BitrateRequestFile, BitrateRunState,
 };
 use ffmpegfreeui_rs_ui::pages::tools::quality::{
-    QualityCellState, QualityRunState, VmafModelCheckSnapshot, VmafModelCheckState, metric_index,
+    QualityCellState, QualityPageConfig, QualityRunSnapshot, QualityRunState,
+    VmafModelCheckSnapshot, VmafModelCheckState, metric_index,
 };
 use ffmpegfreeui_rs_ui::state::{AppState, FFMPEG_NO_BINARY_MESSAGE};
 use ffmpegfreeui_rs_ui_web::core::tools::{
-    BITRATE_RESULTS_UNAVAILABLE_MESSAGE, CancelOutcome, ExtractAction, ExtractTracker, PlanGate,
-    ProbeCache, ProbeLookup, QualityAction, QualityCellPlan, QualityTracker, RunStart, RunState,
-    ToolKind, ToolsCapabilitiesState, VMAF_CHECK_POLL_INTERVAL_MS, VMAF_MODEL_CHECK_PATH,
-    VmafModelCheckEnvelope, api_error_message, bitrate_body, cancel_run_request,
-    cancel_vmaf_model_check_request, capabilities_request, concat_body, extract_body,
-    extract_request_from_commands, is_queue_tool, map_cancel_response, mux_body,
-    parse_capabilities, parse_plan, parse_probe_response, parse_quality_notice,
+    BITRATE_POINTS_PAGE_LIMIT_MAX, BITRATE_POINTS_PAGE_SIZE, BITRATE_RESULT_FETCH_ERROR_PREFIX,
+    BITRATE_RESULT_MISSING_ERROR, BITRATE_SESSION_END_MESSAGE, BitrateAction,
+    BitrateAnalysisSummary, BitrateFileErrorKind, BitratePointsPage, BitrateResultAssembler,
+    BitrateRetrievalOutcome, CancelOutcome, ExtractAction, ExtractTracker, ParsedToolRunStatus,
+    PlanGate, ProbeCache, ProbeLookup, QUALITY_PAGE_BLOCKED_MESSAGE, QUALITY_PAGE_CLEAR_PATH,
+    QUALITY_PAGE_CONFIG_PATH, QUALITY_PAGE_LOAD_FAILED_MESSAGE, QUALITY_PAGE_PATH,
+    QUALITY_PAGE_REMOVE_PATH, QUALITY_PAGE_SAVE_FAILED_MESSAGE, QualityAction, QualityCellPlan,
+    QualityConfigSaveKind, QualityConfigSaver, QualityPageBlockedInfo, QualityPageView,
+    QualityTerminalReadback, QualityTracker, RUN_NOT_FOUND_MESSAGE, RunStart, RunState, ToolKind,
+    ToolRunStatus, ToolsCapabilitiesState, VMAF_CHECK_POLL_INTERVAL_MS, VMAF_MODEL_CHECK_PATH,
+    VmafModelCheckEnvelope, abort_bitrate_tracking, api_error_message, apply_quality_page_view,
+    bitrate_body, bitrate_fetch_allowed, bitrate_points_request, bitrate_run_budget_error,
+    cancel_run_request, cancel_vmaf_model_check_request, capabilities_request, concat_body,
+    decide_terminal_readback, extract_body, extract_request_from_commands, is_queue_tool,
+    map_cancel_response, mux_body, parse_bitrate_points_page, parse_capabilities, parse_plan,
+    parse_probe_response, parse_quality_notice, parse_quality_page_view,
     parse_quality_result_notice, parse_run_response, parse_run_status, parse_version_numbers,
     parse_vmaf_model_check_envelope, plan_gate, plan_request, probe_request, quality_body,
-    quality_cell_plans, run_request, run_status_request, start_vmaf_model_check_request,
+    quality_cell_plans, quality_config_save_kind, quality_conflict_reason,
+    quality_page_active_run_id, quality_page_clear_request, quality_page_config_request,
+    quality_page_config_request_value, quality_page_get_request, quality_page_http_error,
+    quality_page_remove_request, quality_page_transport_error, quality_readback_allowed,
+    remove_candidates_from_config, run_request, run_status_request, start_vmaf_model_check_request,
     stream_selector_data, vmaf_model_check_request, whisper_body,
 };
 use serde_json::Value;
@@ -91,6 +113,59 @@ fn request_file(path: &str, selection: &str) -> BitrateRequestFile {
     BitrateRequestFile {
         path: PathBuf::from(path),
         selection: selection.to_owned(),
+    }
+}
+
+fn bitrate_summary(point_count: usize) -> BitrateAnalysisSummary {
+    BitrateAnalysisSummary {
+        avg_kbps: 1500.0,
+        min_kbps: 1200.0,
+        max_kbps: 1800.0,
+        duration: 2.0,
+        has_video: true,
+        has_audio: true,
+        point_count,
+    }
+}
+
+fn point(time: f64) -> BitratePoint {
+    BitratePoint {
+        time,
+        kbps: 1500.0,
+        kilobits: 1500.0,
+        duration: 1.0,
+        video_frames: 25,
+        audio_packets: 40,
+        keyframes: 1,
+    }
+}
+
+fn assemble_without_points(status: &ParsedToolRunStatus) -> ToolRunStatus {
+    status.assemble_bitrate_results(BitrateRetrievalOutcome::default())
+}
+
+fn apply_bitrate_actions(state: &BitrateRunState, actions: Vec<BitrateAction>) {
+    for action in actions {
+        match action {
+            BitrateAction::BeginFile(index) => state.begin_file(index),
+            BitrateAction::SetStreams {
+                index,
+                selected,
+                available,
+                duration,
+            } => state.set_streams(index, selected, available, duration),
+            BitrateAction::SetResult { index, analysis } => state.set_result(index, analysis),
+            BitrateAction::SetError { index, kind, error } => state.set_error(
+                index,
+                match kind {
+                    BitrateFileErrorKind::Failed => BitrateFileStatus::Failed,
+                    BitrateFileErrorKind::Stopped => BitrateFileStatus::Stopped,
+                },
+                error,
+            ),
+            BitrateAction::FailAll(message) => state.fail_all(&message),
+            BitrateAction::Finish { cancelled } => state.finish(cancelled),
+        }
     }
 }
 
@@ -237,7 +312,7 @@ fn tool_request_dto_maps_core_fields() {
     assert_eq!(extract["targets"][1]["type_index"], json!(0));
 
     // quality: reference/candidates/metrics/model/subsample/pool/start/duration/threads/cuda
-    let quality = quality_body(&quality_job());
+    let quality = quality_body(&quality_job(), false, None);
     assert_eq!(quality["reference"], json!("/media/ref.mp4"));
     assert!(quality["reference_media"].is_object());
     assert_eq!(quality["candidates"][0]["path"], json!("/media/cand.mp4"));
@@ -258,12 +333,14 @@ fn tool_request_dto_maps_core_fields() {
     );
     assert_eq!(quality["trim"], json!(false));
     assert_eq!(quality["outliers"], json!(false));
+    assert_eq!(quality["preserve_existing"], json!(false));
+    assert!(quality.get("page_config").is_none());
     assert!(quality.get("head").is_none());
     assert!(quality.get("tail").is_none());
     // 关闭抽样时请求 `sampling=false`，阈值保留原值由服务端忽略。
     let mut full_job = quality_job();
     full_job.sampling = ffmpegfreeui_rs_core::tools::quality::QualitySampling::full();
-    let full_quality = quality_body(&full_job);
+    let full_quality = quality_body(&full_job, false, None);
     assert_eq!(full_quality["sampling"], json!(false));
     // 掐头去尾/去极值/种子透传。
     let mut trim_job = quality_job();
@@ -274,7 +351,7 @@ fn tool_request_dto_maps_core_fields() {
         outliers: true,
     };
     trim_job.seed = Some(42);
-    let trim_quality = quality_body(&trim_job);
+    let trim_quality = quality_body(&trim_job, false, None);
     assert_eq!(trim_quality["trim"], json!(true));
     assert_eq!(trim_quality["outliers"], json!(true));
     assert_eq!(trim_quality["head"], json!(1.25));
@@ -286,13 +363,13 @@ fn tool_request_dto_maps_core_fields() {
     local_job.model = Some(VmafModel::file("/models/custom.json"));
     local_job.duration = None;
     local_job.threads = None;
-    let local_quality = quality_body(&local_job);
+    let local_quality = quality_body(&local_job, false, None);
     assert_eq!(local_quality["model"], json!("/models/custom.json"));
     assert!(local_quality.get("duration").is_none());
     assert!(local_quality.get("threads").is_none());
     let mut auto_job = quality_job();
     auto_job.model = None;
-    assert!(quality_body(&auto_job).get("model").is_none());
+    assert!(quality_body(&auto_job, false, None).get("model").is_none());
 
     // bitrate: files/selection/precision/view
     let bitrate = bitrate_body(
@@ -557,7 +634,7 @@ fn extract_run_progress_completed_failed_cancelled() {
 }
 
 #[test]
-fn bitrate_run_results_map_to_ui() {
+fn bitrate_missing_result_is_explicit_error() {
     let running = |message: &str| {
         parse_run_status(
             &json!({
@@ -569,6 +646,7 @@ fn bitrate_run_results_map_to_ui() {
             .to_string(),
         )
         .expect("运行中状态")
+        .assemble_bitrate_results(BitrateRetrievalOutcome::default())
     };
     let files = [
         request_file("/media/a.mkv", ""),
@@ -576,8 +654,7 @@ fn bitrate_run_results_map_to_ui() {
     ];
     let file_names = vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()];
 
-    // Progress messages name the current file; completion maps every file to
-    // "no numeric results available" (frozen DTO) rather than fabricating data.
+    // Progress messages name the current file.
     let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
     tracker.begin(&file_names);
     assert!(
@@ -590,31 +667,37 @@ fn bitrate_run_results_map_to_ui() {
         vec![ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::BeginFile(1)]
     );
     assert!(tracker.on_status(&running("/media/b.mkv")).is_empty());
-    let actions = tracker.on_status(
-        &parse_run_status(r#"{"id":"bitrate-1","tool":"bitrate","state":"completed"}"#)
-            .expect("completed"),
-    );
-    assert_eq!(actions.len(), 3, "{actions:?}");
-    for (index, action) in actions.iter().take(2).enumerate() {
-        match action {
-            ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::MarkUnavailable {
-                index: marked,
-                message,
-            } => {
-                assert_eq!(*marked, index);
-                assert_eq!(message, BITRATE_RESULTS_UNAVAILABLE_MESSAGE);
-            }
-            other => panic!("应标记无逐文件结果：{other:?}"),
-        }
-    }
+    // A completed run whose terminal DTO has no per-file `bitrate` result is
+    // an explicit protocol error; no unavailable marker / old-server fallback.
+    let missing_completed =
+        parse_run_status(r#"{"id":"bitrate-1","tool":"bitrate","state":"completed"}"#)
+            .expect("缺 bitrate 的响应仍可解析为 DTO（但视为协议错误）");
+    assert!(missing_completed.bitrate.is_none());
+    let actions = tracker.on_status(&assemble_without_points(&missing_completed));
     assert_eq!(
-        actions[2],
-        ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::Finish { cancelled: false }
+        actions,
+        vec![BitrateAction::FailAll(
+            BITRATE_RESULT_MISSING_ERROR.to_owned()
+        )],
+        "完成但缺少逐文件结果必须报明确错误"
     );
     assert!(tracker.is_terminal());
-    assert!(!BITRATE_RESULTS_UNAVAILABLE_MESSAGE.is_empty());
-    assert!(BITRATE_RESULTS_UNAVAILABLE_MESSAGE.contains("未获取到逐文件"));
-    assert!(!BITRATE_RESULTS_UNAVAILABLE_MESSAGE.contains("Web"));
+    assert!(!tracker.is_cancelled());
+    assert!(!BITRATE_RESULT_MISSING_ERROR.contains("未获取到"));
+    assert!(!BITRATE_RESULT_MISSING_ERROR.contains("Web"));
+    let mut empty_tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    empty_tracker.begin(&file_names);
+    let empty_result = parse_run_status(
+        r#"{"id":"bitrate-1","tool":"bitrate","state":"completed","bitrate":{"files":[]}}"#,
+    )
+    .expect("空结果对象");
+    assert_eq!(
+        empty_tracker.on_status(&assemble_without_points(&empty_result)),
+        vec![BitrateAction::FailAll(
+            BITRATE_RESULT_MISSING_ERROR.to_owned()
+        )],
+        "空 bitrate.files 也按缺少结果处理"
+    );
 
     // Apply to the real UI BitrateRunState.
     let state = BitrateRunState::new();
@@ -625,11 +708,28 @@ fn bitrate_run_results_map_to_ui() {
             ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::BeginFile(index) => {
                 state.begin_file(index);
             }
-            ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::MarkUnavailable {
+            ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::SetStreams {
                 index,
-                message,
-            } => {
-                state.set_error(index, BitrateFileStatus::Ready, message);
+                selected,
+                available,
+                duration,
+            } => state.set_streams(index, selected, available, duration),
+            ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::SetResult { index, analysis } => {
+                state.set_result(index, analysis);
+            }
+            ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::SetError { index, kind, error } => {
+                state.set_error(
+                    index,
+                    match kind {
+                        ffmpegfreeui_rs_ui_web::core::tools::BitrateFileErrorKind::Failed => {
+                            BitrateFileStatus::Failed
+                        }
+                        ffmpegfreeui_rs_ui_web::core::tools::BitrateFileErrorKind::Stopped => {
+                            BitrateFileStatus::Stopped
+                        }
+                    },
+                    error,
+                )
             }
             ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::FailAll(message) => {
                 state.fail_all(&message);
@@ -643,19 +743,19 @@ fn bitrate_run_results_map_to_ui() {
     assert!(snapshot.finished && !snapshot.running && !snapshot.cancelled);
     assert_eq!(snapshot.files.len(), 2);
     for file in &snapshot.files {
-        assert_eq!(file.status, BitrateFileStatus::Ready);
-        assert_eq!(file.error, BITRATE_RESULTS_UNAVAILABLE_MESSAGE);
-        assert!(file.analysis.is_none(), "不得伪造比特率结果");
+        assert_eq!(file.status, BitrateFileStatus::Failed);
+        assert_eq!(file.error, BITRATE_RESULT_MISSING_ERROR);
+        assert!(file.analysis.is_none(), "缺结果不得伪造比特率数据");
     }
 
     // Failed -> fail_all with the server error; cancelled -> finish(cancelled).
     let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
     tracker.begin(&file_names);
     let failed = tracker.on_status(
-        &parse_run_status(
+        &assemble_without_points(&parse_run_status(
             r#"{"id":"bitrate-1","tool":"bitrate","state":"failed","error":"ffprobe 读取包数据失败"}"#,
         )
-        .expect("failed"),
+        .expect("failed")),
     );
     assert_eq!(
         failed,
@@ -679,12 +779,34 @@ fn bitrate_run_results_map_to_ui() {
     let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
     tracker.begin(&file_names);
     assert_eq!(
-        tracker.on_status(
+        tracker.on_status(&assemble_without_points(
             &parse_run_status(r#"{"id":"bitrate-1","tool":"bitrate","state":"cancelled"}"#)
                 .expect("cancelled")
-        ),
-        vec![ffmpegfreeui_rs_ui_web::core::tools::BitrateAction::Finish { cancelled: true }]
+        )),
+        vec![BitrateAction::FailAll(
+            BITRATE_RESULT_MISSING_ERROR.to_owned()
+        )],
+        "取消但缺少逐文件结果同样按协议错误 FailAll，不能当作正常停止"
     );
+    assert!(tracker.is_terminal());
+    assert!(
+        !tracker.is_cancelled(),
+        "缺结果的 cancelled 不得置 cancelled"
+    );
+    let mut empty_cancelled = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    empty_cancelled.begin(&file_names);
+    let cancelled_empty = parse_run_status(
+        r#"{"id":"bitrate-1","tool":"bitrate","state":"cancelled","bitrate":{"files":[]}}"#,
+    )
+    .expect("空取消结果对象");
+    assert_eq!(
+        empty_cancelled.on_status(&assemble_without_points(&cancelled_empty)),
+        vec![BitrateAction::FailAll(
+            BITRATE_RESULT_MISSING_ERROR.to_owned()
+        )],
+        "空 bitrate.files 的 cancelled 也按缺少结果处理"
+    );
+    assert!(!empty_cancelled.is_cancelled());
     let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
     tracker.begin(&file_names);
     assert_eq!(
@@ -695,10 +817,786 @@ fn bitrate_run_results_map_to_ui() {
 }
 
 #[test]
+fn bitrate_terminal_numeric_results_feed_chart_state() {
+    let sample_point = point(0.0);
+    let analysis = BitrateAnalysis {
+        points: vec![sample_point.clone()],
+        avg_kbps: 1500.0,
+        min_kbps: 1500.0,
+        max_kbps: 1500.0,
+        duration: 1.0,
+        has_video: true,
+        has_audio: true,
+    };
+    let summary = BitrateAnalysisSummary {
+        avg_kbps: 1500.0,
+        min_kbps: 1500.0,
+        max_kbps: 1500.0,
+        duration: 1.0,
+        has_video: true,
+        has_audio: true,
+        point_count: 1,
+    };
+    let summary_json = json!({
+        "avg_kbps": 1500.0,
+        "min_kbps": 1500.0,
+        "max_kbps": 1500.0,
+        "duration": 1.0,
+        "has_video": true,
+        "has_audio": true,
+        "point_count": 1,
+    });
+    let completed = parse_run_status(
+        &json!({
+            "id": "bitrate-1",
+            "tool": "bitrate",
+            "state": "completed",
+            "progress": {},
+            "outputs": [],
+            "bitrate": {
+                "files": [
+                    {
+                        "index": 0,
+                        "selected": "v:0, a:0",
+                        "available": "v:0, a:0",
+                        "duration": 1.0,
+                        "analysis": summary_json,
+                    },
+                    {
+                        "index": 1,
+                        "error": "ffprobe 读取包数据失败（请检查媒体文件）",
+                        "error_kind": "failed",
+                    },
+                ],
+            },
+        })
+        .to_string(),
+    )
+    .expect("终态结果状态");
+    let result = completed.bitrate.as_ref().expect("应解析 bitrate 结果");
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(result.files[0].analysis.as_ref(), Some(&summary));
+    assert_eq!(result.files[0].selected, "v:0, a:0");
+    assert_eq!(
+        result.files[1].error_kind,
+        Some(BitrateFileErrorKind::Failed)
+    );
+    assert!(result.files[1].analysis.is_none());
+
+    // The terminal DTO only carries the summary; points are fetched through
+    // the paged endpoint and reassembled into the complete analysis.
+    let page = parse_bitrate_points_page(
+        &json!({
+            "offset": 0,
+            "limit": BITRATE_POINTS_PAGE_SIZE,
+            "total": 1,
+            "points": [sample_point],
+        })
+        .to_string(),
+    )
+    .expect("分页响应");
+    let mut assembler = BitrateResultAssembler::new(summary.clone()).expect("摘要可装配");
+    assert!(!assembler.is_complete());
+    assert_eq!(assembler.next_offset(), 0);
+    assembler.push_page(page).expect("点页有效");
+    assert!(assembler.is_complete());
+    let full = assembler.finish().expect("重组完整分析");
+    assert_eq!(full, analysis);
+    let mut retrieval = BitrateRetrievalOutcome::default();
+    retrieval.analyses.insert(0, full);
+    let completed = completed.assemble_bitrate_results(retrieval);
+
+    let files = [
+        request_file("/media/a.mkv", ""),
+        request_file("/media/b.mkv", "v:0"),
+    ];
+    let file_names = vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()];
+    let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    tracker.begin(&file_names);
+    let actions = tracker.on_status(&completed);
+    assert_eq!(
+        actions,
+        vec![
+            BitrateAction::SetStreams {
+                index: 0,
+                selected: "v:0, a:0".to_owned(),
+                available: "v:0, a:0".to_owned(),
+                duration: 1.0,
+            },
+            BitrateAction::SetResult {
+                index: 0,
+                analysis: analysis.clone(),
+            },
+            BitrateAction::SetError {
+                index: 1,
+                kind: BitrateFileErrorKind::Failed,
+                error: "ffprobe 读取包数据失败（请检查媒体文件）".to_owned(),
+            },
+            BitrateAction::Finish { cancelled: false },
+        ],
+        "完成终态应返回真实结果与逐文件错误，而非 unavailable 文案"
+    );
+    assert!(tracker.is_terminal());
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, BitrateAction::FailAll(_))),
+        "新结果路径不得报缺结果错误"
+    );
+
+    // Apply the actions to the real UI BitrateRunState (chart/table source).
+    let state = BitrateRunState::new();
+    state.begin(&files, BitratePrecision::PerSecond, BitrateView::Both);
+    for action in actions {
+        match action {
+            BitrateAction::BeginFile(index) => state.begin_file(index),
+            BitrateAction::SetStreams {
+                index,
+                selected,
+                available,
+                duration,
+            } => state.set_streams(index, selected, available, duration),
+            BitrateAction::SetResult { index, analysis } => state.set_result(index, analysis),
+            BitrateAction::SetError { index, kind, error } => state.set_error(
+                index,
+                match kind {
+                    BitrateFileErrorKind::Failed => BitrateFileStatus::Failed,
+                    BitrateFileErrorKind::Stopped => BitrateFileStatus::Stopped,
+                },
+                error,
+            ),
+            BitrateAction::FailAll(message) => state.fail_all(&message),
+            BitrateAction::Finish { cancelled } => state.finish(cancelled),
+        }
+    }
+    let snapshot = state.snapshot();
+    assert!(snapshot.finished && !snapshot.running && !snapshot.cancelled);
+    assert_eq!(snapshot.files.len(), 2);
+    let done = &snapshot.files[0];
+    assert_eq!(done.status, BitrateFileStatus::Done);
+    assert_eq!(done.selected, "v:0, a:0");
+    assert_eq!(done.duration, 1.0);
+    assert_eq!(done.error, "");
+    let chart = done.analysis.as_ref().expect("图表应拿到真实分析结果");
+    assert_eq!(chart, &analysis);
+    assert!(!chart.points.is_empty());
+    let failed = &snapshot.files[1];
+    assert_eq!(failed.status, BitrateFileStatus::Failed);
+    assert_eq!(failed.error, "ffprobe 读取包数据失败（请检查媒体文件）");
+    assert!(failed.analysis.is_none());
+}
+
+#[test]
+fn bitrate_cancelled_terminal_applies_stopped_file() {
+    let cancelled = parse_run_status(
+        &json!({
+            "id": "bitrate-2",
+            "tool": "bitrate",
+            "state": "cancelled",
+            "progress": {},
+            "outputs": [],
+            "bitrate": {
+                "files": [{
+                    "index": 0,
+                    "selected": "v:0, a:0",
+                    "available": "v:0, a:0",
+                    "duration": 2.0,
+                    "error": "已停止",
+                    "error_kind": "stopped",
+                }],
+            },
+        })
+        .to_string(),
+    )
+    .expect("取消终态");
+    let result = cancelled.bitrate.as_ref().expect("取消结果");
+    assert_eq!(
+        result.files[0].error_kind,
+        Some(BitrateFileErrorKind::Stopped)
+    );
+    let file_names = vec!["/media/a.mkv".to_owned()];
+    let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    tracker.begin(&file_names);
+    assert_eq!(
+        tracker.on_status(&assemble_without_points(&cancelled)),
+        vec![
+            BitrateAction::SetStreams {
+                index: 0,
+                selected: "v:0, a:0".to_owned(),
+                available: "v:0, a:0".to_owned(),
+                duration: 2.0,
+            },
+            BitrateAction::SetError {
+                index: 0,
+                kind: BitrateFileErrorKind::Stopped,
+                error: "已停止".to_owned(),
+            },
+            BitrateAction::Finish { cancelled: true },
+        ]
+    );
+    assert!(tracker.is_terminal() && tracker.is_cancelled());
+}
+
+#[test]
+fn bitrate_terminal_summary_pages_assemble_zero_single_multi_and_empty_page() {
+    // 0 points: complete immediately, so the adapter must not request a page.
+    let zero = BitrateResultAssembler::new(bitrate_summary(0)).expect("0 点摘要");
+    assert!(zero.is_complete());
+    assert_eq!(zero.next_offset(), 0);
+    let zero_analysis = zero.finish().expect("0 点分析");
+    assert!(zero_analysis.points.is_empty());
+    assert_eq!(zero_analysis.avg_kbps, 1500.0);
+
+    // Single page (parsed from the wire JSON).
+    let summary = bitrate_summary(2);
+    let page = parse_bitrate_points_page(
+        &json!({
+            "offset": 0,
+            "limit": 2,
+            "total": 2,
+            "points": [point(0.0), point(1.0)],
+        })
+        .to_string(),
+    )
+    .expect("单页响应");
+    let mut assembler = BitrateResultAssembler::new(summary.clone()).expect("单页摘要");
+    assert!(!assembler.is_complete());
+    assert_eq!(assembler.next_offset(), 0);
+    assembler.push_page(page).expect("单页有效");
+    assert!(assembler.is_complete());
+    assert_eq!(assembler.next_offset(), 2);
+    let single = assembler.finish().expect("单页分析");
+    assert_eq!(single.points, vec![point(0.0), point(1.0)]);
+    assert_eq!(single.max_kbps, summary.max_kbps);
+    assert_eq!(single.duration, summary.duration);
+    assert_eq!(
+        (single.has_video, single.has_audio),
+        (summary.has_video, summary.has_audio)
+    );
+
+    // Multiple pages, last page shorter than its limit, plus the terminal
+    // offset==total empty page accepted without changing the result.
+    let multi_summary = bitrate_summary(5);
+    let mut assembler = BitrateResultAssembler::new(multi_summary).expect("多页摘要");
+    for (offset, page_points) in [
+        (0usize, vec![point(0.0), point(1.0)]),
+        (2, vec![point(2.0), point(3.0)]),
+        (4, vec![point(4.0)]),
+    ] {
+        let len = page_points.len();
+        assembler
+            .push_page(BitratePointsPage {
+                offset,
+                limit: 2,
+                total: 5,
+                points: page_points,
+            })
+            .expect("分页有效");
+        assert_eq!(assembler.next_offset(), offset + len);
+    }
+    assert!(assembler.is_complete());
+    assembler
+        .push_page(BitratePointsPage {
+            offset: 5,
+            limit: BITRATE_POINTS_PAGE_SIZE,
+            total: 5,
+            points: Vec::new(),
+        })
+        .expect("offset==total 的空页合法");
+    let multi = assembler.finish().expect("多页分析");
+    assert_eq!(
+        multi.points.iter().map(|p| p.time).collect::<Vec<_>>(),
+        vec![0.0, 1.0, 2.0, 3.0, 4.0]
+    );
+
+    // No old full-analysis (points) fallback at the terminal boundary.
+    let old_shape = parse_run_status(
+        &json!({
+            "id": "bitrate-1",
+            "tool": "bitrate",
+            "state": "completed",
+            "bitrate": {"files": [{
+                "index": 0,
+                "analysis": {
+                    "points": [point(0.0)],
+                    "avg_kbps": 1500.0,
+                    "min_kbps": 1200.0,
+                    "max_kbps": 1800.0,
+                    "duration": 2.0,
+                    "has_video": true,
+                    "has_audio": true,
+                },
+            }]},
+        })
+        .to_string(),
+    );
+    assert!(old_shape.is_err(), "旧完整 analysis 形状不得再被接受");
+}
+
+#[test]
+fn bitrate_points_validation_limits_and_loop_protection() {
+    let base = || BitrateResultAssembler::new(bitrate_summary(3)).expect("3 点摘要");
+    let page =
+        |offset: usize, limit: usize, total: usize, points: Vec<BitratePoint>| BitratePointsPage {
+            offset,
+            limit,
+            total,
+            points,
+        };
+
+    let parse_error = parse_bitrate_points_page("not json").expect_err("非法分页 JSON");
+    assert!(parse_error.contains("比特率分页解析失败"), "{parse_error}");
+    let missing_fields = parse_bitrate_points_page(r#"{"offset":0,"limit":2,"total":3}"#)
+        .expect_err("缺 points 的分页响应");
+    assert!(
+        missing_fields.contains("比特率分页解析失败"),
+        "{missing_fields}"
+    );
+
+    let mut assembler = base();
+    let error = assembler
+        .push_page(page(0, 3, 2, vec![point(0.0)]))
+        .expect_err("total 与摘要不一致");
+    assert!(error.contains("point_count"), "{error}");
+
+    let mut assembler = base();
+    let error = assembler
+        .push_page(page(0, 0, 3, vec![point(0.0)]))
+        .expect_err("limit 0");
+    assert!(error.contains("limit 非法"), "{error}");
+    let error = assembler
+        .push_page(page(
+            0,
+            BITRATE_POINTS_PAGE_LIMIT_MAX + 1,
+            3,
+            vec![point(0.0)],
+        ))
+        .expect_err("limit 超过上限");
+    assert!(error.contains("limit 非法"), "{error}");
+
+    let mut assembler = base();
+    let error = assembler
+        .push_page(page(0, 1, 3, vec![point(0.0), point(1.0)]))
+        .expect_err("点数超过 limit");
+    assert!(error.contains("超过 limit"), "{error}");
+
+    let mut assembler = base();
+    let error = assembler
+        .push_page(page(0, 3, 3, Vec::new()))
+        .expect_err("空页未到 total");
+    assert!(
+        error.contains("空页") && error.contains("尚未到达 total"),
+        "{error}"
+    );
+
+    let mut assembler = base();
+    let error = assembler
+        .push_page(page(1, 2, 3, vec![point(1.0)]))
+        .expect_err("offset 跳变");
+    assert!(error.contains("offset 不连续"), "{error}");
+
+    let mut assembler = base();
+    assembler
+        .push_page(page(0, 2, 3, vec![point(0.0), point(1.0)]))
+        .expect("第一页");
+    let error = assembler
+        .push_page(page(0, 2, 3, vec![point(0.0)]))
+        .expect_err("重复 offset");
+    assert!(error.contains("offset 不连续"), "{error}");
+    let error = assembler
+        .push_page(page(2, 2, 3, vec![point(2.0), point(3.0)]))
+        .expect_err("页长度超过 total");
+    assert!(error.contains("超过 total"), "{error}");
+    let mut incomplete = BitrateResultAssembler::new(bitrate_summary(3)).expect("3 点摘要");
+    incomplete
+        .push_page(page(0, 2, 3, vec![point(0.0), point(1.0)]))
+        .expect("未取的页");
+    let error = incomplete.finish().expect_err("未取完不能 finish");
+    assert!(
+        error.contains("未取完") && error.contains("2 / 3"),
+        "{error}"
+    );
+
+    // Page-loop protection: a server returning short pages with a large limit
+    // is cut off after ceil(point_count / limit) + 1 pages.
+    let mut looping = BitrateResultAssembler::new(bitrate_summary(5)).expect("5 点摘要");
+    let mut error = None;
+    for offset in 0..3 {
+        if let Err(message) = looping.push_page(page(offset, 5, 5, vec![point(offset as f64)])) {
+            error = Some(message);
+            break;
+        }
+    }
+    let error = error.expect("短页循环应被上限拦截");
+    assert!(
+        error.contains("页数超过上限") && error.contains("循环"),
+        "{error}"
+    );
+
+    // Single-file budget uses the shared ToolError wording.
+    let per_file = ToolError::BitratePointLimitExceeded {
+        scope: "单文件",
+        limit: MAX_POINTS_PER_FILE,
+        points: MAX_POINTS_PER_FILE + 1,
+    }
+    .to_string();
+    assert_eq!(
+        BitrateResultAssembler::new(bitrate_summary(MAX_POINTS_PER_FILE + 1))
+            .expect_err("单文件超限"),
+        per_file
+    );
+    assert!(per_file.contains("单文件上限 600000"), "{per_file}");
+
+    let status = |counts: &[usize]| {
+        parse_run_status(
+            &json!({
+                "id": "bitrate-1",
+                "tool": "bitrate",
+                "state": "completed",
+                "bitrate": {"files": counts.iter().enumerate().map(|(index, point_count)| {
+                    json!({
+                        "index": index,
+                        "duration": 2.0,
+                        "analysis": {
+                            "avg_kbps": 1500.0,
+                            "min_kbps": 1200.0,
+                            "max_kbps": 1800.0,
+                            "duration": 2.0,
+                            "has_video": true,
+                            "has_audio": true,
+                            "point_count": point_count,
+                        },
+                    })
+                }).collect::<Vec<_>>()},
+            })
+            .to_string(),
+        )
+        .expect("摘要状态")
+    };
+    let over_run = status(&[500_000, 500_000, 500_000]);
+    let files = &over_run.bitrate.as_ref().expect("bitrate").files;
+    let run_error = ToolError::BitratePointLimitExceeded {
+        scope: "本轮",
+        limit: MAX_POINTS_PER_RUN,
+        points: 1_500_000,
+    }
+    .to_string();
+    assert_eq!(
+        bitrate_run_budget_error(files),
+        Some(run_error.clone()),
+        "运行预算超限应不请求 points"
+    );
+    assert!(run_error.contains("本轮上限 1200000"), "{run_error}");
+    let at_limit = status(&[600_000, 600_000]);
+    assert_eq!(
+        bitrate_run_budget_error(&at_limit.bitrate.as_ref().expect("bitrate").files),
+        None,
+        "恰好达到单文件/单运行上限仍合法"
+    );
+    let over_file = status(&[MAX_POINTS_PER_FILE + 1]);
+    assert_eq!(
+        bitrate_run_budget_error(&over_file.bitrate.as_ref().expect("bitrate").files),
+        Some(per_file)
+    );
+}
+
+#[test]
+fn bitrate_page_failure_keeps_successful_files_and_synthesizes_failed() {
+    let parsed = parse_run_status(
+        &json!({
+            "id": "bitrate-3",
+            "tool": "bitrate",
+            "state": "completed",
+            "progress": {},
+            "outputs": [],
+            "bitrate": {
+                "files": [
+                    {
+                        "index": 0,
+                        "selected": "v:0, a:0",
+                        "available": "v:0, a:0",
+                        "duration": 2.0,
+                        "analysis": {
+                            "avg_kbps": 1500.0,
+                            "min_kbps": 1200.0,
+                            "max_kbps": 1800.0,
+                            "duration": 2.0,
+                            "has_video": true,
+                            "has_audio": true,
+                            "point_count": 1,
+                        },
+                    },
+                    {
+                        "index": 1,
+                        "selected": "v:0",
+                        "available": "v:0",
+                        "duration": 2.0,
+                        "analysis": {
+                            "avg_kbps": 1500.0,
+                            "min_kbps": 1200.0,
+                            "max_kbps": 1800.0,
+                            "duration": 2.0,
+                            "has_video": true,
+                            "has_audio": true,
+                            "point_count": 2,
+                        },
+                    },
+                ],
+            },
+        })
+        .to_string(),
+    )
+    .expect("摘要状态");
+    let summary = parsed.bitrate.as_ref().expect("bitrate").files[0]
+        .analysis
+        .clone()
+        .expect("第一文件摘要");
+    let full = summary.into_analysis(vec![point(0.0)]);
+    let mut outcome = BitrateRetrievalOutcome::default();
+    outcome.analyses.insert(0, full.clone());
+    outcome
+        .errors
+        .insert(1, "读取响应失败：连接中断".to_owned());
+    let completed = parsed.assemble_bitrate_results(outcome);
+    assert_eq!(completed.state, RunState::Failed);
+    assert_eq!(
+        completed.error.as_deref(),
+        Some(format!("{BITRATE_RESULT_FETCH_ERROR_PREFIX}读取响应失败：连接中断").as_str())
+    );
+    let files = &completed.bitrate.as_ref().expect("bitrate").files;
+    assert_eq!(files[0].analysis.as_ref(), Some(&full));
+    assert!(files[0].error.is_none());
+    assert_eq!(files[1].error.as_deref(), Some("读取响应失败：连接中断"));
+    assert_eq!(files[1].error_kind, Some(BitrateFileErrorKind::Failed));
+    assert!(files[1].analysis.is_none());
+
+    let file_names = vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()];
+    let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    tracker.begin(&file_names);
+    let actions = tracker.on_status(&completed);
+    assert_eq!(
+        actions,
+        vec![
+            BitrateAction::SetStreams {
+                index: 0,
+                selected: "v:0, a:0".to_owned(),
+                available: "v:0, a:0".to_owned(),
+                duration: 2.0,
+            },
+            BitrateAction::SetResult {
+                index: 0,
+                analysis: full.clone(),
+            },
+            BitrateAction::SetStreams {
+                index: 1,
+                selected: "v:0".to_owned(),
+                available: "v:0".to_owned(),
+                duration: 2.0,
+            },
+            BitrateAction::SetError {
+                index: 1,
+                kind: BitrateFileErrorKind::Failed,
+                error: "读取响应失败：连接中断".to_owned(),
+            },
+            BitrateAction::FailAll(format!(
+                "{BITRATE_RESULT_FETCH_ERROR_PREFIX}读取响应失败：连接中断"
+            )),
+        ]
+    );
+    assert!(tracker.is_terminal() && !tracker.is_cancelled());
+
+    let files = [
+        request_file("/media/a.mkv", ""),
+        request_file("/media/b.mkv", ""),
+    ];
+    let state = BitrateRunState::new();
+    state.begin(&files, BitratePrecision::PerSecond, BitrateView::Both);
+    apply_bitrate_actions(&state, actions);
+    let snapshot = state.snapshot();
+    assert!(snapshot.finished && !snapshot.running && !snapshot.cancelled);
+    assert_eq!(snapshot.files[0].status, BitrateFileStatus::Done);
+    assert_eq!(snapshot.files[0].analysis.as_ref(), Some(&full));
+    assert_eq!(snapshot.files[1].status, BitrateFileStatus::Failed);
+    assert_eq!(snapshot.files[1].error, "读取响应失败：连接中断");
+    assert!(snapshot.files[1].analysis.is_none());
+}
+
+#[test]
+fn bitrate_failed_and_cancelled_with_partial_results_apply_analyses_first() {
+    let full = bitrate_summary(1).into_analysis(vec![point(0.0)]);
+    let parsed = |state: &str, error: Option<&str>| {
+        parse_run_status(
+            &json!({
+                "id": "bitrate-4",
+                "tool": "bitrate",
+                "state": state,
+                "error": error,
+                "bitrate": {
+                    "files": [
+                        {
+                            "index": 0,
+                            "selected": "v:0",
+                            "available": "v:0",
+                            "duration": 2.0,
+                            "analysis": {
+                                "avg_kbps": 1500.0,
+                                "min_kbps": 1200.0,
+                                "max_kbps": 1800.0,
+                                "duration": 2.0,
+                                "has_video": true,
+                                "has_audio": true,
+                                "point_count": 1,
+                            },
+                        },
+                        {
+                            "index": 1,
+                            "selected": "v:0",
+                            "available": "v:0",
+                            "duration": 2.0,
+                            "error": "已停止",
+                            "error_kind": "stopped",
+                        },
+                    ],
+                },
+            })
+            .to_string(),
+        )
+        .expect("带部分结果的终态")
+    };
+    let files = [
+        request_file("/media/a.mkv", ""),
+        request_file("/media/b.mkv", ""),
+    ];
+    let file_names = vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()];
+    for (state, error, cancelled) in [
+        ("failed", Some("ffprobe 读取包数据失败"), false),
+        ("cancelled", None, true),
+    ] {
+        let parsed = parsed(state, error);
+        let mut outcome = BitrateRetrievalOutcome::default();
+        outcome.analyses.insert(0, full.clone());
+        let status = parsed.assemble_bitrate_results(outcome);
+        assert_eq!(
+            status.state,
+            if cancelled {
+                RunState::Cancelled
+            } else {
+                RunState::Failed
+            }
+        );
+        if let Some(error) = error {
+            assert_eq!(status.error.as_deref(), Some(error));
+        }
+        let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+        tracker.begin(&file_names);
+        let actions = tracker.on_status(&status);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                BitrateAction::SetResult { index: 0, analysis } if analysis == &full
+            )),
+            "部分结果应先应用：{actions:?}"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            BitrateAction::SetError {
+                index: 1,
+                kind: BitrateFileErrorKind::Stopped,
+                error,
+            } if error == "已停止"
+        )));
+        let state_ui = BitrateRunState::new();
+        state_ui.begin(&files, BitratePrecision::PerSecond, BitrateView::Both);
+        apply_bitrate_actions(&state_ui, actions);
+        let snapshot = state_ui.snapshot();
+        assert!(snapshot.finished && !snapshot.running);
+        assert_eq!(snapshot.cancelled, cancelled);
+        assert_eq!(snapshot.files[0].status, BitrateFileStatus::Done);
+        assert_eq!(snapshot.files[0].analysis.as_ref(), Some(&full));
+        assert_eq!(snapshot.files[1].status, BitrateFileStatus::Stopped);
+        if !cancelled {
+            assert!(tracker.is_terminal() && !tracker.is_cancelled());
+        } else {
+            assert!(tracker.is_terminal() && tracker.is_cancelled());
+        }
+    }
+}
+
+#[test]
+fn bitrate_points_request_and_run_not_found_message_match_contract() {
+    assert_eq!(
+        RUN_NOT_FOUND_MESSAGE,
+        "运行记录不存在（可能已过期，或服务已重启）"
+    );
+    assert!(!RUN_NOT_FOUND_MESSAGE.contains("服务重启后运行状态丢失"));
+    assert_eq!(BITRATE_POINTS_PAGE_SIZE, 8_192);
+    assert_eq!(BITRATE_POINTS_PAGE_LIMIT_MAX, 8_192);
+    assert_eq!(BITRATE_RESULT_FETCH_ERROR_PREFIX, "获取比特率结果失败：");
+
+    let request = bitrate_points_request("bitrate-9", 2, 8192, BITRATE_POINTS_PAGE_SIZE);
+    assert_eq!(request.method, "GET");
+    assert_eq!(
+        request.path,
+        "/api/v1/tools/runs/bitrate-9/bitrate/files/2/points?offset=8192&limit=8192"
+    );
+    assert!(request.body.is_none());
+    assert!(!request.csrf, "GET 分页请求不携带 CSRF");
+}
+
+#[test]
+fn bitrate_session_end_and_stale_generation_cleanup() {
+    assert!(bitrate_fetch_allowed(true, true));
+    assert!(!bitrate_fetch_allowed(false, true), "会话结束必须停止取页");
+    assert!(!bitrate_fetch_allowed(true, false), "代际变化必须丢弃结果");
+    assert_eq!(
+        BITRATE_SESSION_END_MESSAGE,
+        "登录已过期，已停止跟踪比特率分析（任务可能仍在运行）"
+    );
+
+    let files = [
+        request_file("/media/a.mkv", ""),
+        request_file("/media/b.mkv", ""),
+    ];
+    let state = BitrateRunState::new();
+    state.begin(&files, BitratePrecision::PerSecond, BitrateView::Both);
+    let full = bitrate_summary(1).into_analysis(vec![point(0.0)]);
+    state.set_result(0, full.clone());
+    state.begin_file(1);
+    let file_names = vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()];
+    let mut tracker = ffmpegfreeui_rs_ui_web::core::tools::BitrateTracker::default();
+    tracker.begin(&file_names);
+    assert!(
+        abort_bitrate_tracking(&mut tracker, &state),
+        "活动运行应被会话结束清理"
+    );
+    let snapshot = state.snapshot();
+    assert!(snapshot.finished && !snapshot.running && !snapshot.cancelled);
+    assert_eq!(snapshot.files[0].status, BitrateFileStatus::Done);
+    assert_eq!(snapshot.files[0].analysis.as_ref(), Some(&full));
+    assert_eq!(snapshot.files[1].status, BitrateFileStatus::Failed);
+    assert_eq!(snapshot.files[1].error, BITRATE_SESSION_END_MESSAGE);
+    assert!(snapshot.files[1].analysis.is_none());
+    assert!(
+        !abort_bitrate_tracking(&mut tracker, &state),
+        "已结束的运行不再重复清理"
+    );
+
+    // A late terminal response after the session-end reset is ignored.
+    let late = parse_run_status(r#"{"id":"bitrate-1","tool":"bitrate","state":"completed"}"#)
+        .expect("迟到终态");
+    assert!(
+        tracker
+            .on_status(&assemble_without_points(&late))
+            .is_empty(),
+        "会话结束重置后不得再应用旧运行状态"
+    );
+}
+
+#[test]
 fn quality_run_metrics_and_errors_map() {
     // Request metrics are all four indicators in snake_case.
     let job = quality_job();
-    let body = quality_body(&job);
+    let body = quality_body(&job, false, None);
     assert_eq!(body["metrics"], json!(["psnr", "ssim", "vmaf", "xpsnr"]));
 
     let commands = quality_commands();
@@ -1844,4 +2742,868 @@ fn structured_quality_notice_maps_2se_and_sampling_fields() {
             summary: 41.0,
         })
     );
+}
+
+// ---------------------------------------------------------------------------
+// Quality page persistence model (`GET/PUT/POST /api/v1/quality/page*`)
+// ---------------------------------------------------------------------------
+
+fn quality_page_document(running: bool, finished: bool, cancelled: bool) -> Value {
+    let file_status = if running {
+        "running"
+    } else if cancelled {
+        "cancelled"
+    } else {
+        "done"
+    };
+    let psnr_status = if running { "running" } else { "done" };
+    let psnr_success = !running;
+    let psnr_summary = if running { 0.0 } else { 40.5 };
+    json!({
+        "version": 4,
+        "reference": "/media/ref.mp4",
+        "candidates": ["/media/a.mkv"],
+        "head": "1",
+        "tail": "5",
+        "metric_flags": [true, false, true, false],
+        "sampling_flags": [false, false, false, false],
+        "thresholds": ["0.1", "0.001", "0.1", "0.1"],
+        "trim_edges": false,
+        "trim_outliers": false,
+        "pool_index": 1,
+        "subsample_index": 2,
+        "model": {"label": "AUTO", "cuda": false, "local": false},
+        "local_models": [],
+        "chart_metric": 2,
+        "evaluation": {
+            "reference": "/media/ref.mp4",
+            "note": "AUTO",
+            "actual_model": "vmaf_v0.6.1",
+            "frame_step": 1,
+            "running": running,
+            "finished": finished,
+            "cancelled": cancelled,
+            "error": "",
+            "metrics": ["PSNR", "VMAF"],
+            "log": [],
+            "files": [{
+                "path": "/media/a.mkv",
+                "status": file_status,
+                "recent_error": "",
+                "fps": 30.0,
+                "start_seconds": 0.0,
+                "results": {
+                    "PSNR": {
+                        "status": psnr_status,
+                        "success": psnr_success,
+                        "summary": psnr_summary,
+                        "frames": [40.0, 40.5],
+                        "frame_numbers": [3, 4],
+                        "fps": 30.0,
+                        "start_seconds": 0.0,
+                        "frame_step": 1,
+                        "processed_frames": 2,
+                        "error": "",
+                        "actual_model": "",
+                        "model_note": "",
+                        "error_2se": null,
+                        "sampled": false,
+                        "total_frames": 10,
+                        "first_frame": 3
+                    },
+                    "VMAF": {
+                        "status": "done",
+                        "success": true,
+                        "summary": 90.5,
+                        "frames": [90.5, 91.25],
+                        "frame_numbers": [0, 2],
+                        "fps": 30.0,
+                        "start_seconds": 0.0,
+                        "frame_step": 2,
+                        "processed_frames": 2,
+                        "error": "",
+                        "actual_model": "vmaf_v0.6.1",
+                        "model_note": "note",
+                        "error_2se": 0.25,
+                        "sampled": false,
+                        "total_frames": 10,
+                        "first_frame": 0
+                    }
+                }
+            }]
+        }
+    })
+}
+
+fn quality_page_view(
+    document: Option<Value>,
+    active_run_id: Option<&str>,
+    evaluation_run_id: Option<&str>,
+    blocked: Option<QualityPageBlockedInfo>,
+) -> QualityPageView {
+    QualityPageView {
+        document,
+        active_run_id: active_run_id.map(str::to_owned),
+        evaluation_run_id: evaluation_run_id.map(str::to_owned),
+        blocked,
+    }
+}
+
+fn blocked_info(reason: &str, message: &str) -> QualityPageBlockedInfo {
+    QualityPageBlockedInfo {
+        reason: reason.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn quality_request_body_carries_preserve_and_page_config() {
+    let config = QualityPageConfig {
+        reference: "/media/ref.mp4".to_owned(),
+        candidates: vec!["/media/cand.mp4".to_owned()],
+        head: "1".to_owned(),
+        chart_metric: 2,
+        ..QualityPageConfig::default()
+    };
+    let body = quality_body(&quality_job(), true, Some(&config));
+    assert_eq!(body["preserve_existing"], json!(true));
+    let page_config = body.get("page_config").expect("应携带 page_config");
+    assert_eq!(page_config, &config.to_json_value());
+    assert!(page_config.get("version").is_none());
+    assert!(page_config.get("evaluation").is_none());
+    let default_body = quality_body(&quality_job(), false, None);
+    assert_eq!(default_body["preserve_existing"], json!(false));
+    assert!(default_body.get("page_config").is_none());
+}
+
+#[test]
+fn quality_page_requests_and_paths_match_contract() {
+    assert_eq!(QUALITY_PAGE_PATH, "/api/v1/quality/page");
+    assert_eq!(QUALITY_PAGE_CONFIG_PATH, "/api/v1/quality/page/config");
+    assert_eq!(QUALITY_PAGE_CLEAR_PATH, "/api/v1/quality/page/clear");
+    assert_eq!(QUALITY_PAGE_REMOVE_PATH, "/api/v1/quality/page/remove");
+    let service = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../service/src/api/mod.rs"),
+    )
+    .expect("读取 service 路由常量");
+    for path in [
+        QUALITY_PAGE_PATH,
+        QUALITY_PAGE_CONFIG_PATH,
+        QUALITY_PAGE_CLEAR_PATH,
+        QUALITY_PAGE_REMOVE_PATH,
+    ] {
+        assert!(
+            service.contains(&format!("\"{path}\"")),
+            "service 路由应包含 {path}"
+        );
+    }
+    let get = quality_page_get_request();
+    assert_eq!(
+        (get.method, get.path.as_str()),
+        ("GET", "/api/v1/quality/page")
+    );
+    assert!(!get.csrf && get.body.is_none());
+    let config = QualityPageConfig {
+        reference: "/media/ref.mp4".to_owned(),
+        candidates: vec!["/media/a.mkv".to_owned()],
+        chart_metric: 1,
+        ..QualityPageConfig::default()
+    };
+    let put = quality_page_config_request(&config);
+    assert_eq!(
+        (put.method, put.path.as_str()),
+        ("PUT", "/api/v1/quality/page/config")
+    );
+    assert!(put.csrf);
+    assert_eq!(
+        serde_json::from_str::<Value>(put.body.as_deref().expect("body")).expect("json"),
+        config.to_json_value()
+    );
+    let value_put = quality_page_config_request_value(&config.to_json_value());
+    assert_eq!(value_put.path, QUALITY_PAGE_CONFIG_PATH);
+    let clear_all = quality_page_clear_request(None);
+    assert_eq!(
+        (clear_all.method, clear_all.path.as_str()),
+        ("POST", "/api/v1/quality/page/clear")
+    );
+    assert!(clear_all.csrf);
+    assert_eq!(
+        serde_json::from_str::<Value>(clear_all.body.as_deref().expect("body")).expect("json"),
+        json!({})
+    );
+    let clear_one = quality_page_clear_request(Some("/media/a.mkv"));
+    assert_eq!(
+        serde_json::from_str::<Value>(clear_one.body.as_deref().expect("body")).expect("json"),
+        json!({"path": "/media/a.mkv"})
+    );
+    let remove = quality_page_remove_request(
+        &["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()],
+        false,
+    );
+    assert_eq!(
+        (remove.method, remove.path.as_str()),
+        ("POST", "/api/v1/quality/page/remove")
+    );
+    assert!(remove.csrf);
+    assert_eq!(
+        serde_json::from_str::<Value>(remove.body.as_deref().expect("body")).expect("json"),
+        json!({"paths": ["/media/a.mkv", "/media/b.mkv"]})
+    );
+    let remove_all = quality_page_remove_request(&["/ignored.mkv".to_owned()], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(remove_all.body.as_deref().expect("body")).expect("json"),
+        json!({"all": true})
+    );
+}
+
+#[test]
+fn quality_page_view_parses_contract_and_reports_malformed_bodies() {
+    let text = json!({
+        "document": quality_page_document(false, true, false),
+        "active_run_id": null,
+        "evaluation_run_id": "run-1",
+        "blocked": null,
+    })
+    .to_string();
+    let view = parse_quality_page_view(&text).expect("解析视图");
+    assert!(view.document.is_some());
+    assert_eq!(view.active_run_id, None);
+    assert_eq!(view.evaluation_run_id.as_deref(), Some("run-1"));
+    assert!(view.blocked.is_none());
+    let empty = parse_quality_page_view(
+        r#"{"document":null,"active_run_id":null,"evaluation_run_id":null,"blocked":null}"#,
+    )
+    .expect("空态");
+    assert!(empty.document.is_none() && empty.blocked.is_none());
+    let blocked = parse_quality_page_view(
+        &json!({
+            "document": null,
+            "active_run_id": "run-2",
+            "evaluation_run_id": "run-2",
+            "blocked": {"reason": "corrupt", "message": ""},
+        })
+        .to_string(),
+    )
+    .expect("blocked 视图");
+    let info = blocked.blocked.expect("blocked");
+    assert_eq!(info.reason, "corrupt");
+    assert_eq!(info.message, QUALITY_PAGE_BLOCKED_MESSAGE);
+    assert!(blocked.document.is_none());
+    // blocked wins over a non-null document
+    let blocked_doc = parse_quality_page_view(
+        &json!({
+            "document": {"version": 4},
+            "active_run_id": null,
+            "evaluation_run_id": null,
+            "blocked": {"reason": "invalid", "message": "损坏"},
+        })
+        .to_string(),
+    )
+    .expect("blocked 覆盖文档");
+    assert!(blocked_doc.document.is_none());
+    assert_eq!(
+        blocked_doc.blocked.map(|blocked| blocked.message),
+        Some("损坏".to_owned())
+    );
+    assert!(
+        parse_quality_page_view(
+            r#"{"document":[],"active_run_id":null,"evaluation_run_id":null,"blocked":null}"#
+        )
+        .is_err(),
+        "document 非对象应报错"
+    );
+    assert!(parse_quality_page_view("not json").is_err());
+}
+
+#[test]
+fn quality_page_apply_restores_frames_config_and_preserves_active_running() {
+    // 空闲视图：文档遗留 running 按共享恢复规则归一为 cancelled，帧/结果仍恢复。
+    let stale = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        None,
+        Some("run-old"),
+        None,
+    );
+    let applied = apply_quality_page_view(&stale);
+    assert!(applied.blocked.is_none());
+    assert_eq!(applied.active_run_id, None);
+    let config = applied.config.expect("配置");
+    assert_eq!(config.reference, "/media/ref.mp4");
+    assert_eq!(config.candidates, vec!["/media/a.mkv".to_owned()]);
+    assert_eq!(config.head, "1");
+    assert_eq!(config.tail, "5");
+    assert_eq!(config.chart_metric, 2);
+    assert_eq!(config.pool_index, 1);
+    assert_eq!(config.subsample_index, 2);
+    assert_eq!(config.model.label, "AUTO");
+    let snapshot = applied.snapshot.expect("快照");
+    assert!(!snapshot.running && snapshot.finished && snapshot.cancelled);
+    assert_eq!(
+        snapshot.metrics,
+        vec![QualityMetric::Psnr, QualityMetric::Vmaf]
+    );
+    let file = &snapshot.files[0];
+    assert_eq!(file.state, QualityCellState::Cancelled);
+    let psnr = &file.cells[metric_index(QualityMetric::Psnr)];
+    assert_eq!(psnr.state, QualityCellState::Cancelled);
+    assert_eq!(psnr.frames, vec![(3, 40.0), (4, 40.5)]);
+    let vmaf = &file.cells[metric_index(QualityMetric::Vmaf)];
+    assert_eq!(vmaf.state, QualityCellState::Done);
+    assert_eq!(vmaf.summary, Some(90.5));
+    assert_eq!(vmaf.frames, vec![(0, 90.5), (2, 91.25)]);
+
+    // 活动运行：active_run_id + running 文档 → 保留 running 并给出附着 run id。
+    let active = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        Some("run-1"),
+        Some("run-1"),
+        None,
+    );
+    let applied = apply_quality_page_view(&active);
+    assert_eq!(applied.active_run_id.as_deref(), Some("run-1"));
+    let snapshot = applied.snapshot.expect("活动快照");
+    assert!(snapshot.running && !snapshot.finished && !snapshot.cancelled);
+    let file = &snapshot.files[0];
+    assert_eq!(file.state, QualityCellState::Running);
+    let psnr = &file.cells[metric_index(QualityMetric::Psnr)];
+    assert_eq!(psnr.state, QualityCellState::Running);
+    assert_eq!(psnr.frames, vec![(3, 40.0), (4, 40.5)]);
+    let vmaf = &file.cells[metric_index(QualityMetric::Vmaf)];
+    assert_eq!(vmaf.state, QualityCellState::Done);
+    assert_eq!(vmaf.frames, vec![(0, 90.5), (2, 91.25)]);
+
+    // 终态视图：finished 保留（不归一为 cancelled），含 frames。
+    let done = quality_page_view(
+        Some(quality_page_document(false, true, false)),
+        None,
+        Some("run-1"),
+        None,
+    );
+    let applied = apply_quality_page_view(&done);
+    let snapshot = applied.snapshot.expect("终态快照");
+    assert!(!snapshot.running && snapshot.finished && !snapshot.cancelled);
+    assert_eq!(
+        snapshot.files[0].cells[metric_index(QualityMetric::Vmaf)].summary,
+        Some(90.5)
+    );
+}
+
+#[test]
+fn quality_page_apply_migrates_legacy_config_and_handles_blocked() {
+    let legacy = json!({
+        "version": 3,
+        "reference": "/old/ref.mkv",
+        "candidates": ["/old/a.mkv"],
+        "start": "1",
+        "duration": "10",
+        "metric_flags": [true, false, true, false],
+    });
+    let view = quality_page_view(Some(legacy), None, None, None);
+    let applied = apply_quality_page_view(&view);
+    let config = applied.config.expect("迁移配置");
+    assert_eq!(config.head, "1");
+    assert_eq!(config.tail, "11");
+    assert_eq!(config.sampling_flags, [false; 4]);
+    assert!(applied.snapshot.is_none());
+    assert_eq!(applied.active_run_id, None);
+
+    let blocked = quality_page_view(
+        None,
+        Some("run-1"),
+        Some("run-1"),
+        Some(blocked_info("version_newer", "版本较新")),
+    );
+    let applied = apply_quality_page_view(&blocked);
+    assert!(applied.config.is_none());
+    assert!(applied.snapshot.is_none());
+    assert_eq!(applied.active_run_id, None);
+    assert_eq!(
+        applied
+            .blocked
+            .as_ref()
+            .map(|blocked| blocked.reason.as_str()),
+        Some("version_newer")
+    );
+}
+
+#[test]
+fn quality_page_active_attach_requires_active_run_and_running_document() {
+    let active = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        Some("run-1"),
+        Some("run-1"),
+        None,
+    );
+    assert_eq!(
+        quality_page_active_run_id(&active).as_deref(),
+        Some("run-1")
+    );
+    let idle = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(quality_page_active_run_id(&idle), None);
+    let finished_doc = quality_page_view(
+        Some(quality_page_document(false, true, false)),
+        Some("run-1"),
+        Some("run-1"),
+        None,
+    );
+    assert_eq!(
+        quality_page_active_run_id(&finished_doc),
+        None,
+        "文档已结束的运行不附着"
+    );
+    let blocked = quality_page_view(
+        None,
+        Some("run-1"),
+        Some("run-1"),
+        Some(blocked_info("corrupt", "损坏")),
+    );
+    assert_eq!(quality_page_active_run_id(&blocked), None);
+}
+
+#[test]
+fn quality_terminal_readback_checks_run_id_generation_and_restores_frames() {
+    let finished = quality_page_view(
+        Some(quality_page_document(false, true, false)),
+        None,
+        Some("run-1"),
+        None,
+    );
+    match decide_terminal_readback(&finished, "run-1") {
+        QualityTerminalReadback::Apply(snapshot) => {
+            assert!(!snapshot.running && snapshot.finished && !snapshot.cancelled);
+            let vmaf = &snapshot.files[0].cells[metric_index(QualityMetric::Vmaf)];
+            assert_eq!(vmaf.frames, vec![(0, 90.5), (2, 91.25)]);
+            assert_eq!(vmaf.summary, Some(90.5));
+            let psnr = &snapshot.files[0].cells[metric_index(QualityMetric::Psnr)];
+            assert_eq!(psnr.frames, vec![(3, 40.0), (4, 40.5)]);
+        }
+        other => panic!("应回读应用：{other:?}"),
+    }
+    match decide_terminal_readback(&finished, "run-other") {
+        QualityTerminalReadback::Stale {
+            active_run_id,
+            evaluation_run_id,
+        } => {
+            assert_eq!(active_run_id, None);
+            assert_eq!(evaluation_run_id.as_deref(), Some("run-1"));
+        }
+        other => panic!("归属不符应丢弃：{other:?}"),
+    }
+    let new_active = quality_page_view(
+        Some(quality_page_document(false, true, false)),
+        Some("run-2"),
+        Some("run-1"),
+        None,
+    );
+    match decide_terminal_readback(&new_active, "run-1") {
+        QualityTerminalReadback::Stale { active_run_id, .. } => {
+            assert_eq!(active_run_id.as_deref(), Some("run-2"));
+        }
+        other => panic!("新运行活动应丢弃旧回读：{other:?}"),
+    }
+    let no_eval_id = quality_page_view(
+        Some(quality_page_document(false, true, false)),
+        None,
+        None,
+        None,
+    );
+    assert!(matches!(
+        decide_terminal_readback(&no_eval_id, "run-1"),
+        QualityTerminalReadback::Stale { .. }
+    ));
+    let blocked = quality_page_view(
+        None,
+        None,
+        Some("run-1"),
+        Some(blocked_info("corrupt", "损坏")),
+    );
+    match decide_terminal_readback(&blocked, "run-1") {
+        QualityTerminalReadback::Blocked(info) => assert_eq!(info.reason, "corrupt"),
+        other => panic!("blocked 应单独上报：{other:?}"),
+    }
+    let empty = quality_page_view(None, None, Some("run-1"), None);
+    assert!(matches!(
+        decide_terminal_readback(&empty, "run-1"),
+        QualityTerminalReadback::Empty
+    ));
+    let still_running = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        None,
+        Some("run-1"),
+        None,
+    );
+    assert!(matches!(
+        decide_terminal_readback(&still_running, "run-1"),
+        QualityTerminalReadback::Empty
+    ));
+
+    assert!(quality_readback_allowed(true, 3, 3));
+    assert!(!quality_readback_allowed(true, 3, 4));
+    assert!(!quality_readback_allowed(false, 3, 3));
+    assert_eq!(
+        quality_page_http_error(
+            QUALITY_PAGE_LOAD_FAILED_MESSAGE,
+            500,
+            r#"{"error":{"code":"internal","message":"读取质量评测页面状态失败"}}"#
+        ),
+        "读取质量评测页面状态失败",
+        "固定服务端消息不重复加前缀"
+    );
+    let not_found = quality_page_http_error(QUALITY_PAGE_LOAD_FAILED_MESSAGE, 404, "missing");
+    assert!(
+        not_found.starts_with("读取质量评测页面状态失败：HTTP 404"),
+        "{not_found}"
+    );
+    let save_err = quality_page_http_error(
+        QUALITY_PAGE_SAVE_FAILED_MESSAGE,
+        409,
+        r#"{"error":{"code":"conflict","message":"质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。"}}"#,
+    );
+    assert!(save_err.contains("质量评测页面状态文件损坏或版本不兼容"));
+    assert_eq!(
+        quality_page_transport_error(QUALITY_PAGE_LOAD_FAILED_MESSAGE, "offline"),
+        "读取质量评测页面状态失败：offline"
+    );
+}
+
+#[test]
+fn quality_config_saver_merges_single_flight_and_retries() {
+    let mut saver = QualityConfigSaver::new();
+    let a = json!({"head": "1"});
+    let b = json!({"head": "2"});
+    let c = json!({"head": "3"});
+    assert_eq!(saver.request(a.clone()), Some(a.clone()));
+    assert!(saver.busy());
+    assert_eq!(saver.in_flight(), Some(&a));
+    assert_eq!(saver.request(b.clone()), None);
+    assert_eq!(saver.pending(), Some(&b));
+    assert_eq!(saver.request(c.clone()), None);
+    assert_eq!(saver.pending(), Some(&c), "合并为最新配置");
+    assert_eq!(saver.on_success(), Some(c.clone()));
+    assert_eq!(saver.last_saved(), Some(&a));
+    assert_eq!(saver.in_flight(), Some(&c));
+    assert_eq!(saver.on_success(), None);
+    assert_eq!(saver.last_saved(), Some(&c));
+    assert!(!saver.busy());
+    assert_eq!(saver.request(c.clone()), None, "相同配置不重复保存");
+
+    let d = json!({"head": "4"});
+    assert_eq!(saver.request(d.clone()), Some(d.clone()));
+    assert_eq!(saver.on_failure(QualityConfigSaveKind::Retry), None);
+    assert_eq!(saver.pending(), Some(&d));
+    assert_eq!(saver.retry(), Some(d.clone()));
+    assert_eq!(saver.on_failure(QualityConfigSaveKind::RunActive), None);
+    assert_eq!(saver.pending(), Some(&d));
+    assert_eq!(saver.retry(), Some(d.clone()));
+    assert_eq!(saver.on_success(), None);
+
+    let e = json!({"head": "5"});
+    let f = json!({"head": "6"});
+    assert_eq!(saver.request(e.clone()), Some(e.clone()));
+    assert_eq!(saver.request(f.clone()), None);
+    assert_eq!(
+        saver.on_failure(QualityConfigSaveKind::Fatal),
+        Some(f.clone()),
+        "Fatal 只丢弃失败体，仍发送期间合并的新配置"
+    );
+    assert_eq!(saver.in_flight(), Some(&f));
+    assert_eq!(saver.on_failure(QualityConfigSaveKind::Fatal), None);
+    assert!(!saver.busy());
+
+    let g = json!({"head": "7"});
+    assert_eq!(saver.request(g.clone()), Some(g));
+    assert_eq!(saver.on_failure(QualityConfigSaveKind::Blocked), None);
+    assert!(!saver.busy(), "blocked 后不再积压");
+
+    let h = json!({"head": "8"});
+    saver.defer(h.clone());
+    assert_eq!(saver.pending(), Some(&h), "运行中冻结只积压最新配置");
+    assert_eq!(saver.retry(), Some(h.clone()));
+    assert_eq!(saver.on_success(), None);
+
+    let i = json!({"head": "9"});
+    saver.defer(i.clone());
+    saver.sync_loaded(Some(i.clone()));
+    assert_eq!(saver.pending(), None);
+    assert_eq!(saver.last_saved(), Some(&i));
+    saver.defer(json!({"head": "10"}));
+    saver.discard_pending();
+    assert_eq!(saver.pending(), None);
+    saver.on_session_end();
+    assert!(!saver.busy());
+    assert_eq!(saver.last_saved(), None);
+}
+
+#[test]
+fn quality_config_save_kind_classifies_conflicts_and_retryable_errors() {
+    assert_eq!(
+        quality_config_save_kind(204, ""),
+        QualityConfigSaveKind::Saved
+    );
+    assert_eq!(
+        quality_config_save_kind(200, "{}"),
+        QualityConfigSaveKind::Saved
+    );
+    let run_active = r#"{"error":{"code":"conflict","message":"质量评测正在运行，暂不能保存页面配置","details":{"reason":"quality_run_active"}}}"#;
+    assert_eq!(
+        quality_config_save_kind(409, run_active),
+        QualityConfigSaveKind::RunActive
+    );
+    let blocked = r#"{"error":{"code":"conflict","message":"质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。","details":{"reason":"quality_page_blocked"}}}"#;
+    assert_eq!(
+        quality_config_save_kind(409, blocked),
+        QualityConfigSaveKind::Blocked
+    );
+    assert_eq!(
+        quality_config_save_kind(409, r#"{"error":{"code":"conflict","message":"x"}}"#),
+        QualityConfigSaveKind::Fatal
+    );
+    assert_eq!(
+        quality_config_save_kind(422, r#"{"error":{"code":"invalid_request","message":"x"}}"#),
+        QualityConfigSaveKind::Fatal
+    );
+    assert_eq!(
+        quality_config_save_kind(413, "{}"),
+        QualityConfigSaveKind::Fatal
+    );
+    for status in [408, 429, 500, 503] {
+        assert_eq!(
+            quality_config_save_kind(status, "{}"),
+            QualityConfigSaveKind::Retry,
+            "HTTP {status} 应可重试"
+        );
+    }
+    assert_eq!(
+        quality_conflict_reason(blocked).as_deref(),
+        Some("quality_page_blocked")
+    );
+    assert_eq!(quality_conflict_reason("nope"), None);
+}
+
+#[test]
+fn quality_tracker_attach_keeps_restored_results_and_polls_active_run() {
+    let active_view = quality_page_view(
+        Some(quality_page_document(true, false, false)),
+        Some("run-1"),
+        Some("run-1"),
+        None,
+    );
+    let snapshot = apply_quality_page_view(&active_view)
+        .snapshot
+        .expect("活动快照");
+    let state = QualityRunState::new();
+    assert!(state.restore_snapshot(snapshot.clone()));
+    let restored: QualityRunSnapshot = state.snapshot();
+    assert!(restored.running);
+    assert_eq!(
+        restored.files[0].cells[metric_index(QualityMetric::Vmaf)].frames,
+        vec![(0, 90.5), (2, 91.25)]
+    );
+
+    let mut tracker = QualityTracker::attach(&snapshot);
+    assert_eq!(tracker.cells().len(), 2);
+    assert!(!tracker.is_terminal());
+    let running = parse_run_status(
+        r#"{"id":"run-1","tool":"quality","state":"running","progress":{"message":"PSNR：/media/a.mkv"}}"#,
+    )
+    .expect("运行状态");
+    assert_eq!(
+        tracker.on_status(&running),
+        vec![QualityAction::BeginMetric {
+            path: "/media/a.mkv".to_owned(),
+            metric: QualityMetric::Psnr,
+        }]
+    );
+    assert!(
+        tracker
+            .on_notice(r#"质量评测结果（VMAF，候选 /media/a.mkv）：{"summary":1.0}"#)
+            .is_none(),
+        "已恢复的 Done 单元不得被迟到通知覆盖"
+    );
+    let failed =
+        parse_run_status(r#"{"id":"run-1","tool":"quality","state":"failed","error":"磁盘已满"}"#)
+            .expect("失败状态");
+    let actions = tracker.on_status(&failed);
+    match actions.first() {
+        Some(QualityAction::FailCells { cells, error }) => {
+            assert_eq!(
+                cells,
+                &vec![("/media/a.mkv".to_owned(), QualityMetric::Psnr)],
+                "只失败未恢复的单元"
+            );
+            assert_eq!(error, "磁盘已满");
+        }
+        other => panic!("失败应只标记未完成单元：{other:?}"),
+    }
+    assert!(tracker.is_terminal());
+    assert!(matches!(
+        actions.last(),
+        Some(QualityAction::Finish {
+            cancelled: false,
+            error: Some(_)
+        })
+    ));
+
+    let mut notice_tracker = QualityTracker::attach(&snapshot);
+    let notice = "质量评测结果（PSNR，候选 /media/a.mkv）：{\"summary\":41.0,\"error\":0.1,\"sampled\":true,\"processed_frames\":2,\"total_frames\":10,\"frame_step\":1,\"first_frame\":3,\"start_seconds\":0.0,\"actual_model\":null}";
+    assert!(matches!(
+        notice_tracker.on_notice(notice),
+        Some(QualityAction::FinishMetricDetailed { .. })
+    ));
+    let completed = parse_run_status(r#"{"id":"run-1","tool":"quality","state":"completed"}"#)
+        .expect("完成状态");
+    assert_eq!(
+        notice_tracker.on_status(&completed),
+        vec![QualityAction::Finish {
+            cancelled: false,
+            error: None,
+        }]
+    );
+
+    let finished_view = quality_page_view(
+        Some(quality_page_document(false, true, true)),
+        None,
+        Some("run-2"),
+        None,
+    );
+    let finished = apply_quality_page_view(&finished_view)
+        .snapshot
+        .expect("终态快照");
+    assert!(finished.finished && finished.cancelled);
+    let tracker = QualityTracker::attach(&finished);
+    assert!(tracker.is_terminal() && tracker.is_cancelled());
+}
+
+fn quality_config_json(candidates: &[&str], head: &str) -> Value {
+    QualityPageConfig {
+        candidates: candidates.iter().map(|path| (*path).to_owned()).collect(),
+        head: head.to_owned(),
+        ..QualityPageConfig::default()
+    }
+    .to_json_value()
+}
+
+#[test]
+fn quality_remove_baseline_realigns_candidates_for_readd_and_remove_all() {
+    let c_ab = quality_config_json(&["/a.mkv", "/b.mkv"], "1");
+    let c_a = quality_config_json(&["/a.mkv"], "1");
+    // 纯基线对齐：remove 单文件/全部只移除 candidates，其余字段保留；缺失基线保持 None。
+    assert_eq!(
+        remove_candidates_from_config(Some(&c_ab), &["/b.mkv".to_owned()], false),
+        Some(c_a.clone())
+    );
+    assert_eq!(
+        remove_candidates_from_config(Some(&c_ab), &[], true),
+        Some(quality_config_json(&[], "1"))
+    );
+    assert_eq!(
+        remove_candidates_from_config(None, &["/b.mkv".to_owned()], false),
+        None
+    );
+
+    let mut saver = QualityConfigSaver::new();
+    saver.sync_loaded(Some(c_ab.clone()));
+    // 移除最后一个候选（b）：服务端 remove 改写 candidates，基线必须同步去掉 b，
+    // 否则随后按原顺序加回 b 会因配置等于旧基线被 request 跳过（刷新丢候选）。
+    saver.begin_removal(c_a.clone());
+    assert!(saver.removing());
+    assert_eq!(
+        saver.finish_removal_success(&["/b.mkv".to_owned()], false),
+        None
+    );
+    assert!(!saver.removing());
+    assert_eq!(saver.last_saved(), Some(&c_a));
+    assert!(!saver.busy());
+    assert_eq!(
+        saver.request(c_ab.clone()),
+        Some(c_ab.clone()),
+        "移除后按原顺序加回候选必须重新发送 PUT"
+    );
+    assert_eq!(saver.on_success(), None);
+    assert_eq!(saver.last_saved(), Some(&c_ab));
+
+    // 移除全部：基线 candidates 变空，再加回原顺序全部候选同样必须重新发送。
+    saver.begin_removal(quality_config_json(&[], "1"));
+    assert_eq!(saver.finish_removal_success(&[], true), None);
+    assert_eq!(
+        saver.last_saved().map(|config| &config["candidates"]),
+        Some(&json!([]))
+    );
+    assert_eq!(saver.request(c_ab.clone()), Some(c_ab.clone()));
+    assert_eq!(saver.on_success(), None);
+    assert_eq!(saver.last_saved(), Some(&c_ab));
+}
+
+#[test]
+fn quality_remove_barrier_settles_in_flight_put_before_server_remove() {
+    let c_ab_head1 = quality_config_json(&["/a.mkv", "/b.mkv"], "1");
+    let c_ab_head2 = quality_config_json(&["/a.mkv", "/b.mkv"], "2");
+    let c_a_head2 = quality_config_json(&["/a.mkv"], "2");
+    let mut saver = QualityConfigSaver::new();
+    saver.sync_loaded(Some(c_ab_head1.clone()));
+    // 一次延迟完成的配置保存（旧体仍含 b）在途。
+    assert_eq!(saver.request(c_ab_head2.clone()), Some(c_ab_head2.clone()));
+    // 本地移除 b：移除屏障用“移除后 UI 配置”替换待保存；在途 PUT 完成不得链式重发。
+    saver.begin_removal(c_a_head2.clone());
+    assert!(saver.removing());
+    assert_eq!(saver.on_success(), None);
+    assert_eq!(
+        saver.last_saved(),
+        Some(&c_ab_head2),
+        "在途 PUT 完成只更新服务端基线"
+    );
+    assert_eq!(
+        saver.pending(),
+        Some(&c_a_head2),
+        "旧 PUT 完成不得冲掉移除后的待保存配置"
+    );
+    assert!(saver.in_flight().is_none(), "屏障期间不启动新 PUT");
+    // 模拟 remove 在“在途 PUT 已落盘”后成功：基线 = 服务端配置去掉 b = 当前 UI 配置。
+    assert_eq!(
+        saver.finish_removal_success(&["/b.mkv".to_owned()], false),
+        None
+    );
+    assert_eq!(saver.last_saved(), Some(&c_a_head2));
+    assert!(!saver.removing());
+    assert!(!saver.busy());
+    // UI 重新加回 b（仍为 head=2）：必须重新 PUT，旧在途 PUT 不会回写/复活旧状态。
+    assert_eq!(saver.request(c_ab_head2.clone()), Some(c_ab_head2));
+
+    // 变体：在途旧 PUT 失败（Retry）也不得在 remove 后重发旧体；移除后 UI 又编辑，则
+    // 在 remove 成功时发送最新 UI 配置（而不是失败旧体或移除时快照）。
+    let c_a_head3 = quality_config_json(&["/a.mkv"], "3");
+    let mut saver = QualityConfigSaver::new();
+    saver.sync_loaded(Some(quality_config_json(&["/a.mkv", "/b.mkv"], "1")));
+    assert!(
+        saver
+            .request(quality_config_json(&["/a.mkv", "/b.mkv"], "2"))
+            .is_some()
+    );
+    saver.begin_removal(c_a_head2.clone());
+    assert_eq!(
+        saver.request(c_a_head3.clone()),
+        None,
+        "屏障期间新保存只更新待保存配置"
+    );
+    assert_eq!(saver.pending(), Some(&c_a_head3));
+    assert_eq!(
+        saver.on_failure(QualityConfigSaveKind::Retry),
+        None,
+        "屏障期间旧 PUT 失败不立即重试"
+    );
+    assert!(saver.in_flight().is_none());
+    assert_eq!(saver.pending(), Some(&c_a_head3));
+    assert_eq!(
+        saver.finish_removal_success(&["/b.mkv".to_owned()], false),
+        Some(c_a_head3.clone()),
+        "remove 成功后应发送最新 UI 配置（head=3，无 b）"
+    );
+    assert_eq!(saver.in_flight(), Some(&c_a_head3));
+    assert_eq!(saver.on_success(), None);
+    assert_eq!(saver.last_saved(), Some(&c_a_head3));
 }

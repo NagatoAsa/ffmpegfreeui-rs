@@ -1,25 +1,40 @@
 //! 简易质量评测页（对齐 3FUI `Form_v6_集成工具_质量评测`）。
 //!
-//! 布局顺序与原版一致：原视频选择 → 评测长度/开始时间 → 要评测的项目 →
-//! 结构按 6.6.8 Designer：标题 → 原视频行（选择原视频 120 → 路径 Fill → 添加对比视频 120）
-//! → 评测长度/起始时间行 → 评测项目行 → VMAF 模型（标签行 + 控件行：刷新 60 / 模型 Fill /
-//! SubSample 132 / Pooling 150）→ 对比文件列表（列 350/80×4，高 262）→
-//! 开始/清除/移除/导出/图表按钮(100/100/100/100/100/117/100)。
+//! 布局顺序对齐上游 6.6.17+ Designer 的 Dock Top 面板顺序（Location y）：
+//! 标题 → 原视频行（Panel1：选择原视频 120 → 路径 Fill → 添加对比视频 120）→ 要评测的项目行
+//! （Panel3：右对齐标签 130 + 四项三态勾选每列 100 + 信息图标 + 右侧「掐头去尾」）→ 2SE 上限行
+//! （Panel7：右对齐标签 130 + 四个阈值输入 90 对齐各指标列 + 信息图标 + 右侧「剔除最高、最低各 5%」）
+//! → 片头/片尾时间戳行（Panel2：标签 130 + 输入 190、标签 110 + 输入 190）
+//! → VMAF 模型（Panel5 标签行 + Panel4 控件行：刷新 60 / 模型 Fill / SubSample 132 / Pooling 150）
+//! → 对比文件列表（列 350/80×4，高 262）→ 开始/清除/移除/导出/图表按钮(100/100/100/100/100/117/100)。
 //! 评测在 app 宿主后台执行，本页每帧读取 [`QualityRunState`] 快照展示实时状态。
 
 use std::collections::BTreeSet;
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs;
 use std::io;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use ffmpegfreeui_rs_core::ffmpeg::FfmpegFeature;
 use ffmpegfreeui_rs_core::settings::DataPaths;
+pub use ffmpegfreeui_rs_core::tools::quality::page::{
+    DEFAULT_PSNR_THRESHOLD, DEFAULT_SSIM_THRESHOLD, DEFAULT_VMAF_THRESHOLD,
+    DEFAULT_XPSNR_THRESHOLD, POOL_LABELS, POOL_OPTIONS, QUALITY_METRICS, QUALITY_PERSIST_VERSION,
+    QualityCellSnapshot, QualityCellState, QualityFileSnapshot, QualityPageConfig,
+    QualityPageModel, QualityRunModel, QualityRunSnapshot, SUBSAMPLE_OPTIONS, metric_index,
+    metrics_from_flags, persisted_document_json, subsample_step_from_config,
+};
+#[cfg(test)]
+use ffmpegfreeui_rs_core::tools::quality::page::{
+    cell_persist_json, restore_cell, write_quality_json_atomic_with_rename,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use ffmpegfreeui_rs_core::tools::quality::page::{
+    read_quality_page_text, restore_page_document, validate_quality_document_text,
+    write_quality_json_atomic as core_write_quality_json_atomic,
+};
 use ffmpegfreeui_rs_core::tools::quality::{
     QualityCandidate, QualityCommand, QualityJob, QualityMetric, QualityResult, QualitySampling,
     QualityTrim, VmafModel, VmafModelItem, VmafPool, build_vmaf_model_items, format_score_text,
@@ -28,19 +43,12 @@ use ffmpegfreeui_rs_core::tools::quality::{
 };
 
 use crate::pages::tools::{
-    PROBE_PENDING_MESSAGE, action_disabled_reason, record_anchor, take_dropped_paths, tmp_dir,
+    PROBE_PENDING_MESSAGE, QualityPageHostLoad, QualityPageHostSnapshot, QualityPagePersistence,
+    action_disabled_reason, record_anchor, take_dropped_paths, tmp_dir,
 };
 use crate::state::AppState;
 use crate::theme;
 use crate::widgets;
-
-/// 指标显示顺序（与 3FUI 表格列一致）。
-pub const QUALITY_METRICS: [QualityMetric; 4] = [
-    QualityMetric::Psnr,
-    QualityMetric::Ssim,
-    QualityMetric::Vmaf,
-    QualityMetric::Xpsnr,
-];
 
 #[cfg(test)]
 thread_local! {
@@ -56,111 +64,6 @@ fn current_host() -> Option<Arc<dyn crate::pages::tools::ToolsHost>> {
         return Some(host);
     }
     super::host()
-}
-
-/// 指标序号(0..4)。
-#[must_use]
-pub fn metric_index(metric: QualityMetric) -> usize {
-    match metric {
-        QualityMetric::Psnr => 0,
-        QualityMetric::Ssim => 1,
-        QualityMetric::Vmaf => 2,
-        QualityMetric::Xpsnr => 3,
-    }
-}
-
-fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
-    while right != 0 {
-        let remainder = left % right;
-        left = right;
-        right = remainder;
-    }
-    left
-}
-
-fn refresh_live_progress(cell: &mut QualityCellSnapshot) {
-    // 抽样/子采样时帧号是稀疏的，已处理帧数按实际收到的帧数计（不按末帧号+1）。
-    cell.processed_frames = cell.processed_frames.max(cell.frames.len() as u32);
-}
-
-/// 单元格状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QualityCellState {
-    /// 未执行。
-    #[default]
-    Waiting,
-    /// 正在执行。
-    Running,
-    /// 已完成。
-    Done,
-    /// 失败。
-    Failed,
-    /// 已取消。
-    Cancelled,
-}
-
-impl QualityCellState {
-    /// 中文标签。
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Waiting => "等待",
-            Self::Running => "处理中",
-            Self::Done => "完成",
-            Self::Failed => "失败",
-            Self::Cancelled => "已取消",
-        }
-    }
-}
-
-/// 单个指标单元格快照。
-#[derive(Debug, Clone, Default)]
-pub struct QualityCellSnapshot {
-    /// 状态。
-    pub state: QualityCellState,
-    /// 汇总值。
-    pub summary: Option<f64>,
-    /// 逐帧数据。
-    pub frames: Vec<(u32, f64)>,
-    /// 已处理帧数（实时）。
-    pub processed_frames: u32,
-    /// 错误信息。
-    pub error: String,
-    /// 实际模型说明。
-    pub model_note: String,
-    /// 实际使用的 VMAF 模型名（运行在 AUTO 时与页面当前选择不同）。
-    pub actual_model: String,
-    /// 本项评测帧率。
-    pub fps: f64,
-    /// 本项评测起始秒数。
-    pub start_seconds: f64,
-    /// 帧号步进（VMAF 子采样/抽样锁定时为 1 或子采样步长）。
-    pub frame_step: u32,
-    /// 2 倍标准误（抽样估计时；全量时为 `None`）。
-    pub error_2se: Option<f64>,
-    /// 是否为抽样估计值。
-    pub sampled: bool,
-    /// 有效评测区间总帧数（抽样时区别于已处理帧数）。
-    pub total_frames: u32,
-    /// 原始首帧号（有效区间起点在时间轴上的帧号）。
-    pub first_frame: u32,
-}
-
-/// 单个对比文件快照。
-#[derive(Debug, Clone, Default)]
-pub struct QualityFileSnapshot {
-    /// 文件路径。
-    pub path: String,
-    /// 状态。
-    pub state: QualityCellState,
-    /// 最近错误。
-    pub recent_error: String,
-    /// 评测帧率（图表帧号→时间戳）。
-    pub fps: f64,
-    /// 评测起始秒数。
-    pub start_seconds: f64,
-    /// 四个指标单元格。
-    pub cells: [QualityCellSnapshot; 4],
 }
 
 /// 「检查其他 VMAF 模型」快照（UI 展示/追加用）。
@@ -280,38 +183,10 @@ impl VmafModelCheckState {
     }
 }
 
-/// 一次评测的共享快照。
-#[derive(Debug, Clone, Default)]
-pub struct QualityRunSnapshot {
-    /// 是否正在运行。
-    pub running: bool,
-    /// 是否已结束。
-    pub finished: bool,
-    /// 是否被取消。
-    pub cancelled: bool,
-    /// 原视频路径。
-    pub reference: String,
-    /// AUTO/手动模型说明。
-    pub note: String,
-    /// 本轮实际使用的 VMAF 模型名。
-    pub actual_model: String,
-    /// 本轮启动时固定的 VMAF 子采样步长（单帧结果与历史恢复均以此为准）。
-    pub frame_step: u32,
-    /// 本轮勾选的指标（未勾选列显示「未评测」）。
-    pub metrics: Vec<QualityMetric>,
-    /// 对比文件行。
-    pub files: Vec<QualityFileSnapshot>,
-    /// 记录（命令、错误、结果），导出用。
-    pub log: Vec<String>,
-    /// 全局错误。
-    pub error: String,
-}
-
 /// app 宿主后台评测线程与 UI 之间的共享状态。
 #[derive(Debug, Default)]
 pub struct QualityRunState {
-    snapshot: Mutex<QualityRunSnapshot>,
-    cancel: AtomicBool,
+    model: QualityRunModel,
     persist: Mutex<QualityPersistBridge>,
 }
 
@@ -343,21 +218,18 @@ impl QualityRunState {
     /// 读取快照。
     #[must_use]
     pub fn snapshot(&self) -> QualityRunSnapshot {
-        self.snapshot
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.model.snapshot()
     }
 
     /// 是否请求取消。
     #[must_use]
     pub fn cancel_requested(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        self.model.cancel_requested()
     }
 
     /// 请求取消。
     pub fn request_cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.model.request_cancel();
     }
 
     /// 重置并开始一轮评测（清空旧成绩）。
@@ -368,8 +240,13 @@ impl QualityRunState {
         metrics: &[QualityMetric],
         note: &str,
     ) {
-        let fps = vec![0.0; candidates.len()];
-        self.begin_inner(reference, candidates, &fps, 0.0, metrics, note, false);
+        let vmaf_step = self.attached_frame_step();
+        if self
+            .model
+            .begin(reference, candidates, metrics, note, vmaf_step)
+        {
+            self.persist_current();
+        }
     }
 
     /// 保留已有成绩开始一轮评测（「不覆盖」模式只跑缺失项）。
@@ -380,8 +257,13 @@ impl QualityRunState {
         metrics: &[QualityMetric],
         note: &str,
     ) {
-        let fps = vec![0.0; candidates.len()];
-        self.begin_inner(reference, candidates, &fps, 0.0, metrics, note, true);
+        let vmaf_step = self.attached_frame_step();
+        if self
+            .model
+            .begin_preserving(reference, candidates, metrics, note, vmaf_step)
+        {
+            self.persist_current();
+        }
     }
 
     /// 开始评测并记录每个对比文件的帧率/起始时间（图表时间戳用）。
@@ -396,7 +278,8 @@ impl QualityRunState {
         note: &str,
         preserve_existing: bool,
     ) {
-        self.begin_inner(
+        let vmaf_step = self.attached_frame_step();
+        if self.model.begin_with_timing(
             reference,
             candidates,
             candidate_fps,
@@ -404,134 +287,29 @@ impl QualityRunState {
             metrics,
             note,
             preserve_existing,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn begin_inner(
-        &self,
-        reference: &str,
-        candidates: &[String],
-        candidate_fps: &[f64],
-        start_seconds: f64,
-        metrics: &[QualityMetric],
-        note: &str,
-        preserve_existing: bool,
-    ) {
-        let vmaf_step = self.attached_frame_step();
-        let previous = self.snapshot().files;
-        let files = candidates
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let mut file = QualityFileSnapshot {
-                    path: path.clone(),
-                    fps: candidate_fps
-                        .get(index)
-                        .copied()
-                        .filter(|fps| fps.is_finite() && *fps > 0.0)
-                        .unwrap_or(0.0),
-                    start_seconds,
-                    ..QualityFileSnapshot::default()
-                };
-                let preserved_previous = if preserve_existing {
-                    previous.iter().find(|previous| &previous.path == path)
-                } else {
-                    None
-                };
-                if let Some(previous) = preserved_previous {
-                    file.cells = previous.cells.clone();
-                    for (index, cell) in file.cells.iter_mut().enumerate() {
-                        if cell.state == QualityCellState::Done {
-                            // 「不覆盖」只保留已完成成绩；非 Done 项属于本次重跑，先清空旧尝试数据。
-                            continue;
-                        }
-                        let metric = QUALITY_METRICS[index];
-                        let frame_step = if metric == QualityMetric::Vmaf
-                            && metrics.contains(&QualityMetric::Vmaf)
-                        {
-                            vmaf_step
-                        } else {
-                            cell.frame_step
-                        };
-                        *cell = QualityCellSnapshot {
-                            frame_step,
-                            ..QualityCellSnapshot::default()
-                        };
-                    }
-                }
-                let reruns_vmaf_under_new_job =
-                    preserved_previous.is_some() && metrics.contains(&QualityMetric::Vmaf);
-                for (index, cell) in file.cells.iter_mut().enumerate() {
-                    let metric = QUALITY_METRICS[index];
-                    if metric == QualityMetric::Vmaf {
-                        if cell.frame_step == 0
-                            || (reruns_vmaf_under_new_job && cell.state != QualityCellState::Done)
-                        {
-                            cell.frame_step = vmaf_step;
-                        }
-                    } else if cell.frame_step == 0 {
-                        cell.frame_step = 1;
-                    }
-                }
-                file
-            })
-            .collect();
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *snapshot = QualityRunSnapshot {
-            running: true,
-            reference: reference.to_owned(),
-            note: note.to_owned(),
-            actual_model: actual_model_from_note(note),
-            frame_step: vmaf_step,
-            metrics: metrics.to_vec(),
-            files,
-            log: vec![format!(
-                "评测项目：{}",
-                metrics
-                    .iter()
-                    .map(|metric| metric.label())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )],
-            ..QualityRunSnapshot::default()
-        };
-        self.cancel.store(false, Ordering::SeqCst);
-        drop(snapshot);
-        self.persist_current();
+            vmaf_step,
+        ) {
+            self.persist_current();
+        }
     }
 
     /// 文件开始处理。
     pub fn begin_file(&self, path: &str) {
-        self.with_file(path, |file| file.state = QualityCellState::Running);
-        self.persist_current();
+        if self.model.begin_file(path) {
+            self.persist_current();
+        }
     }
 
     /// 指标开始处理。
     pub fn begin_metric(&self, path: &str, metric: QualityMetric) {
-        self.with_file(path, |file| {
-            let index = metric_index(metric);
-            let frame_step = file.cells[index].frame_step;
-            file.cells[index] = QualityCellSnapshot {
-                state: QualityCellState::Running,
-                frame_step,
-                ..QualityCellSnapshot::default()
-            };
-        });
-        self.persist_current();
+        if self.model.begin_metric(path, metric) {
+            self.persist_current();
+        }
     }
 
     /// 更新已处理帧数。
     pub fn set_processed_frames(&self, path: &str, metric: QualityMetric, frames: u32) {
-        self.with_file(path, |file| {
-            let cell = &mut file.cells[metric_index(metric)];
-            if cell.state == QualityCellState::Running {
-                cell.processed_frames = cell.processed_frames.max(frames);
-            }
-        });
+        self.model.set_processed_frames(path, metric, frames);
     }
 
     /// 追加运行中已经解析出的逐帧数据。
@@ -539,330 +317,80 @@ impl QualityRunState {
     /// 只更新当前仍为 `Running` 的单元格，保持 `summary = None`，不清空既有帧；
     /// 逐帧进度不触发自动保存，避免高频写盘。结束后仍由 [`Self::finish_metric`] 写入最终结果。
     pub fn append_live_frames(&self, path: &str, metric: QualityMetric, frames: &[(u32, f64)]) {
-        if frames.is_empty() {
-            return;
-        }
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
-            return;
-        };
-        let cell = &mut file.cells[metric_index(metric)];
-        if cell.state != QualityCellState::Running {
-            return;
-        }
-        let mut incoming: Vec<(u32, f64)> = frames
-            .iter()
-            .copied()
-            .filter(|(_, value)| value.is_finite())
-            .collect();
-        if incoming.is_empty() {
-            return;
-        }
-        let strictly_sorted = incoming.windows(2).all(|pair| pair[0].0 < pair[1].0);
-        let appends_at_end = cell
-            .frames
-            .last()
-            .is_none_or(|(last_frame, _)| incoming[0].0 > *last_frame);
-        if strictly_sorted && appends_at_end {
-            cell.frames.extend(incoming);
-        } else {
-            if !strictly_sorted {
-                incoming.sort_by_key(|(frame, _)| *frame);
-            }
-            for (frame, value) in incoming {
-                match cell
-                    .frames
-                    .binary_search_by_key(&frame, |(index, _)| *index)
-                {
-                    Ok(existing) => cell.frames[existing].1 = value,
-                    Err(position) => cell.frames.insert(position, (frame, value)),
-                }
-            }
-        }
-        refresh_live_progress(cell);
+        self.model.append_live_frames(path, metric, frames);
     }
 
     /// 用已经解析出的完整逐帧集合替换运行中单元格的逐帧数据（VMAF 前缀 JSON 等）。
     pub fn replace_live_frames(&self, path: &str, metric: QualityMetric, frames: &[(u32, f64)]) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
-            return;
-        };
-        let cell = &mut file.cells[metric_index(metric)];
-        if cell.state != QualityCellState::Running {
-            return;
-        }
-        let mut incoming: Vec<(u32, f64)> = frames
-            .iter()
-            .copied()
-            .filter(|(_, value)| value.is_finite())
-            .collect();
-        incoming.sort_by_key(|(frame, _)| *frame);
-        incoming.dedup_by_key(|(frame, _)| *frame);
-        cell.frames = incoming;
-        cell.summary = None;
-        refresh_live_progress(cell);
+        self.model.replace_live_frames(path, metric, frames);
     }
 
     /// 清空当前尝试的实时帧数据（新尝试或硬解失败回退前调用，避免混入旧尝试）。
     pub fn reset_live_metric(&self, path: &str, metric: QualityMetric) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) else {
-            return;
-        };
-        let cell = &mut file.cells[metric_index(metric)];
-        if cell.state == QualityCellState::Running {
-            cell.frames.clear();
-            cell.processed_frames = 0;
-            cell.summary = None;
-            cell.error.clear();
-        }
+        self.model.reset_live_metric(path, metric);
     }
 
     /// 指标完成。
     pub fn finish_metric(&self, path: &str, metric: QualityMetric, result: &QualityResult) {
-        let (actual_model, snapshot_step) = {
-            let snapshot = self
-                .snapshot
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            (snapshot.actual_model.clone(), snapshot.frame_step)
-        };
-        let inferred_step = if metric == QualityMetric::Vmaf {
-            result
-                .frames
-                .windows(2)
-                .filter_map(|pair| pair[1].0.checked_sub(pair[0].0))
-                .filter(|difference| *difference > 0)
-                .fold(0, gcd_u32)
-        } else {
-            0
-        };
-        self.with_file(path, |file| {
-            let cell = &mut file.cells[metric_index(metric)];
-            cell.state = QualityCellState::Done;
-            cell.summary = result.summary;
-            cell.frames = result.frames.clone();
-            cell.error_2se = result.error;
-            cell.sampled = result.sampled;
-            cell.total_frames = if result.total_frames > 0 {
-                result.total_frames
-            } else {
-                result.processed_frames.max(cell.frames.len() as u32)
-            };
-            cell.first_frame = result.first_frame;
-            if result.start_seconds.is_finite() && result.start_seconds > 0.0 {
-                cell.start_seconds = result.start_seconds;
-            }
-            if let Some(note) = result.model_note.as_deref().filter(|note| !note.is_empty()) {
-                cell.model_note = note.to_owned();
-            }
-            if metric == QualityMetric::Vmaf {
-                if result
-                    .actual_model
-                    .as_deref()
-                    .is_some_and(|model| !model.is_empty())
-                {
-                    cell.actual_model = result.actual_model.clone().unwrap_or_default();
-                } else if cell.actual_model.is_empty() {
-                    cell.actual_model = actual_model;
-                }
-                if result.frame_step > 0 {
-                    cell.frame_step = result.frame_step;
-                } else if cell.frame_step == 0 {
-                    cell.frame_step = if inferred_step > 0 {
-                        inferred_step
-                    } else if snapshot_step > 0 {
-                        snapshot_step
-                    } else {
-                        1
-                    };
-                }
-            } else if result.frame_step > 0 {
-                cell.frame_step = result.frame_step;
-            }
-            // 抽样结果帧号稀疏，已处理帧数取实际抽样帧数；常规/SubSample 保留旧 UI
-            // 语义（末帧号+1，用于“帧 N”进度显示与历史持久化兼容）。
-            let processed = if result.sampled {
-                result.processed_frames.max(cell.frames.len() as u32)
-            } else {
-                let last_frame = cell
-                    .frames
-                    .last()
-                    .map(|(frame, _)| frame.saturating_add(1))
-                    .unwrap_or(0);
-                result
-                    .processed_frames
-                    .max(cell.frames.len() as u32)
-                    .max(last_frame)
-            };
-            cell.processed_frames = processed.max(cell.processed_frames);
-        });
-        self.persist_current();
+        if self.model.finish_metric(path, metric, result) {
+            self.persist_current();
+        }
     }
 
     /// 指标失败。
     pub fn fail_metric(&self, path: &str, metric: QualityMetric, error: &str) {
-        self.with_file(path, |file| {
-            let cell = &mut file.cells[metric_index(metric)];
-            cell.state = QualityCellState::Failed;
-            cell.error = error.to_owned();
-            file.recent_error = error.to_owned();
-        });
-        self.persist_current();
+        if self.model.fail_metric(path, metric, error) {
+            self.persist_current();
+        }
     }
 
     /// 指标取消。
     pub fn cancel_metric(&self, path: &str, metric: QualityMetric) {
-        self.with_file(path, |file| {
-            file.cells[metric_index(metric)].state = QualityCellState::Cancelled;
-        });
-        self.persist_current();
+        if self.model.cancel_metric(path, metric) {
+            self.persist_current();
+        }
     }
 
     /// 文件完成。
     pub fn finish_file(&self, path: &str) {
-        self.with_file(path, |file| {
-            file.state = if file
-                .cells
-                .iter()
-                .any(|cell| cell.state == QualityCellState::Done)
-            {
-                QualityCellState::Done
-            } else {
-                file.cells
-                    .iter()
-                    .find(|cell| cell.state != QualityCellState::Waiting)
-                    .map(|cell| cell.state)
-                    .unwrap_or(QualityCellState::Failed)
-            };
-        });
-        self.persist_current();
+        if self.model.finish_file(path) {
+            self.persist_current();
+        }
     }
 
     /// 结束整轮评测。
     pub fn finish(&self, cancelled: bool, error: Option<&str>) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        snapshot.running = false;
-        snapshot.finished = true;
-        snapshot.cancelled = cancelled;
-        if let Some(error) = error {
-            snapshot.error = error.to_owned();
-            snapshot.log.push(format!("评测失败：{error}"));
+        if self.model.finish(cancelled, error) {
+            self.persist_current();
         }
-        let selected_metrics = snapshot.metrics.clone();
-        for file in &mut snapshot.files {
-            if file
-                .cells
-                .iter()
-                .any(|cell| cell.state == QualityCellState::Done)
-            {
-                file.state = QualityCellState::Done;
-            } else if file
-                .cells
-                .iter()
-                .any(|cell| cell.state == QualityCellState::Failed)
-            {
-                file.state = QualityCellState::Failed;
-            } else if cancelled {
-                file.state = QualityCellState::Cancelled;
-            } else if file.state == QualityCellState::Running {
-                file.state = QualityCellState::Failed;
-            }
-            for (index, cell) in file.cells.iter_mut().enumerate() {
-                if !selected_metrics
-                    .iter()
-                    .any(|metric| metric_index(*metric) == index)
-                {
-                    // 未勾选的指标保持「未评测」，与 3FUI 表格一致。
-                    continue;
-                }
-                if cell.state == QualityCellState::Waiting
-                    || cell.state == QualityCellState::Running
-                {
-                    cell.state = if cancelled {
-                        QualityCellState::Cancelled
-                    } else {
-                        QualityCellState::Failed
-                    };
-                }
-            }
-        }
-        if cancelled {
-            snapshot.log.push("评测已取消".to_owned());
-        }
-        drop(snapshot);
-        self.persist_current();
     }
 
     /// 追加一行记录。
     pub fn log(&self, line: impl Into<String>) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        snapshot.log.push(line.into());
+        self.model.log(line);
     }
 
     /// 清除记录：`path=None` 清全部；否则只清该文件。
     pub fn clear_records(&self, path: Option<&str>) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if snapshot.running {
-            return;
+        if self.model.clear_records(path) {
+            self.persist_current();
         }
-        for file in &mut snapshot.files {
-            if path.is_some_and(|path| path != file.path) {
-                continue;
-            }
-            file.state = QualityCellState::Waiting;
-            file.recent_error.clear();
-            file.cells = Default::default();
-        }
-        drop(snapshot);
-        self.persist_current();
     }
 
     /// 移除文件快照。
     pub fn remove_file(&self, path: &str) {
-        if self.snapshot().running {
+        if !self.model.remove_file(path) {
             return;
         }
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        snapshot.files.retain(|file| file.path != path);
-        drop(snapshot);
         self.remove_candidate_from_attached_config(path);
         self.persist_current();
     }
 
     /// 清空全部文件快照。
     pub fn remove_all(&self) {
-        if self.snapshot().running {
+        if !self.model.remove_all() {
             return;
         }
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        snapshot.files.clear();
-        drop(snapshot);
         self.clear_candidates_from_attached_config();
         self.persist_current();
     }
@@ -871,16 +399,13 @@ impl QualityRunState {
     ///
     /// 宿主正在运行时拒绝覆盖并返回 `false`，避免页面重建或首次加载吞掉实时评测。
     pub fn restore_snapshot(&self, snapshot: QualityRunSnapshot) -> bool {
-        let mut guard = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if guard.running {
-            return false;
-        }
-        *guard = snapshot;
-        self.cancel.store(false, Ordering::SeqCst);
-        true
+        self.model.restore_snapshot(snapshot)
+    }
+
+    /// 会话结束/本地清理：清空运行快照与取消标记（服务端页面文件保留，新会话重新读取）。
+    pub fn reset(&self) {
+        let _ = self.model.finish(true, None);
+        let _ = self.model.restore_snapshot(QualityRunSnapshot::default());
     }
 
     /// 绑定页面数据目录与当前配置，供后台状态变更时自动原子保存。
@@ -913,7 +438,8 @@ impl QualityRunState {
 
     /// 状态迁移后自动保存（逐帧进度更新不会调用这里）。
     ///
-    /// 浏览器端不写本机 `QualityPage.json`（不持久化；改为服务端结果）。
+    /// 浏览器端没有本机 `QualityPage.json`：评测结果由服务端页面 sink 落盘，页面在
+    /// 终态/刷新后经宿主 GET 回读（不写本机文件）。
     fn persist_current(&self) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -938,41 +464,31 @@ impl QualityRunState {
     }
 
     /// UI 帧末保存：与后台自动保存共用同一协调器锁，持锁读取实时快照与最新配置。
+    #[cfg(not(target_arch = "wasm32"))]
     fn persist_page(&self, root: &Path, config: serde_json::Value) -> io::Result<PersistResult> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (self, root, config);
-            return Ok(PersistResult {
-                changed: false,
-                json: String::new(),
-            });
+        let mut bridge = self
+            .persist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if bridge.root.as_deref() != Some(root) {
+            *bridge = QualityPersistBridge {
+                root: Some(root.to_owned()),
+                ..QualityPersistBridge::default()
+            };
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot = self.snapshot();
+        if !bridge.initialized {
+            bridge.initialized = true;
+            bridge.config = Some(config);
+            bridge.last_written.clear();
+            bridge.dirty = true;
+        } else if !(snapshot.running && bridge.config.is_some())
+            && bridge.config.as_ref() != Some(&config)
         {
-            let mut bridge = self
-                .persist
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if bridge.root.as_deref() != Some(root) {
-                *bridge = QualityPersistBridge {
-                    root: Some(root.to_owned()),
-                    ..QualityPersistBridge::default()
-                };
-            }
-            let snapshot = self.snapshot();
-            if !bridge.initialized {
-                bridge.initialized = true;
-                bridge.config = Some(config);
-                bridge.last_written.clear();
-                bridge.dirty = true;
-            } else if !(snapshot.running && bridge.config.is_some())
-                && bridge.config.as_ref() != Some(&config)
-            {
-                bridge.config = Some(config);
-                bridge.dirty = true;
-            }
-            persist_locked(&mut bridge, &snapshot)
+            bridge.config = Some(config);
+            bridge.dirty = true;
         }
+        persist_locked(&mut bridge, &snapshot)
     }
 
     fn attached_frame_step(&self) -> u32 {
@@ -1021,16 +537,6 @@ impl QualityRunState {
             bridge.dirty = true;
         }
     }
-
-    fn with_file(&self, path: &str, update: impl FnOnce(&mut QualityFileSnapshot)) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(file) = snapshot.files.iter_mut().find(|file| file.path == path) {
-            update(file);
-        }
-    }
 }
 
 /// 对比文件列表项。
@@ -1060,10 +566,10 @@ pub struct QualityPageState {
     pub reference: String,
     /// 对比文件。
     pub candidates: Vec<QualityCandidateUi>,
-    /// 评测长度（空 = 完整全片）。
-    pub duration: String,
-    /// 从指定时间开始（空 = 从头）。
-    pub start: String,
+    /// 片头时间戳文本（空 = 从头评测 / 勾选掐头去尾时自动判断起点）。
+    pub head: String,
+    /// 片尾时间戳文本（空 = 评至共同终点 / 勾选掐头去尾时自动判断终点）。
+    pub tail: String,
     /// 指标启用（抽样或全量）：[PSNR, SSIM, VMAF, XPSNR]。
     ///
     /// 默认与上游统一：PSNR 关闭，SSIM/VMAF/XPSNR 启用且处于自适应抽样。
@@ -1109,8 +615,20 @@ pub struct QualityPageState {
     pub last_persisted: String,
     /// 状态文件损坏/不可读时阻止自动覆盖。
     pub persist_blocked: bool,
+    /// 最近一次 blocked 提示文本（恢复为未 blocked 时从 `errors` 移除）。
+    pub persist_blocked_message: Option<String>,
     /// 最近一次持久化错误（供诊断/测试）。
     pub persist_error: Option<String>,
+    /// 最近一次宿主页面读取失败消息（恢复成功后从 `errors` 移除）。
+    pub persist_load_error: Option<String>,
+    /// 已应用到页面的宿主加载视图序号（每帧轮询宿主共享状态，只在变化时应用）。
+    pub persist_host_revision: u64,
+    /// 已展示的宿主错误事件序号。
+    pub persist_host_error_revision: u64,
+    /// 最近一次通过宿主错误事件写入 `errors` 的文本（清除/恢复时移除）。
+    pub persist_host_error: Option<String>,
+    /// 宿主会话代次（登出/401/重置后自增；页面据此清理本地持久化状态）。
+    pub persist_epoch: u64,
     /// 从磁盘恢复、待模型列表就绪后应用的模型选择(label, cuda, local)。
     pub pending_model: Option<(String, bool, bool)>,
     /// 待提交的一轮评测（覆盖成绩询问）。
@@ -1157,8 +675,8 @@ impl Default for QualityPageState {
         Self {
             reference: String::new(),
             candidates: Vec::new(),
-            duration: String::new(),
-            start: String::new(),
+            head: String::new(),
+            tail: String::new(),
             metric_flags: [false, true, true, true],
             sampling_flags: [false, true, true, true],
             thresholds: [
@@ -1185,7 +703,13 @@ impl Default for QualityPageState {
             persist_loaded: false,
             last_persisted: String::new(),
             persist_blocked: false,
+            persist_blocked_message: None,
             persist_error: None,
+            persist_load_error: None,
+            persist_host_revision: 0,
+            persist_host_error_revision: 0,
+            persist_host_error: None,
+            persist_epoch: 0,
             pending_model: None,
             pending_run: None,
             show_chart: false,
@@ -1296,32 +820,67 @@ impl QualityPageState {
             }
             let text = self.thresholds[index].trim();
             let raw = text.parse::<f64>().map_err(|_| {
-                format!(
-                    "{} 的 2SE 上限必须是有限非负数（0 表示逐帧全量）",
-                    metric.label()
-                )
+                format!("{} 的 2SE 上限必须是非负数，0 表示逐帧评测", metric.label())
             })?;
             let value = normalize_threshold(raw).ok_or_else(|| {
-                format!(
-                    "{} 的 2SE 上限必须是有限非负数（0 表示逐帧全量）",
-                    metric.label()
-                )
+                format!("{} 的 2SE 上限必须是非负数，0 表示逐帧评测", metric.label())
             })?;
             sampling.set(*metric, value);
         }
         Ok(sampling)
     }
+
+    /// 阈值输入框是否可编辑：仅处于「自适应抽样」的指标可编辑（关闭/常规仅保留文本）。
+    #[must_use]
+    pub fn threshold_editable(&self, index: usize) -> bool {
+        index < QUALITY_METRICS.len() && self.metric_mode(index) == QualityMetricMode::Sampled
+    }
+
+    /// 片头时间戳水印（随「掐头去尾」切换，与上游水印语义一致）。
+    #[must_use]
+    pub fn head_watermark(&self) -> &'static str {
+        if self.trim_edges {
+            "留空自动判断起点"
+        } else {
+            "留空则从头评测"
+        }
+    }
+
+    /// 片尾时间戳水印（随「掐头去尾」切换）。
+    #[must_use]
+    pub fn tail_watermark(&self) -> &'static str {
+        if self.trim_edges {
+            "留空自动判断终点"
+        } else {
+            "留空则评至共同终点"
+        }
+    }
+
+    /// 解析并校验片头/片尾时间戳（空 = 未指定；非法文本/片尾不晚于片头报错）。
+    ///
+    /// # Errors
+    /// 时间文本格式无效，或片尾时间戳不晚于片头时间戳时返回中文错误。
+    pub fn trim_bounds(&self) -> Result<(Option<f64>, Option<f64>), String> {
+        let head = parse_timestamp_text(&self.head, "片头时间戳")?;
+        let tail = parse_timestamp_text(&self.tail, "片尾时间戳")?;
+        if let Some(tail) = tail
+            && tail <= head.unwrap_or(0.0)
+        {
+            return Err("片尾时间戳必须晚于片头时间戳".to_owned());
+        }
+        Ok((head, tail))
+    }
 }
 
-/// 指标勾选数组 → 指标列表（顺序固定）。
-#[must_use]
-pub fn metrics_from_flags(flags: [bool; 4]) -> Vec<QualityMetric> {
-    QUALITY_METRICS
-        .iter()
-        .zip(flags.iter())
-        .filter(|(_, enabled)| **enabled)
-        .map(|(metric, _)| *metric)
-        .collect()
+/// 解析可选的片头/片尾时间戳文本（空 = 未指定；秒数、分:秒 或 时:分:秒）。
+fn parse_timestamp_text(text: &str, label: &str) -> Result<Option<f64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    parse_time_seconds(text)
+        .map(Some)
+        .ok_or_else(|| format!("{label}格式无效，可填写秒数、分:秒 或 时:分:秒"))
 }
 
 /// 分数格式：5 位有效数字（与上游 `成绩文本`/`取有效位` 一致）；∞ 保留。
@@ -1381,21 +940,6 @@ pub fn score_color(values: &[f64], value: f64, theme: theme::Theme) -> egui::Col
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// SubSample 候选（3FUI 原版）。
-pub const SUBSAMPLE_OPTIONS: [&str; 6] = ["1", "2", "3", "5", "10", "15"];
-/// Pooling 候选（3FUI 原版）。
-pub const POOL_OPTIONS: [VmafPool; 3] = [VmafPool::Mean, VmafPool::HarmonicMean, VmafPool::Min];
-/// Pooling 显示文本（3FUI 原版）。
-pub const POOL_LABELS: [&str; 3] = ["mean", "harmonic_mean", "min"];
-/// 各指标默认 2SE 上限文本（与上游 Designer 默认一致）。
-pub const DEFAULT_PSNR_THRESHOLD: &str = "0.1";
-/// SSIM 默认 2SE 上限文本。
-pub const DEFAULT_SSIM_THRESHOLD: &str = "0.001";
-/// VMAF 默认 2SE 上限文本。
-pub const DEFAULT_VMAF_THRESHOLD: &str = "0.1";
-/// XPSNR 默认 2SE 上限文本。
-pub const DEFAULT_XPSNR_THRESHOLD: &str = "0.1";
-
 /// 指标三态：关闭 → 自适应抽样（横线）→ 常规全量（对勾）→ 关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QualityMetricMode {
@@ -1430,6 +974,30 @@ impl QualityMetricMode {
             }
             Self::Off => format!("{}：已关闭。点击启用自适应抽样。", metric.label()),
         }
+    }
+}
+
+/// 「要评测的项目」行右侧信息图标提示（3FUI `HCL_评测项目和掐头去尾说明` 语义重写）。
+const OPTIONS_TOOLTIP: &str = concat!(
+    "点击指标，在关闭（空框）、自适应抽样（横线）与常规评测（对勾）之间切换；常规评测逐帧计分，VMAF 可另设 SubSample。\n\n",
+    "PSNR：按逐像素误差衡量失真（dB）。\nSSIM：比较亮度、对比度与结构，越接近 1 越相似。\nVMAF：用模型估计主观画质，分数受模型与观看条件影响。\nXPSNR：按纹理与运动对误差加权（dB）。\n\n",
+    "掐头去尾：原视频满 30 分钟时，开头和结尾各跳过 5 分钟；切点所在关键帧组若短于 6 分钟，继续跳到相邻关键帧；手填时间戳优先，只自动处理留空的一端；所有文件使用共同评测区间。"
+);
+
+/// 「2SE 上限」行右侧信息图标提示（3FUI `HCL_极值说明` 语义重写）。
+const EXTREMES_TOOLTIP: &str = concat!(
+    "2SE 是估计分数的两倍标准误，与分数单位相同（例如 VMAF 95.2 ± 0.08 中的 0.08 是本轮 2SE，不是百分比，也不保证真实偏差一定小于它）。\n\n",
+    "程序先在每个时间段随机抽取两帧（不足两帧则全部取用），再按需补样；各指标独立判断：有效 2SE 严格小于上限，或评完全部帧时停止；上限越小通常需要越多帧；填 0 表示逐帧计分。\n\n",
+    "剔除最高、最低各 5%：原视频满 10 分钟时，每项指标单独排序，剔除两端各 5% 的帧权重后再汇总；只影响评分统计，不删除图表中的帧，也不改变码率。"
+);
+
+/// 各指标 2SE 上限的默认文本（阈值框水印与默认值；与上游 Designer 默认一致）。
+fn threshold_default_text(index: usize) -> &'static str {
+    match index {
+        0 => DEFAULT_PSNR_THRESHOLD,
+        1 => DEFAULT_SSIM_THRESHOLD,
+        2 => DEFAULT_VMAF_THRESHOLD,
+        _ => DEFAULT_XPSNR_THRESHOLD,
     }
 }
 
@@ -1567,316 +1135,67 @@ fn rebuild_models(page: &mut QualityPageState) {
 /// 页面状态文件路径（数据目录根；仅桌面持久化）。
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_path(app: &AppState) -> PathBuf {
-    app.data.root.join("QualityPage.json")
+    ffmpegfreeui_rs_core::tools::quality::page::quality_page_path(&app.data.root)
 }
 
-const QUALITY_PERSIST_VERSION: u64 = 3;
-
-static QUALITY_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static QUALITY_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 解析本轮评测的 AUTO/手动模型说明，得到实际模型名（用于每项结果持久化）。
-fn actual_model_from_note(note: &str) -> String {
-    let note = note.trim();
-    if let Some(rest) = note.strip_prefix("手动模型：") {
-        let end = rest
-            .find("；")
-            .into_iter()
-            .chain(rest.find(" · "))
-            .min()
-            .unwrap_or(rest.len());
-        return rest[..end].trim().to_owned();
-    }
-    if let Some(rest) = note.strip_prefix("AUTO → ")
-        && let (Some(open), Some(close)) = (rest.find('（'), rest.rfind('）'))
-        && open < close
-    {
-        return rest[open + '（'.len_utf8()..close].trim().to_owned();
-    }
-    String::new()
-}
-
-fn state_key(state: QualityCellState) -> &'static str {
-    match state {
-        QualityCellState::Waiting => "waiting",
-        QualityCellState::Running => "running",
-        QualityCellState::Done => "done",
-        QualityCellState::Failed => "failed",
-        QualityCellState::Cancelled => "cancelled",
-    }
-}
-
-fn state_from_key(raw: &str) -> Option<QualityCellState> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "waiting" | "pending" => Some(QualityCellState::Waiting),
-        "running" => Some(QualityCellState::Running),
-        "done" | "success" | "completed" => Some(QualityCellState::Done),
-        "failed" | "error" => Some(QualityCellState::Failed),
-        "cancelled" | "canceled" => Some(QualityCellState::Cancelled),
-        _ => None,
-    }
-}
-
-fn metric_from_key(raw: &str) -> Option<(usize, QualityMetric)> {
-    QUALITY_METRICS
-        .iter()
-        .enumerate()
-        .find_map(|(index, metric)| {
-            (metric.label().eq_ignore_ascii_case(raw.trim())
-                || metric.as_str().eq_ignore_ascii_case(raw.trim()))
-            .then_some((index, *metric))
-        })
-}
-
-/// 持久化浮点值：有限值写数字，±∞ 写字符串（JSON 不支持非有限数字；与上游
-/// `AllowNamedFloatingPointLiterals` 的语义等价，且不改变文件可读性）。
-fn persist_number(value: f64) -> serde_json::Value {
-    if value.is_finite() {
-        serde_json::json!(value)
-    } else if value == f64::INFINITY {
-        serde_json::json!("Infinity")
-    } else if value == f64::NEG_INFINITY {
-        serde_json::json!("-Infinity")
+/// 页面编辑状态 → 共享持久化配置（v4 顶层字段；保留桌面既有构建语义）。
+fn page_config(page: &QualityPageState) -> QualityPageConfig {
+    let model = if let Some((label, cuda, local)) = page.pending_model.as_ref() {
+        if label.eq_ignore_ascii_case("AUTO") {
+            QualityPageModel {
+                label: "AUTO".to_owned(),
+                cuda: false,
+                local: false,
+            }
+        } else {
+            QualityPageModel {
+                label: label.clone(),
+                cuda: *cuda,
+                local: *local,
+            }
+        }
+    } else if let Some(item) = page.model_items.get(page.model_index) {
+        QualityPageModel {
+            label: if item.is_auto {
+                "AUTO".to_owned()
+            } else {
+                item.model.label.clone()
+            },
+            cuda: item.use_cuda,
+            local: item.is_local,
+        }
     } else {
-        serde_json::Value::Null
+        QualityPageModel::default()
+    };
+    QualityPageConfig {
+        reference: page.reference.clone(),
+        candidates: page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect(),
+        head: page.head.clone(),
+        tail: page.tail.clone(),
+        metric_flags: page.metric_flags,
+        sampling_flags: page.sampling_flags,
+        thresholds: page.thresholds.clone(),
+        trim_edges: page.trim_edges,
+        trim_outliers: page.trim_outliers,
+        pool_index: page.pool_index,
+        subsample_index: page.subsample_index,
+        model,
+        local_models: page
+            .local_models
+            .iter()
+            .map(|item| item.model.label.clone())
+            .collect(),
+        chart_metric: page.chart_metric,
     }
-}
-
-/// 读取持久化浮点值（数字或 `Infinity` / `-Infinity` 字符串）。
-fn restore_number(value: &serde_json::Value) -> Option<f64> {
-    match value {
-        serde_json::Value::Number(number) => number.as_f64().filter(|value| !value.is_nan()),
-        serde_json::Value::String(text) if text == "Infinity" => Some(f64::INFINITY),
-        serde_json::Value::String(text) if text == "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => None,
-    }
-}
-
-fn finite_nonnegative(value: f64) -> f64 {
-    if value.is_finite() && value >= 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
-
-fn subsample_step_from_config(config: Option<&serde_json::Value>) -> u32 {
-    config
-        .and_then(|config| config.get("subsample_index"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|index| SUBSAMPLE_OPTIONS.get(index as usize))
-        .and_then(|text| text.parse::<u32>().ok())
-        .filter(|step| *step > 0)
-        .unwrap_or(1)
 }
 
 /// 页面配置部分（保留旧版所有顶层字段）。
 fn persisted_config_value(page: &QualityPageState) -> serde_json::Value {
-    let selected_model = page.model_items.get(page.model_index);
-    let model = page.pending_model.as_ref().map_or_else(
-        || {
-            selected_model.map_or_else(
-                || serde_json::json!({"label": "AUTO", "cuda": false, "local": false}),
-                |item| {
-                    serde_json::json!({
-                        "label": if item.is_auto { "AUTO".to_owned() } else { item.model.label.clone() },
-                        "cuda": item.use_cuda,
-                        "local": item.is_local,
-                    })
-                },
-            )
-        },
-        |(label, cuda, local)| {
-            serde_json::json!({
-                "label": label,
-                "cuda": cuda,
-                "local": local,
-            })
-        },
-    );
-    let local_models: Vec<String> = page
-        .local_models
-        .iter()
-        .map(|item| item.model.label.clone())
-        .collect();
-    let sampling_flags: [bool; 4] =
-        std::array::from_fn(|index| page.metric_flags[index] && page.sampling_flags[index]);
-    serde_json::json!({
-        "reference": page.reference,
-        "candidates": page.candidates.iter().map(|candidate| candidate.path.clone()).collect::<Vec<_>>(),
-        "duration": page.duration,
-        "start": page.start,
-        "metric_flags": page.metric_flags,
-        "sampling_flags": sampling_flags,
-        "thresholds": page.thresholds,
-        "trim_edges": page.trim_edges,
-        "trim_outliers": page.trim_outliers,
-        "pool_index": page.pool_index,
-        "subsample_index": page.subsample_index,
-        "model": model,
-        "local_models": local_models,
-        "chart_metric": page.chart_metric,
-    })
-}
-
-fn cell_persist_json(
-    metric: QualityMetric,
-    cell: &QualityCellSnapshot,
-    file_fps: f64,
-    file_start: f64,
-    snapshot: &QualityRunSnapshot,
-    default_frame_step: u32,
-) -> serde_json::Value {
-    let success =
-        cell.state.eq(&QualityCellState::Done) && cell.summary.is_some_and(|value| !value.is_nan());
-    let saved_state = if cell.state == QualityCellState::Done && !success {
-        QualityCellState::Failed
-    } else {
-        cell.state
-    };
-    let fps = if cell.fps.is_finite() && cell.fps > 0.0 {
-        cell.fps
-    } else {
-        file_fps
-    };
-    let start = if cell.start_seconds.is_finite() && cell.start_seconds != 0.0 {
-        cell.start_seconds
-    } else {
-        file_start
-    };
-    let frame_step = if cell.frame_step > 0 {
-        cell.frame_step
-    } else if metric == QualityMetric::Vmaf {
-        default_frame_step.max(1)
-    } else {
-        1
-    };
-    let frames: Vec<&(u32, f64)> = cell
-        .frames
-        .iter()
-        .filter(|(_, value)| value.is_finite())
-        .collect();
-    let frame_values: Vec<f64> = frames.iter().map(|(_, value)| *value).collect();
-    let frame_numbers: Vec<u32> = frames.iter().map(|(frame, _)| *frame).collect();
-    let actual_model = if metric == QualityMetric::Vmaf && cell.actual_model.is_empty() {
-        snapshot.actual_model.clone()
-    } else {
-        cell.actual_model.clone()
-    };
-    serde_json::json!({
-        "status": state_key(saved_state),
-        "success": success,
-        "summary": if success { persist_number(cell.summary.unwrap_or(0.0)) } else { serde_json::json!(0.0) },
-        "frames": frame_values,
-        "frame_numbers": frame_numbers,
-        "fps": finite_nonnegative(fps),
-        "start_seconds": finite_nonnegative(start),
-        "frame_step": frame_step,
-        "processed_frames": cell.processed_frames,
-        "error": cell.error,
-        "actual_model": actual_model,
-        "model_note": cell.model_note,
-        "error_2se": cell.error_2se.filter(|value| value.is_finite()),
-        "sampled": cell.sampled,
-        "total_frames": cell.total_frames,
-        "first_frame": cell.first_frame,
-    })
-}
-
-fn file_persist_json(
-    file: &QualityFileSnapshot,
-    snapshot: &QualityRunSnapshot,
-    default_frame_step: u32,
-) -> serde_json::Value {
-    let fps = finite_nonnegative(file.fps);
-    let start = finite_nonnegative(file.start_seconds);
-    let mut results = serde_json::Map::new();
-    for (index, metric) in QUALITY_METRICS.iter().enumerate() {
-        let cell = &file.cells[index];
-        let untouched = cell.state == QualityCellState::Waiting
-            && cell.summary.is_none()
-            && cell.frames.is_empty()
-            && cell.processed_frames == 0
-            && cell.error.is_empty()
-            && cell.model_note.is_empty()
-            && cell.actual_model.is_empty();
-        if untouched {
-            continue;
-        }
-        results.insert(
-            metric.label().to_owned(),
-            cell_persist_json(*metric, cell, fps, start, snapshot, default_frame_step),
-        );
-    }
-    serde_json::json!({
-        "path": file.path,
-        "status": state_key(file.state),
-        "recent_error": file.recent_error,
-        "fps": fps,
-        "start_seconds": start,
-        "results": serde_json::Value::Object(results),
-    })
-}
-
-/// 完整文档：旧配置字段原样保留，新增版本与 `evaluation` 结果。
-fn persisted_document_json(config: &serde_json::Value, snapshot: &QualityRunSnapshot) -> String {
-    let mut document = config.as_object().cloned().unwrap_or_default();
-    document.insert(
-        "version".to_owned(),
-        serde_json::Value::from(QUALITY_PERSIST_VERSION),
-    );
-    let config_subsample = subsample_step_from_config(Some(config));
-    let snapshot_frame_step = if snapshot.frame_step > 0 {
-        snapshot.frame_step
-    } else {
-        config_subsample
-    };
-    let candidates: Vec<String> = document
-        .get("candidates")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut ordered: Vec<&QualityFileSnapshot> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for path in &candidates {
-        if let Some(file) = snapshot.files.iter().find(|file| &file.path == path)
-            && seen.insert(path.clone())
-        {
-            ordered.push(file);
-        }
-    }
-    let files: Vec<serde_json::Value> = ordered
-        .into_iter()
-        .map(|file| file_persist_json(file, snapshot, snapshot_frame_step))
-        .collect();
-    let metrics: Vec<&str> = snapshot
-        .metrics
-        .iter()
-        .map(|metric| metric.label())
-        .collect();
-    document.insert(
-        "evaluation".to_owned(),
-        serde_json::json!({
-            "reference": snapshot.reference,
-            "note": snapshot.note,
-            "actual_model": snapshot.actual_model,
-            "frame_step": snapshot_frame_step,
-            "running": snapshot.running,
-            "finished": snapshot.finished,
-            "cancelled": snapshot.cancelled,
-            "error": snapshot.error,
-            "metrics": metrics,
-            "log": snapshot.log,
-            "files": files,
-        }),
-    );
-    serde_json::Value::Object(document).to_string()
+    page_config(page).to_json_value()
 }
 
 /// 协调器持锁写入：只有成功落盘后才更新指纹；瞬时失败置脏供下一次 render/状态迁移重试。
@@ -1927,765 +1246,295 @@ fn persist_locked(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn restore_cell(
-    saved: &serde_json::Value,
-    metric: QualityMetric,
-    default_frame_step: u32,
-    file_fps: f64,
-    file_start: f64,
-) -> (QualityCellSnapshot, bool) {
-    let saved = saved.as_object();
-    let raw_state = saved
-        .and_then(|object| object.get("status"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(state_from_key)
-        .unwrap_or(QualityCellState::Waiting);
-    let was_running = raw_state == QualityCellState::Running;
-    let state = if was_running {
-        QualityCellState::Cancelled
-    } else {
-        raw_state
-    };
-    let summary = if state == QualityCellState::Done {
-        saved
-            .and_then(|object| object.get("summary"))
-            .and_then(restore_number)
-            .filter(|value| !value.is_nan())
-    } else {
-        None
-    };
-    let fps = saved
-        .and_then(|object| object.get("fps"))
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(file_fps);
-    let start_seconds = saved
-        .and_then(|object| object.get("start_seconds"))
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(file_start);
-    let frame_step = saved
-        .and_then(|object| object.get("frame_step"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .unwrap_or_else(|| {
-            if metric == QualityMetric::Vmaf {
-                default_frame_step.max(1)
-            } else {
-                1
-            }
-        });
-    let frame_values: Vec<f64> = saved
-        .and_then(|object| object.get("frames"))
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_f64)
-                .filter(|value| value.is_finite())
-                .collect()
-        })
-        .unwrap_or_default();
-    let frame_numbers: Vec<u32> = saved
-        .and_then(|object| object.get("frame_numbers"))
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_u64)
-                .filter_map(|value| u32::try_from(value).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let frames: Vec<(u32, f64)> = if frame_numbers.len() == frame_values.len() {
-        frame_numbers.into_iter().zip(frame_values).collect()
-    } else {
-        frame_values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                (
-                    u32::try_from(index)
-                        .unwrap_or(u32::MAX)
-                        .saturating_mul(frame_step),
-                    value,
-                )
-            })
-            .collect()
-    };
-    let sampled = saved
-        .and_then(|object| object.get("sampled"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let processed_frames = saved
-        .and_then(|object| object.get("processed_frames"))
-        .and_then(serde_json::Value::as_u64)
-        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
-        .unwrap_or_else(|| {
-            if sampled {
-                frames.len() as u32
-            } else {
-                frames
-                    .last()
-                    .map(|(frame, _)| frame.saturating_add(1))
-                    .unwrap_or(frames.len() as u32)
-            }
-        });
-    let error_2se = saved
-        .and_then(|object| object.get("error_2se"))
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite());
-    let total_frames = saved
-        .and_then(|object| object.get("total_frames"))
-        .and_then(serde_json::Value::as_u64)
-        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
-        .unwrap_or(0);
-    let first_frame = saved
-        .and_then(|object| object.get("first_frame"))
-        .and_then(serde_json::Value::as_u64)
-        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
-        .unwrap_or(0);
-    let text = |key: &str| -> String {
-        saved
-            .and_then(|object| object.get(key))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    (
-        QualityCellSnapshot {
-            state,
-            summary,
-            frames,
-            processed_frames,
-            error: text("error"),
-            model_note: text("model_note"),
-            actual_model: text("actual_model"),
-            fps,
-            start_seconds,
-            frame_step,
-            error_2se,
-            sampled,
-            total_frames,
-            first_frame,
-        },
-        was_running,
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn restore_file(
-    saved: &serde_json::Value,
-    default_frame_step: u32,
-) -> Option<(QualityFileSnapshot, bool)> {
-    let path = saved
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if path.is_empty() || !Path::new(&path).is_file() {
-        return None;
-    }
-    let file_fps = saved
-        .get("fps")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(0.0);
-    let file_start = saved
-        .get("start_seconds")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(0.0);
-    let mut cells: [QualityCellSnapshot; 4] = Default::default();
-    let mut had_running = false;
-    if let Some(results) = saved.get("results").and_then(serde_json::Value::as_object) {
-        for (key, value) in results {
-            if let Some((index, metric)) = metric_from_key(key) {
-                let (cell, was_running) =
-                    restore_cell(value, metric, default_frame_step, file_fps, file_start);
-                cells[index] = cell;
-                had_running |= was_running;
-            }
-        }
-    }
-    let raw_file_state = saved
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .and_then(state_from_key);
-    let mut state = raw_file_state.unwrap_or_else(|| {
-        if cells
-            .iter()
-            .any(|cell| cell.state == QualityCellState::Done)
-        {
-            QualityCellState::Done
-        } else if cells
-            .iter()
-            .any(|cell| cell.state == QualityCellState::Failed)
-        {
-            QualityCellState::Failed
-        } else if cells
-            .iter()
-            .any(|cell| cell.state == QualityCellState::Cancelled)
-        {
-            QualityCellState::Cancelled
-        } else {
-            QualityCellState::Waiting
-        }
-    });
-    if state == QualityCellState::Running {
-        state = QualityCellState::Cancelled;
-        had_running = true;
-    }
-    let mut fps = file_fps;
-    if fps <= 0.0 {
-        fps = cells
-            .iter()
-            .map(|cell| cell.fps)
-            .find(|fps| fps.is_finite() && *fps > 0.0)
-            .unwrap_or(0.0);
-    }
-    let mut start_seconds = file_start;
-    if start_seconds == 0.0 {
-        start_seconds = cells
-            .iter()
-            .map(|cell| cell.start_seconds)
-            .find(|start| start.is_finite() && *start != 0.0)
-            .unwrap_or(0.0);
-    }
-    let recent_error = saved
-        .get("recent_error")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    Some((
-        QualityFileSnapshot {
-            path,
-            state,
-            recent_error,
-            fps,
-            start_seconds,
-            cells,
-        },
-        had_running,
-    ))
-}
-
-/// 解析新版 `evaluation` 对象；旧版仅配置文档（无 `evaluation`）返回 `None`。
-#[cfg(not(target_arch = "wasm32"))]
-fn restored_snapshot_from_document(value: &serde_json::Value) -> Option<QualityRunSnapshot> {
-    let evaluation = value.get("evaluation")?.as_object()?;
-    let config_step = subsample_step_from_config(Some(value));
-    let saved_snapshot_step = evaluation
-        .get("frame_step")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|step| u32::try_from(step).ok())
-        .filter(|step| *step > 0);
-    let restore_default_step = saved_snapshot_step.unwrap_or(config_step);
-    let mut files = Vec::new();
-    let mut had_running = false;
-    if let Some(saved_files) = evaluation
-        .get("files")
-        .and_then(serde_json::Value::as_array)
-    {
-        for saved_file in saved_files {
-            if let Some((file, was_running)) = restore_file(saved_file, restore_default_step) {
-                had_running |= was_running;
-                files.push(file);
-            }
-        }
-    }
-    let snapshot_frame_step = saved_snapshot_step
-        .or_else(|| {
-            files.iter().find_map(|file| {
-                let cell = &file.cells[metric_index(QualityMetric::Vmaf)];
-                (cell.frame_step > 0).then_some(cell.frame_step)
-            })
-        })
-        .unwrap_or(restore_default_step);
-    let saved_running = evaluation
-        .get("running")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let stale_running = saved_running || had_running;
-    let saved_cancelled = evaluation
-        .get("cancelled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let saved_finished = evaluation
-        .get("finished")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(!stale_running);
-    let text = |key: &str| -> String {
-        evaluation
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let actual_model = {
-        let top = text("actual_model");
-        if top.is_empty() {
-            files
-                .iter()
-                .find_map(|file| {
-                    file.cells
-                        .iter()
-                        .map(|cell| cell.actual_model.clone())
-                        .find(|model| !model.is_empty())
-                })
-                .unwrap_or_default()
-        } else {
-            top
-        }
-    };
-    let metrics = evaluation
-        .get("metrics")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|label| metric_from_key(label).map(|(_, metric)| metric))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let log = evaluation
-        .get("log")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let reference = text("reference");
-    let note = text("note");
-    let error = text("error");
-    if files.is_empty()
-        && !stale_running
-        && !saved_cancelled
-        && !saved_finished
-        && metrics.is_empty()
-        && log.is_empty()
-        && reference.is_empty()
-        && note.is_empty()
-        && error.is_empty()
-        && actual_model.is_empty()
-    {
-        return None;
-    }
-    Some(QualityRunSnapshot {
-        running: false,
-        finished: if stale_running { true } else { saved_finished },
-        cancelled: saved_cancelled || stale_running,
-        reference,
-        note,
-        actual_model,
-        frame_step: snapshot_frame_step,
-        metrics,
-        files,
-        log,
-        error,
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn mark_persisted_page_blocked(page: &mut QualityPageState, message: String) {
     page.persist_blocked = true;
+    page.persist_blocked_message = Some(message.clone());
     page.persist_error = Some(message.clone());
     if !page.errors.contains(&message) {
         page.errors.push(message);
     }
 }
 
-/// 原子写页面状态：同目录唯一临时文件 + 改名替换；已有文件损坏时拒绝覆盖。
+/// 原子写页面状态（委托 core 原生 helper；测试注入瞬时写失败）。
 #[cfg(not(target_arch = "wasm32"))]
 fn write_quality_json_atomic(path: &Path, text: &str) -> io::Result<()> {
-    write_quality_json_atomic_with_rename(path, text, |temp, target| fs::rename(temp, target))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_quality_json_atomic_with_rename(
-    path: &Path,
-    text: &str,
-    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
     #[cfg(test)]
     if TEST_FAIL_NEXT_QUALITY_WRITE.with(|flag| flag.replace(false)) {
         return Err(io::Error::other("simulated transient write failure"));
     }
-    let _guard = QUALITY_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(serde_json::Value::Object(object)) => {
-                let invalid_version = object.get("version").is_some_and(|version| {
-                    version.as_u64().is_none_or(|v| v > QUALITY_PERSIST_VERSION)
-                });
-                let invalid_evaluation = object
-                    .get("evaluation")
-                    .is_some_and(|evaluation| !evaluation.is_object());
-                if invalid_version || invalid_evaluation {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "QualityPage.json 版本或结果结构无效，保留原文件",
-                    ));
-                }
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "QualityPage.json 已损坏，保留原文件",
-                ));
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    core_write_quality_json_atomic(path, text)
+}
+
+/// 把共享恢复配置应用到页面编辑状态（桌面首次加载 / Web 宿主 GET 视图）。
+fn apply_restored_config(
+    page: &mut QualityPageState,
+    config: &QualityPageConfig,
+    model_field_present: bool,
+) {
+    page.reference = config.reference.clone();
+    page.candidates = config
+        .candidates
+        .iter()
+        .map(|path| QualityCandidateUi { path: path.clone() })
+        .collect();
+    page.head = config.head.clone();
+    page.tail = config.tail.clone();
+    page.metric_flags = config.metric_flags;
+    page.sampling_flags = config.sampling_flags;
+    page.thresholds = config.thresholds.clone();
+    page.trim_edges = config.trim_edges;
+    page.trim_outliers = config.trim_outliers;
+    page.pool_index = config.pool_index.min(POOL_OPTIONS.len() - 1);
+    page.subsample_index = config.subsample_index.min(SUBSAMPLE_OPTIONS.len() - 1);
+    page.pending_model = None;
+    if model_field_present {
+        page.pending_model = Some(if config.model.is_auto() {
+            ("AUTO".to_owned(), false, false)
+        } else {
+            (
+                config.model.label.clone(),
+                config.model.cuda,
+                config.model.local,
+            )
+        });
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("QualityPage.json");
-    let sequence = QUALITY_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-    let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
-    let result = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    page.local_models.clear();
+    for path in &config.local_models {
+        page.local_models.push(VmafModelItem::local(path));
     }
-    result
+    page.chart_metric = config.chart_metric;
 }
 
 /// 从磁盘恢复页面配置与整轮评测结果（新版返回恢复快照；旧版无结果返回 `None`）。
 ///
-/// 浏览器端没有本机 `QualityPage.json`，恒返回 `None`。
+/// 仅桌面本地文件桥使用；浏览器端由宿主 GET 服务端页面（见
+/// [`apply_quality_page_host_snapshot`]）。
+#[cfg(not(target_arch = "wasm32"))]
 fn load_persisted_page(app: &AppState, page: &mut QualityPageState) -> Option<QualityRunSnapshot> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, page);
-        return None;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let path = persist_path(app);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let config = persisted_config_value(page);
-                page.last_persisted =
-                    persisted_document_json(&config, &QualityRunSnapshot::default());
-                return None;
-            }
-            Err(error) => {
-                mark_persisted_page_blocked(
-                    page,
-                    format!("读取质量评测页面状态失败，已保留原文件并暂停自动保存：{error}"),
-                );
-                return None;
-            }
-        };
-        let value = match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(value @ serde_json::Value::Object(_)) => value,
-            Ok(_) => {
-                mark_persisted_page_blocked(
-                    page,
-                    "质量评测页面状态文件损坏（顶层不是对象），已保留原文件并暂停自动保存。"
-                        .to_owned(),
-                );
-                return None;
-            }
-            Err(error) => {
-                mark_persisted_page_blocked(
-                    page,
-                    format!(
-                        "质量评测页面状态文件损坏（JSON 无法解析：{error}），已保留原文件并暂停自动保存。"
-                    ),
-                );
-                return None;
-            }
-        };
-        if let Some(version) = value.get("version") {
-            match version.as_u64() {
-                Some(version) if version <= QUALITY_PERSIST_VERSION => {}
-                Some(version) => {
-                    mark_persisted_page_blocked(
-                        page,
-                        format!(
-                            "质量评测页面状态版本较新（{version}），已保留原文件并暂停自动保存。"
-                        ),
-                    );
-                    return None;
-                }
-                None => {
-                    mark_persisted_page_blocked(
-                        page,
-                        "质量评测页面状态文件损坏（版本字段无效），已保留原文件并暂停自动保存。"
-                            .to_owned(),
-                    );
-                    return None;
-                }
-            }
+    let path = persist_path(app);
+    let text = match read_quality_page_text(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            let config = persisted_config_value(page);
+            page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
+            return None;
         }
-        if value
-            .get("evaluation")
-            .is_some_and(|evaluation| !evaluation.is_object())
-        {
+        Err(error) => {
             mark_persisted_page_blocked(
                 page,
-                "质量评测页面状态文件损坏（结果字段不是对象），已保留原文件并暂停自动保存。"
-                    .to_owned(),
+                format!("读取质量评测页面状态失败，已保留原文件并暂停自动保存：{error}"),
             );
             return None;
         }
-        if let Some(text) = value.get("reference").and_then(serde_json::Value::as_str) {
-            page.reference = text.to_owned();
+    };
+    let value = match validate_quality_document_text(&text) {
+        Ok(value) => value,
+        Err(problem) => {
+            mark_persisted_page_blocked(page, problem.load_message());
+            return None;
         }
-        let had_candidates_config = value
-            .get("candidates")
-            .and_then(serde_json::Value::as_array)
-            .is_some();
-        if let Some(items) = value
-            .get("candidates")
-            .and_then(serde_json::Value::as_array)
-        {
-            page.candidates = items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|path| QualityCandidateUi {
-                    path: path.to_owned(),
-                })
-                .collect();
+    };
+    let restored = restore_page_document(&value, &|candidate| Path::new(candidate).is_file());
+    apply_restored_config(page, &restored.config, restored.model_field_present);
+    let snapshot = restored.snapshot;
+    if let Some(snapshot) = &snapshot {
+        if !snapshot.note.is_empty() {
+            page.model_note = snapshot.note.clone();
         }
-        for (key, target) in [("duration", &mut page.duration), ("start", &mut page.start)] {
-            if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
-                *target = text.to_owned();
-            }
-        }
-        let mut has_sampling_config = false;
-        if let Some(flags) = value
-            .get("metric_flags")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, flag) in flags.iter().take(4).enumerate() {
-                page.metric_flags[index] = flag.as_bool().unwrap_or(true);
-            }
-            // 旧版（v2 及更早）没有抽样字段：启用项一律按常规全量恢复，保持旧口径。
-            if value.get("sampling_flags").is_none() {
-                page.sampling_flags = [false; 4];
-            }
-        }
-        if let Some(flags) = value
-            .get("sampling_flags")
-            .and_then(serde_json::Value::as_array)
-        {
-            has_sampling_config = true;
-            for (index, flag) in flags.iter().take(4).enumerate() {
-                page.sampling_flags[index] = flag.as_bool().unwrap_or(false);
-            }
-        }
-        if let Some(thresholds) = value
-            .get("thresholds")
-            .and_then(serde_json::Value::as_array)
-        {
-            has_sampling_config = true;
-            for (index, threshold) in thresholds.iter().take(4).enumerate() {
-                if let Some(text) = threshold.as_str() {
-                    page.thresholds[index] = text.to_owned();
-                } else if let Some(number) = threshold.as_f64() {
-                    page.thresholds[index] = serde_json::to_string(&number).unwrap_or_default();
-                }
-            }
-        }
-        if has_sampling_config {
-            // 关闭项的抽样标记无意义，统一清零避免持久化噪音。
-            for index in 0..4 {
-                if !page.metric_flags[index] {
-                    page.sampling_flags[index] = false;
-                }
-            }
-        }
-        if let Some(edges) = value.get("trim_edges").and_then(serde_json::Value::as_bool) {
-            page.trim_edges = edges;
-        }
-        if let Some(outliers) = value
-            .get("trim_outliers")
-            .and_then(serde_json::Value::as_bool)
-        {
-            page.trim_outliers = outliers;
-        }
-        if let Some(pool) = value.get("pool_index").and_then(serde_json::Value::as_u64) {
-            page.pool_index = (pool as usize).min(POOL_OPTIONS.len() - 1);
-        }
-        if let Some(subsample) = value
-            .get("subsample_index")
-            .and_then(serde_json::Value::as_u64)
-        {
-            page.subsample_index = (subsample as usize).min(SUBSAMPLE_OPTIONS.len() - 1);
-        }
-        if let Some(model) = value.get("model").and_then(serde_json::Value::as_object) {
-            let label = model
-                .get("label")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("AUTO")
-                .to_owned();
-            let cuda = model
-                .get("cuda")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let local = model
-                .get("local")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if label.eq_ignore_ascii_case("AUTO") {
-                page.pending_model = Some(("AUTO".to_owned(), false, false));
-            } else {
-                page.pending_model = Some((label, cuda, local));
-            }
-        }
-        if let Some(models) = value
-            .get("local_models")
-            .and_then(serde_json::Value::as_array)
-        {
-            for path in models.iter().filter_map(serde_json::Value::as_str) {
-                page.local_models.push(VmafModelItem::local(path));
-            }
-        }
-        if let Some(metric) = value
-            .get("chart_metric")
-            .and_then(serde_json::Value::as_u64)
-        {
-            page.chart_metric = (metric as usize).min(3);
-        }
-        let mut restored = restored_snapshot_from_document(&value);
-        if let Some(snapshot) = &mut restored {
-            let mut candidate_paths: Vec<String> = page
-                .candidates
-                .iter()
-                .filter(|candidate| Path::new(&candidate.path).is_file())
-                .map(|candidate| candidate.path.clone())
-                .collect();
-            // 有候选配置时用户列表是权威来源：磁盘里的旧结果不得把已移除候选加回来。
-            if !had_candidates_config {
-                for file in &snapshot.files {
-                    if !candidate_paths.iter().any(|path| path == &file.path) {
-                        candidate_paths.push(file.path.clone());
-                    }
-                }
-            }
-            page.candidates = candidate_paths
-                .iter()
-                .map(|path| QualityCandidateUi { path: path.clone() })
-                .collect();
-            // 恢复行顺序跟随候选列表（用户可能重排或新增尚未评测的候选）。
-            let mut ordered = Vec::with_capacity(snapshot.files.len());
-            for candidate in &page.candidates {
-                if let Some(position) = snapshot
-                    .files
-                    .iter()
-                    .position(|file| file.path == candidate.path)
-                    && !ordered
-                        .iter()
-                        .any(|file: &QualityFileSnapshot| file.path == candidate.path)
-                {
-                    ordered.push(snapshot.files[position].clone());
-                }
-            }
-            snapshot.files = ordered;
-            if snapshot.metrics.is_empty() {
-                snapshot.metrics = page.selected_metrics();
-            }
-            if snapshot.actual_model.is_empty() {
-                snapshot.actual_model = snapshot
-                    .files
-                    .iter()
-                    .find_map(|file| {
-                        file.cells
-                            .iter()
-                            .map(|cell| cell.actual_model.clone())
-                            .find(|model| !model.is_empty())
-                    })
-                    .unwrap_or_default();
-            }
-            if !snapshot.note.is_empty() {
-                page.model_note = snapshot.note.clone();
-            }
-            page.last_persisted = persisted_document_json(&persisted_config_value(page), snapshot);
-        } else {
-            let config = persisted_config_value(page);
-            page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
-        }
-        restored
+        page.last_persisted = persisted_document_json(&persisted_config_value(page), snapshot);
+    } else {
+        let config = persisted_config_value(page);
+        page.last_persisted = persisted_document_json(&config, &QualityRunSnapshot::default());
     }
+    snapshot
 }
 
-/// UI 帧末保存入口：有宿主时统一交给实时协调器，持同一锁读取最新配置与快照。
+/// 桌面 UI 帧末保存入口：有宿主时统一交给实时协调器，持同一锁读取最新配置与快照。
+#[cfg(not(target_arch = "wasm32"))]
 fn save_persisted_page(
     app: &AppState,
     page: &mut QualityPageState,
     run_state: Option<&QualityRunState>,
 ) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, page, run_state);
+    if page.persist_blocked {
         return false;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if page.persist_blocked {
-            return false;
-        }
-        let config = persisted_config_value(page);
-        let result = if let Some(state) = run_state {
-            state.persist_page(&app.data.root, config)
+    let config = persisted_config_value(page);
+    let result = if let Some(state) = run_state {
+        state.persist_page(&app.data.root, config)
+    } else {
+        let json = persisted_document_json(&config, &QualityRunSnapshot::default());
+        if json == page.last_persisted {
+            Ok(PersistResult {
+                changed: false,
+                json,
+            })
         } else {
-            let json = persisted_document_json(&config, &QualityRunSnapshot::default());
-            if json == page.last_persisted {
-                Ok(PersistResult {
-                    changed: false,
-                    json,
-                })
+            write_quality_json_atomic(&persist_path(app), &json).map(|()| PersistResult {
+                changed: true,
+                json,
+            })
+        }
+    };
+    match result {
+        Ok(outcome) => {
+            page.last_persisted = outcome.json;
+            page.persist_error = None;
+            outcome.changed
+        }
+        Err(error) => {
+            if error.kind() == io::ErrorKind::InvalidData {
+                mark_persisted_page_blocked(
+                    page,
+                    "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。".to_owned(),
+                );
             } else {
-                write_quality_json_atomic(&persist_path(app), &json).map(|()| PersistResult {
-                    changed: true,
-                    json,
-                })
+                page.persist_error = Some(format!("保存质量评测页面状态失败：{error}"));
             }
-        };
-        match result {
-            Ok(outcome) => {
-                page.last_persisted = outcome.json;
-                page.persist_error = None;
-                outcome.changed
-            }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    mark_persisted_page_blocked(
-                        page,
-                        "质量评测页面状态文件损坏或版本不兼容，已保留原文件并暂停自动保存。"
-                            .to_owned(),
-                    );
-                } else {
-                    page.persist_error = Some(format!("保存质量评测页面状态失败：{error}"));
+            false
+        }
+    }
+}
+
+/// Web/宿主持久化首次加载中的临时状态提示（加载完成即清除，非永久文案/控件）。
+const HOST_PAGE_LOADING_STATUS: &str = "正在读取质量评测页面状态…";
+
+/// 应用宿主共享状态：会话代次重置、GET 视图应用（配置/blocked/错误/快照）与错误提示。
+///
+/// - Loading：加载完成前不置 `persist_loaded`（开始评测/配置编辑/写入全部门控）；
+/// - Ready：应用服务端配置到 `QualityPageState`（core `QualityPageConfig`）、把宿主按
+///   core 共享恢复逻辑得到的快照（含 frames/曲线）写回 `QualityRunState`；blocked 显示
+///   消息并暂停写入；
+/// - Failed：明确报错并保持未加载（不回退旧无持久化/本地文件路径）。
+fn apply_quality_page_host_snapshot(
+    page: &mut QualityPageState,
+    snapshot: &QualityPageHostSnapshot,
+    run_state: Option<&QualityRunState>,
+) {
+    if snapshot.epoch != page.persist_epoch {
+        // 会话结束/重置：清理本地页面配置、结果、错误与待保存状态（服务端文件保留）。
+        let epoch = snapshot.epoch;
+        *page = QualityPageState::default();
+        page.persist_epoch = epoch;
+        if let Some(state) = run_state {
+            state.reset();
+        }
+    }
+    if snapshot.load_revision != page.persist_host_revision {
+        page.persist_host_revision = snapshot.load_revision;
+        match snapshot.load.as_ref() {
+            Some(QualityPageHostLoad::Ready(view)) => {
+                if let Some(load_error) = page.persist_load_error.take() {
+                    page.errors.retain(|error| error != &load_error);
                 }
-                false
+                if let Some(blocked_message) = page.persist_blocked_message.take() {
+                    page.errors.retain(|error| error != &blocked_message);
+                }
+                if let Some(blocked) = &view.blocked {
+                    mark_persisted_page_blocked(page, blocked.message.clone());
+                    page.persist_loaded = true;
+                } else {
+                    if let Some(document) = &view.document {
+                        let config = QualityPageConfig::from_document(document);
+                        let model_field_present = document
+                            .get("model")
+                            .and_then(serde_json::Value::as_object)
+                            .is_some();
+                        apply_restored_config(page, &config, model_field_present);
+                    }
+                    page.persist_blocked = false;
+                    page.persist_error = None;
+                    page.persist_loaded = true;
+                }
+                if page.status == HOST_PAGE_LOADING_STATUS {
+                    page.status.clear();
+                }
+                if let Some(restored) = &view.snapshot
+                    && let Some(state) = run_state
+                    && !state.snapshot().running
+                {
+                    let _ = state.restore_snapshot(restored.clone());
+                }
+                page.last_persisted = persisted_config_value(page).to_string();
+            }
+            Some(QualityPageHostLoad::Failed(message)) => {
+                page.persist_loaded = false;
+                page.persist_error = Some(message.clone());
+                page.persist_load_error = Some(message.clone());
+                if !page.errors.contains(message) {
+                    page.errors.push(message.clone());
+                }
+                if page.status == HOST_PAGE_LOADING_STATUS {
+                    page.status.clear();
+                }
+            }
+            Some(QualityPageHostLoad::Loading) | None => {
+                if !page.persist_loaded && page.status.is_empty() {
+                    page.status = HOST_PAGE_LOADING_STATUS.to_owned();
+                }
             }
         }
     }
+    if snapshot.error_revision != page.persist_host_error_revision {
+        page.persist_host_error_revision = snapshot.error_revision;
+        if let Some(error) = &snapshot.error {
+            page.persist_error = Some(error.clone());
+            page.persist_host_error = Some(error.clone());
+            if !page.errors.contains(error) {
+                page.errors.push(error.clone());
+            }
+        } else {
+            if let Some(previous) = page.persist_host_error.take() {
+                page.errors.retain(|error| error != &previous);
+            }
+            if !page.persist_blocked {
+                page.persist_error = None;
+            }
+        }
+    }
+}
+
+/// Web/宿主帧末配置保存：仅在已加载、未 blocked、未运行且配置指纹变化时提交宿主。
+///
+/// 宿主负责单飞/合并/失败重试；运行中冻结（不提交），终态后指纹差异会自动补存最新配置。
+fn save_host_persisted_page(
+    page: &mut QualityPageState,
+    run_state: Option<&QualityRunState>,
+    host: &Arc<dyn QualityPagePersistence>,
+) -> bool {
+    if !page.persist_loaded || page.persist_blocked {
+        return false;
+    }
+    if run_state.is_some_and(|state| state.snapshot().running) {
+        return false;
+    }
+    let config = page_config(page);
+    let fingerprint = config.to_json_value().to_string();
+    if fingerprint == page.last_persisted {
+        return false;
+    }
+    host.save_config(config);
+    page.last_persisted = fingerprint;
+    true
+}
+
+/// 开始评测按钮的可用条件（共享页面用；Web 需完成持久化页面加载后才启用）。
+fn quality_start_enabled(
+    host_installed: bool,
+    running: bool,
+    model_checking: bool,
+    web_blocked: bool,
+    persist_loaded: bool,
+) -> bool {
+    host_installed && (running || (!model_checking && persist_loaded)) && !web_blocked
+}
+
+/// 会话结束/重置：清除质量页面 egui 临时状态（配置/结果/待保存/错误）；服务端文件保留，
+/// 新会话重新 GET。
+pub fn reset_page_state(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove_temp::<QualityPageState>(egui::Id::unique("tools-quality"));
+    });
 }
 
 /// 键盘排序（Alt+↑/↓）后的候选新下标；越界返回 `None`。
@@ -2707,6 +1556,10 @@ fn keyboard_move_target(len: usize, from: usize, up: bool) -> Option<usize> {
 const PAGE_SCROLL_NARROW_WIDTH: f32 = 700.0;
 const PAGE_SCROLL_MIN_FIT_HEIGHT_WIDE: f32 = 577.0;
 const PAGE_SCROLL_MIN_FIT_HEIGHT_NARROW: f32 = 615.0;
+
+/// 3FUI Panel3/Panel7 列对齐行所需的最小内容宽度：标签 130 + 4 列 100 + 信息图标 30
+/// + 右侧复选（「剔除最高、最低各 5%」约 152）。更窄时换行/压缩但保持层级与顺序。
+const QUALITY_ROW_WIDE_WIDTH: f32 = 720.0;
 
 /// 指标三态控件：关闭（空框）→ 抽样（横线）→ 常规全量（对勾）→ 关闭。
 ///
@@ -2816,8 +1669,31 @@ fn metric_tristate(
     response
 }
 
-/// 单个指标的三态控件 + 2SE 上限输入框（仅抽样项可编辑）。
-fn render_metric_control(
+/// 右对齐标签单元（3FUI `TextAlign=MiddleRight` + 右内边距 10；宽约 130）。
+fn right_label_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: &str,
+    theme: &theme::Theme,
+    hover: Option<&str>,
+) {
+    super::cell(ui, width, 32.0, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(10.0);
+            let response = ui.label(
+                egui::RichText::new(text)
+                    .size(theme.font_small)
+                    .color(theme.text_secondary),
+            );
+            if let Some(tip) = hover {
+                response.on_hover_text(tip);
+            }
+        });
+    });
+}
+
+/// 单个指标的三态控件（关闭 → 抽样横线 → 全量对勾）；不含 2SE 输入框。
+fn render_metric_toggle(
     ui: &mut egui::Ui,
     page: &mut QualityPageState,
     index: usize,
@@ -2835,21 +1711,61 @@ fn render_metric_control(
             page.cycle_metric_mode(index);
         }
     });
-    ui.add_enabled_ui(enabled && mode == QualityMetricMode::Sampled, |ui| {
+}
+
+/// 单个指标的 2SE 上限输入框：仅自适应抽样项可编辑，其余禁用并保留文本。
+fn render_threshold_field(
+    ui: &mut egui::Ui,
+    page: &mut QualityPageState,
+    index: usize,
+    enabled: bool,
+    theme: &theme::Theme,
+) {
+    let editable = enabled && page.threshold_editable(index);
+    let metric = QUALITY_METRICS[index];
+    ui.add_enabled_ui(editable, |ui| {
         let field = widgets::text_field(
             ui,
             format!("quality-threshold-{index}"),
             &mut page.thresholds[index],
-            DEFAULT_PSNR_THRESHOLD,
-            64.0,
+            threshold_default_text(index),
+            90.0,
         );
         record_anchor(field.rect, &format!("tools.quality.threshold_{index}"));
+        let _ = theme;
         field.on_hover_text(format!(
-            "{} 的 2SE 上限：严格小于该值即提前停止抽样；填 0 则逐帧全量。",
-            label
+            "{} 的 2SE 上限（与分数同单位）：有效 2SE 严格小于该值时停止抽样；填 0 表示逐帧计分。",
+            metric.label()
         ));
     });
-    ui.add_space(6.0);
+}
+
+/// 「掐头去尾」复选（要评测的项目行右侧；切换片头/片尾水印与自动 trim 语义）。
+fn render_trim_edges_checkbox(
+    ui: &mut egui::Ui,
+    page: &mut QualityPageState,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        widgets::param_checkbox(ui, "掐头去尾", &mut page.trim_edges).on_hover_text(
+            "原视频满 30 分钟时开头和结尾各跳过约 5 分钟；切点按关键帧对齐（关键帧组短于 6 分钟时跳到相邻关键帧）；手填时间戳优先，只自动处理留空的一端；所有文件使用共同评测区间。",
+        )
+    })
+    .inner
+}
+
+/// 「剔除最高、最低各 5%」复选（2SE 上限行右侧）。
+fn render_trim_outliers_checkbox(
+    ui: &mut egui::Ui,
+    page: &mut QualityPageState,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        widgets::param_checkbox(ui, "剔除最高、最低各 5%", &mut page.trim_outliers).on_hover_text(
+            "原视频满 10 分钟且非图片时，每项指标单独排序并剔除最高、最低各 5% 的帧权重后再汇总；只影响评分统计，不删除图表帧，也不改变码率。",
+        )
+    })
+    .inner
 }
 
 /// 渲染质量评测页。
@@ -2877,13 +1793,31 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
     let web_blocked = web_block.is_some();
     let web_reason = web_block.clone().unwrap_or_default();
 
-    let run_state = current_host().and_then(|host| host.quality_run_state());
-    if !page.persist_loaded {
-        let restored = load_persisted_page(app, page);
-        if let (Some(state), Some(snapshot)) = (&run_state, restored) {
-            let _ = state.restore_snapshot(snapshot);
+    let host = current_host();
+    let run_state = host.as_ref().and_then(|host| host.quality_run_state());
+    let page_host = host
+        .as_ref()
+        .and_then(|host| host.quality_page_persistence());
+    if let Some(page_host) = &page_host {
+        // Web/宿主：先应用共享状态（会话代次/已返回视图），未加载则请求首次 GET 并同帧
+        // 反映 Loading；加载完成前不置 persist_loaded（开始评测/配置编辑/写入门控）。
+        let mut host_snapshot = page_host.snapshot();
+        apply_quality_page_host_snapshot(page, &host_snapshot, run_state.as_deref());
+        if !page.persist_loaded {
+            page_host.ensure_loaded();
+            host_snapshot = page_host.snapshot();
+            apply_quality_page_host_snapshot(page, &host_snapshot, run_state.as_deref());
         }
-        page.persist_loaded = true;
+    } else if !page.persist_loaded {
+        // 桌面：本地 QualityPage.json 文件桥（既有行为不变）。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let restored = load_persisted_page(app, page);
+            if let (Some(state), Some(snapshot)) = (&run_state, restored) {
+                let _ = state.restore_snapshot(snapshot);
+            }
+            page.persist_loaded = true;
+        }
     }
     rebuild_models(page);
     poll_model_check(app, page);
@@ -3085,74 +2019,157 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             }
         });
     });
-    // ---- 评测参数（3FUI `Panel2`：标签 130 + 输入 150 + 标签 190 + 输入 150）----
+    // ---- 评测参数（上游 Dock Top 顺序：Panel3 要评测的项目 → Panel7 2SE 上限 → Panel2 片头/片尾）----
     super::flat_group(ui, |ui| {
+        // 5 行（Panel3 项目 / Panel7 2SE / Panel2 片头片尾 / Panel5 VMAF 标签 / Panel4 VMAF 控件）
+        // 在 100% 首屏高度内对齐上游，行间用紧凑垂直间距（仍保留分组与层级）。
+        ui.spacing_mut().item_spacing.y = 2.0;
         let enabled = !running;
-        super::tool_row(ui, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                super::cell(ui, 130.0, 32.0, |ui| {
-                    super::inline_label(ui, "进行评测的长度：");
-                });
-                super::cell(ui, 150.0, 32.0, |ui| {
-                    widgets::text_field(
-                        ui,
-                        "quality-duration",
-                        &mut page.duration,
-                        "不写 = 完整全片",
-                        150.0,
-                    );
-                });
-                super::cell(ui, 190.0, 32.0, |ui| {
-                    super::inline_label(ui, "从指定时间开始评测：");
-                });
-                super::cell(ui, 150.0, 32.0, |ui| {
-                    widgets::text_field(
-                        ui,
-                        "quality-start",
-                        &mut page.start,
-                        "不写 = 从头开始",
-                        150.0,
-                    );
-                });
-            });
-        });
-        ui.add_space(4.0);
         let labels = ["PSNR", "SSIM", "VMAF", "XPSNR"];
-        if ui.available_width() < PAGE_SCROLL_NARROW_WIDTH {
-            // 窄窗口（150%）下两行排布，避免整行超出页宽；宽窗口保持单行。
-            ui.horizontal_wrapped(|ui| {
-                let label_response = ui.label(
-                    egui::RichText::new("要评测的项目")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                label_response.on_hover_text(METRIC_REFERENCE);
-                widgets::info_icon(ui, METRIC_REFERENCE);
-                ui.add_space(6.0);
-                for (index, label) in labels.iter().enumerate().take(2) {
-                    render_metric_control(ui, page, index, label, enabled, &theme);
+        let wide_rows = ui.available_width() >= QUALITY_ROW_WIDE_WIDTH;
+        let head_watermark = page.head_watermark();
+        let tail_watermark = page.tail_watermark();
+
+        // ---- ① 要评测的项目（3FUI Panel3）：标签 130 | 四列 100 | 信息图标 | 掐头去尾 ----
+        if wide_rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 130.0, "要评测的项目", &theme, Some(METRIC_REFERENCE));
+                for (index, label) in labels.iter().enumerate() {
+                    super::cell(ui, 100.0, 32.0, |ui| {
+                        render_metric_toggle(ui, page, index, label, enabled, &theme);
+                    });
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for (index, label) in labels.iter().enumerate().skip(2) {
-                    render_metric_control(ui, page, index, label, enabled, &theme);
-                }
+                super::cell(ui, 30.0, 32.0, |ui| {
+                    let icon = widgets::info_icon(ui, OPTIONS_TOOLTIP);
+                    record_anchor(icon.rect, "tools.quality.options_info");
+                });
+                let checkbox = render_trim_edges_checkbox(ui, page, enabled);
+                record_anchor(checkbox.rect, "tools.quality.trim_edges");
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                let label_response = ui.label(
-                    egui::RichText::new("要评测的项目")
-                        .size(theme.font_small)
-                        .color(theme.text_secondary),
-                );
-                label_response.on_hover_text(METRIC_REFERENCE);
-                // 3FUI 的 HtmlColorLabel 带信息图标；用统一 painter 图标（不依赖 U+24D8 字形）。
-                widgets::info_icon(ui, METRIC_REFERENCE);
-                ui.add_space(6.0);
-                // 三态：关闭 → 自适应抽样（横线）→ 常规全量（对勾）；仅抽样项可编辑 2SE 上限。
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 110.0, "要评测的项目", &theme, Some(METRIC_REFERENCE));
                 for (index, label) in labels.iter().enumerate() {
-                    render_metric_control(ui, page, index, label, enabled, &theme);
+                    render_metric_toggle(ui, page, index, label, enabled, &theme);
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(24.0);
+                ui.add_space(110.0);
+                let icon = widgets::info_icon(ui, OPTIONS_TOOLTIP);
+                record_anchor(icon.rect, "tools.quality.options_info");
+                let checkbox = render_trim_edges_checkbox(ui, page, enabled);
+                record_anchor(checkbox.rect, "tools.quality.trim_edges");
+            });
+        }
+
+        // ---- ② 2SE 上限（3FUI Panel7）：标签 130 | 四列输入 90（对齐指标列）| 信息图标 | 去极值 ----
+        if wide_rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 130.0, "2SE 上限", &theme, Some(EXTREMES_TOOLTIP));
+                for index in 0..4 {
+                    super::cell(ui, 100.0, 32.0, |ui| {
+                        render_threshold_field(ui, page, index, enabled, &theme);
+                    });
+                }
+                super::cell(ui, 30.0, 32.0, |ui| {
+                    let icon = widgets::info_icon(ui, EXTREMES_TOOLTIP);
+                    record_anchor(icon.rect, "tools.quality.extremes_info");
+                });
+                let checkbox = render_trim_outliers_checkbox(ui, page, enabled);
+                record_anchor(checkbox.rect, "tools.quality.trim_outliers");
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 110.0, "2SE 上限", &theme, Some(EXTREMES_TOOLTIP));
+                for index in 0..4 {
+                    render_threshold_field(ui, page, index, enabled, &theme);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(24.0);
+                ui.add_space(110.0);
+                let icon = widgets::info_icon(ui, EXTREMES_TOOLTIP);
+                record_anchor(icon.rect, "tools.quality.extremes_info");
+                let checkbox = render_trim_outliers_checkbox(ui, page, enabled);
+                record_anchor(checkbox.rect, "tools.quality.trim_outliers");
+            });
+        }
+
+        // ---- ③ 片头/片尾时间戳（3FUI Panel2）：标签 130 + 输入 190，标签 110 + 输入 190 ----
+        if wide_rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 130.0, "片头时间戳", &theme, None);
+                ui.add_enabled_ui(enabled, |ui| {
+                    let field = widgets::text_field(
+                        ui,
+                        "quality-head",
+                        &mut page.head,
+                        head_watermark,
+                        190.0,
+                    );
+                    record_anchor(field.rect, "tools.quality.head");
+                    field.on_hover_text(
+                        "片头时间戳：留空时由「掐头去尾」决定自动/从头；手填值优先于自动切点。",
+                    );
+                });
+                right_label_cell(ui, 110.0, "片尾时间戳", &theme, None);
+                ui.add_enabled_ui(enabled, |ui| {
+                    let field = widgets::text_field(
+                        ui,
+                        "quality-tail",
+                        &mut page.tail,
+                        tail_watermark,
+                        190.0,
+                    );
+                    record_anchor(field.rect, "tools.quality.tail");
+                    field.on_hover_text(
+                        "片尾时间戳：留空时评至共同终点或由「掐头去尾」自动判断终点；手填值优先。",
+                    );
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 110.0, "片头时间戳", &theme, None);
+                ui.add_enabled_ui(enabled, |ui| {
+                    let field = widgets::text_field(
+                        ui,
+                        "quality-head",
+                        &mut page.head,
+                        head_watermark,
+                        190.0,
+                    );
+                    record_anchor(field.rect, "tools.quality.head");
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_height(32.0);
+                right_label_cell(ui, 110.0, "片尾时间戳", &theme, None);
+                ui.add_enabled_ui(enabled, |ui| {
+                    let field = widgets::text_field(
+                        ui,
+                        "quality-tail",
+                        &mut page.tail,
+                        tail_watermark,
+                        190.0,
+                    );
+                    record_anchor(field.rect, "tools.quality.tail");
+                });
             });
         }
 
@@ -3251,8 +2268,16 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| candidate.path.clone());
-                                ui.label(egui::RichText::new(text).size(theme.font_small))
+                                let response = ui
+                                    .label(egui::RichText::new(text).size(theme.font_small))
                                     .on_hover_text(&candidate.path);
+                                #[cfg(feature = "e2e")]
+                                super::record_anchor(
+                                    response.rect,
+                                    &format!("tools.quality.row.{index}"),
+                                );
+                                #[cfg(not(feature = "e2e"))]
+                                let _ = response;
                             });
                             for (metric_index, metric) in QUALITY_METRICS.iter().enumerate() {
                                 row.col(|ui| {
@@ -3450,8 +2475,13 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             } else {
                 widgets::ButtonTone::Positive
             };
-            let start_enabled =
-                current_host().is_some() && (running || !page.model_checking) && !web_blocked;
+            let start_enabled = quality_start_enabled(
+                host.is_some(),
+                running,
+                page.model_checking,
+                web_blocked,
+                page.persist_loaded,
+            );
             let start = ui.add_enabled_ui(start_enabled, |ui| {
                 widgets::semantic_button(ui, start_label, start_tone, button_width)
             });
@@ -3477,41 +2507,61 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
                     finish_web_start_attempt(page);
                 }
             }
-            let enabled = !running;
+            let enabled = !running && page.persist_loaded;
             let clear_one = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "清除记录", widgets::ButtonTone::Neutral, button_width)
             });
-            if clear_one.inner.clicked()
-                && let Some(state) = &run_state
-            {
+            record_anchor(clear_one.inner.rect, "tools.quality.clear");
+            if clear_one.inner.clicked() {
                 let path = page
                     .primary_selected()
                     .and_then(|index| page.candidates.get(index))
                     .map(|candidate| candidate.path.clone());
-                state.clear_records(path.as_deref());
+                if let Some(state) = &run_state {
+                    state.clear_records(path.as_deref());
+                }
+                // 本地 UI 语义先更新，再发服务端（失败由宿主报错并以服务端为准刷新）。
+                if let Some(host) = &page_host {
+                    host.clear_records(path);
+                }
             }
             let clear_all = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "清除全部", widgets::ButtonTone::Neutral, button_width)
             });
-            if clear_all.inner.clicked()
-                && let Some(state) = &run_state
-            {
-                state.clear_records(None);
+            record_anchor(clear_all.inner.rect, "tools.quality.clear_all");
+            if clear_all.inner.clicked() {
+                if let Some(state) = &run_state {
+                    state.clear_records(None);
+                }
+                if let Some(host) = &page_host {
+                    host.clear_records(None);
+                }
             }
             let remove_file = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "移除文件", widgets::ButtonTone::Danger, button_width)
             });
+            record_anchor(remove_file.inner.rect, "tools.quality.remove");
             if remove_file.inner.clicked() {
                 let indexes: Vec<usize> = page.selected_rows.iter().copied().collect();
+                let mut removed_paths = Vec::new();
                 for index in indexes.into_iter().rev() {
                     if index < page.candidates.len() {
                         let removed = page.candidates.remove(index);
+                        removed_paths.push(removed.path.clone());
                         if let Some(state) = &run_state {
                             state.remove_file(&removed.path);
                         }
                     }
                 }
+                removed_paths.reverse();
                 page.selected_rows.clear();
+                if let Some(host) = &page_host {
+                    let config = page_config(page);
+                    page.last_persisted = persisted_config_value(page).to_string();
+                    if !removed_paths.is_empty() {
+                        host.remove_files(removed_paths, false, config);
+                    }
+                }
             }
             if two_rows {
                 ui.end_row();
@@ -3519,11 +2569,17 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             let remove_all = ui.add_enabled_ui(enabled, |ui| {
                 widgets::semantic_button(ui, "移除全部", widgets::ButtonTone::Danger, button_width)
             });
+            record_anchor(remove_all.inner.rect, "tools.quality.remove_all");
             if remove_all.inner.clicked() {
                 page.candidates.clear();
                 page.selected_rows.clear();
                 if let Some(state) = &run_state {
                     state.remove_all();
+                }
+                if let Some(host) = &page_host {
+                    let config = page_config(page);
+                    page.last_persisted = persisted_config_value(page).to_string();
+                    host.remove_files(Vec::new(), true, config);
                 }
             }
             let export = ui.add_enabled_ui(enabled, |ui| {
@@ -3595,8 +2651,16 @@ fn render_page(app: &AppState, ui: &mut egui::Ui, page: &mut QualityPageState) {
             None => {}
         }
     }
-    // 帧末保存不使用本帧开头的旧 snapshot；协调器持锁读取实时状态与最新配置。
-    let _ = save_persisted_page(app, page, run_state.as_deref());
+    // 帧末保存不使用本帧开头的旧 snapshot；桌面协调器持锁读取实时状态与最新配置，
+    // Web 宿主按配置指纹单飞/合并提交并冻结运行中写入（终态后补存积压的最新配置）。
+    if let Some(host) = &page_host {
+        let _ = save_host_persisted_page(page, run_state.as_deref(), host);
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = save_persisted_page(app, page, run_state.as_deref());
+        }
+    }
 }
 
 /// 模型胶囊颜色（V1/V0、4K、观看距离、HFR/HDR、CUDA）。
@@ -3989,27 +3053,6 @@ pub(crate) static TEST_LIST_HEIGHT: std::sync::Mutex<Option<f32>> = std::sync::M
 ///
 /// 标签行：选择 VMAF 模型（覆盖刷新 + [取消] + 模型）| SubSample 132 | Pooling 150；
 /// 控件行：刷新 60 | [取消（检查中）] | 模型 Fill | SubSample 132 | Pooling 150。
-/// 长片掐头去尾/去极值复选项（宽屏并入模型标签行，窄屏单独一行）。
-fn render_trim_controls(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    trim_edges: &mut bool,
-    trim_outliers: &mut bool,
-) {
-    ui.add_enabled_ui(enabled, |ui| {
-        let edges = widgets::param_checkbox(ui, "掐头去尾", trim_edges).on_hover_text(
-            "原视频 ≥ 30 分钟时首尾各跳过约 5 分钟，切点对齐关键帧（GOP 短于 6 分钟时跳到相邻关键帧），所有输入取共同有效区间。默认关闭，会改变长片成绩口径。",
-        );
-        record_anchor(edges.rect, "tools.quality.trim_edges");
-        ui.add_space(6.0);
-        let outliers =
-            widgets::param_checkbox(ui, "剔除最高、最低各 5%", trim_outliers).on_hover_text(
-                "原视频 ≥ 10 分钟且非图片时，各指标单独剔除最高、最低各 5% 的帧权重再汇总分数/误差；只影响统计，不删除图表帧、不改变码率。默认关闭。",
-            );
-        record_anchor(outliers.rect, "tools.quality.trim_outliers");
-    });
-}
-
 fn render_model_selector(
     ui: &mut egui::Ui,
     page: &mut QualityPageState,
@@ -4045,9 +3088,6 @@ fn render_model_selector(
             model_tooltip.push_str(&description);
         }
     }
-    let wide_layout = ui.available_width() >= PAGE_SCROLL_NARROW_WIDTH;
-    let mut trim_edges = page.trim_edges;
-    let mut trim_outliers = page.trim_outliers;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.set_min_height(27.0);
@@ -4064,10 +3104,6 @@ fn render_model_selector(
                 )
                 .on_hover_text(&model_tooltip);
                 widgets::info_icon(ui, &model_tooltip);
-                if wide_layout {
-                    ui.add_space(6.0);
-                    render_trim_controls(ui, enabled, &mut trim_edges, &mut trim_outliers);
-                }
             },
         );
         super::cell(ui, SUBSAMPLE_WIDTH, 27.0, |ui| {
@@ -4256,13 +3292,6 @@ fn render_model_selector(
             );
         }
     });
-    if !wide_layout {
-        ui.horizontal_wrapped(|ui| {
-            render_trim_controls(ui, enabled, &mut trim_edges, &mut trim_outliers);
-        });
-    }
-    page.trim_edges = trim_edges;
-    page.trim_outliers = trim_outliers;
 }
 
 /// 统计待评测文件/指标中已有成绩的数量（3FUI 覆盖成绩询问用）。
@@ -4313,9 +3342,17 @@ fn submit_prepared_run(
         page.status = "选中的项目都已有成绩，无需重复评测".to_owned();
         return;
     }
+    // 当前页面配置随运行提交（Web 宿主写入 page_config；桌面宿主忽略并保持本地行为）。
+    let current_config = page_config(page);
     let submitted = current_host()
         .map(|host| {
-            host.submit_quality_run(prepared.job, commands, prepared.note, preserve_existing)
+            host.submit_quality_run_with_page_config(
+                prepared.job,
+                commands,
+                prepared.note,
+                preserve_existing,
+                Some(current_config),
+            )
         })
         .unwrap_or_else(|| Err("工具运行器不可用".to_owned()));
     match submitted {
@@ -4509,19 +3546,7 @@ fn start_quality_run(
             return Err("请至少选择一个评测项目".to_owned());
         }
         let sampling = page.sampling_config()?;
-        let start = match page.start.trim() {
-            "" => 0.0,
-            text => parse_time_seconds(text)
-                .ok_or_else(|| "开始时间格式无效，可填写秒数、分:秒 或 时:分:秒".to_owned())?,
-        };
-        let duration = match page.duration.trim() {
-            "" => None,
-            text => Some(
-                parse_time_seconds(text)
-                    .filter(|value| *value > 0.0)
-                    .ok_or_else(|| "评测长度格式无效，可填写秒数、分:秒 或 时:分:秒".to_owned())?,
-            ),
-        };
+        let (head_seconds, tail_seconds) = page.trim_bounds()?;
         let host = current_host().ok_or_else(|| "工具运行器不可用".to_owned())?;
         let reference_media = host
             .probe_media(FfmpegFeature::Quality, Path::new(&reference))
@@ -4603,16 +3628,16 @@ fn start_quality_run(
             model,
             subsample: page.effective_subsample(),
             pool: page.effective_pool(),
-            start,
-            duration,
+            start: 0.0,
+            duration: None,
             stats_dir,
             threads: None,
             vmaf_cuda,
             sampling,
             trim: QualityTrim {
                 edges: page.trim_edges,
-                head_seconds: None,
-                tail_seconds: None,
+                head_seconds,
+                tail_seconds,
                 outliers: page.trim_outliers,
             },
             seed: None,
@@ -4741,6 +3766,19 @@ fn export_text(
         "掐头去尾：{}；剔除最高、最低各 5%：{}\n",
         if page.trim_edges { "是" } else { "否" },
         if page.trim_outliers { "是" } else { "否" }
+    ));
+    text.push_str(&format!(
+        "片头时间戳：{}；片尾时间戳：{}\n",
+        if page.head.trim().is_empty() {
+            "（未填写）"
+        } else {
+            page.head.trim()
+        },
+        if page.tail.trim().is_empty() {
+            "（未填写）"
+        } else {
+            page.tail.trim()
+        }
     ));
     text.push_str("当前文件列表：\n");
     let actual_model = page
@@ -4972,6 +4010,77 @@ fn frame_timestamp(frame: u32, fps: f64, start_seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{secs:02}.{millis:03}")
 }
 
+/// 图表 x 轴帧上限：所有序列的最大帧号（至少为 1）。
+///
+/// 帧号取自逐帧数据本身（最后一个点），因此稀疏/跳帧序列也按真实帧号定位。
+fn chart_last_frame(series: &[ChartSeries]) -> u32 {
+    series
+        .iter()
+        .map(|(_, _, frames, _, _, _)| frames.last().map(|(frame, _)| *frame).unwrap_or(0))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// 图表 x 轴总范围：帧号上限 + 1（右边界位于最后一帧之后）。
+fn chart_total_frames(series: &[ChartSeries]) -> f64 {
+    f64::from(chart_last_frame(series) + 1)
+}
+
+/// 当前缩放下的视野跨度（帧数）。
+fn chart_span(total: f64, zoom: f32) -> f64 {
+    total / f64::from(zoom.max(1.0))
+}
+
+/// 当前缩放/偏移下的可见帧范围 `[from, to)`。
+///
+/// 偏移量是 `0..=1` 的视野起点比例；越界会被夹到合法范围。
+fn chart_view(total: f64, zoom: f32, offset: f32) -> (f64, f64) {
+    let span = chart_span(total, zoom);
+    let max_offset = (total - span).max(0.0);
+    let from = (f64::from(offset) * max_offset).clamp(0.0, max_offset);
+    (from, from + span)
+}
+
+/// y 轴分数范围：SSIM/VMAF 使用固定量程，PSNR/XPSNR 按有限数据 floor/ceil 自适应。
+fn chart_y_range(series: &[ChartSeries], metric: QualityMetric) -> (f64, f64) {
+    if metric == QualityMetric::Ssim {
+        (0.0, 1.0)
+    } else if metric == QualityMetric::Vmaf {
+        (0.0, 100.0)
+    } else {
+        let values: Vec<f64> = series
+            .iter()
+            .flat_map(|(_, _, frames, _, _, _)| frames.iter().map(|(_, value)| *value))
+            .filter(|value| value.is_finite())
+            .collect();
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let min = if min.is_finite() {
+            min.floor().max(0.0)
+        } else {
+            0.0
+        };
+        let max = if max.is_finite() {
+            max.ceil().max(min + 1.0)
+        } else {
+            100.0
+        };
+        (min, max)
+    }
+}
+
+/// 帧号 → 绘图区 x 坐标。
+fn chart_x_of(chart: egui::Rect, from: f64, span: f64, frame: f64) -> f32 {
+    chart.left() + ((frame - from) / span) as f32 * chart.width()
+}
+
+/// 分数 → 绘图区 y 坐标（越界值夹在绘图区内）。
+fn chart_y_of(chart: egui::Rect, y_range: (f64, f64), value: f64) -> f32 {
+    let ratio = ((value - y_range.0) / (y_range.1 - y_range.0)).clamp(0.0, 1.0);
+    chart.bottom() - ratio as f32 * chart.height()
+}
+
 /// 多文件折线图（颜色顺序与 3FUI 图表一致；支持滚轮缩放/拖动/悬浮帧提示）。
 fn multi_line_chart(
     ui: &mut egui::Ui,
@@ -5006,15 +4115,10 @@ fn multi_line_chart(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
     let ctx = ui.ctx().clone();
-    let max_frame = series
-        .iter()
-        .map(|(_, _, frames, _, _, _)| frames.last().map(|(frame, _)| *frame).unwrap_or(0))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let total = f64::from(max_frame + 1);
+    let max_frame = chart_last_frame(series);
+    let total = chart_total_frames(series);
     // 缩放：以当前视野中心为锚点。
-    let old_span = total / f64::from((*zoom).max(1.0));
+    let old_span = chart_span(total, *zoom);
     let old_from = f64::from(*offset) * (total - old_span).max(0.0);
     if response.hovered() {
         let scroll =
@@ -5032,10 +4136,9 @@ fn multi_line_chart(
             };
         }
     }
-    let span = total / f64::from((*zoom).max(1.0));
+    let span = chart_span(total, *zoom);
     let max_offset = (total - span).max(0.0);
-    let from = (f64::from(*offset) * max_offset).clamp(0.0, max_offset);
-    let to = from + span;
+    let (from, to) = chart_view(total, *zoom, *offset);
     if response.dragged() {
         let delta = ctx.input(|input| input.pointer.delta().x);
         if max_offset > 0.0 && delta.abs() > 0.0 {
@@ -5047,35 +4150,9 @@ fn multi_line_chart(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, theme.corner_md(), theme.chart_bg);
     let chart = rect.shrink2(egui::vec2(56.0, 24.0));
-    let y_range: (f64, f64) = if metric == QualityMetric::Ssim {
-        (0.0, 1.0)
-    } else if metric == QualityMetric::Vmaf {
-        (0.0, 100.0)
-    } else {
-        let values: Vec<f64> = series
-            .iter()
-            .flat_map(|(_, _, frames, _, _, _)| frames.iter().map(|(_, value)| *value))
-            .filter(|value| value.is_finite())
-            .collect();
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let min = if min.is_finite() {
-            min.floor().max(0.0)
-        } else {
-            0.0
-        };
-        let max = if max.is_finite() {
-            max.ceil().max(min + 1.0)
-        } else {
-            100.0
-        };
-        (min, max)
-    };
-    let x_of = |frame: f64| chart.left() + ((frame - from) / span) as f32 * chart.width();
-    let y_of = |value: f64| {
-        let ratio = ((value - y_range.0) / (y_range.1 - y_range.0)).clamp(0.0, 1.0);
-        chart.bottom() - ratio as f32 * chart.height()
-    };
+    let y_range = chart_y_range(series, metric);
+    let x_of = |frame: f64| chart_x_of(chart, from, span, frame);
+    let y_of = |value: f64| chart_y_of(chart, y_range, value);
     for step in 0..=4 {
         let value = y_range.0 + (y_range.1 - y_range.0) * step as f64 / 4.0;
         let y = y_of(value);
@@ -5202,8 +4279,13 @@ mod tests {
     #![allow(clippy::field_reassign_with_default)] // 逐字段构造页面测试状态，可读性更好。
 
     use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
 
-    use crate::pages::tools::{ToolNotifyLevel, ToolsHost};
+    use crate::pages::tools::{
+        QualityPageBlockedView, QualityPageHostSnapshot, QualityPageHostState, QualityPageHostView,
+        QualityPagePersistence, ToolNotifyLevel, ToolsHost,
+    };
     use ffmpegfreeui_rs_core::probe::MediaInfo;
     use ffmpegfreeui_rs_core::settings::{DataPaths, Settings};
     use ffmpegfreeui_rs_platform::ffmpeg::FfmpegCapabilities;
@@ -5412,9 +4494,11 @@ mod tests {
     }
 
     #[test]
-    fn quality_tools_layout_matches_3fui_668() {
-        // 3FUI 6.6.8 顺序：标题 → 原视频行（选择原视频 → 路径 → 添加对比视频）→
-        // 评测长度/起始时间 → 评测项目 → VMAF 模型（标签行 + 控件行）→ 对比列表 → 底部按钮。
+    fn quality_tools_layout_matches_3fui_6617() {
+        // 3FUI 6.6.17+ Dock Top 面板顺序（Designer Location y）：
+        // 标题 → Panel1 原视频行 → Panel3 要评测的项目（+掐头去尾/信息图标）→
+        // Panel7 2SE 上限（+去极值/信息图标）→ Panel2 片头/片尾时间戳 →
+        // Panel5/4 VMAF 模型（标签行 + 控件行）→ 对比列表 → 底部按钮。
         let _probe = crate::layout_probe::enable();
         let app = test_app();
         let mut page = QualityPageState::default();
@@ -5427,10 +4511,12 @@ mod tests {
             ..egui::RawInput::default()
         };
         let mut texts = Vec::new();
+        let mut geometries = Vec::new();
         let mut records = Vec::new();
         for _ in 0..2 {
             let mut output = ctx.run_ui(raw.clone(), |ui| render(&app, ui, &mut page));
             texts = collect_texts(&output);
+            geometries = collect_text_geometries(&output);
             records = crate::layout_probe::take();
             output.textures_delta.clear();
         }
@@ -5443,14 +4529,17 @@ mod tests {
         for pair in [
             ("简易质量评测", "选择原视频"),
             ("选择原视频", "添加对比视频"),
-            ("添加对比视频", "进行评测的长度："),
-            ("进行评测的长度：", "从指定时间开始评测："),
-            ("从指定时间开始评测：", "要评测的项目"),
+            ("添加对比视频", "要评测的项目"),
             ("要评测的项目", "PSNR"),
             ("PSNR", "SSIM"),
             ("SSIM", "VMAF"),
             ("VMAF", "XPSNR"),
-            ("XPSNR", "选择 VMAF 模型"),
+            ("XPSNR", "掐头去尾"),
+            ("掐头去尾", "2SE 上限"),
+            ("2SE 上限", "剔除最高、最低各 5%"),
+            ("剔除最高、最低各 5%", "片头时间戳"),
+            ("片头时间戳", "片尾时间戳"),
+            ("片尾时间戳", "选择 VMAF 模型"),
             ("选择 VMAF 模型", "SubSample"),
             ("SubSample", "Pooling"),
             ("Pooling", "刷新"),
@@ -5470,6 +4559,23 @@ mod tests {
                 pair.1
             );
         }
+        // 旧版「评测长度/起始时间」主界面字段不再出现；新标签与信息图标存在。
+        for removed in ["进行评测的长度：", "从指定时间开始评测："] {
+            assert!(
+                !texts.iter().any(|text| text == removed),
+                "旧字段「{removed}」不应再出现在主界面：{texts:#?}"
+            );
+        }
+        assert!(texts.iter().any(|text| text == "片头时间戳"));
+        assert!(texts.iter().any(|text| text == "片尾时间戳"));
+        assert!(texts.iter().any(|text| text == "2SE 上限"));
+        let rect_of = |needle: &str| -> egui::Rect {
+            geometries
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少文本「{needle}」：{texts:#?}"))
+        };
         let field_width = |needle: &str| -> f32 {
             records
                 .iter()
@@ -5485,9 +4591,66 @@ mod tests {
                     )
                 })
         };
+        let field_rect = |needle: &str| -> egui::Rect {
+            records
+                .iter()
+                .find(|record| {
+                    record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                        && record.label.contains(needle)
+                })
+                .map(|record| record.rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少输入框「{needle}」：{:?}",
+                        records.iter().map(|r| &r.label).collect::<Vec<_>>()
+                    )
+                })
+        };
         assert!(field_width("quality-reference") > 400.0);
-        assert!((field_width("quality-duration") - 150.0).abs() < 1.0);
-        assert!((field_width("quality-start") - 150.0).abs() < 1.0);
+        assert!((field_width("quality-head") - 190.0).abs() < 1.0);
+        assert!((field_width("quality-tail") - 190.0).abs() < 1.0);
+        for index in 0..4 {
+            assert!(
+                (field_width(&format!("quality-threshold-{index}")) - 90.0).abs() < 1.0,
+                "2SE 上限输入框宽应为 90（上游 Panel7）"
+            );
+        }
+        // 右对齐标签列：片头/要评测的项目/2SE 上限右缘对齐（标签宽 130，右内边距 10）。
+        let project_right = rect_of("要评测的项目").right();
+        let limit_right = rect_of("2SE 上限").right();
+        let head_label_right = rect_of("片头时间戳").right();
+        assert!(
+            (project_right - limit_right).abs() < 1.5,
+            "2SE 标签应与项目标签右对齐"
+        );
+        assert!(
+            (project_right - head_label_right).abs() < 1.5,
+            "片头标签应与项目标签右对齐"
+        );
+        // 阈值输入框按指标列对齐：每列 100 步进，且首列与片头输入同起点（x=130）。
+        let head_field = field_rect("quality-head");
+        let tail_field = field_rect("quality-tail");
+        let threshold_lefts: Vec<f32> = (0..4)
+            .map(|index| field_rect(&format!("quality-threshold-{index}")).left())
+            .collect();
+        assert!(
+            (threshold_lefts[0] - head_field.left()).abs() < 1.5,
+            "2SE 首列应与片头输入起点对齐：{:?} vs {}",
+            threshold_lefts,
+            head_field.left()
+        );
+        for pair in threshold_lefts.windows(2) {
+            assert!(
+                (pair[1] - pair[0] - 100.0).abs() < 1.5,
+                "2SE 输入列应按 100 步进对齐指标列：{threshold_lefts:?}"
+            );
+        }
+        assert!(
+            (tail_field.left() - head_field.left() - 300.0).abs() < 1.5,
+            "片尾输入应位于片头标签(130)+片头输入(190)+片尾标签(110)之后：{} vs {}",
+            tail_field.left(),
+            head_field.left()
+        );
         let height = TEST_LIST_HEIGHT
             .lock()
             .ok()
@@ -5509,6 +4672,130 @@ mod tests {
             !texts.iter().any(|text| text.contains("还没有对比文件")),
             "空态表格不额外显示提示语"
         );
+    }
+
+    #[test]
+    fn quality_option_rows_stay_inside_at_100_150_and_200_percent() {
+        // 新增的片头/片尾、要评测的项目、2SE 上限行在默认 100%（734×579）、150%（616×585）
+        // 与 2.0 压缩窗（510×458）下均不得横向溢出；窄窗口保持标签/顺序/分组并允许换行。
+        let app = test_app();
+        for (width, height) in [(734.0_f32, 579.0_f32), (616.0, 585.0), (510.0, 458.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            let mut theme = theme::Theme::dark();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let mut page = QualityPageState::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                texts = render_quality_texts(&ctx, &app, &mut page, width, height, Vec::new());
+            }
+            for needle in [
+                "片头时间戳",
+                "片尾时间戳",
+                "要评测的项目",
+                "2SE 上限",
+                "掐头去尾",
+                "剔除最高、最低各 5%",
+                "PSNR",
+                "SSIM",
+                "VMAF",
+                "XPSNR",
+            ] {
+                let rect = texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("{width}×{height} 缺少文本「{needle}」"));
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 0.5,
+                    "{width}×{height} 文本「{needle}」横向溢出：{rect:?}"
+                );
+            }
+            // 窄窗口保持相同顺序（按渲染 y 坐标）：要评测的项目 → 2SE 上限 → 片头时间戳 → 片尾时间戳 → VMAF。
+            let rect_of_text = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(text, _)| text == needle)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("{width}×{height} 缺少文本「{needle}」"))
+            };
+            let order = [
+                "要评测的项目",
+                "2SE 上限",
+                "片头时间戳",
+                "片尾时间戳",
+                "选择 VMAF 模型",
+                "SubSample",
+                "Pooling",
+                "对比文件列表",
+            ];
+            for pair in order.windows(2) {
+                let a = rect_of_text(pair[0]);
+                let b = rect_of_text(pair[1]);
+                // 同一行（宽屏片头/片尾同一行）按从左到右；跨行按从上到下。
+                let before = if (a.top() - b.top()).abs() < 1.0 {
+                    a.left() < b.left()
+                } else {
+                    a.top() < b.top()
+                };
+                assert!(
+                    before,
+                    "{width}×{height} 顺序应为「{}」在「{}」之前（{a:?} vs {b:?}）",
+                    pair[0], pair[1]
+                );
+            }
+            // 片头/片尾与四个阈值输入框在窄宽度下仍完整落在视口内（窄屏换行）。
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, "");
+            let mut theme = theme::Theme::dark();
+            theme.animations = false;
+            theme.apply(&ctx, 1.0);
+            let _probe = crate::layout_probe::enable();
+            let mut page = QualityPageState::default();
+            let mut records = Vec::new();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| render(&app, ui, &mut page),
+                        );
+                    },
+                );
+                records = crate::layout_probe::take();
+                output.textures_delta.clear();
+            }
+            for needle in [
+                "quality-head",
+                "quality-tail",
+                "quality-threshold-0",
+                "quality-threshold-1",
+                "quality-threshold-2",
+                "quality-threshold-3",
+            ] {
+                let record = records
+                    .iter()
+                    .find(|record| {
+                        record.kind == crate::layout_probe::KIND_TEXT_FIELD
+                            && record.label.contains(needle)
+                    })
+                    .unwrap_or_else(|| panic!("{width}×{height} 缺少输入框「{needle}」"));
+                assert!(
+                    record.rect.left() >= -0.5 && record.rect.right() <= width + 0.5,
+                    "{width}×{height} 输入框「{needle}」横向溢出：{:?}",
+                    record.rect
+                );
+            }
+        }
     }
 
     #[test]
@@ -6102,6 +5389,274 @@ mod tests {
     }
 
     #[test]
+    fn quality_trim_bounds_validation_and_job_mapping() {
+        let mut page = QualityPageState::default();
+        assert_eq!(page.trim_bounds().expect("空值合法"), (None, None));
+        page.head = "1".to_owned();
+        page.tail = "00:02:03".to_owned();
+        assert_eq!(
+            page.trim_bounds().expect("合法时间"),
+            (Some(1.0), Some(123.0))
+        );
+        page.head = "abc".to_owned();
+        assert_eq!(
+            page.trim_bounds().unwrap_err(),
+            "片头时间戳格式无效，可填写秒数、分:秒 或 时:分:秒"
+        );
+        page.head = "2".to_owned();
+        page.tail = "2".to_owned();
+        assert_eq!(
+            page.trim_bounds().unwrap_err(),
+            "片尾时间戳必须晚于片头时间戳"
+        );
+        page.head = String::new();
+        page.tail = "0".to_owned();
+        assert_eq!(
+            page.trim_bounds().unwrap_err(),
+            "片尾时间戳必须晚于片头时间戳"
+        );
+        page.tail = "abc".to_owned();
+        assert_eq!(
+            page.trim_bounds().unwrap_err(),
+            "片尾时间戳格式无效，可填写秒数、分:秒 或 时:分:秒"
+        );
+        page.head = "10".to_owned();
+        page.tail = String::new();
+        assert_eq!(page.trim_bounds().expect("仅片头"), (Some(10.0), None));
+
+        // 进入 QualityJob：片头/片尾写入 trim.head_seconds/tail_seconds（start/duration 不再由 UI 传入）。
+        let root = quality_test_root("quality-head-tail-job");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mp4");
+        let candidate = dummy_file(&root, "cand.mp4");
+        let guard = install_quality_media_test_host(&QualityRunState::new());
+        let snapshot = QualityRunSnapshot::default();
+        let theme = crate::theme::Theme::dark();
+        let mut page = QualityPageState {
+            reference,
+            candidates: vec![QualityCandidateUi { path: candidate }],
+            head: "1".to_owned(),
+            tail: "2:30".to_owned(),
+            trim_edges: true,
+            trim_outliers: true,
+            ..QualityPageState::default()
+        };
+        start_quality_run(&app, &mut page, &snapshot, &theme);
+        assert!(page.errors.is_empty(), "{:?}", page.errors);
+        let job = page.job.clone().expect("应生成任务");
+        assert_eq!(job.start, 0.0);
+        assert_eq!(job.duration, None);
+        assert!(job.trim.edges);
+        assert!(job.trim.outliers);
+        assert_eq!(job.trim.head_seconds, Some(1.0));
+        assert_eq!(job.trim.tail_seconds, Some(150.0));
+        assert!(job.unified);
+        // 非法时间戳：不生成任务，错误进入页面提示。
+        let mut invalid = QualityPageState {
+            reference: dummy_file(&root, "ref2.mp4"),
+            candidates: vec![QualityCandidateUi {
+                path: dummy_file(&root, "cand2.mp4"),
+            }],
+            head: "5".to_owned(),
+            tail: "3".to_owned(),
+            ..QualityPageState::default()
+        };
+        start_quality_run(&app, &mut invalid, &snapshot, &theme);
+        assert!(invalid.job.is_none());
+        assert!(
+            invalid
+                .errors
+                .iter()
+                .any(|error| error.contains("片尾时间戳必须晚于片头时间戳")),
+            "{:?}",
+            invalid.errors
+        );
+        // 非法 2SE 阈值同样阻止提交并提示。
+        let mut bad_threshold = QualityPageState {
+            reference: dummy_file(&root, "ref3.mp4"),
+            candidates: vec![QualityCandidateUi {
+                path: dummy_file(&root, "cand3.mp4"),
+            }],
+            thresholds: [
+                "0.1".to_owned(),
+                "-1".to_owned(),
+                "0.1".to_owned(),
+                "0.1".to_owned(),
+            ],
+            ..QualityPageState::default()
+        };
+        start_quality_run(&app, &mut bad_threshold, &snapshot, &theme);
+        assert!(bad_threshold.job.is_none());
+        assert!(
+            bad_threshold
+                .errors
+                .iter()
+                .any(|error| error.contains("2SE 上限必须是非负数")),
+            "{:?}",
+            bad_threshold.errors
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quality_options_watermarks_placeholders_and_thresholds() {
+        let root = quality_test_root("quality-options-ui");
+        let app = persist_test_app(&root);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx, 1.0);
+        let has = |texts: &[(String, egui::Rect)], needle: &str| {
+            texts.iter().any(|(text, _)| text == needle)
+        };
+        let mut page = QualityPageState::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = render_quality_texts(&ctx, &app, &mut page, 1400.0, 1600.0, Vec::new());
+        }
+        assert!(has(&texts, "留空则从头评测"), "{texts:#?}");
+        assert!(has(&texts, "留空则评至共同终点"), "{texts:#?}");
+        // 勾选「掐头去尾」后水印切换为自动判断起终点。
+        page.trim_edges = true;
+        for _ in 0..2 {
+            texts = render_quality_texts(&ctx, &app, &mut page, 1400.0, 1600.0, Vec::new());
+        }
+        assert!(has(&texts, "留空自动判断起点"), "{texts:#?}");
+        assert!(has(&texts, "留空自动判断终点"), "{texts:#?}");
+        assert!(!has(&texts, "留空则从头评测"));
+        // 阈值水印按指标分别使用默认值 0.1 / 0.001 / 0.1 / 0.1。
+        let mut blank = QualityPageState {
+            thresholds: [String::new(), String::new(), String::new(), String::new()],
+            ..QualityPageState::default()
+        };
+        let mut blank_texts = Vec::new();
+        for _ in 0..2 {
+            blank_texts = render_quality_texts(&ctx, &app, &mut blank, 1400.0, 1600.0, Vec::new());
+        }
+        let count = |needle: &str| {
+            blank_texts
+                .iter()
+                .filter(|(text, _)| text == needle)
+                .count()
+        };
+        assert_eq!(
+            count("0.001"),
+            1,
+            "SSIM 阈值水印应为 0.001：{blank_texts:#?}"
+        );
+        assert!(
+            count("0.1") >= 3,
+            "PSNR/VMAF/XPSNR 阈值水印应为 0.1：{blank_texts:#?}"
+        );
+        // 2SE 行信息图标 tooltip 语义（2SE 两倍标准误/各指标独立/0=逐帧/去极值）已挂在控件上。
+        assert!(EXTREMES_TOOLTIP.contains("两倍标准误"));
+        assert!(EXTREMES_TOOLTIP.contains("各指标独立判断"));
+        assert!(EXTREMES_TOOLTIP.contains("填 0 表示逐帧计分"));
+        assert!(EXTREMES_TOOLTIP.contains("剔除最高、最低各 5%"));
+        assert!(OPTIONS_TOOLTIP.contains("关闭（空框）"));
+        assert!(OPTIONS_TOOLTIP.contains("自适应抽样（横线）"));
+        assert!(OPTIONS_TOOLTIP.contains("常规评测（对勾）"));
+
+        // 阈值框仅抽样指标可编辑；关闭/常规禁用并保留文本；0 = 该项逐帧全量；非法值报错。
+        let mut page = QualityPageState::default();
+        assert!(!page.threshold_editable(0), "PSNR 默认关闭");
+        assert!(
+            page.threshold_editable(1) && page.threshold_editable(2) && page.threshold_editable(3)
+        );
+        page.thresholds[0] = "0.25".to_owned();
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Sampled);
+        assert!(page.threshold_editable(0));
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Full);
+        assert!(!page.threshold_editable(0));
+        assert_eq!(page.thresholds[0], "0.25", "禁用状态保留文本");
+        assert_eq!(page.sampling_config().expect("全量项不参与抽样").psnr, 0.0);
+        page.cycle_metric_mode(0);
+        assert_eq!(page.metric_mode(0), QualityMetricMode::Off);
+        assert!(!page.threshold_editable(0));
+        assert_eq!(page.thresholds[0], "0.25");
+        let mut bad = QualityPageState::default();
+        bad.thresholds[1] = "-1".to_owned();
+        assert!(
+            bad.sampling_config()
+                .unwrap_err()
+                .contains("2SE 上限必须是非负数，0 表示逐帧评测")
+        );
+        bad.thresholds[1] = "abc".to_owned();
+        assert!(bad.sampling_config().is_err());
+        bad.thresholds[1] = "inf".to_owned();
+        assert!(bad.sampling_config().is_err());
+        bad.thresholds[1] = "0".to_owned();
+        assert_eq!(bad.sampling_config().expect("0 合法").ssim, 0.0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_tail_config_migrates_legacy_start_duration() {
+        let cases: [(&str, &str, &str, &str); 4] = [
+            ("01:00", "30", "01:00", "90"),
+            ("2", "", "2", ""),
+            ("", "15", "", "15"),
+            ("2", "abc", "2", ""),
+        ];
+        for (start, duration, expected_head, expected_tail) in cases {
+            let root = quality_test_root(&format!("migrate-{start}-{duration}"));
+            fs::write(
+                root.join("QualityPage.json"),
+                serde_json::json!({
+                    "version": 3,
+                    "reference": "/old/ref.mkv",
+                    "candidates": [],
+                    "start": start,
+                    "duration": duration,
+                    "metric_flags": [false, true, true, true],
+                    "sampling_flags": [false, true, true, true],
+                })
+                .to_string(),
+            )
+            .expect("写 v3 配置");
+            let app = persist_test_app(&root);
+            let mut page = QualityPageState::default();
+            let _ = load_persisted_page(&app, &mut page);
+            assert!(!page.persist_blocked, "旧配置应兼容迁移");
+            assert_eq!(
+                page.head, expected_head,
+                "start={start} duration={duration}"
+            );
+            assert_eq!(
+                page.tail, expected_tail,
+                "start={start} duration={duration}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // v4 配置中的 head/tail 优先，即使同时存在遗留 start/duration。
+        let root = quality_test_root("migrate-v4-precedence");
+        fs::write(
+            root.join("QualityPage.json"),
+            serde_json::json!({
+                "version": 4,
+                "reference": "/new/ref.mkv",
+                "candidates": [],
+                "head": "5",
+                "tail": "9",
+                "start": "1",
+                "duration": "2",
+            })
+            .to_string(),
+        )
+        .expect("写 v4 配置");
+        let app = persist_test_app(&root);
+        let mut page = QualityPageState::default();
+        let _ = load_persisted_page(&app, &mut page);
+        assert!(!page.persist_blocked);
+        assert_eq!(page.head, "5");
+        assert_eq!(page.tail, "9");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn metric_modes_default_to_upstream_sampling_policy() {
         let mut page = QualityPageState::default();
         assert_eq!(
@@ -6595,6 +6150,64 @@ mod tests {
         install_quality_test_host_with_probe(run).0
     }
 
+    /// 会返回合成媒体信息的测试宿主（用于验证片头/片尾进入 QualityJob）。
+    struct QualityMediaTestHost {
+        run: Arc<QualityRunState>,
+        media: MediaInfo,
+    }
+
+    impl ToolsHost for QualityMediaTestHost {
+        fn ffmpeg_display(&self, _feature: FfmpegFeature) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn ffprobe_display(&self, _feature: FfmpegFeature) -> String {
+            "ffprobe".to_owned()
+        }
+        fn capabilities(&self) -> Option<FfmpegCapabilities> {
+            None
+        }
+        fn vmaf_filter_help(&self) -> Option<String> {
+            None
+        }
+        fn probe_media(&self, _feature: FfmpegFeature, _path: &Path) -> Result<MediaInfo, String> {
+            Ok(self.media.clone())
+        }
+        fn submit_queue(&self, _request: crate::pages::tools::ToolRunRequest) {}
+        fn notify(&self, _level: ToolNotifyLevel, _text: String) {}
+        fn quality_run_state(&self) -> Option<Arc<QualityRunState>> {
+            Some(Arc::clone(&self.run))
+        }
+        fn submit_quality_run(
+            &self,
+            _job: QualityJob,
+            _commands: Vec<QualityCommand>,
+            _note: String,
+            _preserve_existing: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn install_quality_media_test_host(run: &Arc<QualityRunState>) -> TestHostGuard {
+        let mut media = MediaInfo::default();
+        let mut video = ffmpegfreeui_rs_core::probe::StreamInfo::default();
+        video.codec_type = "video".to_owned();
+        video.width = Some(1920);
+        video.height = Some(1080);
+        video.pix_fmt = Some("yuv420p".to_owned());
+        video.r_frame_rate = Some("25/1".to_owned());
+        video.avg_frame_rate = Some("25/1".to_owned());
+        video.fps = Some(25.0);
+        media.streams.push(video);
+        media.format.duration = Some(60.0);
+        let host: Arc<dyn ToolsHost> = Arc::new(QualityMediaTestHost {
+            run: Arc::clone(run),
+            media,
+        });
+        TEST_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+        TestHostGuard
+    }
+
     #[test]
     fn quality_uses_quality_feature() {
         let root = quality_test_root("quality-feature");
@@ -6687,8 +6300,8 @@ mod tests {
                     path: cancel_path.clone(),
                 },
             ],
-            duration: "00:01:30".to_owned(),
-            start: "2".to_owned(),
+            head: "2".to_owned(),
+            tail: "00:01:32".to_owned(),
             metric_flags: [true, false, true, true],
             pool_index: 1,
             subsample_index: 3,
@@ -6798,7 +6411,10 @@ mod tests {
         let saved_text = fs::read_to_string(persist_path(&app)).expect("读取页面状态");
         assert_eq!(saved_text, page.last_persisted);
         let doc: serde_json::Value = serde_json::from_str(&saved_text).expect("解析页面状态");
-        assert_eq!(doc["version"], serde_json::json!(3));
+        assert_eq!(doc["version"], serde_json::json!(4));
+        assert_eq!(doc["head"], serde_json::json!("2"));
+        assert_eq!(doc["tail"], serde_json::json!("00:01:32"));
+        assert!(doc.get("start").is_none() && doc.get("duration").is_none());
         assert_eq!(
             doc["sampling_flags"],
             serde_json::json!([false, false, true, true]),
@@ -6840,8 +6456,8 @@ mod tests {
         let mut reload_page = QualityPageState::default();
         let restored = load_persisted_page(&reload_app, &mut reload_page).expect("应恢复新版结果");
         assert_eq!(reload_page.reference, reference);
-        assert_eq!(reload_page.duration, "00:01:30");
-        assert_eq!(reload_page.start, "2");
+        assert_eq!(reload_page.head, "2");
+        assert_eq!(reload_page.tail, "00:01:32");
         assert_eq!(reload_page.metric_flags, [true, false, true, true]);
         assert_eq!(reload_page.sampling_flags, [false, false, true, true]);
         assert_eq!(
@@ -6962,8 +6578,13 @@ mod tests {
         assert!(restored.is_none(), "旧版无 evaluation 应保持默认未评测");
         assert_eq!(page.reference, "/old/ref.mkv");
         assert_eq!(page.candidates[0].path, "/old/a.mkv");
-        assert_eq!(page.duration, "10");
-        assert_eq!(page.start, "1");
+        // v3 旧配置迁移：start=1、duration=10 → 片头="1"、片尾="11"。
+        assert_eq!(page.head, "1");
+        assert_eq!(page.tail, "11");
+        let migrated = persisted_config_value(&page);
+        assert_eq!(migrated["head"], serde_json::json!("1"));
+        assert_eq!(migrated["tail"], serde_json::json!("11"));
+        assert!(migrated.get("start").is_none() && migrated.get("duration").is_none());
         assert_eq!(page.metric_flags, [true, false, true, false]);
         assert_eq!(
             page.sampling_flags,
@@ -7151,7 +6772,7 @@ mod tests {
             assert!(page.persist_error.is_some());
             assert!(!page.errors.is_empty());
             page.reference = "changed".to_owned();
-            page.duration = "30".to_owned();
+            page.tail = "30".to_owned();
             assert!(!save_persisted_page(&app, &mut page, None));
             assert_eq!(fs::read(&path).expect("读原损坏文件"), bytes);
             assert!(temp_entries(&root).is_empty());
@@ -7183,7 +6804,7 @@ mod tests {
         assert!(temp_entries(&root).is_empty());
         assert!(!save_persisted_page(&app, &mut page, Some(&state)));
         assert_eq!(fs::read(&path).expect("读取再次保存"), first);
-        page.duration = "15".to_owned();
+        page.head = "15".to_owned();
         assert!(save_persisted_page(&app, &mut page, Some(&state)));
         let second = fs::read(&path).expect("读取更改后保存");
         assert_ne!(first, second);
@@ -7279,7 +6900,7 @@ mod tests {
 
         state.finish(false, None);
         let previous_text = fs::read_to_string(&path).expect("读取结束后文件");
-        page.duration = "20".to_owned();
+        page.head = "20".to_owned();
         let previous_fingerprint = page.last_persisted.clone();
         TEST_FAIL_NEXT_QUALITY_WRITE.with(|flag| flag.set(true));
         assert!(!save_persisted_page(&app, &mut page, Some(&state)));
@@ -7299,7 +6920,7 @@ mod tests {
         let recovered_config: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).expect("读取重试配置"))
                 .expect("解析重试配置");
-        assert_eq!(recovered_config["duration"], serde_json::json!("20"));
+        assert_eq!(recovered_config["head"], serde_json::json!("20"));
         assert_eq!(page.last_persisted, recovered_config.to_string());
         assert!(page.persist_error.is_none());
         assert!(temp_entries(&root).is_empty());
@@ -8881,5 +8502,1138 @@ mod tests {
                 "ppp={ppp}: 单格应只缩放一步（1.15×），实际 {zoom}"
             );
         }
+    }
+
+    // ---- 图表数值映射/渲染断言 ----
+
+    fn chart_series_fixture(
+        frames: Vec<(u32, f64)>,
+        fps: f64,
+        start_seconds: f64,
+    ) -> Vec<ChartSeries> {
+        vec![(
+            "clip.mkv".to_owned(),
+            f64::NAN,
+            frames,
+            fps,
+            start_seconds,
+            false,
+        )]
+    }
+
+    /// 以固定 400 逻辑像素宽度渲染图表，便于用已知矩形反推 x/y 映射。
+    fn run_quality_chart_sized(
+        ctx: &egui::Context,
+        series: &[ChartSeries],
+        metric: QualityMetric,
+        chart_theme: theme::Theme,
+        zoom: &mut f32,
+        offset: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(400.0, 500.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| multi_line_chart(ui, series, metric, chart_theme, zoom, offset),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn chart_background_rect(output: &egui::FullOutput, chart_theme: theme::Theme) -> egui::Rect {
+        collect_rect_geometries(output)
+            .into_iter()
+            .find(|(rect, fill)| *fill == chart_theme.chart_bg && rect.width() > 300.0)
+            .map(|(rect, _)| rect)
+            .expect("应绘制图表背景矩形")
+    }
+
+    fn collect_chart_paths(output: &egui::FullOutput) -> Vec<(egui::Color32, Vec<egui::Pos2>)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Color32, Vec<egui::Pos2>)>) {
+            match shape {
+                egui::Shape::Path(path) => {
+                    if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                        out.push((color, path.points.clone()));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn chart_mapping_uses_real_frame_numbers_metric_ranges_and_zoom() {
+        let series =
+            chart_series_fixture(vec![(0, 0.2), (3, 0.9), (40, 0.4), (99, 0.7)], 25.0, 0.4);
+        assert_eq!(chart_last_frame(&series), 99);
+        assert_eq!(chart_total_frames(&series), 100.0);
+        let chart = egui::Rect::from_min_size(egui::pos2(50.0, 20.0), egui::vec2(200.0, 100.0));
+        let (from, to) = chart_view(100.0, 1.0, 0.0);
+        assert_eq!((from, to), (0.0, 100.0));
+        let span = chart_span(100.0, 1.0);
+        assert_eq!(span, 100.0);
+        // x 轴只按帧号线性映射：3 帧落在 3% 宽度，而不是采样点序号对应的 1/4 宽度。
+        assert!((chart_x_of(chart, from, span, 0.0) - chart.left()).abs() < 1e-4);
+        assert!((chart_x_of(chart, from, span, 3.0) - (chart.left() + 6.0)).abs() < 1e-3);
+        assert!((chart_x_of(chart, from, span, 50.0) - chart.center().x).abs() < 1e-3);
+        assert!((chart_x_of(chart, from, span, 99.0) - (chart.left() + 198.0)).abs() < 1e-3);
+        assert!((chart_x_of(chart, from, span, 100.0) - chart.right()).abs() < 1e-3);
+        // 缩放/偏移：视野按比例起点定位，越界偏移夹到 [0, max_offset]。
+        assert_eq!(chart_view(100.0, 2.0, 0.5), (25.0, 75.0));
+        assert_eq!(chart_view(100.0, 2.0, -3.0), (0.0, 50.0));
+        assert_eq!(chart_view(100.0, 2.0, 9.0), (50.0, 100.0));
+        let (from, span) = {
+            let (from, to) = chart_view(100.0, 2.0, 0.5);
+            (from, to - from)
+        };
+        assert!((chart_x_of(chart, from, span, 25.0) - chart.left()).abs() < 1e-3);
+        assert!((chart_x_of(chart, from, span, 50.0) - chart.center().x).abs() < 1e-3);
+        assert!((chart_x_of(chart, from, span, 75.0) - chart.right()).abs() < 1e-3);
+        // y 轴量程：SSIM 固定 0..1、VMAF 固定 0..100，PSNR 按有限数据 floor/ceil。
+        assert_eq!(chart_y_range(&series, QualityMetric::Ssim), (0.0, 1.0));
+        assert_eq!(chart_y_range(&series, QualityMetric::Vmaf), (0.0, 100.0));
+        let psnr_series = chart_series_fixture(vec![(0, 30.2), (1, 37.8)], 25.0, 0.0);
+        assert_eq!(
+            chart_y_range(&psnr_series, QualityMetric::Psnr),
+            (30.0, 38.0)
+        );
+        let no_frames = chart_series_fixture(Vec::new(), 25.0, 0.0);
+        assert_eq!(chart_y_range(&no_frames, QualityMetric::Psnr), (0.0, 100.0));
+        // y 映射：低分在底、高分在顶；越界值夹在绘图区内。
+        assert!((chart_y_of(chart, (0.0, 1.0), 0.0) - chart.bottom()).abs() < 1e-3);
+        assert!((chart_y_of(chart, (0.0, 1.0), 1.0) - chart.top()).abs() < 1e-3);
+        assert!((chart_y_of(chart, (0.0, 1.0), 0.5) - chart.center().y).abs() < 1e-3);
+        assert!((chart_y_of(chart, (30.0, 38.0), 34.0) - chart.center().y).abs() < 1e-3);
+        assert!((chart_y_of(chart, (0.0, 1.0), 5.0) - chart.top()).abs() < 1e-3);
+        assert!((chart_y_of(chart, (0.0, 1.0), -5.0) - chart.bottom()).abs() < 1e-3);
+        // 悬浮读数里的时间同样由真实帧号/帧率/起始秒换算（稀疏帧 3 与 99）。
+        assert_eq!(frame_timestamp(3, 25.0, 0.4), "00:00:00.520");
+        assert_eq!(frame_timestamp(99, 25.0, 0.4), "00:00:04.360");
+    }
+
+    #[test]
+    fn chart_draws_sparse_scoring_frames_at_numeric_positions() {
+        let chart_theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        chart_theme.apply(&ctx, 1.0);
+        let series =
+            chart_series_fixture(vec![(0, 0.2), (3, 0.9), (40, 0.4), (99, 0.7)], 25.0, 0.4);
+        let mut zoom = 1.0_f32;
+        let mut offset = 0.0_f32;
+        // 首帧完成布局，第二帧输出稳定形状。
+        let _ = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Ssim,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let output = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Ssim,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let chart = chart_background_rect(&output, chart_theme).shrink2(egui::vec2(56.0, 24.0));
+        let y_range = chart_y_range(&series, QualityMetric::Ssim);
+        assert_eq!(y_range, (0.0, 1.0));
+        let (from, to) = chart_view(chart_total_frames(&series), zoom, offset);
+        let span = to - from;
+        let expected: Vec<egui::Pos2> = series[0]
+            .2
+            .iter()
+            .map(|(frame, value)| {
+                egui::pos2(
+                    chart_x_of(chart, from, span, f64::from(*frame)),
+                    chart_y_of(chart, y_range, *value),
+                )
+            })
+            .collect();
+        let paths = collect_chart_paths(&output);
+        let (_, line) = paths
+            .iter()
+            .find(|(color, points)| {
+                *color == chart_theme.chart_series()[0] && points.len() == expected.len()
+            })
+            .unwrap_or_else(|| panic!("缺少 4 点折线：{paths:?}"));
+        for (index, (actual, expected_point)) in line.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (actual.x - expected_point.x).abs() < 0.01,
+                "第 {index} 点 x 应为 {:?}（按帧号映射），实际 {:?}",
+                expected_point.x,
+                actual.x
+            );
+            assert!(
+                (actual.y - expected_point.y).abs() < 0.01,
+                "第 {index} 点 y 应为 {:?}（按 0..1 分数映射），实际 {:?}",
+                expected_point.y,
+                actual.y
+            );
+        }
+        // 稀疏帧 3 必须位于 3% 宽度处，而不是采样点序号次席的 25%。
+        assert!(
+            (line[1].x - (chart.left() + 0.03 * chart.width())).abs() < 0.01,
+            "稀疏帧应按真实帧号定位，而非采样点序号：{:?}",
+            line[1].x
+        );
+        let texts = collect_text_geometries(&output);
+        let find_text = |needle: &str| -> egui::Rect {
+            texts
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少图表文本「{needle}」：{texts:?}"))
+        };
+        for (value, label) in [
+            (0.0, "0.00"),
+            (0.25, "0.25"),
+            (0.5, "0.50"),
+            (0.75, "0.75"),
+            (1.0, "1.00"),
+        ] {
+            let rect = find_text(label);
+            let expected_y = chart_y_of(chart, y_range, value);
+            assert!(
+                (rect.center().y - expected_y).abs() <= 1.0,
+                "刻度「{label}」应位于 y={expected_y}，实际 {:?}",
+                rect.center().y
+            );
+        }
+        // x 轴两端标签使用真实帧号范围（0 与 max_frame + 1 = 100），紧贴绘图区左右。
+        let left = find_text("第 0 帧");
+        let right = find_text("第 100 帧");
+        assert!((left.left() - chart.left()).abs() <= 1.0, "{left:?}");
+        assert!((right.right() - chart.right()).abs() <= 1.0, "{right:?}");
+        assert!(left.top() >= chart.bottom(), "{left:?}");
+        assert!(right.top() >= chart.bottom(), "{right:?}");
+    }
+
+    #[test]
+    fn chart_zoom_offset_filters_frames_and_maps_psnr_range() {
+        let chart_theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        chart_theme.apply(&ctx, 1.0);
+        let series = chart_series_fixture(
+            vec![(0, 30.2), (10, 34.5), (37, 37.8), (60, 32.5), (99, 31.0)],
+            25.0,
+            0.0,
+        );
+        let mut zoom = 2.0_f32;
+        let mut offset = 0.4_f32;
+        let _ = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Psnr,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let output = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Psnr,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let chart = chart_background_rect(&output, chart_theme).shrink2(egui::vec2(56.0, 24.0));
+        let total = chart_total_frames(&series);
+        assert_eq!(total, 100.0);
+        let (from, to) = chart_view(total, zoom, offset);
+        assert!(
+            (from - 20.0).abs() < 1e-4 && (to - 70.0).abs() < 1e-4,
+            "视野应为 [20, 70]，实际 [{from}, {to}]"
+        );
+        let y_range = chart_y_range(&series, QualityMetric::Psnr);
+        assert_eq!(y_range, (30.0, 38.0));
+        let paths = collect_chart_paths(&output);
+        let (_, line) = paths
+            .iter()
+            .find(|(color, points)| *color == chart_theme.chart_series()[0] && points.len() == 2)
+            .unwrap_or_else(|| panic!("缩放视野内应只绘制帧 37 与 60 的两点折线：{paths:?}"));
+        let span = to - from;
+        for (actual, (frame, value)) in line.iter().zip([(37u32, 37.8_f64), (60, 32.5)]) {
+            let expected = egui::pos2(
+                chart_x_of(chart, from, span, f64::from(frame)),
+                chart_y_of(chart, y_range, value),
+            );
+            assert!(
+                (actual.x - expected.x).abs() < 0.01 && (actual.y - expected.y).abs() < 0.01,
+                "帧 {frame} 应映射到 {expected:?}，实际 {actual:?}"
+            );
+        }
+        let texts = collect_text_geometries(&output);
+        let find_text = |needle: &str| -> egui::Rect {
+            texts
+                .iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少图表文本「{needle}」：{texts:?}"))
+        };
+        // 视野两端的 x 轴标签为 from/to（20 与 70），而非数据首尾帧。
+        assert!(find_text("第 20 帧").left() >= chart.left() - 1.0);
+        assert!(find_text("第 70 帧").right() <= chart.right() + 1.0);
+        // PSNR 自适应量程 30..38 的刻度文本与 y 坐标。
+        for (value, label) in [
+            (30.0, "30"),
+            (32.0, "32"),
+            (34.0, "34"),
+            (36.0, "36"),
+            (38.0, "38"),
+        ] {
+            let rect = find_text(label);
+            let expected_y = chart_y_of(chart, y_range, value);
+            assert!(
+                (rect.center().y - expected_y).abs() <= 1.0,
+                "刻度「{label}」应位于 y={expected_y}，实际 {:?}",
+                rect.center().y
+            );
+        }
+    }
+
+    #[test]
+    fn chart_hover_readout_uses_sparse_frame_score_and_time() {
+        let chart_theme = theme::Theme::dark();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        chart_theme.apply(&ctx, 1.0);
+        let series =
+            chart_series_fixture(vec![(0, 0.2), (3, 0.9), (40, 0.4), (99, 0.7)], 25.0, 0.4);
+        let mut zoom = 1.0_f32;
+        let mut offset = 0.0_f32;
+        let _ = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Ssim,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let layout = run_quality_chart_sized(
+            &ctx,
+            &series,
+            QualityMetric::Ssim,
+            chart_theme,
+            &mut zoom,
+            &mut offset,
+            Vec::new(),
+        );
+        let chart = chart_background_rect(&layout, chart_theme).shrink2(egui::vec2(56.0, 24.0));
+        let (from, to) = chart_view(chart_total_frames(&series), zoom, offset);
+        let pointer = egui::pos2(chart_x_of(chart, from, to - from, 3.0), chart.center().y);
+        let mut output = layout;
+        for _ in 0..2 {
+            output = run_quality_chart_sized(
+                &ctx,
+                &series,
+                QualityMetric::Ssim,
+                chart_theme,
+                &mut zoom,
+                &mut offset,
+                vec![egui::Event::PointerMoved(pointer)],
+            );
+        }
+        let expected = format!(
+            "clip.mkv：{}    第 4 帧  00:00:00.520",
+            format_score(QualityMetric::Ssim, 0.9)
+        );
+        let texts = collect_text_geometries(&output);
+        assert!(
+            texts.iter().any(|(text, _)| *text == expected),
+            "缺少悬浮读数「{expected}」：{texts:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Web/host page persistence (GET/PUT/clear/remove) shared-page behavior
+    // -----------------------------------------------------------------------
+
+    fn synthetic_quality_media() -> MediaInfo {
+        let mut media = MediaInfo::default();
+        let mut video = ffmpegfreeui_rs_core::probe::StreamInfo::default();
+        video.codec_type = "video".to_owned();
+        video.width = Some(1920);
+        video.height = Some(1080);
+        video.pix_fmt = Some("yuv420p".to_owned());
+        video.r_frame_rate = Some("25/1".to_owned());
+        video.avg_frame_rate = Some("25/1".to_owned());
+        video.fps = Some(25.0);
+        media.streams.push(video);
+        media.format.duration = Some(60.0);
+        media
+    }
+
+    fn finished_quality_snapshot(reference: &str, candidate: &str) -> QualityRunSnapshot {
+        let state = QualityRunState::new();
+        state.begin(
+            reference,
+            std::slice::from_ref(&candidate.to_owned()),
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        state.begin_file(candidate);
+        state.begin_metric(candidate, QualityMetric::Psnr);
+        state.finish_metric(
+            candidate,
+            QualityMetric::Psnr,
+            &QualityResult {
+                summary: Some(40.5),
+                frames: vec![(3, 40.0), (4, 40.5)],
+                first_frame: 3,
+                processed_frames: 2,
+                total_frames: 10,
+                frame_step: 1,
+                ..Default::default()
+            },
+        );
+        state.finish(false, None);
+        state.snapshot()
+    }
+
+    struct SubmittedQuality {
+        preserve_existing: bool,
+        page_config: Option<QualityPageConfig>,
+        reference: String,
+    }
+
+    struct RecordedRemove {
+        paths: Vec<String>,
+        all: bool,
+        snapshot: QualityRunSnapshot,
+        config: QualityPageConfig,
+    }
+
+    struct FakePersistenceInner {
+        state: QualityPageHostState,
+        run: Arc<QualityRunState>,
+        saves: Mutex<Vec<QualityPageConfig>>,
+        clears: Mutex<Vec<(Option<String>, QualityRunSnapshot)>>,
+        removes: Mutex<Vec<RecordedRemove>>,
+        submitted: Mutex<Vec<SubmittedQuality>>,
+    }
+
+    #[derive(Clone)]
+    struct FakePersistenceHost {
+        inner: Arc<FakePersistenceInner>,
+    }
+
+    impl FakePersistenceHost {
+        fn new(run: &Arc<QualityRunState>) -> Self {
+            Self {
+                inner: Arc::new(FakePersistenceInner {
+                    state: QualityPageHostState::new(),
+                    run: Arc::clone(run),
+                    saves: Mutex::new(Vec::new()),
+                    clears: Mutex::new(Vec::new()),
+                    removes: Mutex::new(Vec::new()),
+                    submitted: Mutex::new(Vec::new()),
+                }),
+            }
+        }
+
+        fn state(&self) -> &QualityPageHostState {
+            &self.inner.state
+        }
+
+        fn ready(&self, view: QualityPageHostView) {
+            self.inner.state.apply_load(view);
+        }
+
+        fn fail_load(&self, message: &str) {
+            self.inner.state.apply_load_error(message.to_owned());
+        }
+
+        fn install(&self) -> TestHostGuard {
+            let host: Arc<dyn ToolsHost> = Arc::new(self.clone());
+            TEST_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+            TestHostGuard
+        }
+
+        fn record_submit(
+            &self,
+            job: QualityJob,
+            preserve_existing: bool,
+            page_config: Option<QualityPageConfig>,
+        ) {
+            self.inner
+                .submitted
+                .lock()
+                .expect("记录质量提交")
+                .push(SubmittedQuality {
+                    preserve_existing,
+                    page_config,
+                    reference: job.reference.to_string_lossy().into_owned(),
+                });
+        }
+    }
+
+    impl QualityPagePersistence for FakePersistenceHost {
+        fn snapshot(&self) -> QualityPageHostSnapshot {
+            self.inner.state.snapshot()
+        }
+        fn ensure_loaded(&self) {
+            if self.inner.state.snapshot().load.is_none() {
+                self.inner.state.begin_load();
+            }
+        }
+        fn save_config(&self, config: QualityPageConfig) {
+            self.inner.saves.lock().expect("记录配置保存").push(config);
+        }
+        fn clear_records(&self, path: Option<String>) {
+            self.inner
+                .clears
+                .lock()
+                .expect("记录清除")
+                .push((path, self.inner.run.snapshot()));
+        }
+        fn remove_files(&self, paths: Vec<String>, all: bool, config: QualityPageConfig) {
+            self.inner
+                .removes
+                .lock()
+                .expect("记录移除")
+                .push(RecordedRemove {
+                    paths,
+                    all,
+                    snapshot: self.inner.run.snapshot(),
+                    config,
+                });
+        }
+    }
+
+    impl ToolsHost for FakePersistenceHost {
+        fn ffmpeg_display(&self, _feature: FfmpegFeature) -> String {
+            "ffmpeg".to_owned()
+        }
+        fn ffprobe_display(&self, _feature: FfmpegFeature) -> String {
+            "ffprobe".to_owned()
+        }
+        fn capabilities(&self) -> Option<FfmpegCapabilities> {
+            None
+        }
+        fn vmaf_filter_help(&self) -> Option<String> {
+            None
+        }
+        fn probe_media(&self, _feature: FfmpegFeature, _path: &Path) -> Result<MediaInfo, String> {
+            Ok(synthetic_quality_media())
+        }
+        fn submit_queue(&self, _request: crate::pages::tools::ToolRunRequest) {}
+        fn notify(&self, _level: ToolNotifyLevel, _text: String) {}
+        fn quality_run_state(&self) -> Option<Arc<QualityRunState>> {
+            Some(Arc::clone(&self.inner.run))
+        }
+        fn quality_page_persistence(&self) -> Option<Arc<dyn QualityPagePersistence>> {
+            Some(Arc::new(self.clone()))
+        }
+        fn submit_quality_run(
+            &self,
+            job: QualityJob,
+            _commands: Vec<QualityCommand>,
+            _note: String,
+            preserve_existing: bool,
+        ) -> Result<(), String> {
+            self.record_submit(job, preserve_existing, None);
+            Ok(())
+        }
+        fn submit_quality_run_with_page_config(
+            &self,
+            job: QualityJob,
+            _commands: Vec<QualityCommand>,
+            _note: String,
+            preserve_existing: bool,
+            page_config: Option<QualityPageConfig>,
+        ) -> Result<(), String> {
+            self.record_submit(job, preserve_existing, page_config);
+            Ok(())
+        }
+    }
+
+    fn host_page_view(
+        document: Option<serde_json::Value>,
+        snapshot: Option<QualityRunSnapshot>,
+    ) -> QualityPageHostView {
+        QualityPageHostView {
+            document,
+            active_run_id: None,
+            evaluation_run_id: Some("run-1".to_owned()),
+            blocked: None,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn quality_start_requires_persisted_page_loaded() {
+        assert!(quality_start_enabled(true, false, false, false, true));
+        assert!(!quality_start_enabled(true, false, false, false, false));
+        assert!(
+            quality_start_enabled(true, true, true, false, false),
+            "取消运行不受页面加载门控"
+        );
+        assert!(!quality_start_enabled(false, false, false, false, true));
+        assert!(!quality_start_enabled(true, false, true, false, true));
+        assert!(!quality_start_enabled(true, false, false, true, true));
+    }
+
+    #[test]
+    fn host_persisted_page_gates_until_loaded_then_applies_config_and_submits_page_config() {
+        let root = quality_test_root("host-page-load");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mp4");
+        let candidate = dummy_file(&root, "cand.mp4");
+        // 旧本地文件不得在宿主持久化路径下被读取（不回退旧无持久化/本地文件路径）。
+        fs::write(
+            root.join("QualityPage.json"),
+            serde_json::json!({
+                "version": 4,
+                "reference": "/local/stale.mkv",
+                "candidates": ["/local/stale-cand.mkv"],
+            })
+            .to_string(),
+        )
+        .expect("写旧本地页面");
+        let old_local = fs::read_to_string(root.join("QualityPage.json")).expect("读旧本地页面");
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+
+        // 首次进入：GET 未返回（Loading）前不启用开始/不写配置，旧本地文件不生效。
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(!page.persist_loaded);
+        assert_eq!(page.status, HOST_PAGE_LOADING_STATUS);
+        assert!(page.reference.is_empty());
+        assert!(!quality_start_enabled(
+            true,
+            false,
+            false,
+            false,
+            page.persist_loaded
+        ));
+        assert!(host.inner.saves.lock().expect("saves").is_empty());
+        page.head = "local-edit".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(
+            host.inner.saves.lock().expect("saves").is_empty(),
+            "加载完成前不写配置"
+        );
+        page.head.clear();
+
+        // GET 返回：应用服务端配置（v3 start/duration 迁移）+ 恢复快照（含 frames）。
+        let snapshot = finished_quality_snapshot(&reference, &candidate);
+        let document = serde_json::json!({
+            "version": 4,
+            "reference": reference,
+            "candidates": [candidate],
+            "start": "1",
+            "duration": "10",
+            "metric_flags": [false, true, true, true],
+            "sampling_flags": [false, true, true, true],
+            "thresholds": ["0.1", "0.001", "0.1", "0.1"],
+            "trim_edges": false,
+            "trim_outliers": false,
+            "pool_index": 1,
+            "subsample_index": 2,
+            "model": {"label": "AUTO", "cuda": false, "local": false},
+            "local_models": [],
+            "chart_metric": 2,
+        });
+        host.ready(host_page_view(Some(document), Some(snapshot)));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert_eq!(page.reference, reference);
+        assert_eq!(page.candidates.len(), 1);
+        assert_eq!(page.candidates[0].path, candidate);
+        assert_eq!(page.head, "1", "legacy start 迁移为片头");
+        assert_eq!(page.tail, "11", "legacy start+duration 迁移为片尾");
+        assert_eq!(page.metric_flags, [false, true, true, true]);
+        assert_eq!(page.chart_metric, 2);
+        assert_eq!(page.pool_index, 1);
+        assert_eq!(page.subsample_index, 2);
+        assert!(page.errors.is_empty(), "{:?}", page.errors);
+        assert!(page.status.is_empty(), "{}", page.status);
+        assert!(!page.persist_blocked);
+        assert_eq!(
+            page.last_persisted,
+            persisted_config_value(&page).to_string()
+        );
+        let restored = run.snapshot();
+        assert!(restored.finished && !restored.running);
+        assert_eq!(restored.files[0].path, candidate);
+        assert_eq!(
+            restored.files[0].cells[metric_index(QualityMetric::Psnr)].frames,
+            vec![(3, 40.0), (4, 40.5)],
+            "共享页应用快照后曲线帧可读"
+        );
+        assert!(quality_start_enabled(
+            true,
+            false,
+            false,
+            false,
+            page.persist_loaded
+        ));
+        assert_eq!(
+            old_local,
+            fs::read_to_string(root.join("QualityPage.json")).expect("读旧本地页面")
+        );
+
+        // 开始评测：提交同时携带当前页面配置 page_config 与 preserve_existing。
+        let _ = click_page_text(&ctx, &app, &mut page, size, "开始评测");
+        let submitted = host.inner.submitted.lock().expect("submitted");
+        assert_eq!(submitted.len(), 1, "page.errors={:?}", page.errors);
+        let submitted = &submitted[0];
+        assert!(!submitted.preserve_existing);
+        let config = submitted.page_config.as_ref().expect("应携带 page_config");
+        assert_eq!(config.reference, page.reference);
+        assert_eq!(config.candidates, vec![page.candidates[0].path.clone()]);
+        assert_eq!(config.head, "1");
+        assert_eq!(config.tail, "11");
+        assert_eq!(config.chart_metric, 2);
+        assert_eq!(config.metric_flags, [false, true, true, true]);
+        assert_eq!(submitted.reference, page.reference);
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_persisted_page_save_freezes_while_running_and_flushes_latest_config() {
+        let root = quality_test_root("host-page-save");
+        let app = persist_test_app(&root);
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+        host.ready(host_page_view(
+            Some(serde_json::json!({
+                "version": 4,
+                "reference": "",
+                "candidates": [],
+            })),
+            None,
+        ));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert!(host.inner.saves.lock().expect("saves").is_empty());
+
+        page.head = "3.5".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        {
+            let saves = host.inner.saves.lock().expect("saves");
+            assert_eq!(saves.len(), 1, "配置变化应提交宿主保存");
+            assert_eq!(saves[0].head, "3.5");
+        }
+        assert_eq!(
+            page.last_persisted,
+            persisted_config_value(&page).to_string()
+        );
+
+        run.begin(
+            "/media/ref.mkv",
+            &["/media/cand.mkv".to_owned()],
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        assert!(run.snapshot().running);
+        page.head = "4.5".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert_eq!(
+            host.inner.saves.lock().expect("saves").len(),
+            1,
+            "运行中不发送配置保存"
+        );
+        assert_ne!(
+            page.last_persisted,
+            persisted_config_value(&page).to_string(),
+            "运行中积压最新配置"
+        );
+        run.finish(false, None);
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        {
+            let saves = host.inner.saves.lock().expect("saves");
+            assert_eq!(saves.len(), 2, "终态后补存积压的最新配置");
+            assert_eq!(saves[1].head, "4.5");
+        }
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_persisted_page_blocked_and_load_failure_do_not_fallback_to_local_file() {
+        let root = quality_test_root("host-page-blocked");
+        let app = persist_test_app(&root);
+        let old_local = serde_json::json!({
+            "version": 4,
+            "reference": "/local/stale.mkv",
+            "candidates": ["/local/stale-cand.mkv"],
+        })
+        .to_string();
+        fs::write(root.join("QualityPage.json"), &old_local).expect("写旧本地页面");
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+
+        let blocked_message = "质量评测页面状态版本较新（5），已保留原文件并暂停自动保存。";
+        host.ready(QualityPageHostView {
+            document: None,
+            active_run_id: None,
+            evaluation_run_id: None,
+            blocked: Some(QualityPageBlockedView {
+                reason: "version_newer".to_owned(),
+                message: blocked_message.to_owned(),
+            }),
+            snapshot: None,
+        });
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert!(page.persist_blocked);
+        assert!(page.errors.iter().any(|error| error == blocked_message));
+        assert!(page.reference.is_empty(), "blocked 不读取旧本地文件");
+        page.head = "blocked-edit".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(
+            host.inner.saves.lock().expect("saves").is_empty(),
+            "blocked 暂停配置写"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("QualityPage.json")).expect("读旧本地页面"),
+            old_local,
+            "宿主持久化路径不写本地文件"
+        );
+
+        // GET 失败（如 404/405/网络失败）：明确报错并保持未加载，不回退本地文件。
+        let load_error = "读取质量评测页面状态失败：HTTP 404: Not Found";
+        host.fail_load(load_error);
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(!page.persist_loaded);
+        assert!(page.errors.iter().any(|error| error == load_error));
+        assert!(!quality_start_enabled(
+            true,
+            false,
+            false,
+            false,
+            page.persist_loaded
+        ));
+        page.head = "failed-edit".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(host.inner.saves.lock().expect("saves").is_empty());
+
+        // 服务端恢复（空页面）：错误提示清除、解除 blocked、恢复后允许保存。
+        host.ready(host_page_view(None, None));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert!(!page.persist_blocked);
+        assert!(page.errors.is_empty(), "{:?}", page.errors);
+        page.head = "ok".to_owned();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        let saves = host.inner.saves.lock().expect("saves");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].head, "ok");
+        assert_eq!(
+            fs::read_to_string(root.join("QualityPage.json")).expect("读旧本地页面"),
+            old_local,
+            "宿主持久化路径不写本地文件"
+        );
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_persisted_page_clear_and_remove_call_host_after_local_semantics() {
+        let root = quality_test_root("host-page-actions");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate_a = dummy_file(&root, "a.mkv");
+        let candidate_b = dummy_file(&root, "b.mkv");
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+        host.ready(host_page_view(
+            Some(serde_json::json!({
+                "version": 4,
+                "reference": reference,
+                "candidates": [candidate_a, candidate_b],
+            })),
+            None,
+        ));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert_eq!(page.candidates.len(), 2);
+
+        // 本地先建结果快照（模拟已加载/已评测数据）。
+        run.begin(
+            &reference,
+            &[candidate_a.clone(), candidate_b.clone()],
+            &[QualityMetric::Psnr],
+            "AUTO",
+        );
+        for path in [&candidate_a, &candidate_b] {
+            run.begin_file(path);
+            run.begin_metric(path, QualityMetric::Psnr);
+            run.finish_metric(
+                path,
+                QualityMetric::Psnr,
+                &QualityResult {
+                    summary: Some(40.0),
+                    frames: vec![(0, 40.0)],
+                    ..Default::default()
+                },
+            );
+        }
+        run.finish(false, None);
+        page.selected_rows.insert(0);
+        let _ = click_page_text(&ctx, &app, &mut page, size, "移除文件");
+        assert_eq!(page.candidates.len(), 1);
+        assert_eq!(page.candidates[0].path, candidate_b);
+        {
+            let removes = host.inner.removes.lock().expect("removes");
+            assert_eq!(removes.len(), 1);
+            let recorded = &removes[0];
+            assert_eq!(recorded.paths, vec![candidate_a.clone()]);
+            assert!(!recorded.all);
+            assert_eq!(
+                recorded.config.candidates,
+                vec![candidate_b.clone()],
+                "宿主调用携带移除后的页面配置"
+            );
+            assert_eq!(
+                recorded.snapshot.files.len(),
+                1,
+                "宿主调用前本地语义已移除快照文件"
+            );
+            assert_eq!(recorded.snapshot.files[0].path, candidate_b);
+        }
+        assert!(
+            host.inner.saves.lock().expect("saves").is_empty(),
+            "本地移除后不因指纹差异回写旧候选"
+        );
+        assert_eq!(
+            page.last_persisted,
+            persisted_config_value(&page).to_string()
+        );
+
+        page.selected_rows.clear();
+        page.selected_rows.insert(0);
+        let _ = click_page_text(&ctx, &app, &mut page, size, "清除记录");
+        {
+            let clears = host.inner.clears.lock().expect("clears");
+            assert_eq!(clears.len(), 1);
+            assert_eq!(clears[0].0.as_deref(), Some(candidate_b.as_str()));
+            let snapshot_at_call = &clears[0].1;
+            assert_eq!(
+                snapshot_at_call.files[0].state,
+                QualityCellState::Waiting,
+                "宿主调用前本地已清除记录"
+            );
+            assert_eq!(
+                snapshot_at_call.files[0].cells[metric_index(QualityMetric::Psnr)].state,
+                QualityCellState::Waiting
+            );
+        }
+        let _ = click_page_text(&ctx, &app, &mut page, size, "清除全部");
+        {
+            let clears = host.inner.clears.lock().expect("clears");
+            assert_eq!(clears.len(), 2);
+            assert_eq!(clears[1].0, None);
+        }
+        let _ = click_page_text(&ctx, &app, &mut page, size, "移除全部");
+        assert!(page.candidates.is_empty());
+        {
+            let removes = host.inner.removes.lock().expect("removes");
+            assert_eq!(removes.len(), 2);
+            let recorded = &removes[1];
+            assert!(recorded.paths.is_empty());
+            assert!(recorded.all);
+            assert!(recorded.config.candidates.is_empty());
+            assert!(
+                recorded.snapshot.files.is_empty(),
+                "宿主调用前本地已清空快照"
+            );
+        }
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_persisted_page_remove_then_readd_saves_candidate_again() {
+        let root = quality_test_root("host-page-readd");
+        let app = persist_test_app(&root);
+        let candidate_a = dummy_file(&root, "a.mkv");
+        let candidate_b = dummy_file(&root, "b.mkv");
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+        host.ready(host_page_view(
+            Some(serde_json::json!({
+                "version": 4,
+                "reference": "",
+                "candidates": [candidate_a, candidate_b],
+            })),
+            None,
+        ));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert_eq!(page.candidates.len(), 2);
+
+        // 移除最后一个候选（b）→ 按原顺序加回：移除后 UI 指纹已更新，加回必须再次提交保存。
+        page.selected_rows.insert(1);
+        let _ = click_page_text(&ctx, &app, &mut page, size, "移除文件");
+        assert_eq!(page.candidates.len(), 1);
+        assert_eq!(page.candidates[0].path, candidate_a);
+        assert!(host.inner.saves.lock().expect("saves").is_empty());
+        page.candidates.push(QualityCandidateUi {
+            path: candidate_b.clone(),
+        });
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        {
+            let saves = host.inner.saves.lock().expect("saves");
+            assert_eq!(saves.len(), 1, "加回候选后应重新提交保存");
+            assert_eq!(
+                saves[0].candidates,
+                vec![candidate_a.clone(), candidate_b.clone()]
+            );
+        }
+        assert_eq!(
+            page.last_persisted,
+            persisted_config_value(&page).to_string()
+        );
+
+        // 移除全部 → 按原顺序加回全部：同样不因旧指纹跳过保存。
+        let _ = click_page_text(&ctx, &app, &mut page, size, "移除全部");
+        assert!(page.candidates.is_empty());
+        assert_eq!(host.inner.saves.lock().expect("saves").len(), 1);
+        page.candidates.push(QualityCandidateUi {
+            path: candidate_a.clone(),
+        });
+        page.candidates.push(QualityCandidateUi {
+            path: candidate_b.clone(),
+        });
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        {
+            let saves = host.inner.saves.lock().expect("saves");
+            assert_eq!(saves.len(), 2, "移除全部后加回候选应重新提交保存");
+            assert_eq!(
+                saves[1].candidates,
+                vec![candidate_a.clone(), candidate_b.clone()]
+            );
+        }
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_persisted_page_session_epoch_resets_local_page_and_run_state() {
+        let root = quality_test_root("host-page-session");
+        let app = persist_test_app(&root);
+        let reference = dummy_file(&root, "ref.mkv");
+        let candidate = dummy_file(&root, "cand.mkv");
+        let run = QualityRunState::new();
+        let host = FakePersistenceHost::new(&run);
+        let _guard = host.install();
+        let ctx = egui::Context::default();
+        theme::Theme::dark().apply(&ctx, 1.0);
+        let size = egui::vec2(1200.0, 900.0);
+        let mut page = QualityPageState::default();
+        let snapshot = finished_quality_snapshot(&reference, &candidate);
+        host.ready(host_page_view(
+            Some(serde_json::json!({
+                "version": 4,
+                "reference": reference,
+                "candidates": [candidate],
+                "head": "2",
+            })),
+            Some(snapshot),
+        ));
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(page.persist_loaded);
+        assert_eq!(page.reference, reference);
+        assert!(!run.snapshot().files.is_empty());
+
+        host.state().reset_session();
+        let _ = run_quality_frame(&ctx, &app, &mut page, size);
+        assert!(!page.persist_loaded, "新会话重新 GET");
+        assert!(page.reference.is_empty());
+        assert!(page.candidates.is_empty());
+        assert!(page.head.is_empty());
+        assert!(page.errors.is_empty());
+        assert!(page.last_persisted.is_empty());
+        assert!(!page.persist_blocked);
+        assert_eq!(page.status, HOST_PAGE_LOADING_STATUS);
+        assert_eq!(page.persist_epoch, 1);
+        let cleared = run.snapshot();
+        assert!(cleared.files.is_empty());
+        assert!(!cleared.running && !cleared.finished);
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+
+        // shell 清理入口移除 egui 临时页面状态。
+        let reset_ctx = egui::Context::default();
+        reset_ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::unique("tools-quality"),
+                QualityPageState {
+                    reference: "/stale".to_owned(),
+                    ..QualityPageState::default()
+                },
+            );
+        });
+        assert!(
+            reset_ctx
+                .data(|data| data.get_temp::<QualityPageState>(egui::Id::unique("tools-quality")))
+                .is_some()
+        );
+        reset_page_state(&reset_ctx);
+        assert!(
+            reset_ctx
+                .data(|data| data.get_temp::<QualityPageState>(egui::Id::unique("tools-quality")))
+                .is_none()
+        );
     }
 }
